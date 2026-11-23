@@ -2338,12 +2338,18 @@ final class AppModel: ObservableObject {
     }
 
     func terminateSelectedSession() {
-        guard isConnected, let selectedSessionID, !isTerminatingSession else { return }
+        guard let selectedSessionID else { return }
+        terminateSession(id: selectedSessionID)
+    }
+
+    func terminateSession(id: String) {
+        guard isConnected, !isTerminatingSession,
+              sessions.contains(where: { $0.id == id && !$0.exited }) else { return }
         isTerminatingSession = true
         Task {
             defer { isTerminatingSession = false }
             do {
-                try await client.terminateSession(id: selectedSessionID)
+                try await client.terminateSession(id: id)
                 await refresh()
             } catch {
                 TendLog.app.error(

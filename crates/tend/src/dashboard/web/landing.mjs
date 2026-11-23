@@ -23,6 +23,8 @@ const COPY = {
     how: "How it works",
     private: "<b>{host}</b> is a private tend dashboard.",
     privateSignIn: "Sign in to open it.",
+    reviewTitle: "Sign in to review this result",
+    reviewLead: "After signing in, Tend will return you to the review you opened in the Mac app.",
     privateLink: "Open it with the dashboard link <code>tend init</code> printed on that machine.",
     signedInNoAccess: "Signed in as <b>{email}</b>, but this account has no access here.",
     tokenRejected: "The saved access token was not accepted. Open the dashboard link from <code>tend init</code> again.",
@@ -127,6 +129,8 @@ const COPY = {
     how: "어떻게 동작하나",
     private: "<b>{host}</b>는 비공개 tend 대시보드입니다.",
     privateSignIn: "로그인하면 열 수 있습니다.",
+    reviewTitle: "이 결과를 검토하려면 로그인하세요",
+    reviewLead: "로그인하면 Mac 앱에서 열었던 검토 항목으로 돌아갑니다.",
     privateLink: "해당 머신에서 <code>tend init</code>이 출력한 대시보드 링크로 열 수 있습니다.",
     signedInNoAccess: "<b>{email}</b>(으)로 로그인했지만 이 계정에는 접근 권한이 없습니다.",
     tokenRejected: "저장된 접근 토큰이 거부되었습니다. <code>tend init</code>의 대시보드 링크로 다시 여세요.",
@@ -317,6 +321,7 @@ function markup(t, access, { host, email, shot }) {
     `<li class="l-step" data-style="--i:${i}"><b><span>${i + 1}</span>${escapeText(heading)}</b><p>${body}</p></li>`
   ).join("");
   const site = view.mode === "site";
+  const reviewSignIn = !site && view.reviewLink && access.signIn;
   const shots = shotsFor(t);
   const shotTabs = shots.map(([name, label], i) =>
     `<button type="button" role="tab" data-landing-shot="${i}" aria-selected="${i === shot}">${escapeText(label)}</button>`
@@ -336,16 +341,16 @@ function markup(t, access, { host, email, shot }) {
     <main>
       <section class="l-hero l-wrap">
         <div class="l-hero-copy">
-          <span class="l-badge">${escapeText(t.badge)}</span>
-          <h1>${t.title}</h1>
-          <p class="l-lead">${escapeText(t.lead)}</p>
+          ${reviewSignIn ? "" : `<span class="l-badge">${escapeText(t.badge)}</span>`}
+          <h1>${reviewSignIn ? escapeText(t.reviewTitle) : t.title}</h1>
+          <p class="l-lead">${escapeText(reviewSignIn ? t.reviewLead : t.lead)}</p>
           <div class="l-actions">
             ${site
               ? `<a class="l-btn primary lg" href="${view.base}learn/">${view.lang === "ko" ? "미리 써보기" : "Try tend"}</a>
                  <a class="l-btn ghost lg" href="#install">${escapeText(t.site.install)}</a>
                  <span class="l-action-note">${view.lang==="ko"?"설치 없이 · tmux 기본부터":"No installation · tmux basics included"}</span>`
               : accessButtons(t, access, "lg")}
-            ${site?"":`<a class="l-btn ${access.signIn?"ghost":"primary"} lg" href="#how">${escapeText(t.how)} ↓</a>`}
+            ${site || reviewSignIn ? "" : `<a class="l-btn ${access.signIn?"ghost":"primary"} lg" href="#how">${escapeText(t.how)} ↓</a>`}
           </div>
           ${site ? "" : `<div class="l-private">
             ${LOCK_ICON}
@@ -523,8 +528,9 @@ function onLandingClick(event) {
  * `mode: "site"` is the public project page (site/index.html): no access
  * prompts, install and GitHub instead; `assetBase` is where its files live.
  */
-export function renderLanding(root, { login, tokenRejected = false, actions, mode = "dashboard", assetBase = "/static/" } = {}) {
+export function renderLanding(root, { login, tokenRejected = false, reviewLink = false, actions, mode = "dashboard", assetBase = "/static/" } = {}) {
   view.mode = mode;
+  view.reviewLink = reviewLink;
   view.base = assetBase;
   let saved = null;
   try { saved = localStorage.getItem(LANG_KEY); } catch (_) { /* storage blocked */ }

@@ -3377,6 +3377,16 @@
         }
       }
     },
+    "Choose where to browse" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "탐색할 위치 선택"
+          }
+        }
+      }
+    },
     "Close %lld" : {
       "localizations" : {
         "ko" : {
@@ -3423,6 +3433,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "여기 있는 질문을 모두 닫습니다. 질문한 에이전트는 각각 사용자가 질문을 닫았다는 회신을 받습니다"
+          }
+        }
+      }
+    },
+    "Close tab. The shell keeps running and can be reopened in Shells." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "탭을 닫아도 셸은 계속 실행됩니다. 셸에서 다시 열 수 있습니다."
           }
         }
       }
@@ -3737,6 +3757,46 @@
         }
       }
     },
+    "End Shell" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "셸 종료"
+          }
+        }
+      }
+    },
+    "End Shell?" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "셸을 종료할까요?"
+          }
+        }
+      }
+    },
+    "End Shell…" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "셸 종료…"
+          }
+        }
+      }
+    },
+    "Ending %@ stops the shell and any commands running in it." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@을(를) 종료하면 셸과 실행 중인 명령이 중지됩니다."
+          }
+        }
+      }
+    },
     "Expanded" : {
       "localizations" : {
         "ko" : {
@@ -3803,6 +3863,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "이전 숨기기"
+          }
+        }
+      }
+    },
+    "Global Ask setup requires a connection to tendd." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Global Ask를 설정하려면 tendd에 연결해야 합니다."
           }
         }
       }
@@ -4107,6 +4177,46 @@
         }
       }
     },
+    "Open Review in Browser" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "브라우저에서 검토 열기"
+          }
+        }
+      }
+    },
+    "Open Shell" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "셸 열기"
+          }
+        }
+      }
+    },
+    "Opens the dashboard in your browser. Sign in if prompted to return to this review." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "브라우저에서 대시보드를 엽니다. 로그인 안내가 나오면 로그인하여 이 검토로 돌아올 수 있습니다."
+          }
+        }
+      }
+    },
+    "Original request" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "원래 요청"
+          }
+        }
+      }
+    },
     "Pane gone" : {
       "localizations" : {
         "ko" : {
@@ -4193,6 +4303,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "변경 사항을 읽는 중…"
+          }
+        }
+      }
+    },
+    "Reconnect to Shell" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "셸에 다시 연결"
           }
         }
       }
@@ -4287,6 +4407,16 @@
         }
       }
     },
+    "Running · Detached" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "실행 중 · 연결 해제됨"
+          }
+        }
+      }
+    },
     "Select to set aside" : {
       "localizations" : {
         "ko" : {
@@ -4363,6 +4493,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "보기"
+          }
+        }
+      }
+    },
+    "Shell actions" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "셸 작업 메뉴"
+          }
+        }
+      }
+    },
+    "Setup required" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "설정 필요"
           }
         }
       }
@@ -4873,6 +5023,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "커밋하지 않은 변경 사항은 풀 리퀘스트에 들어가지 않습니다."
+          }
+        }
+      }
+    },
+    "This request was cancelled. No action is needed." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "취소된 요청입니다. 필요한 조치가 없습니다."
           }
         }
       }

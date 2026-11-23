@@ -214,11 +214,16 @@ private func artifactFixture() throws -> URL {
     defer { try? FileManager.default.removeItem(at: root) }
     let folder = root.appendingPathComponent("one/two")
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-    let file = folder.appendingPathComponent("report.md")
+    let fullName = "very-long-artifact-filename-with-the-distinguishing-middle-segment.md"
+    let file = folder.appendingPathComponent(fullName)
     try Data().write(to: file)
     let location = TendFileLocation(hostAlias: "local", path: root.path)
     var opened = 0
-    let coordinator = ArtifactOutline.Coordinator(ArtifactOutline(model: AppModel(), root: location, showHidden: false, revision: 0, openFile: { _, _ in opened += 1 }))
+    var selection: TendFileLocation?
+    let coordinator = ArtifactOutline.Coordinator(ArtifactOutline(
+        model: AppModel(), root: location, showHidden: false, revision: 0,
+        openFile: { _, _ in opened += 1 }, onSelect: { selection = $0 }
+    ))
     let outline = NSOutlineView()
     outline.addTableColumn(NSTableColumn(identifier: .init("test")))
     outline.delegate = coordinator; outline.dataSource = coordinator; coordinator.outline = outline
@@ -226,7 +231,8 @@ private func artifactFixture() throws -> URL {
     coordinator.reload()
     await coordinator.reveal(.init(hostAlias: "local", path: file.path))
     #expect(outline.selectedRow >= 0)
-    #expect((outline.item(atRow: outline.selectedRow) as? ArtifactOutline.Node)?.title == "report.md")
+    #expect((outline.item(atRow: outline.selectedRow) as? ArtifactOutline.Node)?.title == fullName)
+    #expect(selection?.name == fullName)
     #expect(opened == 0)
 }
 

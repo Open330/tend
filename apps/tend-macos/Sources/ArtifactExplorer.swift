@@ -8,6 +8,7 @@ struct ArtifactOutline: NSViewRepresentable {
     let showHidden: Bool
     let revision: Int
     let openFile: (TendFileLocation, Bool) -> Void
+    var onSelect: (TendFileLocation?) -> Void = { _ in }
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> NSScrollView {
         let outline = ArtifactOutlineView()
@@ -136,6 +137,7 @@ struct ArtifactOutline: NSViewRepresentable {
                     outline.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
                     outline.scrollRowToVisible(row)
                     restoring = false
+                    owner.onSelect(location)
                     return
                 }
                 outline?.expandItem(next)
@@ -242,7 +244,12 @@ struct ArtifactOutline: NSViewRepresentable {
         @objc func openFolder() { if let node = contextNode, node.directory { owner.model.fileRoot = node.location } }
         func outlineViewSelectionDidChange(_ notification: Notification) {
             guard !restoring else { return }
-            if let outline, let node = outline.item(atRow: outline.selectedRow) as? Node { selectedLocation = node.location }
+            if let outline, outline.selectedRow >= 0 {
+                selectedLocation = (outline.item(atRow: outline.selectedRow) as? Node)?.location
+            } else {
+                selectedLocation = nil
+            }
+            owner.onSelect(selectedLocation)
             preview(pin: false)
         }
         @objc func clicked() {

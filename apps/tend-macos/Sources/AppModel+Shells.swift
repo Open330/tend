@@ -98,7 +98,7 @@ struct TendNativeShellLaunch: Equatable, Sendable {
 }
 
 extension TendSession {
-    /// One-line state for a Shells row: "Running", "2 attached", or the
+    /// One-line state for a Shells row: "Running · Detached", "2 attached", or the
     /// exit outcome once the process ended.
     var shellStateText: String {
         if exited {
@@ -107,7 +107,7 @@ extension TendSession {
         }
         return attachedClients > 0
             ? String(localized: "\(attachedClients) attached")
-            : String(localized: "Running")
+            : String(localized: "Running · Detached")
     }
 }
 

@@ -1456,7 +1456,7 @@ struct TendIPCTests {
 
     @Test
     func operatorInboxSeparatesHumanDecisionsFromOrdinaryReplies() throws {
-        func message(replyStatus: String) throws -> TendOperatorMessage {
+        func message(replyStatus: String, requestStatus: String? = nil) throws -> TendOperatorMessage {
             let request = try JSONDecoder().decode(
                 TendCollaborationRequest.self,
                 from: Data("""
@@ -1464,7 +1464,7 @@ struct TendIPCTests {
                   "id":"request-\(replyStatus)",
                   "from":{"agent_kind":"unknown","agent_session_id":"__tend_console__","pane":"console","room":{"host":"tmux","window_id":"@4"},"console":true},
                   "to":{"agent_kind":"codex","agent_session_id":"agent-17","pane":"%17","room":{"host":"tmux","window_id":"@4"},"alias":"impl"},
-                  "kind":"review","body":"Review this","expects_reply":true,"work_mode":"read_only","status":"\(replyStatus)","created_at":"2026-08-31T10:00:00Z",
+                  "kind":"review","body":"Review this","expects_reply":true,"work_mode":"read_only","status":"\(requestStatus ?? replyStatus)","created_at":"2026-08-31T10:00:00Z",
                   "reply":{"status":"\(replyStatus)","body":"Result","at":"2026-08-31T10:01:00Z"}
                 }
                 """.utf8)
@@ -1495,6 +1495,10 @@ struct TendIPCTests {
         #expect(try message(replyStatus: "blocked").needsHumanDecision)
         #expect(try message(replyStatus: "declined").needsHumanDecision)
         #expect(!(try message(replyStatus: "completed").needsHumanDecision))
+        let cancelled = try message(replyStatus: "failed", requestStatus: "cancelled")
+        #expect(cancelled.isCancelled)
+        #expect(!cancelled.needsHumanDecision)
+        #expect(!cancelled.isAwaitingAgentReply)
     }
 
     @Test
@@ -4120,7 +4124,7 @@ func remoteShellHostsListOnlyReachableFleetHosts() {
     #expect(model.remoteShellHosts.map(\.alias) == ["alpha", "zeta"])
 }
 
-@Test func shellRowStateTextDescribesExitOutcome() {
+@Test func shellRowStateTextDescribesAttachmentAndExit() {
     func session(exited: Bool, status: Int32?, attached: Int = 0) -> TendSession {
         TendSession(
             id: "s",
@@ -4138,7 +4142,7 @@ func remoteShellHostsListOnlyReachableFleetHosts() {
     #expect(session(exited: true, status: 0).shellStateText == "Exited")
     #expect(session(exited: true, status: nil).shellStateText == "Exited")
     #expect(session(exited: true, status: 130).shellStateText == "Exited with status 130")
-    #expect(session(exited: false, status: nil).shellStateText == "Running")
+    #expect(session(exited: false, status: nil).shellStateText == "Running · Detached")
     #expect(session(exited: false, status: nil, attached: 2).shellStateText == "2 attached")
 }
 

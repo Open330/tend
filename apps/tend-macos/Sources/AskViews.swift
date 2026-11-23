@@ -72,58 +72,19 @@ struct TendAskView: View {
                 Text("Shared Ask history refreshes periodically from the coordinator.")
                     .font(TendType.detail).foregroundStyle(.secondary).padding(.horizontal, 14)
             }
-            if model.askEnabled == false {
-                HStack(alignment: .center, spacing: 12) {
-                    Image(systemName: "sparkles.rectangle.stack")
-                        .font(.title3)
-                        .foregroundStyle(.tint)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Group {
-                            if model.askConfigurationPendingReload {
-                                Text("Reload to finish enabling Ask")
-                            } else {
-                                Text("Enable Global Ask")
-                            }
-                        }
-                        .font(TendType.meta.weight(.semibold))
-                        Group {
-                            if model.askConfigurationPendingReload {
-                                Text("The grant is saved. Reload tendd to apply it; tmux sessions will remain running.")
-                            } else {
-                                Text("Tend will run the selected provider CLI headlessly. Provider usage may be billed to your account.")
-                            }
-                        }
-                        .font(TendType.detail)
-                        .foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 12)
-                    if model.isEnablingAsk {
-                        ProgressView()
-                            .controlSize(.small)
-                    }
-                    Button {
-                        Task { await model.enableAsk() }
-                    } label: {
-                        if model.askConfigurationPendingReload {
-                            Text("Reload tendd")
-                        } else {
-                            Text("Enable & Reload")
-                        }
-                    }
-                    .buttonStyle(.tendPrimary)
-                    .disabled(model.isEnablingAsk)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .background(Color.accentColor.opacity(0.07))
-
+            if model.askEnabled == false, !conversationEntries.isEmpty {
+                askSetup
                 Divider()
             }
 
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        if conversationEntries.isEmpty {
+                        if conversationEntries.isEmpty, model.askEnabled == false {
+                            askSetup
+                                .frame(maxWidth: 460)
+                                .frame(maxWidth: .infinity, minHeight: 190)
+                        } else if conversationEntries.isEmpty {
                             ConsoleUnavailableView(
                                 title: activeConversation == nil ? "Start a conversation" : "No messages yet",
                                 systemImage: "bubble.left.and.bubble.right",
@@ -148,41 +109,43 @@ struct TendAskView: View {
                 .onChange(of: conversationEntries.last?.id) { _ in scrollToLatest(proxy) }
             }
 
-            Divider()
+            if model.askEnabled != false {
+                Divider()
 
-            VStack(alignment: .leading, spacing: 7) {
-                AskComposerEditor(
-                    text: $prompt,
-                    placeholder: "Ask about work across your hosts…"
-                )
-                .frame(minHeight: 72, maxHeight: 112)
-                .background(TendTheme.panelFill, in: RoundedRectangle(cornerRadius: TendTheme.panelRadius, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: TendTheme.panelRadius, style: .continuous)
-                        .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
-                }
-                .disabled(model.askEnabled == false || !model.isConnected)
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) {
-                        askContextControls
-                        Spacer(minLength: 8)
-                        askSendStatus
-                        sendButton
+                VStack(alignment: .leading, spacing: 7) {
+                    AskComposerEditor(
+                        text: $prompt,
+                        placeholder: "Ask about work across your hosts…"
+                    )
+                    .frame(minHeight: 72, maxHeight: 112)
+                    .background(TendTheme.panelFill, in: RoundedRectangle(cornerRadius: TendTheme.panelRadius, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: TendTheme.panelRadius, style: .continuous)
+                            .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
                     }
-                    VStack(alignment: .leading, spacing: 8) {
+                    .disabled(!model.isConnected)
+                    ViewThatFits(in: .horizontal) {
                         HStack(spacing: 8) {
                             askContextControls
-                            Spacer()
-                        }
-                        HStack {
+                            Spacer(minLength: 8)
                             askSendStatus
-                            Spacer()
                             sendButton
+                        }
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                askContextControls
+                                Spacer()
+                            }
+                            HStack {
+                                askSendStatus
+                                Spacer()
+                                sendButton
+                            }
                         }
                     }
                 }
+                .padding(12)
             }
-            .padding(12)
         }
         .onAppear { agent = model.askAgent }
         .onChange(of: model.askAgent) { selected in agent = selected }
@@ -192,6 +155,40 @@ struct TendAskView: View {
         .task(id: model.isConnected) {
             await providers.reload(model: model)
         }
+    }
+
+    private var askSetup: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label(
+                model.askConfigurationPendingReload ? "Reload to finish enabling Ask" : "Enable Global Ask",
+                systemImage: "sparkles.rectangle.stack"
+            )
+            .font(.headline)
+            Text(model.askConfigurationPendingReload
+                 ? "The grant is saved. Reload tendd to apply it; tmux sessions will remain running."
+                 : "Tend will run the selected provider CLI headlessly. Provider usage may be billed to your account.")
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                Button {
+                    Task { await model.enableAsk() }
+                } label: {
+                    Text(model.askConfigurationPendingReload ? "Reload tendd" : "Enable & Reload")
+                }
+                .buttonStyle(.tendPrimary)
+                .disabled(!model.isConnected || model.isEnablingAsk)
+                if model.isEnablingAsk { ProgressView().controlSize(.small) }
+            }
+            if let error = model.askError {
+                Text(error).foregroundStyle(.red)
+            } else if !model.isConnected {
+                Text("Global Ask setup requires a connection to tendd.").foregroundStyle(.secondary)
+            }
+        }
+        .font(TendType.detail)
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.accentColor.opacity(0.07), in: RoundedRectangle(cornerRadius: TendTheme.panelRadius))
     }
 
     private var askContextControls: some View {

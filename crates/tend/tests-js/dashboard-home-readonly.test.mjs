@@ -334,3 +334,27 @@ test("a viewer whose session ends goes to /welcome from the page they were on", 
   assert.equal(exploreView().children.length, 0, "Explore went with it");
   assert.equal($("hosts-list").children.length, 0, "no host names left");
 });
+
+test("returning from sign-in shows the matching review or offers its host queue", async () => {
+  principal = "operator";
+  const items = queue.hosts[0].queue.items;
+  const review = { kind: "review", id: "rv_seed", summary: "Ship the seed?", requested_at: recent };
+  items.push(review);
+  try {
+    setAddress("/home#item=rv_seed&host=mba");
+    await home.refresh();
+    assert.equal($("linked-review-notice").hidden, true);
+    assert.match($("lanes").text, /Ship the seed/);
+
+    setAddress("/home#item=rv_missing&host=mba");
+    await home.refresh();
+    assert.equal($("linked-review-notice").hidden, false);
+    assert.equal($("linked-review-host").hidden, false);
+    $("linked-review-host").click();
+    assert.equal(window.location.hash, "");
+    assert.equal($("filter-host").value, "mba");
+    assert.equal($("linked-review-notice").hidden, true);
+  } finally {
+    items.pop();
+  }
+});
