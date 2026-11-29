@@ -74,6 +74,8 @@ struct FakeIo {
     /// The pane's foreground process, and from when (virtual time) it is
     /// that; before then, or with none, it cannot be read.
     foreground: RefCell<Option<(String, Duration)>>,
+    /// Each pid's start, as read now (absent: unknown).
+    starts: RefCell<HashMap<u32, String>>,
 }
 
 impl FakeIo {
@@ -115,6 +117,7 @@ impl FakeIo {
             held_at_capture: RefCell::new(Vec::new()),
             blind: Cell::new(0),
             foreground: RefCell::new(None),
+            starts: RefCell::new(HashMap::new()),
         }
     }
 
@@ -280,6 +283,10 @@ impl SwapIo for FakeIo {
         self.record(format!("signal {signal} {pids:?}"));
     }
 
+    fn start_of(&self, pid: u32) -> Option<String> {
+        self.starts.borrow().get(&pid).cloned()
+    }
+
     fn writer_owners(&self, _pane_pid: u32) -> String {
         String::new()
     }
@@ -339,6 +346,7 @@ fn launch() -> PaneLaunch {
         top_pid: AGENT,
         line: LaunchLine::bare("codex"),
         resumed_id: None,
+        bound: None,
     }
 }
 
@@ -348,6 +356,7 @@ fn claude_launch() -> PaneLaunch {
         top_pid: WRAPPER,
         line: LaunchLine::bare("claude"),
         resumed_id: None,
+        bound: None,
     }
 }
 
@@ -408,6 +417,48 @@ fn run(
     };
     let result = execute(&runner, target, launch, "RELAUNCH", follow_up, &verified);
     (result, runner.log(), runner.halted())
+}
+
+/// A stop signals only the processes the line was bound to: one started
+/// anew under the agent's pid since is never signalled.
+#[test]
+fn a_process_started_anew_under_its_pid_is_not_signalled() {
+    let bound = PaneLaunch {
+        bound: Some(super::Bound {
+            line_pid: AGENT,
+            line_start: "epoch:1".into(),
+            agent_start: "epoch:1".into(),
+            top_start: "epoch:1".into(),
+        }),
+        ..launch()
+    };
+    let io = FakeIo::new(CODEX_IDLE, codex_agent());
+    io.starts.borrow_mut().insert(AGENT, "epoch:1".into());
+    let (result, _, _) = run(
+        &io,
+        &target(AgentKind::Codex, false, false),
+        &bound,
+        None,
+        &mut NoObserver,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(io.sent()[0], "signal TERM [10]");
+
+    let io = FakeIo::new(CODEX_IDLE, codex_agent());
+    io.starts.borrow_mut().insert(AGENT, "epoch:2".into());
+    let (result, _, _) = run(
+        &io,
+        &target(AgentKind::Codex, false, false),
+        &bound,
+        None,
+        &mut NoObserver,
+    );
+    assert!(result.is_err());
+    assert!(
+        !io.sent().iter().any(|op| op.starts_with("signal")),
+        "{:?}",
+        io.sent()
+    );
 }
 
 #[test]
