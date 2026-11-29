@@ -454,6 +454,15 @@ fn target(
     })
 }
 
+pub(in crate::dashboard) async fn local_projects(
+    state: &AppState,
+) -> Option<(String, Vec<String>)> {
+    let snapshot = state.fleet.as_ref()?.store.snapshot_selected(None).await;
+    let host = snapshot.hosts.iter().find(|host| host.local)?;
+    let resolved = target(&snapshot, &host.alias).ok()?;
+    Some((resolved.alias, resolved.projects))
+}
+
 /// `tend work options --json` on that host, exactly: no stdin, no other
 /// argument.
 async fn host_options(
@@ -500,8 +509,14 @@ pub(super) async fn work_options(
         Ok(target) => target,
         Err((status, message)) => return refuse(status, &message),
     };
+    let quick = state
+        .task_launcher
+        .as_ref()
+        .filter(|_| target.local && state.config.allow_work_start)
+        .map(|launcher| (launcher.agents)());
     let options = match host_options(fleet, &target.alias).await {
         Ok(options) => options,
+        Err(_) if quick.is_some() => HostOptions::default(),
         Err((status, message)) => return refuse(status, &message),
     };
     Json(json!({
@@ -510,6 +525,7 @@ pub(super) async fn work_options(
             "name": p.name, "description": p.description, "agents": p.agents.len(),
         })).collect::<Vec<_>>(),
         "projects": target.projects,
+        "task": quick,
     }))
     .into_response()
 }
@@ -554,14 +570,14 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
-fn started_answer(start: &super::Start) -> Response {
+pub(in crate::dashboard) fn start_answer(start: &super::Start) -> Response {
     let status = match start.state.as_str() {
         "reserved" => StatusCode::ACCEPTED,
         _ => StatusCode::OK,
     };
     (
         status,
-        Json(json!({ "state": start.state, "work": start.work, "detail": start.detail })),
+        Json(json!({ "state": start.state, "work": start.work, "detail": start.detail, "task": start.task_receipt })),
     )
         .into_response()
 }
@@ -598,7 +614,7 @@ pub(super) async fn work(
     let print = fingerprint(&body);
     if uuid::Uuid::parse_str(&body.idempotency_key).is_ok() {
         match state.devices.find_start(&device.id, &body.idempotency_key) {
-            Some(start) if start.fingerprint == print => return started_answer(&start),
+            Some(start) if start.fingerprint == print => return start_answer(&start),
             Some(_) => {
                 return refuse(
                     StatusCode::CONFLICT,
@@ -722,7 +738,7 @@ async fn dispatch(
         };
     let start = match reservation {
         super::Reservation::New(start) => start,
-        super::Reservation::Replay(start) => return started_answer(&start),
+        super::Reservation::Replay(start) => return start_answer(&start),
         super::Reservation::Conflict => {
             return refuse(
                 StatusCode::CONFLICT,
@@ -821,7 +837,7 @@ async fn run_and_record(
     result["state"] = json!(end);
     result["detail"] = json!(detail);
     super::routes::audit_entry(state, result).await;
-    started_answer(&super::Start {
+    start_answer(&super::Start {
         state: end.into(),
         detail,
         ..start

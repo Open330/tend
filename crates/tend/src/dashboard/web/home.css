@@ -329,6 +329,14 @@ dialog::backdrop { background: rgba(0, 0, 0, .3); }
 dialog form { display: grid; gap: 12px; }
 dialog h2 { margin: 0; font-size: var(--size-inspector-title); font-weight: 600; }
 dialog label { display: grid; gap: 4px; font-size: var(--size-meta); color: var(--text-secondary); }
+#start-dialog select { background: var(--input-background); border: 1px solid var(--input-border); border-radius: var(--control-radius); min-height: var(--button-height); padding: 0 6px; }
+.start-fields { display: grid; gap: 12px; }
+.start-fields .start-toggle { display: flex; align-items: center; gap: 8px; }
+#start-team, #start-share { width: auto; min-height: 0; margin: 0; }
+#start-advanced summary { cursor: pointer; }
+#start-advanced .start-fields { margin-top: 10px; }
+#start-placement { margin: 0; }
+#start-placement:empty { display: none; }
 dialog .error { margin: 0; color: var(--red); font-size: var(--size-meta); }
 dialog .error:empty { display: none; }
 

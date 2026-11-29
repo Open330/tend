@@ -51,6 +51,8 @@ pub mod server;
 pub mod sharing;
 #[cfg(feature = "dashboard")]
 mod task_finish;
+#[cfg(feature = "dashboard")]
+mod task_start;
 /// Durable operator annotations for work items. Public so read-only
 /// consumers (the CLI's `work list`/`work show`) can show the stage the
 /// dashboard records without a second copy of the schema.
@@ -60,6 +62,8 @@ pub use config::{DashboardConfig, DashboardConfigError, DashboardOverrides};
 pub use pane_scan::multi_host_pane_scan;
 #[cfg(feature = "dashboard")]
 pub use server::{router, serve, AppState, DashboardRuntimeConfig};
+#[cfg(feature = "dashboard")]
+pub use task_start::{TaskAgent, TaskAgents, TaskInput, TaskLauncher, TaskReceipt, TaskRunError};
 
 /// Read the durable Work records without constructing the HTTP dashboard.
 /// CLI surfaces use this together with [`crate::work::build_snapshot`] so the

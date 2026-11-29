@@ -35,6 +35,27 @@ struct TendWorkRecord: Decodable, Hashable, Identifiable, Sendable {
         let prompt: String?
         let external: String?
         let priority: Int?
+        /// Where a task started (Task contract `WorkPlan.checkout`); nil on
+        /// older Work and on a shape this app cannot read.
+        var checkout: TendTaskCheckout? = nil
+        /// A checkout was recorded in a shape this app cannot read: not the
+        /// same as none.
+        var checkoutUnreadable = false
+
+        private enum CodingKeys: String, CodingKey { case cwd, pipeline, prompt, external, priority, checkout }
+
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            cwd = try values.decodeIfPresent(String.self, forKey: .cwd)
+            pipeline = try values.decodeIfPresent(String.self, forKey: .pipeline)
+            prompt = try values.decodeIfPresent(String.self, forKey: .prompt)
+            external = try values.decodeIfPresent(String.self, forKey: .external)
+            priority = try values.decodeIfPresent(Int.self, forKey: .priority)
+            if values.contains(.checkout), (try? values.decodeNil(forKey: .checkout)) != true {
+                checkout = try? values.decode(TendTaskCheckout.self, forKey: .checkout)
+                checkoutUnreadable = checkout == nil
+            }
+        }
     }
 
     let identity: TendWorkIdentity
@@ -56,6 +77,30 @@ struct TendWorkRecord: Decodable, Hashable, Identifiable, Sendable {
         [metadata.goal, metadata.nextAction, plan?.prompt]
             .compactMap { $0?.split(whereSeparator: \.isNewline).first.map(String.init)?.trimmingCharacters(in: .whitespaces) }
             .first { !$0.isEmpty }
+    }
+}
+
+/// A task's checkout record (Task contract `WorkPlan.checkout`).
+struct TendTaskCheckout: Decodable, Hashable, Sendable {
+    /// `checkout` or `worktree`.
+    let mode: String?
+    /// The directory the agent runs in.
+    let path: String
+    let branch: String?
+    let baseCommit: String?
+    /// A commit of the whole tree at start: Changes are counted from it.
+    let startSnapshot: String?
+
+    enum CodingKeys: String, CodingKey {
+        case mode, path, branch
+        case baseCommit = "base_commit"
+        case startSnapshot = "start_snapshot"
+    }
+
+    /// Where the task page counts changes from, when the record says.
+    var start: TaskStart? {
+        guard let startSnapshot, TendRevisionSpec.isCommitSHA(startSnapshot), path.hasPrefix("/") else { return nil }
+        return TaskStart(snapshot: startSnapshot, path: path, branch: branch)
     }
 }
 

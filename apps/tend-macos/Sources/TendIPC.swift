@@ -1047,6 +1047,8 @@ struct TendIPCResponse: Decodable, Sendable {
     let decisionHistory: TendLenient<TendDecisionHistory>?
     /// `review_evidence_diff`'s answer (`review_evidence_diff_v1`).
     var reviewEvidenceDiff: TendLenient<TendReviewEvidence>? = nil
+    /// `work_record_show`'s Work record (`work_backlog_v1`).
+    var workRecord: TendLenient<TendWorkRecord>? = nil
     /// `decision_close_unanswerable`'s answer: what was closed and skipped.
     let decisionCloseUnanswerable: TendLenient<TendCloseOutcome>?
     /// `decision_seen`'s answer (`collaboration_fyi_v1`).
@@ -1073,6 +1075,7 @@ struct TendIPCResponse: Decodable, Sendable {
         case decisionQueue = "decision_queue"
         case decisionHistory = "decision_history"
         case reviewEvidenceDiff = "review_evidence_diff"
+        case workRecord = "work_record"
         case decisionCloseUnanswerable = "decision_close_unanswerable"
         case decisionSeen = "decision_seen"
         case workRecords = "work_records"
@@ -1628,6 +1631,22 @@ actor TendIPCClient {
             throw TendIPCError.server(String(localized: "tendd sent changes this app cannot read"))
         }
         return evidence
+    }
+
+    /// One Work's record and every review filed for it, decided or not
+    /// (`work_record_show`, `work_backlog_v1`): where a task started and
+    /// the results its agents reported. nil from a daemon without it.
+    /// `reviews` is nil when the reply has no review list (tendd could not
+    /// read its review store): not the same as none.
+    func workRecordShow(_ identity: TendWorkIdentity) async throws -> (record: TendWorkRecord?, reviews: [TendReviewItem]?)? {
+        guard capabilities.contains(tendWorkBacklogCapability) else { return nil }
+        let response = try await call([
+            "protocol": Self.protocolVersion,
+            "kind": "work_record_show",
+            "identity": ["workspace_id": identity.workspaceID, "work_id": identity.workID],
+            "newest": 50,
+        ], using: workTransport(for: "record-local"), timeout: 10)
+        return (response.workRecord?.value, response.reviewItems)
     }
 
     /// `work_backlog` at `stage`; callers check `work_backlog_v1` first.

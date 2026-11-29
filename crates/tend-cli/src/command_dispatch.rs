@@ -345,7 +345,7 @@ pub(super) async fn main() -> Result<()> {
             daemon::run(action, &client, &socket, config_path.as_deref()).await
         }
         Cmd::Onboard(onboard_args) => onboarding::run(onboard_args),
-        Cmd::Mcp => mcp::run(client, cfg).await,
+        Cmd::Mcp => mcp::run(client, cfg, config_path).await,
         Cmd::Logs(logs_args) => logs::run(logs_args).await,
         Cmd::Snapshot(snapshot_args) => reload::snapshot(&client, snapshot_args).await,
         Cmd::Restore(mut restore_args) => {

@@ -9,6 +9,7 @@ struct WorkDetailView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var tab: WorkDetailTab = .overview // WS-D
     @State private var revisionTarget: FleetRevisionTarget?
+    @State private var changesStart: TaskStart?
 
     private let columns = [
         GridItem(.adaptive(minimum: 250, maximum: 390), spacing: 12, alignment: .top),
@@ -24,7 +25,10 @@ struct WorkDetailView: View {
             WorkDetailTabBar(work: work, tab: $tab)
             switch tab {
             case .overview: overview
-            case .changes: ChangesWorkspaceView(work: work, model: model)
+            // The task page's View Changes opens from the task's start;
+            // the tab itself, from where it was last opened.
+            case .changes: ChangesWorkspaceView(work: work, model: model, taskStart: changesStart)
+                .id(changesStart?.snapshot ?? "")
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .tendShowChanges)) { note in
@@ -98,7 +102,10 @@ struct WorkDetailView: View {
                     model: model,
                     feed: model.homeBoard.decisionFeed,
                     openRevision: { revisionTarget = $0 },
-                    viewChanges: { tab = .changes }
+                    viewChanges: { start in
+                        changesStart = start
+                        tab = .changes
+                    }
                 )
 
                 VStack(alignment: .leading, spacing: 10) {
@@ -154,11 +161,12 @@ private struct WorkResultSection: View {
     let model: AppModel
     @ObservedObject var feed: FleetDecisionFeed
     let openRevision: (FleetRevisionTarget) -> Void
-    let viewChanges: () -> Void
+    let viewChanges: (TaskStart?) -> Void
 
     var body: some View {
         TaskResultSection(
             source: ChangesSource(work: work),
+            work: ChangesSource(work: work).isLocal ? work.identity : nil,
             activity: TaskResult.activity(work.participants),
             decisions: TaskResult.decisions(
                 in: feed.decisions(model),

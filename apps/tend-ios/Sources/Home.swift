@@ -13,6 +13,9 @@ struct HomeView: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var lane: Lane = .yourTurn
     @State private var startingWork = false
+    @State private var startedTaskID: String?
+    @State private var revealTaskUntil = Date.distantPast
+    @State private var selectedTask: BoardUnit?
 
     var body: some View {
         // The Mac's columns need room: below 900 pt (iPad portrait with the
@@ -34,18 +37,41 @@ struct HomeView: View {
             }
             ToolbarItem(placement: .topBarTrailing) {
                 if model.canStartWork {
-                Button {
-                    startingWork = true
-                } label: {
-                    Label(String(localized: "Start Work"), systemImage: "play.fill")
-                }
-                .accessibilityIdentifier("startWork")
+                    Button {
+                        startingWork = true
+                    } label: {
+                        Label(String(localized: "Start a task"), systemImage: "play.fill")
+                    }
+                    .accessibilityIdentifier("startWork")
                 }
             }
         }
         .environment(\.startWorkAction, { startingWork = true })
-        .sheet(isPresented: $startingWork) {
-            StartWorkView()
+        .sheet(isPresented: $startingWork, onDismiss: revealStartedTask) {
+            StartWorkView {
+                startedTaskID = $0.boardID
+                revealTaskUntil = Date().addingTimeInterval(30)
+            }
+        }
+        .navigationDestination(item: $selectedTask) { WorkDetailView(unit: $0) }
+        .onChange(of: model.visibleBoard) { _, _ in
+            if !startingWork { revealStartedTask() }
+        }
+    }
+
+    private func revealStartedTask() {
+        guard let id = startedTaskID, let board = model.visibleBoard else { return }
+        guard Date() < revealTaskUntil else { startedTaskID = nil; return }
+        for lane in Lane.board {
+            if let unit = board.items(lane).compactMap({ entry -> BoardUnit? in
+                if case .unit(let unit) = entry, unit.id == id { return unit }
+                return nil
+            }).first {
+                startedTaskID = nil
+                self.lane = lane
+                selectedTask = unit
+                return
+            }
         }
         // Accept just closed a task on this host: Create PR and Clean up.
         .sheet(item: Binding(get: { model.finishedTask }, set: { model.finishedTask = $0 })) { task in
