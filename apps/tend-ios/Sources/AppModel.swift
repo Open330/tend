@@ -312,6 +312,16 @@ final class AppModel {
     /// Per card: why its decision failed.
     private(set) var failures: [String: String] = [:]
     private(set) var busy: Set<String> = []
+    /// What each reported result changed, by `evidenceKey`: read once per
+    /// host and review, kept across redraws until sign-out.
+    private(set) var evidence: [String: EvidenceRead] = [:]
+
+    /// A result's changes, as far as they were read.
+    enum EvidenceRead: Equatable, Sendable {
+        case loading
+        case read(ReviewEvidence)
+        case failed(String)
+    }
 
     private var pairingTask: Task<Void, Never>?
     /// Which pairing attempt may still change state: a newer attempt, a
@@ -790,6 +800,7 @@ final class AppModel {
         historyLoaded = false
         problem = nil
         failures = [:]
+        evidence = [:]
         outcome = nil
         closeAllResult = nil
     }
@@ -1077,6 +1088,40 @@ final class AppModel {
             guard session == mine else { return }
             historyIsCurrent = false
             problem = handle(error, session: mine)
+        }
+    }
+
+    // MARK: A result's changes
+
+    /// Where a result's changes are kept: its host and review id; nil for
+    /// anything but a result.
+    static func evidenceKey(_ decision: PendingDecision) -> String? {
+        if case .result(let item) = decision.kind { return "\(decision.host)\n\(item.id)" }
+        return nil
+    }
+
+    /// Read what a result changed, once: a read in flight or done is not
+    /// repeated, a failed one only when asked to (`retry`).
+    func loadEvidence(_ decision: PendingDecision, retry: Bool = false) async {
+        guard let key = Self.evidenceKey(decision), case .result(let item) = decision.kind, let client else { return }
+        switch evidence[key] {
+        case .loading?, .read?: return
+        case .failed?: if !retry { return }
+        case nil: break
+        }
+        let mine = session
+        evidence[key] = .loading
+        do {
+            let read = try await client.reviewEvidence(id: item.id, host: decision.hostIsLocal ? nil : decision.host)
+            guard session == mine else { return }
+            evidence[key] = .read(read)
+        } catch is CancellationError {
+            // Left the screen: read it again when it comes back.
+            if session == mine, evidence[key] == .loading { evidence[key] = nil }
+        } catch {
+            let message = handle(error, session: mine)
+            guard session == mine else { return }
+            evidence[key] = .failed(message)
         }
     }
 
