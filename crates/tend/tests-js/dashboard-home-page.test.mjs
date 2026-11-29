@@ -494,7 +494,7 @@ test("one review id on two hosts: a link and a click open the named host's, and 
   const inspector = () => document.getElementById("inspector");
   assert.match(inspector().text, /result on mini/);
   assert.doesNotMatch(inspector().text, /result on mba/);
-  find(inspector(), (n) => n.tag === "button" && n.text.includes("Accept")).click();
+  find(inspector(), (n) => n.tag === "button" && n.text === "Accept result").click();
   await settle();
   assert.equal(posts.at(-1).path, "/api/decisions/reviews/rv_same");
   assert.equal(JSON.parse(posts.at(-1).init.body).host, "mini", "decided on the host the link named");
