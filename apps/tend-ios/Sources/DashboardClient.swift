@@ -248,6 +248,21 @@ enum PushRegistration: Equatable, Sendable {
     case on(PushBinding)
 }
 
+struct TaskLaunchOptions: Decodable, Sendable, Equatable {
+    struct Agent: Decodable, Sendable, Equatable, Identifiable {
+        let id: String
+        let label: String
+    }
+
+    let agents: [Agent]
+    let defaultAgent: String?
+
+    enum CodingKeys: String, CodingKey {
+        case agents
+        case defaultAgent = "default_agent"
+    }
+}
+
 /// What a host offers new work from the phone (`GET
 /// /api/device/work-options`): whether it is allowed, the pipelines (teams)
 /// and the project folders.
@@ -265,7 +280,8 @@ struct WorkOptions: Decodable, Sendable, Equatable {
             name = try values.decode(String.self, forKey: .name)
             description = (try? values.decodeIfPresent(String.self, forKey: .description)) ?? nil
             struct Any_: Decodable, Sendable {}
-            agents = ((try? values.decodeIfPresent([TendLenient<Any_>].self, forKey: .agents)) ?? nil)?.count ?? 0
+            agents = (try? values.decode(Int.self, forKey: .agents))
+                ?? (try? values.decode([TendLenient<Any_>].self, forKey: .agents).count) ?? 0
         }
 
         init(name: String, description: String? = nil, agents: Int = 1) {
@@ -278,17 +294,19 @@ struct WorkOptions: Decodable, Sendable, Equatable {
     let pipelines: [Pipeline]
     /// The folders new work may start in there: folders its agents use.
     let projects: [String]
+    let task: TaskLaunchOptions?
     /// Whether the dashboard allows starting work at all.
     let allowed: Bool
 
     enum CodingKeys: String, CodingKey {
-        case pipelines, projects
+        case pipelines, projects, task
         case allowed = "allow_work_start"
     }
 
-    init(pipelines: [Pipeline], projects: [String], allowed: Bool = true) {
+    init(pipelines: [Pipeline], projects: [String], allowed: Bool = true, task: TaskLaunchOptions? = nil) {
         self.pipelines = pipelines
         self.projects = projects
+        self.task = task
         self.allowed = allowed
     }
 
@@ -297,29 +315,90 @@ struct WorkOptions: Decodable, Sendable, Equatable {
         let listed = ((try? values.decodeIfPresent([TendLenient<Pipeline>].self, forKey: .pipelines)) ?? nil) ?? []
         pipelines = listed.compactMap(\.value)
         projects = ((try? values.decodeIfPresent([String].self, forKey: .projects)) ?? nil) ?? []
+        task = try values.decodeIfPresent(TaskLaunchOptions.self, forKey: .task)
         allowed = ((try? values.decodeIfPresent(Bool.self, forKey: .allowed)) ?? nil) ?? false
     }
 }
 
 /// `POST /api/device/work`, as the phone sends it: what to do, where and
 /// with which team. The dashboard mints the Work id.
-struct StartWorkRequest: Sendable, Equatable {
+struct StartWorkRequest: Sendable, Hashable {
     /// One per Start; a retry sends the same key.
     var idempotencyKey: String
     var host: String
     var project: String
-    var pipeline: String
+    var pipeline: String?
     var request: String
+    var agent: String? = nil
+    var worktree: Bool = false
+    var sharedCheckout: Bool = false
+    var expectHead: String? = nil
+    var previewReceipt: String? = nil
 
     var bodyJSON: [String: Any] {
-        ["idempotency_key": idempotencyKey, "host": host, "project": project, "pipeline": pipeline, "request": request]
+        if let taskJSON {
+            return ["idempotency_key": idempotencyKey, "task": taskJSON]
+        }
+        return ["idempotency_key": idempotencyKey, "host": host, "project": project, "pipeline": pipeline ?? "", "request": request]
+    }
+
+    var taskJSON: [String: Any]? {
+        guard let agent else { return nil }
+        var body: [String: Any] = [
+            "host": host, "project": project, "agent": agent, "request": request,
+            "worktree": worktree, "shared_checkout": sharedCheckout,
+        ]
+        if let expectHead { body["expect_head"] = expectHead }
+        if let previewReceipt { body["preview_receipt"] = previewReceipt }
+        return body
+    }
+}
+
+struct TaskPreview: Decodable, Sendable, Equatable {
+    struct Blocked: Decodable, Sendable, Equatable {
+        let message: String
+    }
+    let base: String?
+    let source: String?
+    let blocked: Blocked?
+    let recommendWorktree: Bool
+    let headCommit: String?
+    let previewReceipt: String?
+    let dirty: Bool
+    let busy: Bool
+    let busyTitles: [String]
+    let worktreeBlocked: String?
+
+    enum CodingKeys: String, CodingKey {
+        case base, source, blocked, dirty, busy
+        case busyTitles = "busy_titles"
+        case recommendWorktree = "recommend_worktree"
+        case headCommit = "head_commit"
+        case previewReceipt = "preview_receipt"
+        case worktreeBlocked = "worktree_blocked"
     }
 }
 
 struct StartedWork: Decodable, Sendable {
-    /// `started`, `failed`, `unknown` (it may have started; check the host).
+    struct Receipt: Decodable, Sendable {
+        let workspaceID: String
+        let needsYou: Bool
+
+        enum CodingKeys: String, CodingKey {
+            case workspaceID = "workspace_id"
+            case needsYou = "needs_you"
+        }
+    }
+
     let state: String
     let work: String?
+    let detail: String?
+    let task: Receipt?
+
+    var boardID: String? {
+        guard let task, let work else { return nil }
+        return "work:\(task.workspaceID)/\(work)"
+    }
 }
 
 /// One host's part of `GET /api/decisions`.
@@ -732,14 +811,25 @@ struct DashboardClient: Sendable {
 
     /// `POST /api/device/work`: start new work. 501 means the dashboard
     /// does not allow starting work.
-    func startWork(_ request: StartWorkRequest) async throws -> StartedWork {
-        let (status, data) = try await send("POST", "/api/device/work", body: request.bodyJSON, authorized: true)
+    func startWork(_ request: StartWorkRequest, retry: Bool = false) async throws -> StartedWork {
+        let path = request.agent == nil ? "/api/device/work" : "/api/device/task-start"
+        var body = request.bodyJSON
+        if retry, request.agent != nil { body["retry"] = true }
+        let (status, data) = try await send("POST", path, body: body, authorized: true)
         switch status {
         case 403: throw DashboardError.notAllowed
         case 501: throw DashboardError.workStartOff
         default: try check(status, data)
         }
         return try decode(StartedWork.self, data)
+    }
+
+    func taskPreview(_ request: StartWorkRequest) async throws -> TaskPreview {
+        guard let body = request.taskJSON else { throw DashboardError.notAllowed }
+        let (status, data) = try await send("POST", "/api/device/task-preview", body: body, authorized: true)
+        if status == 403 { throw DashboardError.notAllowed }
+        try check(status, data)
+        return try decode(TaskPreview.self, data)
     }
 
     private static func segment(_ id: String) -> String {

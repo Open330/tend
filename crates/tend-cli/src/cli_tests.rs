@@ -1174,7 +1174,12 @@ fn session_target_prefers_the_stable_id_over_the_name() {
     assert_eq!(session_target("", "webapp"), "webapp");
 }
 
-fn agent(session_id: &str, pane: Option<&str>, state: AgentState, prompt: &str) -> Agent {
+pub(crate) fn agent(
+    session_id: &str,
+    pane: Option<&str>,
+    state: AgentState,
+    prompt: &str,
+) -> Agent {
     Agent {
         ask_origin: None,
         tmux_socket: None,
@@ -1216,7 +1221,7 @@ fn agent(session_id: &str, pane: Option<&str>, state: AgentState, prompt: &str) 
     }
 }
 
-fn pane(id: &str, session: &str) -> tend::tmux::PaneInfo {
+pub(crate) fn pane(id: &str, session: &str) -> tend::tmux::PaneInfo {
     tend::tmux::PaneInfo {
         session_group: None,
         agent_program: None,
@@ -1899,6 +1904,7 @@ fn status_json_cli_flag_parses_and_conflicts_with_theme() {
         Cmd::Status {
             json: true,
             theme: None,
+            all: false,
             flat: false,
             verbose: false,
         }
@@ -1912,6 +1918,14 @@ fn status_json_cli_flag_parses_and_conflicts_with_theme() {
         Cmd::Status { flat: true, .. }
     ));
     assert!(Args::try_parse_from(["tend", "status", "--json", "--flat"]).is_err());
+    assert!(matches!(
+        Args::try_parse_from(["tend", "status", "--all"])
+            .unwrap()
+            .cmd
+            .expect("explicit subcommand"),
+        Cmd::Status { all: true, .. }
+    ));
+    assert!(Args::try_parse_from(["tend", "status", "--json", "--all"]).is_err());
 }
 
 #[test]

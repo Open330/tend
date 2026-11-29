@@ -177,6 +177,53 @@ pub(super) fn tree_pane_relevant(
     query_match && attention_match
 }
 
+/// Agents idle for over a day fold into the footer's `Earlier (N)`, as
+/// `tend status` and Home's Earlier row do. A node folds when it has an
+/// agent and every agent in it is Earlier; a shell-only node never folds.
+fn all_earlier<'a>(agents: impl Iterator<Item = &'a Agent>, now: OffsetDateTime) -> bool {
+    let mut any = false;
+    for agent in agents {
+        if !crate::status_triage::is_earlier(agent, now) {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
+pub(super) fn pane_is_earlier(pane: &PaneNode, now: OffsetDateTime) -> bool {
+    all_earlier(pane.agent.iter(), now)
+}
+
+pub(super) fn window_is_earlier(window: &WindowNode, now: OffsetDateTime) -> bool {
+    all_earlier(
+        window.panes.iter().filter_map(|pane| pane.agent.as_ref()),
+        now,
+    )
+}
+
+pub(super) fn session_is_earlier(session: &SessionNode, now: OffsetDateTime) -> bool {
+    all_earlier(
+        session
+            .windows
+            .iter()
+            .flat_map(|window| &window.panes)
+            .filter_map(|pane| pane.agent.as_ref()),
+        now,
+    )
+}
+
+/// How many agents in the topology are Earlier.
+pub(super) fn earlier_agents(snapshot: &TopologySnapshot, now: OffsetDateTime) -> usize {
+    snapshot
+        .sessions
+        .iter()
+        .flat_map(|session| &session.windows)
+        .flat_map(|window| &window.panes)
+        .filter(|pane| pane_is_earlier(pane, now))
+        .count()
+}
+
 pub(super) fn tree_window_relevant(
     window: &WindowNode,
     session: &SessionNode,

@@ -2297,6 +2297,19 @@ function render() {
   delete $("operator-notice").dataset.signature;
   const board = currentBoard();
   state.board = board;
+  if (state.pendingTask?.until <= Date.now()) state.pendingTask = null;
+  if (state.pendingTask) {
+    const unit = findIn(board, state.pendingTask.id);
+    if (unit) {
+      state.pendingTask = null;
+      state.selected = selectionKey(unit);
+      state.lane = unit.lane;
+      $("board").dataset.lane = unit.lane;
+      for (const tab of document.querySelectorAll("#segments button")) {
+        tab.setAttribute("aria-selected", String(tab.dataset.lane === unit.lane));
+      }
+    }
+  }
   renderHeader(board);
   renderStatus(board);
   const lanes = $("lanes");
@@ -2759,6 +2772,7 @@ function dropPrivate() {
   state.filter = { host: "", project: "" };
   state.data = { decisions: null, history: null, fleet: null, access: null, server: null };
   state.board = null;
+  state.pendingTask = null;
   $("lanes").replaceChildren();
   $("inspector").replaceChildren();
   $("inspector").hidden = true;
@@ -2775,6 +2789,10 @@ function dropPrivate() {
   $("empty-start-work").hidden = true;
   $("start-work-id").value = "";
   $("start-body").value = "";
+  $("start-project").replaceChildren();
+  $("start-agent").replaceChildren();
+  $("start-placement").textContent = "";
+  $("start-error").textContent = "";
   $("start-dialog").close?.();
   $("rail-explore").hidden = true;
   $("rail-settings").hidden = true;
@@ -2927,35 +2945,262 @@ function currentBoard({ filtered = true } = {}) {
   return buildBoard({ ...state.data, now, filter });
 }
 
-// ---- Start Work ----------------------------------------------------------
+// ---- Start a task -------------------------------------------------------
 
 function wireStartWork() {
   const dialog = $("start-dialog");
   $("empty-start-work").addEventListener("click", () => $("start-work").click());
-  $("start-work").addEventListener("click", () => {
+  const project = $("start-project");
+  const agent = $("start-agent");
+  const checkout = $("start-checkout");
+  const team = $("start-team");
+  const shared = $("start-share");
+  const workId = $("start-work-id");
+  const prompt = $("start-body");
+  const submit = $("start-submit");
+  const placement = $("start-placement");
+  const errorLine = $("start-error");
+  let opened = 0;
+  let options;
+  let pending = false;
+  let retry;
+  let previewTimer;
+  let previewRevision = 0;
+  let previewStarted = false;
+  let checkoutInfo;
+  let restorePreference;
+  let choiceKey;
+  let savedTask;
+
+  function openTask(started) {
+    if (!started?.task?.workspace_id || !started.work || !canWrite()) return;
+    state.pendingTask = {
+      id: `work:${started.task.workspace_id}/${started.work}`,
+      until: Date.now() + 30000,
+    };
+    state.filter = { host: "", project: "" };
+  }
+
+  function storageKey(source) {
+    return `tend.task.checkoutMode.${options?.host}.${source || project.value}`;
+  }
+
+  function readPreference(key) {
+    try { return localStorage.getItem(key) === "worktree" ? "worktree" : "checkout"; }
+    catch { return "checkout"; }
+  }
+
+  function quickRequest() {
+    return {
+      project: project.value, agent: agent.value, request: prompt.value.trim(),
+      worktree: checkout.value === "worktree", shared_checkout: shared.checked,
+      expect_head: checkoutInfo?.head_commit, preview_receipt: checkoutInfo?.preview_receipt,
+    };
+  }
+
+  function update() {
+    $("start-quick").hidden = team.checked;
+    $("start-team-id").hidden = !team.checked;
+    workId.required = team.checked;
+    prompt.required = !team.checked;
+    const shareRequired = !team.checked && checkout.value === "checkout" && checkoutInfo?.busy;
+    $("start-share-checkout").hidden = !shareRequired;
+    const quickReady = project.value && agent.value && prompt.value.trim() && checkoutInfo && !checkoutInfo.blocked
+      && !(checkout.value === "worktree" && checkoutInfo.worktree_blocked) && (!shareRequired || shared.checked);
+    submit.textContent = !team.checked && retry?.saved && retry.fingerprint === JSON.stringify(quickRequest())
+      ? S.retryTask : S.start;
+    submit.disabled = !canWrite() || !state.data.access?.capabilities?.work_start || pending
+      || (team.checked ? !workId.value.trim() : !quickReady);
+  }
+
+  function fillSelect(select, entries) {
+    select.replaceChildren(...entries.map(([value, label]) => {
+      const item = el("option", null, label);
+      item.value = value;
+      return item;
+    }));
+  }
+
+  function preview(debounce = false) {
+    const ticket = ++previewRevision;
+    clearTimeout(previewTimer);
+    checkoutInfo = null;
+    shared.checked = false;
+    update();
+    if (!project.value || !agent.value || !prompt.value.trim() || team.checked) return;
+    placement.textContent = "";
+    const load = async () => {
+      try {
+        const info = await write("/api/work-control/task-preview", {
+          project: project.value, agent: agent.value, request: prompt.value.trim(), worktree: checkout.value === "worktree",
+        });
+        if (ticket !== previewRevision || !dialog.open) return;
+        checkoutInfo = info;
+        choiceKey = storageKey(info.source);
+        if (restorePreference) {
+          restorePreference = false;
+          checkout.value = readPreference(choiceKey);
+        }
+        if (info.blocked) placement.textContent = info.blocked.message || S.startBlocked;
+        else if (checkout.value === "worktree" && info.worktree_blocked) placement.textContent = S.startUnavailableWorktree;
+        else if (checkout.value === "worktree" && info.dirty) placement.textContent = S.startDirtyWorktree;
+        else if (info.recommend_worktree) placement.textContent = S.startBusy(info.base);
+        if (info.busy_titles?.length && info.busy) {
+          placement.textContent = [placement.textContent, S.startBusyTasks(info.busy_titles.join(", "))].filter(Boolean).join(" ");
+        }
+        update();
+      } catch (error) {
+        if (ticket !== previewRevision || !dialog.open) return;
+        if (error.auth) return lostAccess(error);
+        placement.textContent = error.message;
+      }
+    };
+    // Start checking as soon as there's a prompt. Buffer subsequent
+    // keystrokes so a pause while typing does not hold up the first check.
+    if (debounce && previewStarted) previewTimer = setTimeout(load, 150);
+    else void load();
+    previewStarted = true;
+  }
+
+  $("start-work").addEventListener("click", async () => {
+    const generation = ++opened;
     const allowed = Boolean(state.data.access?.capabilities?.work_start);
-    $("start-error").textContent = allowed ? "" : S.startNotAllowed;
-    $("start-submit").disabled = !allowed;
+    savedTask = null;
+    $("start-open-task").hidden = true;
+    options = null;
+    checkoutInfo = null;
+    previewStarted = false;
+    restorePreference = true;
+    shared.checked = false;
+    team.checked = false;
+    $("start-advanced").open = false;
+    fillSelect(project, []);
+    fillSelect(agent, []);
+    checkout.value = "checkout";
+    placement.textContent = allowed ? S.startLoading : "";
+    errorLine.textContent = allowed ? "" : S.startNotAllowed;
+    update();
     dialog.showModal?.();
+    if (!allowed) return;
+    try {
+      const result = await read("/api/work-control/task-options");
+      if (generation !== opened || !dialog.open || !canWrite()) return;
+      options = result;
+      fillSelect(project, options.projects.map((path) => [path, path]));
+      const agents = options.agents.map((item) => [item.id, item.label]);
+      if (!options.default_agent && agents.length > 1) agents.unshift(["", S.startChooseAgent]);
+      fillSelect(agent, agents);
+      if (options.default_agent) agent.value = options.default_agent;
+      checkout.value = readPreference(storageKey());
+      placement.textContent = !options.projects.length ? S.startNoProjects : !agents.length ? S.startNoAgents : "";
+      update();
+      preview();
+    } catch (error) {
+      if (generation !== opened || !dialog.open) return;
+      if (error.auth) return lostAccess(error);
+      placement.textContent = error.message;
+    }
+  });
+  dialog.addEventListener("close", () => {
+    opened++;
+    previewRevision++;
+    clearTimeout(previewTimer);
+    if (!canWrite()) {
+      options = null;
+      checkoutInfo = null;
+      retry = null;
+      savedTask = null;
+    }
+  });
+  $("start-open-task").addEventListener("click", () => {
+    openTask(savedTask);
+    dialog.close?.();
+    refresh();
   });
   $("start-cancel").addEventListener("click", () => dialog.close?.());
+  workId.addEventListener("input", update);
+  shared.addEventListener("change", update);
+  for (const element of [team, checkout, project, agent, prompt]) {
+    element.addEventListener(element === prompt ? "input" : "change", () => {
+      if (element === project) {
+        restorePreference = true;
+        checkout.value = readPreference(storageKey());
+      }
+      if (element === checkout) restorePreference = false;
+      preview(element === prompt);
+    });
+  }
   $("start-form").addEventListener("submit", async (event) => {
     event.preventDefault();
-    const work = $("start-work-id").value.trim();
-    const body = $("start-body").value;
-    if (!work) return;
-    $("start-submit").disabled = true;
+    update();
+    if (submit.disabled) return;
+    pending = true;
+    update();
+    const generation = opened;
+    const body = prompt.value.trim();
+    const useTeam = team.checked;
+    errorLine.textContent = "";
     try {
-      await write("/api/work-control/up", body.trim() ? { work, body } : { work });
-      dialog.close?.();
-      $("start-work-id").value = "";
-      $("start-body").value = "";
+      if (useTeam) {
+        const work = workId.value.trim();
+        await write("/api/work-control/up", body ? { work, body } : { work });
+      } else {
+        const request = quickRequest();
+        const chosenPreference = choiceKey;
+        const fingerprint = JSON.stringify(request);
+        if (retry?.fingerprint !== fingerprint) {
+          // getRandomValues is also available on HTTP dashboards.
+          const bytes = crypto.getRandomValues(new Uint8Array(16));
+          bytes[6] = (bytes[6] & 0x0f) | 0x40;
+          bytes[8] = (bytes[8] & 0x3f) | 0x80;
+          const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+          retry = { fingerprint, key: `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}` };
+        }
+        const started = await write("/api/work-control/task-start", {
+          task: request, idempotency_key: retry.key, retry: retry.saved === true,
+        });
+        if (started.state !== "started") {
+          const refused = started.state === "failed" || started.state === "refused";
+          if (started.state === "launch_failed") retry.saved = true;
+          if (generation === opened) {
+            if (started.state === "launch_failed") {
+              errorLine.textContent = started.detail || S.startFailed;
+            } else if (refused) {
+              errorLine.textContent = started.detail || S.startFailed;
+              preview();
+            } else {
+              errorLine.textContent = started.detail
+                ? `${S.startUncertain} ${started.detail}` : S.startUncertain;
+            }
+            savedTask = started.task ? started : null;
+            $("start-open-task").hidden = !savedTask;
+          }
+          if (refused) retry = null;
+          setTimeout(refresh, 600);
+          return;
+        }
+        if (chosenPreference) {
+          try { localStorage.setItem(chosenPreference, request.worktree ? "worktree" : "checkout"); }
+          catch { /* Preference storage is optional in private browsers. */ }
+        }
+        openTask(started);
+        retry = null;
+      }
+      if (generation === opened) {
+        workId.value = "";
+        prompt.value = "";
+        dialog.close?.();
+      }
       setTimeout(refresh, 600);
     } catch (error) {
       if (error.auth && error.status === 401) return lostAccess(error);
-      $("start-error").textContent = error.status === 501 ? S.startNotAllowed : error.message;
+      if (generation === opened) {
+        errorLine.textContent = error.status === 501 ? S.startNotAllowed : error.message;
+        if (!useTeam && error.status === 412) preview();
+      }
     } finally {
-      $("start-submit").disabled = false;
+      pending = false;
+      update();
     }
   });
 }

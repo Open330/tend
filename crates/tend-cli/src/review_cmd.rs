@@ -578,14 +578,14 @@ pub(crate) async fn queue_supported(client: &Client) -> bool {
         })
 }
 
-fn first_line(text: &str) -> &str {
+pub(crate) fn first_line(text: &str) -> &str {
     text.lines()
         .find(|line| !line.trim().is_empty())
         .unwrap_or("")
         .trim()
 }
 
-fn asker(entry: &HumanRequestEntry) -> String {
+pub(crate) fn asker(entry: &HumanRequestEntry) -> String {
     let who = entry
         .from_alias
         .as_ref()

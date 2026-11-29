@@ -10,7 +10,8 @@ const APPLICATION_ID: i64 = 0x4D58_4456;
 /// store is migrated in place on open, every device keeping `decide`.
 /// `device_push` (push registrations) is an extra table at version 2, with
 /// no foreign key or trigger: an older tendd opens the store, ignores it,
-/// and can still delete a device (its row is then an orphan, deleted here).
+/// and can still delete a device. Task receipts use the same additive
+/// scheme, so an older daemon still opens the device store.
 const SCHEMA_VERSION: i64 = 2;
 
 pub(super) struct Storage {
@@ -69,6 +70,8 @@ impl Storage {
                  key TEXT NOT NULL, fingerprint BLOB NOT NULL, work TEXT NOT NULL, \
                  state TEXT NOT NULL, detail TEXT, created_at INTEGER NOT NULL, \
                  updated_at INTEGER NOT NULL, PRIMARY KEY (device_id, key)); \
+                 CREATE TABLE IF NOT EXISTS task_start_receipts (device_id TEXT NOT NULL, \
+                 key TEXT NOT NULL, receipt TEXT NOT NULL, PRIMARY KEY (device_id, key)); \
                  CREATE TABLE IF NOT EXISTS device_push (device_id TEXT PRIMARY KEY, \
                  token TEXT NOT NULL UNIQUE, environment TEXT NOT NULL, \
                  content INTEGER NOT NULL, channel TEXT NOT NULL, ref_key BLOB NOT NULL, \
@@ -199,7 +202,7 @@ impl Storage {
         let mut connection = self.connection()?;
         let tx = connection.transaction().map_err(io::Error::other)?;
         tx.execute_batch(
-            "DELETE FROM device_starts; DELETE FROM device_push; DELETE FROM devices;",
+            "DELETE FROM task_start_receipts; DELETE FROM device_starts; DELETE FROM device_push; DELETE FROM devices;",
         )
         .map_err(io::Error::other)?;
         tx.commit().map_err(io::Error::other)
@@ -210,6 +213,8 @@ impl Storage {
     pub(super) fn remove(&self, id: &str) -> io::Result<()> {
         let mut connection = self.connection()?;
         let tx = connection.transaction().map_err(io::Error::other)?;
+        tx.execute("DELETE FROM task_start_receipts WHERE device_id = ?1", [id])
+            .map_err(io::Error::other)?;
         tx.execute("DELETE FROM device_starts WHERE device_id = ?1", [id])
             .map_err(io::Error::other)?;
         tx.execute("DELETE FROM device_push WHERE device_id = ?1", [id])
@@ -302,8 +307,8 @@ impl Storage {
         let connection = self.connection()?;
         let mut statement = connection
             .prepare(
-                "SELECT device_id, key, fingerprint, work, state, detail, created_at, updated_at \
-                 FROM device_starts",
+                "SELECT s.device_id, s.key, s.fingerprint, s.work, s.state, s.detail, s.created_at, s.updated_at, r.receipt \
+                 FROM device_starts AS s LEFT JOIN task_start_receipts AS r USING (device_id, key)",
             )
             .map_err(io::Error::other)?;
         let rows = statement
@@ -317,6 +322,18 @@ impl Storage {
                     detail: row.get(5)?,
                     created_at: row.get(6)?,
                     updated_at: row.get(7)?,
+                    task_receipt: row
+                        .get::<_, Option<String>>(8)?
+                        .as_deref()
+                        .map(serde_json::from_str)
+                        .transpose()
+                        .map_err(|err| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                8,
+                                rusqlite::types::Type::Text,
+                                Box::new(err),
+                            )
+                        })?,
                 })
             })
             .map_err(io::Error::other)?;
@@ -327,7 +344,8 @@ impl Storage {
     pub(super) fn reserve(&self, start: &super::Start) -> io::Result<()> {
         self.connection()?
             .execute(
-                "INSERT INTO device_starts VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO device_starts (device_id, key, fingerprint, work, state, detail, created_at, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     start.device,
                     start.key,
@@ -349,29 +367,51 @@ impl Storage {
         key: &str,
         state: &str,
         detail: Option<&str>,
+        task_receipt: Option<&super::super::TaskReceipt>,
         at: i64,
     ) -> io::Result<()> {
-        self.connection()?
+        let receipt = task_receipt
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(io::Error::other)?;
+        let mut connection = self.connection()?;
+        let tx = connection.transaction().map_err(io::Error::other)?;
+        let changed = tx
             .execute(
-                "UPDATE device_starts SET state = ?3, detail = ?4, updated_at = ?5 \
-                 WHERE device_id = ?1 AND key = ?2",
+                "UPDATE device_starts SET state = ?3, detail = ?4, updated_at = ?5
+             WHERE device_id = ?1 AND key = ?2",
                 params![device, key, state, detail, at],
             )
-            .map(drop)
-            .map_err(io::Error::other)
+            .map_err(io::Error::other)?;
+        if let Some(receipt) = receipt.filter(|_| changed == 1) {
+            tx.execute(
+                "INSERT OR REPLACE INTO task_start_receipts VALUES (?1, ?2, ?3)",
+                params![device, key, receipt],
+            )
+            .map_err(io::Error::other)?;
+        }
+        tx.commit().map_err(io::Error::other)
     }
 
     /// Drop starts that settled before `settled`. A reserved or unknown
     /// start is never dropped (only with its device).
     pub(super) fn prune_starts(&self, settled: i64) -> io::Result<()> {
-        self.connection()?
-            .execute(
-                "DELETE FROM device_starts WHERE state IN ('started', 'failed', 'refused') \
-                 AND created_at < ?1",
-                [settled],
-            )
-            .map(drop)
-            .map_err(io::Error::other)
+        let mut connection = self.connection()?;
+        let tx = connection.transaction().map_err(io::Error::other)?;
+        tx.execute(
+            "DELETE FROM device_starts WHERE state IN ('started', 'failed', 'refused', 'launch_failed')
+             AND updated_at < ?1",
+            [settled],
+        ).map_err(io::Error::other)?;
+        tx.execute(
+            "DELETE FROM task_start_receipts AS receipt WHERE NOT EXISTS (
+                SELECT 1 FROM device_starts AS start
+                WHERE start.device_id = receipt.device_id AND start.key = receipt.key
+            )",
+            [],
+        )
+        .map_err(io::Error::other)?;
+        tx.commit().map_err(io::Error::other)
     }
 }
 

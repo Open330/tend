@@ -9,7 +9,7 @@ j/k move  ·  / filter  ·  : commands  ·  ? help
 │                                                                                                  │
 │                                   Start your first coding agent                                  │
 │                          Enter / n: start an agent in the current folder                         │
-│                  Already running one? r: refresh · tend doctor: check detection                  │
+│             Already running one? r: refresh · tend doctor --observe: check detection             │
 │                                                                                                  │
 │                                                                                                  │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘

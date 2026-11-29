@@ -101,7 +101,12 @@ const RECONCILE_POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// left that agent without tend tools for the rest of its life. Each tool
 /// call opens its own daemon connection, so calls fail with the daemon's
 /// error while it is down and work again when it is back.
-pub async fn run(client: Client, config: tend::config::Config) -> Result<()> {
+pub async fn run(
+    client: Client,
+    config: tend::config::Config,
+    config_path: Option<std::path::PathBuf>,
+) -> Result<()> {
+    let _ = CONFIG_PATH.set(config_path);
     if let Err(e) = client.hello(PROBE_TIMEOUT).await {
         eprintln!(
             "tend mcp: daemon is not reachable ({e}); serving anyway. Tools report the \
@@ -125,6 +130,51 @@ pub async fn run(client: Client, config: tend::config::Config) -> Result<()> {
         UpgradeWatch::for_this_process(),
     )
     .await
+}
+
+/// The config file this server was started with, read again for what must
+/// not outlive a `tend config set` (the account policy).
+static CONFIG_PATH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+
+/// `config` with its account policy — `[agent.<program>].account`,
+/// `[[accounts.*]]`, `[swap].aas`, `[modules].accounts` — as the config
+/// file says it now. The server lives as long as its agent session, and its
+/// startup copy would keep a pin the owner has since lifted (`tend config
+/// set agent.claude.account auto`), refusing every launch on an account no
+/// longer asked for. Everything else stays as read at start. An unreadable
+/// file keeps the startup copy.
+fn with_live_accounts(config: &tend::config::Config) -> tend::config::Config {
+    with_accounts_from(config, CONFIG_PATH.get().and_then(Option::as_deref))
+}
+
+fn with_accounts_from(
+    config: &tend::config::Config,
+    path: Option<&std::path::Path>,
+) -> tend::config::Config {
+    let mut live = config.clone();
+    let Some(path) = path else {
+        return live;
+    };
+    let now = match tend::config::Config::load_or_default(Some(path)) {
+        Ok(now) => now,
+        Err(e) => {
+            tracing::warn!(
+                "tend mcp: {} unreadable ({e:#}); account routing uses the copy read at start",
+                path.display()
+            );
+            return live;
+        }
+    };
+    for agent in live.agent.values_mut() {
+        agent.account = None;
+    }
+    for (program, agent) in now.agent {
+        live.agent.entry(program).or_default().account = agent.account;
+    }
+    live.accounts = now.accounts;
+    live.swap.aas = now.swap.aas;
+    live.modules.accounts = now.modules.accounts;
+    live
 }
 
 /// How often an idle server checks whether its binary was upgraded.
@@ -1499,7 +1549,7 @@ async fn call_tool_inner(
                 task: args.get("task").and_then(Value::as_str).map(str::to_string),
                 generation: None,
                 direction,
-                account: config.account_route(agent.label()),
+                account: with_live_accounts(config).account_route(agent.label()),
             };
             let is_rmux = endpoint
                 .as_ref()
@@ -3784,7 +3834,8 @@ async fn start_work(client: &Client, args: &Value, config: &tend::config::Config
             return error_result(&format!("{error:#}"));
         }
     }
-    let resolved = match crate::work_up::resolve(&up, config, Some(client)).await {
+    let config = with_live_accounts(config);
+    let resolved = match crate::work_up::resolve(&up, &config, Some(client)).await {
         Ok(resolved) => resolved,
         Err(error) => return error_result(&format!("{error:#}")),
     };
@@ -4456,7 +4507,7 @@ async fn spawn_peer(
             config.mcp.guide.direction.as_str(),
         ))
         .expect("MCP guide direction has the same closed value set"),
-        account: config.account_route(program.label()),
+        account: with_live_accounts(config).account_route(program.label()),
     };
     // Arm the daemon transition subscription before creating the pane. A
     // Started hook can register very quickly; subscribing first ensures the
@@ -6208,6 +6259,48 @@ mod tests {
     }
 
     use super::*;
+
+    /// A pin lifted with `tend config set` after this server started is
+    /// lifted for its next launch: the 2026-11-30 refusals on a capped
+    /// `t-tei@claude` the config no longer named.
+    #[test]
+    fn a_launch_reads_the_account_policy_from_the_file_as_it_is_now() {
+        let startup: tend::config::Config = toml::from_str(
+            "[agent.claude]\naccount = \"t-tei@claude\"\noptions = [\"--model\", \"opus\"]\n",
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[agent.claude]\naccount = \"auto\"\n").unwrap();
+        let live = with_accounts_from(&startup, Some(&path));
+        assert_eq!(
+            live.account_route("claude").unwrap().choice,
+            tend::swap_api::SpawnAccount::Auto
+        );
+        // Only the account policy is read again.
+        assert_eq!(
+            live.agent["claude"].options,
+            startup.agent["claude"].options
+        );
+
+        // Unset since: no routing at all.
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(
+            with_accounts_from(&startup, Some(&path)).account_route("claude"),
+            None
+        );
+
+        // Unreadable, or no file to read: the copy from start.
+        std::fs::write(&path, "[agent.claude\n").unwrap();
+        assert_eq!(
+            with_accounts_from(&startup, Some(&path)).account_route("claude"),
+            startup.account_route("claude")
+        );
+        assert_eq!(
+            with_accounts_from(&startup, None).account_route("claude"),
+            startup.account_route("claude")
+        );
+    }
 
     // --- tend_swap_account -------------------------------------------------
 

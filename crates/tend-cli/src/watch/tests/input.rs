@@ -545,7 +545,7 @@ fn help_overlay_lists_every_binding() {
     assert!(body.contains("gg/G · Home/End first / last selectable row"));
     assert!(body.contains("↑/↓ · j/k       move siblings in focus mode; visible nodes otherwise"));
     assert!(body.contains(":              command palette"));
-    assert!(body.contains("Alt-A          attention-only filter"));
+    assert!(body.contains("Alt-A · E      attention-only filter · show/fold Earlier"));
     assert!(body.contains("Alt-S/L/D/T    sibling name / latest / duration / state"));
     assert!(body.contains("Alt-I / Alt-E  inspector / persistent event inbox"));
     assert!(body.contains("m / M / Alt-M  message / mailbox / move pane or window; Space marks"));
