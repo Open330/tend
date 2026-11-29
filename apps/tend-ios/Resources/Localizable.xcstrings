@@ -189,16 +189,6 @@
         }
       }
     },
-    "%lld idle over a week": {
-      "localizations": {
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "일주일 넘게 쉬는 항목 %lld개"
-          }
-        }
-      }
-    },
     "%lld more files not listed": {
       "localizations": {
         "en": {
@@ -273,16 +263,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "%1$lld개가 기다림, 더 있을 수 있음: %2$@"
-          }
-        }
-      }
-    },
-    "%lld older": {
-      "localizations": {
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "이전 항목 %lld개"
           }
         }
       }
@@ -1421,16 +1401,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "빈 세션 숨기기"
-          }
-        }
-      }
-    },
-    "Hide idle over a week": {
-      "localizations": {
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "일주일 넘게 쉬는 항목 숨기기"
           }
         }
       }
