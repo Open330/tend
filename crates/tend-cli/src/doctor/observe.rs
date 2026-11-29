@@ -64,6 +64,15 @@ fn provider_hooks() -> Vec<ProviderHook> {
             ),
         });
     }
+    if which::which("opencode").is_ok()
+        || crate::init::files::opencode::config_dir().is_some_and(|dir| dir.exists())
+    {
+        hooks.push(ProviderHook {
+            kind: AgentKind::Opencode,
+            label: "opencode",
+            hook: opencode_plugins(),
+        });
+    }
     if which::which("copilot").is_ok() {
         hooks.push(ProviderHook {
             kind: AgentKind::Copilot,
@@ -72,6 +81,34 @@ fn provider_hooks() -> Vec<ProviderHook> {
         });
     }
     hooks
+}
+
+/// opencode reports through tend's plugins: `plugins/tend.ts` (1.x) and
+/// `plugins/tend/tui.ts` (2.x). Either one installed is enough.
+fn opencode_plugins() -> CheckResult {
+    use crate::init::files::opencode;
+    let paths: Vec<std::path::PathBuf> = [opencode::default_path(), opencode::tui_path()]
+        .into_iter()
+        .flatten()
+        .collect();
+    let installed: Vec<String> = paths
+        .iter()
+        .filter(|path| {
+            std::fs::read_to_string(path).is_ok_and(|text| opencode::plugin_configured(&text))
+        })
+        .map(|path| path.display().to_string())
+        .collect();
+    if installed.is_empty() {
+        CheckResult::Fail(format!(
+            "no tend plugin in {} — run `tend init --component opencode-hooks`",
+            opencode::config_dir().map_or_else(
+                || "opencode's plugins directory".to_string(),
+                |dir| dir.join("plugins").display().to_string()
+            )
+        ))
+    } else {
+        CheckResult::Ok(format!("plugin installed in {}", installed.join(", ")))
+    }
 }
 
 /// What Tend knows about one pane.
@@ -118,6 +155,7 @@ fn no_event_why(kind: AgentKind, hooks: &[ProviderHook], codex_trust_warn: bool)
             AgentKind::Codex => "codex-hooks",
             AgentKind::Antigravity => "agy-hooks",
             AgentKind::Copilot => "copilot-hooks",
+            AgentKind::Opencode => "opencode-hooks",
             _ => "",
         };
         return format!(
@@ -196,12 +234,67 @@ fn record_for<'a>(pane: &PaneInfo, panes: &[PaneInfo], agents: &'a [Agent]) -> R
     }
 }
 
+/// A provider Tend tells apart by process: a mismatch between two of
+/// these is a different agent, not a guess.
+fn provider_kind(kind: AgentKind) -> bool {
+    matches!(
+        kind,
+        AgentKind::ClaudeCode
+            | AgentKind::Codex
+            | AgentKind::Opencode
+            | AgentKind::Antigravity
+            | AgentKind::Copilot
+    )
+}
+
 /// A shell in the foreground: whatever agent was here has exited.
 fn is_shell(command: &str) -> bool {
     let name = tend::discovery::command_name(command).trim_start_matches('-');
     matches!(
         name,
         "zsh" | "bash" | "sh" | "fish" | "dash" | "ksh" | "tcsh" | "csh" | "nu" | "pwsh"
+    )
+}
+
+/// Why the pane's live record is no longer its agent, and which agent the
+/// row then names; `None` when the record still fits the pane's process.
+fn stale_record(
+    agent: &Agent,
+    pane: &PaneInfo,
+    running: Option<AgentKind>,
+    hooks: &[ProviderHook],
+    codex_trust_warn: bool,
+) -> Option<(AgentKind, String)> {
+    // The pane's process runs a different provider than the record names:
+    // another agent started in this pane, and the record is the old one's.
+    if let Some(now_running) = running
+        .filter(|kind| *kind != agent.kind && provider_kind(*kind) && provider_kind(agent.kind))
+    {
+        return Some((
+            now_running,
+            format!(
+                "stale record: tendd lists {} here, but the pane now runs {}, which tendd has \
+                 no record of; {}",
+                kind_label(agent.kind),
+                kind_label(now_running),
+                no_event_why(now_running, hooks, codex_trust_warn)
+            ),
+        ));
+    }
+    // The record says an agent is here; the pane's own process says a shell
+    // is. The agent exited and the record has not caught up.
+    (running.is_none() && agent.kind != AgentKind::Task && is_shell(&pane.current_command)).then(
+        || {
+            (
+                agent.kind,
+                format!(
+                    "stale record: tendd lists {} here, but the pane now runs `{}`; the agent \
+                     has likely exited",
+                    kind_label(agent.kind),
+                    tend::discovery::command_name(&pane.current_command)
+                ),
+            )
+        },
     )
 }
 
@@ -286,21 +379,13 @@ pub(super) fn classify(
                     crate::relative_time(now, provenance.at)
                 )
             });
-            // The record says an agent is here; the pane's own process says
-            // a shell is. The agent exited and the record has not caught up.
-            if running.is_none() && agent.kind != AgentKind::Task && is_shell(&pane.current_command)
+            if let Some((kind, why)) =
+                stale_record(agent, pane, running, hooks, codex_trust_warn)
             {
                 return PaneRow {
                     label,
-                    kind: Some(agent.kind),
-                    observation: Observation::Uncertain {
-                        why: format!(
-                            "stale record: tendd lists {} here, but the pane now runs `{}`; \
-                             the agent has likely exited",
-                            kind_label(agent.kind),
-                            tend::discovery::command_name(&pane.current_command)
-                        ),
-                    },
+                    kind: Some(kind),
+                    observation: Observation::Uncertain { why },
                     source,
                 };
             }
@@ -1003,6 +1088,26 @@ mod tests {
     }
 
     #[test]
+    fn another_provider_in_the_same_pane_is_not_the_recorded_one() {
+        let now = OffsetDateTime::now_utc();
+        let mut pane = pane("%7", "swap");
+        pane.socket = Some("/tmp/tmux-501/default".into());
+        pane.current_command = "codex".into();
+        let mut claude = crate::tests::agent("c", Some("%7"), AgentState::Idle, "go");
+        claude.tmux_socket = pane.socket.clone();
+        claude.last_event_at = Some(now - time::Duration::hours(1));
+        let discovered = HashMap::from([(identity(&pane), AgentKind::Codex)]);
+        let rows = classify(&[pane], &[claude], &discovered, &hooks(true), false, now);
+        assert_eq!(rows[0].kind, Some(AgentKind::Codex));
+        match &rows[0].observation {
+            Observation::Uncertain { why } => {
+                assert!(why.contains("now runs codex"), "{why}");
+            }
+            other => panic!("not observed as claude: {other:?}"),
+        }
+    }
+
+    #[test]
     fn a_record_on_a_pane_back_at_its_shell_is_stale() {
         let now = OffsetDateTime::now_utc();
         let mut shell = pane("%6", "old");
@@ -1020,7 +1125,18 @@ mod tests {
     fn codex_trust_is_named_as_the_reason() {
         let why = no_event_why(AgentKind::Codex, &hooks(true), true);
         assert!(why.contains("trusted"), "{why}");
-        let why = no_event_why(AgentKind::Opencode, &hooks(true), false);
+        let why = no_event_why(AgentKind::Unknown, &hooks(true), false);
         assert!(why.contains("from the screen"), "{why}");
+        let mut with_opencode = hooks(true);
+        with_opencode.push(ProviderHook {
+            kind: AgentKind::Opencode,
+            label: "opencode",
+            hook: CheckResult::Fail("no tend plugin".into()),
+        });
+        let why = no_event_why(AgentKind::Opencode, &with_opencode, false);
+        assert!(
+            why.contains("tend init --component opencode-hooks"),
+            "{why}"
+        );
     }
 }
