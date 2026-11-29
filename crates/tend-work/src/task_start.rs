@@ -416,10 +416,15 @@ async fn replay(
         }
     }
     let agent = resolve_agent(request.agent, config).map_err(fail)?;
-    if checkout.mode == CheckoutMode::Worktree {
-        retry_worktree(found, &checkout, &identity.workspace_id, &identity.work_id)
+    // In a worktree the agent runs in the directory verified inside it,
+    // resolved once, so a symlink changed afterwards cannot move it.
+    let run_in = if checkout.mode == CheckoutMode::Worktree {
+        let dir = retry_worktree(found, &checkout, &identity.workspace_id, &identity.work_id)
             .map_err(fail)?;
-    }
+        Some(utf8(&dir).map_err(fail)?)
+    } else {
+        None
+    };
     // A save whose pin did not land (a crash, a Git error) is repaired.
     if let (Some(root), Some(snapshot)) = (&found.source, &checkout.start_snapshot) {
         git::pin(
@@ -429,6 +434,10 @@ async fn replay(
         )
         .map_err(fail)?;
     }
+    let checkout = match run_in {
+        Some(path) => WorkCheckout { path, ..checkout },
+        None => checkout,
+    };
     launch(identity, checkout, agent, request, lock, client, config).await
 }
 
@@ -682,7 +691,7 @@ fn retry_worktree(
     checkout: &WorkCheckout,
     workspace: &str,
     work: &str,
-) -> Result<()> {
+) -> Result<PathBuf> {
     let (Some(root), Some(base), Some(branch)) =
         (&found.source, &checkout.base_commit, &checkout.branch)
     else {
@@ -707,7 +716,7 @@ fn retry_worktree(
         checkout.path,
         made.root.display()
     );
-    Ok(())
+    Ok(run_in)
 }
 
 fn utf8(path: &Path) -> Result<String> {
@@ -821,8 +830,15 @@ fn resolve_workspace(
     let derived = tmux_work::workspace_id_for_cwd(root).map_err(|e| route_block(&e.to_string()))?;
     let workspace = match route.and_then(|route| route.workspace.as_deref()) {
         // A templated workspace is rendered for this id, as `work up` does.
-        Some(mapped) => tmux_work::normalize_workspace_id(&vars.render(mapped))
-            .map_err(|e| route_block(&e.to_string()))?,
+        Some(mapped) => {
+            let rendered = vars.render(mapped);
+            if rendered.contains("{{") || rendered.trim().is_empty() {
+                return Err(route_block(
+                    "this task's route names its workspace with values only tend work up has; use tend work up",
+                ));
+            }
+            tmux_work::normalize_workspace_id(&rendered).map_err(|e| route_block(&e.to_string()))?
+        }
         None => disambiguate(&derived, root, records),
     };
     if let Some(blocked) = fleet_blocked(config, &[&workspace, &derived]) {
