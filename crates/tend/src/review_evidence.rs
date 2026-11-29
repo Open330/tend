@@ -171,11 +171,14 @@ pub(crate) async fn fetch(
                 match tokio::time::timeout(Duration::from_secs(6), remote).await {
                     Ok(Some(response)) if response.accepted => {
                         match response.review_evidence_diff {
-                            Some(response) if valid_response(&response, &review_id) => {
-                                return Ok(ReviewEvidenceDiff {
-                                    host: alias.to_owned(),
-                                    ..*response
-                                });
+                            Some(mut response) if valid_response(&response, &review_id) => {
+                                response.host = alias.to_owned();
+                                if let DiffStatus::Unavailable { reason, message } =
+                                    &mut response.evidence
+                                {
+                                    *message = reason.message().into();
+                                }
+                                return Ok(*response);
                             }
                             _ => Err(Reason::SourceMismatch),
                         }
