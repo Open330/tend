@@ -108,6 +108,10 @@ pub struct TaskPreview {
     pub agent: Option<AgentProgram>,
     /// The workspace the task would be in.
     pub workspace_id: String,
+    /// The id this preview minted (or was given). Start with it
+    /// (`work_id`) so routes match exactly what was previewed, and a retry
+    /// after a failed launch resumes the same task.
+    pub work_id: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -198,6 +202,7 @@ pub async fn preview(
         blocked,
         agent: resolve_agent(request.agent, config).ok(),
         workspace_id: workspace,
+        work_id: probe,
     })
 }
 
