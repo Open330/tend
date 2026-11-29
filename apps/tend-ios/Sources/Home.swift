@@ -555,7 +555,8 @@ extension AppModel {
     /// history. Home then says how a task starts (docs/proposals/
     /// APPROACHABLE.md, P1) instead of "nothing needs you".
     var showsFirstRun: Bool {
-        guard operates, let board = visibleBoard, board.isEmptyEverywhere else { return false }
+        guard operates, boardIsCurrent, historyIsCurrent, problem == nil,
+              let board = visibleBoard, board.isEmptyEverywhere else { return false }
         return historyLoaded && past.isEmpty
             && history.allSatisfy { $0.history.isComplete && $0.unavailable.isEmpty }
     }

@@ -838,3 +838,12 @@ export function boardAttention(server) {
   }
   return attention;
 }
+
+/// A history read that answered for every host in full: a section cut
+/// short or unavailable may hide a decided task.
+export function historyComplete(history) {
+  if (!history || !Array.isArray(history.hosts)) return false;
+  return history.hosts.length > 0 && history.hosts.every(
+    (host) => !(host.unavailable || []).length && !host.history?.truncated && !(host.history?.unavailable || []).length,
+  );
+}
