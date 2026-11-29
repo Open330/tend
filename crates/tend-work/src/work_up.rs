@@ -2405,6 +2405,7 @@ mod tests {
             pane: Some("%3".into()),
             session: None,
             alias: None,
+            waits_for_you: false,
         })
         .context("launch pipeline agent \"impl\"");
         let tagged = with_alias(error, "impl");
