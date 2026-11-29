@@ -6,9 +6,27 @@ import SwiftUI
 /// The pure pieces of Home's empty state (docs/proposals/APPROACHABLE.md,
 /// P1): one "Start a task" box and the sessions Tend already sees.
 enum FleetStartTask {
-    /// The prompt is the task: without one there is nothing to start.
-    static func canStart(prompt: String, blocker: OnboardingFirstAgent.Blocker?, isStarting: Bool) -> Bool {
-        blocker == nil && !isStarting && !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    /// The prompt is the task: without one there is nothing to start. Tend
+    /// starts every agent a person launches with the provider's permission
+    /// prompts off (`bypass_permissions` for primaries), so an agent given a
+    /// task acts on it at once: the box asks for that once, explicitly.
+    static func canStart(
+        prompt: String,
+        blocker: OnboardingFirstAgent.Blocker?,
+        isStarting: Bool,
+        allowsUnattended: Bool
+    ) -> Bool {
+        allowsUnattended && blocker == nil && !isStarting
+            && !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Set once the person ticked "without asking" in the box.
+    static let allowsUnattendedKey = "tend.home.startTask.allowsUnattended"
+
+    /// The draft is cleared after a start only when it is still the text
+    /// that was started; anything typed meanwhile stays.
+    static func draftAfterStart(current: String, submitted: String) -> String {
+        current.trimmingCharacters(in: .whitespacesAndNewlines) == submitted ? "" : current
     }
 
     /// One existing tmux session on this Mac, as the box lists it.
@@ -45,6 +63,26 @@ enum FleetStartTask {
     static let sessionLimit = 6
 }
 
+/// Home's switch between the Start a task box and the board: the box while
+/// the board is empty, and also while a task is half-typed in it, so a board
+/// that fills up meanwhile never throws the text away.
+struct FleetStartTaskGate<Box: View, Board: View>: View {
+    @ObservedObject var launcher: TendAgentLauncher
+    let boardIsEmpty: Bool
+    /// Only this Mac's Home holds the box for a draft.
+    let holdsDraft: Bool
+    @ViewBuilder let box: () -> Box
+    @ViewBuilder let board: () -> Board
+
+    var body: some View {
+        if boardIsEmpty || (holdsDraft && launcher.holdsHomeTaskDraft) {
+            box()
+        } else {
+            board()
+        }
+    }
+}
+
 /// Home when nothing is on the board: say what to do, pick a project and an
 /// agent, start. Uses the same launch as ⌥⌘T and the Welcome Guide's first
 /// agent (`defaultAgentStartRequest` + `startAgent`), with the prompt.
@@ -54,7 +92,7 @@ struct FleetStartTaskBox: View {
     let isConnected: Bool
     @Environment(\.openWindow) private var openWindow
     @AppStorage(TendPreferences.workDirectoryKey) private var workDirectory = ""
-    @State private var prompt = ""
+    @AppStorage(FleetStartTask.allowsUnattendedKey) private var allowsUnattended = false
     @State private var folder = ""
     @State private var program: TendAgentProgram?
     @State private var tmuxInstalled: Bool?
@@ -101,8 +139,15 @@ struct FleetStartTaskBox: View {
         )
     }
 
+    private var prompt: String { launcher.homeTaskDraft }
+
     private var canStart: Bool {
-        selectedProgram != nil && FleetStartTask.canStart(prompt: prompt, blocker: blocker, isStarting: launcher.isStarting)
+        selectedProgram != nil && FleetStartTask.canStart(
+            prompt: prompt,
+            blocker: blocker,
+            isStarting: launcher.isStarting,
+            allowsUnattended: allowsUnattended
+        )
     }
 
     private var sessions: [FleetStartTask.Session] {
@@ -132,7 +177,12 @@ struct FleetStartTaskBox: View {
                     Button("Start Work with a team…") { model.presentWorkStart() }
                         .buttonStyle(.link)
                         .disabled(!isConnected)
-                    Button("New Agent…") { model.presentNewAgent(prompt: prompt.isEmpty ? nil : prompt) }
+                    // The sheet takes the half-typed task over.
+                    Button("New Agent…") {
+                        let handed = prompt
+                        launcher.homeTaskDraft = ""
+                        model.presentNewAgent(prompt: handed.isEmpty ? nil : handed)
+                    }
                         .buttonStyle(.link)
                         .disabled(!isConnected)
                     Button("Take the tour") {
@@ -150,19 +200,31 @@ struct FleetStartTaskBox: View {
         .onAppear(perform: seed)
         .task {
             if launcher.launchSettings == nil { await model.loadAgentLaunchSettings() }
-            if launcher.installedPrograms == nil {
-                let found = await InstalledTools.detect(InstalledTools.agentPrograms)
-                launcher.installedPrograms = Set(found.map(\.name))
-            }
-            if tmuxInstalled == nil {
-                tmuxInstalled = !(await InstalledTools.detect(["tmux"])).isEmpty
-            }
+            await detectTools(force: false)
+        }
+        // An agent CLI or tmux installed while Tend was in the background
+        // counts as soon as Tend is back in front.
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            guard installed?.isEmpty == true || tmuxInstalled == false else { return }
+            Task { await detectTools(force: true) }
+        }
+    }
+
+    /// Agent CLIs (shared with the New Agent sheet) and tmux. `force`
+    /// probes again even when an earlier probe found nothing.
+    private func detectTools(force: Bool) async {
+        if force || launcher.installedPrograms == nil {
+            let found = await InstalledTools.detect(InstalledTools.agentPrograms)
+            launcher.installedPrograms = Set(found.map(\.name))
+        }
+        if force || tmuxInstalled == nil {
+            tmuxInstalled = !(await InstalledTools.detect(["tmux"])).isEmpty
         }
     }
 
     private var taskBox: some View {
         VStack(alignment: .leading, spacing: TendSpace.l) {
-            TextEditor(text: $prompt)
+            TextEditor(text: $launcher.homeTaskDraft)
                 .font(TendType.body)
                 .scrollContentBackground(.hidden)
                 .frame(minHeight: 96)
@@ -213,11 +275,26 @@ struct FleetStartTaskBox: View {
                             .foregroundStyle(.secondary)
                     }
                 } else {
-                    Text("No agent CLI was found on this Mac. Install Claude Code, Codex, Antigravity CLI or opencode; the tour shows how.")
-                        .font(TendType.detail)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(alignment: .firstTextBaseline, spacing: TendSpace.s) {
+                        Text("No agent CLI was found on this Mac. Install Claude Code, Codex, Antigravity CLI or opencode; the tour shows how.")
+                            .font(TendType.detail)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button("Check Again") { Task { await detectTools(force: true) } }
+                            .buttonStyle(.tendSecondary)
+                            .controlSize(.small)
+                    }
                 }
+            }
+
+            VStack(alignment: .leading, spacing: TendSpace.xs) {
+                Toggle("Let the agent edit files and run commands in this folder without asking", isOn: $allowsUnattended)
+                    .toggleStyle(.checkbox)
+                Text("Tend starts agents with their permission prompts off, so the agent works on the task right away. Pick a folder you are happy for it to change.")
+                    .font(TendType.detail)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, 20)
             }
 
             HStack(spacing: TendSpace.m) {
@@ -261,7 +338,7 @@ struct FleetStartTaskBox: View {
         VStack(alignment: .leading, spacing: TendSpace.s) {
             Text("Your existing sessions")
                 .font(TendType.detail.weight(.semibold))
-            Text("Tend sees these tmux sessions and leaves them as they are. Agents you start in them show up here on their own.")
+            Text("Tend sees these terminal sessions and leaves them as they are. Agents you start in them show up here on their own.")
                 .font(TendType.detail)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -351,7 +428,7 @@ struct FleetStartTaskBox: View {
                 prompt: text
             )
             if await model.startAgent(request) == nil {
-                prompt = ""
+                launcher.homeTaskDraft = FleetStartTask.draftAfterStart(current: launcher.homeTaskDraft, submitted: text)
             }
         }
     }

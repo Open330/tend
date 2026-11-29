@@ -3067,6 +3067,16 @@
         }
       }
     },
+    "Let the agent edit files and run commands in this folder without asking" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "에이전트가 묻지 않고 이 폴더의 파일을 고치고 명령을 실행하도록 허용"
+          }
+        }
+      }
+    },
     "Listing servers needs an updated tendd; update tend and restart tendd" : {
       "localizations" : {
         "ko" : {
@@ -3567,12 +3577,22 @@
         }
       }
     },
-    "Tend sees these tmux sessions and leaves them as they are. Agents you start in them show up here on their own." : {
+    "Tend sees these terminal sessions and leaves them as they are. Agents you start in them show up here on their own." : {
       "localizations" : {
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tend는 이 tmux 세션을 보기만 하고 그대로 둡니다. 여기서 에이전트를 시작하면 홈에 저절로 나타납니다."
+            "value" : "Tend는 이 터미널 세션을 보기만 하고 그대로 둡니다. 여기서 에이전트를 시작하면 홈에 저절로 나타납니다."
+          }
+        }
+      }
+    },
+    "Tend starts agents with their permission prompts off, so the agent works on the task right away. Pick a folder you are happy for it to change." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tend는 에이전트의 권한 확인을 끈 채로 시작하므로, 에이전트가 바로 작업에 들어갑니다. 바뀌어도 괜찮은 폴더를 고르세요."
           }
         }
       }

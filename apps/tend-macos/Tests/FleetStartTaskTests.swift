@@ -26,12 +26,22 @@ private func session(_ alias: String, id: String, name: String, panes: Int) thro
     )
 }
 
-@Test func startTaskNeedsAPromptAndNoBlocker() {
-    #expect(FleetStartTask.canStart(prompt: "fix the login timeout", blocker: nil, isStarting: false))
-    #expect(!FleetStartTask.canStart(prompt: "  \n", blocker: nil, isStarting: false))
-    #expect(!FleetStartTask.canStart(prompt: "fix it", blocker: .missingFolder, isStarting: false))
-    #expect(!FleetStartTask.canStart(prompt: "fix it", blocker: .checking, isStarting: false))
-    #expect(!FleetStartTask.canStart(prompt: "fix it", blocker: nil, isStarting: true))
+@Test func startTaskNeedsAPromptConsentAndNoBlocker() {
+    func can(_ prompt: String, _ blocker: OnboardingFirstAgent.Blocker? = nil, starting: Bool = false, consent: Bool = true) -> Bool {
+        FleetStartTask.canStart(prompt: prompt, blocker: blocker, isStarting: starting, allowsUnattended: consent)
+    }
+    #expect(can("fix the login timeout"))
+    #expect(!can("  \n"))
+    #expect(!can("fix it", .missingFolder))
+    #expect(!can("fix it", .checking))
+    #expect(!can("fix it", starting: true))
+    // Agents start with permission prompts off: never without the tick.
+    #expect(!can("fix it", consent: false))
+}
+
+@Test func startTaskKeepsTextTypedDuringTheLaunch() {
+    #expect(FleetStartTask.draftAfterStart(current: "fix it\n", submitted: "fix it") == "")
+    #expect(FleetStartTask.draftAfterStart(current: "fix it and more", submitted: "fix it") == "fix it and more")
 }
 
 @Test func existingSessionsListOnlyThisMacsSessionsWithPanesByName() throws {
