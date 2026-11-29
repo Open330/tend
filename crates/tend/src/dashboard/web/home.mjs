@@ -62,6 +62,9 @@ const state = {
   replyDrafts: new Map(),
   busy: new Set(),
   results: new Map(),
+  /// A result's changes by `host\nreview id` (GET …/evidence): {loading},
+  /// {data}, or {error}; `open` shows the files and the patch.
+  evidence: new Map(),
   revealed: null,
   timer: null,
   board: null,
@@ -1659,6 +1662,109 @@ async function steerWork(identity, text, key) {
   }
 }
 
+// ---- A result's changes (APPROACHABLE P3) ------------------------------
+
+/// The decisions that belong to a task (the Mac's TaskResult.decisions): one
+/// naming a Work belongs to that Work only, on one of its hosts (this host
+/// for a Work with no agents left), in its workspace when it names one and
+/// otherwise only when one of its agents asked; one naming none belongs to
+/// the task whose agent asked it.
+export function taskDecisions(unit, decisions) {
+  const sessions = new Set([...(unit.agents || []), ...(unit.helpers || [])].filter((a) => a.session).map((a) => `${a.host}\n${a.session}`));
+  const hosts = new Set(unit.hosts?.length ? unit.hosts : [...(unit.agents || [])].map((a) => a.host).filter(Boolean));
+  const source = unit.source?.kind === "work" ? unit.source : null;
+  return decisions.filter((d) => {
+    if (d.type !== "decision" || d.unanswerable) return false;
+    const mine = Boolean(d.askerSession) && sessions.has(`${d.host}\n${d.askerSession}`);
+    if (!d.work?.work) return mine;
+    if (!source || String(source.work) !== d.work.work) return false;
+    if (!(hosts.size ? hosts.has(d.host) : !d.remote)) return false;
+    return d.work.workspace ? d.work.workspace === String(source.workspace || "") : mine;
+  });
+}
+
+function allDecisions(board) {
+  const found = [];
+  findWhere(board, (unit) => {
+    if (unit.type === "decision") found.push(unit);
+    return false;
+  });
+  return found;
+}
+
+function evidenceKey(unit) {
+  return `${unit.host}\n${unit.id}`;
+}
+
+async function loadEvidence(unit) {
+  const key = evidenceKey(unit);
+  const entry = state.evidence.get(key);
+  if (entry && !entry.error) return;
+  state.evidence.set(key, { loading: true, open: entry?.open || false });
+  const host = unit.remote ? `?host=${encodeURIComponent(unit.host)}` : "";
+  try {
+    const data = await read(`/api/decisions/reviews/${encodeURIComponent(unit.id)}/evidence${host}`);
+    state.evidence.set(key, { data, open: state.evidence.get(key)?.open || false });
+  } catch (error) {
+    if (error.auth && error.status === 401) return lostAccess(error);
+    state.evidence.set(key, { error: error.message, open: false });
+  }
+  render();
+}
+
+/// What a reported result changed, from the host that holds it: a summary
+/// line with where it was read, then on request the files and the patch.
+/// Paths and the patch are text, never markup.
+export function resultChanges(unit) {
+  const box = el("div", "result-changes");
+  const entry = state.evidence.get(evidenceKey(unit));
+  if (!entry) {
+    box.append(el("div", "sub", S.readingChanges));
+    queueMicrotask(() => loadEvidence(unit));
+    return box;
+  }
+  if (entry.loading) {
+    box.append(el("div", "sub", S.readingChanges));
+    return box;
+  }
+  if (entry.error) {
+    box.append(el("div", "sub", S.changesFailed(entry.error)));
+    return box;
+  }
+  const data = entry.data || {};
+  if (data.status !== "available") {
+    box.append(el("div", "sub", String(data.message || data.reason || "")));
+    return box;
+  }
+  const summary = data.summary || {};
+  const line = el("div", "row");
+  const text = el("span", "summary", S.changesSummary(summary.files || 0, summary.added || 0, summary.deleted || 0));
+  line.append(icon("diff"), text);
+  if (summary.binary) line.append(el("span", "sub", S.changesBinary(summary.binary)));
+  line.append(button(entry.open ? S.hideChanges : S.viewChanges, () => {
+    entry.open = !entry.open;
+    render();
+  }, "btn small"));
+  box.append(line, el("div", "sub", S.changesSource(String(data.host || unit.host), String(data.revision || "").slice(0, 12))));
+  if (data.private_paths_omitted) box.append(el("div", "sub", S.changesPrivateOmitted(data.private_paths_omitted)));
+  if (!entry.open) return box;
+  const files = el("ul", "change-files");
+  for (const file of data.files || []) {
+    const row = el("li");
+    const name = file.old_path ? `${file.old_path} → ${file.path}` : String(file.path || "");
+    row.append(el("span", `st st-${String(file.status || "M")}`, String(file.status || "")), el("span", "path", name));
+    const counts = el("span", "counts");
+    if (file.added != null || file.deleted != null) counts.textContent = `+${file.added ?? 0} −${file.deleted ?? 0}`;
+    row.append(counts);
+    files.append(row);
+  }
+  box.append(files);
+  if (data.files_omitted) box.append(el("div", "sub", S.changesFilesOmitted(data.files_omitted)));
+  box.append(el("pre", "patch", String(data.diff || "")));
+  if (data.truncated) box.append(el("div", "sub", S.changesTruncated));
+  return box;
+}
+
 function renderInspector() {
   const box = $("inspector");
   const unit = findSelected(state.selected);
@@ -1711,6 +1817,19 @@ function renderInspector() {
   body.append(now);
   const steer = steerComposer(unit);
   if (steer) body.append(steer);
+
+  // The task's own questions and reported results, each with what it
+  // changed: the result next to the conversation.
+  const mine = taskDecisions(unit, allDecisions(state.board));
+  if (mine.length) {
+    const result = el("section");
+    result.append(el("div", "section-label", S.result));
+    for (const decision of mine) {
+      result.append(decisionCard(decision, false));
+      if (decision.decision === "review") result.append(resultChanges(decision));
+    }
+    body.append(result);
+  }
 
   const stages = el("section");
   stages.append(el("div", "section-label", S.stages));
@@ -1774,6 +1893,7 @@ function renderDecisionDetail(box, unit) {
   head.append(close);
   const body = el("div", "ins-body divided");
   body.append(decisionCard(unit, false));
+  if (unit.decision === "review") body.append(resultChanges(unit));
   box.replaceChildren(head, body);
 }
 

@@ -102,6 +102,8 @@ const fleet = { hosts: [{ alias: "mba", local: true, state: "online", remote: { 
 const status = { home: 404, decisions: 200, fleet: 200, history: 200, access: 200 };
 let serverBoard = null;
 let historyBody = { hosts: [] };
+let evidenceBody = null;
+const evidenceReads = [];
 const posts = [];
 let postGate = null;
 globalThis.fetch = async (path, init = {}) => {
@@ -114,6 +116,10 @@ globalThis.fetch = async (path, init = {}) => {
         ? { request_id: "rq_a", episode: "ep_a" }
         : { request_id: "req_9", status: "completed" };
     return { ok: true, status: 200, json: async () => reply };
+  }
+  if (path.includes("/evidence")) {
+    evidenceReads.push(path);
+    return { ok: true, status: 200, json: async () => evidenceBody };
   }
   const name = path.includes("/api/home") ? "home" : path.includes("history") ? "history" : path.includes("decisions") ? "decisions" : path.includes("fleet") ? "fleet" : "access";
   const code = status[name];
@@ -837,4 +843,87 @@ test("a partial read with nothing listed is never shown as all clear (COUNTS.md 
   const yourTurn = lanes().children.find((n) => n.className.includes("needsYou"));
   assert.match(yourTurn.text, /Your turn 0\+/);
   assert.doesNotMatch(yourTurn.text, /Nothing needs you right now/);
+});
+
+test("a task's page shows its result with what it changed, read from the host that holds it", async () => {
+  const agent = { host: "mba", local: true, kind: "codex", pane: "%4", socket: "s", state: "idle", session_id: "s-task", owner: "codex · mba" };
+  const work = {
+    type: "unit", id: "work:tend/TASK-FIX-1", source: { kind: "work", workspace: "tend", work: "TASK-FIX-1" },
+    lane: "finished", title: "fix the login", repo: "tend", headline: "Done",
+    stages: [{ name: "codex", state: "done", kind: "codex" }], shown_time: recent, host_aliases: ["mba"], agent_kinds: ["codex"],
+    agents: [agent], helpers: [], recent: true, focus: agent,
+  };
+  const review = (id, target, summary) => ({
+    type: "decision", id: `review:${id}`, host: "mba", local: true, actionable: true, since: recent,
+    entry: { kind: "review", id, summary, requested_at: recent, target },
+  });
+  serverBoard = {
+    hosts: [{ alias: "mba", local: true, state: "online" }],
+    decision_hosts: [{ alias: "mba", local: true, control: true, decides_reviews: true }], backlog: [],
+    lanes: {
+      needs_you: { count: 3, groups: [{ project: null, system: false, items: [
+        review("rv_task", { kind: "work", workspace: "tend", work: "TASK-FIX-1" }, "login fixed"),
+        review("rv_other_ws", { kind: "work", workspace: "other", work: "TASK-FIX-1" }, "another workspace"),
+        review("rv_unrelated", { kind: "session", session_id: "s-elsewhere" }, "someone else"),
+      ] }] },
+      running: { groups: [] },
+      finished: { count: 1, groups: [{ project: "tend", items: [work] }] },
+    },
+  };
+  evidenceBody = {
+    review_id: "rv_task", host: "mba", status: "available",
+    base_revision: "a".repeat(40), revision: "b".repeat(40),
+    summary: { files: 2, added: 7, deleted: 1, binary: 0 },
+    files: [{ path: "src/login.rs", status: "M", added: 5, deleted: 1 }, { path: "<b>evil</b>.md", status: "A", added: 2, deleted: 0 }],
+    files_omitted: 3, private_paths_omitted: 1, diff: "diff --git a/src/login.rs b/src/login.rs\n+<script>x</script>", truncated: true,
+  };
+  status.home = 200;
+  evidenceReads.length = 0;
+  await home.refresh();
+  const inspector = () => document.getElementById("inspector");
+  find(lanes(), (n) => n.dataset?.id === "work:tend/TASK-FIX-1").click();
+  await settle();
+  assert.match(inspector().text, /Result/);
+  assert.match(inspector().text, /login fixed/, "the task's own result");
+  assert.doesNotMatch(inspector().text, /another workspace/, "same id, other workspace");
+  assert.doesNotMatch(inspector().text, /someone else/);
+  assert.deepEqual(evidenceReads, ["/api/decisions/reviews/rv_task/evidence"]);
+  assert.match(inspector().text, /2 files · \+7 −1/);
+  assert.match(inspector().text, /On mba at bbbbbbbbbbbb/);
+  assert.match(inspector().text, /1 path changed before the task started/);
+  assert.doesNotMatch(inspector().text, /src\/login\.rs/, "files wait for View changes");
+  find(inspector(), (n) => n.tag === "button" && n.text.includes("View changes")).click();
+  assert.match(inspector().text, /src\/login\.rs/);
+  assert.match(inspector().text, /3 more files not listed/);
+  assert.match(inspector().text, /The diff is cut here/);
+  const patch = find(inspector(), (n) => n.tag === "pre");
+  assert.equal(patch.textContent, evidenceBody.diff, "the patch is text, never markup");
+  assert.equal(patch.children.length, 0);
+
+  // Unavailable: the source host's own words, on the review's own panel.
+  evidenceBody = { review_id: "rv_unrelated", host: "mba", status: "unavailable", reason: "no_checkout_record", message: "This review has no recorded task checkout." };
+  layoutButtons[1].click();
+  find(lanes(), (n) => n.dataset?.id === "rv_unrelated").click();
+  await settle();
+  assert.match(inspector().text, /This review has no recorded task checkout\./);
+  layoutButtons[0].click();
+  status.home = 404;
+  serverBoard = null;
+  evidenceBody = null;
+  await home.refresh();
+});
+
+test("taskDecisions: a Work id needs its workspace, or the task's own asker", () => {
+  const unit = { source: { kind: "work", workspace: "A", work: "build" }, hosts: ["mba"], agents: [{ host: "mba", session: "s1" }], helpers: [] };
+  const d = (id, extra) => ({ type: "decision", id, host: "mba", remote: false, ...extra });
+  const found = home.taskDecisions(unit, [
+    d("exact", { work: { workspace: "A", work: "build" } }),
+    d("otherWs", { work: { workspace: "B", work: "build" }, askerSession: "s1" }),
+    d("legacyMine", { work: { workspace: null, work: "build" }, askerSession: "s1" }),
+    d("legacyOther", { work: { workspace: null, work: "build" }, askerSession: "s2" }),
+    d("otherHost", { host: "mini", remote: true, work: { workspace: "A", work: "build" } }),
+    d("bySession", { askerSession: "s1" }),
+    d("folded", { askerSession: "s1", unanswerable: { episode: "e" } }),
+  ]).map((x) => x.id);
+  assert.deepEqual(found, ["exact", "legacyMine", "bySession"]);
 });
