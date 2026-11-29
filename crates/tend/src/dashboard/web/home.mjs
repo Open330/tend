@@ -3099,7 +3099,7 @@ function wireStartWork() {
       if (error.auth && error.status === 401) return lostAccess(error);
       if (generation === opened) {
         errorLine.textContent = error.status === 501 ? S.startNotAllowed : error.message;
-        if (!useTeam && error.status === 409 && !retry?.saved) preview();
+        if (!useTeam && error.status === 412) preview();
       }
     } finally {
       pending = false;

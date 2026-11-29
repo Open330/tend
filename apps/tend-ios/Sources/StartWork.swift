@@ -357,6 +357,9 @@ struct StartWorkView: View {
                 problem = started.detail ?? String(localized: "\(request.host) did not start it.")
                 await loadPreview()
             }
+        } catch DashboardError.server(412, let message) {
+            problem = message
+            await loadPreview()
         } catch {
             problem = error.localizedDescription
         }

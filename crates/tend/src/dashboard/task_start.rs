@@ -126,6 +126,14 @@ fn checked_preview_id(task: &TaskInput) -> Option<&str> {
     Some(id)
 }
 
+fn work_id_for_start(launcher: &TaskLauncher, task: &TaskInput) -> Result<String, ()> {
+    if task.preview_receipt.is_some() {
+        checked_preview_id(task).map(str::to_owned).ok_or(())
+    } else {
+        Ok((launcher.mint_id)(task.request.trim()))
+    }
+}
+
 fn error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({ "error": message.into() }))).into_response()
 }
@@ -287,16 +295,11 @@ async fn start(state: AppState, actor: &str, audit: Value, body: StartBody) -> R
     let reserved = if let Some(original) = retry {
         state.devices.retry_task_start(&original)
     } else {
-        let work = if body.task.preview_receipt.is_some() {
-            let Some(work) = checked_preview_id(&body.task) else {
-                return error(
-                    StatusCode::CONFLICT,
-                    "The task preview expired. Check the checkout and try again.",
-                );
-            };
-            work.to_owned()
-        } else {
-            (launcher.mint_id)(body.task.request.trim())
+        let Ok(work) = work_id_for_start(&launcher, &body.task) else {
+            return error(
+                StatusCode::PRECONDITION_FAILED,
+                "The task preview expired. Check the checkout and try again.",
+            );
         };
         state
             .devices

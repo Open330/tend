@@ -18,16 +18,24 @@ page.setDefaultTimeout(30_000);
 const started = process.hrtime.bigint();
 try {
   const observed = new Map();
-  const mark = (request, event) => {
+  const firstRequests = new Map();
+  const operationFor = (request) => {
     const path = new URL(request.url()).pathname;
-    for (const operation of ["task-options", "task-preview", "task-start", "up"]) {
-      if (path !== "/api/work-control/" + operation) continue;
-      observed.set(operation + "_" + event + "_ms", process.hrtime.bigint());
-      break;
-    }
+    return ["task-options", "task-preview", "task-start", "up"]
+      .find((operation) => path === "/api/work-control/" + operation);
   };
-  page.on("request", (request) => mark(request, "sent"));
-  page.on("response", (response) => mark(response.request(), "response"));
+  page.on("request", (request) => {
+    const operation = operationFor(request);
+    if (!operation || firstRequests.has(operation)) return;
+    firstRequests.set(operation, request);
+    observed.set(operation + "_sent_ms", process.hrtime.bigint());
+  });
+  page.on("response", (response) => {
+    const request = response.request();
+    const operation = operationFor(request);
+    if (!operation || firstRequests.get(operation) !== request) return;
+    observed.set(operation + "_headers_ms", process.hrtime.bigint());
+  });
   await page.goto(`${base}/home#token=${token}`);
   await page.locator("#start-work").click();
   const legacy = await page.locator("#start-work-id").isVisible();
