@@ -9,29 +9,64 @@ import SwiftUI
 struct DecisionWithChanges: View {
     let decision: PendingDecision
     var project: String?
+    /// Read the changes as soon as it is shown (a task's own Result);
+    /// otherwise only on View changes, so a list of results never asks
+    /// every source host for a diff at once (each reads two at a time).
+    var autoLoad = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             DecisionCard(decision: decision, project: project)
-            if case .result = decision.kind { ResultChanges(decision: decision) }
+            if case .result = decision.kind { ResultChanges(decision: decision, autoLoad: autoLoad) }
         }
     }
 }
 
 struct ResultChanges: View {
     let decision: PendingDecision
+    var autoLoad = true
     @Environment(AppModel.self) private var model
     @State private var open = false
 
     var body: some View {
         if let key = AppModel.evidenceKey(decision) {
-            let state = model.evidence[key]
-            InsetBox { content(state) }
-                // Again when the read was dropped (its screen left).
-                .task(id: "\(key)\n\(state == nil)") { await model.loadEvidence(decision) }
+            if !model.evidenceAllowed(decision) {
+                InsetBox { sub(String(localized: "This host is registered in observe mode; its changes are read only under control.")) }
+                    .accessibilityIdentifier("resultChangesObserveOnly")
+            } else if !autoLoad, model.evidence[key] == nil {
+                Button {
+                    open = true
+                    Task { await model.loadEvidence(decision) }
+                } label: {
+                    Label(String(localized: "View changes"), systemImage: "plusminus")
+                }
+                .buttonStyle(.bordered)
+                .font(TendType.meta.weight(.medium))
+                .accessibilityIdentifier("viewChanges")
+            } else {
+                let state = model.evidence[key]
+                Group {
+                    if autoLoad {
+                        InsetBox { content(state) }
+                            // Again when the read was dropped (its screen left).
+                            .task(id: "\(key)\n\(state == nil)") { await model.loadEvidence(decision) }
+                    } else {
+                        InsetBox { content(state) }
+                    }
+                }
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("resultChanges")
+            }
         }
+    }
+
+    private var retry: some View {
+        Button(String(localized: "Retry")) {
+            Task { await model.loadEvidence(decision, retry: true) }
+        }
+        .buttonStyle(.bordered)
+        .font(TendType.meta.weight(.medium))
+        .accessibilityIdentifier("retryChanges")
     }
 
     @ViewBuilder
@@ -46,16 +81,19 @@ struct ResultChanges: View {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 sub(String(localized: "Couldn't read the changes: \(why)"))
                 Spacer(minLength: 4)
-                Button(String(localized: "Retry")) {
-                    Task { await model.loadEvidence(decision, retry: true) }
-                }
-                .buttonStyle(.bordered)
-                .font(TendType.meta.weight(.medium))
-                .accessibilityIdentifier("retryChanges")
+                retry
             }
         case .read(let evidence)?:
             if evidence.available {
                 available(evidence)
+            } else if evidence.transient {
+                // The source host could not serve it just now: its words,
+                // and a second read on request.
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    sub(evidence.unavailableText)
+                    Spacer(minLength: 4)
+                    retry
+                }
             } else {
                 sub(evidence.unavailableText)
             }

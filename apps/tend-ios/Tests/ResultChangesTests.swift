@@ -172,11 +172,13 @@ final class ResultChangesTests: XCTestCase {
 
     // MARK: Reading it once
 
-    private func pair() -> AppModel {
+    private func pair(_ scope: DeviceScope = .decide) -> AppModel {
         let origin = try! ServerOrigin(parsing: "https://tend.test")
-        CredentialStore.save(Pairing(origin: origin, device: PairedDevice(id: "dev_1", name: "phone"), token: "tdv_x", scope: .decide))
+        CredentialStore.save(Pairing(origin: origin, device: PairedDevice(id: "dev_1", name: "phone"), token: "tdv_x", scope: scope))
         return AppModel()
     }
+
+    private var evidenceReads: Int { StubProtocol.seen.filter { $0.hasSuffix("/evidence") }.count }
 
     func testEvidenceIsReadOncePerHostAndReviewFromTheHostThatHoldsIt() async throws {
         StubProtocol.on("/api/decisions/reviews/rv_task/evidence", .init(status: 200, body: Self.available))
@@ -211,5 +213,101 @@ final class ResultChangesTests: XCTestCase {
         XCTAssertEqual(StubProtocol.seen.filter { $0.hasSuffix("/evidence") }.count, 1, "no read again by itself")
         await model.loadEvidence(remote, retry: true)
         guard case .read? = model.evidence[key] else { return XCTFail("not read on retry") }
+    }
+
+    // MARK: Follow-ups: reading on tap, transient reasons, access, observe mode
+
+    func testOnlyATasksOwnResultReadsItsChangesByItself() throws {
+        let result = try review("rv_1", #"{"kind": "session", "session_id": "s1"}"#)
+        // Your turn lists results: their changes are read on View changes.
+        XCTAssertFalse(DecisionWithChanges(decision: result).autoLoad)
+        XCTAssertTrue(DecisionWithChanges(decision: result, autoLoad: true).autoLoad)
+    }
+
+    private static let busy = #"{"review_id": "rv_1", "host": "mba", "status": "unavailable", "reason": "busy", "message": "The source host is already reading diffs. Try again."}"#
+
+    func testATransientReasonOffersASecondReadAndAGoodReadStaysOne() async throws {
+        for reason in ["busy", "timed_out", "host_unreachable"] {
+            let read = try JSONDecoder().decode(ReviewEvidence.self, from: Data(#"{"status": "unavailable", "reason": "\#(reason)", "message": "m"}"#.utf8))
+            XCTAssertTrue(read.transient, reason)
+        }
+        for reason in ["no_checkout_record", "too_large", "a_reason_from_the_future"] {
+            let read = try JSONDecoder().decode(ReviewEvidence.self, from: Data(#"{"status": "unavailable", "reason": "\#(reason)", "message": "m"}"#.utf8))
+            XCTAssertFalse(read.transient, reason)
+        }
+        XCTAssertFalse(try JSONDecoder().decode(ReviewEvidence.self, from: Data(Self.available.utf8)).transient)
+
+        StubProtocol.on("/api/decisions/reviews/rv_1/evidence", .init(status: 200, body: Self.busy), .init(status: 200, body: Self.available))
+        let model = pair()
+        let result = try review("rv_1", #"{"kind": "session", "session_id": "s1"}"#)
+        let key = try XCTUnwrap(AppModel.evidenceKey(result))
+        await model.loadEvidence(result)
+        await model.loadEvidence(result)
+        XCTAssertEqual(evidenceReads, 1, "busy is shown, not read again by itself")
+        guard case .read(let busy)? = model.evidence[key] else { return XCTFail("not read") }
+        XCTAssertEqual(busy.unavailableText, "The source host is already reading diffs. Try again.")
+        await model.loadEvidence(result, retry: true)
+        XCTAssertEqual(evidenceReads, 2)
+        guard case .read(let good)? = model.evidence[key], good.available else { return XCTFail("not read on retry") }
+        await model.loadEvidence(result, retry: true)
+        XCTAssertEqual(evidenceReads, 2, "a good read stays one read")
+    }
+
+    func testAReadInFlightNeverLandsAfterSignOut() async throws {
+        StubProtocol.on("/api/decisions/reviews/rv_1/evidence", .init(status: 200, body: Self.available, delay: 0.4))
+        let model = pair()
+        let result = try review("rv_1", #"{"kind": "session", "session_id": "s1"}"#)
+        let read = Task { await model.loadEvidence(result) }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(model.evidence[try XCTUnwrap(AppModel.evidenceKey(result))], .loading)
+        model.forgetLocally()
+        XCTAssertTrue(model.evidence.isEmpty)
+        await read.value
+        XCTAssertTrue(model.evidence.isEmpty, "the late reply was dropped")
+    }
+
+    func testANarrowerScopeClearsTheChangesAndDropsAReadInFlight() async throws {
+        StubProtocol.on("/api/decisions/reviews/rv_1/evidence", .init(status: 200, body: Self.available))
+        StubProtocol.on("/api/decisions/reviews/rv_2/evidence", .init(status: 200, body: Self.available, delay: 0.4))
+        StubProtocol.on("/api/device", .init(status: 200, body: #"{"device":{"id":"dev_1","name":"phone"},"scope":["decide"]}"#))
+        StubProtocol.on("/api/decisions", .init(status: 200, body: #"{"hosts":[]}"#))
+        let model = pair(.operate)
+        let done = try review("rv_1", #"{"kind": "session", "session_id": "s1"}"#)
+        let late = try review("rv_2", #"{"kind": "session", "session_id": "s1"}"#)
+        await model.loadEvidence(done)
+        XCTAssertNotNil(model.evidence[try XCTUnwrap(AppModel.evidenceKey(done))])
+        let read = Task { await model.loadEvidence(late) }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        await model.refreshDevice()
+        XCTAssertFalse(model.operates, "the dashboard narrowed the device")
+        await read.value
+        XCTAssertNil(model.evidence[try XCTUnwrap(AppModel.evidenceKey(done))], "what was read before is gone")
+        XCTAssertNil(model.evidence[try XCTUnwrap(AppModel.evidenceKey(late))], "the late reply was dropped")
+        XCTAssertNotNil(model.pairing)
+    }
+
+    private static func queue(miniControl: Bool) -> String {
+        #"{"hosts":[{"alias":"mba","local":true,"control":true,"queue":{"items":[]}},{"alias":"mini","local":false,"control":\#(miniControl),"queue":{"items":[]}}]}"#
+    }
+
+    func testAnObservedHostsChangesAreNeverReadAndLeaveWithControl() async throws {
+        StubProtocol.on("/api/decisions", .init(status: 200, body: Self.queue(miniControl: true)), .init(status: 200, body: Self.queue(miniControl: false)))
+        StubProtocol.on("/api/decisions/reviews/rv_1/evidence", .init(status: 200, body: Self.available))
+        let model = pair()
+        await model.refresh()
+        let remote = try review("rv_1", #"{"kind": "session", "session_id": "s1"}"#, host: "mini", local: false)
+        let key = try XCTUnwrap(AppModel.evidenceKey(remote))
+        XCTAssertTrue(model.evidenceAllowed(remote))
+        await model.loadEvidence(remote)
+        XCTAssertNotNil(model.evidence[key])
+        // The host is now observed only: its diff leaves, and is not read.
+        await model.refresh()
+        XCTAssertFalse(model.evidenceAllowed(remote))
+        XCTAssertNil(model.evidence[key])
+        await model.loadEvidence(remote, retry: true)
+        XCTAssertEqual(evidenceReads, 1)
+        XCTAssertNil(model.evidence[key])
+        // This host is always read.
+        XCTAssertTrue(model.evidenceAllowed(try review("rv_2", #"{"kind": "session", "session_id": "s1"}"#)))
     }
 }

@@ -2731,6 +2731,16 @@
         }
       }
     },
+    "This host is registered in observe mode; its changes are read only under control.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이 호스트는 관찰 모드로 등록되어 있습니다. 변경 사항은 제어 모드에서만 읽습니다."
+          }
+        }
+      }
+    },
     "This result changed since it was shown; look again.": {
       "localizations": {
         "ko": {

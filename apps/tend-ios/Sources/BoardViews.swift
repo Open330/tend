@@ -296,7 +296,7 @@ struct WorkDetailView: View {
                 if !own.isEmpty {
                     DetailSection(title: String(localized: "Result")) {
                         VStack(alignment: .leading, spacing: 10) {
-                            ForEach(own) { DecisionWithChanges(decision: $0) }
+                            ForEach(own) { DecisionWithChanges(decision: $0, autoLoad: true) }
                         }
                     }
                     .accessibilityIdentifier("taskResult")

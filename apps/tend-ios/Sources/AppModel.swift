@@ -268,14 +268,18 @@ final class AppModel {
     }
 
     private(set) var phase: Phase
-    private(set) var hosts: [HostQueue] = []
+    private(set) var hosts: [HostQueue] = [] {
+        didSet { pruneEvidence() }
+    }
     /// Every host and its agents; nil until read, or when this device may
     /// only decide.
     private(set) var fleet: FleetSnapshot?
     /// Home's board (`/api/device/home`) when this device operates and the
     /// dashboard serves it; then the lanes, Your turn included, come from
     /// it, as on the Mac. nil otherwise: lanes from the queue and Fleet.
-    private(set) var board: DeviceHome?
+    private(set) var board: DeviceHome? {
+        didSet { pruneEvidence() }
+    }
     /// Looks Good marks tendd confirmed (unit id to review key) that no
     /// board has shown yet: held over the board, as the Mac and the web
     /// do, until a board shows the unit reviewed, with another key, or
@@ -286,7 +290,9 @@ final class AppModel {
     /// refresh never brings a row back.
     private(set) var seenHeld: Set<String> = []
     /// What this device may do, as the dashboard last said.
-    private(set) var scope: DeviceScope = .decide
+    private(set) var scope: DeviceScope = .decide {
+        didSet { if scope != oldValue { fenceEvidence() } }
+    }
     /// Why the hosts could not be read (the queue may still be fine).
     private(set) var fleetProblem: String?
     /// What this dashboard serves the device beyond the hosts (`capture`,
@@ -294,7 +300,9 @@ final class AppModel {
     private(set) var features: Set<String> = []
     /// Bumped whenever this device's capabilities shrink: a device or
     /// Fleet read that started before then is stale and is dropped.
-    private var capability = UUID()
+    private var capability = UUID() {
+        didSet { fenceEvidence() }
+    }
     private(set) var history: [HostHistory] = []
     private(set) var loaded = false
     private(set) var historyLoaded = false
@@ -315,6 +323,9 @@ final class AppModel {
     /// What each reported result changed, by `evidenceKey`: read once per
     /// host and review, kept across redraws until sign-out.
     private(set) var evidence: [String: EvidenceRead] = [:]
+    /// The read in flight per key: a reply lands only while its token is
+    /// still the current one (access changed, or the read was replaced).
+    private var evidenceReads: [String: UUID] = [:]
 
     /// A result's changes, as far as they were read.
     enum EvidenceRead: Equatable, Sendable {
@@ -331,7 +342,10 @@ final class AppModel {
     /// sign-out or a new pairing, their late answers (a 401 included) are
     /// dropped instead of landing on the new one.
     private var session = UUID() {
-        didSet { closeAllResult = nil }
+        didSet {
+            closeAllResult = nil
+            fenceEvidence()
+        }
     }
     /// Why Sign out could not unpair this device on the dashboard; the key
     /// is kept so it can be retried.
@@ -800,7 +814,7 @@ final class AppModel {
         historyLoaded = false
         problem = nil
         failures = [:]
-        evidence = [:]
+        fenceEvidence()
         outcome = nil
         closeAllResult = nil
     }
@@ -1100,29 +1114,81 @@ final class AppModel {
         return nil
     }
 
+    /// Whether this host's diffs may be read from here: this host, or
+    /// another one this dashboard controls. A host registered in observe
+    /// mode (`control: false` in its queue section) is not read.
+    func evidenceAllowed(_ decision: PendingDecision) -> Bool {
+        decision.hostIsLocal || !observeOnly(decision.host)
+    }
+
+    /// Another host this dashboard only observes, as the board's or the
+    /// queue's section for it says.
+    private func observeOnly(_ alias: String) -> Bool {
+        if let section = board?.decisionHosts.first(where: { $0.alias == alias }) {
+            return !section.local && !section.control
+        }
+        if let section = hosts.first(where: { $0.alias == alias }) {
+            return !section.local && !section.control
+        }
+        return false
+    }
+
+    /// Forget every read, and let none in flight land: the device's access
+    /// changed (sign-out, a new pairing, a narrower scope).
+    private func fenceEvidence() {
+        evidence = [:]
+        evidenceReads = [:]
+    }
+
+    /// Drop the diffs of hosts that left control mode, shown or not.
+    private func pruneEvidence() {
+        guard !evidence.isEmpty || !evidenceReads.isEmpty else { return }
+        for key in Set(evidence.keys).union(evidenceReads.keys) {
+            guard let alias = key.split(separator: "\n", maxSplits: 1).first.map(String.init), observeOnly(alias) else { continue }
+            evidence[key] = nil
+            evidenceReads[key] = nil
+        }
+    }
+
     /// Read what a result changed, once: a read in flight or done is not
-    /// repeated, a failed one only when asked to (`retry`).
+    /// repeated; a failed one, or one the host could not serve just now
+    /// (busy, timed out, unreachable), only when asked to (`retry`).
     func loadEvidence(_ decision: PendingDecision, retry: Bool = false) async {
         guard let key = Self.evidenceKey(decision), case .result(let item) = decision.kind, let client else { return }
+        guard evidenceAllowed(decision) else {
+            evidence[key] = nil
+            evidenceReads[key] = nil
+            return
+        }
         switch evidence[key] {
-        case .loading?, .read?: return
+        case .loading?: return
+        case .read(let read)?: if !(retry && read.transient) { return }
         case .failed?: if !retry { return }
         case nil: break
         }
-        let mine = session
+        let token = UUID()
+        evidenceReads[key] = token
         evidence[key] = .loading
+        let mine = session
+        let result: EvidenceRead?
         do {
-            let read = try await client.reviewEvidence(id: item.id, host: decision.hostIsLocal ? nil : decision.host)
-            guard session == mine else { return }
-            evidence[key] = .read(read)
+            result = .read(try await client.reviewEvidence(id: item.id, host: decision.hostIsLocal ? nil : decision.host))
         } catch is CancellationError {
             // Left the screen: read it again when it comes back.
-            if session == mine, evidence[key] == .loading { evidence[key] = nil }
+            result = nil
         } catch {
             let message = handle(error, session: mine)
-            guard session == mine else { return }
-            evidence[key] = .failed(message)
+            result = .failed(message)
         }
+        // Access changed, the read was replaced, or the host left control
+        // while it was read: what came back is not shown.
+        guard session == mine, evidenceReads[key] == token else { return }
+        evidenceReads[key] = nil
+        guard evidenceAllowed(decision) else {
+            evidence[key] = nil
+            return
+        }
+        evidence[key] = result
     }
 
     // MARK: Deciding

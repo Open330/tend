@@ -778,6 +778,13 @@ struct ReviewEvidence: Decodable, Hashable, Sendable {
 
     var available: Bool { status == "available" }
 
+    /// Reasons a second read can fix: the source host was busy, slow, or
+    /// out of reach.
+    static let transientReasons: Set<String> = ["busy", "timed_out", "host_unreachable"]
+
+    /// Not available, for a reason a second read can fix.
+    var transient: Bool { !available && reason.map(Self.transientReasons.contains) == true }
+
     /// Why it cannot be shown, in the host's own words.
     var unavailableText: String { message ?? reason ?? "" }
 
