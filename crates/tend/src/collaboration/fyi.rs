@@ -306,7 +306,7 @@ mod tests {
         let crate::decision_queue::DecidedItem::HumanAnswer(seen) = &history.items[0] else {
             panic!("seen FYI is in history as answered by Seen");
         };
-        assert_eq!(seen.request.seen.as_ref(), Some(&first.seen));
+        assert_eq!(seen.request.seen.as_deref(), Some(&first.seen));
         assert_eq!(seen.request.attention, Some(Attention::Fyi));
     }
 }

@@ -124,7 +124,7 @@ pub struct HumanRequestEntry {
     pub attention: Option<crate::collaboration::fyi::Attention>,
     /// When the person saw this FYI. Only in history: Seen answers it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub seen: Option<crate::collaboration::fyi::SeenMark>,
+    pub seen: Option<Box<crate::collaboration::fyi::SeenMark>>,
 }
 
 impl HumanRequestEntry {
@@ -144,7 +144,7 @@ impl HumanRequestEntry {
             system: crate::collaboration::system_asks::system_ask_kind(request).is_some(),
             unanswerable: None,
             attention: Some(crate::collaboration::fyi::attention_of(request)),
-            seen: request.seen.clone(),
+            seen: request.seen.clone().map(Box::new),
         }
     }
 }
@@ -451,7 +451,6 @@ pub fn is_seen_fyi(request: &CollaborationRequest) -> bool {
 /// Join the three sources into one ordered, bounded queue. Inputs need not
 /// be sorted; `human` and `reviews` should already be open-only.
 #[must_use]
-
 pub fn assemble_queue(
     human: &[CollaborationRequest],
     agents: &[Agent],

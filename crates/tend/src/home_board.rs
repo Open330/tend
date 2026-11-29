@@ -1414,6 +1414,7 @@ const TEND_SERVICES: [&str; 4] = [
     "muxa:reply-wake",
 ];
 
+#[allow(clippy::struct_excessive_bools)] // facts read from the queue, each its own
 struct Decision {
     id: String,
     host: String,

@@ -934,10 +934,18 @@ struct TendCollaborationRequest: Decodable, Identifiable, Hashable, Sendable {
     let runID: String?
     let claimedAt: String?
     let replyReadAt: String?
+    /// The asker declared it FYI (`collaboration_fyi_v1`): information for
+    /// the person, no answer owed. Never counted as their turn.
+    var fyi: Bool? = nil
+    /// When the person saw this FYI (Seen completes it).
+    var seen: TendSeenMark? = nil
+
+    /// A human request its asker declared FYI.
+    var isFYI: Bool { fyi == true }
 
     enum CodingKeys: String, CodingKey {
         case id, from, to, kind, body, status, reply
-        case interruption, decision
+        case interruption, decision, fyi, seen
         case humanAction = "human_action"
         case expectsReply = "expects_reply"
         case workMode = "work_mode"
@@ -1039,6 +1047,8 @@ struct TendIPCResponse: Decodable, Sendable {
     let decisionHistory: TendLenient<TendDecisionHistory>?
     /// `decision_close_unanswerable`'s answer: what was closed and skipped.
     let decisionCloseUnanswerable: TendLenient<TendCloseOutcome>?
+    /// `decision_seen`'s answer (`collaboration_fyi_v1`).
+    let decisionSeen: TendLenient<TendSeenOutcome>?
     let workRecords: [TendLenient<TendWorkRecord>]?
     /// `swap_health`'s answer. Swap job requests also answer in `swap`,
     /// with another shape: that reads as nil rather than failing the reply.
@@ -1061,6 +1071,7 @@ struct TendIPCResponse: Decodable, Sendable {
         case decisionQueue = "decision_queue"
         case decisionHistory = "decision_history"
         case decisionCloseUnanswerable = "decision_close_unanswerable"
+        case decisionSeen = "decision_seen"
         case workRecords = "work_records"
         case workOperation = "work_operation"
         case askEntries = "ask_entries"
@@ -1727,6 +1738,42 @@ actor TendIPCClient {
             "by_label": "mac",
         ], timeout: 20)
         return response.decisionCloseUnanswerable?.value ?? TendCloseOutcome()
+    }
+
+    /// Seen: the person saw one of this Mac's FYIs (`collaboration_fyi_v1`).
+    /// tendd records it and completes the request with no wake; a decision
+    /// is refused, with tendd's words.
+    func decisionSeen(requestID: String) async throws -> TendSeenOutcome? {
+        guard capabilities.contains(tendFYICapability) else {
+            throw TendIPCError.server(String(localized: "Marking an FYI seen needs an updated tendd; update tend and restart tendd"))
+        }
+        let response = try await call(Self.decisionSeenRequest(requestID: requestID, host: nil), timeout: 10)
+        return response.decisionSeen?.value
+    }
+
+    /// Seen for one of another Fleet host's FYIs, sent through this Mac's
+    /// tendd over Fleet. That host's refusal comes back as the error.
+    func decisionSeenOnHost(host: String, requestID: String) async throws -> TendSeenOutcome? {
+        guard capabilities.contains(tendFYICapability) else {
+            throw TendIPCError.server(String(localized: "Marking an FYI seen needs an updated tendd; update tend and restart tendd"))
+        }
+        let response = try await call(Self.decisionSeenRequest(requestID: requestID, host: host), timeout: 20)
+        return response.decisionSeen?.value
+    }
+
+    /// The request body for Seen: `decision_seen` on this Mac's tendd, or
+    /// `decision_seen_on_host` for `host`; as the operator console, from
+    /// the Mac.
+    static func decisionSeenRequest(requestID: String, host: String?) -> [String: Any] {
+        var request: [String: Any] = [
+            "protocol": protocolVersion,
+            "kind": host == nil ? "decision_seen" : "decision_seen_on_host",
+            "request_id": requestID,
+            "origin": ["pane": "", "console": true],
+            "by_label": "mac",
+        ]
+        if let host { request["host"] = host }
+        return request
     }
 
     /// The calls a local agent session made since `since` and their

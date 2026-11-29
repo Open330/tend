@@ -354,17 +354,23 @@ struct BoardCounts: Decodable, Hashable, Sendable {
     let cantAnswer: Int?
     let inProgress: Int?
     var finished: Int?
-    /// Of `finished`, the main list: Finished's header. Its "N older" and
-    /// "N idle over a week" rows count their own.
+    /// Of `finished`, the main list: Finished's header. Its "Earlier" row
+    /// counts its own.
     var finishedShown: Int?
     var finishedOlder: Int?
     var finishedStale: Int?
+    /// Older and stale together: Finished's one "Earlier" row (idle over
+    /// a day). Absent from an older tendd: counted here.
+    var finishedEarlier: Int?
+    /// What only tells (`lanes.fyi`): never in Your turn's number.
+    var fyi: Int?
     var reviewed: Int?
     /// `complete` or `partial`, about the decision queues only.
     let coverage: String?
 
     enum CodingKeys: String, CodingKey {
-        case actionable, finished, reviewed, coverage
+        case actionable, finished, reviewed, coverage, fyi
+        case finishedEarlier = "finished_earlier"
         case yourTurn = "your_turn"
         case cantAnswer = "cant_answer"
         case inProgress = "in_progress"
@@ -386,6 +392,8 @@ struct BoardCounts: Decodable, Hashable, Sendable {
         finishedShown = number(.finishedShown)
         finishedOlder = number(.finishedOlder)
         finishedStale = number(.finishedStale)
+        finishedEarlier = number(.finishedEarlier)
+        fyi = number(.fyi)
         reviewed = number(.reviewed)
         coverage = (try? values.decodeIfPresent(String.self, forKey: .coverage)) ?? nil
     }
@@ -429,10 +437,10 @@ struct DeviceHome: Decodable, Hashable, Sendable {
 
         enum Parsed {
             case unit(BoardUnit)
-            case decision(TendPendingItem, host: String, actionable: Bool)
+            case decision(TendPendingItem, host: String, actionable: Bool, fyi: Bool)
         }
 
-        private enum Keys: String, CodingKey { case kind, host, actionable }
+        private enum Keys: String, CodingKey { case kind, host, actionable, attention }
 
         init(from decoder: Decoder) throws {
             let values = try decoder.container(keyedBy: Keys.self)
@@ -442,7 +450,9 @@ struct DeviceHome: Decodable, Hashable, Sendable {
             } else if let entry = try? TendPendingItem(from: decoder),
                       let host = (try? values.decodeIfPresent(String.self, forKey: .host)) ?? nil {
                 let actionable = (try? values.decodeIfPresent(Bool.self, forKey: .actionable)) ?? nil ?? false
-                item = .decision(entry, host: host, actionable: actionable)
+                // Absent (an older tendd) or anything else: a decision.
+                let fyi = ((try? values.decodeIfPresent(String.self, forKey: .attention)) ?? nil) == "fyi"
+                item = .decision(entry, host: host, actionable: actionable, fyi: fyi)
             } else {
                 item = nil
             }
@@ -455,7 +465,9 @@ struct DeviceHome: Decodable, Hashable, Sendable {
         let needsYou: RawLane
         let running: RawLane?
         let finished: RawLane?
-        enum CodingKeys: String, CodingKey { case running, finished, needsYou = "needs_you" }
+        /// What only tells; absent from an older tendd.
+        let fyi: RawLane?
+        enum CodingKeys: String, CodingKey { case running, finished, fyi, needsYou = "needs_you" }
     }
 
     init(from decoder: Decoder) throws {
@@ -476,6 +488,21 @@ struct DeviceHome: Decodable, Hashable, Sendable {
         var lanes: [Lane: [BoardGroup]] = [:]
         var undecoded: [Lane: Int] = [:]
         var cantAnswer: [PendingDecision] = []
+        var fyi: [PendingDecision] = []
+        var fyiUndecoded = 0
+        // FYI first: a question in Your turn that says it only tells (an
+        // in-between tendd) joins these, after them.
+        for group in raw.fyi?.groups ?? [] {
+            for entry in group.items ?? [] {
+                guard case .decision(let pending, let host, let actionable, _) = entry.item else {
+                    fyiUndecoded += 1
+                    continue
+                }
+                // Listed under FYI: it only tells, whatever it says.
+                let decision = PendingDecision(pending, host: host, hostIsLocal: local[host] ?? false, decidable: actionable, fyi: true)
+                if decision.fyi { fyi.append(decision) } else { fyiUndecoded += 1 }
+            }
+        }
         for (lane, rawLane) in [(Lane.yourTurn, raw.needsYou), (.inProgress, raw.running), (.finished, raw.finished)] {
             var groups: [BoardGroup] = []
             for group in rawLane?.groups ?? [] {
@@ -484,12 +511,14 @@ struct DeviceHome: Decodable, Hashable, Sendable {
                     switch entry.item {
                     case .unit(let unit):
                         items.append(.unit(unit))
-                    case .decision(let pending, let host, let actionable):
-                        let decision = PendingDecision(pending, host: host, hostIsLocal: local[host] ?? false, decidable: actionable)
+                    case .decision(let pending, let host, let actionable, let tells):
+                        let decision = PendingDecision(pending, host: host, hostIsLocal: local[host] ?? false, decidable: actionable, fyi: lane == .yourTurn && tells)
                         // Questions nobody can answer leave Your turn for
-                        // their own group.
+                        // their own group; so does what only tells.
                         if lane == .yourTurn, decision.unanswerable != nil {
                             cantAnswer.append(decision)
+                        } else if decision.fyi {
+                            fyi.append(decision)
                         } else {
                             items.append(.decision(decision))
                         }
@@ -506,6 +535,37 @@ struct DeviceHome: Decodable, Hashable, Sendable {
         self.lanes = lanes
         self.undecoded = undecoded
         self.cantAnswer = cantAnswer
+        self.fyi = fyi
+        self.fyiUndecoded = fyiUndecoded
+    }
+
+    /// FYI: what only tells, below Your turn and outside its number, in
+    /// the board's order. Seen clears one.
+    private(set) var fyi: [PendingDecision]
+    /// FYI entries this app could not read.
+    let fyiUndecoded: Int
+
+    /// FYI's number: tendd's, else what is listed.
+    var fyiCount: Int { counts?.fyi ?? (fyi.count + fyiUndecoded) }
+
+    /// The same board without these FYIs (a Seen tendd confirmed, not yet
+    /// off the board): their rows go and the count drops with them.
+    func hidingFYI(_ ids: Set<String>) -> DeviceHome {
+        let hidden = fyi.filter { ids.contains($0.id) }.count
+        guard hidden > 0 else { return self }
+        var copy = self
+        copy.fyi = fyi.filter { !ids.contains($0.id) }
+        if var counts = copy.counts {
+            counts.fyi = counts.fyi.map { max(0, $0 - hidden) }
+            copy.counts = counts
+        }
+        return copy
+    }
+
+    /// Finished's one "Earlier" row: tendd's `finished_earlier`, else the
+    /// units this app folded there.
+    func earlierCount(_ folded: FoldedLane) -> Int {
+        counts?.finishedEarlier ?? folded.earlier.count
     }
 
     /// Your turn's Can't be answered group, in the queue's order.
@@ -622,6 +682,7 @@ struct DeviceHome: Decodable, Hashable, Sendable {
             counts.finishedShown = counts.finishedShown.map { max(0, $0 - shown) }
             counts.finishedOlder = counts.finishedOlder.map { max(0, $0 - older) }
             counts.finishedStale = counts.finishedStale.map { max(0, $0 - stale) }
+            counts.finishedEarlier = counts.finishedEarlier.map { max(0, $0 - older - stale) }
             counts.reviewed = counts.reviewed.map { $0 + moved }
             copy.counts = counts
         }
@@ -645,15 +706,15 @@ struct DeviceHome: Decodable, Hashable, Sendable {
 }
 
 /// A lane after the Mac's folds (outside Your turn): possible helpers,
-/// empty sessions and older units each behind their own button, reviewed
-/// results behind "Show N reviewed".
+/// empty sessions and units idle over a day ("Earlier") each behind their
+/// own button, reviewed results behind "Show N reviewed".
 struct FoldedLane: Sendable {
     var groups: [BoardGroup] = []
     var helpers: [BoardUnit] = []
     var empty: [BoardUnit] = []
-    var older: [BoardUnit] = []
-    /// Idle over a week, after `older`.
-    var stale: [BoardUnit] = []
+    /// Idle over a day: tendd's `older` and `stale` in one row, folded,
+    /// never closed.
+    var earlier: [BoardUnit] = []
     var reviewed: [BoardUnit] = []
     /// What the lane lists: everything but the reviewed, folded units
     /// included (`DeviceHome.listedCount`).
@@ -670,8 +731,7 @@ struct FoldedLane: Sendable {
                 if unit.reviewed { reviewed.append(unit) }
                 else if unit.probableHelper { helpers.append(unit) }
                 else if unit.emptySession { empty.append(unit) }
-                else if unit.ageGroup == "stale" { stale.append(unit) }
-                else if !unit.recent { older.append(unit) }
+                else if unit.ageGroup == "stale" || !unit.recent { earlier.append(unit) }
                 else { shown.append(item) }
             }
             if !shown.isEmpty { groups.append(BoardGroup(project: group.project, system: group.system, items: shown)) }

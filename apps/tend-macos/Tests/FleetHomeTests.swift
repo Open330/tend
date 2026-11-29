@@ -984,3 +984,26 @@ private func claimed(from session: String, label: String = "claude@%1") -> Strin
     _ = cache.key(id: "v", revision: "caf\u{e9}")
     #expect(cache.key(id: "v", revision: "cafe\u{301}") == legacy("v", "cafe\u{301}"))
 }
+
+/// Finished folds one Earlier row: every unit idle over a day, a week or
+/// more included, counted as tendd's `finished_earlier` (older + stale).
+@Test func finishedFoldsEveryUnitIdleOverADayIntoOneEarlierRow() throws {
+    let now = try #require(TendUsageTimestamp.parse("2026-11-30T12:00:00Z"))
+    func finished(_ id: String, at: String) throws -> FleetWork {
+        let fields: [String: Any] = ["state": "idle", "state_entered_at": at, "last_prompt": "Task \(id)"]
+        return FleetBoard.work(for: TendHostedAgent(host: host, agent: try agent(fields, id: id), pane: nil), now: now)
+    }
+    let works = [
+        try finished("recent", at: "2026-11-30T10:00:00Z"),
+        try finished("day", at: "2026-11-28T12:00:00Z"),
+        try finished("week", at: "2026-11-10T12:00:00Z"),
+        try finished("month", at: "2026-10-01T12:00:00Z"),
+    ]
+    #expect(works.allSatisfy { $0.lane == .finished })
+    let counts = FleetBoard.counts(works: works, decisions: [], marks: FleetReviewMarks(), now: now)
+    #expect(counts.finished == 4)
+    #expect(counts.finishedShown == 1)
+    #expect(counts.finishedOlder == 1 && counts.finishedStale == 2)
+    #expect(counts.finishedEarlier == 3, "one Earlier row for older and stale alike")
+    #expect(counts.count(.finished) == 1, "the header counts the main list only")
+}

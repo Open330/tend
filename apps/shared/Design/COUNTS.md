@@ -8,14 +8,16 @@ and holds to the same rules. Plan: `docs/proposals/PARITY.md` P3 and P4.
 
 | Field | What it counts | Shown as |
 |---|---|---|
-| `your_turn` | Your turn's cards, decisions and work units together. A question nobody can answer is not one of them. Your turn never folds, so this is every card the lane shows. | Your turn's header, **and the badge**: the Mac rail's Home badge, the web's rail badge and `(N)` tab title, the iPhone tab, the iPad sidebar, and the iOS app icon (tendd's pushes carry it; silent badge updates when it changes). |
+| `your_turn` | Your turn's cards, decisions and work units together: decisions only. A question nobody can answer is not one of them, and neither is an FYI. Your turn never folds, so this is every card the lane shows. | Your turn's header, **and the badge**: the Mac rail's Home badge, the web's rail badge and `(N)` tab title, the iPhone tab, the iPad sidebar, and the iOS app icon (tendd's pushes carry it; silent badge updates when it changes). |
+| `fyi` | Open FYIs: questions their asker declared FYI (`attention: "fyi"`, docs/REVIEW.md "Decide or FYI"). Listed in `lanes.fyi`, each with Seen, until the person marks it seen. Not attention. | The "FYI (N)" group under Your turn. Never a badge. |
 | `actionable` | Of `your_turn`, the decisions the viewer can decide from here. A review on a host that does not take review decisions from here is not one. A work unit waiting in its pane is never one: it is answered in the pane. | Optional. A surface may say "N to decide here", but the badge stays `your_turn`. |
 | `cant_answer` | Questions nobody can answer. This is at least the number listed: a host's exact count when it reports one. | The "Can't be answered (N)" group, outside Your turn's number. |
 | `in_progress` | In progress's work units, including the ones folded behind "empty sessions", "possible helpers" or "older". | In progress's header. |
 | `finished` | Finished's work units not set aside with Looks Good, including the folded ones. | Not a header: the total behind the rows below. |
 | `finished_shown` | Of `finished`, the main list: units whose last turn was within a day, and that are not an empty session or a possible helper. | Finished's header. It counts only what the lane shows; each fold row says its own number. |
-| `finished_older` | Of `finished`, units whose last turn was one to seven days ago. | "N older". |
-| `finished_stale` | Of `finished`, units idle more than seven days. | "N idle over a week". |
+| `finished_older` | Of `finished`, units whose last turn was one to seven days ago. | Inside "Earlier". |
+| `finished_stale` | Of `finished`, units idle more than seven days. | Inside "Earlier". |
+| `finished_earlier` | `finished_older` + `finished_stale`: every unit whose last turn was over a day ago. Folded, never closed. | "Earlier (N)", Finished's one fold row by age. |
 | `reviewed` | Finished's units set aside with Looks Good. | "Show N reviewed". |
 | `coverage` | About the decision queues only. `complete` when every host has a queue read whole for every kind (questions, waiting agents, review items). `partial` when a host has no section, no queue, does not cover a kind, was cut, or could not be read. | When `partial`, a surface says so next to the number ("1 need you, maybe more") and never presents it as everything. |
 

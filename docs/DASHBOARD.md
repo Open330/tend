@@ -549,15 +549,23 @@ Home's lanes are computed in tendd, once for every client
   prompt (600 characters, Markdown marks dropped, as the Mac's review shows
   it), and `result`, the agent's last response or else its recap, cut to
   4,000 characters with `result_truncated` set when it was cut.
+- **FYI.** A question its asker declared FYI (`attention: "fyi"`) is not
+  in Your turn: it is in `lanes.fyi`, outside `your_turn` and every badge.
+  `POST /api/decisions/seen {request_id, host?}` marks one seen (on a Fleet
+  host through `fleet_decision_seen_v1`): it leaves every client's list and
+  history shows it seen. A decision is refused with 409. See
+  [REVIEW.md](REVIEW.md#decide-or-fyi).
 - **Backlog.** Queued Work that is not running is listed in `backlog`.
 - **Counts.** `counts` holds the numbers every client shows, one meaning
   each (`apps/shared/Design/COUNTS.md`): `your_turn` (Your turn's header
-  and the badge, without questions nobody can answer), `actionable`,
+  and the badge: decisions only, without questions nobody can answer and
+  without FYIs), `fyi` (the FYIs in `lanes.fyi`, never a badge), `actionable`,
   `cant_answer` (at least as many as listed, a host's exact count when it
   has one), `in_progress`, `finished` (not set aside with Looks Good),
   `finished_shown` (Finished's header: its main list only),
-  `finished_older` and `finished_stale` (its "N older" and "N idle over a
-  week" rows, by each unit's `age_group` from its last turn), `reviewed`, and `coverage` (of the decision queues: `complete` only when
+  `finished_older` and `finished_stale` (by each unit's `age_group` from
+  its last turn), `finished_earlier` (their sum: the one "Earlier" row for
+  everything idle over a day), `reviewed`, and `coverage` (of the decision queues: `complete` only when
   every host has a queue read whole for every kind). All are totals before
   a client's own filter. `/api/device/home` carries the same `counts`,
   uncut, and `reviewed_marks`. A lane's own `count` stays as before for older clients.

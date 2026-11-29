@@ -16,8 +16,8 @@ import { checksOf, decidedCard, isSystemAsk, safeHref } from "./needs-model.mjs"
 
 
 export const FINISHED_WINDOW_MS = 24 * 60 * 60 * 1000;
-/// Finished units idle longer than this fold into their own row, after
-/// "older" (tendd's STALE_FINISH).
+/// tendd's STALE_FINISH. Finished units idle longer than a day, this
+/// included, fold into one "Earlier" row (C1-A); kept for the age mark.
 export const STALE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
 /// An agent's last turn: its last prompt or response, whichever is later,
@@ -218,6 +218,9 @@ function decisionUnit(item, host, index) {
       remote,
       actionable: !remote || control,
       system,
+      // Declared information (`attention: "fyi"`): listed apart, outside
+      // Your turn and its number, cleared with Seen. Absent: a decision.
+      fyi: item.attention === "fyi",
       asker: item.from_alias ? `@${item.from_alias}` : item.from_pane || (system ? "tend" : null),
       // tendd names nobody: the page says "an agent" in its language.
       askerMissing: !item.from_alias && !item.from_pane && !system,
@@ -401,6 +404,21 @@ export function keepPayload(unit) {
   return unit.remote ? { ...payload, host: unit.host } : payload;
 }
 
+/// `POST /api/decisions/seen`: this FYI seen, with its host when it is
+/// another one.
+export function seenPayload(unit) {
+  const payload = { request_id: unit.id };
+  return unit.remote ? { ...payload, host: unit.host } : payload;
+}
+
+/// The FYI group below Your turn's decisions: its own number, never the
+/// badge's. `given` is tendd's unfiltered count when it sends one.
+function fyiGroup(units, filter, given) {
+  const filtered = Boolean(filter.host || filter.project);
+  const count = !filtered && Number.isInteger(given) ? Math.max(given, units.length) : units.length;
+  return { count, units };
+}
+
 /// `POST /api/decisions/close-unanswerable`: exactly these pairs.
 export function closeAllPayload(units) {
   const payload = { items: units.map((u) => ({ request_id: u.id, episode: u.unanswerable.episode })), by_label: "web" };
@@ -457,7 +475,6 @@ export function buildBoard({ decisions = null, history = null, fleet = null, now
       } else if (agent.state === "idle" && agent.awaiting_reply == null && (agent.last_response || agent.last_prompt)) {
         const at = lastTurn(agent);
         if (at && now - at <= window && at - now <= 60_000) lanes.finished.push(agentUnit(agent, host, "finished"));
-        else if (at && now - at > STALE_WINDOW_MS) lanes.finished.push({ ...agentUnit(agent, host, "finished"), older: true, stale: true });
         else if (at && now - at > window) lanes.finished.push({ ...agentUnit(agent, host, "finished"), older: true });
       }
     }
@@ -476,6 +493,10 @@ export function buildBoard({ decisions = null, history = null, fleet = null, now
     }
   }
 
+  // FYIs leave Your turn: their own group, oldest first.
+  const fyi = lanes.needsYou.filter((u) => u.fyi);
+  lanes.needsYou = lanes.needsYou.filter((u) => !u.fyi);
+  fyi.sort((a, b) => instant(a.since) - instant(b.since));
   // Your turn: the longest wait first; a decision before a unit on a tie.
   lanes.needsYou.sort((a, b) => instant(a.since) - instant(b.since) || (a.type === "decision" ? -1 : 1) - (b.type === "decision" ? -1 : 1));
   lanes.running.sort((a, b) => instant(b.since) - instant(a.since));
@@ -493,12 +514,16 @@ export function buildBoard({ decisions = null, history = null, fleet = null, now
     result[lane] = {
       count: counted.length,
       groups: groupByProject(visible.filter((u) => !u.older)),
-      older: visible.filter((u) => u.older && !u.stale && u.type !== "decided"),
-      stale: visible.filter((u) => u.stale),
+      // One "Earlier" row: every unit idle over a day.
+      older: visible.filter((u) => u.older && u.type !== "decided"),
       olderDecided: visible.filter((u) => u.older && u.type === "decided"),
       notes: notes[lane],
     };
-    if (lane === "needsYou") result[lane].cantAnswer = cantAnswerGroup(all, queueHosts, filter);
+    if (lane === "needsYou") {
+      result[lane].cantAnswer = cantAnswerGroup(all, queueHosts, filter);
+      result[lane].fyi = fyiGroup(fyi.filter(keep), filter, null);
+    }
+    if (lane === "finished") result[lane].earlier = result[lane].older.length;
   }
   const filtered = Boolean(filter.host || filter.project);
   if (filtered) {
@@ -514,7 +539,7 @@ export function buildBoard({ decisions = null, history = null, fleet = null, now
     projects,
     hosts: hostList(fleet, decisions),
     agentCount: hostsOf(fleet).reduce((sum, host) => sum + agentsOf(host).length, 0),
-    empty: LANES.every((lane) => lanes[lane].length === 0),
+    empty: LANES.every((lane) => lanes[lane].length === 0) && !fyi.length,
   };
 }
 
@@ -645,6 +670,18 @@ export function fromServerBoard(server, { history = null, filter = {}, now = Dat
       }
     }
   }
+  // Declared FYIs (`lanes.fyi`, C1-A): apart from Your turn. An older
+  // tendd sends none; one that lists an FYI in needs_you still has it
+  // moved here by its `attention`.
+  const fyi = [];
+  for (const group of server?.lanes?.fyi?.groups || []) {
+    for (const item of group.items || []) {
+      const unit = item.type === "decision" ? serverDecision(item, sections) : null;
+      if (unit) fyi.push({ ...unit, fyi: true });
+    }
+  }
+  for (const unit of lanes.needsYou.filter((u) => u.fyi)) if (!fyi.some((f) => f.id === unit.id && f.host === unit.host)) fyi.push(unit);
+  lanes.needsYou = lanes.needsYou.filter((u) => !u.fyi);
   const notes = { needsYou: [], running: [], finished: [] };
   for (const section of sections) {
     if (section.truncated) notes.needsYou.push({ key: "more", host: section.alias });
@@ -672,7 +709,8 @@ export function fromServerBoard(server, { history = null, filter = {}, now = Dat
     // The Mac's folds, outside Your turn: possible helpers, empty
     // sessions, then older than a day; reviewed units hide behind
     // "Show N reviewed".
-    const folds = { helpers: [], empty: [], older: [], stale: [], olderDecided: [], reviewed: [] };
+    // Everything idle over a day, older and stale, is one "Earlier" fold.
+    const folds = { helpers: [], empty: [], older: [], olderDecided: [], reviewed: [] };
     const shown = [];
     for (const unit of visible) {
       if (lane === "needsYou") shown.push(unit);
@@ -680,8 +718,7 @@ export function fromServerBoard(server, { history = null, filter = {}, now = Dat
       else if (unit.probableHelper) folds.helpers.push(unit);
       else if (unit.emptySession) folds.empty.push(unit);
       else if (unit.type === "decided" && unit.older) folds.olderDecided.push(unit);
-      else if (unit.ageGroup === "stale") folds.stale.push(unit);
-      else if (unit.recent === false || unit.older) folds.older.push(unit);
+      else if (unit.recent === false || unit.older || unit.ageGroup === "stale" || unit.ageGroup === "older") folds.older.push(unit);
       else shown.push(unit);
     }
     // tendd's numbers as given (apps/shared/Design/COUNTS.md); under a
@@ -706,6 +743,15 @@ export function fromServerBoard(server, { history = null, filter = {}, now = Dat
       // tendd's unfiltered number when it gives one.
       const given = server?.counts?.cant_answer;
       if (!filter.host && !filter.project && Number.isInteger(given)) result[lane].cantAnswer.count = Math.max(given, result[lane].cantAnswer.units?.length || 0);
+      result[lane].fyi = fyiGroup(fyi.filter(keep), filter, server?.counts?.fyi);
+    }
+    if (lane === "finished") {
+      // tendd's one Earlier number (older + stale) when it sends it,
+      // unfiltered; else the two it does send, else what is listed.
+      const c = server?.counts || {};
+      const sum = Number.isInteger(c.finished_older) && Number.isInteger(c.finished_stale) ? c.finished_older + c.finished_stale : null;
+      const earlier = Number.isInteger(c.finished_earlier) ? c.finished_earlier : sum;
+      result[lane].earlier = !filtered && Number.isInteger(earlier) ? Math.max(earlier, folds.older.length) : folds.older.length;
     }
   }
   const reviewedCount = result.finished.folds.reviewed.length;
@@ -724,7 +770,7 @@ export function fromServerBoard(server, { history = null, filter = {}, now = Dat
     observeHosts: sections.filter((s) => !s.local && s.control === false).map((s) => s.alias),
     backlog: (Array.isArray(server?.backlog) ? server.backlog : []).filter((b) => !filter.project || b.project === filter.project),
     reviewedCount,
-    empty: LANES.every((lane) => lanes[lane].length === 0) && !(server?.backlog || []).length,
+    empty: LANES.every((lane) => lanes[lane].length === 0) && !fyi.length && !(server?.backlog || []).length,
   };
 }
 
@@ -739,7 +785,6 @@ export function reviewQueue(board, scope = "day", now = Date.now()) {
   const all = [
     ...board.lanes.finished.groups.flatMap((g) => g.units),
     ...board.lanes.finished.older,
-    ...(board.lanes.finished.stale || []),
     ...(board.lanes.finished.olderDecided || []),
     ...Object.values(board.lanes.finished.folds || {}).flat(),
   ];

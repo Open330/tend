@@ -811,6 +811,7 @@ pub struct DelegationRef {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[allow(clippy::struct_excessive_bools)] // independent wire flags, each declared by the sender or daemon
 pub struct CollaborationRequest {
     /// Caller-generated UUID, reused for retries of the same immutable request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1145,6 +1146,7 @@ pub struct RoomContext {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)] // independent wire flags, each declared by the sender
 pub struct NewRequest {
     /// Caller-generated UUID, reused for retries of the same immutable request.
     #[serde(default, skip_serializing_if = "Option::is_none")]

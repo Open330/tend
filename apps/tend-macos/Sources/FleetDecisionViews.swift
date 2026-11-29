@@ -522,7 +522,7 @@ final class FleetDecisionFeed: ObservableObject {
 
     /// The write went through: the card leaves at once, and the queue that
     /// listed it is read again.
-    private func settle(_ decision: FleetDecision, model: AppModel) {
+    func settle(_ decision: FleetDecision, model: AppModel) {
         noteWritten(decision, mailboxAfter: model.inboxReadsStarted)
         model.homeBoard.requestDecisions(decision.host.local ? [.local] : [.remote])
     }
@@ -608,7 +608,7 @@ final class FleetDecisionFeed: ObservableObject {
         }
     }
 
-    private func record(_ decision: FleetDecision, model: AppModel, _ body: () async throws -> Void) async -> Bool {
+    func record(_ decision: FleetDecision, model: AppModel, _ body: () async throws -> Void) async -> Bool {
         busy.insert(decision.id)
         failures[decision.id] = nil
         defer { busy.remove(decision.id) }
