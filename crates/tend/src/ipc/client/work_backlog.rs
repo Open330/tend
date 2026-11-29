@@ -46,6 +46,42 @@ impl Client {
 
     /// Store one fetched external reference on a Work record. Requires
     /// `work_external_v1`.
+    /// Hold a task for Clean up (`work_hold_v1`); the hold's id.
+    pub async fn work_hold(
+        &self,
+        identity: &WorkIdentity,
+        accepted: &str,
+        ttl: std::time::Duration,
+    ) -> Result<String, RuntimeError> {
+        let req = serde_json::json!({
+            "protocol": PROTOCOL_VERSION,
+            "kind": "work_hold",
+            "identity": identity,
+            "accepted": accepted,
+            "ttl_secs": ttl.as_secs(),
+        });
+        let response = self.call_checked(&req).await?;
+        response["work_hold"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| RuntimeError::Daemon("tendd granted no hold".into()))
+    }
+
+    /// Release a hold [`Self::work_hold`] granted.
+    pub async fn work_release(
+        &self,
+        identity: &WorkIdentity,
+        hold_id: &str,
+    ) -> Result<(), RuntimeError> {
+        let req = serde_json::json!({
+            "protocol": PROTOCOL_VERSION,
+            "kind": "work_release",
+            "identity": identity,
+            "hold_id": hold_id,
+        });
+        self.call_checked(&req).await.map(|_| ())
+    }
+
     pub async fn work_external_upsert(
         &self,
         identity: &WorkIdentity,

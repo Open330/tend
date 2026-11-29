@@ -72,6 +72,7 @@ pub async fn settle(
 /// written, the outcome recorded with the current-result fence in its
 /// transaction, and on a failed fence the stage put back, each step
 /// durable before the next. Any crash resumes here.
+#[allow(clippy::too_many_lines)] // the steps of one journaled closure, in order
 async fn settle_one(
     reviews: &ReviewStore,
     works: &SharedWorkStore,
@@ -169,10 +170,26 @@ async fn settle_one(
     // The outcome, with the current-result fence in its transaction: a
     // result filed before this point leaves the task open; one filed after
     // it came after the task was done.
-    let (finished, done) = reviews
-        .finish_work_done_fenced(item.id.clone())
-        .await
-        .map_err(error)?;
+    let (finished, done) = match reviews.finish_work_done_fenced(item.id.clone()).await {
+        Ok(outcome) => outcome,
+        Err(failed) => {
+            // No outcome recorded: Done is tentative. Take it back before the
+            // lock is released, so nothing reads it; the journal stays at
+            // "writing Done" and the next settle decides again.
+            if previous != WorkStage::Done {
+                let _ = store
+                    .edit(
+                        identity.clone(),
+                        WorkEdit {
+                            stage: Some(previous),
+                            ..WorkEdit::default()
+                        },
+                    )
+                    .await;
+            }
+            return Err(error(failed));
+        }
+    };
     #[cfg(test)]
     pause(&item.id, 2).await;
     if !done {
@@ -252,10 +269,14 @@ fn run_fence(current: Option<u64>, generation: Option<u64>) -> Option<&'static s
 
 /// `item` as the store holds it after settling: an accept's answer carries
 /// what it did to the Work.
+///
+/// The settle runs on its own task: a caller that goes away (a dropped
+/// connection, a timed-out request) never stops a closure between its
+/// steps; it finishes, and the caller just does not hear about it.
 pub async fn settled(
     reviews: &ReviewStore,
     works: &SharedWorkStore,
-    runs: Option<&PipelineRunStore>,
+    runs: Option<std::sync::Arc<PipelineRunStore>>,
     item: ReviewItem,
 ) -> ReviewItem {
     if item
@@ -265,7 +286,11 @@ pub async fn settled(
     {
         return item;
     }
-    let finished = settle(reviews, works, runs).await;
+    let task = {
+        let (reviews, works) = (reviews.clone(), works.clone());
+        tokio::spawn(async move { settle(&reviews, &works, runs.as_deref()).await })
+    };
+    let finished = task.await.unwrap_or_default();
     if let Some(found) = finished.into_iter().find(|done| done.id == item.id) {
         return found;
     }
@@ -360,7 +385,7 @@ mod tests {
             WorkCloseState::Pending,
             "the intent is recorded with the acceptance"
         );
-        let item = settled(&reviews, &works, Some(&runs), accepted).await;
+        let item = settled(&reviews, &works, Some(runs.clone()), accepted).await;
         assert_eq!(item.work_close.unwrap().state, WorkCloseState::Done);
         assert_eq!(stage(&works, &identity).await, WorkStage::Done);
         // The person reopens it: nothing closes it again.
@@ -381,7 +406,7 @@ mod tests {
             .dispose(item.id.clone(), DispositionKind::Accepted, person(), None)
             .await
             .unwrap();
-        let _ = settled(&reviews, &works, Some(&runs), replay).await;
+        let _ = settled(&reviews, &works, Some(runs.clone()), replay).await;
         assert_eq!(stage(&works, &identity).await, WorkStage::InProgress);
     }
 
@@ -403,7 +428,7 @@ mod tests {
         let close = accepted.work_close.clone().unwrap();
         assert_eq!(close.state, WorkCloseState::LeftOpen);
         assert_eq!(close.reason.as_deref(), Some(crate::review::NEWER_RESULT));
-        let accepted = settled(&reviews, &works, Some(&runs), accepted).await;
+        let accepted = settled(&reviews, &works, Some(runs.clone()), accepted).await;
         assert!(
             accepted.disposition.is_some(),
             "the acceptance itself stands"
@@ -470,7 +495,7 @@ mod tests {
             .dispose(item.id.clone(), DispositionKind::Accepted, person(), None)
             .await
             .unwrap();
-        let accepted = settled(&reviews, &works, Some(&runs), accepted).await;
+        let accepted = settled(&reviews, &works, Some(runs.clone()), accepted).await;
         let close = accepted.work_close.unwrap();
         assert_eq!(close.state, WorkCloseState::LeftOpen);
         assert_eq!(close.reason.as_deref(), Some(NEWER_RUN));
@@ -511,7 +536,7 @@ mod tests {
             .dispose(item.id.clone(), DispositionKind::Accepted, person(), None)
             .await
             .unwrap();
-        let close = settled(&reviews, &works, Some(&runs), accepted)
+        let close = settled(&reviews, &works, Some(runs.clone()), accepted)
             .await
             .work_close
             .unwrap();
@@ -549,7 +574,16 @@ mod tests {
             .push((item.id.clone(), step, reached.clone(), resume.clone()));
         let task = {
             let (reviews, works, runs) = (reviews.clone(), works.clone(), runs.clone());
-            tokio::spawn(async move { settled(&reviews, &works, Some(&runs), accepted).await })
+            tokio::spawn(async move {
+                // `settle` on this task, so aborting it stops the closure as a
+                // crash would (`settled` would finish it on its own task).
+                let _ = accepted;
+                settle(&reviews, &works, Some(&runs))
+                    .await
+                    .into_iter()
+                    .next()
+                    .expect("one closure")
+            })
         };
         reached.notified().await;
         (reviews, works, runs, identity, filed, resume, task)
@@ -667,6 +701,66 @@ mod tests {
         let _ = settle(&reviews, &works, Some(&runs)).await;
         assert_eq!(stage(&works, &identity).await, WorkStage::Review);
         assert!(reviews.pending_work_closes().await.unwrap().is_empty());
+    }
+
+    /// The Work file cannot be written: the closure stays pending, nothing
+    /// in memory runs ahead of the file, and the next settle closes it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_save_leaves_the_closure_pending_and_the_stage_unchanged() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("works");
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("work.json");
+        let works: SharedWorkStore =
+            Arc::new(tokio::sync::Mutex::new(WorkStore::load(Some(path.clone()))));
+        let identity = WorkIdentity::new("app", "TASK-1");
+        works
+            .lock()
+            .await
+            .edit(
+                identity.clone(),
+                WorkEdit {
+                    title: Some("Fix the login".into()),
+                    stage: Some(WorkStage::Review),
+                    ..WorkEdit::default()
+                },
+            )
+            .await
+            .unwrap();
+        let reviews = ReviewStore::open(&dir.path().join("reviews.sqlite3")).unwrap();
+        let item = reviews
+            .create(result(work_target(None, None)))
+            .await
+            .unwrap();
+        reviews
+            .dispose(item.id.clone(), DispositionKind::Accepted, person(), None)
+            .await
+            .unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(
+            settle(&reviews, &works, None).await.is_empty(),
+            "nothing finished"
+        );
+        assert_eq!(
+            stage(&works, &identity).await,
+            WorkStage::Review,
+            "memory not ahead"
+        );
+        assert_eq!(reviews.pending_work_closes().await.unwrap().len(), 1);
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let finished = settle(&reviews, &works, None).await;
+        assert_eq!(
+            finished[0].work_close.as_ref().unwrap().state,
+            WorkCloseState::Done
+        );
+        let reloaded = WorkStore::load(Some(path));
+        assert_eq!(
+            reloaded.get(&identity).unwrap().metadata.stage,
+            WorkStage::Done,
+            "on disk"
+        );
     }
 
     #[tokio::test]

@@ -304,7 +304,9 @@ async fn route(
         body @ (RequestBody::WorkBacklog { .. }
         | RequestBody::WorkEdit { .. }
         | RequestBody::WorkRecordShow { .. }
-        | RequestBody::WorkExternalUpsert { .. }) => {
+        | RequestBody::WorkExternalUpsert { .. }
+        | RequestBody::WorkHold { .. }
+        | RequestBody::WorkRelease { .. }) => {
             let declarer = match &body {
                 RequestBody::WorkEdit { edit, .. }
                     if edit.touches_verification() || edit.checkout.is_some() =>

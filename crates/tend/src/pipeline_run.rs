@@ -337,6 +337,9 @@ pub enum PipelineRunError {
     Reserved(String),
     #[error("pipeline Run store I/O: {0}")]
     Io(#[from] std::io::Error),
+    /// Clean up holds the Work (`work_hold`); no new Run until it is done.
+    #[error("{}", crate::work_hold::HELD)]
+    Held(String),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -674,6 +677,9 @@ impl PipelineRunStore {
     ) -> Result<PipelineRun, PipelineRunError> {
         validate_registration(&registration)?;
         let mut inner = self.inner.lock().await;
+        if crate::work_hold::is_held(&registration.identity) {
+            return Err(PipelineRunError::Held(registration.identity.key()));
+        }
         let previous = inner.runs.get(&registration.identity).cloned();
         let queue_work = is_queue_work_id(&registration.identity.work_id);
         // The lease a queue launch registers under: pending (first

@@ -1916,12 +1916,22 @@ pub fn panes_on_every_server() -> std::result::Result<Vec<(String, PathBuf)>, St
     {
         use std::os::unix::fs::FileTypeExt;
         let uid = nix::unistd::getuid().as_raw();
-        if let Ok(entries) = std::fs::read_dir(tmpdir.join(format!("tmux-{uid}"))) {
-            for entry in entries.flatten() {
-                if entry.file_type().is_ok_and(|kind| kind.is_socket()) {
-                    sockets.push(entry.path());
+        let dir = tmpdir.join(format!("tmux-{uid}"));
+        match std::fs::read_dir(&dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry.map_err(|error| format!("{}: {error}", dir.display()))?;
+                    let kind = entry
+                        .file_type()
+                        .map_err(|error| format!("{}: {error}", entry.path().display()))?;
+                    if kind.is_socket() {
+                        sockets.push(entry.path());
+                    }
                 }
             }
+            // No tmux server has run as this user.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("{}: {error}", dir.display())),
         }
     }
     let mut panes = Vec::new();
@@ -1950,17 +1960,24 @@ pub fn panes_on_every_server() -> std::result::Result<Vec<(String, PathBuf)>, St
             read(String::from_utf8_lossy(&output.stdout).into_owned());
             continue;
         }
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let gone = stderr.contains("no server running")
-            || stderr.contains("error connecting to")
-            || stderr.contains("Connection refused");
-        if !gone {
+        if !server_gone(&String::from_utf8_lossy(&output.stderr)) {
+            let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(format!("{}: {}", socket.display(), stderr.trim()));
         }
     }
     panes.sort();
     panes.dedup();
     Ok(panes)
+}
+
+/// Whether tmux's error says nothing is listening on the socket (a server
+/// that exited), as opposed to one it could not reach (permission denied, a
+/// hung server), whose panes are unknown.
+fn server_gone(stderr: &str) -> bool {
+    stderr.contains("no server running")
+        || (stderr.contains("error connecting to")
+            && (stderr.contains("Connection refused")
+                || stderr.contains("No such file or directory")))
 }
 
 /// Every pane on the server with its window and current directory.
@@ -2779,6 +2796,21 @@ mod tests {
             legacy_binding: None,
             created_at: time::OffsetDateTime::UNIX_EPOCH,
         }
+    }
+
+    #[test]
+    fn only_a_server_that_is_gone_counts_as_having_no_panes() {
+        assert!(server_gone("no server running on /tmp/tmux-501/x"));
+        assert!(server_gone(
+            "error connecting to /tmp/tmux-501/x (Connection refused)"
+        ));
+        assert!(server_gone(
+            "error connecting to /tmp/tmux-501/x (No such file or directory)"
+        ));
+        assert!(!server_gone(
+            "error connecting to /tmp/tmux-501/x (Permission denied)"
+        ));
+        assert!(!server_gone("server exited unexpectedly"));
     }
 
     #[test]

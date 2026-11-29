@@ -244,7 +244,7 @@ async fn review_dispose(
             crate::work_accept::settled(
                 &ctx.reviews,
                 &ctx.work_store,
-                Some(&ctx.pipeline_runs),
+                Some(ctx.pipeline_runs.clone()),
                 item,
             )
             .await,

@@ -132,6 +132,9 @@ pub struct CleanupPreview {
     /// The id of the receipt that marks the worktree ("" without one).
     #[serde(skip)]
     receipt: String,
+    /// The accepted result the fence is on.
+    #[serde(skip)]
+    accepted: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -294,6 +297,14 @@ fn inspect_pr(
             pushes.len()
         ));
     };
+    // Pushed to as a URL (the remote's config may change before the push):
+    // only a URL Git does not rewrite again, so what is shown is where it
+    // goes.
+    if !resolves_to_itself(&path, push) {
+        return Err(format!(
+            "The push URL of {remote} is rewritten again by an insteadOf rule; Create PR needs a push URL that is where the push goes."
+        ));
+    }
     preview.remote_url = Some(redact(push));
     preview.push_url = Some(push.clone());
     let repo = repo_slug(&url).ok_or_else(|| {
@@ -359,35 +370,27 @@ async fn pr_create_with(
             link_warning: None,
         });
     }
-    let (
-        Some(path),
-        Some(branch),
-        Some(base),
-        Some(remote),
-        Some(push_url),
-        Some(repo),
-        Some(head),
-    ) = (
+    let (Some(path), Some(branch), Some(base), Some(push_url), Some(repo), Some(head)) = (
         preview.path.as_deref(),
         preview.branch.as_deref(),
         preview.base.as_deref(),
-        preview.remote.as_deref(),
         preview.push_url.as_deref(),
         preview.repo.as_deref(),
         preview.head_commit.as_deref(),
-    )
-    else {
+    ) else {
         bail!("Create PR is not available");
     };
-    // The previewed commit, through the remote whose one push URL the
-    // preview showed: Git resolves it exactly as `remote get-url --push`
-    // did (passing that URL back would rewrite it again through
-    // `insteadOf`). The token was checked against a fresh preview just now,
-    // so neither the remote nor the commit moved. Never forced.
+    // The previewed commit to the previewed URL, not through the remote's
+    // name: an edit of the remote after the preview cannot move the push.
+    // The URL resolves to itself (checked again here, just before), so no
+    // `insteadOf` rewrites it either. Never forced.
+    if !resolves_to_itself(path, push_url) {
+        bail!("The task changed since you looked; check again.");
+    }
     let refspec = format!("{head}:refs/heads/{branch}");
     if let Err(error) = git::git_env(
         path,
-        &["push", remote, refspec.as_str()],
+        &["push", push_url, refspec.as_str()],
         &[("GIT_TERMINAL_PROMPT", "0".as_ref())],
     ) {
         bail!(
@@ -481,6 +484,7 @@ pub async fn cleanup_preview(client: &Client, identity: &WorkIdentity) -> Result
             worktree: None,
             nothing: true,
             token: token(&[&fence, "blocked"]),
+            accepted: fence.split('|').next().unwrap_or_default().to_owned(),
             fence,
             receipt: String::new(),
         });
@@ -551,6 +555,7 @@ pub async fn cleanup_preview(client: &Client, identity: &WorkIdentity) -> Result
         worktree,
         nothing,
         token,
+        accepted: fence.split('|').next().unwrap_or_default().to_owned(),
         fence,
         receipt,
     })
@@ -713,6 +718,39 @@ pub async fn cleanup(client: &Client, identity: &WorkIdentity, token: &str) -> R
     if let Some(reason) = preview.reason {
         bail!("{reason}");
     }
+    // tendd checks the fence and holds the task while Clean up acts: no
+    // reopen and no new Run until it is released (or lapses).
+    if !client
+        .hello(std::time::Duration::from_secs(3))
+        .await
+        .is_ok_and(|hello| {
+            hello
+                .capabilities
+                .iter()
+                .any(|cap| cap == tend::work_hold::CAPABILITY)
+        })
+    {
+        bail!(
+            "this tendd cannot hold a task for Clean up ({}); update tend",
+            tend::work_hold::CAPABILITY
+        );
+    }
+    let hold = client
+        .work_hold(identity, &preview.accepted, tend::work_hold::MAX_HOLD)
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let done = clean_held(client, identity, &preview).await;
+    let _ = client.work_release(identity, &hold).await;
+    Ok(done)
+}
+
+/// The destructive steps, under tendd's hold, each fenced again.
+async fn clean_held(
+    client: &Client,
+    identity: &WorkIdentity,
+    preview: &CleanupPreview,
+) -> CleanupDone {
+    let preview = preview.clone();
     let mut done = CleanupDone::default();
     for owned in &preview.close {
         // The fence holds through every destructive step.
@@ -771,7 +809,7 @@ pub async fn cleanup(client: &Client, identity: &WorkIdentity, token: &str) -> R
             },
         }
     }
-    Ok(done)
+    done
 }
 
 fn remove_worktree(root: &Path, identity: &WorkIdentity, expected: &str) -> Result<()> {
@@ -881,6 +919,11 @@ fn repo_slug(url: &str) -> Option<String> {
     } else {
         format!("{host}/{owner}/{repo}")
     })
+}
+
+/// Whether Git would push to `url` as is (no `insteadOf` rewrites it).
+fn resolves_to_itself(dir: &Path, url: &str) -> bool {
+    git_line(dir, &["ls-remote", "--get-url", url]).as_deref() == Some(url)
 }
 
 /// A URL without the credentials it may carry (`https://user:token@host`).
@@ -1425,14 +1468,23 @@ mod tests {
                 .count(),
             1
         );
-        // A rewrite rule on the shown URL: the push still lands where the
-        // preview said, not rewritten a second time.
+        // A push URL that a rule would rewrite again: refused, since the
+        // destination shown would not be where the push goes.
         let decoy = dir.path().join("decoy.git");
+        let alias = "alias:app";
+        let first = format!("url.{}.insteadOf", remote_dir.display());
+        let second = format!("url.{}.insteadOf", decoy.display());
+        run(&repo, &["remote", "set-url", "--push", "origin", alias]);
+        run(&repo, &["config", &first, alias]);
         run(
-            dir.path(),
-            &["init", "-q", "--bare", decoy.to_str().unwrap()],
+            &repo,
+            &["config", &second, &remote_dir.display().to_string()],
         );
-        let alias = "alias:";
+        let rewritten = pr_preview_with(&client, &identity, &tools).await.unwrap();
+        assert!(!rewritten.enabled);
+        assert!(rewritten.reason.unwrap().contains("insteadOf"));
+        run(&repo, &["config", "--unset", &second]);
+        run(&repo, &["config", "--unset", &first]);
         run(
             &repo,
             &[
@@ -1440,51 +1492,8 @@ mod tests {
                 "set-url",
                 "--push",
                 "origin",
-                &format!("{alias}app"),
+                remote_dir.to_str().unwrap(),
             ],
-        );
-        run(
-            &repo,
-            &[
-                "config",
-                &format!("url.{}.insteadOf", remote_dir.display()),
-                &format!("{alias}app"),
-            ],
-        );
-        run(
-            &repo,
-            &[
-                "config",
-                &format!("url.{}.insteadOf", decoy.display()),
-                &remote_dir.display().to_string(),
-            ],
-        );
-        std::fs::remove_file(&made).unwrap();
-        commit("after the rewrite");
-        let rewritten = pr_preview_with(&client, &identity, &tools).await.unwrap();
-        assert!(rewritten.enabled, "{:?}", rewritten.reason);
-        assert_eq!(
-            rewritten.remote_url.as_deref(),
-            Some(remote_dir.to_str().unwrap())
-        );
-        pr_create_with(&client, &identity, &rewritten.token, &tools)
-            .await
-            .unwrap();
-        assert_eq!(
-            Some(run(&remote_dir, &["rev-parse", "refs/heads/task/fix"])),
-            rewritten.head_commit,
-            "pushed where the preview said"
-        );
-        assert!(
-            std::process::Command::new("git")
-                .arg("-C")
-                .arg(&decoy)
-                .args(["rev-parse", "--verify", "--quiet", "refs/heads/task/fix"])
-                .output()
-                .unwrap()
-                .stdout
-                .is_empty(),
-            "never rewritten twice"
         );
         // Two push URLs: no single destination to name.
         run(
@@ -1592,6 +1601,27 @@ mod tests {
             .review_dispose(&item.id, DispositionKind::Accepted, &person, None)
             .await
             .unwrap();
+        // tendd holds the task for Clean up: no reopen meanwhile.
+        let hold = client
+            .work_hold(&identity, &item.id, std::time::Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert!(
+            client
+                .work_hold(&identity, &item.id, std::time::Duration::from_secs(30))
+                .await
+                .is_err(),
+            "one hold at a time"
+        );
+        let refused = client
+            .work_edit(&identity, &edit(tend::work::WorkStage::InProgress))
+            .await
+            .unwrap_err();
+        assert!(
+            refused.to_string().contains("Clean up is running"),
+            "{refused}"
+        );
+        client.work_release(&identity, &hold).await.unwrap();
         // Reopened after the Accept: refused, and the old token with it.
         client
             .work_edit(&identity, &edit(tend::work::WorkStage::InProgress))
@@ -1608,6 +1638,13 @@ mod tests {
         client.review_create(&result).await.unwrap();
         let newer = cleanup_preview(&client, &identity).await.unwrap();
         assert!(newer.reason.unwrap().contains("newest result"));
+        assert!(
+            client
+                .work_hold(&identity, &item.id, std::time::Duration::from_secs(30))
+                .await
+                .is_err(),
+            "tendd refuses a hold on a result that is not the newest"
+        );
         let _ = shutdown.send(());
         handle.await.unwrap();
     }

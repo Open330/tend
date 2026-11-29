@@ -3,7 +3,9 @@ use crate::dashboard::work_store::SharedWorkStore;
 use crate::pipeline_run::PipelineRunStore;
 use crate::review::ReviewStore;
 
-/// Serve `work_backlog`, `work_edit` and `work_record_show`.
+/// Serve `work_backlog`, `work_edit`, `work_record_show`, `work_hold` and
+/// `work_release`.
+#[allow(clippy::too_many_lines)] // one arm per request; each delegates
 pub(super) async fn response(
     work_store: &SharedWorkStore,
     reviews: &ReviewStore,
@@ -96,6 +98,94 @@ pub(super) async fn response(
                 },
             )
         }
+        RequestBody::WorkHold {
+            identity,
+            accepted,
+            ttl_secs,
+        } => (
+            "work_hold",
+            match hold(
+                work_store,
+                reviews,
+                pipeline_runs,
+                &identity,
+                &accepted,
+                ttl_secs,
+            )
+            .await
+            {
+                Ok(id) => Response {
+                    work_hold: Some(id),
+                    ..Response::ok()
+                },
+                Err(refusal) => Response::err(refusal),
+            },
+        ),
+        RequestBody::WorkRelease { identity, hold_id } => {
+            crate::work_hold::release(&identity, &hold_id);
+            ("work_release", Response::ok())
+        }
         _ => ("work", Response::err("not a Work backlog request")),
     }
+}
+
+/// Check Clean up's fence and take the hold, with the Run and Work stores
+/// held so neither a new Run nor a reopen lands between the two.
+async fn hold(
+    work_store: &SharedWorkStore,
+    reviews: &ReviewStore,
+    pipeline_runs: &PipelineRunStore,
+    identity: &crate::work::WorkIdentity,
+    accepted: &str,
+    ttl_secs: u64,
+) -> Result<String, String> {
+    use crate::review::{DispositionKind, ReviewTarget, WorkCloseState};
+    let runs = pipeline_runs.hold().await;
+    let store = work_store.lock().await;
+    let record = store
+        .get(identity)
+        .ok_or_else(|| format!("no Work record for {}", identity.key()))?;
+    if record.metadata.stage != crate::work::WorkStage::Done {
+        return Err("the task is not done".into());
+    }
+    let newest = reviews
+        .for_work(
+            identity.workspace_id.clone(),
+            identity.work_id.clone(),
+            1,
+            true,
+        )
+        .await
+        .map_err(|error| error.to_string())?
+        .items
+        .pop()
+        .filter(|item| item.id == accepted)
+        .ok_or("the accepted result is not the task's newest any more")?;
+    let closed = newest
+        .disposition
+        .as_ref()
+        .is_some_and(|d| d.kind == DispositionKind::Accepted)
+        && newest
+            .work_close
+            .as_ref()
+            .is_some_and(|close| close.state == WorkCloseState::Done);
+    if !closed {
+        return Err("the result did not close the task".into());
+    }
+    let generation = match &newest.target {
+        ReviewTarget::Work {
+            pipeline_generation,
+            ..
+        } => *pipeline_generation,
+        _ => None,
+    };
+    if let Some(current) = runs.generation(identity) {
+        if generation != Some(current) {
+            return Err("a newer run of the task started after the accepted result".into());
+        }
+    }
+    let id = crate::work_hold::take(identity, std::time::Duration::from_secs(ttl_secs.max(1)))?;
+    drop(store);
+    drop(runs);
+    Ok(id)
 }

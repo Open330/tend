@@ -696,7 +696,7 @@ async fn review_local(
             crate::work_accept::settled(
                 &state.reviews,
                 &state.work_store,
-                state.home_sources.pipeline_runs.as_deref(),
+                state.home_sources.pipeline_runs.clone(),
                 item,
             )
             .await,
