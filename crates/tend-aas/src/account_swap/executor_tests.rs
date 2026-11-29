@@ -339,6 +339,7 @@ fn launch() -> PaneLaunch {
         top_pid: AGENT,
         line: LaunchLine::bare("codex"),
         resumed_id: None,
+        bound: None,
     }
 }
 
@@ -348,6 +349,7 @@ fn claude_launch() -> PaneLaunch {
         top_pid: WRAPPER,
         line: LaunchLine::bare("claude"),
         resumed_id: None,
+        bound: None,
     }
 }
 

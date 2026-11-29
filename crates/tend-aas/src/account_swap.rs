@@ -639,18 +639,24 @@ fn value_flags(kind: AgentKind) -> &'static [&'static str] {
 /// The agent's own arguments with any earlier resume removed and every
 /// positional word dropped.
 fn resume_free_args(args: &[String], kind: AgentKind) -> Vec<String> {
-    read_args(args, kind).kept
+    read_args(args, kind, true).kept
 }
 
 /// What [`read_args`] found besides the words it keeps.
 struct ReadArgs {
     kept: Vec<String>,
+    /// The session the agent was started on, as written (`--resume <id>`,
+    /// `resume <id>`).
+    session: Option<String>,
     /// A word was dropped as positional: the initial prompt, or a word of
     /// it.
     positional: bool,
     /// The first kept flag whose value may hold a space (a path, a prompt,
     /// JSON, a `-c key=value`).
     spaced_value: Option<String>,
+    /// The first kept option the parse does not know: it may take a value,
+    /// and joined, that value may have come apart (`--name="a --intent"`).
+    unknown: Option<String>,
 }
 
 /// Value flags whose value never holds a space: a model, a mode, a count.
@@ -677,30 +683,83 @@ fn spaceless_value(flag: &str) -> bool {
     )
 }
 
-/// The agent's arguments read as the provider reads them: a value flag
-/// takes the next word, `--` ends the options (every word after it is
-/// positional), and only Codex's first positional names a subcommand.
-fn read_args(args: &[String], kind: AgentKind) -> ReadArgs {
+/// Options known to take no value, per agent: what a joined line may carry
+/// besides [`spaceless_value`] flags.
+fn known_switch(kind: AgentKind, flag: &str) -> bool {
+    match kind {
+        AgentKind::ClaudeCode => matches!(
+            flag,
+            "--dangerously-skip-permissions"
+                | "--allow-dangerously-skip-permissions"
+                | "--verbose"
+                | "--debug"
+                | "--ide"
+                | "--strict-mcp-config"
+                | "--chrome"
+                | "--no-chrome"
+        ),
+        AgentKind::Codex => matches!(
+            flag,
+            "--yolo"
+                | "--dangerously-bypass-approvals-and-sandbox"
+                | "--full-auto"
+                | "--search"
+                | "--oss"
+                | "--no-alt-screen"
+        ),
+        _ => false,
+    }
+}
+
+/// The agent's arguments read as the provider reads them — the one parse
+/// both a relaunch and session discovery use. A value flag takes the next
+/// word; `--` ends the options (every word after it is positional); only
+/// Codex's first positional names a subcommand, and `resume` takes its
+/// session as its first positional, its options before or after it
+/// (`codex resume --model o3 <id>`); Claude's `--resume` takes a value
+/// only when one follows. The session is kept only before any prompt word
+/// unless `exact` (a joined prompt's prose may name one).
+fn read_args(args: &[String], kind: AgentKind, exact: bool) -> ReadArgs {
     let flags = value_flags(kind);
     let mut read = ReadArgs {
         kept: Vec::new(),
+        session: None,
         positional: false,
         spaced_value: None,
+        unknown: None,
     };
-    let mut iter = args.iter();
+    let set_session = |read: &mut ReadArgs, id: Option<&String>| {
+        if read.session.is_none() && (exact || !read.positional) {
+            read.session = id.cloned();
+        }
+    };
+    // Codex: inside `resume`, before its session word.
+    let mut resuming = false;
+    let mut subcommand_seen = false;
+    let mut iter = args.iter().peekable();
     while let Some(arg) = iter.next() {
         let arg = arg.as_str();
         match (kind, arg) {
-            (AgentKind::ClaudeCode, "--resume" | "-r" | "--session-id") => {
-                iter.next();
+            (AgentKind::ClaudeCode, "--resume" | "-r") => {
+                let value = iter.next_if(|next| !next.starts_with('-'));
+                set_session(&mut read, value);
+            }
+            (AgentKind::ClaudeCode, "--session-id") => {
+                let value = iter.next();
+                set_session(&mut read, value);
             }
             (AgentKind::ClaudeCode, "--continue" | "-c" | "--fork-session") => {}
             (AgentKind::ClaudeCode, _)
-                if arg.starts_with("--resume=") || arg.starts_with("--session-id=") => {}
-            (AgentKind::Codex, "resume") if !read.positional => {
-                // `resume <id>` or `resume --last`.
-                iter.next();
+                if arg.starts_with("--resume=") || arg.starts_with("--session-id=") =>
+            {
+                let value = arg.split_once('=').map(|(_, id)| id.to_owned());
+                set_session(&mut read, value.as_ref());
             }
+            (AgentKind::Codex, "resume") if !subcommand_seen && !read.positional => {
+                subcommand_seen = true;
+                resuming = true;
+            }
+            (AgentKind::Codex, "--last" | "--all") if subcommand_seen => resuming = false,
             (_, "--") => {
                 // Whatever follows is positional — a prompt that starts
                 // with a dash among it — and is dropped with the `--`.
@@ -722,9 +781,18 @@ fn read_args(args: &[String], kind: AgentKind) -> ReadArgs {
                             read.kept.push(value.clone());
                         }
                     }
+                } else if !known_switch(kind, name) && read.unknown.is_none() {
+                    read.unknown = Some(name.to_owned());
                 }
             }
-            _ => read.positional = true,
+            _ if resuming => {
+                resuming = false;
+                set_session(&mut read, Some(&arg.to_owned()));
+            }
+            _ => {
+                subcommand_seen = true;
+                read.positional = true;
+            }
         }
     }
     read
@@ -744,11 +812,13 @@ fn check_flags_are_the_agents(
     if line.exact {
         return Ok(());
     }
-    let read = read_args(args, kind);
+    let read = read_args(args, kind, false);
     let why = if read.positional {
         Some("a prompt or other positional words".to_owned())
     } else if let Some(flag) = read.spaced_value {
         Some(format!("`{flag}`, whose value may hold spaces"))
+    } else if let Some(flag) = read.unknown {
+        Some(format!("`{flag}`, an option it does not know"))
     } else if args.iter().any(|word| word.contains('\\')) {
         Some("an escaped character".to_owned())
     } else {
@@ -925,6 +995,18 @@ pub struct PaneLaunch {
     /// The session id the agent was started on (`--resume <id>`, `resume
     /// <id>`), which is all tend has for a screen-detected row.
     pub resumed_id: Option<String>,
+    /// The processes [`find_launch_exact`] bound the line to, by their
+    /// starts: rechecked right before the agent is stopped.
+    pub bound: Option<Bound>,
+}
+
+/// The incarnations a launch line was read from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bound {
+    /// The process the line was read from: the `aas` wrapper, or the agent.
+    pub line_pid: u32,
+    pub line_start: String,
+    pub agent_start: String,
 }
 
 /// The provider session id an agent's joined command line names.
@@ -947,41 +1029,12 @@ fn after_program(words: &[String], kind: AgentKind) -> &[String] {
 }
 
 /// The session id the agent was started on (`--resume <id>`, `resume
-/// <id>`), read with the same boundaries as a relaunch: a flag's value is
-/// no option, nothing after `--` is, and only Codex's first positional
-/// names a subcommand. `exact` words are the process's own argv; joined
-/// ones stop at the first positional — the prompt's prose may hold a
-/// UUID after `--resume`, which the agent was never started on.
+/// <id>`), by [`read_args`]: the parse a relaunch uses. `exact` words are
+/// the process's own argv; joined ones count only before the prompt.
 fn session_id_in(words: &[String], kind: AgentKind, exact: bool) -> Option<String> {
-    let flags = value_flags(kind);
-    let uuid = |id: &str| (uuid::Uuid::parse_str(id).is_ok()).then(|| id.to_owned());
-    let mut positional = false;
-    let mut iter = after_program(words, kind).iter();
-    while let Some(word) = iter.next() {
-        let word = word.as_str();
-        match (kind, word) {
-            (_, "--") => break,
-            (AgentKind::ClaudeCode, "--resume" | "-r" | "--session-id") => {
-                return iter.next().and_then(|id| uuid(id));
-            }
-            (AgentKind::ClaudeCode, _)
-                if word.starts_with("--resume=") || word.starts_with("--session-id=") =>
-            {
-                return word.split_once('=').and_then(|(_, id)| uuid(id));
-            }
-            (AgentKind::Codex, "resume") if !positional => {
-                return iter.next().and_then(|id| uuid(id));
-            }
-            (_, flag) if flag.starts_with('-') => {
-                if !flag.contains('=') && flags.contains(&flag) {
-                    iter.next();
-                }
-            }
-            _ if !exact => break,
-            _ => positional = true,
-        }
-    }
-    None
+    read_args(after_program(words, kind), kind, exact)
+        .session
+        .filter(|id| uuid::Uuid::parse_str(id).is_ok())
 }
 
 /// Which process the launch line was read from: the `aas` wrapper, or the
@@ -1042,6 +1095,7 @@ fn find_joined(processes: &[ProcessInfo], pane_pid: u32, kind: AgentKind) -> Opt
             top_pid: top.pid,
             line,
             resumed_id: session_id_in(&words, kind, false),
+            bound: None,
         },
         line_pid,
     })
@@ -1074,17 +1128,18 @@ impl ProcessReads for LiveProcesses {
 
 /// [`find_launch`], with the launch line — and the session id it was
 /// started on — taken from the processes' own argv words: what a relaunch
-/// types back. Each argv is bound to the process the table lists: its
-/// start is read before and after the argv and a fresh table, all must
-/// agree, and the fresh table must find the same agent, wrapper and
-/// command lines. Anything less keeps the joined line, which
+/// types back, bound to the processes the table lists. Their starts are
+/// read before and after the argv and a fresh table; the fresh table must
+/// find the same agent, wrapper and command lines, and the argv must be
+/// the one the table shows. A process that changed while it was read is an
+/// error, never a fallback. Only an argv that cannot be read whole, on a
+/// process verified unchanged, leaves the joined line, which
 /// [`relaunch_line`] relaunches only where it is unambiguous.
-#[must_use]
 pub(crate) fn find_launch_exact(
     processes: &[ProcessInfo],
     pane_pid: u32,
     kind: AgentKind,
-) -> Option<PaneLaunch> {
+) -> Result<PaneLaunch, String> {
     bind_launch(processes, pane_pid, kind, &LiveProcesses)
 }
 
@@ -1093,60 +1148,68 @@ pub(crate) fn bind_launch(
     pane_pid: u32,
     kind: AgentKind,
     reads: &dyn ProcessReads,
-) -> Option<PaneLaunch> {
-    let first = find_joined(processes, pane_pid, kind)?;
-    let joined = first.launch.clone();
-    Some(bound(&first, processes, pane_pid, kind, reads).unwrap_or(joined))
-}
-
-fn bound(
-    first: &Found,
-    processes: &[ProcessInfo],
-    pane_pid: u32,
-    kind: AgentKind,
-    reads: &dyn ProcessReads,
-) -> Option<PaneLaunch> {
+) -> Result<PaneLaunch, String> {
+    const CHANGED: &str = "the agent's processes changed while they were read; left alone";
+    let first = find_joined(processes, pane_pid, kind)
+        .ok_or_else(|| format!("no running {kind} process in the pane"))?;
     let line_pid = first.line_pid;
     let agent_pid = first.launch.agent_pid;
-    let starts = |reads: &dyn ProcessReads| Some((reads.start(line_pid)?, reads.start(agent_pid)?));
-    let before = starts(reads)?;
-    let line_argv = reads.argv(line_pid)?;
+    let starts = || Some((reads.start(line_pid)?, reads.start(agent_pid)?));
+    let (line_start, agent_start) =
+        starts().ok_or("could not read when the agent's processes started; left alone")?;
+    let line_argv = reads.argv(line_pid);
     let agent_argv = if agent_pid == line_pid {
         line_argv.clone()
     } else {
-        reads.argv(agent_pid)?
+        reads.argv(agent_pid)
     };
     let fresh = reads.table(pane_pid);
-    let second = find_joined(&fresh, pane_pid, kind)?;
+    let second = find_joined(&fresh, pane_pid, kind).ok_or(CHANGED)?;
     let cmdline = |table: &[ProcessInfo], pid: u32| {
         table
             .iter()
             .find(|p| p.pid == pid)
             .map(|p| p.cmdline.clone())
     };
-    let same = second.line_pid == line_pid
+    let unchanged = second.line_pid == line_pid
         && second.launch.agent_pid == agent_pid
         && second.launch.top_pid == first.launch.top_pid
         && [line_pid, agent_pid].iter().all(|&pid| {
             cmdline(&fresh, pid).is_some() && cmdline(&fresh, pid) == cmdline(processes, pid)
-        });
-    if !same || starts(reads)? != before {
-        return None;
+        })
+        && starts() == Some((line_start.clone(), agent_start.clone()));
+    if !unchanged {
+        return Err(CHANGED.into());
     }
-    if !argv_matches(&line_argv, &cmdline(&fresh, line_pid)?)
-        || !argv_matches(&agent_argv, &cmdline(&fresh, agent_pid)?)
-    {
-        return None;
+    let bound = Some(Bound {
+        line_pid,
+        line_start,
+        agent_start,
+    });
+    let (Some(line_argv), Some(agent_argv)) = (line_argv, agent_argv) else {
+        // Not readable whole (macOS loses an empty argument): the joined
+        // line of a process verified unchanged.
+        return Ok(PaneLaunch {
+            bound,
+            ..first.launch
+        });
+    };
+    let matches = |argv: &[String], pid: u32| {
+        cmdline(&fresh, pid).is_some_and(|shown| argv_matches(argv, &shown))
+    };
+    if !matches(&line_argv, line_pid) || !matches(&agent_argv, agent_pid) {
+        return Err(CHANGED.into());
     }
     let line = if first.launch.line.account_at.is_some() {
-        LaunchLine::from_aas_argv(line_argv)?
+        LaunchLine::from_aas_argv(line_argv).ok_or(CHANGED)?
     } else {
         LaunchLine::bare_argv(line_argv)
     };
-    Some(PaneLaunch {
+    Ok(PaneLaunch {
         line,
         resumed_id: session_id_in(&agent_argv, kind, true),
-        ..first.launch.clone()
+        bound,
+        ..first.launch
     })
 }
 
@@ -2207,7 +2270,12 @@ fn plan(
                 backend,
                 shell,
             }) => {
-                let process_start = tend::agent_conversation::process_start(launch.agent_pid);
+                // The start the line was bound to, not a later read: a
+                // process started since would pair the old line with it.
+                let process_start = launch.bound.as_ref().map_or_else(
+                    || tend::agent_conversation::process_start(launch.agent_pid),
+                    |bound| Some(bound.agent_start.clone()),
+                );
                 let runtime = runtime_conversation(agent.kind, launch.agent_pid);
                 let registry = Some(agent.session_id.as_str()).filter(|id| resumable_id(id));
                 let (session_id, source) = match conversation_for(
@@ -3105,12 +3173,27 @@ fn conversation_for(
 /// were swapped in between, and this one may have moved on.
 fn still_as_planned(planned: &Planned) -> Result<(), String> {
     let pid = planned.launch.agent_pid;
-    let owner = find_launch(
+    let now = find_joined(
         &pane_processes(planned.pane.pane_pid),
         planned.pane.pane_pid,
         planned.agent.kind,
-    )
-    .map(|launch| launch.agent_pid);
+    );
+    // The line was read from these processes: the wrapper (or the agent)
+    // it came from, and the pane's top process, must still be them.
+    if let Some(bound) = &planned.launch.bound {
+        let same = now.as_ref().is_some_and(|now| {
+            now.line_pid == bound.line_pid && now.launch.top_pid == planned.launch.top_pid
+        }) && tend::agent_conversation::process_start(bound.line_pid).as_deref()
+            == Some(bound.line_start.as_str());
+        if !same {
+            return Err(
+                "the processes the relaunch was read from changed since the swap was planned; \
+                 left alone"
+                    .into(),
+            );
+        }
+    }
+    let owner = now.map(|now| now.launch.agent_pid);
     // Planned to start anew: a conversation saved since then (the agent was
     // prompted in between) would be lost to the new one.
     if planned.fresh
@@ -3347,8 +3430,7 @@ fn locate(
         return Err("the pane's process id is unknown".into());
     }
     let processes = processes.of(pane.pane_pid);
-    let launch = find_launch_exact(&processes, pane.pane_pid, agent.kind)
-        .ok_or_else(|| format!("no running {} process in the pane", agent.kind))?;
+    let launch = find_launch_exact(&processes, pane.pane_pid, agent.kind)?;
     // A pane started *with* the agent (`new-window 'aas e …'`) has no shell
     // behind it: it is kept open past the exit and respawned in place, which
     // only the tmux-family backends can do.
@@ -6274,35 +6356,121 @@ pub(crate) mod tests {
 
     /// The argv is used only when it is the listed process's: the same
     /// program and words, its start unchanged across the reads, and the
-    /// table read again finding the same agent and wrapper.
+    /// table read again finding the same agent and wrapper. Anything else
+    /// is a process that changed while read: refused, never the old line.
     #[test]
-    fn an_argv_not_bound_to_the_listed_process_is_not_the_launch() {
+    fn an_argv_not_bound_to_the_listed_process_is_refused() {
         let agent: &[&str] = &["claude", "--dangerously-skip-permissions", "fix it"];
         let processes = [proc(30, 10, 1, &joined(agent))];
-        let exact = |reads: &Reads| {
-            bind_launch(&processes, 10, AgentKind::ClaudeCode, reads)
-                .unwrap()
-                .line
-                .exact
-        };
-        assert!(exact(&Reads::new(&processes, &[(30, agent)])));
+        let bind = |reads: &Reads| bind_launch(&processes, 10, AgentKind::ClaudeCode, reads);
+        let launch = bind(&Reads::new(&processes, &[(30, agent)])).unwrap();
+        assert!(launch.line.exact);
+        assert_eq!(
+            launch.bound,
+            Some(Bound {
+                line_pid: 30,
+                line_start: "epoch:1".into(),
+                agent_start: "epoch:1".into(),
+            })
+        );
         // Another program under the pid now.
-        assert!(!exact(&Reads::new(&processes, &[(30, &["zsh", "-l"])])));
+        assert!(bind(&Reads::new(&processes, &[(30, &["zsh", "-l"])])).is_err());
         // The same program with other words: not the listed process.
-        assert!(!exact(&Reads::new(
+        assert!(bind(&Reads::new(
             &processes,
             &[(30, &["claude", "--model", "x", "fix it"])]
-        )));
+        ))
+        .is_err());
         // Started anew between the reads.
         let mut reused = Reads::new(&processes, &[(30, agent)]);
         reused.starts.insert(30, vec!["epoch:1", "epoch:2"]);
-        assert!(!exact(&reused));
-        // The table read again has another agent, or the agent another parent.
+        assert!(bind(&reused).is_err());
+        // No start to bind to.
+        let mut unknown = Reads::new(&processes, &[(30, agent)]);
+        unknown.starts.clear();
+        assert!(bind(&unknown).is_err());
+        // The table read again has another agent.
         let mut moved = Reads::new(&processes, &[(30, agent)]);
         moved.table = vec![proc(31, 10, 1, &joined(agent))];
-        assert!(!exact(&moved));
-        // No argv that keeps every argument (macOS lost an empty one).
-        assert!(!exact(&Reads::new(&processes, &[])));
+        assert!(bind(&moved).is_err());
+        // No argv that keeps every argument (macOS lost an empty one), on
+        // a process verified unchanged: its joined line, still bound.
+        let joined_only = bind(&Reads::new(&processes, &[])).unwrap();
+        assert!(!joined_only.line.exact);
+        assert!(joined_only.bound.is_some());
+    }
+
+    /// The wrapper is bound too: a replaced `aas` under the same pid is
+    /// refused.
+    #[test]
+    fn a_wrapper_started_anew_is_refused() {
+        let wrapper: &[&str] = &["aas", "e", "a@claude", "--dangerously-skip-permissions"];
+        let agent: &[&str] = &["claude", "--dangerously-skip-permissions"];
+        let processes = [
+            proc(20, 10, 1, &joined(wrapper)),
+            proc(30, 20, 2, &joined(agent)),
+        ];
+        let mut reads = Reads::new(&processes, &[(20, wrapper), (30, agent)]);
+        assert_eq!(
+            bind_launch(&processes, 10, AgentKind::ClaudeCode, &reads)
+                .unwrap()
+                .bound
+                .unwrap()
+                .line_pid,
+            20
+        );
+        reads.asked.borrow_mut().clear();
+        reads.starts.insert(20, vec!["epoch:1", "epoch:9"]);
+        assert!(bind_launch(&processes, 10, AgentKind::ClaudeCode, &reads).is_err());
+    }
+
+    /// Codex's `resume` takes its options on either side of the session,
+    /// and Claude's `--resume` a value only when one follows: neither eats
+    /// an option as the id.
+    #[test]
+    fn resume_options_stay_options() {
+        let id = "fe0c63c6-3902-49cc-a0d9-044640b863f0";
+        let words = |line: &str| line.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        let codex = words(&format!("codex resume --model o3 {id}"));
+        assert_eq!(
+            session_id_in(&codex, AgentKind::Codex, true).as_deref(),
+            Some(id)
+        );
+        let typed = relaunch_line(
+            &LaunchLine::bare_argv(codex),
+            AgentKind::Codex,
+            "019a",
+            "b",
+            BareMode::Wrap,
+        )
+        .unwrap();
+        assert!(typed.contains("--model o3"), "{typed}");
+        assert!(typed.ends_with("resume 019a"), "{typed}");
+        assert!(!typed.contains(id), "{typed}");
+        let last = words("codex resume --last --yolo");
+        let typed = relaunch_line(
+            &LaunchLine::bare_argv(last),
+            AgentKind::Codex,
+            "019a",
+            "b",
+            BareMode::Wrap,
+        )
+        .unwrap();
+        assert!(
+            typed.contains("--yolo") && !typed.contains("--last"),
+            "{typed}"
+        );
+        let claude = words("claude --resume --model opus");
+        assert_eq!(session_id_in(&claude, AgentKind::ClaudeCode, true), None);
+        let typed = relaunch_line(
+            &LaunchLine::bare_argv(claude),
+            AgentKind::ClaudeCode,
+            "S",
+            "b",
+            BareMode::Wrap,
+        )
+        .unwrap();
+        assert!(typed.ends_with("--model opus --resume S"), "{typed}");
     }
 
     /// `ps` escapes a newline in the prompt; the argv still binds by its
@@ -6405,6 +6573,8 @@ pub(crate) mod tests {
         assert!(typed.contains("--model opus"), "{typed}");
         for ambiguous in [
             "aas e a@claude --append-system-prompt be --intent x",
+            // `--name="triage --intent"`, joined.
+            "aas e a@claude --name=triage --intent",
             "aas e a@claude --add-dir=/a --model opus",
             "aas e a@claude --dangerously-skip-permissions fix\\012it",
         ] {
@@ -6768,6 +6938,7 @@ pub(crate) mod tests {
                 top_pid: 71,
                 line,
                 resumed_id: None,
+                bound: None,
             },
             pane: test_pane(pane),
             backend: tend::backend::default_backend(),
@@ -6870,6 +7041,7 @@ pub(crate) mod tests {
                 top_pid: 71,
                 line: bare.clone(),
                 resumed_id: None,
+                bound: None,
             },
             pane: test_pane("%1"),
             backend: tend::backend::default_backend(),
@@ -6916,6 +7088,7 @@ pub(crate) mod tests {
                 top_pid: 71,
                 line: LaunchLine::bare("claude"),
                 resumed_id: None,
+                bound: None,
             },
             pane,
             backend: tend::backend::default_backend(),
