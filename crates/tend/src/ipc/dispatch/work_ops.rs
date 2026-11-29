@@ -15,6 +15,20 @@ pub(super) async fn handle(
         body @ RequestBody::WorkUpStatus { .. } => work_up_status(ctx, conn, turn, body).await,
         body @ RequestBody::WorkCommand { .. } => work_command(ctx, conn, turn, body).await,
         body @ RequestBody::AgentStart { .. } => agent_start(ctx, conn, turn, body).await,
+        RequestBody::TaskPreview { request, host } => {
+            turn.kind = "task_preview";
+            Ok(Flow::Respond(task_response(
+                true,
+                ctx.work_up.task(request, host.as_deref(), true).await,
+            )))
+        }
+        RequestBody::TaskStart { request, host } => {
+            turn.kind = "task_start";
+            Ok(Flow::Respond(task_response(
+                false,
+                ctx.work_up.task(request, host.as_deref(), false).await,
+            )))
+        }
         body @ RequestBody::MuxSnapshotList => mux_snapshot_list(ctx, conn, turn, body).await,
         body @ RequestBody::MuxSnapshotSave => mux_snapshot_save(ctx, conn, turn, body).await,
         body @ RequestBody::MuxSnapshotPlan { .. } => {
@@ -117,6 +131,16 @@ async fn agent_start(
         }
     };
     Ok(Flow::Respond(response))
+}
+
+fn task_response(
+    preview: bool,
+    result: Result<serde_json::Value, crate::task_control::TaskStartFailure>,
+) -> Response {
+    match result {
+        Ok(value) => Response::with_task(preview, value),
+        Err(failure) => Response::task_failed(failure),
+    }
 }
 
 // WS-F: snapshot

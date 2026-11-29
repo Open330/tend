@@ -356,6 +356,56 @@ fn agent_start_request_decodes_and_response_encodes() {
     assert!(plain.get("agent_start").is_none());
 }
 
+#[test]
+fn task_requests_decode_and_responses_encode() {
+    let request: Request = serde_json::from_str(
+        r#"{"protocol":6,"kind":"task_start","request":{"prompt":"fix it","selected":"/srv/app","checkout":"worktree","bypass_permissions":true}}"#,
+    )
+    .unwrap();
+    match request.body {
+        RequestBody::TaskStart { request, host } => {
+            assert_eq!(
+                request.checkout,
+                crate::task_control::CheckoutChoice::Worktree
+            );
+            assert!(request.bypass_permissions && host.is_none());
+        }
+        other => panic!("{other:?}"),
+    }
+    let preview: Request = serde_json::from_str(
+        r#"{"protocol":6,"kind":"task_preview","request":{"prompt":"p","selected":"/srv/app"},"host":"local"}"#,
+    )
+    .unwrap();
+    assert!(matches!(preview.body, RequestBody::TaskPreview { .. }));
+    // A misspelled field is refused, not dropped.
+    assert!(serde_json::from_str::<Request>(
+        r#"{"protocol":6,"kind":"task_start","request":{"prompt":"p","selected":"/a","worktree":true}}"#
+    )
+    .is_err());
+    assert!(CAPABILITIES.contains(&"task_start_v1"));
+    let plain = serde_json::to_value(Response::ok()).unwrap();
+    assert!(plain.get("task_start").is_none() && plain.get("task_start_error").is_none());
+    let failed = serde_json::to_value(Response::task_failed(
+        crate::task_control::TaskStartFailure::message("no"),
+    ))
+    .unwrap();
+    assert_eq!(failed["ok"], false);
+    assert_eq!(failed["error"], "no");
+    assert_eq!(failed["task_start_error"]["message"], "no");
+}
+
+#[tokio::test]
+async fn a_task_on_another_host_is_refused_before_anything_runs() {
+    let manager = WorkUpManager::new(PathBuf::from("/tmp/tend-work-remote-test.sock"));
+    let request = crate::task_control::TaskStartRequest {
+        prompt: "p".into(),
+        selected: "/srv/app".into(),
+        ..Default::default()
+    };
+    let error = manager.task(request, Some("dev"), false).await.unwrap_err();
+    assert!(error.message.contains("this host"), "{error}");
+}
+
 // WS-F: snapshot
 #[test]
 fn mux_snapshot_requests_decode_the_documented_shapes() {

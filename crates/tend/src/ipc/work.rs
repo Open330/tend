@@ -250,6 +250,43 @@ impl WorkUpManager {
         }
     }
 
+    /// `tend new --json` (`--dry-run` for a preview) on this host, sharing
+    /// the `work_command` concurrency cap. Another host is refused: v1 of
+    /// the Task contract starts tasks where the daemon runs.
+    pub(super) async fn task(
+        &self,
+        request: crate::task_control::TaskStartRequest,
+        host: Option<&str>,
+        dry_run: bool,
+    ) -> Result<serde_json::Value, crate::task_control::TaskStartFailure> {
+        use crate::task_control::TaskStartFailure;
+        if let Some(host) = work_control::remote_host_alias(host) {
+            return Err(TaskStartFailure::message(format!(
+                "tasks start on this host's tendd only; run `tend new` on {host}"
+            )));
+        }
+        request.validate()?;
+        let mut args = request.arguments(dry_run);
+        if let Some(path) = &self.config_path {
+            args.splice(0..0, ["--config".into(), path.display().to_string()]);
+        }
+        let _permit = self.commands.try_acquire().map_err(|_| {
+            TaskStartFailure::message(format!(
+                "at most {MAX_CONCURRENT_WORK_COMMANDS} work commands may run at once"
+            ))
+        })?;
+        let output = work_control::execute_work_command(
+            &work_control::resolve_tend_binary(),
+            &args,
+            None,
+            Some(&self.socket_path),
+            crate::task_control::LIMITS,
+        )
+        .await
+        .map_err(|error| TaskStartFailure::message(error.to_string()))?;
+        crate::task_control::parse_output(&output)
+    }
+
     pub(super) async fn start(
         self: &Arc<Self>,
         request: WorkUpRequest,
