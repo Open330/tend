@@ -106,6 +106,9 @@ struct FleetWork: Identifiable, Sendable {
     /// response, no recap. It folds behind a lane's "empty sessions" row.
     var isEmptySession = false
 
+    /// The timestamp shared by the Finished card label and age groups.
+    var finishedTime: Date? { lastTurn ?? lastChange ?? since }
+
     var id: String {
         switch source {
         case .work(let identity): "work:\(identity.id)"
@@ -845,7 +848,7 @@ extension FleetBoard {
 
     /// By the unit's last turn, else (no turn known) its last change.
     static func ageGroup(_ work: FleetWork, now: Date = .now) -> FleetAgeGroup {
-        guard let turn = work.lastTurn ?? work.lastChange ?? work.since else { return .recent }
+        guard let turn = work.finishedTime else { return .recent }
         let age = now.timeIntervalSince(turn)
         if age > staleFinish { return .stale }
         if age > recentFinish { return .older }
