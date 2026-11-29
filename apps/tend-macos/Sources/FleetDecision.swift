@@ -26,6 +26,8 @@ struct FleetDecision: Identifiable, Hashable, Sendable {
     /// The asking agent's session, to find its checkout and its pane.
     let askerSessionID: String?
     let workID: String?
+    /// The workspace of `workID`, when the asker recorded it.
+    var workspaceID: String? = nil
     let since: Date?
     let evidence: [TendEvidence]
     /// tendd opened it itself (peer recovery, a reply for a gone sender),
@@ -135,6 +137,7 @@ struct FleetDecision: Identifiable, Hashable, Sendable {
         asker = entry.fromAlias.map { "@\($0)" } ?? (entry.fromPane.isEmpty ? nil : entry.fromPane)
         askerSessionID = entry.fromSessionID.nilIfEmpty
         workID = entry.workID
+        workspaceID = entry.workspaceID
         since = TendUsageTimestamp.parse(entry.createdAt)
         evidence = entry.decision?.evidence ?? []
         isSystemAsk = entry.system == true || Self.tendServices.contains(entry.fromSessionID)
@@ -154,6 +157,7 @@ struct FleetDecision: Identifiable, Hashable, Sendable {
         asker = request.from.label
         askerSessionID = request.from.agentSessionID.nilIfEmpty
         workID = request.workID
+        workspaceID = request.workspaceID
         since = TendUsageTimestamp.parse(request.createdAt)
         evidence = request.decision?.evidence ?? []
         isSystemAsk = Self.tendServices.contains(request.from.agentSessionID)
@@ -168,6 +172,7 @@ struct FleetDecision: Identifiable, Hashable, Sendable {
         asker = item.requestedBy.label ?? (item.requestedBy.kind == "agent" ? String(localized: "an agent") : String(localized: "a person"))
         askerSessionID = item.target.sessionID
         workID = item.target.work
+        workspaceID = item.target.workspace
         since = item.requestedAt.flatMap(TendUsageTimestamp.parse)
         evidence = item.allEvidence
     }
