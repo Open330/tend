@@ -7,29 +7,35 @@ import SwiftUI
 // MARK: - Rules
 
 enum TaskResult {
-    /// The decisions that belong to a task: asked by one of its agents (or
-    /// helpers), or recorded against its Work id on one of its hosts.
-    /// Questions nobody can answer stay in Your turn's folded group.
+    /// The decisions that belong to a task. One that names a Work belongs
+    /// to that Work alone: the same id in the same workspace (when both
+    /// say), on one of the task's hosts. One that names none belongs to the
+    /// task whose agent (or helper) asked it. Questions nobody can answer
+    /// stay in Your turn's folded group.
     static func decisions(
         in decisions: [FleetDecision],
         agentIDs: Set<String>,
-        workID: String?,
+        work: TendWorkIdentity?,
         hostAliases: Set<String>
     ) -> [FleetDecision] {
         decisions.filter { decision in
             guard !decision.isUnanswerable else { return false }
-            if let asker = decision.askerAgentID, agentIDs.contains(asker) { return true }
-            guard let workID, let recorded = decision.workID else { return false }
-            return recorded == workID && hostAliases.contains(decision.host.alias)
+            guard let recorded = decision.workID, !recorded.isEmpty else {
+                return decision.askerAgentID.map(agentIDs.contains) ?? false
+            }
+            guard let work, recorded == work.workID else { return false }
+            if let workspace = decision.workspaceID, !workspace.isEmpty, workspace != work.workspaceID { return false }
+            // A Work whose last agent is gone has no hosts left to compare.
+            return hostAliases.isEmpty || hostAliases.contains(decision.host.alias)
         }
     }
 
     static func decisions(for work: FleetWork, in decisions: [FleetDecision]) -> [FleetDecision] {
-        let workID: String? = if case .work(let identity) = work.source { identity.workID } else { nil }
+        let identity: TendWorkIdentity? = if case .work(let identity) = work.source { identity } else { nil }
         return self.decisions(
             in: decisions,
             agentIDs: Set((work.agents + work.helpers).map(\.id)),
-            workID: workID,
+            work: identity,
             hostAliases: Set(work.hostAliases)
         )
     }
@@ -142,7 +148,8 @@ final class TaskChangesSummaryModel: ObservableObject {
     /// otherwise since the branch base, else the uncommitted changes alone.
     nonisolated static func read(_ source: ChangesSource, start: TaskStart? = nil) async -> Phase {
         guard source.isLocal else { return .unavailable(.remote(source.hostAlias)) }
-        guard let path = source.path, !path.isEmpty else { return .unavailable(.noPath) }
+        // A recorded start names the checkout; a pane's directory can wander.
+        guard let path = start?.path ?? source.path, !path.isEmpty else { return .unavailable(.noPath) }
         guard FileManager.default.fileExists(atPath: path) else {
             return .unavailable(start == nil ? .noPath : .error(String(localized: "This folder no longer exists")))
         }
@@ -162,7 +169,12 @@ final class TaskChangesSummaryModel: ObservableObject {
         }
         let branch = status.branch.displayName
         let movedTo: String? = if let expected = start?.branch, status.branch.head != expected { branch } else { nil }
-        if let start, let counts = await snapshotCounts(since: start.snapshot, root: root, git: git) {
+        if let start {
+            // Never another comparison in its place: a count under the
+            // task-start label must be one.
+            guard let counts = await snapshotCounts(since: start.snapshot, root: root, git: git) else {
+                return .unavailable(.error(String(localized: "Couldn't compare this checkout with the task's start")))
+            }
             return .loaded(TaskChangesSummary(
                 root: root, branch: branch, base: String(start.snapshot.prefix(8)), sinceTaskStart: true,
                 files: counts.count, added: counts.reduce(0) { $0 + ($1.added ?? 0) },
@@ -196,28 +208,54 @@ final class TaskChangesSummaryModel: ObservableObject {
         ))
     }
 
-    /// The whole tree now, tracked and untracked (not ignored), against
-    /// the start snapshot: staged into a scratch index, never the
-    /// repository's own, so nothing the person staged moves. Nil when the
-    /// snapshot is not a commit here or git fails.
+    /// The whole tree now against the start snapshot: every file the index
+    /// tracks plus the untracked ones not ignored, staged into a scratch
+    /// index and a scratch object store, so neither what the person staged
+    /// nor the repository's objects change. Clean filters run as they do
+    /// for `git status`. A submodule counts as its recorded commit, not its
+    /// working tree. Nil when the snapshot is not a commit here, git fails,
+    /// or the answer was cut.
     nonisolated static func snapshotCounts(since snapshot: String, root: String, git: GitRunner) async -> [LineCounts]? {
         guard TendRevisionSpec.isCommitSHA(snapshot) else { return nil }
         let verify = await git.run(["rev-parse", "--verify", "--quiet", "--end-of-options", snapshot + "^{commit}"], in: root, limit: 4096, timeout: 10)
         guard verify.status == 0 else { return nil }
-        let index = (NSTemporaryDirectory() as NSString).appendingPathComponent("tend-task-index-\(UUID().uuidString)")
-        defer {
-            try? FileManager.default.removeItem(atPath: index)
-            try? FileManager.default.removeItem(atPath: index + ".lock")
+        let objectsPath = await git.run(["rev-parse", "--path-format=absolute", "--git-path", "objects"], in: root, limit: 4096, timeout: 5)
+        let objects = objectsPath.stdoutText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard objectsPath.status == 0, objects.hasPrefix("/") else { return nil }
+        let tracked = await git.run(["ls-files", "-z"], in: root, limit: ChangesLoader.statusLimit, timeout: 15)
+        guard tracked.status == 0, !tracked.truncated else { return nil }
+
+        let dir = (NSTemporaryDirectory() as NSString).appendingPathComponent("tend-task-\(UUID().uuidString)")
+        let scratchObjects = (dir as NSString).appendingPathComponent("objects")
+        guard (try? FileManager.default.createDirectory(atPath: scratchObjects, withIntermediateDirectories: true)) != nil else { return nil }
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let scratch = GitScratch(index: (dir as NSString).appendingPathComponent("index"), objects: scratchObjects, alternate: objects)
+        // Only the tracked files still on disk: `add -A` already records the
+        // removal of one that is gone.
+        let present = tracked.stdout.split(separator: 0).filter { path in
+            FileManager.default.fileExists(atPath: (root as NSString).appendingPathComponent(String(decoding: path, as: UTF8.self)))
         }
-        let read = await git.run(["read-tree", snapshot], in: root, limit: 64 * 1024, timeout: 15, indexFile: index)
+        let pathspecs = (dir as NSString).appendingPathComponent("tracked")
+        guard FileManager.default.createFile(atPath: pathspecs, contents: Data(present.joined(separator: [0]))) else { return nil }
+
+        let read = await git.run(["read-tree", snapshot], in: root, limit: 64 * 1024, timeout: 15, scratch: scratch)
         guard read.status == 0 else { return nil }
-        let add = await git.run(["add", "-A", "--", "."], in: root, limit: 64 * 1024, timeout: 30, indexFile: index)
+        let add = await git.run(["add", "-A", "--", "."], in: root, limit: 64 * 1024, timeout: 30, scratch: scratch)
         guard add.status == 0 else { return nil }
+        // Tracked now and ignored too: `add -A` skips those; the person's
+        // index says they belong to the tree.
+        if !present.isEmpty {
+            let force = await git.run(
+                ["add", "-f", "--pathspec-from-file=" + pathspecs, "--pathspec-file-nul"],
+                in: root, limit: 64 * 1024, timeout: 30, scratch: scratch
+            )
+            guard force.status == 0 else { return nil }
+        }
         let numstat = await git.run(
             ["diff", "--cached", "--numstat", "-z", "-M", "--no-ext-diff", "--no-textconv", snapshot],
-            in: root, limit: ChangesLoader.statusLimit, timeout: 20, indexFile: index
+            in: root, limit: ChangesLoader.statusLimit, timeout: 20, scratch: scratch
         )
-        guard numstat.status == 0 else { return nil }
+        guard numstat.status == 0, !numstat.truncated else { return nil }
         return Array(GitNumstatParser.parse(numstat.stdout).values)
     }
 }
@@ -226,6 +264,8 @@ final class TaskChangesSummaryModel: ObservableObject {
 struct TaskStart: Equatable, Sendable {
     /// `start_snapshot`: a commit of the whole tree at start.
     var snapshot: String
+    /// `path`: the directory the agent runs in.
+    var path: String?
     /// The branch checked out at start; nil when detached.
     var branch: String?
 }

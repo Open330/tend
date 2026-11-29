@@ -9,6 +9,7 @@ private func question(
     _ id: String,
     host: TendFleetHostIdentity = mac,
     workID: String? = nil,
+    workspace: String? = nil,
     asker: String? = nil,
     evidence: [[String: Any]] = []
 ) throws -> FleetDecision {
@@ -17,6 +18,7 @@ private func question(
         "created_at": "2026-11-29T01:00:00Z",
     ]
     if let workID { object["work_id"] = workID }
+    if let workspace { object["workspace_id"] = workspace }
     if !evidence.isEmpty { object["decision"] = ["evidence": evidence] }
     let entry = try JSONDecoder().decode(TendHumanRequestEntry.self, from: JSONSerialization.data(withJSONObject: object))
     var decision = FleetDecision(humanRequest: entry, host: host)
@@ -34,22 +36,37 @@ private func question(
         let mine = TaskResult.decisions(
             in: [byAgent, byWork, sameIDElsewhere, otherWork, unrelated],
             agentIDs: ["mac:agent-1"],
-            workID: "TASK-FIX-1A2B3C4D",
+            work: TendWorkIdentity(workspaceID: "tend", workID: "TASK-FIX-1A2B3C4D"),
             hostAliases: ["mac"]
         )
         #expect(mine.map(\.id) == [byAgent.id, byWork.id])
     }
 
+    @Test func aWorkBindingWinsOverTheAskerAndItsWorkspaceMustMatch() throws {
+        let otherWorkspace = try question("ws", workID: "build", workspace: "other", asker: "mac:agent-1")
+        let otherWorkByMyAgent = try question("ow", workID: "deploy", asker: "mac:agent-1")
+        let mine = try question("m", workID: "build", workspace: "tend")
+        let identity = TendWorkIdentity(workspaceID: "tend", workID: "build")
+        let found = TaskResult.decisions(
+            in: [otherWorkspace, otherWorkByMyAgent, mine],
+            agentIDs: ["mac:agent-1"], work: identity, hostAliases: ["mac"]
+        )
+        #expect(found.map(\.id) == [mine.id])
+        // Its last agent gone, the Work still finds what it recorded.
+        let orphaned = TaskResult.decisions(in: [mine], agentIDs: [], work: identity, hostAliases: [])
+        #expect(orphaned.map(\.id) == [mine.id])
+    }
+
     @Test func aTaskWithoutWorkMatchesByAgentOnly() throws {
         let recorded = try question("w", workID: "storage")
-        let mine = TaskResult.decisions(in: [recorded], agentIDs: [], workID: nil, hostAliases: ["mac"])
+        let mine = TaskResult.decisions(in: [recorded], agentIDs: [], work: nil, hostAliases: ["mac"])
         #expect(mine.isEmpty)
     }
 
     @Test func questionsNobodyCanAnswerStayFolded() throws {
         var folded = try question("f", asker: "mac:agent-1")
         folded.unanswerable = TendUnanswerable(cause: .ended, episode: "e1", since: "2026-11-29T01:00:00Z")
-        let mine = TaskResult.decisions(in: [folded], agentIDs: ["mac:agent-1"], workID: nil, hostAliases: ["mac"])
+        let mine = TaskResult.decisions(in: [folded], agentIDs: ["mac:agent-1"], work: nil, hostAliases: ["mac"])
         #expect(mine.isEmpty)
     }
 
@@ -76,7 +93,7 @@ private func question(
         defer { try? FileManager.default.removeItem(at: root) }
         let index = root.appendingPathComponent(".git/tend-test-index").path
         func run(_ args: [String], scratch: Bool = false) async throws -> String {
-            let output = await git.run(args, in: root.path, limit: 64 * 1024, timeout: 10, indexFile: scratch ? index : nil)
+            let output = await git.run(args, in: root.path, limit: 64 * 1024, timeout: 10, scratch: scratch ? GitScratch(index: index) : nil)
             #expect(output.status == 0, "git \(args.joined(separator: " ")): \(output.failureReason)")
             return output.stdoutText.trimmingCharacters(in: .whitespacesAndNewlines)
         }
@@ -97,7 +114,12 @@ private func question(
         try "new\n".write(to: root.appendingPathComponent("b.txt"), atomically: true, encoding: .utf8)
         try "staged\n".write(to: root.appendingPathComponent("c.txt"), atomically: true, encoding: .utf8)
         _ = try await run(["add", "c.txt"])
+        // Tracked after the start, and matching .gitignore now.
+        try "d.log\n".write(to: root.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
+        try "kept\n".write(to: root.appendingPathComponent("d.log"), atomically: true, encoding: .utf8)
+        _ = try await run(["add", "-f", "d.log"])
         let stagedBefore = try await run(["diff", "--cached", "--name-only"])
+        let objectsBefore = try await run(["count-objects", "-v"])
 
         let source = ChangesSource(hostAlias: "mac", isLocal: true, path: root.path)
         guard case .loaded(let summary) = await TaskChangesSummaryModel.read(source, start: TaskStart(snapshot: snapshot, branch: "main")) else {
@@ -107,11 +129,14 @@ private func question(
         #expect(summary.sinceTaskStart)
         #expect(summary.branch == "main")
         #expect(summary.movedTo == nil)
-        #expect(summary.files == 3)
-        #expect(summary.added == 4)
+        // a.txt, b.txt, c.txt, .gitignore, d.log.
+        #expect(summary.files == 5)
+        #expect(summary.added == 6)
         #expect(summary.deleted == 0)
         // The person's own index is left as it was.
         #expect(try await run(["diff", "--cached", "--name-only"]) == stagedBefore)
+        // Nothing was written into the repository's object store.
+        #expect(try await run(["count-objects", "-v"]) == objectsBefore)
 
         guard case .loaded(let moved) = await TaskChangesSummaryModel.read(source, start: TaskStart(snapshot: snapshot, branch: "feature")) else {
             Issue.record("no summary")
@@ -125,7 +150,20 @@ private func question(
             return
         }
         #expect(!plain.sinceTaskStart)
-        #expect(plain.files == 3)
+        // c.txt, d.log staged; pre.txt, b.txt and .gitignore untracked.
+        #expect(plain.files == 5)
+    }
+
+    @Test func aSnapshotThatIsNotHereSaysSoInsteadOfAnotherCount() async throws {
+        guard let git = GitRunner.shared else { return }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("tend-task-missing-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        _ = await git.run(["init", "-q", "-b", "main"], in: root.path, limit: 4096, timeout: 10)
+        let source = ChangesSource(hostAlias: "mac", isLocal: true, path: root.path)
+        let start = TaskStart(snapshot: String(repeating: "b", count: 40), branch: "main")
+        #expect(await TaskChangesSummaryModel.read(source, start: start)
+            == .unavailable(.error("Couldn't compare this checkout with the task's start")))
     }
 
     @Test func aGoneFolderSaysSo() async {

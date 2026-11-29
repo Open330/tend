@@ -99,12 +99,18 @@ struct GitRunner: Sendable {
         return environment
     }
 
-    /// `indexFile` points git at a scratch index instead of the
-    /// repository's own, so a read can stage the whole tree without
-    /// touching what the person staged.
-    func run(_ args: [String], in directory: String, limit: Int, timeout: TimeInterval, indexFile: String? = nil) async -> GitOutput {
+    /// `scratch` points git at its own index and object store, so a read
+    /// can stage the whole tree without touching what the person staged or
+    /// adding objects to the repository.
+    func run(_ args: [String], in directory: String, limit: Int, timeout: TimeInterval, scratch: GitScratch? = nil) async -> GitOutput {
         var environment = Self.environment
-        if let indexFile { environment["GIT_INDEX_FILE"] = indexFile }
+        if let scratch {
+            environment["GIT_INDEX_FILE"] = scratch.index
+            if let objects = scratch.objects, let alternate = scratch.alternate {
+                environment["GIT_OBJECT_DIRECTORY"] = objects
+                environment["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = alternate
+            }
+        }
         return await BoundedProcess.run(
             executable: executable,
             arguments: Self.arguments(args, in: directory),
@@ -351,6 +357,14 @@ struct ChangedFile: Identifiable, Hashable, Sendable {
         let directory = (path as NSString).deletingLastPathComponent
         return directory.isEmpty ? "" : directory + "/"
     }
+}
+
+/// A scratch index, and optionally a scratch object store that reads the
+/// repository's own through `alternate`.
+struct GitScratch: Sendable {
+    var index: String
+    var objects: String? = nil
+    var alternate: String? = nil
 }
 
 struct GitBranchInfo: Equatable, Sendable {

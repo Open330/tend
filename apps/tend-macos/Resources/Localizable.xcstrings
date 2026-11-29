@@ -2897,6 +2897,16 @@
         }
       }
     },
+    "Couldn't compare this checkout with the task's start" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 체크아웃을 작업 시작 시점과 비교하지 못했습니다"
+          }
+        }
+      }
+    },
     "Delete for Good" : {
       "localizations" : {
         "ko" : {
