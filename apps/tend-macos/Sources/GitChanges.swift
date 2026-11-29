@@ -106,6 +106,12 @@ struct GitRunner: Sendable {
         var environment = Self.environment
         if let scratch {
             environment["GIT_INDEX_FILE"] = scratch.index
+            // A split index would write its shared part into the real git
+            // directory; and a path is a path, never a pathspec pattern.
+            environment["GIT_CONFIG_COUNT"] = "1"
+            environment["GIT_CONFIG_KEY_0"] = "core.splitIndex"
+            environment["GIT_CONFIG_VALUE_0"] = "false"
+            environment["GIT_LITERAL_PATHSPECS"] = "1"
             if let objects = scratch.objects, let alternate = scratch.alternate {
                 environment["GIT_OBJECT_DIRECTORY"] = objects
                 environment["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = alternate

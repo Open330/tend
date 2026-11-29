@@ -8,10 +8,12 @@ import SwiftUI
 
 enum TaskResult {
     /// The decisions that belong to a task. One that names a Work belongs
-    /// to that Work alone: the same id in the same workspace (when both
-    /// say), on one of the task's hosts. One that names none belongs to the
-    /// task whose agent (or helper) asked it. Questions nobody can answer
-    /// stay in Your turn's folded group.
+    /// to that Work alone, and only when nothing about it is ambiguous: the
+    /// same workspace and id, on one of the task's hosts (this Mac for a
+    /// Work with no agents left). One that names the id without its
+    /// workspace also needs its asker to be one of the task's agents, as
+    /// does one that names no Work. Questions nobody can answer stay in
+    /// Your turn's folded group.
     static func decisions(
         in decisions: [FleetDecision],
         agentIDs: Set<String>,
@@ -20,13 +22,13 @@ enum TaskResult {
     ) -> [FleetDecision] {
         decisions.filter { decision in
             guard !decision.isUnanswerable else { return false }
-            guard let recorded = decision.workID, !recorded.isEmpty else {
-                return decision.askerAgentID.map(agentIDs.contains) ?? false
-            }
+            let askedByMine = decision.askerAgentID.map(agentIDs.contains) ?? false
+            guard let recorded = decision.workID, !recorded.isEmpty else { return askedByMine }
             guard let work, recorded == work.workID else { return false }
-            if let workspace = decision.workspaceID, !workspace.isEmpty, workspace != work.workspaceID { return false }
-            // A Work whose last agent is gone has no hosts left to compare.
-            return hostAliases.isEmpty || hostAliases.contains(decision.host.alias)
+            let onMyHost = hostAliases.isEmpty ? decision.host.local : hostAliases.contains(decision.host.alias)
+            guard onMyHost else { return false }
+            guard let workspace = decision.workspaceID, !workspace.isEmpty else { return askedByMine }
+            return workspace == work.workspaceID
         }
     }
 

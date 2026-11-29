@@ -29,8 +29,8 @@ private func question(
 @Suite struct TaskResultTests {
     @Test func aTaskOwnsItsAgentsDecisionsAndItsWorkIDOnItsHosts() throws {
         let byAgent = try question("a", asker: "mac:agent-1")
-        let byWork = try question("w", workID: "TASK-FIX-1A2B3C4D")
-        let sameIDElsewhere = try question("x", host: mini, workID: "TASK-FIX-1A2B3C4D")
+        let byWork = try question("w", workID: "TASK-FIX-1A2B3C4D", workspace: "tend")
+        let sameIDElsewhere = try question("x", host: mini, workID: "TASK-FIX-1A2B3C4D", workspace: "tend")
         let otherWork = try question("o", workID: "TASK-OTHER-00000000")
         let unrelated = try question("u", asker: "mac:agent-9")
         let mine = TaskResult.decisions(
@@ -52,9 +52,22 @@ private func question(
             agentIDs: ["mac:agent-1"], work: identity, hostAliases: ["mac"]
         )
         #expect(found.map(\.id) == [mine.id])
-        // Its last agent gone, the Work still finds what it recorded.
-        let orphaned = TaskResult.decisions(in: [mine], agentIDs: [], work: identity, hostAliases: [])
+        // Its last agent gone, the Work still finds what it recorded here,
+        // and nothing another host recorded under the same name.
+        let elsewhere = try question("e", host: mini, workID: "build", workspace: "tend")
+        let orphaned = TaskResult.decisions(in: [mine, elsewhere], agentIDs: [], work: identity, hostAliases: [])
         #expect(orphaned.map(\.id) == [mine.id])
+    }
+
+    @Test func aWorkIDWithoutItsWorkspaceNeedsTheTasksOwnAsker() throws {
+        let legacyMine = try question("l1", workID: "build", asker: "mac:agent-1")
+        let legacyOther = try question("l2", workID: "build", asker: "mac:agent-2")
+        let legacyNoAsker = try question("l3", workID: "build")
+        let found = TaskResult.decisions(
+            in: [legacyMine, legacyOther, legacyNoAsker],
+            agentIDs: ["mac:agent-1"], work: TendWorkIdentity(workspaceID: "A", workID: "build"), hostAliases: ["mac"]
+        )
+        #expect(found.map(\.id) == [legacyMine.id])
     }
 
     @Test func aTaskWithoutWorkMatchesByAgentOnly() throws {
@@ -118,6 +131,12 @@ private func question(
         try "d.log\n".write(to: root.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
         try "kept\n".write(to: root.appendingPathComponent("d.log"), atomically: true, encoding: .utf8)
         _ = try await run(["add", "-f", "d.log"])
+        // A name that would be pathspec magic, and a split index.
+        try "magic\n".write(to: root.appendingPathComponent(":test"), atomically: true, encoding: .utf8)
+        _ = try await run(["add", "--", "./:test"])
+        _ = try await run(["config", "core.splitIndex", "true"])
+        _ = try await run(["update-index", "--split-index"])
+        let gitDirBefore = try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent(".git").path).sorted()
         let stagedBefore = try await run(["diff", "--cached", "--name-only"])
         let objectsBefore = try await run(["count-objects", "-v"])
 
@@ -129,14 +148,15 @@ private func question(
         #expect(summary.sinceTaskStart)
         #expect(summary.branch == "main")
         #expect(summary.movedTo == nil)
-        // a.txt, b.txt, c.txt, .gitignore, d.log.
-        #expect(summary.files == 5)
-        #expect(summary.added == 6)
+        // a.txt, b.txt, c.txt, .gitignore, d.log, :test.
+        #expect(summary.files == 6)
+        #expect(summary.added == 7)
         #expect(summary.deleted == 0)
         // The person's own index is left as it was.
         #expect(try await run(["diff", "--cached", "--name-only"]) == stagedBefore)
         // Nothing was written into the repository's object store.
         #expect(try await run(["count-objects", "-v"]) == objectsBefore)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent(".git").path).sorted() == gitDirBefore)
 
         guard case .loaded(let moved) = await TaskChangesSummaryModel.read(source, start: TaskStart(snapshot: snapshot, branch: "feature")) else {
             Issue.record("no summary")
@@ -150,8 +170,8 @@ private func question(
             return
         }
         #expect(!plain.sinceTaskStart)
-        // c.txt, d.log staged; pre.txt, b.txt and .gitignore untracked.
-        #expect(plain.files == 5)
+        // c.txt, d.log, :test staged; pre.txt, b.txt and .gitignore untracked.
+        #expect(plain.files == 6)
     }
 
     @Test func aSnapshotThatIsNotHereSaysSoInsteadOfAnotherCount() async throws {
