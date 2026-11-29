@@ -43,7 +43,20 @@ CREATE TABLE IF NOT EXISTS review_events (
     event TEXT NOT NULL,
     actor_kind TEXT NOT NULL
 );
+-- Accepting a Work's latest result closes the Work (`work_accept_done_v1`).
+-- The acceptance and this row are written in one transaction; tendd then
+-- marks the Work done and sets `applied_at_ns`, so a crash in between is
+-- finished at the next start, never lost or applied twice.
+CREATE TABLE IF NOT EXISTS work_closures (
+    item_id TEXT PRIMARY KEY,
+    at_ns INTEGER NOT NULL,
+    applied_at_ns INTEGER
+);
 ";
+
+/// Why accepting a result left its Work open: another result was filed on
+/// the Work after it.
+pub const NEWER_RESULT: &str = "a newer result was filed for this task";
 
 const MAX_SUMMARY_BYTES: usize = 1024;
 const MAX_ANCHOR_BYTES: usize = 2048;
@@ -240,6 +253,34 @@ pub struct ReviewItem {
     pub decision: Option<crate::decision::Decision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disposition: Option<ReviewDisposition>,
+    /// What accepting this result did to its Work (`work_accept_done_v1`).
+    /// Set by tendd, never by a client: `pending` in the transaction that
+    /// records the acceptance, then `done` or `left_open` with the reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_close: Option<WorkClose>,
+}
+
+/// Whether accepting a Work-targeted result closed the Work.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkClose {
+    pub state: WorkCloseState,
+    /// Why the Work stayed open (`left_open` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkCloseState {
+    /// Recorded with the acceptance; tendd has not marked the Work yet.
+    Pending,
+    /// The Work is done.
+    Done,
+    /// The acceptance stands, the Work does not close: it is not the Work's
+    /// current result or run any more.
+    LeftOpen,
 }
 
 impl ReviewItem {
@@ -576,12 +617,7 @@ impl ReviewStore {
     ) -> Result<ReviewPage, ReviewError> {
         let limit = limit.clamp(1, MAX_LIST_LIMIT);
         self.with(move |connection| {
-            // Target keys are JSON tuples ("work", workspace, work, alias);
-            // matching the encoded prefix selects every alias of this Work
-            // and nothing else (a quote inside a name stays escaped).
-            let mut prefix = serde_json::to_string(&("work", &workspace, &work))?;
-            prefix.pop();
-            prefix.push(',');
+            let prefix = work_key_prefix(&workspace, &work)?;
             let order = if newest { "DESC" } else { "ASC" };
             let mut statement = connection.prepare(&format!(
                 "SELECT body FROM review_items
@@ -687,9 +723,52 @@ impl ReviewStore {
                 by,
                 note,
                 false,
+                true,
                 OffsetDateTime::now_utc(),
             )
             .map(|(item, _)| item)
+        })
+        .await
+    }
+
+    /// Accepted Work results whose Work tendd has not closed yet, oldest
+    /// first (`work_closures` rows not applied).
+    pub async fn pending_work_closes(&self) -> Result<Vec<ReviewItem>, ReviewError> {
+        self.with(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT i.body FROM work_closures c JOIN review_items i ON i.id = c.item_id
+                 WHERE c.applied_at_ns IS NULL ORDER BY c.at_ns, c.rowid",
+            )?;
+            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+            rows.map(|body| Ok(serde_json::from_str(&body?)?))
+                .collect::<Result<Vec<ReviewItem>, ReviewError>>()
+        })
+        .await
+    }
+
+    /// Whether `id` is still the newest item filed on its Work.
+    pub async fn is_newest_on_work(
+        &self,
+        id: String,
+        workspace: String,
+        work: String,
+    ) -> Result<bool, ReviewError> {
+        self.with(move |connection| {
+            Ok(newest_on_work(connection, &workspace, &work)?.as_deref() == Some(id.as_str()))
+        })
+        .await
+    }
+
+    /// Record what closing an accepted result's Work did. Only a pending
+    /// closure changes; anything else returns the item as it is.
+    pub async fn finish_work_close(
+        &self,
+        id: String,
+        state: WorkCloseState,
+        reason: Option<String>,
+    ) -> Result<ReviewItem, ReviewError> {
+        self.with(move |connection| {
+            finish_work_close(connection, &id, state, reason, OffsetDateTime::now_utc())
         })
         .await
     }
@@ -718,11 +797,117 @@ impl ReviewStore {
                 by,
                 note,
                 true,
+                true,
                 OffsetDateTime::now_utc(),
             )
         })
         .await
     }
+
+    /// [`Self::dispose`] (or, with `exact`, [`Self::dispose_exact`]) where
+    /// the caller says whether a person's acceptance may close the Work:
+    /// tendd passes false for a request from an agent's pane, whatever
+    /// actor it declares.
+    pub async fn dispose_closing(
+        &self,
+        id: String,
+        kind: DispositionKind,
+        by: ReviewActor,
+        note: Option<String>,
+        exact: bool,
+        may_close: bool,
+    ) -> Result<(ReviewItem, bool), ReviewError> {
+        by.validate_client()?;
+        if let Some(note) = &note {
+            bounded("note", note, MAX_NOTE_BYTES, Text::Prose)?;
+        }
+        self.with(move |connection| {
+            dispose(
+                connection,
+                &id,
+                kind,
+                by,
+                note,
+                exact,
+                may_close,
+                OffsetDateTime::now_utc(),
+            )
+        })
+        .await
+    }
+}
+
+/// Target keys are JSON tuples ("work", workspace, work, alias); matching
+/// this encoded prefix selects every alias of one Work and nothing else (a
+/// quote inside a name stays escaped).
+fn work_key_prefix(workspace: &str, work: &str) -> Result<String, ReviewError> {
+    let mut prefix = serde_json::to_string(&("work", workspace, work))?;
+    prefix.pop();
+    prefix.push(',');
+    Ok(prefix)
+}
+
+/// The id of the newest item filed on one Work, any alias.
+fn newest_on_work(
+    connection: &Connection,
+    workspace: &str,
+    work: &str,
+) -> Result<Option<String>, ReviewError> {
+    let prefix = work_key_prefix(workspace, work)?;
+    Ok(connection
+        .query_row(
+            "SELECT id FROM review_items
+             WHERE substr(target_key, 1, length(?1)) = ?1
+             ORDER BY requested_at_ns DESC, rowid DESC LIMIT 1",
+            params![prefix],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?)
+}
+
+fn finish_work_close(
+    connection: &mut Connection,
+    id: &str,
+    state: WorkCloseState,
+    reason: Option<String>,
+    now: OffsetDateTime,
+) -> Result<ReviewItem, ReviewError> {
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut item = load(&tx, id)?.ok_or_else(|| ReviewError::NotFound(id.to_owned()))?;
+    let applied: Option<Option<i64>> = tx
+        .query_row(
+            "SELECT applied_at_ns FROM work_closures WHERE item_id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    // Not pending (never was, or already finished): what is recorded stands.
+    if !matches!(applied, Some(None)) {
+        return Ok(item);
+    }
+    item.work_close = Some(WorkClose {
+        state,
+        reason,
+        at: now,
+    });
+    tx.execute(
+        "UPDATE review_items SET body = ?2 WHERE id = ?1",
+        params![id, serde_json::to_string(&item)?],
+    )?;
+    tx.execute(
+        "UPDATE work_closures SET applied_at_ns = ?2 WHERE item_id = ?1",
+        params![id, nanos(now)],
+    )?;
+    let event = match state {
+        WorkCloseState::Done => "work_done",
+        WorkCloseState::LeftOpen | WorkCloseState::Pending => "work_left_open",
+    };
+    tx.execute(
+        "INSERT INTO review_events (item_id, at_ns, event, actor_kind) VALUES (?1, ?2, ?3, 'policy')",
+        params![id, nanos(now), event],
+    )?;
+    tx.commit()?;
+    Ok(item)
 }
 
 /// Create the database owner-only, or tighten an existing one, through the
@@ -836,6 +1021,7 @@ fn create(
             .decision
             .and_then(crate::decision::Decision::into_option),
         disposition: None,
+        work_close: None,
     };
     tx.execute(
         "INSERT INTO review_items
@@ -915,6 +1101,7 @@ fn record(
                 .decision
                 .and_then(crate::decision::Decision::into_option),
             disposition: None,
+            work_close: None,
         };
         tx.execute(
             "INSERT INTO review_items
@@ -962,6 +1149,7 @@ fn dispose(
     by: ReviewActor,
     note: Option<String>,
     exact: bool,
+    may_close: bool,
     now: OffsetDateTime,
 ) -> Result<(ReviewItem, bool), ReviewError> {
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -988,6 +1176,37 @@ fn dispose(
         at: now,
         note,
     });
+    // A person accepting a Work's result closes the Work, in this same
+    // transaction: only its newest result, so an older review never closes
+    // newer work.
+    if let (
+        true,
+        DispositionKind::Accepted,
+        ActorKind::User,
+        ReviewTarget::Work {
+            workspace, work, ..
+        },
+    ) = (may_close, kind, actor_kind, &item.target)
+    {
+        let newest = newest_on_work(&tx, workspace, work)?;
+        item.work_close = Some(if newest.as_deref() == Some(id) {
+            tx.execute(
+                "INSERT OR IGNORE INTO work_closures (item_id, at_ns) VALUES (?1, ?2)",
+                params![id, nanos(now)],
+            )?;
+            WorkClose {
+                state: WorkCloseState::Pending,
+                reason: None,
+                at: now,
+            }
+        } else {
+            WorkClose {
+                state: WorkCloseState::LeftOpen,
+                reason: Some(NEWER_RESULT.into()),
+                at: now,
+            }
+        });
+    }
     tx.execute(
         "UPDATE review_items SET disposed_at_ns = ?2, body = ?3 WHERE id = ?1",
         params![id, nanos(now), serde_json::to_string(&item)?],

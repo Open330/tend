@@ -621,6 +621,7 @@ mod tests {
                 at,
                 note: Some("fine".into()),
             }),
+            work_close: None,
         }
     }
 

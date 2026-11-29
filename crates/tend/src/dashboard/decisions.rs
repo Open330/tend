@@ -689,6 +689,21 @@ async fn review_local(
             note,
         )
         .await;
+    // Accepting a task's newest result closes the task
+    // (`work_accept_done_v1`), and the answer says what it did.
+    let result = match result {
+        Ok((item, replay)) => Ok((
+            crate::work_accept::settled(
+                &state.reviews,
+                &state.work_store,
+                state.home_sources.pipeline_runs.as_deref(),
+                item,
+            )
+            .await,
+            replay,
+        )),
+        Err(error) => Err(error),
+    };
     match result {
         Ok((item, false)) => (StatusCode::OK, "recorded".into(), Some(Box::new(item))),
         // The same decision again: nothing changed, and the audit says so.

@@ -132,10 +132,18 @@ pub(super) async fn handle(
             *kind = "review_evidence_diff";
             Box::pin(review_evidence_diff(ctx, conn, review_id, host.as_deref())).await
         }
+        RequestBody::ReviewDispose {
+            id,
+            disposition,
+            by,
+            note,
+        } => {
+            *kind = "review_dispose";
+            Box::pin(review_dispose(ctx, conn, id, disposition, by, note)).await
+        }
         body @ (RequestBody::ReviewGet { .. }
         | RequestBody::ReviewList { .. }
-        | RequestBody::ReviewSummary
-        | RequestBody::ReviewDispose { .. }) => {
+        | RequestBody::ReviewSummary) => {
             // One boxed arm keeps this dispatch frame from growing.
             let (name, response) = Box::pin(review_response(reviews, body)).await;
             *kind = name;
@@ -173,6 +181,38 @@ pub(super) async fn handle(
         other => unreachable!("dispatch routed {other:?} to decisions"),
     };
     Ok(Flow::Respond(response))
+}
+
+/// `review_dispose`. A person accepting a Work's newest result closes the
+/// Work with it (`work_accept_done_v1`); a request from an agent's pane
+/// never does, whatever actor it declares.
+async fn review_dispose(
+    ctx: &ServerCtx,
+    conn: &mut Conn,
+    id: String,
+    disposition: crate::review::DispositionKind,
+    by: crate::review::ReviewActor,
+    note: Option<String>,
+) -> Response {
+    let may_close = disposition == crate::review::DispositionKind::Accepted
+        && by.kind == crate::review::ActorKind::User
+        && !caller_is_agent(ctx, conn).await;
+    match ctx
+        .reviews
+        .dispose_closing(id, disposition, by, note, false, may_close)
+        .await
+    {
+        Ok((item, _)) => Response::with_review_item(
+            crate::work_accept::settled(
+                &ctx.reviews,
+                &ctx.work_store,
+                Some(&ctx.pipeline_runs),
+                item,
+            )
+            .await,
+        ),
+        Err(error) => Response::err(error.to_string()),
+    }
 }
 
 async fn review_evidence_diff(

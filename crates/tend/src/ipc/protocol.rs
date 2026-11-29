@@ -1256,6 +1256,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     crate::work::WORK_BACKLOG_CAPABILITY,
     crate::work::WORK_VERIFY_CAPABILITY,
     crate::work_complete::CAPABILITY,
+    crate::work_accept::CAPABILITY,
     crate::work::WORK_RECENT_RESULTS_CAPABILITY,
     crate::work::WORK_EXTERNAL_CAPABILITY,
     crate::work_queue::WORK_QUEUE_CAPABILITY,
