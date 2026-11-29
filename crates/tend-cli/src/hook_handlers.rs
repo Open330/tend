@@ -135,8 +135,12 @@ pub(super) fn run_forward(cmd: &str, stdin_bytes: &[u8]) -> Result<i32> {
     Ok(code)
 }
 
+#[allow(clippy::too_many_lines)] // provider-specific hook dispatch
 pub(super) async fn handle_hook(client: &Client, cmd: HookCmd) -> Result<()> {
     match cmd {
+        HookCmd::Claude { event } if event == "permission_request" => {
+            claude_permission(client, &mut std::io::stdin()).await;
+        }
         HookCmd::Claude { event } => {
             let ev = run_hook::<ClaudeAdapter, _>(&event, &mut std::io::stdin())?;
             if let Some(output) = ingest_and_deliver(client, &ev, &event).await {
@@ -191,6 +195,11 @@ pub(super) async fn handle_hook(client: &Client, cmd: HookCmd) -> Result<()> {
             let mut ev = claude::statusline_heartbeat(input, pane);
             tend::adapters::hook::stamp_pane_endpoint(&mut ev);
             best_effort_ingest(client, &ev).await;
+        }
+        #[cfg(unix)]
+        HookCmd::CodexTask { server, tui } => {
+            let status = crate::codex_task::run(client, &server, &tui).await?;
+            std::process::exit(status);
         }
         HookCmd::Codex { event } => {
             let ev = run_hook::<CodexAdapter, _>(&event, &mut std::io::stdin())?;
@@ -326,6 +335,67 @@ the shell instead. Claim a request with `tend msg accept ID --json`, reply with 
 /// recording the stop first would mark it idle and let the waker type a wake
 /// for the same request before the hook could take it. Elsewhere the event
 /// is recorded first, so a starting session is known before it asks.
+async fn claude_permission(client: &Client, input: &mut impl std::io::Read) {
+    use tend::{
+        event::{AgentEvent, AgentId, AgentKind, NotificationLevel},
+        provider_approval,
+    };
+    #[derive(serde::Deserialize)]
+    struct PermissionRequest {
+        session_id: String,
+        cwd: String,
+        hook_event_name: String,
+        tool_name: String,
+        tool_input: serde_json::Value,
+    }
+
+    let mut raw = Vec::new();
+    if input.take(1024 * 1024).read_to_end(&mut raw).is_err() {
+        return;
+    }
+    let Ok(input) = serde_json::from_slice::<PermissionRequest>(&raw) else {
+        return;
+    };
+    if input.hook_event_name != "PermissionRequest" {
+        return;
+    }
+    let place = tend::adapters::hook::HookPlace::resolve(AgentKind::ClaudeCode);
+    let pane = place.pane.clone();
+    let event = place.bind(AgentEvent::NotificationFired {
+        id: AgentId {
+            kind: AgentKind::ClaudeCode,
+            session_id: input.session_id,
+            pane,
+            surface: None,
+            tmux_socket: None,
+            cwd: Some(input.cwd),
+        },
+        level: NotificationLevel::NeedsChoice,
+        message: provider_approval::OPEN_AGENT.into(),
+        at: time::OffsetDateTime::now_utc(),
+    });
+    let detail = serde_json::to_string_pretty(&input.tool_input).unwrap_or_default();
+    let choice = client
+        .provider_permission(event.id(), &input.tool_name, &detail)
+        .await;
+    let Some(choice) = choice else {
+        best_effort_ingest(client, &event).await;
+        return;
+    };
+    let decision = match choice {
+        provider_approval::Choice::AllowOnce => serde_json::json!({"behavior": "allow"}),
+        provider_approval::Choice::Deny => serde_json::json!({
+            "behavior": "deny", "message": "The operator denied this request."
+        }),
+    };
+    println!(
+        "{}",
+        serde_json::json!({"hookSpecificOutput": {
+            "hookEventName": "PermissionRequest", "decision": decision,
+        }})
+    );
+}
+
 async fn ingest_and_deliver(
     client: &Client,
     ev: &tend::event::AgentEvent,

@@ -81,6 +81,8 @@ pub struct TaskInput {
     pub worktree: bool,
     #[serde(default)]
     pub shared_checkout: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bypass_permissions: bool,
     pub expect_head: Option<String>,
     preview_receipt: Option<String>,
 }
@@ -470,6 +472,7 @@ mod tests {
             request: "Check the greeting".into(),
             worktree: false,
             shared_checkout: false,
+            bypass_permissions: false,
             expect_head: Some("abc".into()),
             preview_receipt: None,
         };

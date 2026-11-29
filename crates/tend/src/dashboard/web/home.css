@@ -889,3 +889,6 @@ dialog.share-dialog ul { margin: 0; padding-left: 18px; }
 .result-changes .change-files .path { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .result-changes .change-files .counts { color: var(--text-secondary); flex: none; font-variant-numeric: tabular-nums; }
 .result-changes .patch { margin: 0; max-height: 420px; overflow: auto; padding: 8px; border-radius: 6px; background: var(--editor); font-family: var(--font-mono); font-size: var(--size-meta); white-space: pre; }
+
+.permission-cards { display: grid; gap: 8px; }
+.permission-detail { white-space: pre-wrap; overflow-wrap: anywhere; }

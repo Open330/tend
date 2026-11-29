@@ -141,6 +141,16 @@ pub(super) enum RequestBody {
     /// Human requests come only to an operator-console origin, as with any
     /// listing past the caller's own mailbox; other callers get reviews and
     /// waiting agents, with the human source named as unavailable.
+    ProviderPermissionWait {
+        agent: crate::AgentId,
+        tool: String,
+        detail: String,
+    },
+    ProviderPermissionDecide {
+        id: uuid::Uuid,
+        session_id: String,
+        choice: crate::provider_approval::Choice,
+    },
     DecisionQueue {
         #[serde(default = "default_review_list_limit")]
         limit: usize,
@@ -1326,6 +1336,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     "work_control_v1",
     "work_command_v1",
     "agent_start_v1", // WS-B: new agent
+    "agent_start_provider_permissions_v1",
     crate::task_control::CAPABILITY,
     crate::task_control::CHECKOUT_DECLARER_CAPABILITY,
     "mux_snapshot_v1", // WS-F: snapshot

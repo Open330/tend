@@ -258,6 +258,7 @@ struct TendAgentStartRequest: Equatable, Sendable {
     var options: [String]?
     /// Native only: the login PATH and terminal identity for the PTY.
     var environment: [String: String] = [:]
+    var providerPermissions = false
 
     /// Keys tendd accepts in `env` (its `NATIVE_ENV_KEYS`).
     static let nativeEnvironmentKeys: Set<String> = [
@@ -328,6 +329,7 @@ struct TendAgentStartRequest: Equatable, Sendable {
         if let role { object["role"] = role }
         if let options { object["options"] = options }
         if !environment.isEmpty { object["env"] = environment }
+        if providerPermissions { object["provider_permissions"] = true }
         return object
     }
 
@@ -350,6 +352,7 @@ struct TendAgentStartRequest: Equatable, Sendable {
             if let target { arguments.append("--target=\(target)") }
             if let direction { arguments.append("--direction=\(direction)") }
         }
+        if providerPermissions { arguments.append("--provider-permissions") }
         arguments.append("--cwd=\(cwd)")
         if let prompt { arguments.append("--prompt=\(prompt)") }
         if let name { arguments.append("--name=\(name)") }

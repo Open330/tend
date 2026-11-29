@@ -185,6 +185,7 @@ struct BoardUnit: Decodable, Hashable, Sendable, Identifiable {
     let agentKinds: [String]
     let agents: [BoardAgent]
     let helpers: [BoardAgent]
+    let providerApprovals: [TendProviderApproval]
     /// Whom the person would talk to; nil when nobody is on the stage.
     let focus: BoardAgent?
     let since: Date?
@@ -210,6 +211,7 @@ struct BoardUnit: Decodable, Hashable, Sendable, Identifiable {
 
     enum CodingKeys: String, CodingKey {
         case id, lane, title, headline, stages, repo, agents, helpers, focus, since, recent, reviewed, source
+        case providerApprovals = "provider_approvals"
         case reviewKey = "review_key"
         case hostAliases = "host_aliases"
         case agentKinds = "agent_kinds"
@@ -244,6 +246,7 @@ struct BoardUnit: Decodable, Hashable, Sendable, Identifiable {
         stages = ((try? values.decodeIfPresent([TendLenient<BoardStage>].self, forKey: .stages)) ?? nil)?.compactMap(\.value) ?? []
         repo = ((try? values.decodeIfPresent(String.self, forKey: .repo)) ?? nil).flatMap { $0.isEmpty ? nil : $0 }
         hostAliases = (try? values.decodeIfPresent([String].self, forKey: .hostAliases)) ?? nil ?? []
+        providerApprovals = (try? values.decodeIfPresent([TendProviderApproval].self, forKey: .providerApprovals)) ?? []
         agentKinds = (try? values.decodeIfPresent([String].self, forKey: .agentKinds)) ?? nil ?? []
         agents = refs(.agents)
         helpers = refs(.helpers)

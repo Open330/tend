@@ -1143,6 +1143,14 @@ enum HookCmd {
         #[arg(long, value_name = "CMD")]
         forward: Option<String>,
     },
+    #[cfg(unix)]
+    #[command(hide = true)]
+    CodexTask {
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        tui: String,
+    },
     /// Codex hook handler.
     Codex {
         #[arg(long)]
@@ -1336,6 +1344,8 @@ use navigation::{
     jump_to_topology_pane, jump_to_topology_pane_logged, CALLER_CLIENT,
 };
 
+#[cfg(unix)]
+mod codex_task;
 mod hook_handlers;
 use hook_handlers::handle_hook;
 

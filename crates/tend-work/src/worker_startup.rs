@@ -105,7 +105,7 @@ fn prepare_inner(
     fresh: bool,
     timeout: Duration,
 ) -> Result<Report> {
-    let passive = mode == Mode::Probe;
+    let passive = mode == Mode::Probe || (mode == Mode::Prompted && !bypass);
     let control = Control::Ambient;
     let fence = observe(&control, pane).context("cannot fence worker startup")?;
     anyhow::ensure!(

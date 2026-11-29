@@ -334,6 +334,26 @@ impl Client {
             .map_err(|_| RuntimeError::Timeout(deadline))?
     }
 
+    /// Stay on the socket for the lifetime of this provider request.
+    pub async fn provider_permission(
+        &self,
+        agent: &crate::event::AgentId,
+        tool: &str,
+        detail: &str,
+    ) -> Option<crate::provider_approval::Choice> {
+        let reply = self
+            .call_with_timeout(
+                &serde_json::json!({
+                    "kind": "provider_permission_wait", "agent": agent,
+                    "tool": tool, "detail": detail,
+                }),
+                crate::provider_approval::WAIT + std::time::Duration::from_secs(3),
+            )
+            .await
+            .ok()?;
+        serde_json::from_value(reply.get("choice")?.clone()).ok()
+    }
+
     pub(super) async fn call_inner(
         &self,
         req: &serde_json::Value,

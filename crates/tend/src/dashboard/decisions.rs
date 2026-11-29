@@ -265,9 +265,14 @@ async fn remote_section(
 pub(super) async fn queue_handler(
     State(state): State<AppState>,
     Query(query): Query<DecisionsQuery>,
+    device: Option<axum::Extension<super::devices::DeviceAuth>>,
 ) -> Response {
     let limit = query.limit.unwrap_or(DEFAULT_LIMIT);
-    Json(json!({ "hosts": queue_sections(&state, limit).await })).into_response()
+    Json(json!({
+        "hosts": queue_sections(&state, limit).await,
+        "can_allow_provider_permissions": can_allow_permission(device.as_deref()),
+    }))
+    .into_response()
 }
 
 /// The decision queue, one section per host, as `GET /api/decisions`
@@ -1033,6 +1038,51 @@ fn operator_approval(
 
 /// `POST /api/decisions/requests/{id}`: answer a human request as the
 /// operator console.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ProviderPermissionAnswer {
+    session_id: String,
+    choice: crate::provider_approval::Choice,
+}
+
+fn can_allow_permission(device: Option<&super::devices::DeviceAuth>) -> bool {
+    device.is_none_or(|device| device.scope == super::devices::Scope::Operate)
+}
+
+pub(super) async fn provider_permission_handler(
+    State(state): State<AppState>,
+    Path(id): Path<uuid::Uuid>,
+    headers: HeaderMap,
+    device: Option<axum::Extension<super::devices::DeviceAuth>>,
+    Json(answer): Json<ProviderPermissionAnswer>,
+) -> Response {
+    use crate::provider_approval::{self, Choice};
+    let (by, _) = operator_identity(&state, &headers, device.as_deref());
+    let status = if answer.choice == Choice::AllowOnce && !can_allow_permission(device.as_deref()) {
+        StatusCode::FORBIDDEN
+    } else if provider_approval::decide(id, &answer.session_id, answer.choice) {
+        StatusCode::ACCEPTED
+    } else {
+        StatusCode::CONFLICT
+    };
+    audit(
+        state.decision_audit.as_ref(),
+        json!({
+            "action": "provider_permission_decision",
+            "outcome": if status == StatusCode::ACCEPTED { "delivered_to_waiter" } else { "refused" }, "by": by, "id": id,
+            "session_id": answer.session_id, "choice": answer.choice, "status": status.as_u16(),
+        }),
+    )
+    .await;
+    match status {
+        StatusCode::ACCEPTED => {
+            (status, Json(json!({ "status": "delivered_to_waiter" }))).into_response()
+        }
+        StatusCode::FORBIDDEN => error(status, "Allow once requires operate scope."),
+        _ => error(status, provider_approval::OPEN_AGENT),
+    }
+}
+
 pub(super) async fn answer_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,

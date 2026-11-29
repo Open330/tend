@@ -26,17 +26,15 @@ private func session(_ alias: String, id: String, name: String, panes: Int) thro
     )
 }
 
-@Test func startTaskNeedsAPromptConsentAndNoBlocker() {
-    func can(_ prompt: String, _ blocker: OnboardingFirstAgent.Blocker? = nil, starting: Bool = false, consent: Bool = true) -> Bool {
-        FleetStartTask.canStart(prompt: prompt, blocker: blocker, isStarting: starting, allowsUnattended: consent)
+@Test func startTaskNeedsAPromptAndNoBlocker() {
+    func can(_ prompt: String, _ blocker: OnboardingFirstAgent.Blocker? = nil, starting: Bool = false) -> Bool {
+        FleetStartTask.canStart(prompt: prompt, blocker: blocker, isStarting: starting)
     }
     #expect(can("fix the login timeout"))
     #expect(!can("  \n"))
     #expect(!can("fix it", .missingFolder))
     #expect(!can("fix it", .checking))
     #expect(!can("fix it", starting: true))
-    // Agents start with permission prompts off: never without the tick.
-    #expect(!can("fix it", consent: false))
 }
 
 @Test func startTaskKeepsTextTypedDuringTheLaunch() {

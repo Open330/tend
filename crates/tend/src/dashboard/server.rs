@@ -490,6 +490,10 @@ pub fn router(state: AppState) -> Router {
             "/api/decisions/requests/{id}",
             post(super::decisions::answer_handler),
         )
+        .route(
+            "/api/decisions/provider-permissions/{id}",
+            post(super::decisions::provider_permission_handler),
+        )
         .route("/api/decisions/keep", post(super::decisions::keep_handler))
         .route("/api/decisions/seen", post(super::decisions::seen_handler))
         .route(
@@ -5746,6 +5750,69 @@ mod tests {
                 .await
                 .status(),
             StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_permission_requires_operate_to_allow_and_refuses_replay() {
+        use crate::provider_approval::{register, Choice};
+        let matrix = home_matrix(DashboardAuthMode::Token).await;
+        let agent = crate::AgentId {
+            kind: crate::AgentKind::ClaudeCode,
+            session_id: "scope-test".into(),
+            surface: None,
+            pane: Some("%2".into()),
+            tmux_socket: None,
+            cwd: None,
+        };
+        let (lease, result) = register(agent.clone(), "Bash".into(), "{}".into()).unwrap();
+        let path = format!("/api/decisions/provider-permissions/{}", lease.id());
+        let post = |principal, session: &str, choice| {
+            let headers = matrix
+                .credentials
+                .iter()
+                .find(|(who, _)| *who == principal)
+                .unwrap();
+            matrix_call(
+                &matrix.app,
+                "POST",
+                &path,
+                &headers.1,
+                Some(json!({
+                    "session_id": session, "choice": choice,
+                })),
+            )
+        };
+        assert_eq!(
+            post(DecideDevice, &agent.session_id, Choice::AllowOnce)
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            post(ViewerSession, &agent.session_id, Choice::Deny)
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            post(OperateDevice, "wrong-session", Choice::AllowOnce)
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            post(DecideDevice, &agent.session_id, Choice::Deny)
+                .await
+                .status(),
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(result.await.unwrap(), Choice::Deny);
+        assert_eq!(
+            post(OperateDevice, &agent.session_id, Choice::AllowOnce)
+                .await
+                .status(),
+            StatusCode::CONFLICT
         );
     }
 

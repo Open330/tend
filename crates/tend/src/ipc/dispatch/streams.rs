@@ -8,7 +8,8 @@ use super::*;
 pub(super) fn takes_over(body: &RequestBody) -> bool {
     matches!(
         body,
-        RequestBody::PipelineSubscribe
+        RequestBody::ProviderPermissionWait { .. }
+            | RequestBody::PipelineSubscribe
             | RequestBody::FleetSubscribe { .. }
             | RequestBody::AskSubscribe
             | RequestBody::CollaborationSubscribe { .. }
@@ -25,6 +26,14 @@ pub(super) async fn takeover(
     started: Instant,
     body: RequestBody,
 ) -> Result<(), RuntimeError> {
+    if let RequestBody::ProviderPermissionWait {
+        agent,
+        tool,
+        detail,
+    } = body
+    {
+        return Box::pin(provider_permission(ctx, conn, writer, agent, tool, detail)).await;
+    }
     let store = &ctx.store;
     let collaboration = &ctx.collaboration;
     let ask = &ctx.ask;
@@ -196,4 +205,102 @@ pub(super) async fn takeover(
         }
         other => unreachable!("dispatch routed {other:?} to the stream takeover"),
     }
+}
+
+async fn provider_permission(
+    ctx: &ServerCtx,
+    mut conn: Conn,
+    mut writer: WriteHalf,
+    mut agent: crate::AgentId,
+    tool: String,
+    detail: String,
+) -> Result<(), RuntimeError> {
+    use crate::provider_approval as approval;
+    let protocol = conn.negotiated.unwrap_or(PROTOCOL_VERSION);
+    if let Some(socket) = &agent.tmux_socket {
+        agent.tmux_socket = Some(crate::backend::pane_endpoint_identity(
+            agent.pane.as_deref(),
+            socket,
+        ));
+    }
+    let mut choice = None;
+    if permission_origin(ctx, &conn, &agent).await {
+        if let Some((lease, answer)) = approval::register(agent.clone(), tool, detail) {
+            ctx.store
+                .apply(&AgentEvent::NotificationFired {
+                    id: agent,
+                    level: crate::event::NotificationLevel::NeedsChoice,
+                    // This is also the instruction when the request outlives the
+                    // hook, or the daemon is too slow to return a decision.
+                    message: approval::OPEN_AGENT.into(),
+                    at: time::OffsetDateTime::now_utc(),
+                })
+                .await;
+            choice = until_server_shutdown(&mut conn.stopping, async {
+                tokio::select! {
+                    biased;
+                    _ = conn.reader.fill_buf() => None,
+                    result = tokio::time::timeout(approval::WAIT, answer) => result.ok().and_then(Result::ok),
+                }
+            }).await.flatten();
+            drop(lease);
+        }
+    }
+    let bytes = match choice {
+        Some(choice) => encode_line(&serde_json::json!({"ok": true, "choice": choice}), protocol)?,
+        None => encode_line(&Response::err(approval::OPEN_AGENT), protocol)?,
+    };
+    let _ = write_line_or_closed(&mut writer, &bytes).await?;
+    Ok(())
+}
+
+/// Fence registration by OS ancestry, independent of the app's environment.
+/// A fresh session may introduce itself in its own surface, but may never
+/// move an already-known agent's permission card to another surface.
+async fn permission_origin(ctx: &ServerCtx, conn: &Conn, agent: &crate::AgentId) -> bool {
+    use crate::adapters::proc_ancestry::{ancestor_in_set, parent_pid};
+    use crate::session::SessionBackend as _;
+    let Some(pid) = conn.collaboration_actor.caller_pid else {
+        return false;
+    };
+    if !matches!(
+        agent.kind,
+        crate::AgentKind::ClaudeCode | crate::AgentKind::Codex
+    ) || ctx
+        .store
+        .by_session(&agent.session_id)
+        .await
+        .is_some_and(|row| !crate::provider_approval::matches_agent(agent, &row))
+    {
+        return false;
+    }
+    let backends = ctx.backends.clone();
+    let sessions = ctx.sessions.clone();
+    let agent = agent.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut roots: HashSet<u32> = HashSet::new();
+        if let Some(surface) = agent.surface {
+            if let Some(session) = sessions
+                .resolve_session(&surface.id)
+                .filter(|session| !session.exited && session.surface() == surface)
+            {
+                roots.extend(session.pid);
+            }
+        } else if let Some(pane) = agent.pane {
+            let panes = super::super::identity::RequestPaneScan::take(&backends).into_panes();
+            roots.extend(
+                panes
+                    .into_iter()
+                    .filter(|found| {
+                        found.pane_id == pane
+                            && found.socket == agent.tmux_socket
+                            && found.pane_pid != 0
+                    })
+                    .map(|found| found.pane_pid),
+            );
+        }
+        roots.contains(&pid) || ancestor_in_set(pid, &roots, parent_pid).is_some()
+    })
+    .await
+    .unwrap_or(false)
 }

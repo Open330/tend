@@ -261,6 +261,9 @@ async fn route(
     body: RequestBody,
 ) -> Result<Flow, RuntimeError> {
     match body {
+        RequestBody::ProviderPermissionWait { .. } => {
+            unreachable!("provider wait takes over its connection")
+        }
         body @ (RequestBody::Hello { .. }
         | RequestBody::Health
         | RequestBody::Stop
@@ -283,6 +286,23 @@ async fn route(
         | RequestBody::ExpectPrompt { .. }
         | RequestBody::ForgetExpectedPrompt { .. }
         | RequestBody::Capture { .. }) => Box::pin(agents::handle(ctx, conn, turn, body)).await,
+        RequestBody::ProviderPermissionDecide {
+            id,
+            session_id,
+            choice,
+        } => {
+            turn.kind = "provider_permission_decide";
+            Ok(Flow::Respond(
+                Box::pin(decisions::resolve_permission(
+                    ctx,
+                    conn,
+                    id,
+                    &session_id,
+                    choice,
+                ))
+                .await,
+            ))
+        }
         body @ (RequestBody::ReviewCreate { .. }
         | RequestBody::ReviewGet { .. }
         | RequestBody::ReviewEvidenceDiff { .. }

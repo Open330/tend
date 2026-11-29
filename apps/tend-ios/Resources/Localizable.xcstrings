@@ -1,6 +1,16 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "Sent to the agent.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "에이전트에 보냈습니다."
+          }
+        }
+      }
+    },
     "%@ (dashboard host)": {
       "localizations": {
         "ko": {
@@ -481,6 +491,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "먼저 설정 앱에서 Tend의 알림을 허용하세요."
+          }
+        }
+      }
+    },
+    "Allow once": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이번만 허용"
           }
         }
       }
@@ -1181,6 +1201,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "성능 저하"
+          }
+        }
+      }
+    },
+    "Deny": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "거부"
           }
         }
       }
@@ -1935,6 +1965,16 @@
         }
       }
     },
+    "Open the agent to answer": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "에이전트를 열어 응답하세요"
+          }
+        }
+      }
+    },
     "Other": {
       "localizations": {
         "ko": {
@@ -1951,6 +1991,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "직접 입력…"
+          }
+        }
+      }
+    },
+    "Permission requested": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "권한 요청"
           }
         }
       }
@@ -2291,6 +2341,16 @@
         }
       }
     },
+    "Run unattended": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "확인 없이 실행"
+          }
+        }
+      }
+    },
     "Say what needs to get done. The agents work out the rest.": {
       "localizations": {
         "ko": {
@@ -2437,6 +2497,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "%1$lld개는 건너뛰었습니다: %2$@"
+          }
+        }
+      }
+    },
+    "Skips permission prompts for this project. The agent can edit files and run commands with your access.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이 프로젝트의 권한 확인을 건너뜁니다. 에이전트가 사용자 권한으로 파일을 수정하고 명령을 실행할 수 있습니다."
           }
         }
       }

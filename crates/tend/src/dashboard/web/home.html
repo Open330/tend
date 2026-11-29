@@ -102,6 +102,8 @@
         <option value="checkout" data-t="startThisCheckout">Use this checkout</option>
         <option value="worktree" data-t="startWorktree">Use a separate worktree</option>
       </select></label>
+      <label class="start-toggle"><input id="start-unattended" type="checkbox"><span data-t="startUnattended">Run unattended</span></label>
+      <p class="meta" data-t="startUnattendedDescription">Skips permission prompts for this project. The agent can edit files and run commands with your access.</p>
       <p id="start-placement" class="meta" role="status"></p>
       <label class="start-toggle" id="start-share-checkout" hidden><input id="start-share" type="checkbox"><span data-t="startShareCheckout">Use this checkout for both tasks</span></label>
     </div>

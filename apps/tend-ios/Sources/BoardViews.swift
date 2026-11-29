@@ -57,6 +57,9 @@ struct UnitLink: View {
                 }
             }
             .buttonStyle(.plain)
+            ForEach(unit.providerApprovals) { approval in
+                ProviderApprovalCard(approval: approval)
+            }
             LooksGoodButton(unit: unit)
         }
     }
