@@ -184,6 +184,16 @@ impl WorkStore {
             .map_err(|error| format!("saving the Work record: {error}"))
     }
 
+    /// Write `record` to the file and memory even when memory already holds
+    /// it: a stage masked in memory after a failed write must still reach
+    /// the file (`work_accept`'s put-back).
+    pub(crate) async fn save_record(&mut self, record: WorkRecord) -> Result<WorkRecord, String> {
+        let previous = self.works.get(&record.identity).cloned();
+        self.persist_change(record.identity.clone(), record, previous)
+            .await
+            .map_err(|error| format!("saving the Work record: {error}"))
+    }
+
     /// Put `record` back in memory only, when writing it failed: what is read
     /// stays what was committed, while the file may still say otherwise
     /// until the next write (`work_accept`'s journal finishes it).

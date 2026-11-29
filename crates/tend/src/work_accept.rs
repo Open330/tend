@@ -264,20 +264,26 @@ async fn put_back(
     identity: &WorkIdentity,
     previous: Option<WorkStage>,
 ) -> Result<(), String> {
-    let is_done = store
-        .get(identity)
-        .is_some_and(|record| record.metadata.stage == WorkStage::Done);
-    if let (true, Some(previous)) = (is_done, previous.filter(|stage| *stage != WorkStage::Done)) {
-        if let Err(failed) = store
-            .edit(
-                identity.clone(),
-                WorkEdit {
-                    stage: Some(previous),
-                    ..WorkEdit::default()
-                },
-            )
-            .await
-        {
+    // Written to the file every time, whatever memory shows: memory may
+    // hold a masked stage while the file still says Done. Only from Done or
+    // a masked Done; a stage the person changed since stays theirs (an
+    // edit while the closure is pending writes the file, so it is never
+    // mistaken for a mask).
+    let record = store.get(identity);
+    let restore = previous
+        .filter(|stage| *stage != WorkStage::Done)
+        .and_then(|previous| {
+            record
+                .filter(|record| {
+                    record.metadata.stage == WorkStage::Done || record.metadata.stage == previous
+                })
+                .map(|mut record| {
+                    record.metadata.stage = previous;
+                    (record, previous)
+                })
+        });
+    if let Some((record, previous)) = restore {
+        if let Err(failed) = store.save_record(record).await {
             // Not durable: readers see the stage back anyway, and the
             // journal stays pending until the file says so too.
             mask(store, identity, previous);
@@ -977,29 +983,26 @@ mod tests {
         assert_eq!(stage(&works, &identity).await, WorkStage::Review, "masked");
         let pending = reviews.pending_work_closes().await.unwrap();
         assert_eq!(pending[0].phase, crate::review::ClosePhase::PuttingBack);
-        // Restart: the file still says Done.
+        // Retry in the same daemon (memory shows the mask): the file must
+        // be written, then a restart must not bring Done back.
         std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
-        drop(reviews);
-        let reviews = ReviewStore::open(&reviews_path).unwrap();
-        let works: SharedWorkStore =
-            Arc::new(tokio::sync::Mutex::new(WorkStore::load(Some(path.clone()))));
-        assert_eq!(
-            stage(&works, &identity).await,
-            WorkStage::Done,
-            "the file before settling"
-        );
         let _ = settle(&reviews, &works, None).await;
-        assert_eq!(stage(&works, &identity).await, WorkStage::Review);
+        assert!(reviews.pending_work_closes().await.unwrap().is_empty());
         assert_eq!(
-            WorkStore::load(Some(path))
+            WorkStore::load(Some(path.clone()))
                 .get(&identity)
                 .unwrap()
                 .metadata
                 .stage,
             WorkStage::Review,
-            "durable"
+            "durable on the same store"
         );
-        assert!(reviews.pending_work_closes().await.unwrap().is_empty());
+        // Reopened (a restart): Review, and nothing pending to change it.
+        let reopened = WorkStore::load(Some(path));
+        assert_eq!(
+            reopened.get(&identity).unwrap().metadata.stage,
+            WorkStage::Review
+        );
     }
 
     #[tokio::test]
