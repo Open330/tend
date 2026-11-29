@@ -282,6 +282,18 @@ durable review, worker protections, routes and pipelines all stay as they
 are. This plan changes what a newcomer sees first, not what an operator can
 do.
 
+## After P0 and P1
+
+An empty Home on this Mac is now one Start a task box: the task, a project
+folder, a detected agent, and an explicit, remembered tick for starting
+agents without permission prompts (Tend starts primaries that way; a
+provider-defaults mode is a P2 follow-up). The sessions Tend already sees
+are listed below it with Show, never adopted. A first launch opens no guide;
+it stays in Help and behind "Take the tour" (#730). The README leads with
+the task loop and the Mac app (#729).
+
+![Home's Start a task box on an empty Home](approachable/after-home-empty-light-en.png)
+
 ## Rollout
 
 P0 and P1 shipped first. The owner approved P2–P5 on 2026-11-29; they run in

@@ -8,6 +8,7 @@ struct WorkDetailView: View {
     @ObservedObject var model: AppModel
     @Environment(\.colorScheme) private var colorScheme
     @State private var tab: WorkDetailTab = .overview // WS-D
+    @State private var revisionTarget: FleetRevisionTarget?
 
     private let columns = [
         GridItem(.adaptive(minimum: 250, maximum: 390), spacing: 12, alignment: .top),
@@ -28,6 +29,9 @@ struct WorkDetailView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .tendShowChanges)) { note in
             if ChangesShowRequest.matches(note.object, work: work) { tab = .changes }
+        }
+        .sheet(item: $revisionTarget) { target in
+            ChangesRevisionView(repo: target.repo, revision: target.revision)
         }
     }
 
@@ -89,6 +93,14 @@ struct WorkDetailView: View {
 
                 WorkPromptComposer(work: work, model: model)
 
+                WorkResultSection(
+                    work: work,
+                    model: model,
+                    feed: model.homeBoard.decisionFeed,
+                    openRevision: { revisionTarget = $0 },
+                    viewChanges: { tab = .changes }
+                )
+
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Collaborators")
                         .font(TendType.cardTitle)
@@ -132,6 +144,34 @@ struct WorkDetailView: View {
     private func unboundDesiredAgents(run: TendPipelineRun) -> [TendDesiredAgent] {
         let bound = Set(work.participants.compactMap { work.desiredAgent(for: $0)?.alias })
         return run.desired.filter { !bound.contains($0.alias) }
+    }
+}
+
+/// The Work page's Result, observing the decision queue on its own so a
+/// queue change redraws this section, not the whole page.
+private struct WorkResultSection: View {
+    let work: TendWorkGroup
+    let model: AppModel
+    @ObservedObject var feed: FleetDecisionFeed
+    let openRevision: (FleetRevisionTarget) -> Void
+    let viewChanges: () -> Void
+
+    var body: some View {
+        TaskResultSection(
+            source: ChangesSource(work: work),
+            activity: TaskResult.activity(work.participants),
+            decisions: TaskResult.decisions(
+                in: feed.decisions(model),
+                agentIDs: Set(work.participants.map(\.id)),
+                work: work.identity,
+                hostAliases: Set(work.hostAliases)
+            ),
+            card: { decision in
+                let asker = decision.askerAgentID.flatMap(model.hostedAgent(id:))
+                return feed.card(decision, model: model, openRevision: openRevision, openAsker: asker.map { hosted in { model.select(.agent(hosted.id)) } })
+            },
+            viewChanges: viewChanges
+        )
     }
 }
 

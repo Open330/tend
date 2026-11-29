@@ -1461,6 +1461,16 @@
         }
       }
     },
+    "No tasks yet" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "아직 작업이 없습니다"
+          }
+        }
+      }
+    },
     "Not every host's queue could be read, so more may need you.": {
       "localizations": {
         "ko": {
@@ -2133,6 +2143,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "시작"
+          }
+        }
+      }
+    },
+    "Start a task in Tend for Mac, or with the tend command in a terminal. It shows up here, and in Your turn when the agent needs you." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mac용 Tend나 터미널의 tend 명령으로 작업을 시작하세요. 작업이 여기에 나타나고, 에이전트가 나를 필요로 하면 내 차례에 표시됩니다."
           }
         }
       }

@@ -118,8 +118,13 @@ struct BoardYourTurn: View {
 
     var body: some View {
         if board.allClear {
-            Empty(text: Lane.yourTurn.empty, mark: true)
-                .accessibilityIdentifier("emptyQueue")
+            if model.showsFirstRun {
+                FirstRunEmpty()
+                    .accessibilityIdentifier("emptyQueue")
+            } else {
+                Empty(text: Lane.yourTurn.empty, mark: true)
+                    .accessibilityIdentifier("emptyQueue")
+            }
         }
         ForEach(board.decisionHosts, id: \.alias) { section in
             ForEach(section.unavailable, id: \.self) { reason in
