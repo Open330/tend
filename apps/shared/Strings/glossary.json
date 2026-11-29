@@ -4,7 +4,7 @@
   "user_words": [
     { "id": "user.project", "en": "Project", "ko": "프로젝트", "internal": ["folder", "cwd", "repository", "workspace (when it means the project)"], "notes": "The folder where the code changes." },
     { "id": "user.task", "en": "Task", "ko": "작업", "internal": ["Work", "Work ID", "unit"], "notes": "One thing the person asked for, from the first prompt to its result. Work stays the name in the CLI, IPC and config." },
-    { "id": "user.agent", "en": "Agent", "ko": "에이전트", "internal": ["session", "pane", "run", "worker", "primary", "lead"], "notes": "The coding agent doing the task: a conversation the person can return to." },
+    { "id": "user.agent", "en": "Agent", "ko": "에이전트", "internal": ["session", "worker", "primary", "lead"], "notes": "The coding agent doing the task; the person can return to its conversation. Related, in details: its pane (which can also hold a plain shell) and a run (one execution attempt of a Work)." },
     { "id": "user.yourTurn", "en": "Your turn", "ko": "내 차례", "internal": ["needs you", "attention", "decision queue", "review request"], "notes": "Everything waiting on the person: a question, an error, a result to accept." },
     { "id": "user.askForFeedback", "en": "Ask for feedback", "ko": "의견 요청", "internal": ["peer review", "peer request", "tend peer"], "notes": "Another agent looks at the work." },
     { "id": "user.acceptResult", "en": "Accept result", "ko": "결과 수락", "internal": ["review request", "tend review", "decision"], "notes": "The person decides a result an agent reported." },

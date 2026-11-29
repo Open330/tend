@@ -4,10 +4,10 @@
 
 **작업을 맡기고, 나를 부르면 답하고, 바뀐 내용을 확인합니다.**
 
-Tend는 코딩 에이전트(Claude Code, Codex, Antigravity CLI, Copilot CLI,
-opencode)를 내 컴퓨터에서 실행합니다. 프로젝트 폴더에서 에이전트에게 작업을
-맡기면, 에이전트가 나를 필요로 할 때 알려 주고 결과를 대화 옆에 남깁니다.
-이미 돌리고 있는 에이전트 세션도 바꾸지 않고 그대로 보여 줍니다.
+Tend는 코딩 에이전트(Claude Code, Codex, Antigravity CLI, opencode)를 내
+컴퓨터에서 시작하고, 이미 돌리고 있는 에이전트도 Copilot CLI까지 바꾸지 않고
+따라갑니다. 프로젝트 폴더에서 에이전트에게 작업을 맡기면, 에이전트가 나를
+필요로 할 때 알려 주고 그 자리로 데려다 줍니다.
 
 [![CI](https://github.com/Open330/tend/actions/workflows/ci.yml/badge.svg)](https://github.com/Open330/tend/actions/workflows/ci.yml)
 ![MSRV](https://img.shields.io/badge/MSRV-1.89-informational)
@@ -32,11 +32,13 @@ opencode)를 내 컴퓨터에서 실행합니다. 프로젝트 폴더에서 에�
 brew install --cask open330/tap/tend-app
 ```
 
-Tend를 열고 홈에서 작업을 시작하세요. 프로젝트 폴더를 고르고 할 일을 적으면
-Tend가 그 폴더에서 에이전트를 시작합니다. 에이전트가 질문하거나 일을 마치면 그
-작업은 **내 차례**로 옮겨 갑니다. 작업을 열어 답하거나 바뀐 내용을 확인하면
-됩니다. 앱에 `tend`와 `tendd`가 들어 있어서 다른 것을 설치하지 않아도 바로 시작할
-수 있습니다. 둘러보고 싶을 때는 도움말 › 환영 안내…를 여세요.
+Tend를 열고 홈에서 작업을 시작하세요. 할 일을 적고 프로젝트 폴더와 설치된
+에이전트를 고르면 Tend가 그 폴더에서 에이전트를 시작합니다. 에이전트가 질문하거나
+오류를 만나면 그 작업은 **내 차례**로, 일을 마치면 **완료**로 옮겨 갑니다. 작업을
+열어 답하고, 바뀐 내용은 Changes에서 diff로 확인합니다. 앱에 `tend`와 `tendd`가
+들어 있지만, 에이전트 CLI(Claude Code, Codex, Antigravity CLI, opencode 중 하나)는
+따로 설치해야 합니다. 한 작업에 여러 에이전트를 팀으로 붙이려면 Start Work를
+쓰세요. 둘러보고 싶을 때는 도움말 › 환영 안내…를 여세요.
 
 <div align="center">
   <a href="docs/demo-video/tend-demo-ko.mp4"><img src="docs/demo-video/poster.png" alt="Mac용 Tend 홈에서 에이전트의 질문에 답한 뒤: 답한 카드가 진행 중으로 옮겨 가고 에이전트 패널에 Working이 표시됩니다" width="900" /></a>
@@ -71,13 +73,13 @@ Linux, Windows, 소스 빌드는 [다른 설치 방법](#다른-설치-방법)�
 | --- | --- |
 | **프로젝트** | 코드가 바뀌는 폴더입니다. |
 | **작업** | 첫 프롬프트부터 결과까지, 내가 맡긴 일 하나입니다. CLI와 문서에서는 *Work*라고 부릅니다. |
-| **에이전트** | 작업을 하는 코딩 에이전트입니다. 언제든 다시 돌아갈 수 있는 대화입니다. |
+| **에이전트** | 작업을 맡아 수행하는 코딩 에이전트입니다. 나중에 같은 대화로 돌아갈 수 있습니다. |
 | **내 차례** | 나를 기다리는 모든 것입니다. 질문, 오류, 수락할 결과가 여기에 모입니다. |
 
-예전에는 서로 다른 세 가지를 모두 "리뷰"라고 불렀습니다.
+"리뷰"는 서로 다른 세 가지를 뜻할 수 있습니다. 이 문서에서는 이렇게 부릅니다.
 
 - **의견 요청**: 다른 에이전트가 작업을 살펴봅니다(`tend peer`).
-- **결과 수락**: 에이전트가 보고한 결과를 내가 결정합니다(`tend review`, 내 차례).
+- **결과 수락**: 에이전트가 보고한 결과를 확인하고 수락합니다(`tend review`, 내 차례).
 - **변경 사항 보기**: 무엇이 바뀌었는지 Git diff로 봅니다.
 
 workspace, run, pane, room, peer, worker, pipeline, route, fleet은 필요할 때
@@ -94,8 +96,8 @@ workspace, run, pane, room, peer, worker, pipeline, route, fleet은 필요할 �
   상태바, `tend watch` TUI로 보여 줍니다.
 - **그 자리로 데려다 줍니다.** 작업을 열어 바로 답하거나, `tend attend`로 가장
   오래 막힌 pane으로 이동합니다. `--cycle`은 나를 기다리는 에이전트를 차례로 돕니다.
-- **결과를 작업과 함께 남깁니다.** 답변, 보고된 결과, 바뀐 내용이 내가 시작한
-  작업에 그대로 남습니다.
+- **바뀐 내용을 보여 줍니다.** Mac에서는 Changes가 에이전트 폴더의 Git diff를
+  터미널 옆에 보여 주고, 에이전트가 보고한 결과는 내 차례에서 수락을 기다립니다.
 - **필요한 만큼 키울 수 있습니다.** 에이전트끼리 의견을 주고받게 하거나, 한
   작업에 여러 에이전트를 팀으로 붙이거나, 여러 호스트에 걸쳐 따라가거나,
   `tend mcp`로 한 에이전트가 나머지를 움직이게 할 수 있습니다. 알림과 이동은
@@ -269,6 +271,9 @@ proxy나 터널을 둡니다([docs/DASHBOARD.md](docs/DASHBOARD.md) 참고). 일
 다음 안내가 표시되면 **Alt + Enter**(Mac에서는 Option + Return)로 클릭 없이
 진행할 수 있습니다. 안내를 바꿔도 같은 터미널과 요청 기록이 이어집니다. 브라우저 안에서 동작하는
 시뮬레이션으로, 실제 셸 명령이나 에이전트/API를 실행하지 않습니다.
+
+tmux, [rmux](https://rmux.io), [herdr](https://herdr.dev)를 동시에 관찰할 수
+있고, zellij는 CLI baseline을 지원합니다.
 
 <div align="center">
   <img src="docs/demo.gif" alt="tend watch에서 여러 agent의 상태를 한눈에 확인하고 필요한 agent로 이동하는 모습" width="900" />

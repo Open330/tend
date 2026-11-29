@@ -20,10 +20,10 @@ first screen, an empty state or a primary button uses the left one.
 |---|---|---|---|
 | Project | Project | 프로젝트 | folder, cwd, repository |
 | Task | Task | 작업 | Work, Work ID, unit. Work stays the CLI/IPC/config name. |
-| Agent | Agent | 에이전트 | session, pane, run, worker, primary, lead |
+| Agent | Agent | 에이전트 | session, worker, primary, lead. Related, shown in details: a pane (the terminal it runs in, which can also hold a plain shell) and a run (one execution attempt of a Work). |
 | Your turn | Your turn | 내 차례 | needs you, attention, decision queue |
 
-"Review" meant three things. Each now has its own verb:
+"Review" can mean three things. Each gets its own label as the surfaces adopt these words:
 
 | Meaning | English | Korean | Internal |
 |---|---|---|---|

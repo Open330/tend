@@ -4,10 +4,10 @@
 
 **Start a task, see when it needs you, review the changes.**
 
-Tend runs coding agents (Claude Code, Codex, Antigravity CLI, Copilot CLI,
-opencode) on your own machines. Give one a task in a project folder; Tend
-tells you when it needs you and keeps the result next to the conversation.
-It also picks up the agent sessions you already run, without changing them.
+Tend starts coding agents (Claude Code, Codex, Antigravity CLI, opencode) on
+your own machines and follows the ones you already run, Copilot CLI
+included, without changing them. Give an agent a task in a project folder;
+Tend tells you when it needs you and takes you back to it.
 
 [![CI](https://github.com/Open330/tend/actions/workflows/ci.yml/badge.svg)](https://github.com/Open330/tend/actions/workflows/ci.yml)
 ![MSRV](https://img.shields.io/badge/MSRV-1.89-informational)
@@ -32,12 +32,14 @@ It also picks up the agent sessions you already run, without changing them.
 brew install --cask open330/tap/tend-app
 ```
 
-Open Tend. On Home, start a task: pick a project folder, say what needs to
-get done, and Tend starts an agent there. When the agent asks something or
-finishes, the task moves to **Your turn**; open it to answer, or to see what
-changed. The app carries its own `tend` and `tendd`, so nothing else is
-needed to begin. The Welcome Guide (Help › Welcome Guide…) is there when you
-want a tour.
+Open Tend. On Home, start a task: say what needs to get done, pick a
+project folder and one of your installed agents, and Tend starts it there.
+When the agent asks something or hits an error, the task moves to
+**Your turn**; when it is done, to **Finished**. Open it to answer, and use
+Changes to see the diff. The app carries its own `tend` and `tendd`; you
+need an agent CLI (Claude Code, Codex, Antigravity CLI or opencode)
+installed. To put a team of agents on one task, use Start Work. The Welcome
+Guide (Help › Welcome Guide…) is there when you want a tour.
 
 <div align="center">
   <a href="docs/demo-video/tend-demo.mp4"><img src="docs/demo-video/poster.png" alt="Tend for Mac's Home after answering an agent's question: the answered card has moved to In progress and the agent's panel says Working" width="900" /></a>
@@ -75,7 +77,7 @@ Your phone: [Tend on your phone](#tend-on-your-phone).
 | **Agent** | The coding agent doing the task: a conversation you can return to. |
 | **Your turn** | Everything that is waiting on you: a question, an error, a result to accept. |
 
-Three different things used to be called "review":
+"Review" can mean three different things. This guide uses:
 
 - **Ask for feedback** — another agent looks at the work (`tend peer`).
 - **Accept result** — you decide a result an agent reported (`tend review`, Your turn).
@@ -95,8 +97,9 @@ fleet are all still there for when you want them; see
   notifications, the tmux status line and the `tend watch` TUI.
 - **Takes you there.** Open the task to answer it, or `tend attend` to focus
   the pane blocked longest; `--cycle` tabs through every agent that needs you.
-- **Keeps the result with the task.** Answers, reported results and the
-  changes stay on the task you started.
+- **Shows what changed.** On Mac, Changes shows the Git diff of an agent's
+  folder beside its terminal, and a result an agent reports waits in Your
+  turn for you to accept.
 - **Grows with you.** Let agents give each other feedback, run a team of
   agents on one task, follow them across hosts, or let one agent drive the
   rest through `tend mcp`. Attention never requires any of it; see
@@ -277,6 +280,9 @@ Type directly in the terminal and follow one key at a time.
 When a continue action appears, press **Alt + Enter** (Option + Return on Mac)
 to advance without clicking. Switching guides keeps the same terminal and
 request history. This is a browser-local simulation; it runs no real shell commands or agent API calls.
+
+tmux, [rmux](https://rmux.io) and [herdr](https://herdr.dev) can be observed
+at the same time; zellij has a CLI baseline.
 
 <div align="center">
   <img src="docs/demo.gif" alt="tend watch: seventeen agent sessions on one screen with the ones that need you first, the inspector, and tend attend jumping to the agent in error" width="900" />
