@@ -197,3 +197,31 @@ private func question(
         #expect(await TaskChangesSummaryModel.read(source) == .unavailable(.remote("mini")))
     }
 }
+
+@Suite struct TaskCheckoutRecordTests {
+    @Test func aWorkRecordGivesTheTaskItsStartAndOlderWorkGivesNone() throws {
+        let snapshot = String(repeating: "c", count: 40)
+        let json = """
+        {"ok":true,"work_record":{"identity":{"workspace_id":"tend","work_id":"TASK-FIX-1A2B3C4D"},
+          "metadata":{"title":"fix","stage":"in_progress"},
+          "plan":{"cwd":"/src/tend","checkout":{"mode":"checkout","selected":"/src/tend","path":"/src/tend",
+            "branch":"main","base":"main","base_commit":"\(snapshot)","start_snapshot":"\(snapshot)"}}},
+         "review_items":[]}
+        """
+        let response = try JSONDecoder().decode(TendIPCResponse.self, from: Data(json.utf8))
+        let record = try #require(response.workRecord?.value)
+        #expect(record.plan?.checkout?.start == TaskStart(snapshot: snapshot, path: "/src/tend", branch: "main"))
+
+        let older = """
+        {"identity":{"workspace_id":"tend","work_id":"old"},"metadata":{"stage":"auto"},"plan":{"cwd":"/src/tend","checkout":{"bogus":1}}}
+        """
+        let plain = try JSONDecoder().decode(TendWorkRecord.self, from: Data(older.utf8))
+        #expect(plain.plan?.cwd == "/src/tend", "an unreadable checkout never hides the rest of the plan")
+        #expect(plain.plan?.checkout == nil)
+    }
+
+    @Test func pullRequestsStayOnceTheirResultIsDecided() {
+        let urls = TaskResult.pullRequests(in: [], recorded: [.pullRequest(url: "https://github.com/o/r/pull/7"), .commit(sha: "abcdef12", repo: nil)])
+        #expect(urls.map(\.absoluteString) == ["https://github.com/o/r/pull/7"])
+    }
+}

@@ -44,18 +44,24 @@ enum TaskResult {
 
     /// The web pull requests these decisions point at, each once, in the
     /// order they were recorded.
-    static func pullRequests(in decisions: [FleetDecision]) -> [URL] {
+    /// `recorded`: the evidence of every review filed for the task, decided
+    /// or not, so a pull request stays once its result is accepted.
+    static func pullRequests(in decisions: [FleetDecision], recorded: [TendEvidence] = []) -> [URL] {
         var seen = Set<String>()
         var urls: [URL] = []
-        for decision in decisions {
-            for case .pullRequest(let raw) in decision.evidence {
-                guard let url = URL(string: raw.trimmingCharacters(in: .whitespaces)),
-                      ["https", "http"].contains(url.scheme?.lowercased() ?? ""),
-                      seen.insert(url.absoluteString.lowercased()).inserted else { continue }
-                urls.append(url)
-            }
+        for case .pullRequest(let raw) in decisions.flatMap(\.evidence) + recorded {
+            guard let url = URL(string: raw.trimmingCharacters(in: .whitespaces)),
+                  ["https", "http"].contains(url.scheme?.lowercased() ?? ""),
+                  seen.insert(url.absoluteString.lowercased()).inserted else { continue }
+            urls.append(url)
         }
         return urls
+    }
+
+    /// The local tasks a page can read a record for: a Work on this Mac.
+    static func localWork(_ work: FleetWork) -> TendWorkIdentity? {
+        guard case .work(let identity) = work.source, work.agents.contains(where: \.host.local) || work.agents.isEmpty else { return nil }
+        return identity
     }
 
     /// The checkout a task's changes are read from: its focus agent's (the
@@ -262,6 +268,39 @@ final class TaskChangesSummaryModel: ObservableObject {
     }
 }
 
+/// A task's Work record on this Mac: its checkout and the evidence of every
+/// review filed for it. Read when the page opens and when its agents settle.
+@MainActor
+final class TaskRecordModel: ObservableObject {
+    @Published private(set) var checkout: TendTaskCheckout?
+    @Published private(set) var evidence: [TendEvidence] = []
+    private var identity: TendWorkIdentity?
+    private var token: UUID?
+
+    func load(_ identity: TendWorkIdentity?, client: TendIPCClient, again: Bool = false) {
+        guard identity != self.identity || again else { return }
+        if identity != self.identity {
+            checkout = nil
+            evidence = []
+        }
+        self.identity = identity
+        guard let identity else {
+            token = nil
+            return
+        }
+        let token = UUID()
+        self.token = token
+        Task {
+            // A Work with no record (older, observed) leaves the page as it was.
+            let read = try? await client.workRecordShow(identity)
+            guard self.token == token, let read else { return }
+            if checkout != read.record?.plan?.checkout { checkout = read.record?.plan?.checkout }
+            let next = read.reviews.flatMap(\.allEvidence)
+            if evidence != next { evidence = next }
+        }
+    }
+}
+
 /// Where a task started (`WorkPlan.checkout` in the Task contract).
 struct TaskStart: Equatable, Sendable {
     /// `start_snapshot`: a commit of the whole tree at start.
@@ -279,9 +318,9 @@ struct TaskStart: Equatable, Sendable {
 /// accepted. Questions for the person come first, under Your turn.
 struct TaskResultSection: View {
     let source: ChangesSource?
-    /// Where the task started (`WorkPlan.checkout`), when its Work records
-    /// it.
-    var start: TaskStart? = nil
+    /// The task's Work on this Mac, whose record says where it started and
+    /// which results its agents reported, decided or not.
+    var work: TendWorkIdentity? = nil
     /// "working" while any agent of the task is; the summary reads again
     /// once they settle.
     let activity: String
@@ -292,6 +331,9 @@ struct TaskResultSection: View {
     /// Reads each reported result's changes on its host; nil shows none.
     var model: AppModel? = nil
     @StateObject private var summary = TaskChangesSummaryModel()
+    @StateObject private var record = TaskRecordModel()
+
+    private var start: TaskStart? { record.checkout?.start }
 
     private var questions: [FleetDecision] { decisions.filter(\.isHumanRequest) }
     private var results: [FleetDecision] { decisions.filter { !$0.isHumanRequest } }
@@ -314,7 +356,7 @@ struct TaskResultSection: View {
                         }
                     }
                     changesRow
-                    let pulls = TaskResult.pullRequests(in: decisions)
+                    let pulls = TaskResult.pullRequests(in: decisions, recorded: record.evidence)
                     if !pulls.isEmpty {
                         PipelineFlowLayout(spacing: 6) {
                             ForEach(pulls, id: \.self) { TaskPullRequestLink(url: $0) }
@@ -323,11 +365,17 @@ struct TaskResultSection: View {
                 }
             }
         }
-        .onAppear { summary.load(source, start: start) }
+        .onAppear {
+            summary.load(source, start: start)
+            if let model { record.load(work, client: model.client) }
+        }
         .onChange(of: source) { summary.load($0, start: start) }
         .onChange(of: start) { summary.load(source, start: $0) }
+        .onChange(of: work) { next in if let model { record.load(next, client: model.client) } }
         .onChange(of: activity) { [activity] next in
-            if ChangesRefreshRules.settled(from: activity, to: next) { summary.reload() }
+            guard ChangesRefreshRules.settled(from: activity, to: next) else { return }
+            summary.reload()
+            if let model { record.load(work, client: model.client, again: true) }
         }
     }
 

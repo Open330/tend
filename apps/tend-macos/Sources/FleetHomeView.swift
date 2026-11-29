@@ -1094,6 +1094,7 @@ private struct FleetWorkInspector: View {
                     now
                     TaskResultSection(
                         source: TaskResult.changesSource(for: work),
+                        work: TaskResult.localWork(work),
                         activity: TaskResult.activity(work.agents),
                         decisions: decisions,
                         card: decisionCard,

@@ -159,6 +159,7 @@ private struct WorkResultSection: View {
     var body: some View {
         TaskResultSection(
             source: ChangesSource(work: work),
+            work: ChangesSource(work: work).isLocal ? work.identity : nil,
             activity: TaskResult.activity(work.participants),
             decisions: TaskResult.decisions(
                 in: feed.decisions(model),
