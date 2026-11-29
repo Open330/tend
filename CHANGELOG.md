@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.42] - 2026-11-29
+
+### Changed
+
+- The iOS app icon's badge is the Your turn number, the same as every other
+  surface; tendd sends a silent badge update when it changes.
+- Home's Finished lane ages agents by their last turn, counts only what it
+  shows, and folds agents idle for over a week.
+- Recorded operator approvals are shared with linked peers, and a Fleet
+  approval opens on the host that authenticated the request.
+- Worker delivery latency is measured by stage.
+
+### Fixed
+
+- Automation waits for a Claude weekly usage reset before resuming an
+  agent stopped by the weekly limit.
+
 ## [0.10.41] - 2026-11-26
 
 ### Changed
