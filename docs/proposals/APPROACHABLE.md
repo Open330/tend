@@ -95,115 +95,152 @@ matters: another Tend task is already active in that checkout.
 
 ## Task contract (P2)
 
-Version 1, 2026-11-29. Written by the P2 lead. P3 (task detail: changes,
-PR, Accept result) and P4 (web/iOS) read it, and so does the CLI. A change
-to it ships as an edit to this section first.
+Version 1, 2026-11-29, reviewed by a Codex peer. Written by the P2 lead. P3
+(task detail: changes, PR, Accept result) and P4 (web/iOS) read it, and so
+does the CLI. A change to it ships as an edit to this section first.
 
 **A Task is a Work.** The UI says Task; the store, IPC and CLI keep `work`.
 There is no new record type.
 
-- **Identity.** `WorkIdentity { workspace_id, work_id }`, the same pair every
-  Work already has. Starting a task mints the `work_id` as
-  `TASK-<STEM>-<8 hex>`: `STEM` is the first four ASCII words of the prompt,
-  upper-cased and joined with `-` (at most 25 characters); a prompt with no
-  ASCII words gives `TASK-<8 hex>`. The id is valid for `normalize_work_id`,
-  never a queue id, and at most 64 characters. Read it as an id only; show
-  the title.
-- **Workspace.** A matching `[[route]]` with a `workspace` wins; otherwise the
-  workspace derived from the source checkout (`workspace_id_for_cwd`). The
-  managed tmux layout is unchanged: workspace = session, Run = window,
-  agent = pane.
-- **Metadata on start.** `title` = the prompt's first line, at most 60
-  characters; `stage = auto`; `prompt` = the whole prompt; `cwd` = the
-  directory the agent runs in (the checkout or the new worktree).
-- **Checkout record.** New `WorkPlan.checkout` (optional; older Work has
-  none and is read as unknown, not as "this checkout"):
+### Identity and record
+
+- **Id.** `WorkIdentity { workspace_id, work_id }`, the pair every Work has.
+  A start mints `work_id = TASK-<STEM>-<8 hex>`: `STEM` is the first four
+  ASCII words of the prompt, upper-cased, joined with `-`, at most 25
+  characters; no ASCII words gives `TASK-<8 hex>`. Valid for
+  `normalize_work_id`, never a queue id, at most 64 characters. Show the
+  title, not the id. Off this Mac the locator is `{host, workspace_id,
+  work_id}`.
+- **Workspace.** A matching `[[route]]` `workspace` wins, else
+  `workspace_id_for_cwd(repo root)`. If that name is already used by Work
+  whose `checkout.source` is a different root, append `-<4 hex>` of the
+  root's hash. The managed layout is unchanged: workspace = session, Run =
+  window, agent = pane.
+- **Metadata.** On the `WorkRecord`: `title` = the prompt's first line (at
+  most 60 characters), `stage = in_progress` (not `auto`, which shows an
+  idle agent as Queued). On the `WorkPlan`: `prompt` = the whole prompt,
+  `cwd` = where the agent runs.
+- **`WorkPlan.checkout`** (new, optional; older Work has none and reads as
+  unknown, never as "this checkout"):
 
   ```json
   {
     "mode": "checkout" | "worktree",
-    "source": "/abs/path/of/the/checkout/the/person/picked",
-    "path": "/abs/path/the/agent/runs/in",
-    "branch": "feature-x",
-    "base": "main",
-    "base_commit": "<40-hex sha>"
+    "selected": "/abs/folder/the/person/picked",
+    "source": "/abs/git/toplevel/of/selected" | null,
+    "path": "/abs/dir/the/agent/runs/in",
+    "branch": "feature-x" | null,
+    "base": "main" | "<sha>" | null,
+    "base_commit": "<sha>" | null,
+    "start_snapshot": "<sha>" | null
   }
   ```
 
-  `checkout` mode: `path == source`; `branch` is the branch checked out at
-  start (absent when detached); `base` is the same branch; `base_commit` is
-  `HEAD` at start. `worktree` mode: `path` is a new worktree made with the
-  existing `ensure_worktree` (receipt written, origin = this Work),
-  `branch` = the work id lower-cased, `base` = the branch the source checkout
-  had checked out (or its `HEAD` commit when detached), `base_commit` = that
-  commit. **Changes for a task = `git diff base_commit` in `path`**, plus
-  untracked files; in `checkout` mode that includes edits the person makes
-  there too, and the UI says so ("Changes in this checkout since the task
-  started").
+  - Not a Git folder: `source`, `branch`, `base`, `base_commit`,
+    `start_snapshot` are null and only `checkout` mode is possible.
+  - Detached `HEAD`: `branch` null, `base` = the commit. Unborn branch
+    (no commit yet): `base_commit` null, worktree mode refused.
+  - `checkout` mode: `path` = `selected`; `branch` = the branch checked out
+    at start; `base` = the same; `base_commit` = `HEAD` at start;
+    `start_snapshot` = `git stash create` of the tree at start (or
+    `base_commit` when clean). It touches nothing in the working tree and is
+    pinned at `refs/tend/task/<work_id>/start` so it is never collected.
+  - `worktree` mode: the branch `task/<work_id lower-cased>` is created from
+    `base_commit` (the OID captured in the preview, not a moving name) and
+    must not exist yet; `path` = the new worktree plus the same subdirectory
+    `selected` had inside `source`; `start_snapshot = base_commit`. The
+    destination must not exist, unless it carries this Work's own created
+    receipt on the same branch (then it is a retry and is reused). The
+    receipt is required, not best-effort: no receipt, no start. The
+    worktree leaves out uncommitted edits, local config and installed
+    dependencies; the preview says so when `dirty`.
+
+### Changes (what P3 shows)
+
+**Changes = `git diff start_snapshot` in `path`, plus untracked files.** In
+`checkout` mode that leaves out edits that were already there and includes
+edits the person makes later; the UI says "Changes in this checkout since the
+task started". If `path` is gone, say "This folder no longer exists"; if the
+checked-out branch is no longer `branch`, show the diff with "The checkout is
+on <other> now". The result a person accepts is pinned: the agent's result is
+filed as a Work-targeted review item with its revision (commit or snapshot)
+and any `PullRequest` evidence, which is where the PR link comes from;
+**Accept result** decides that exact review id, sets the Work `done`, and has
+no Git side effect (no merge, no push, no branch delete).
+
+### Start
+
 - **One agent.** One primary agent (`LaunchPurpose::Primary`) in a pane bound
   to the Work (`workspace` + `work` on the launch), started with the prompt.
   No pipeline, no team. Its attention (question, error, result) is attention
   on this Work, so Home and Your turn show **one task row** keyed by
-  `WorkIdentity`; answering, following progress and seeing the result all
-  open that row. The pane stays reachable through "Open terminal".
-- **Permissions.** The start carries `bypass_permissions` from the
-  person's explicit consent (the Mac box's "without permission prompts"
-  tick, CLI `--yes`); without it the agent starts with its normal prompts.
-  A task start never turns it on by itself.
-- **No tmux.** A task needs the managed tmux (rmux on Windows) layout. When
-  it is missing, the Mac box starts a plain native agent as it does today,
-  with no task id, and says so; the CLI refuses with the install hint.
-- **Agent choice.** An explicit choice wins, then the configured default
-  (`[mcp.guide] agent`), then the only installed provider; with several
-  installed and no default, ask (CLI: `--agent`).
-- **Checkout choice.** Default "Use this checkout". "Use a separate worktree"
-  sits beside it. The Mac app remembers the last choice per source repo root
-  (`tend.task.checkoutMode.<repo root>` in UserDefaults); the CLI takes
-  `--worktree` and has no memory (explicit is the default there).
-- **Busy checkout.** A checkout is busy when another Work that is not done or
-  archived has `plan.checkout.path` (or, for older Work, `plan.cwd`) equal to
-  this checkout's root and a live bound agent. Then the preview recommends
-  the worktree and names the base branch. It is a recommendation: the person
-  can still pick this checkout.
-- **Policies still win.** A matching route that sets `cwd`, `prepare` or
-  `worktree` refuses the quick start with "use `tend work up`"; a project
-  under a Fleet orchestration policy refuses with "use `tend work dispatch`".
-  The Mac app shows the reason and offers the Team path instead.
-- **Preview.** Before starting, a client may ask what will happen:
+  `WorkIdentity`; answering, following progress and the result all open that
+  row. "Open terminal" reaches the pane.
+- **Agent.** Explicit choice, then `[mcp.guide] agent`, then the only
+  installed provider; several and no default: ask (CLI `--agent`).
+- **Permissions.** `bypass_permissions` only from the person's explicit
+  consent (the Mac box's "without permission prompts" tick, CLI `--yes`).
+- **No tmux.** A task needs the managed tmux (rmux on Windows) layout. The
+  Mac box then starts a plain native agent as today, with no task id, and
+  says so; the CLI refuses with the install hint.
+- **Checkout choice.** Default "Use this checkout", "Use a separate worktree"
+  beside it. The Mac remembers the last choice per `source` root
+  (`tend.task.checkoutMode.<root>`); the CLI takes `--worktree`.
+- **Busy checkout.** Busy = another local Work, in any workspace, that is
+  not done, has a live bound agent, and whose `checkout.source` (or, for older
+  Work, the Git toplevel of `plan.cwd`) is the same canonical root. Then the
+  preview recommends the worktree and names `base`. Starting in a busy
+  checkout needs an explicit yes every time (Mac: a confirm; CLI:
+  `--shared-checkout`), even with a remembered "this checkout". Busy is
+  checked again at start.
+- **Policies still win.** Routes are matched against the minted id and also
+  against the checkout: a route whose `cwd` or `worktree.repo` is this root,
+  or that sets `prepare`, refuses the quick start with "use `tend work up`".
+  A project under an enabled Fleet orchestration policy for the resolved
+  workspace or root refuses with "use `tend work dispatch`".
+- **Idempotent.** Each start carries a client `start_id` (UUID). Retrying the
+  same `start_id` returns the same task: the Work is reused, and if it already
+  has a live bound agent no second one starts. If the launch fails after the
+  Work is saved, the error is structured: `{identity, checkout, pane | null,
+  message}`, so a client can open, retry or clean up that exact task.
+- **Preview** has no side effects (no id reserved, no worktree, no ref):
 
   ```json
   {
-    "source": "/abs/checkout", "repo_root": "/abs/checkout",
-    "branch": "main", "head_commit": "<sha>", "dirty": true,
+    "selected": "/abs/folder", "source": "/abs/root" | null,
+    "branch": "main" | null, "head_commit": "<sha>" | null, "dirty": true,
     "busy_with": [{"workspace_id": "tend", "work_id": "TASK-…", "title": "…"}],
     "recommend_worktree": true,
-    "worktree_path": "/abs/tend-worktrees/task-fix-…",
-    "blocked": null | {"reason": "route" | "fleet" | "not_git", "message": "…"},
+    "worktree": {"path": "/abs/…", "branch": "task/…", "base": "main"} | null,
+    "worktree_blocked": null | "not_git" | "unborn" | "exists",
+    "blocked": null | {"reason": "route" | "fleet", "message": "…"},
     "agent": "claude" | null
   }
   ```
 
-  `not_git` blocks only the worktree choice; a plain folder can still start
-  in place.
-- **Surfaces.** `tend new "prompt" [--agent A] [--cwd DIR] [--worktree]
-  [--yes] [--dry-run] [--json]`: `--dry-run --json` prints the preview, `--json` the
-  result. tendd serves the same function over IPC as `task_preview` and
-  `task_start` (capability `task_start_v1`, local host first); the Mac app
-  uses the IPC and falls back to the bundled `tend new --json` when the
-  daemon lacks it. Web and iOS start tasks only where their scopes already
-  allow Work start (P4) and send the same fields.
+  The worktree `path` and `branch` are provisional: the id is minted at start.
+
+### Surfaces
+
+- **CLI** `tend new "prompt" [--agent A] [--cwd DIR] [--worktree]
+  [--shared-checkout] [--yes] [--dry-run] [--json]`: `--dry-run --json`
+  prints the preview, `--json` the result.
+- **tendd IPC** `task_preview` and `task_start` (capability `task_start_v1`),
+  the same function as the CLI. The Mac uses it and falls back to the bundled
+  `tend new --json` on an older daemon.
+- **Web and iOS (P4)** version their own HTTP preview/start next to the IPC,
+  behind the existing `allow_work_start` and operate scopes, with the folder
+  resolved server-side from a host-scoped project, and `start_id` from the
+  device.
 - **Result.**
 
   ```json
   {
     "identity": {"workspace_id": "tend", "work_id": "TASK-FIX-THE-LOGIN-1A2B3C4D"},
-    "checkout": { …the checkout record… },
-    "execution": { …StartResult: pane, session, window, agent… }
+    "checkout": { "…": "the checkout record" },
+    "execution": { "…": "StartResult: pane, session, window, agent" }
   }
   ```
-
-  If the Work is saved but the launch fails, the error names the saved Work
-  (`tend work show <id>`) so it can be retried, not lost.
 
 ## What stays
 
