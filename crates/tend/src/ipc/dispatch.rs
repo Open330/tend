@@ -350,6 +350,8 @@ async fn route(
         | RequestBody::WorkUpStatus { .. }
         | RequestBody::WorkCommand { .. }
         | RequestBody::AgentStart { .. }
+        | RequestBody::TaskPreview { .. }
+        | RequestBody::TaskStart { .. }
         | RequestBody::MuxSnapshotList
         | RequestBody::MuxSnapshotSave
         | RequestBody::MuxSnapshotPlan { .. }
