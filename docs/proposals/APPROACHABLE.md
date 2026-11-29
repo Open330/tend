@@ -198,11 +198,19 @@ no Git side effect (no merge, no push, no branch delete).
   or that sets `prepare`, refuses the quick start with "use `tend work up`".
   A project under an enabled Fleet orchestration policy for the resolved
   workspace or root refuses with "use `tend work dispatch`".
-- **Idempotent.** Each start carries a client `start_id` (UUID). Retrying the
-  same `start_id` returns the same task: the Work is reused, and if it already
-  has a live bound agent no second one starts. If the launch fails after the
-  Work is saved, the error is structured: `{identity, checkout, pane | null,
-  message}`, so a client can open, retry or clean up that exact task.
+- **Idempotent.** The work id is the idempotency key. A caller may mint it
+  first (`tend_work::task_start::mint_id(prompt)`, or any id of the same
+  `TASK-…` shape) and pass it as `work_id`; a web or phone start reserves it
+  durably before dispatch. Retrying with the same `work_id` and prompt
+  returns the same task: the Work is reused, and if it already has a live
+  bound agent no second one starts. The same id with a different prompt or
+  source is refused. If the launch fails after the Work is saved, the error is
+  structured: `{identity, checkout, pane | null, message}`, so a client can
+  open, retry or clean up that exact task.
+- **Rust.** `tend_work::task_start::{preview, start, mint_id}` taking
+  `TaskStartRequest { prompt, selected, agent, checkout: Here | Worktree,
+  shared_checkout, bypass_permissions, work_id: Option }`. tendd, the CLI and
+  the dashboard all call these; nobody re-implements a step.
 - **Preview** has no side effects (no id reserved, no worktree, no ref):
 
   ```json
@@ -230,8 +238,8 @@ no Git side effect (no merge, no push, no branch delete).
   `tend new --json` on an older daemon.
 - **Web and iOS (P4)** version their own HTTP preview/start next to the IPC,
   behind the existing `allow_work_start` and operate scopes, with the folder
-  resolved server-side from a host-scoped project, and `start_id` from the
-  device.
+  resolved server-side from a host-scoped project, and a `work_id` the server
+  reserved before dispatch.
 - **Result.**
 
   ```json
