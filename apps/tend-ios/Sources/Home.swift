@@ -43,6 +43,7 @@ struct HomeView: View {
                 }
             }
         }
+        .environment(\.startWorkAction, { startingWork = true })
         .sheet(isPresented: $startingWork) {
             StartWorkView()
         }
@@ -535,6 +536,80 @@ struct MaybeMore: View {
 }
 
 /// A lane with nothing in it (the Mac's tertiary line).
+extension DeviceHome {
+    /// Nothing anywhere, and known to be nothing: every host online and
+    /// read whole, no entry in any lane (folded, reviewed, unreadable and
+    /// can't-be-answered ones included) and nothing planned.
+    var isEmptyEverywhere: Bool {
+        !hosts.isEmpty && hosts.allSatisfy { $0.state == "online" }
+            && allClear && coverageKnown && !serverPartial
+            && undecoded.values.allSatisfy { $0 == 0 }
+            && backlog.isEmpty && cantAnswerCount == 0
+            && lanes.values.allSatisfy { groups in groups.allSatisfy(\.items.isEmpty) }
+    }
+}
+
+extension AppModel {
+    /// A fleet with no tasks yet, as far as anything can tell: a device
+    /// that may see agents reads an empty board and a complete, empty
+    /// history. Home then says how a task starts (docs/proposals/
+    /// APPROACHABLE.md, P1) instead of "nothing needs you".
+    var showsFirstRun: Bool {
+        guard operates, boardIsCurrent, historyIsCurrent, problem == nil,
+              let board = visibleBoard, board.isEmptyEverywhere else { return false }
+        // Every board host answered its history in full: one that is
+        // missing (it joined between the two reads) may hide a decided task.
+        let whole = Set(history.filter { $0.history.isComplete && $0.unavailable.isEmpty }.map(\.alias))
+        return historyLoaded && past.isEmpty
+            && board.hosts.allSatisfy { whole.contains($0.alias) }
+    }
+}
+
+/// HomeView's Start Work sheet, for a button deeper in Home, so a poll
+/// that redraws that button never dismisses a half-filled form.
+private struct StartWorkActionKey: EnvironmentKey {
+    static let defaultValue: (@MainActor () -> Void)? = nil
+}
+
+extension EnvironmentValues {
+    var startWorkAction: (@MainActor () -> Void)? {
+        get { self[StartWorkActionKey.self] }
+        set { self[StartWorkActionKey.self] = newValue }
+    }
+}
+
+/// Your turn on a fleet with no tasks yet: where tasks start, and Start
+/// Work where this device may start one.
+struct FirstRunEmpty: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.startWorkAction) private var startWork
+
+    var body: some View {
+        VStack(spacing: 12) {
+            TendMark(waiting: false, error: false, working: true, done: true)
+                .frame(width: 44, height: 44)
+            Text(String(localized: "No tasks yet"))
+                .font(TendType.body.weight(.semibold))
+            Text(String(localized: "Start a task in Tend for Mac, or with the tend command in a terminal. It shows up here, and in Your turn when the agent needs you."))
+                .font(TendType.detail)
+                .foregroundStyle(TendInk.secondary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+            if model.canStartWork, let startWork {
+                Button {
+                    startWork()
+                } label: {
+                    Label(String(localized: "Start Work"), systemImage: "play.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier("firstRunStartWork")
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 28)
+    }
+}
+
 struct Empty: View {
     let text: String
     var mark = false

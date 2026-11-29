@@ -4,8 +4,14 @@
 //! handful used every day among setup and debugging tools. The help body is
 //! built from [`GROUPS`]; a test fails when a visible subcommand is missing
 //! from it, so new commands cannot silently drop out of the help.
+//!
+//! The default help is the everyday set. Labs (frozen tools) and Work
+//! authoring are hidden from it and listed by `--help --all`
+//! ([`ADVANCED`], [`ADVANCED_WORK`]); every name still parses, so scripts
+//! keep working.
 
 use clap::Command;
+use std::ffi::OsString;
 use std::fmt::Write as _;
 
 /// Every visible top-level subcommand, by purpose, in display order.
@@ -42,7 +48,6 @@ pub(crate) const GROUPS: &[(&str, &[&str])] = &[
             "agent",
         ],
     ),
-    ("Analytics", &["stats", "timeline"]),
     ("Save & restore", &["snapshot", "restore", "reload"]),
     ("Fleet", &["fleet"]),
     ("Run & automate", &["proc", "automation", "swap"]),
@@ -54,16 +59,77 @@ pub(crate) const GROUPS: &[(&str, &[&str])] = &[
     ),
 ];
 
+/// Top-level commands hidden from the default help, shown by `--all`.
+pub(crate) const ADVANCED: &[(&str, &[&str])] = &[("Labs", &["stats", "timeline"])];
+
+/// `tend work` authoring subcommands hidden from `tend work --help`, shown
+/// by `--all`. The Mac app and editors call them; people rarely type them.
+pub(crate) const ADVANCED_WORK: &[&str] = &["compose", "preset", "pipeline", "route"];
+
+/// Strips `--all` from a pure help request and says whether it was there.
+/// A pure request is `--all` plus only help words (`-h`, `--help`, `help`)
+/// and at most `work`: `tend --help --all`, `tend help --all`,
+/// `tend work --help --all`, `tend help work --all`, `tend work help --all`.
+/// Anything else is left exactly as typed, so an `--all` meant for a
+/// command (`tend swap --all -h`) or forwarded to a child process
+/// (`tend proc run -- echo --all --help`) is never touched.
+pub(crate) fn take_help_all(argv: Vec<OsString>) -> (Vec<OsString>, bool) {
+    let rest = argv.get(1..).unwrap_or_default();
+    let count = |word: &str| rest.iter().filter(|arg| *arg == word).count();
+    let help = rest
+        .iter()
+        .any(|arg| arg == "-h" || arg == "--help" || arg == "help");
+    let pure = rest.iter().all(|arg| {
+        ["--all", "-h", "--help", "help", "work"]
+            .iter()
+            .any(|word| arg == word)
+    });
+    if count("--all") != 1 || !help || !pure || count("work") > 1 {
+        return (argv, false);
+    }
+    (
+        argv.into_iter().filter(|arg| arg != "--all").collect(),
+        true,
+    )
+}
+
+/// With `all`, un-hides [`ADVANCED`] and `work`'s [`ADVANCED_WORK`] so clap
+/// lists them; without it, `tend work --help` ends with how to see them.
+pub(crate) fn with_advanced(mut command: Command, all: bool) -> Command {
+    if !all {
+        return command.mut_subcommand("work", |work| {
+            work.after_help(
+                "More: `tend work --help --all` also lists Work authoring \
+                 (pipeline, route, preset, compose).",
+            )
+        });
+    }
+    for name in ADVANCED.iter().flat_map(|(_, names)| names.iter()) {
+        command = command.mut_subcommand(*name, |sub| sub.hide(false));
+    }
+    command.mut_subcommand("work", |work| {
+        ADVANCED_WORK.iter().fold(work, |work, name| {
+            work.mut_subcommand(*name, |sub| sub.hide(false))
+        })
+    })
+}
+
 /// The grouped command list, as `{tab}`-free text for the help template.
-pub(crate) fn grouped_commands(command: &Command) -> String {
-    let width = GROUPS
+/// `all` adds the [`ADVANCED`] groups; otherwise a last line says how to
+/// see them.
+pub(crate) fn grouped_commands(command: &Command, all: bool) -> String {
+    let groups: Vec<&(&str, &[&str])> = GROUPS
+        .iter()
+        .chain(if all { ADVANCED } else { &[] })
+        .collect();
+    let width = groups
         .iter()
         .flat_map(|(_, names)| names.iter())
         .map(|name| display_name(command, name).chars().count())
         .max()
         .unwrap_or(0);
     let mut out = String::new();
-    for (heading, names) in GROUPS {
+    for (heading, names) in groups {
         let _ = writeln!(out, "{heading}:");
         for name in *names {
             let about = command
@@ -74,6 +140,12 @@ pub(crate) fn grouped_commands(command: &Command) -> String {
             let _ = writeln!(out, "  {:<width$}  {about}", display_name(command, name));
         }
         out.push('\n');
+    }
+    if !all {
+        out.push_str(
+            "More: `tend --help --all` also lists Labs (stats, timeline);\n\
+             `tend work --help --all` lists Work authoring (pipeline, route, preset, compose).\n\n",
+        );
     }
     out
 }
@@ -134,6 +206,12 @@ mod tests {
             .map(Command::get_name)
             .collect();
         let mut grouped = HashSet::new();
+        for (_, names) in ADVANCED {
+            for name in *names {
+                let sub = command.find_subcommand(name).expect(name);
+                assert!(sub.is_hide_set(), "`{name}` is advanced: hide it");
+            }
+        }
         for (_, names) in GROUPS {
             for name in *names {
                 assert!(grouped.insert(*name), "`{name}` is listed twice");
@@ -158,9 +236,124 @@ mod tests {
             assert!(sub.is_hide_set(), "`{name}` is invoked by tools, not typed");
         }
         assert!(crate::Args::try_parse_from(["tend", "status-line", "--needs-attention"]).is_ok());
-        let help = grouped_commands(&command);
+        let help = grouped_commands(&command, false);
         assert!(help.contains("attend (go)"));
         assert!(!help.contains("relay"));
+    }
+
+    fn argv(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn help_all_lists_labs_and_work_authoring() {
+        let command = crate::Args::command();
+        let everyday = grouped_commands(&command, false);
+        assert!(!everyday.contains("  stats"), "{everyday}");
+        assert!(!everyday.contains("  timeline"), "{everyday}");
+        assert!(everyday.contains("--help --all"));
+
+        let all = with_advanced(crate::Args::command(), true);
+        let listed = grouped_commands(&all, true);
+        assert!(
+            listed.contains("Labs:") && listed.contains("  stats") && listed.contains("  timeline")
+        );
+        assert!(!all.find_subcommand("stats").expect("stats").is_hide_set());
+        let work = all.find_subcommand("work").expect("work");
+        for name in ADVANCED_WORK {
+            assert!(
+                !work.find_subcommand(name).expect(name).is_hide_set(),
+                "{name}"
+            );
+        }
+        let plain = crate::Args::command();
+        let work = plain.find_subcommand("work").expect("work");
+        for name in ADVANCED_WORK {
+            assert!(
+                work.find_subcommand(name).expect(name).is_hide_set(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn help_all_is_taken_only_from_a_help_request() {
+        assert_eq!(
+            take_help_all(argv(&["tend", "--help", "--all"])),
+            (argv(&["tend", "--help"]), true)
+        );
+        assert_eq!(
+            take_help_all(argv(&["tend", "--all", "-h"])),
+            (argv(&["tend", "-h"]), true)
+        );
+        assert_eq!(
+            take_help_all(argv(&["tend", "work", "--help", "--all"])),
+            (argv(&["tend", "work", "--help"]), true)
+        );
+        assert_eq!(
+            take_help_all(argv(&["tend", "help", "--all"])),
+            (argv(&["tend", "help"]), true)
+        );
+        assert_eq!(
+            take_help_all(argv(&["tend", "help", "work", "--all"])),
+            (argv(&["tend", "help", "work"]), true)
+        );
+        assert_eq!(
+            take_help_all(argv(&["tend", "work", "help", "--all"])),
+            (argv(&["tend", "work", "help"]), true)
+        );
+        // Left exactly as typed: a command's own --all, forwarded child
+        // arguments (with or without `--`), and plain help.
+        for kept in [
+            &["tend", "swap", "--all", "--to", "same"][..],
+            &["tend", "swap", "--all", "-h"],
+            &[
+                "tend",
+                "proc",
+                "run",
+                "--detach",
+                "--",
+                "/bin/echo",
+                "--all",
+                "--help",
+            ],
+            &[
+                "tend",
+                "proc",
+                "run",
+                "--detach",
+                "/bin/echo",
+                "--all",
+                "-h",
+            ],
+            &["tend", "--help"],
+            &["tend", "--all"],
+        ] {
+            assert_eq!(take_help_all(argv(kept)), (argv(kept), false), "{kept:?}");
+        }
+    }
+
+    /// Hidden from help, still typed and scripted the same way.
+    #[test]
+    fn advanced_commands_still_parse() {
+        assert!(matches!(parse(&["tend", "stats"]), crate::Cmd::Stats(_)));
+        assert!(matches!(
+            parse(&["tend", "timeline"]),
+            crate::Cmd::Timeline(_)
+        ));
+        for argv in [
+            &["tend", "work", "preset", "--help"][..],
+            &["tend", "work", "pipeline", "--help"],
+            &["tend", "work", "route", "--help"],
+            &["tend", "work", "compose", "--help"],
+        ] {
+            let error = crate::Args::try_parse_from(argv).expect_err("help exits");
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::DisplayHelp,
+                "{argv:?}"
+            );
+        }
     }
 
     /// Former top-level names that now live under a parent command.
