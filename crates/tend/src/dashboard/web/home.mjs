@@ -5,7 +5,7 @@
 // Windows app, in which case the page never sees it) or the OIDC operator
 // session cookie. Everything an agent wrote is set with textContent only.
 
-import { boardAttention, buildBoard, byProject, digest, fromServerBoard, historyComplete, hostHue, keepPayload, LANES, productOf, replyTarget, reviewQueue, sameTarget, TEND_PROJECT, withLater } from "./home-board.mjs";
+import { boardAttention, buildBoard, byProject, digest, fromServerBoard, historyComplete, hostHue, keepPayload, LANES, productOf, replyTarget, reviewQueue, sameTarget, seenPayload, TEND_PROJECT, withLater } from "./home-board.mjs";
 import { languageOf, relativeTime, stringsFor, textOf } from "./home-strings.mjs";
 import { itemHash, linkedHostOf, linkedItemOf } from "./needs-model.mjs";
 import { mountExplore } from "./explore.mjs";
@@ -61,6 +61,9 @@ const state = {
   /// Inspector replies by unit: { text, target } (see replyTarget).
   replyDrafts: new Map(),
   busy: new Set(),
+  /// FYIs marked Seen here: gone from the page before the next read
+  /// confirms it (card keys).
+  seen: new Set(),
   results: new Map(),
   // A card's decision in flight or unconfirmed: the body sent and its
   // submission key, reused for every retry of that same body
@@ -555,6 +558,16 @@ function answering(unit) {
     return nodes;
   }
   if (!canDecide()) return nodes;
+  // An FYI owes no answer: no answer box, only Seen. Opening it marks
+  // nothing; only this button does.
+  if (unit.fyi) {
+    const row = el("div", "row");
+    const seen = button(S.seen, () => markSeen(unit), "btn ghost small");
+    seen.title = S.seenHelp;
+    seen.disabled = state.busy.has(key);
+    row.append(seen);
+    return [row];
+  }
   const sharedApproval = unit.action === "approval" && !unit.remote;
   if (unit.options.length) {
     const list = el("div", "options");
@@ -595,7 +608,7 @@ function answering(unit) {
 }
 
 function decisionMenu(unit) {
-  if (unit.actionable === false || !canDecide()) return null;
+  if (unit.fyi || unit.actionable === false || !canDecide()) return null;
   // Decline is on the card itself; Withdraw (a review) stays in ⋯.
   return unit.decision === "question"
     ? null
@@ -614,7 +627,7 @@ function decisionCard(unit, emphasis = state.layout === "emphasis") {
   const question = unit.decision === "question";
   if (emphasis) {
     const head = el("div", "e-kind");
-    head.append(icon(question ? "question-fill" : "checklist"), el("span", "kind", question ? S.question : S.review));
+    head.append(icon(question ? "question-fill" : "checklist"), el("span", "kind", kindWord(unit)));
     if (busy) head.append(el("span", "when", S.sending));
     const menu = decisionMenu(unit);
     if (menu) head.append(menu);
@@ -634,7 +647,7 @@ function decisionCard(unit, emphasis = state.layout === "emphasis") {
     return card;
   }
   const head = el("div", "d-head");
-  head.append(icon(question ? "question" : "checklist", "kind-icon"), el("span", "kind", question ? S.question : S.review));
+  head.append(icon(question ? "question" : "checklist", "kind-icon"), el("span", "kind", kindWord(unit)));
   if (askerOf(unit)) head.append(el("span", "who", askerOf(unit)));
   if (unit.remote) head.append(el("span", "who", unit.host));
   head.append(el("span", "when", busy ? S.sending : when(unit.since)));
@@ -646,6 +659,11 @@ function decisionCard(unit, emphasis = state.layout === "emphasis") {
   const result = resultLine(key);
   if (result) card.append(result);
   return card;
+}
+
+/// A card's kind in words: an FYI, a question or a result to review.
+function kindWord(unit) {
+  return unit.fyi ? S.fyi : unit.decision === "question" ? S.question : S.review;
 }
 
 function canDecide() {
@@ -778,7 +796,7 @@ function renderLane(lane, data) {
   const [title, sub, empty] = LANE_WORDS[lane];
   // Anything to show, folded or not: Finished's count is its main list
   // only, so a lane of folded units is not empty.
-  const folded = [data.older, data.stale, data.olderDecided, ...Object.values(data.folds || {})].some((list) => list?.length);
+  const folded = [data.older, data.olderDecided, ...Object.values(data.folds || {})].some((list) => list?.length);
   const any = Boolean(data.count || data.groups.length || folded);
   const section = el("section", `lane ${lane}${any ? " has-items" : ""} ${state.layout}`);
   section.setAttribute("aria-label", S[title]);
@@ -813,9 +831,11 @@ function renderLane(lane, data) {
   // group: that report stays until the person dismisses it.
   if (data.cantAnswer?.count) body.append(cantAnswerSection(data.cantAnswer));
   else if (state.results.has(CANT_ANSWER_KEY)) body.append(cantAnswerReport());
-  const fold = (list, open, show, hide, toggle) => {
+  const fyi = lane === "needsYou" ? fyiSection(data.fyi) : null;
+  if (fyi) body.append(fyi);
+  const fold = (list, open, show, hide, toggle, count = list?.length) => {
     if (!list?.length) return;
-    body.append(button(open ? hide : show(list.length), () => {
+    body.append(button(open ? hide : show(count), () => {
       toggle();
       render();
     }, "btn ghost small fold"));
@@ -825,8 +845,8 @@ function renderLane(lane, data) {
   const open = state.folds[lane];
   fold(data.folds?.helpers, open.helpers, S.foldHelpers, S.hideHelpers, () => (open.helpers = !open.helpers));
   fold(data.folds?.empty, open.empty, S.foldEmpty, S.hideEmpty, () => (open.empty = !open.empty));
-  fold(data.older, open.older, S.olderCount, S.hideOlder, () => (open.older = !open.older));
-  fold(data.folds?.stale || data.stale, open.stale, S.staleCount, S.hideStale, () => (open.stale = !open.stale));
+  // One "Earlier" row: everything idle over a day, folded, never closed.
+  fold(data.older, open.older, S.earlierCount, S.hideEarlier, () => (open.older = !open.older), data.earlier ?? data.older?.length);
   // Decided history, apart from the work units' rows.
   fold(data.folds?.olderDecided || data.olderDecided, open.olderDecided, S.olderDecidedCount, S.hideOlderDecided, () => (open.olderDecided = !open.olderDecided));
   if (lane === "finished" && data.folds?.reviewed?.length) {
@@ -842,6 +862,46 @@ function renderLane(lane, data) {
   }
   section.append(head, body);
   return section;
+}
+
+// ---- FYI (C1-A) ------------------------------------------------------------
+
+/// What the person is told, not asked: below Your turn's decisions, outside
+/// its number. Each row reads like a question but has only Seen.
+function fyiSection(group) {
+  const units = (group?.units || []).filter((unit) => !state.seen.has(cardKey(unit)));
+  const hidden = (group?.units?.length || 0) - units.length;
+  const count = Math.max(units.length, (group?.count || 0) - hidden);
+  if (!count) return null;
+  const box = el("div", "fyi-group");
+  box.setAttribute("aria-label", S.fyi);
+  const head = el("div", "project fyi-head");
+  head.append(el("span", null, S.fyi), el("span", "n", String(count)), el("span", "sub", S.fyiNote));
+  box.append(head);
+  for (const unit of units) box.append(unitCard(unit));
+  if (count > units.length) box.append(el("div", "lane-note quiet", S.fyiMore(count - units.length)));
+  return box;
+}
+
+/// Seen: tendd records who saw it and completes it, on its own host. The
+/// row leaves at once; a refusal is said on the row, in the server's words.
+async function markSeen(unit) {
+  const key = cardKey(unit);
+  state.busy.add(key);
+  state.results.delete(key);
+  render();
+  try {
+    await write("/api/decisions/seen", seenPayload(unit));
+    state.seen.add(key);
+    if (state.selected === selectionKey(unit)) state.selected = null;
+    setTimeout(refresh, 400);
+  } catch (error) {
+    if (error.auth) return lostAccess(error);
+    state.results.set(key, { ok: false, text: error.message });
+  } finally {
+    state.busy.delete(key);
+    render();
+  }
 }
 
 // ---- Can't be answered (docs/proposals/STALE_QUESTIONS.md) ---------------
@@ -1555,10 +1615,10 @@ function findWhere(board, match) {
     const data = board.lanes[lane];
     for (const group of data.groups) for (const unit of group.units) if (match(unit)) return unit;
     for (const unit of data.older) if (match(unit)) return unit;
-    for (const unit of data.stale || []) if (match(unit)) return unit;
     for (const unit of data.olderDecided || []) if (match(unit)) return unit;
     for (const list of Object.values(data.folds || {})) for (const unit of list) if (match(unit)) return unit;
     for (const unit of data.cantAnswer?.units || []) if (match(unit)) return unit;
+    for (const unit of data.fyi?.units || []) if (match(unit)) return unit;
   }
   return null;
 }
@@ -1858,7 +1918,7 @@ function renderDecisionDetail(box, unit) {
   const head = el("div", "ins-head");
   const titles = el("div", "titles");
   const kind = el("div", "e-kind");
-  kind.append(icon(unit.decision === "question" ? "question" : "checklist"), el("span", "kind", unit.decision === "question" ? S.question : S.review));
+  kind.append(icon(unit.decision === "question" ? "question" : "checklist"), el("span", "kind", kindWord(unit)));
   titles.append(kind, el("div", "sub", [askerOf(unit), unit.host, unit.project !== TEND_PROJECT ? unit.project : ""].filter(Boolean).join(" · ")));
   head.append(titles);
   if (unit.pane && !unit.remote && state.data.access) {

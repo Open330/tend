@@ -130,6 +130,13 @@ pub struct HumanRequestEntry {
     /// group; only a person closes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unanswerable: Option<Box<crate::collaboration::subject_check::Unanswerable>>,
+    /// Decide or FYI, from the declared flag (`collaboration/fyi.rs`).
+    /// Absent from an older tendd, which has no FYI: Decide.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention: Option<crate::collaboration::fyi::Attention>,
+    /// When the person saw this FYI. Only in history: Seen answers it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<Box<crate::collaboration::fyi::SeenMark>>,
 }
 
 /// The most updates a queue entry lists.
@@ -185,6 +192,8 @@ impl HumanRequestEntry {
                 .collect(),
             system: crate::collaboration::system_asks::system_ask_kind(request).is_some(),
             unanswerable: None,
+            attention: Some(crate::collaboration::fyi::attention_of(request)),
+            seen: request.seen.clone().map(Box::new),
         }
     }
 }
@@ -481,6 +490,13 @@ pub async fn read_history(
     history
 }
 
+/// An FYI the person has seen: no longer waiting on them, even if the
+/// reply Seen sends has not landed yet.
+#[must_use]
+pub fn is_seen_fyi(request: &CollaborationRequest) -> bool {
+    request.seen.is_some() && crate::collaboration::fyi::attention_of(request).is_fyi()
+}
+
 /// Join the three sources into one ordered, bounded queue. Inputs need not
 /// be sorted; `human` and `reviews` should already be open-only.
 #[must_use]
@@ -513,9 +529,10 @@ pub fn assemble_queue_folded(
     folded: &std::collections::HashMap<String, crate::collaboration::subject_check::Unanswerable>,
     unanswerable_count: usize,
 ) -> PendingQueue {
+    // A seen FYI is done with: it is listed in history, not here.
     let human: Vec<&CollaborationRequest> = human
         .iter()
-        .filter(|request| request.needs_human_response())
+        .filter(|request| request.needs_human_response() && !is_seen_fyi(request))
         .collect();
     let (gone, mut human): (Vec<_>, Vec<_>) = human
         .into_iter()
@@ -534,6 +551,9 @@ pub fn assemble_queue_folded(
             .then(a.request_id.cmp(&b.request_id))
     });
     human.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+    // FYIs after every decision, before the unanswerable: a page cut by
+    // `limit` drops FYIs first, never a decision.
+    let (fyi, human): (Vec<_>, Vec<_>) = human.into_iter().partition(|request| request.fyi);
     // tendd's own items (recovery, gone-sender replies) go last: an agent's
     // question or a result to review is never buried under them.
     let (system, human): (Vec<_>, Vec<_>) = human
@@ -569,6 +589,9 @@ pub fn assemble_queue_folded(
                         .map(|item| PendingItem::Review(Box::new(item))),
                 )
                 .chain(system.into_iter().map(|request| {
+                    PendingItem::HumanRequest(HumanRequestEntry::from_request(request))
+                }))
+                .chain(fyi.into_iter().map(|request| {
                     PendingItem::HumanRequest(HumanRequestEntry::from_request(request))
                 }))
                 .chain(gone.into_iter().map(PendingItem::HumanRequest)),

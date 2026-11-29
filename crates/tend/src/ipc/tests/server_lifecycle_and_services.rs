@@ -2821,6 +2821,71 @@ async fn swap_accounts_returns_configured_metadata_even_when_jobs_are_halted() {
     handle.await.unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn work_edit_checkout_requires_the_operator_over_ipc() {
+    use crate::work::{WorkCheckout, WorkEdit, WorkIdentity};
+
+    let dir = tempdir().unwrap();
+    let sock = dir.path().join("tend-checkout-declarer.sock");
+    let store = Store::shared();
+    let backend =
+        CountingPaneBackend::new(HostKind::Tmux, vec![pid_pane("%77", std::process::id())]);
+    let server = Server::new(sock.clone(), store.clone()).with_backends(vec![backend]);
+    let (tx, rx) = broadcast::channel(1);
+    let handle = tokio::spawn(async move { server.run(rx).await.unwrap() });
+    wait_for_socket(&sock).await;
+    let client = Client::new(sock);
+    let path = dir.path().display().to_string();
+    let checkout = WorkCheckout {
+        selected: path.clone(),
+        path,
+        ..WorkCheckout::default()
+    };
+    let edit = WorkEdit {
+        checkout: Some(checkout.clone()),
+        create_only: true,
+        ..WorkEdit::default()
+    };
+    let operator = WorkIdentity::new("web", "TASK-OPERATOR");
+    assert!(!client.task_start_needs_daemon().await.unwrap());
+    let record = client.work_edit(&operator, &edit).await.unwrap();
+    assert_eq!(record.plan.unwrap().checkout, Some(checkout));
+
+    store
+        .apply(&AgentEvent::Started {
+            id: AgentId {
+                tmux_socket: None,
+                kind: AgentKind::ClaudeCode,
+                session_id: "checkout-declarer-worker".into(),
+                surface: None,
+                pane: Some("%77".into()),
+                cwd: None,
+            },
+            at: OffsetDateTime::now_utc(),
+        })
+        .await;
+    let agent = WorkIdentity::new("web", "TASK-AGENT");
+    assert!(client.task_start_needs_daemon().await.unwrap());
+    let error = client.work_edit(&agent, &edit).await.unwrap_err();
+    assert!(error.to_string().contains("only the person"), "{error}");
+    assert!(client.work_record_show(&agent).await.is_err());
+    let planned = client
+        .work_edit(
+            &agent,
+            &WorkEdit {
+                prompt: Some("A regular agent-authored Work plan".into()),
+                ..WorkEdit::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(planned.plan.unwrap().checkout.is_none());
+
+    tx.send(()).unwrap();
+    handle.await.unwrap();
+}
+
 #[tokio::test]
 async fn a_planned_work_round_trips_over_ipc_with_its_result_records() {
     use crate::review::{ActorKind, NewReview, ReviewActor, ReviewTarget};
@@ -3834,6 +3899,75 @@ async fn a_keyed_fleet_review_decision_is_checked_by_the_store() {
         panic!("not a conflict with the item: {other:?}");
     };
     assert_eq!(now.disposition.unwrap().submission.unwrap().key, K1);
+    tx.send(()).unwrap();
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn seen_is_the_persons_alone_and_clears_only_an_fyi() {
+    use crate::collaboration::fyi::FYI_CAPABILITY;
+    use crate::collaboration::{
+        CollaborationOptions, CollaborationStore, HumanAction, NewRequest, Participant,
+    };
+    let dir = tempdir().unwrap();
+    let sock = dir.path().join("tend-seen.sock");
+    let (_, _, registry) = unanswerable_fixture().await;
+    let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+    let asker: Participant = serde_json::from_value(serde_json::json!({
+        "launch_purpose": "worker", "agent_kind": "claude_code", "agent_session_id": "a",
+        "pane": "%42", "socket": "default",
+        "room": {"host": "tmux", "socket": "default", "window_id": "@1"}, "state": "idle"
+    }))
+    .unwrap();
+    let mut ids = Vec::new();
+    for fyi in [true, false] {
+        ids.push(
+            mailbox
+                .create(
+                    asker.clone(),
+                    Participant::console(asker.room.clone()),
+                    NewRequest {
+                        human_action: Some(HumanAction::Information),
+                        body: if fyi { "Deployed." } else { "Which key?" }.into(),
+                        fyi,
+                        ..NewRequest::default()
+                    },
+                )
+                .await
+                .unwrap()
+                .id,
+        );
+    }
+    let server = Server::new(sock.clone(), registry).with_collaboration(mailbox.clone());
+    let (tx, rx) = broadcast::channel(1);
+    let handle = tokio::spawn(async move { server.run(rx).await.unwrap() });
+    wait_for_socket(&sock).await;
+    let client = Client::new(sock.clone());
+    let hello = client
+        .hello(std::time::Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert!(hello.capabilities.iter().any(|c| c == FYI_CAPABILITY));
+    // An agent's origin is refused.
+    let refused = raw_call(
+        &sock,
+        &serde_json::json!({"protocol": crate::ipc::PROTOCOL_VERSION, "kind": "decision_seen",
+            "request_id": ids[0], "origin": {"pane": "%1", "socket": "default", "console": false}}),
+    )
+    .await;
+    assert_eq!(refused["ok"], false, "{refused}");
+    // The console origin: applied, or refused as an agent's call when this
+    // test runs under one. A decision is never cleared either way.
+    match client.decision_seen(&ids[0], "cli").await {
+        Ok(seen) => {
+            assert!(!seen.replay);
+            let decision = client.decision_seen(&ids[1], "cli").await.unwrap_err();
+            assert!(decision.to_string().contains("not an FYI"), "{decision}");
+        }
+        Err(error) => assert!(error.to_string().contains("only the person"), "{error}"),
+    }
+    let decision = mailbox.row_for_test(&ids[1]).await.unwrap();
+    assert!(decision.needs_human_response());
     tx.send(()).unwrap();
     handle.await.unwrap();
 }

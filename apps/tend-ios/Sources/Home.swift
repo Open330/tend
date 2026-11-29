@@ -240,8 +240,7 @@ struct LaneContent: View {
     var showsSubtitle = true
     @Environment(AppModel.self) private var model
     @State private var showsOlder = false
-    @State private var showsOlderAgents = false
-    @State private var showsStaleAgents = false
+    @State private var showsEarlierAgents = false
 
     var body: some View {
         LazyVStack(alignment: .leading, spacing: 10) {
@@ -361,6 +360,7 @@ struct LaneContent: View {
         ForEach(model.hosts) { section in
             HostSectionView(section: section)
         }
+        FYIGroup()
         CantAnswerGroup()
     }
 
@@ -447,12 +447,12 @@ struct LaneContent: View {
         let recent = model.recentPast
         let older = decided.count - recent.count
         let agents = model.finishedAgents
-        let folded = model.foldedFinishedAgents
+        let folded = model.earlierFinishedAgents
         let items: [FinishedItem] = (recent.map(FinishedItem.decided) + agents.map(FinishedItem.agent))
             .sorted { ($0.at ?? .distantPast) > ($1.at ?? .distantPast) }
         if !model.historyLoaded {
             ProgressView().frame(maxWidth: .infinity).padding(.top, 32)
-        } else if items.isEmpty, older == 0, folded.older.isEmpty, folded.stale.isEmpty {
+        } else if items.isEmpty, older == 0, folded.isEmpty {
             Empty(text: lane.empty)
         }
         ForEach(model.history.filter { !$0.history.isComplete || !$0.unavailable.isEmpty }) { section in
@@ -482,9 +482,8 @@ struct LaneContent: View {
                 }
             }
         }
-        // The agents' folds, as tendd's board folds its units.
-        agentFold(folded.older, shown: $showsOlderAgents, show: String(localized: "\(folded.older.count) older"), hide: String(localized: "Hide older"), id: "foldOlder")
-        agentFold(folded.stale, shown: $showsStaleAgents, show: String(localized: "\(folded.stale.count) idle over a week"), hide: String(localized: "Hide idle over a week"), id: "foldStale")
+        // The agents' one Earlier row, as tendd's board folds its units.
+        agentFold(folded, shown: $showsEarlierAgents, show: String(localized: "Earlier (\(folded.count))"), hide: String(localized: "Hide earlier"), id: "foldEarlier")
         // Decided history, apart from the agents' rows.
         if older > 0 {
             Button(showsOlder ? String(localized: "Hide older") : String(localized: "\(older) older decided")) {

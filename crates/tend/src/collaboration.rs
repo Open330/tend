@@ -16,6 +16,7 @@ pub use contract::{
     EvidenceReference, TaskAttempt, TaskContract, TaskReport, TASK_CONTRACT_CAPABILITY,
 };
 mod execute_overlap;
+pub mod fyi;
 mod human_decisions;
 mod mailbox_snapshot;
 mod open_counts;
@@ -222,6 +223,7 @@ fn dispatch_matches(
         && existing.expects_reply == input.expects_reply
         && existing.notify == input.notify
         && existing.human_action == input.human_action
+        && existing.fyi == input.fyi
         && existing.allow_path_overlap == input.allow_path_overlap
         && existing.decision
             == input
@@ -800,6 +802,8 @@ pub struct CollaborationReply {
 struct OperatorGuard {
     generation: Option<u64>,
     submission: Option<crate::decision::Submission>,
+    /// Seen's mark (`fyi.rs`), written with its reply.
+    seen: Option<fyi::SeenMark>,
 }
 
 /// A progress report or guidance update, separate from the one terminal reply.
@@ -821,6 +825,7 @@ pub struct DelegationRef {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[allow(clippy::struct_excessive_bools)] // independent wire flags, each declared by the sender or daemon
 pub struct CollaborationRequest {
     /// Caller-generated UUID, reused for retries of the same immutable request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -837,6 +842,15 @@ pub struct CollaborationRequest {
     /// Explicit operator decision. Never inferred from prose or the sender.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub human_action: Option<HumanAction>,
+    /// The sender declared this human request FYI (`--fyi`): information
+    /// for the person, no answer owed and no reply wake. Never inferred
+    /// ([`fyi::attention_of`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fyi: bool,
+    /// An FYI the person explicitly opened or acknowledged
+    /// ([`fyi::FYI_CAPABILITY`]). It leaves the queue on every client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<fyi::SeenMark>,
     pub id: String,
     pub from: Participant,
     pub to: Participant,
@@ -1155,6 +1169,7 @@ pub struct RoomContext {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)] // independent wire flags, each declared by the sender
 pub struct NewRequest {
     /// Caller-generated UUID, reused for retries of the same immutable request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1216,6 +1231,11 @@ pub struct NewRequest {
     /// `human_action`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<crate::decision::Decision>,
+    /// Declare this human request FYI: information the person should see,
+    /// not a decision. Requires `human_action` information and no
+    /// `decision.needed` or options ([`fyi::FYI_CAPABILITY`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fyi: bool,
     /// An execute task whose `paths` overlap an open execute task in the
     /// same checkout is refused unless this is set
     /// ([`EXECUTE_OVERLAP_CAPABILITY`]).
@@ -1253,6 +1273,7 @@ impl Default for NewRequest {
             supersedes_request_id: None,
             user_authorized: false,
             decision: None,
+            fyi: false,
             allow_path_overlap: false,
         }
     }
@@ -1698,6 +1719,10 @@ pub enum CollaborationError {
     /// episode that ended, or Close all while it is turned off.
     #[error("{0}")]
     SubjectCheck(String),
+    /// A Seen refused (`fyi.rs`): the request is a decision, or the
+    /// surface is unknown.
+    #[error("{0}")]
+    NotFyi(String),
     #[error("parent collaboration request not found: {0}")]
     ParentNotFound(String),
     #[error("parent collaboration request {0} does not involve this participant pair and room")]
@@ -3280,6 +3305,7 @@ impl CollaborationStore {
         if body.is_empty() {
             return Err(CollaborationError::EmptyMessage);
         }
+        fyi::validate_new(&input)?;
         let decision = input
             .decision
             .clone()
@@ -3432,6 +3458,8 @@ impl CollaborationStore {
             delegation_parent: input.delegation_parent,
             interruption: None,
             retirement: None,
+            fyi: input.fyi,
+            seen: None,
             human_action: input.human_action,
             id,
             from,
@@ -3463,7 +3491,11 @@ impl CollaborationStore {
             wake_prompt_observed_at: None,
             reply_notified_at: None,
             reply_read_at: None,
-            reply_wake: None,
+            // An FYI owes its sender nothing: Seen closes it without a wake.
+            reply_wake: input.fyi.then(|| ReplyWake::Released {
+                reason: ReplyWakeRelease::Withdrawn,
+                at: OffsetDateTime::now_utc(),
+            }),
             reply: None,
         };
         let mut stage_ids = request
@@ -3909,6 +3941,30 @@ impl CollaborationStore {
         .await
     }
 
+    /// Seen's write (`fyi.rs`): the mark and the terminal reply together.
+    pub(crate) async fn reply_seen(
+        &self,
+        caller: &Participant,
+        request_id: &str,
+        body: String,
+        seen: fyi::SeenMark,
+    ) -> Result<CollaborationRequest, CollaborationError> {
+        self.reply_with_provenance(
+            caller,
+            request_id,
+            RequestStatus::Completed,
+            body,
+            Vec::new(),
+            None,
+            None,
+            OperatorGuard {
+                seen: Some(seen),
+                ..OperatorGuard::default()
+            },
+        )
+        .await
+    }
+
     #[cfg(feature = "dashboard")]
     pub(crate) async fn reply_with_operator_approval(
         &self,
@@ -3974,6 +4030,7 @@ impl CollaborationStore {
             OperatorGuard {
                 generation,
                 submission,
+                seen: None,
             },
         )
         .await
@@ -3994,6 +4051,7 @@ impl CollaborationStore {
         let OperatorGuard {
             generation: expected_generation,
             submission,
+            seen,
         } = guard;
         self.ensure_enabled()?;
         if !matches!(
@@ -4073,6 +4131,23 @@ impl CollaborationStore {
                         })
                     })
             };
+            // Seen: the mark and its reply in this one write, only on an open
+            // FYI; whatever answered it first wins (`fyi.rs`).
+            if let Some(seen) = &seen {
+                if !fyi::attention_of(request).is_fyi() {
+                    return Err(CollaborationError::NotFyi(format!(
+                        "request {request_id} is a decision, not an FYI: answer it instead"
+                    )));
+                }
+                // A Seen that raced this one already wrote both.
+                if request.seen.is_some() && request.reply.as_ref().is_some_and(identical) {
+                    return Ok(request.clone());
+                }
+                if !request.needs_human_response() {
+                    return Err(CollaborationError::AlreadyTerminal(request_id.to_string()));
+                }
+                request.seen = Some(seen.clone());
+            }
             if request.reply.as_ref().is_some_and(identical) {
                 return Ok(request.clone());
             }
@@ -4956,9 +5031,8 @@ impl CollaborationStore {
         &self,
         rows: &[CollaborationRequest],
     ) -> Result<(), CollaborationError> {
-        // The lock first: from the durable write to the memory one there is
-        // no await, so a caller dropped here (a client that went away)
-        // never leaves a row written to disk but not to memory.
+        // The memory lock first: once the rows are durable nothing awaits,
+        // so a cancelled caller cannot leave memory behind the database.
         let mut requests = self.requests.write().await;
         self.persist_requests(rows)?;
         for row in rows {

@@ -196,6 +196,8 @@ fn recovery_action(
     action.kind = RequestKind::Question;
     action.work_mode = WorkMode::ReadOnly;
     action.human_action = Some(HumanAction::Choice);
+    action.fyi = false;
+    action.seen = None;
     action.body = recovery_body(
         &parent.to.agent_session_id,
         &parent.id,

@@ -437,6 +437,11 @@ pub(super) fn unanswerable(
     confirmed: Option<(&str, OffsetDateTime)>,
     now: OffsetDateTime,
 ) -> Option<Unanswerable> {
+    // An FYI needs nobody to answer it: Seen still clears it after its
+    // sender is gone, so it is never folded or closed as unanswerable.
+    if request.fyi {
+        return None;
+    }
     let check = request.subject_check.as_ref()?;
     let since = check.gone_since?;
     (request.needs_human_response()
@@ -1533,7 +1538,9 @@ impl CollaborationStore {
         let confirmed = self.subject.snapshot();
         let mut open: Vec<(&CollaborationRequest, Option<Unanswerable>)> = requests
             .values()
-            .filter(|request| request.needs_human_response())
+            .filter(|request| {
+                request.needs_human_response() && !crate::decision_queue::is_seen_fyi(request)
+            })
             .map(|request| {
                 let folded = unanswerable(
                     request,
@@ -1549,8 +1556,11 @@ impl CollaborationStore {
         open.sort_by(|(a, fa), (b, fb)| {
             let system =
                 |r: &CollaborationRequest| super::system_asks::system_ask_kind(r).is_some();
+            // Every decision before any FYI, so FYIs never crowd one out of
+            // the page.
             fa.is_some()
                 .cmp(&fb.is_some())
+                .then(a.fyi.cmp(&b.fyi))
                 .then(system(a).cmp(&system(b)))
                 .then(a.created_at.cmp(&b.created_at))
                 .then(a.id.cmp(&b.id))

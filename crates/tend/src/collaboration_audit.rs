@@ -58,6 +58,8 @@ pub enum CollaborationAuditOperation {
     SystemAskCleanup,
     /// `decision_keep`: a person kept an unanswerable question.
     DecisionKeep,
+    /// `decision_seen`: a person saw an FYI.
+    DecisionSeen,
     /// `decision_close_unanswerable`: a person closed unanswerable
     /// questions.
     DecisionCloseUnanswerable,

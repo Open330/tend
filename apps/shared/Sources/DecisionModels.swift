@@ -19,6 +19,76 @@ let tendCloseUnanswerableCapability = "close_unanswerable_v1"
 /// Daemons whose `decision_history` lists tend's own closures when asked
 /// (`include_closures`).
 let tendHistoryClosuresCapability = "decision_history_closures_v1"
+/// Daemons that tell Decide from FYI (`attention` on a human request) and
+/// take Seen on an FYI (`decision_seen`, `decision_seen_on_host`).
+let tendFYICapability = "collaboration_fyi_v1"
+
+/// What an open human request asks of the person, as its asker declared it
+/// (`collaboration_fyi_v1`). Absent from an older tendd, which has no FYI:
+/// read that as `decide`.
+enum TendRequestAttention: String, Hashable, Sendable {
+    /// A decision: counted as the person's turn.
+    case decide
+    /// Information to see, no answer owed: never counted, cleared by Seen.
+    case fyi
+
+    /// Anything but `fyi` is a decision.
+    init(wire: String?) {
+        self = wire == "fyi" ? .fyi : .decide
+    }
+}
+
+/// Who marked an FYI seen, and when (`collaboration_fyi_v1`). Lenient:
+/// a field this app cannot read never hides the entry.
+struct TendSeenMark: Decodable, Hashable, Sendable {
+    /// RFC 3339, as tendd wrote it.
+    var at: String
+    /// `cli`, `mac`, `web` or `ios`.
+    var surface: String
+    /// The person as the surface knows them, when it says.
+    var by: String?
+
+    enum CodingKeys: String, CodingKey { case at, surface, by }
+
+    init(at: String, surface: String, by: String? = nil) {
+        self.at = at
+        self.surface = surface
+        self.by = by
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        at = (try? values.decodeIfPresent(String.self, forKey: .at)) ?? ""
+        surface = (try? values.decodeIfPresent(String.self, forKey: .surface)) ?? ""
+        by = try? values.decodeIfPresent(String.self, forKey: .by)
+    }
+}
+
+/// What a Seen recorded (`decision_seen`'s answer; the web's SeenOutcome).
+struct TendSeenOutcome: Decodable, Hashable, Sendable {
+    var requestID: String
+    var seen: TendSeenMark
+    /// It was already seen; the call changed nothing.
+    var replay: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case seen, replay
+        case requestID = "request_id"
+    }
+
+    init(requestID: String, seen: TendSeenMark, replay: Bool = false) {
+        self.requestID = requestID
+        self.seen = seen
+        self.replay = replay
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        requestID = try values.decode(String.self, forKey: .requestID)
+        seen = try values.decode(TendSeenMark.self, forKey: .seen)
+        replay = (try? values.decodeIfPresent(Bool.self, forKey: .replay)) ?? false
+    }
+}
 
 /// What the asker wants decided and why (`review_decision_v1`,
 /// `collaboration_human_decision_v1`). Every field is optional on the wire.
@@ -207,9 +277,18 @@ struct TendHumanRequestEntry: Decodable, Hashable, Sendable {
     /// What the asker added since asking, newest last; an answer at
     /// `generation` has read them.
     var updates: [TendQuestionUpdate]?
+    /// Decide or FYI (`collaboration_fyi_v1`); nil from an older tendd,
+    /// which means decide (see `isFYI`).
+    var attention: TendRequestAttention?
+    /// When the person saw this FYI; only on history entries, where Seen
+    /// answered it.
+    var seen: TendSeenMark?
+
+    /// The asker declared it FYI: not the person's turn, cleared by Seen.
+    var isFYI: Bool { attention == .fyi }
 
     enum CodingKeys: String, CodingKey {
-        case action, body, decision, system, unanswerable, generation, updates
+        case action, body, decision, system, unanswerable, generation, updates, attention, seen
         case requestID = "request_id"
         case fromSessionID = "from_session_id"
         case fromPane = "from_pane"
@@ -238,6 +317,10 @@ extension TendHumanRequestEntry {
         unanswerable = (try? values.decodeIfPresent(TendLenient<TendUnanswerable>.self, forKey: .unanswerable))??.value
         generation = try? values.decodeIfPresent(UInt64.self, forKey: .generation)
         updates = try? values.decodeIfPresent([TendQuestionUpdate].self, forKey: .updates)
+        // Absent (an older tendd) is a decision; an unknown word too.
+        attention = (try? values.decodeIfPresent(String.self, forKey: .attention))
+            .flatMap { $0 }.map { TendRequestAttention(wire: $0) }
+        seen = (try? values.decodeIfPresent(TendSeenMark.self, forKey: .seen)) ?? nil
     }
 }
 
@@ -522,6 +605,10 @@ struct TendHumanAnswerEntry: Decodable, Hashable, Sendable {
     let answeredAt: String
     /// A person closed it because its asker was gone (Close all).
     var closure: TendQuestionClosure?
+
+    /// An FYI the person marked seen (`collaboration_fyi_v1`): Seen
+    /// answered it, so the reply text is tendd's, not the person's.
+    var seen: TendSeenMark? { request.seen }
 
     enum CodingKeys: String, CodingKey {
         case status, answer, closure

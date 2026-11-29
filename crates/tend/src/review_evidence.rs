@@ -729,7 +729,7 @@ mod tests {
         let identity = WorkIdentity::new("test", "WORK-1");
         let mut work_store = WorkStore::memory();
         work_store
-            .edit(
+            .edit_as(
                 identity.clone(),
                 WorkEdit {
                     checkout: Some(WorkCheckout {
@@ -742,6 +742,7 @@ mod tests {
                     }),
                     ..WorkEdit::default()
                 },
+                Some(&crate::work_verify::Declarer::Operator),
             )
             .await
             .unwrap();

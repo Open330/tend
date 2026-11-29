@@ -367,6 +367,7 @@ async fn collaboration_waker_reacts_to_mailbox_revision() {
             sender,
             recipient,
             NewRequest {
+                fyi: false,
                 allow_path_overlap: false,
                 decision: None,
                 user_authorized: false,
@@ -607,6 +608,7 @@ async fn collaboration_waker_delivers_to_a_launched_pane_before_it_registers() {
             pending,
             NewRequest {
                 decision: None,
+                fyi: false,
                 allow_path_overlap: false,
                 user_authorized: false,
                 task_contract: None,
@@ -707,6 +709,7 @@ async fn full_wake_claims_and_injects_the_structured_request_body() {
             sender.clone(),
             recipient.clone(),
             NewRequest {
+                fyi: false,
                 allow_path_overlap: false,
                 decision: None,
                 user_authorized: false,
@@ -774,6 +777,7 @@ async fn full_wake_claims_and_injects_the_structured_request_body() {
             sender,
             recipient.clone(),
             NewRequest {
+                fyi: false,
                 allow_path_overlap: false,
                 decision: None,
                 user_authorized: false,
@@ -847,6 +851,7 @@ async fn operator_full_wake_injects_console_requests() {
             console,
             recipient.clone(),
             NewRequest {
+                fyi: false,
                 allow_path_overlap: false,
                 decision: None,
                 user_authorized: false,
@@ -941,6 +946,7 @@ async fn operator_full_wake_keeps_agent_requests_in_the_mailbox() {
             sender,
             recipient.clone(),
             NewRequest {
+                fyi: false,
                 allow_path_overlap: false,
                 decision: None,
                 user_authorized: false,
@@ -1239,6 +1245,7 @@ async fn full_wake_submits_only_one_request_per_idle_generation() {
                 sender.clone(),
                 recipient.clone(),
                 NewRequest {
+                    fyi: false,
                     allow_path_overlap: false,
                     decision: None,
                     user_authorized: false,
@@ -1393,6 +1400,7 @@ async fn direct_wake_recovers_without_reinjecting_the_request_body() {
                 sender,
                 recipient.clone(),
                 NewRequest {
+                    fyi: false,
                     allow_path_overlap: false,
                     decision: None,
                     user_authorized: false,
@@ -1928,6 +1936,7 @@ async fn terminal_reply_wakes_idle_sender_without_injecting_body() {
             sender,
             recipient.clone(),
             NewRequest {
+                fyi: false,
                 allow_path_overlap: false,
                 decision: None,
                 user_authorized: false,
@@ -2064,6 +2073,7 @@ async fn a_console_sender_is_woken_for_nothing() {
             console.clone(),
             recipient.clone(),
             NewRequest {
+                fyi: false,
                 allow_path_overlap: false,
                 decision: None,
                 user_authorized: false,

@@ -71,16 +71,6 @@
         }
       }
     },
-    "%lld idle over a week" : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "일주일 넘게 쉬는 항목 %lld개"
-          }
-        }
-      }
-    },
     "%lld in the last hour" : {
       "localizations" : {
         "ko" : {
@@ -117,16 +107,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "목록에 없는 질문이 %lld개 더 있습니다"
-          }
-        }
-      }
-    },
-    "%lld older" : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "이전 항목 %lld개"
           }
         }
       }
@@ -259,12 +239,12 @@
         }
       }
     },
-    "Accept" : {
+    "Accept result" : {
       "localizations" : {
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "수락"
+            "value" : "결과 수락"
           }
         }
       }
@@ -379,12 +359,12 @@
         }
       }
     },
-    "Agents whose last turn was more than a week ago" : {
+    "Agents whose last turn was more than a day ago" : {
       "localizations" : {
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "마지막 턴이 일주일보다 오래된 에이전트"
+            "value" : "마지막 턴이 하루보다 오래된 에이전트"
           }
         }
       }
@@ -2997,6 +2977,16 @@
         }
       }
     },
+    "Earlier (%lld)" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이전 (%lld)"
+          }
+        }
+      }
+    },
     "Earlier commands in this turn are not shown." : {
       "localizations" : {
         "ko" : {
@@ -3017,6 +3007,16 @@
         }
       }
     },
+    "FYI" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "참고"
+          }
+        }
+      }
+    },
     "From %@" : {
       "localizations" : {
         "ko" : {
@@ -3027,12 +3027,12 @@
         }
       }
     },
-    "Hide idle over a week" : {
+    "Hide earlier" : {
       "localizations" : {
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "일주일 넘게 쉬는 항목 숨기기"
+            "value" : "이전 숨기기"
           }
         }
       }
@@ -3147,6 +3147,26 @@
         }
       }
     },
+    "Mark it seen; it leaves every Tend app. The sender is not woken." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "확인함으로 표시합니다. 모든 Tend 앱에서 사라지고, 보낸 에이전트를 깨우지 않습니다."
+          }
+        }
+      }
+    },
+    "Marking an FYI seen needs an updated tendd; update tend and restart tendd" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "참고 항목을 확인함으로 표시하려면 최신 tendd가 필요합니다. tend를 업데이트하고 tendd를 다시 시작하세요"
+          }
+        }
+      }
+    },
     "More ways to start:" : {
       "localizations" : {
         "ko" : {
@@ -3253,6 +3273,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "이 작업에 기록된 작업 폴더가 없습니다"
+          }
+        }
+      }
+    },
+    "Not your turn" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "응답할 필요 없음"
           }
         }
       }
@@ -3403,6 +3433,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "%@에서 실행 중입니다. 변경 사항은 이 Mac의 체크아웃에서만 읽습니다"
+          }
+        }
+      }
+    },
+    "Seen" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "확인함"
           }
         }
       }
@@ -8753,16 +8793,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "빈 세션 숨기기"
-          }
-        }
-      }
-    },
-    "Hide older" : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "이전 항목 숨기기"
           }
         }
       }

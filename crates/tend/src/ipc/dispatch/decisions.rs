@@ -40,6 +40,23 @@ fn decision_audit(body: &RequestBody) -> Option<CollaborationAuditContext> {
                 context.via_fleet.clone_from(via_fleet);
                 context
             }),
+        RequestBody::DecisionSeen {
+            origin,
+            request_id,
+            via_fleet,
+            ..
+        } => origin
+            .as_ref()
+            .filter(|origin| origin.console)
+            .map(|origin| {
+                let mut context = CollaborationAuditContext::new(
+                    CollaborationAuditOperation::DecisionSeen,
+                    origin.clone(),
+                );
+                context.request_id = Some(request_id.clone());
+                context.via_fleet.clone_from(via_fleet);
+                context
+            }),
         RequestBody::DecisionCloseUnanswerable {
             origin, via_fleet, ..
         } => origin
@@ -78,6 +95,19 @@ pub(super) async fn handle(
     turn: &mut Turn,
     body: RequestBody,
 ) -> Result<Flow, RuntimeError> {
+    // Seen: only the person, like Keep or Close on another host. Every
+    // caller is checked, a Fleet relay's too (its `via_fleet` is only an
+    // audit claim): a relay or this tendd's own Fleet runtime is not an
+    // agent, an agent's pane or a process under one is.
+    if matches!(body, RequestBody::DecisionSeen { .. })
+        && Box::pin(refuse_agent_caller(ctx, conn)).await.is_some()
+    {
+        turn.kind = "decision_seen";
+        return Ok(Flow::Respond(Response::err(
+            "only the person marks an FYI seen: run this from your own terminal, \
+             not from an agent, or use the Mac app or the dashboard",
+        )));
+    }
     let store = &ctx.store;
     let collaboration = &ctx.collaboration;
     let reviews = &ctx.reviews;
@@ -135,8 +165,7 @@ pub(super) async fn handle(
         body @ (RequestBody::ReviewGet { .. }
         | RequestBody::ReviewList { .. }
         | RequestBody::ReviewSummary
-        | RequestBody::ReviewDispose { .. }
-        | RequestBody::ReviewDisposeSubmitted { .. }) => {
+        | RequestBody::ReviewDispose { .. }) => {
             // One boxed arm keeps this dispatch frame from growing.
             let (name, response) = Box::pin(review_response(reviews, body)).await;
             *kind = name;
@@ -146,6 +175,7 @@ pub(super) async fn handle(
         | RequestBody::DecisionHistory { .. }
         | RequestBody::SystemAskCleanup { .. }
         | RequestBody::DecisionKeep { .. }
+        | RequestBody::DecisionSeen { .. }
         | RequestBody::DecisionCloseUnanswerable { .. }) => {
             let audit = decision_audit(&body);
             let (name, response) = Box::pin(super::review::decision_response(
@@ -166,6 +196,7 @@ pub(super) async fn handle(
             response
         }
         body @ (RequestBody::DecisionKeepOnHost { .. }
+        | RequestBody::DecisionSeenOnHost { .. }
         | RequestBody::DecisionCloseOnHost { .. }) => {
             return Ok(Flow::Respond(
                 Box::pin(on_host(ctx, conn, turn, body)).await,
@@ -229,6 +260,18 @@ async fn on_host(ctx: &ServerCtx, conn: &mut Conn, turn: &mut Turn, body: Reques
         } => (
             CollaborationAuditOperation::DecisionKeep,
             "decision_keep_on_host",
+            host.clone(),
+            origin.clone(),
+            Some(request_id.clone()),
+        ),
+        RequestBody::DecisionSeenOnHost {
+            host,
+            request_id,
+            origin,
+            ..
+        } => (
+            CollaborationAuditOperation::DecisionSeen,
+            "decision_seen_on_host",
             host.clone(),
             origin.clone(),
             Some(request_id.clone()),
@@ -312,6 +355,30 @@ async fn send_on_host(ctx: &ServerCtx, host: &str, body: RequestBody) -> Respons
     } else {
         format!("cli:{user}")
     };
+    if let RequestBody::DecisionSeenOnHost {
+        request_id,
+        by_label,
+        ..
+    } = &body
+    {
+        let surface = match by_label.as_deref() {
+            Some("mac") => "mac",
+            _ => "cli",
+        };
+        let by = crate::fleet_decisions::Decider {
+            actor: &actor,
+            surface,
+        };
+        return match crate::fleet_decisions::seen_remote(fleet, &hosts, alias, request_id, &by)
+            .await
+        {
+            Ok(seen) => Response {
+                decision_seen: Some(Box::new(seen)),
+                ..Response::ok()
+            },
+            Err(refusal) => Response::err(refusal.to_string()),
+        };
+    }
     let by = crate::fleet_decisions::Decider {
         actor: &actor,
         surface: "cli",

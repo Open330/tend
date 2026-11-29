@@ -198,6 +198,14 @@ terminal row. Use `-L` for selected Kubernetes-style label columns,
 `--show-labels` for the complete label map, `-o wide` for host/version/latency
 details as space permits, or `-o json` for the lossless machine interface.
 
+`ATTN` is the host's decisions waiting on you, read from its decision queue:
+each question, each result to review and each agent waiting in its pane.
+FYIs and questions nobody can answer are not counted. It reads `N+` when the
+queue was cut or partly unreadable, or when only the waiting agents of an
+online host are known, and `?` when nothing current is known. It counts queue
+items, not Home's cards: two agents blocked in one Work are 2 here and one
+card in Your turn.
+
 When the selector contains only the controller's `local` node, Fleet watch
 delegates to the full native `tend watch` surface. There is no redundant host
 row, and all existing inspectors, tree/swarm modes, collaboration/mailbox,

@@ -255,7 +255,7 @@ struct DecisionCard: View {
                         .buttonStyle(.card)
                         .accessibilityIdentifier("declineButton")
                 case .result:
-                    Button("Accept") { Task { await model.review(decision, .accepted) } }
+                    Button("Accept result") { Task { await model.review(decision, .accepted) } }
                         .buttonStyle(.card)
                         .accessibilityIdentifier("acceptButton")
                     Button("Return…") { open(.returnNote) }
@@ -314,7 +314,7 @@ struct DecisionCard: View {
                         .buttonStyle(.cardPrimary)
                         .accessibilityIdentifier("confirmReturn")
                 case .accept:
-                    Button("Accept") {
+                    Button("Accept result") {
                         submit { await model.review(decision, .accepted, note: empty ? nil : text, option: chosenOption) }
                     }
                     .buttonStyle(.cardPrimary)

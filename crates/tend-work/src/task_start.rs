@@ -1071,7 +1071,12 @@ mod tests {
             }),
             ..WorkEdit::default()
         }
-        .apply(&identity, None, time::OffsetDateTime::now_utc())
+        .apply_as(
+            &identity,
+            None,
+            time::OffsetDateTime::now_utc(),
+            &tend::work_verify::Declarer::Operator,
+        )
         .unwrap();
         let mine = disambiguate(
             "project",

@@ -141,16 +141,6 @@
         }
       }
     },
-    "%lld idle over a week": {
-      "localizations": {
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "일주일 넘게 쉬는 항목 %lld개"
-          }
-        }
-      }
-    },
     "%lld more need you in a form this app cannot show yet. Open the dashboard in a browser, or update the app.": {
       "localizations": {
         "ko": {
@@ -197,16 +187,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "%1$lld개가 기다림, 더 있을 수 있음: %2$@"
-          }
-        }
-      }
-    },
-    "%lld older": {
-      "localizations": {
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "이전 항목 %lld개"
           }
         }
       }
@@ -281,12 +261,12 @@
         }
       }
     },
-    "Accept": {
+    "Accept result": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "수락"
+            "value": "결과 수락"
           }
         }
       }
@@ -617,6 +597,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "승인하기 전에 대시보드에 이 휴대폰의 이름이 보이는지 확인하세요."
+          }
+        }
+      }
+    },
+    "Clear it everywhere; nobody is woken": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "모든 곳에서 지웁니다. 아무도 깨우지 않습니다"
           }
         }
       }
@@ -1081,6 +1071,16 @@
         }
       }
     },
+    "Earlier (%lld)": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이전 (%lld)"
+          }
+        }
+      }
+    },
     "Enter only the address, like https://tend.example.com, without a path.": {
       "localizations": {
         "ko": {
@@ -1127,6 +1127,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "펼쳐짐"
+          }
+        }
+      }
+    },
+    "FYI": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "참고"
           }
         }
       }
@@ -1201,22 +1211,22 @@
         }
       }
     },
+    "Hide earlier": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이전 숨기기"
+          }
+        }
+      }
+    },
     "Hide empty sessions": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
             "value": "빈 세션 숨기기"
-          }
-        }
-      }
-    },
-    "Hide idle over a week": {
-      "localizations": {
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "일주일 넘게 쉬는 항목 숨기기"
           }
         }
       }
@@ -1557,6 +1567,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "시작하지 않았습니다. 이 기기의 권한이 바뀌었습니다. 확인한 뒤 다시 시도하세요."
+          }
+        }
+      }
+    },
+    "Not your turn": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "응답할 필요 없음"
           }
         }
       }
@@ -2023,6 +2043,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "해야 할 일만 적으세요. 나머지는 에이전트가 판단합니다."
+          }
+        }
+      }
+    },
+    "Seen": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "확인함"
+          }
+        }
+      }
+    },
+    "Seen.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "확인했습니다."
           }
         }
       }

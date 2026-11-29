@@ -285,13 +285,7 @@ impl WorkUpManager {
                 "at most {MAX_CONCURRENT_WORK_COMMANDS} work commands may run at once"
             ))
         })?;
-        let output = work_control::execute_work_command(
-            &work_control::resolve_tend_binary(),
-            &args,
-            None,
-            Some(&self.socket_path),
-            crate::task_control::LIMITS,
-        )
+        let output = crate::task_control::execute_local(&args, &self.socket_path)
         .await
         .map_err(|error| {
             TaskStartFailure::message(match &request.work_id {

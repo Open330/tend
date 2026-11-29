@@ -133,6 +133,7 @@ private func counts(_ works: [FleetWork], reviewed: Set<String>, now: Date) -> [
         "finished_shown": counts.finishedShown,
         "finished_older": counts.finishedOlder,
         "finished_stale": counts.finishedStale,
+        "finished_earlier": counts.finishedEarlier,
         "reviewed": counts.reviewed,
     ]
 }
