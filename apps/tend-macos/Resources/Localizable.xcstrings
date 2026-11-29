@@ -11,6 +11,16 @@
         }
       }
     },
+    "%@ is already working in this checkout. A separate worktree is recommended; it starts from %@." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 체크아웃에서 이미 %1$@ 작업이 진행 중입니다. 별도 worktree를 권장하며, worktree는 %2$@에서 시작합니다."
+          }
+        }
+      }
+    },
     "%@ is taken by another app or by macOS. Pick another shortcut." : {
       "localizations" : {
         "ko" : {
@@ -255,6 +265,46 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "함대 상태를 보여주는 메뉴바 마크"
+          }
+        }
+      }
+    },
+    "A new branch from %@'s last commit, in its own folder. Uncommitted changes here stay behind, and dependencies may need installing there." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@의 마지막 커밋에서 새 브랜치를 만들어 별도 폴더에서 작업합니다. 여기서 커밋하지 않은 변경 사항은 옮겨지지 않고, 그 폴더에 의존성을 다시 설치해야 할 수 있습니다."
+          }
+        }
+      }
+    },
+    "A new branch from %@, in its own folder next to this one." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@에서 새 브랜치를 만들어 이 폴더 옆의 별도 폴더에서 작업합니다."
+          }
+        }
+      }
+    },
+    "A separate worktree needs a first commit." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "별도 worktree를 만들려면 첫 커밋이 필요합니다."
+          }
+        }
+      }
+    },
+    "A separate worktree needs a Git checkout." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "별도 worktree는 Git 체크아웃에서만 만들 수 있습니다."
           }
         }
       }
@@ -3107,6 +3157,26 @@
         }
       }
     },
+    "Looking at this folder…" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 폴더를 확인하는 중…"
+          }
+        }
+      }
+    },
+    "Making a worktree and starting the agent…" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "worktree를 만들고 에이전트를 시작하는 중…"
+          }
+        }
+      }
+    },
     "More ways to start:" : {
       "localizations" : {
         "ko" : {
@@ -3467,12 +3537,32 @@
         }
       }
     },
+    "Start in this checkout anyway" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "그래도 이 체크아웃에서 시작"
+          }
+        }
+      }
+    },
     "Start Work with a team…" : {
       "localizations" : {
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "팀으로 Work 시작…"
+          }
+        }
+      }
+    },
+    "Starting the agent…" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "에이전트를 시작하는 중…"
           }
         }
       }
@@ -3587,6 +3677,16 @@
         }
       }
     },
+    "Tend could not read this folder. Check that tendd is running and the bundled tend is up to date." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tend가 이 폴더를 읽지 못했습니다. tendd가 실행 중인지, 함께 설치된 tend가 최신인지 확인하세요."
+          }
+        }
+      }
+    },
     "Tend sees these terminal sessions and leaves them as they are. Agents you start in them show up here on their own." : {
       "localizations" : {
         "ko" : {
@@ -3603,6 +3703,36 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "질문한 에이전트가 그 호스트의 목록에 없습니다. 종료되었을 수 있습니다. 질문한 에이전트가 사라진 것이 확실해지면 Tend가 이 질문을 따로 접어 둡니다."
+          }
+        }
+      }
+    },
+    "The agent works in this folder, on %@. Its changes are counted from now." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "에이전트가 이 폴더의 %@ 브랜치에서 작업합니다. 변경 사항은 지금부터 셉니다."
+          }
+        }
+      }
+    },
+    "The agent works in this folder. It is not a Git checkout, so Tend cannot show its changes." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "에이전트가 이 폴더에서 작업합니다. Git 체크아웃이 아니어서 Tend가 변경 사항을 보여 줄 수 없습니다."
+          }
+        }
+      }
+    },
+    "The agent works in this folder. Its changes are counted from now." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "에이전트가 이 폴더에서 작업합니다. 변경 사항은 지금부터 셉니다."
           }
         }
       }
@@ -3627,12 +3757,32 @@
         }
       }
     },
+    "tmux is not installed, so this starts a plain agent in its own window. With tmux, Start makes a task you can follow and answer on Home." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "tmux가 설치되어 있지 않아 일반 에이전트를 별도 창에서 시작합니다. tmux가 있으면 시작할 때 홈에서 진행을 보고 답할 수 있는 작업이 만들어집니다."
+          }
+        }
+      }
+    },
     "Under %@ pane %@" : {
       "localizations" : {
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "%1$@ 페인 %2$@ 아래"
+          }
+        }
+      }
+    },
+    "Use a separate worktree" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "별도 worktree 사용"
           }
         }
       }
@@ -3647,12 +3797,32 @@
         }
       }
     },
+    "Use this checkout" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 체크아웃 사용"
+          }
+        }
+      }
+    },
     "What is missing" : {
       "localizations" : {
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "무엇이 빠졌는지"
+          }
+        }
+      }
+    },
+    "Where it runs" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "작업할 곳"
           }
         }
       }

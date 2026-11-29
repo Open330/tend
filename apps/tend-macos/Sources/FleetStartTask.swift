@@ -98,6 +98,14 @@ struct FleetStartTaskBox: View {
     @State private var program: TendAgentProgram?
     @State private var tmuxInstalled: Bool?
     @State private var seeded = false
+    /// What a start in `folder` would do (`tend new --dry-run`).
+    @State private var preview: TendTaskStart.Preview?
+    @State private var previewedFolder: String?
+    /// The person's choice for this project, remembered per checkout root.
+    @State private var checkout: TendTaskStart.Checkout = .here
+    /// The yes to starting in a checkout another task is working in; asked
+    /// every time, never remembered.
+    @State private var confirmsSharedCheckout = false
 
     init(model: AppModel, isConnected: Bool) {
         self.model = model
@@ -148,7 +156,21 @@ struct FleetStartTaskBox: View {
             blocker: blocker,
             isStarting: launcher.isStarting,
             allowsUnattended: allowsUnattended
-        )
+        ) && (!startsTask || (taskPreview != nil && taskPreview?.blocked == nil
+            && (!TendTaskStart.needsSharedConfirmation(choice: effectiveCheckout, preview: taskPreview) || confirmsSharedCheckout)))
+    }
+
+    /// With tmux the box starts a task (one Work, one agent); without it,
+    /// a plain agent as before (Task contract, "No tmux").
+    private var startsTask: Bool { tmuxInstalled == true }
+
+    /// The preview for the folder in the field, not an older one.
+    private var taskPreview: TendTaskStart.Preview? {
+        previewedFolder == expandedFolder ? preview : nil
+    }
+
+    private var effectiveCheckout: TendTaskStart.Checkout {
+        TendTaskStart.effectiveCheckout(remembered: checkout, preview: taskPreview)
     }
 
     private var sessions: [FleetStartTask.Session] {
@@ -255,6 +277,15 @@ struct FleetStartTaskBox: View {
                 }
             }
 
+            if startsTask, folderExists {
+                checkoutChoice
+            } else if tmuxInstalled == false {
+                Text("tmux is not installed, so this starts a plain agent in its own window. With tmux, Start makes a task you can follow and answer on Home.")
+                    .font(TendType.detail)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             VStack(alignment: .leading, spacing: TendSpace.s) {
                 Text("Agent")
                     .font(TendType.detail.weight(.semibold))
@@ -332,6 +363,87 @@ struct FleetStartTaskBox: View {
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.separator))
     }
 
+    /// "Use this checkout" / "Use a separate worktree", with one line on
+    /// what each does here (Task contract, "Checkout choice").
+    @ViewBuilder
+    private var checkoutChoice: some View {
+        VStack(alignment: .leading, spacing: TendSpace.s) {
+            Text("Where it runs")
+                .font(TendType.detail.weight(.semibold))
+            if let preview = taskPreview {
+                TendSegmented(
+                    selection: Binding(
+                        get: { effectiveCheckout },
+                        set: { choice in
+                            checkout = choice
+                            confirmsSharedCheckout = false
+                            TendTaskStart.remember(choice, root: preview.source, in: launcher.defaults)
+                        }
+                    ),
+                    options: TendTaskStart.Checkout.allCases,
+                    label: { choice in
+                        switch choice {
+                        case .here: Text("Use this checkout")
+                        case .worktree: Text("Use a separate worktree")
+                        }
+                    }
+                )
+                .accessibilityLabel(Text("Where it runs"))
+                Text(verbatim: TendTaskStart.note(choice: effectiveCheckout, preview: preview))
+                    .font(TendType.detail)
+                    .foregroundStyle(preview.isBusy && effectiveCheckout == .here ? Color.orange : Color.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if checkout == .worktree, let reason = TendTaskStart.worktreeUnavailable(preview) {
+                    Text(verbatim: reason)
+                        .font(TendType.detail)
+                        .foregroundStyle(.secondary)
+                }
+                if TendTaskStart.needsSharedConfirmation(choice: effectiveCheckout, preview: preview) {
+                    Toggle("Start in this checkout anyway", isOn: $confirmsSharedCheckout)
+                        .toggleStyle(.checkbox)
+                        .font(TendType.detail)
+                }
+                if let blocked = preview.blocked {
+                    HStack(alignment: .firstTextBaseline, spacing: TendSpace.s) {
+                        Label(blocked.message, systemImage: "info.circle")
+                            .font(TendType.detail)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button("Start Work with a team…") { model.presentWorkStart() }
+                            .buttonStyle(.link)
+                            .font(TendType.detail)
+                    }
+                }
+            } else {
+                HStack(spacing: TendSpace.s) {
+                    ProgressView().controlSize(.small)
+                    Text("Looking at this folder…")
+                        .font(TendType.detail)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .task(id: expandedFolder) { await loadPreview() }
+    }
+
+    /// Reads what a start here would do, and the choice remembered for this
+    /// project. A typed path settles for a moment first.
+    private func loadPreview() async {
+        let folder = expandedFolder
+        guard startsTask, folderExists, isConnected else { return }
+        try? await Task.sleep(for: .milliseconds(250))
+        guard !Task.isCancelled, folder == expandedFolder else { return }
+        let found = await model.previewTask(TendTaskStart.Request(prompt: "", folder: folder, agent: selectedProgram))
+        guard !Task.isCancelled, folder == expandedFolder else { return }
+        preview = found
+        previewedFolder = folder
+        confirmsSharedCheckout = false
+        checkout = TendTaskStart.rememberedCheckout(root: found?.source, in: launcher.defaults)
+        if found == nil {
+            launcher.error = String(localized: "Tend could not read this folder. Check that tendd is running and the bundled tend is up to date.")
+        }
+    }
+
     private var existingSessions: some View {
         VStack(alignment: .leading, spacing: TendSpace.s) {
             Text("Your existing sessions")
@@ -405,9 +517,10 @@ struct FleetStartTaskBox: View {
         }
     }
 
-    /// The Welcome Guide's first-agent launch with the task as its prompt.
-    /// `startAgent` opens the agent's tab once its pane shows up; the agent
-    /// then appears on Home, which replaces this box.
+    /// Starts the task: one Work with one agent (`tend new`), in this
+    /// checkout or its own worktree. Its row then shows on Home, which
+    /// replaces this box, and the agent's tab opens once its pane shows up.
+    /// Without tmux it is the Welcome Guide's plain first agent instead.
     private func start() {
         guard canStart, let program = selectedProgram else { return }
         let cwd = expandedFolder
@@ -416,6 +529,27 @@ struct FleetStartTaskBox: View {
             remembered: launcher.rememberedDefaults.placement,
             tmuxInstalled: tmuxInstalled ?? false
         )
+        if startsTask {
+            let request = TendTaskStart.Request(
+                prompt: text,
+                folder: cwd,
+                agent: program,
+                checkout: effectiveCheckout,
+                sharedCheckout: confirmsSharedCheckout,
+                bypassPermissions: allowsUnattended,
+                expectHead: taskPreview?.headCommit
+            )
+            Task {
+                let error = await model.startTask(request)
+                if error == nil {
+                    launcher.homeTaskDraft = FleetStartTask.draftAfterStart(current: launcher.homeTaskDraft, submitted: text)
+                    confirmsSharedCheckout = false
+                } else if error?.contains("changed since you looked") == true {
+                    await loadPreview()
+                }
+            }
+            return
+        }
         Task {
             let request = await model.defaultAgentStartRequest(
                 program: program,
