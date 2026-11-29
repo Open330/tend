@@ -1942,11 +1942,14 @@ function render() {
   renderHeader(board);
   renderStatus(board);
   const lanes = $("lanes");
-  // "No work yet" only when every read answered and nothing is noted: an
+  // "No tasks yet" only when every read answered and nothing is noted: an
   // empty board beside a failed Fleet read is not an empty fleet.
   const quiet = !Object.values(state.errors).some(Boolean) && LANES.every((lane) => !board.lanes[lane].notes.length);
   // Never all clear on a partial read: what could not be read may need you.
-  const nothing = board.empty && quiet && !board.partial && Boolean(state.data.decisions || state.data.server) && !board.reviewedCount;
+  // "No tasks yet" also promises a started agent shows up here: only
+  // with an agent inventory read: the board or the Fleet snapshot (a
+  // queue-only read keeps the plain lanes).
+  const nothing = board.empty && quiet && !board.partial && Boolean(state.data.decisions || state.data.server) && Boolean(state.data.server || state.data.fleet) && !board.reviewedCount;
   $("empty-board").hidden = !nothing;
   lanes.hidden = nothing;
   const columns = LANES.map((lane) => renderLane(lane, board.lanes[lane]));
