@@ -1443,7 +1443,7 @@ struct FleetDecisionCard: View {
                         .help(String(localized: "Close this question without answering it"))
                 }
             case .review:
-                Button("Accept") { Task { _ = await decide(.accepted, nil) } }
+                Button("Accept result") { Task { _ = await decide(.accepted, nil) } }
                     .buttonStyle(.tendSecondary)
                 Button("Return…") { compose(.decline) }
                     .buttonStyle(.tendGhost)
@@ -1493,7 +1493,7 @@ struct FleetDecisionCard: View {
                         .buttonStyle(.tendPrimary)
                         .keyboardShortcut(.return, modifiers: .command)
                 case (.review, .answer):
-                    Button("Accept") { submit { await decide(.accepted, FleetDecisions.decisionNote(option: chosenOption, note: answerText)) } }
+                    Button("Accept result") { submit { await decide(.accepted, FleetDecisions.decisionNote(option: chosenOption, note: answerText)) } }
                         .buttonStyle(.tendPrimary)
                         .keyboardShortcut(.return, modifiers: .command)
                 case (.review, .decline):
