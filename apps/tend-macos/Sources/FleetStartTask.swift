@@ -82,6 +82,9 @@ struct FleetTaskResume: Equatable {
 /// reconnect, or a refused start.
 struct FleetTaskPreviewTrigger: Hashable {
     let key: FleetTaskPreviewKey
+    /// Another choice looks again: a saved task resumes only in its own
+    /// checkout mode, and the other mode gets a fresh id.
+    let checkout: TendTaskStart.Checkout
     let connected: Bool
     let refresh: Int
 }
@@ -449,9 +452,12 @@ struct FleetStartTaskBox: View {
                         .foregroundStyle(.secondary)
                 }
                 if TendTaskStart.needsSharedConfirmation(choice: effectiveCheckout, preview: preview) {
+                    // Only against the preview Start will use: a yes given to
+                    // a look being replaced would carry to another task.
                     Toggle("Start in this checkout anyway", isOn: $confirmsSharedCheckout)
                         .toggleStyle(.checkbox)
                         .font(TendType.detail)
+                        .disabled(!previewIsFresh)
                 }
                 if let blocked = preview.blocked {
                     HStack(alignment: .firstTextBaseline, spacing: TendSpace.s) {
@@ -483,7 +489,9 @@ struct FleetStartTaskBox: View {
                 }
             }
         }
-        .task(id: FleetTaskPreviewTrigger(key: previewKey, connected: isConnected, refresh: previewRefresh)) {
+        .task(id: FleetTaskPreviewTrigger(
+            key: previewKey, checkout: checkout, connected: isConnected, refresh: previewRefresh
+        )) {
             await loadPreview()
         }
     }
