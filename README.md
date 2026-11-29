@@ -32,8 +32,12 @@ Tend tells you when it needs you and takes you back to it.
 brew install --cask open330/tap/tend-app
 ```
 
-Open Tend. On Home, start a task: say what needs to get done, pick a
-project folder and one of your installed agents, and Tend starts it there.
+Open Tend. While Home is empty it shows a Start a task box: say what needs
+to get done, pick a project folder and one of your installed agents, and
+tick **Start agents from Home without permission prompts**. Tend starts
+agents with the provider's permission prompts off, so the agent acts with
+your access without asking first; Tend remembers the tick until you clear
+it. Then press Start.
 When the agent asks something or hits an error, the task moves to
 **Your turn**; when it is done, to **Finished**. Open it to answer, and use
 Changes to see the diff. The app carries its own `tend` and `tendd`; you
