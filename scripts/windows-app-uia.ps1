@@ -1,7 +1,7 @@
 ﻿# Drives Tend for Windows' Home window through Windows UI Automation, the
 # accessibility tree WebView2 exposes, as a person would with the mouse:
 # answers every question with its "yes" option (an option button, then
-# "Send") and accepts every result ("Accept"). Used by windows-app-e2e.ps1; runs in Windows
+# "Send") and accepts every result ("Accept result"). Used by windows-app-e2e.ps1; runs in Windows
 # PowerShell 5.1, which ships the UI Automation client.
 param([Parameter(Mandatory = $true)][int]$ProcessId)
 
@@ -25,7 +25,7 @@ function Window {
 # the page ships (English, Korean). PowerShell names are case-insensitive,
 # so these must not share a name with a loop variable ($send, $good).
 $SendLabels = @("Send", "보내기")
-$AcceptLabels = @("Accept", "수락")
+$AcceptLabels = @("Accept result", "결과 수락")
 
 function Buttons($win, [string[]]$names) {
     $isButton = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)

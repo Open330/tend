@@ -42,8 +42,8 @@ screen shows them once the person has opted into what they describe.
 | Lanes | Your turn · In progress · Finished · Backlog | 내 차례 · 진행 중 · 완료 · 백로그 | |
 | Agent at work | Working | 작업 중 | |
 | An agent waiting on the person | Needs your decision | 결정이 필요합니다 | For the "now" box on an agent or unit. |
-| Decide a pending review | Accept · Return… | 수락 · 돌려보내기… | Push buttons use the same words. The reason is optional. |
-| Set a finished unit aside | Looks Good | 확인 완료 | It is not Accept: it marks a finished unit and decides nothing. |
+| Decide a pending review | Accept result · Return… | 결과 수락 · 돌려보내기… | Push buttons use the same words. The reason is optional. |
+| Set a finished unit aside | Looks Good | 확인 완료 | It is not Accept result: it marks a finished unit and decides nothing. |
 | Give a finished unit more work | Send Back | 다시 시키기 | |
 | Close a report | Dismiss | 닫기 | |
 | Answer field | Your answer | 답변 | |

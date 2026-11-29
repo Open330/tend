@@ -91,9 +91,9 @@ async function run(name, contextOptions) {
   if (await option.count()) {
     await option.click();
     await review.locator("textarea").fill("e2e: accepted with its first option");
-    await review.locator(".composer").getByRole("button", { name: "Accept" }).click();
+    await review.locator(".composer").getByRole("button", { name: "Accept result" }).click();
   } else {
-    await review.getByRole("button", { name: "Accept" }).click();
+    await review.getByRole("button", { name: "Accept result" }).click();
   }
   await gone(reviewId);
 

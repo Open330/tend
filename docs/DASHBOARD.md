@@ -454,8 +454,8 @@ the Mac app:
   with `{"answer": "…", "declined": false, "host": "…"}` (`host` only for a
   question on another Fleet host). Only requests addressed to the operator
   console can be answered, once.
-- a result to review: **Accept**, or an option or **Return…** to open the
-  note, then **Accept** or **Return** (needs a note); **Withdraw** is in the
+- a result to review: **Accept result**, or an option or **Return…** to open the
+  note, then **Accept result** or **Return** (needs a note); **Withdraw** is in the
   card's `…` menu — `POST /api/decisions/reviews/{id}` with
   `{"disposition": "accepted" | "returned" | "withdrawn", "note": "…",
   "option": "…", "host": "…"}` (`host` only for an item on another Fleet
