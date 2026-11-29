@@ -105,6 +105,9 @@ final class AppModel: ObservableObject {
                 executionSnapshot.hostedAgents.lazy.filter(\.host.local).map(\.agent.agentSessionID)
             ))
             attention.ingest(executionSnapshot)
+            // A host that left control mode (or the Fleet) takes its review
+            // diffs with it, shown or not.
+            ReviewEvidenceStore.shared.hostsChanged(executionSnapshot.hosts.map { ($0.alias, $0.local, $0.mode) })
         }
     }
     @Published private(set) var workGroups: [TendWorkGroup] = []

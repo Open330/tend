@@ -495,7 +495,8 @@ struct FleetHomeView: View {
                 decision: decision,
                 card: decisionCard(decision) { revisionTarget = $0 },
                 openAsker: asker.map { hosted in { open(hosted) } },
-                close: { selectedID = nil }
+                close: { selectedID = nil },
+                model: model
             )
             .id(decision.id)
         }
@@ -1096,7 +1097,8 @@ private struct FleetWorkInspector: View {
                         activity: TaskResult.activity(work.agents),
                         decisions: decisions,
                         card: decisionCard,
-                        viewChanges: viewChanges
+                        viewChanges: viewChanges,
+                        model: model
                     )
                     section("Stages") {
                         VStack(alignment: .leading, spacing: 0) {

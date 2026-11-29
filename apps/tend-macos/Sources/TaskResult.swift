@@ -289,6 +289,8 @@ struct TaskResultSection: View {
     let card: (FleetDecision) -> FleetDecisionCard
     /// Opens the full Changes module; nil where none can open.
     let viewChanges: (() -> Void)?
+    /// Reads each reported result's changes on its host; nil shows none.
+    var model: AppModel? = nil
     @StateObject private var summary = TaskChangesSummaryModel()
 
     private var questions: [FleetDecision] { decisions.filter(\.isHumanRequest) }
@@ -305,7 +307,12 @@ struct TaskResultSection: View {
             }
             TaskSection(title: "Result") {
                 VStack(alignment: .leading, spacing: 10) {
-                    ForEach(results) { card($0) }
+                    ForEach(results) { decision in
+                        card(decision)
+                        if let model, case .review(let item) = decision.source {
+                            ResultChangesView(reviewID: item.id, host: decision.host, model: model)
+                        }
+                    }
                     changesRow
                     let pulls = TaskResult.pullRequests(in: decisions)
                     if !pulls.isEmpty {
