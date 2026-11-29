@@ -70,6 +70,14 @@ struct FleetTaskPreviewKey: Hashable, Sendable {
     let prompt: String
 }
 
+/// A launch that failed after its task was saved, for what was submitted.
+/// Another checkout choice is a fresh start, not a resume.
+struct FleetTaskResume: Equatable {
+    let key: FleetTaskPreviewKey
+    let checkout: TendTaskStart.Checkout
+    let workID: String
+}
+
 /// When the box reads the preview again: a new folder or draft, a
 /// reconnect, or a refused start.
 struct FleetTaskPreviewTrigger: Hashable {
@@ -122,7 +130,10 @@ struct FleetStartTaskBox: View {
     @State private var previewRefresh = 0
     /// A launch that failed after its task was saved: Start again resumes
     /// that task for the same folder and draft instead of making another.
-    @State private var resume: (key: FleetTaskPreviewKey, workID: String)?
+    @State private var resume: FleetTaskResume?
+    /// False from the moment a new look starts until it lands: Start never
+    /// uses a preview that is being replaced.
+    @State private var previewIsFresh = false
     /// The person's choice for this project, remembered per checkout root.
     @State private var checkout: TendTaskStart.Checkout = .here
     /// The yes to starting in a checkout another task is working in; asked
@@ -192,7 +203,12 @@ struct FleetStartTaskBox: View {
 
     /// The preview for exactly this folder and draft: what Start may use.
     private var taskPreview: TendTaskStart.Preview? {
-        previewedFor == previewKey ? preview : nil
+        previewIsFresh && previewedFor == previewKey ? preview : nil
+    }
+
+    /// The saved task Start resumes: the same folder, draft and checkout.
+    private var resumingWorkID: String? {
+        resume.flatMap { $0.key == previewKey && $0.checkout == effectiveCheckout ? $0.workID : nil }
     }
 
     /// The preview for this folder, possibly for an older draft: what the
@@ -476,21 +492,23 @@ struct FleetStartTaskBox: View {
     /// remembered for this project. Typing settles for a moment first.
     private func loadPreview() async {
         let key = previewKey
+        // Anything changed: the old look and the yes given for it are over.
+        previewIsFresh = false
+        confirmsSharedCheckout = false
         guard startsTask, folderExists, isConnected else { return }
         try? await Task.sleep(for: .milliseconds(400))
         guard !Task.isCancelled, key == previewKey else { return }
         let found = await model.previewTask(TendTaskStart.Request(
             prompt: key.prompt, folder: key.folder, agent: selectedProgram,
-            workID: resume.flatMap { $0.key == key ? $0.workID : nil }
+            workID: resumingWorkID
         ))
         guard !Task.isCancelled, key == previewKey else { return }
         let sameFolder = previewedFor?.folder == key.folder
         preview = found
         previewedFor = found == nil ? nil : key
         previewFailed = found == nil
-        // A new look asks for the yes again; a new folder brings back its
-        // own remembered choice.
-        confirmsSharedCheckout = false
+        previewIsFresh = found != nil
+        // A new folder brings back its own remembered choice.
         if !sameFolder {
             checkout = TendTaskStart.rememberedCheckout(root: found?.source, in: launcher.defaults)
         }
@@ -583,19 +601,21 @@ struct FleetStartTaskBox: View {
         )
         if startsTask {
             let key = previewKey
-            let resuming = resume.flatMap { $0.key == key ? $0.workID : nil }
+            let choice = effectiveCheckout
+            let resuming = resumingWorkID
             let request = TendTaskStart.Request(
                 prompt: text,
                 folder: cwd,
                 agent: program,
-                checkout: effectiveCheckout,
+                checkout: choice,
                 sharedCheckout: confirmsSharedCheckout,
                 bypassPermissions: allowsUnattended,
                 expectHead: resuming == nil ? taskPreview?.headCommit : nil,
                 workID: resuming ?? taskPreview?.workID
             )
-            // The yes was for this one start.
+            // The yes was for this one start, and this look is used up.
             confirmsSharedCheckout = false
+            previewIsFresh = false
             Task {
                 guard let failure = await model.startTask(request) else {
                     resume = nil
@@ -604,9 +624,10 @@ struct FleetStartTaskBox: View {
                     return
                 }
                 if let saved = failure.savedWorkID {
-                    resume = (key, saved)
+                    resume = FleetTaskResume(key: key, checkout: choice, workID: saved)
                 }
-                if failure.wantsFreshPreview { previewRefresh += 1 }
+                // Look again either way: Start needs a fresh preview.
+                previewRefresh += 1
             }
             return
         }
