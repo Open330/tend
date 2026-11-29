@@ -2472,6 +2472,11 @@ pub struct WatchConfig {
     pub spinner: bool,
     /// Behaviour of the `p` preview overlay. See [`PreviewConfig`].
     pub preview: PreviewConfig,
+    /// List agents idle for over a day instead of folding them into the
+    /// footer's `Earlier (N)`: `tend watch --all`, or `E` at runtime. Per
+    /// invocation only, never read from or written to the config file.
+    #[serde(skip)]
+    pub show_earlier: bool,
 }
 
 /// `[watch.preview]` — controls the preview overlay opened with `p`.
@@ -2721,6 +2726,7 @@ impl Default for WatchConfig {
             hide_paneless: true,
             spinner: true,
             preview: PreviewConfig::default(),
+            show_earlier: false,
         }
     }
 }

@@ -32,7 +32,7 @@ struct BoardItemView: View {
     var body: some View {
         switch item {
         case .decision(let decision):
-            DecisionCard(decision: decision, project: project)
+            DecisionWithChanges(decision: decision, project: project)
         case .unit(let unit):
             UnitLink(unit: unit)
         }
@@ -288,6 +288,18 @@ struct WorkDetailView: View {
                             .textSelection(.enabled)
                             .accessibilityIdentifier("workHeadline")
                     }
+                }
+                // The unit's own questions and reported results, each
+                // result with what it changed: the result next to the
+                // conversation.
+                let own = u.ownDecisions(model.visibleBoard?.allDecisions ?? [])
+                if !own.isEmpty {
+                    DetailSection(title: String(localized: "Result")) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            ForEach(own) { DecisionWithChanges(decision: $0, autoLoad: true) }
+                        }
+                    }
+                    .accessibilityIdentifier("taskResult")
                 }
                 if u.stages.count > 1 {
                     DetailSection(title: String(localized: "Stages")) {

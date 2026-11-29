@@ -146,6 +146,33 @@ struct BoardStage: Decodable, Hashable, Sendable {
     }
 }
 
+/// What a unit is a unit of (`source`): a Work names its workspace and
+/// id; anything else (one agent on its own) has a kind and nothing more.
+struct BoardSource: Decodable, Hashable, Sendable {
+    let kind: String
+    let workspace: String?
+    let work: String?
+
+    enum CodingKeys: String, CodingKey { case kind, workspace, work }
+
+    init(kind: String, workspace: String?, work: String?) {
+        self.kind = kind
+        self.workspace = workspace
+        self.work = work
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        func text(_ key: CodingKeys) -> String? {
+            if let text = (try? values.decodeIfPresent(String.self, forKey: key)) ?? nil { return text }
+            return ((try? values.decodeIfPresent(Int.self, forKey: key)) ?? nil).map(String.init)
+        }
+        kind = text(.kind) ?? ""
+        workspace = text(.workspace)
+        work = text(.work)
+    }
+}
+
 /// A unit of work: one Work with its stages, or one agent on its own.
 struct BoardUnit: Decodable, Hashable, Sendable, Identifiable {
     let id: String
@@ -177,9 +204,12 @@ struct BoardUnit: Decodable, Hashable, Sendable, Identifiable {
     /// The result on screen, for Looks Good (finished units only): tendd
     /// refuses a mark whose key no longer names the unit's result.
     let reviewKey: String?
+    /// The Work it is (`source`); nil from an older tendd, or one this app
+    /// cannot read: then only its agents' own decisions are its own.
+    let source: BoardSource?
 
     enum CodingKeys: String, CodingKey {
-        case id, lane, title, headline, stages, repo, agents, helpers, focus, since, recent, reviewed
+        case id, lane, title, headline, stages, repo, agents, helpers, focus, since, recent, reviewed, source
         case reviewKey = "review_key"
         case hostAliases = "host_aliases"
         case agentKinds = "agent_kinds"
@@ -229,6 +259,7 @@ struct BoardUnit: Decodable, Hashable, Sendable, Identifiable {
         reviewed = flag(.reviewed)
         requestedByPerson = flag(.requestedByPerson)
         reviewKey = ((try? values.decodeIfPresent(String.self, forKey: .reviewKey)) ?? nil).flatMap { $0.isEmpty ? nil : $0 }
+        source = (try? values.decodeIfPresent(BoardSource.self, forKey: .source)) ?? nil
     }
 
     /// The title in words; a key this app does not know falls back to the
@@ -256,6 +287,59 @@ struct BoardUnit: Decodable, Hashable, Sendable, Identifiable {
     }
 
     var doneStages: Int { stages.filter { $0.state == .done }.count }
+
+    /// The questions and results that belong to this unit, in the order
+    /// given (the Mac's `TaskResult.decisions`, the web's `taskDecisions`):
+    /// one naming a Work belongs to that Work only, on one of its hosts
+    /// (its agents' and helpers' when the board names none; this host for
+    /// a unit with none at all), in its workspace when it names
+    /// one and otherwise only when one of its agents asked; one naming no
+    /// Work belongs to the unit whose agent or helper asked it. Questions
+    /// nobody can answer are never in it.
+    func ownDecisions(_ decisions: [PendingDecision]) -> [PendingDecision] {
+        let sessions = Set((agents + helpers).compactMap { ref in ref.sessionID.map { "\(ref.host)\n\($0)" } })
+        // Its hosts as the board names them; without them, where its
+        // agents and helpers are (the web's `taskDecisions`).
+        let onHosts = Set((hostAliases.isEmpty ? (agents + helpers).map(\.host) : hostAliases).filter { !$0.isEmpty })
+        let work = source?.kind == "work" ? source : nil
+        return decisions.filter { decision in
+            guard decision.unanswerable == nil else { return false }
+            switch decision.kind {
+            case .question, .result: break
+            case .waiting: return false
+            }
+            let mine = decision.askerSession.map { sessions.contains("\(decision.host)\n\($0)") } ?? false
+            guard let named = decision.workRef else { return mine }
+            guard let work, work.work == named.work else { return false }
+            guard onHosts.isEmpty ? decision.hostIsLocal : onHosts.contains(decision.host) else { return false }
+            if let workspace = named.workspace { return workspace == (work.workspace ?? "") }
+            return mine
+        }
+    }
+}
+
+extension PendingDecision {
+    /// The session that asked: a question's sender, a result's target.
+    var askerSession: String? {
+        switch kind {
+        case .question(let entry): entry.fromSessionID.nonEmpty
+        case .result(let item): item.target.sessionID?.nonEmpty
+        case .waiting: nil
+        }
+    }
+
+    /// The Work it names, with its workspace when it names one.
+    var workRef: (workspace: String?, work: String)? {
+        switch kind {
+        case .question(let entry):
+            guard let work = entry.workID?.nonEmpty else { return nil }
+            return (entry.workspaceID?.nonEmpty, work)
+        case .result(let item):
+            guard let work = item.target.work?.nonEmpty else { return nil }
+            return (item.target.workspace?.nonEmpty, work)
+        case .waiting: return nil
+        }
+    }
 }
 
 /// A host the board covers.
@@ -694,6 +778,11 @@ struct DeviceHome: Decodable, Hashable, Sendable {
 
     var decisions: [PendingDecision] {
         items(.yourTurn).compactMap { if case .decision(let d) = $0 { d } else { nil } }
+    }
+
+    /// Every decision the board lists, in any lane.
+    var allDecisions: [PendingDecision] {
+        Lane.board.flatMap(items).compactMap { if case .decision(let d) = $0 { d } else { nil } }
     }
 
     /// "Nothing needs you" only when nothing is listed, Your turn's

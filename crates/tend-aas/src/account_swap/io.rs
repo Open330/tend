@@ -43,6 +43,12 @@ pub(super) trait SwapIo: Clock {
     /// arguments as the process holds them (`None`: unreadable).
     fn agent_argvs(&self, pane_pid: u32) -> Vec<AgentArgv>;
     fn alive(&self, pid: u32) -> bool;
+    /// When the process holding `pid` started (`None`: gone, or unknown
+    /// here).
+    fn start_of(&self, pid: u32) -> Option<String> {
+        let _ = pid;
+        None
+    }
     /// Send `signal` to `pids`. Whether it arrived is not reported: the
     /// processes' liveness is observed separately.
     fn signal(&self, signal: &str, pids: &[u32]);
@@ -369,6 +375,10 @@ impl SwapIo for LiveIo<'_> {
 
     fn alive(&self, pid: u32) -> bool {
         is_alive(pid)
+    }
+
+    fn start_of(&self, pid: u32) -> Option<String> {
+        tend::agent_conversation::process_start(pid)
     }
 
     fn signal(&self, signal: &str, pids: &[u32]) {

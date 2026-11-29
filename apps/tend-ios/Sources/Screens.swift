@@ -30,7 +30,7 @@ struct HostSectionView: View {
                     .accessibilityIdentifier("undecoded")
             }
             ForEach(decisions) { decision in
-                DecisionCard(decision: decision)
+                DecisionWithChanges(decision: decision)
             }
         }
     }

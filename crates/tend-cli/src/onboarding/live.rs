@@ -36,7 +36,7 @@ use super::{tr, UiLanguage};
 /// and a brew bottle all ship the binary and none of them ship the repository.
 /// `scripts/tend-sandbox.sh` stays the single source, tested by
 /// `scripts/sandbox-smoke.sh`.
-const SANDBOX_SCRIPT: &str = include_str!("../../../../scripts/tend-sandbox.sh");
+pub(crate) const SANDBOX_SCRIPT: &str = include_str!("../../../../scripts/tend-sandbox.sh");
 
 const SANDBOX_NAME_PREFIX: &str = "tend-onboarding";
 const POLL: Duration = Duration::from_millis(250);
@@ -561,7 +561,7 @@ fn which(binary: &str) -> Option<PathBuf> {
 
 /// `tendd` normally sits beside `tend`; the `PATH` fallback covers a
 /// development tree where only one of them is on it.
-fn tendd_beside(exe: &Path) -> Option<PathBuf> {
+pub(crate) fn tendd_beside(exe: &Path) -> Option<PathBuf> {
     let sibling = exe.parent()?.join("tendd");
     if sibling.is_file() {
         Some(sibling)

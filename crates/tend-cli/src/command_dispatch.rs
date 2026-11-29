@@ -135,10 +135,11 @@ pub(super) async fn main() -> Result<()> {
         }
         Cmd::Status {
             theme,
+            all,
             flat,
             json,
             verbose,
-        } => cmd_status(&client, &cfg, theme, flat, json, verbose).await,
+        } => cmd_status(&client, &cfg, theme, all, flat, json, verbose).await,
         Cmd::StatusLine {
             pane,
             needs_attention,
@@ -226,6 +227,7 @@ pub(super) async fn main() -> Result<()> {
             fleet,
             selector,
             include_paneless,
+            all,
             view,
             layout,
             collab_layout,
@@ -238,6 +240,7 @@ pub(super) async fn main() -> Result<()> {
             caller_pane,
         } => {
             let mut cfg = cfg;
+            cfg.watch.show_earlier = all;
             if let Some(board_sort) = board_sort {
                 cfg.watch.board_sort = board_sort;
             }
@@ -332,12 +335,17 @@ pub(super) async fn main() -> Result<()> {
         Cmd::Attend(attend_args) => cmd_attend(&client, attend_args).await,
         Cmd::Sync => cmd_sync(&client).await,
         Cmd::Init(init_args) => init::run(init_args, socket, config_path).await,
-        Cmd::Doctor { verbose } => doctor::run(socket, config_path.as_deref(), verbose).await,
+        Cmd::Doctor {
+            verbose,
+            observe: true,
+            self_test,
+        } => doctor::run_observe(&socket, config_path.as_deref(), verbose, self_test).await,
+        Cmd::Doctor { verbose, .. } => doctor::run(socket, config_path.as_deref(), verbose).await,
         Cmd::Daemon { action } => {
             daemon::run(action, &client, &socket, config_path.as_deref()).await
         }
         Cmd::Onboard(onboard_args) => onboarding::run(onboard_args),
-        Cmd::Mcp => mcp::run(client, cfg).await,
+        Cmd::Mcp => mcp::run(client, cfg, config_path).await,
         Cmd::Logs(logs_args) => logs::run(logs_args).await,
         Cmd::Snapshot(snapshot_args) => reload::snapshot(&client, snapshot_args).await,
         Cmd::Restore(mut restore_args) => {
