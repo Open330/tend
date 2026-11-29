@@ -287,6 +287,49 @@ pub fn process_argv(pid: u32) -> Option<Vec<String>> {
     })
 }
 
+/// One process's argv with every argument kept — an empty one too — or
+/// `None` where that cannot be promised. Linux reads `/proc`.
+#[cfg(target_os = "linux")]
+pub fn process_argv_exact(pid: u32) -> Option<Vec<String>> {
+    process_argv(pid)
+}
+
+/// One process's argv with every argument kept, or `None` where that
+/// cannot be promised. sysinfo reads `KERN_PROCARGS2` but skips an empty
+/// argument (`-n ""`), which would move the next word into its flag's
+/// value; `ps` prints the same argv joined with one space each, an empty
+/// one as an extra space. So the argv is kept only when `ps -o args=`
+/// for the pid has exactly as many spaces as the argv joined.
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn process_argv_exact(pid: u32) -> Option<Vec<String>> {
+    let argv = process_argv(pid)?;
+    let output = std::process::Command::new("/bin/ps")
+        .args(["-ww", "-o", "args=", "-p", &pid.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    let shown = String::from_utf8_lossy(&output.stdout);
+    let shown = shown.strip_suffix('\n').unwrap_or(&shown);
+    argv_is_whole(&argv, shown).then_some(argv)
+}
+
+/// Windows hands the command line whole; sysinfo splits it as the C
+/// runtime does, an empty `""` argument kept.
+#[cfg(windows)]
+pub fn process_argv_exact(pid: u32) -> Option<Vec<String>> {
+    process_argv(pid)
+}
+
+/// Whether `argv` lost no argument against `shown`, the same argv as `ps`
+/// prints it. `ps` escapes a newline or tab (`\\012`), never a space,
+/// so a lost empty argument always shows as one more space.
+#[cfg_attr(not(all(unix, not(target_os = "linux"))), allow(dead_code))]
+fn argv_is_whole(argv: &[String], shown: &str) -> bool {
+    !argv.is_empty() && argv.join(" ").matches(' ').count() == shown.matches(' ').count()
+}
+
 /// One process's parent pid and its argv joined with spaces (its image name
 /// when the command line is unreadable), or `None` once it has exited. A
 /// single-process query: no `ps` spawn and no whole-table read, for
@@ -376,6 +419,67 @@ pub fn read_current_process_table() -> ProcessTable {
 
 #[cfg(test)]
 mod tests {
+    use super::argv_is_whole;
+
+    fn words(list: &[&str]) -> Vec<String> {
+        list.iter().map(|w| (*w).to_owned()).collect()
+    }
+
+    /// sysinfo drops `""`; `ps` shows it as a second space.
+    #[test]
+    fn an_argv_that_lost_an_empty_argument_is_not_whole() {
+        assert!(argv_is_whole(
+            &words(&["sh", "-c", "x", "a b"]),
+            "sh -c x a b"
+        ));
+        assert!(!argv_is_whole(
+            &words(&["sh", "-c", "x", "a"]),
+            "sh -c x  a"
+        ));
+        // An escaped newline adds no space.
+        assert!(argv_is_whole(
+            &words(&["claude", "one\ntwo"]),
+            "claude one\\012two"
+        ));
+        assert!(!argv_is_whole(&[], ""));
+    }
+
+    /// A real child with an empty argument and a spaced one: the exact
+    /// read keeps both, or declines.
+    #[cfg(unix)]
+    #[test]
+    fn the_exact_argv_of_a_child_keeps_every_argument_or_none() {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 5; :", "zero", "", "two words", "--intent"])
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let read = super::process_argv_exact(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        if let Some(argv) = read {
+            assert_eq!(
+                argv[argv.len() - 4..],
+                words(&["zero", "", "two words", "--intent"]),
+                "{argv:?}"
+            );
+        }
+        // Nothing lost: read whole.
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 5; :", "zero", "two words", "--intent"])
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let read = super::process_argv_exact(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        let argv = read.expect("an argv with nothing to lose reads whole");
+        assert_eq!(
+            argv[argv.len() - 3..],
+            words(&["zero", "two words", "--intent"]),
+            "{argv:?}"
+        );
+    }
     use super::*;
 
     fn proc(pid: u32, parent_pid: u32, comm: &str) -> ProcessInfo {

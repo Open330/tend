@@ -639,19 +639,55 @@ fn value_flags(kind: AgentKind) -> &'static [&'static str] {
 /// The agent's own arguments with any earlier resume removed and every
 /// positional word dropped.
 fn resume_free_args(args: &[String], kind: AgentKind) -> Vec<String> {
-    resume_free_args_read(args, kind).0
+    read_args(args, kind).kept
 }
 
-/// [`resume_free_args`], and the first flag it kept that came after a
-/// dropped positional word. On a joined command line such a flag may be a
-/// word of the initial prompt (`claude "ask %1 with --intent review"`), not
-/// an option the agent ran with.
-fn resume_free_args_read(args: &[String], kind: AgentKind) -> (Vec<String>, Option<String>) {
+/// What [`read_args`] found besides the words it keeps.
+struct ReadArgs {
+    kept: Vec<String>,
+    /// A word was dropped as positional: the initial prompt, or a word of
+    /// it.
+    positional: bool,
+    /// The first kept flag whose value may hold a space (a path, a prompt,
+    /// JSON, a `-c key=value`).
+    spaced_value: Option<String>,
+}
+
+/// Value flags whose value never holds a space: a model, a mode, a count.
+fn spaceless_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--model"
+            | "-m"
+            | "--permission-mode"
+            | "--output-format"
+            | "--input-format"
+            | "--fallback-model"
+            | "--agent"
+            | "--setting-sources"
+            | "--max-turns"
+            | "-p"
+            | "--profile"
+            | "-s"
+            | "--sandbox"
+            | "-a"
+            | "--ask-for-approval"
+            | "--enable"
+            | "--disable"
+    )
+}
+
+/// The agent's arguments read as the provider reads them: a value flag
+/// takes the next word, `--` ends the options (every word after it is
+/// positional), and only Codex's first positional names a subcommand.
+fn read_args(args: &[String], kind: AgentKind) -> ReadArgs {
     let flags = value_flags(kind);
-    let mut kept = Vec::new();
-    let mut positional = false;
-    let mut after_positional = None;
-    let mut iter = args.iter().peekable();
+    let mut read = ReadArgs {
+        kept: Vec::new(),
+        positional: false,
+        spaced_value: None,
+    };
+    let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         let arg = arg.as_str();
         match (kind, arg) {
@@ -661,38 +697,45 @@ fn resume_free_args_read(args: &[String], kind: AgentKind) -> (Vec<String>, Opti
             (AgentKind::ClaudeCode, "--continue" | "-c" | "--fork-session") => {}
             (AgentKind::ClaudeCode, _)
                 if arg.starts_with("--resume=") || arg.starts_with("--session-id=") => {}
-            (AgentKind::Codex, "resume") => {
+            (AgentKind::Codex, "resume") if !read.positional => {
                 // `resume <id>` or `resume --last`.
                 iter.next();
             }
-            (_, "--") => kept.push(arg.to_owned()),
+            (_, "--") => {
+                // Whatever follows is positional — a prompt that starts
+                // with a dash among it — and is dropped with the `--`.
+                read.positional |= iter.next().is_some();
+                break;
+            }
             (_, flag) if flag.starts_with('-') => {
-                if positional && after_positional.is_none() {
-                    after_positional = Some(flag.to_owned());
-                }
-                kept.push(flag.to_owned());
-                if !flag.contains('=') && flags.contains(&flag) {
-                    if let Some(value) = iter.next() {
-                        kept.push(value.clone());
+                read.kept.push(flag.to_owned());
+                let (name, inline) = match flag.split_once('=') {
+                    Some((name, _)) => (name, true),
+                    None => (flag, false),
+                };
+                if flags.contains(&name) {
+                    if !spaceless_value(name) && read.spaced_value.is_none() {
+                        read.spaced_value = Some(name.to_owned());
+                    }
+                    if !inline {
+                        if let Some(value) = iter.next() {
+                            read.kept.push(value.clone());
+                        }
                     }
                 }
             }
-            // A positional: the initial prompt, or a word of it.
-            _ => positional = true,
+            _ => read.positional = true,
         }
     }
-    // A trailing `--` with nothing after it is noise.
-    if kept.last().map(String::as_str) == Some("--") {
-        kept.pop();
-    }
-    (kept, after_positional)
+    read
 }
 
-/// Refuse a relaunch whose flags cannot be told from the initial prompt:
-/// the line is a joined command line and a flag follows a positional word.
-/// Typing it would start the agent with whatever option the prompt
-/// mentioned (`--intent`), which the provider rejects — after the old
-/// process is already gone.
+/// Refuse a relaunch from a joined command line (the agent's own argv could
+/// not be read and bound to it) unless the line is unambiguous: no
+/// positional word, no value that may hold a space, no `ps` escape. Joined,
+/// an initial prompt comes apart and a `--flag` it mentions reads as an
+/// option (`--intent`), which the provider rejects — after the old process
+/// is already gone.
 fn check_flags_are_the_agents(
     line: &LaunchLine,
     args: &[String],
@@ -701,10 +744,20 @@ fn check_flags_are_the_agents(
     if line.exact {
         return Ok(());
     }
-    match resume_free_args_read(args, kind).1 {
-        Some(flag) => Err(format!(
-            "could not read the agent's own arguments, and its command line has `{flag}` after \
-             its prompt — it may be a word of the prompt; left running"
+    let read = read_args(args, kind);
+    let why = if read.positional {
+        Some("a prompt or other positional words".to_owned())
+    } else if let Some(flag) = read.spaced_value {
+        Some(format!("`{flag}`, whose value may hold spaces"))
+    } else if args.iter().any(|word| word.contains('\\')) {
+        Some("an escaped character".to_owned())
+    } else {
+        None
+    };
+    match why {
+        Some(why) => Err(format!(
+            "could not read the agent's own arguments, and its command line has {why}: the \
+             relaunch could not tell its options from the rest; left running"
         )),
         None => Ok(()),
     }
@@ -800,14 +853,11 @@ pub fn relaunch_line<'a>(
             return Err("started without aas; use --bare wrap to move it onto an account".into());
         }
         words.extend(["aas".to_owned(), "e".to_owned(), account.to_owned()]);
-        // The guard reads past the program (`node …/bin/codex`), whose
-        // script path is no prompt.
-        check_flags_are_the_agents(line, agent_program_and_args(line, kind).1, kind)?;
-        words.extend(relaunch_args(
-            line.tokens.get(1..).unwrap_or(&[]),
-            kind,
-            start,
-        ));
+        // Only the provider's own arguments: an interpreter's
+        // (`node --inspect …/bin/codex`) are no options of the agent.
+        let args = agent_program_and_args(line, kind).1;
+        check_flags_are_the_agents(line, args, kind)?;
+        words.extend(relaunch_args(args, kind, start));
     }
     // Typed into the pane's own shell: PowerShell under rmux on Windows.
     Ok(tend::shell::Dialect::native().command_line(&words))
@@ -851,10 +901,11 @@ fn agent_program_and_args(line: &LaunchLine, kind: AgentKind) -> (String, &[Stri
             _ => (provider, rest),
         };
     }
+    // Behind an interpreter, past its own options (`node --inspect
+    // …/bin/codex`).
     match line
         .tokens
         .iter()
-        .take(2)
         .position(|token| tend::discovery::classify_command(token) == Some(kind))
     {
         Some(at) => (line.tokens[at].clone(), &line.tokens[at + 1..]),
@@ -876,23 +927,68 @@ pub struct PaneLaunch {
     pub resumed_id: Option<String>,
 }
 
-/// The provider session id an agent's own command line names.
+/// The provider session id an agent's joined command line names.
+#[cfg(test)]
 fn argv_session_id(cmdline: &str, kind: AgentKind) -> Option<String> {
-    let mut tokens = cmdline.split_whitespace();
-    while let Some(token) = tokens.next() {
-        let id = match (kind, token) {
-            (AgentKind::ClaudeCode, "--resume" | "-r" | "--session-id")
-            | (AgentKind::Codex, "resume") => tokens.next(),
-            (AgentKind::ClaudeCode, _) => token
-                .strip_prefix("--resume=")
-                .or_else(|| token.strip_prefix("--session-id=")),
-            _ => None,
-        };
-        if let Some(id) = id.filter(|id| uuid::Uuid::parse_str(id).is_ok()) {
-            return Some(id.to_owned());
+    let words: Vec<String> = cmdline.split_whitespace().map(str::to_owned).collect();
+    session_id_in(&words, kind, false)
+}
+
+/// The words after the agent's program in its own `argv` (behind an
+/// interpreter: `node …/bin/codex --yolo`).
+fn after_program(words: &[String], kind: AgentKind) -> &[String] {
+    match words
+        .iter()
+        .position(|word| tend::discovery::classify_command(word) == Some(kind))
+    {
+        Some(at) => &words[at + 1..],
+        None => words.get(1..).unwrap_or(&[]),
+    }
+}
+
+/// The session id the agent was started on (`--resume <id>`, `resume
+/// <id>`), read with the same boundaries as a relaunch: a flag's value is
+/// no option, nothing after `--` is, and only Codex's first positional
+/// names a subcommand. `exact` words are the process's own argv; joined
+/// ones stop at the first positional — the prompt's prose may hold a
+/// UUID after `--resume`, which the agent was never started on.
+fn session_id_in(words: &[String], kind: AgentKind, exact: bool) -> Option<String> {
+    let flags = value_flags(kind);
+    let uuid = |id: &str| (uuid::Uuid::parse_str(id).is_ok()).then(|| id.to_owned());
+    let mut positional = false;
+    let mut iter = after_program(words, kind).iter();
+    while let Some(word) = iter.next() {
+        let word = word.as_str();
+        match (kind, word) {
+            (_, "--") => break,
+            (AgentKind::ClaudeCode, "--resume" | "-r" | "--session-id") => {
+                return iter.next().and_then(|id| uuid(id));
+            }
+            (AgentKind::ClaudeCode, _)
+                if word.starts_with("--resume=") || word.starts_with("--session-id=") =>
+            {
+                return word.split_once('=').and_then(|(_, id)| uuid(id));
+            }
+            (AgentKind::Codex, "resume") if !positional => {
+                return iter.next().and_then(|id| uuid(id));
+            }
+            (_, flag) if flag.starts_with('-') => {
+                if !flag.contains('=') && flags.contains(&flag) {
+                    iter.next();
+                }
+            }
+            _ if !exact => break,
+            _ => positional = true,
         }
     }
     None
+}
+
+/// Which process the launch line was read from: the `aas` wrapper, or the
+/// agent itself.
+struct Found {
+    launch: PaneLaunch,
+    line_pid: u32,
 }
 
 /// Find the `kind` agent under the pane process `pane_pid`, and the `aas`
@@ -905,46 +1001,10 @@ pub(crate) fn find_launch(
     pane_pid: u32,
     kind: AgentKind,
 ) -> Option<PaneLaunch> {
-    find_launch_with(processes, pane_pid, kind, |_| None)
+    find_joined(processes, pane_pid, kind).map(|found| found.launch)
 }
 
-/// [`find_launch`], with the launch line taken from the process's own argv
-/// words where they can be read — the words a relaunch types back.
-#[must_use]
-pub(crate) fn find_launch_exact(
-    processes: &[ProcessInfo],
-    pane_pid: u32,
-    kind: AgentKind,
-) -> Option<PaneLaunch> {
-    find_launch_with(
-        processes,
-        pane_pid,
-        kind,
-        tend::process_snapshot::process_argv,
-    )
-}
-
-/// `argv_of(process)`, when it is the argv of the process `ps` listed: it
-/// runs the same program (a pid reused since, or an argv that could not be
-/// read and came back as the image name alone, does not). Only the program
-/// is compared: `ps` escapes a newline or a non-ASCII byte in the prompt,
-/// so its later words need not match the argv's.
-fn exact_argv(
-    process: &ProcessInfo,
-    argv_of: &impl Fn(u32) -> Option<Vec<String>>,
-) -> Option<Vec<String>> {
-    let first = |text: &str| text.split_whitespace().next().map(str::to_owned);
-    argv_of(process.pid)
-        .filter(|argv| argv.len() > 1 || process.cmdline.split_whitespace().nth(1).is_none())
-        .filter(|argv| argv.first().and_then(|word| first(word)) == first(&process.cmdline))
-}
-
-fn find_launch_with(
-    processes: &[ProcessInfo],
-    pane_pid: u32,
-    kind: AgentKind,
-    argv_of: impl Fn(u32) -> Option<Vec<String>>,
-) -> Option<PaneLaunch> {
+fn find_joined(processes: &[ProcessInfo], pane_pid: u32, kind: AgentKind) -> Option<Found> {
     let agent = processes
         .iter()
         .filter(|p| is_agent_process(p, kind))
@@ -967,22 +1027,140 @@ fn find_launch_with(
         }
     }
     let top = *chain.last()?;
-    let wrapper = chain.iter().find_map(|process| {
-        let joined = LaunchLine::from_aas(&process.cmdline)?;
-        exact_argv(process, &argv_of)
-            .and_then(LaunchLine::from_aas_argv)
-            .or(Some(joined))
-    });
-    let line = wrapper.unwrap_or_else(|| {
-        exact_argv(agent, &argv_of)
-            .map_or_else(|| LaunchLine::bare(&agent.cmdline), LaunchLine::bare_argv)
-    });
-    Some(PaneLaunch {
-        agent_pid: agent.pid,
-        top_pid: top.pid,
-        line,
-        resumed_id: argv_session_id(&agent.cmdline, kind),
+    let wrapper = chain
+        .iter()
+        .find_map(|process| LaunchLine::from_aas(&process.cmdline).map(|line| (line, process.pid)));
+    let (line, line_pid) = wrapper.unwrap_or_else(|| (LaunchLine::bare(&agent.cmdline), agent.pid));
+    let words: Vec<String> = agent
+        .cmdline
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    Some(Found {
+        launch: PaneLaunch {
+            agent_pid: agent.pid,
+            top_pid: top.pid,
+            line,
+            resumed_id: session_id_in(&words, kind, false),
+        },
+        line_pid,
     })
+}
+
+/// What [`find_launch_exact`] reads of the live processes.
+pub(crate) trait ProcessReads {
+    /// The pane's processes, read now.
+    fn table(&self, pane_pid: u32) -> Vec<ProcessInfo>;
+    /// When the process holding `pid` started.
+    fn start(&self, pid: u32) -> Option<String>;
+    /// `pid`'s argv words, every argument kept — `None` where that cannot
+    /// be promised.
+    fn argv(&self, pid: u32) -> Option<Vec<String>>;
+}
+
+struct LiveProcesses;
+
+impl ProcessReads for LiveProcesses {
+    fn table(&self, pane_pid: u32) -> Vec<ProcessInfo> {
+        pane_processes(pane_pid)
+    }
+    fn start(&self, pid: u32) -> Option<String> {
+        tend::agent_conversation::process_start(pid)
+    }
+    fn argv(&self, pid: u32) -> Option<Vec<String>> {
+        tend::process_snapshot::process_argv_exact(pid)
+    }
+}
+
+/// [`find_launch`], with the launch line — and the session id it was
+/// started on — taken from the processes' own argv words: what a relaunch
+/// types back. Each argv is bound to the process the table lists: its
+/// start is read before and after the argv and a fresh table, all must
+/// agree, and the fresh table must find the same agent, wrapper and
+/// command lines. Anything less keeps the joined line, which
+/// [`relaunch_line`] relaunches only where it is unambiguous.
+#[must_use]
+pub(crate) fn find_launch_exact(
+    processes: &[ProcessInfo],
+    pane_pid: u32,
+    kind: AgentKind,
+) -> Option<PaneLaunch> {
+    bind_launch(processes, pane_pid, kind, &LiveProcesses)
+}
+
+pub(crate) fn bind_launch(
+    processes: &[ProcessInfo],
+    pane_pid: u32,
+    kind: AgentKind,
+    reads: &dyn ProcessReads,
+) -> Option<PaneLaunch> {
+    let first = find_joined(processes, pane_pid, kind)?;
+    let joined = first.launch.clone();
+    Some(bound(&first, processes, pane_pid, kind, reads).unwrap_or(joined))
+}
+
+fn bound(
+    first: &Found,
+    processes: &[ProcessInfo],
+    pane_pid: u32,
+    kind: AgentKind,
+    reads: &dyn ProcessReads,
+) -> Option<PaneLaunch> {
+    let line_pid = first.line_pid;
+    let agent_pid = first.launch.agent_pid;
+    let starts = |reads: &dyn ProcessReads| Some((reads.start(line_pid)?, reads.start(agent_pid)?));
+    let before = starts(reads)?;
+    let line_argv = reads.argv(line_pid)?;
+    let agent_argv = if agent_pid == line_pid {
+        line_argv.clone()
+    } else {
+        reads.argv(agent_pid)?
+    };
+    let fresh = reads.table(pane_pid);
+    let second = find_joined(&fresh, pane_pid, kind)?;
+    let cmdline = |table: &[ProcessInfo], pid: u32| {
+        table
+            .iter()
+            .find(|p| p.pid == pid)
+            .map(|p| p.cmdline.clone())
+    };
+    let same = second.line_pid == line_pid
+        && second.launch.agent_pid == agent_pid
+        && second.launch.top_pid == first.launch.top_pid
+        && [line_pid, agent_pid].iter().all(|&pid| {
+            cmdline(&fresh, pid).is_some() && cmdline(&fresh, pid) == cmdline(processes, pid)
+        });
+    if !same || starts(reads)? != before {
+        return None;
+    }
+    if !argv_matches(&line_argv, &cmdline(&fresh, line_pid)?)
+        || !argv_matches(&agent_argv, &cmdline(&fresh, agent_pid)?)
+    {
+        return None;
+    }
+    let line = if first.launch.line.account_at.is_some() {
+        LaunchLine::from_aas_argv(line_argv)?
+    } else {
+        LaunchLine::bare_argv(line_argv)
+    };
+    Some(PaneLaunch {
+        line,
+        resumed_id: session_id_in(&agent_argv, kind, true),
+        ..first.launch.clone()
+    })
+}
+
+/// Whether `argv` is the command line the table shows: the same words once
+/// joined. `ps` escapes a newline, a tab or a backslash in an argument
+/// (`\012`), so a line with an escape in it is held only to its program.
+fn argv_matches(argv: &[String], cmdline: &str) -> bool {
+    let words = argv.iter().flat_map(|word| word.split_whitespace());
+    if cmdline.contains('\\') {
+        let first = |text: &str| text.split_whitespace().next().map(str::to_owned);
+        argv.first().and_then(|word| first(word)) == first(cmdline)
+    } else {
+        words.eq(cmdline.split_whitespace())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5293,8 +5471,11 @@ pub(crate) mod tests {
     /// after it.
     #[test]
     fn a_codex_relaunch_keeps_the_users_own_startup_settings() {
-        let user = LaunchLine::bare(
-            "codex -c check_for_update_on_startup=true -c tui.resume_cwd=current --yolo",
+        let user = LaunchLine::bare_argv(
+            "codex -c check_for_update_on_startup=true -c tui.resume_cwd=current --yolo"
+                .split(' ')
+                .map(str::to_owned)
+                .collect(),
         );
         let aas = relaunch_line(&user, AgentKind::Codex, "019a", "b", BareMode::Wrap).unwrap();
         let home = account("home", "CODEX_HOME", "/h");
@@ -5897,8 +6078,19 @@ pub(crate) mod tests {
 
     #[test]
     fn drops_the_initial_prompt_and_keeps_flag_values() {
-        let line = LaunchLine::from_aas(
-            "aas e a@claude --model opus --permission-mode plan fix the login bug",
+        let line = LaunchLine::from_aas_argv(
+            [
+                "aas",
+                "e",
+                "a@claude",
+                "--model",
+                "opus",
+                "--permission-mode",
+                "plan",
+                "fix the login bug",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
         )
         .unwrap();
         assert_eq!(
@@ -5949,6 +6141,51 @@ pub(crate) mod tests {
         );
     }
 
+    /// Live reads, faked: each process's start (a second value after the
+    /// first read, to model a pid reused in between), argv, and the table
+    /// read again.
+    struct Reads {
+        table: Vec<ProcessInfo>,
+        argv: std::collections::HashMap<u32, Vec<String>>,
+        starts: std::collections::HashMap<u32, Vec<&'static str>>,
+        asked: std::cell::RefCell<std::collections::HashMap<u32, usize>>,
+    }
+
+    impl Reads {
+        fn new(table: &[ProcessInfo], argv: &[(u32, &[&str])]) -> Self {
+            Self {
+                table: table.to_vec(),
+                argv: argv
+                    .iter()
+                    .map(|(pid, words)| (*pid, words.iter().map(|w| (*w).to_owned()).collect()))
+                    .collect(),
+                starts: table.iter().map(|p| (p.pid, vec!["epoch:1"])).collect(),
+                asked: std::cell::RefCell::default(),
+            }
+        }
+    }
+
+    impl ProcessReads for Reads {
+        fn table(&self, _pane_pid: u32) -> Vec<ProcessInfo> {
+            self.table.clone()
+        }
+        fn start(&self, pid: u32) -> Option<String> {
+            let mut asked = self.asked.borrow_mut();
+            let n = asked.entry(pid).or_default();
+            let starts = self.starts.get(&pid)?;
+            let start = starts[(*n).min(starts.len() - 1)];
+            *n += 1;
+            Some(start.to_owned())
+        }
+        fn argv(&self, pid: u32) -> Option<Vec<String>> {
+            self.argv.get(&pid).cloned()
+        }
+    }
+
+    fn joined(words: &[&str]) -> String {
+        words.join(" ")
+    }
+
     /// The 2026-11-30 relaunches that died on `--intent`: an agent started
     /// with a prompt that mentions `tend peer %1 --intent review`. Its joined
     /// command line keeps the prompt's `--intent` as a flag; its own argv
@@ -5957,27 +6194,18 @@ pub(crate) mod tests {
     fn a_flag_inside_the_initial_prompt_is_not_relaunched() {
         let id = "fe0c63c6-3902-49cc-a0d9-044640b863f0";
         let prompt = "Read the brief. Reviewer: tend peer %152 --intent review \"...\"";
-        let wrapper = [
+        let wrapper: &[&str] = &[
             "aas",
             "e",
             "k-june@claude",
             "--dangerously-skip-permissions",
             prompt,
         ];
-        let agent = ["claude", "--dangerously-skip-permissions", prompt];
-        let joined = |words: &[&str]| words.join(" ");
+        let agent: &[&str] = &["claude", "--dangerously-skip-permissions", prompt];
         let processes = [
-            proc(20, 10, 1, &joined(&wrapper)),
-            proc(30, 20, 2, &joined(&agent)),
+            proc(20, 10, 1, &joined(wrapper)),
+            proc(30, 20, 2, &joined(agent)),
         ];
-        let argv_of = |pid: u32| {
-            let words: &[&str] = match pid {
-                20 => &wrapper,
-                30 => &agent,
-                _ => return None,
-            };
-            Some(words.iter().map(|w| (*w).to_owned()).collect())
-        };
 
         // Joined, the prompt's `--intent` cannot be told from a flag: the
         // relaunch is refused before anything is stopped.
@@ -5991,10 +6219,11 @@ pub(crate) mod tests {
             BareMode::Wrap,
         )
         .unwrap_err();
-        assert!(refused.contains("--intent"), "{refused}");
+        assert!(refused.contains("positional"), "{refused}");
 
         // From the process's own argv, the prompt is one word and goes.
-        let exact = find_launch_with(&processes, 10, AgentKind::ClaudeCode, argv_of).unwrap();
+        let reads = Reads::new(&processes, &[(20, wrapper), (30, agent)]);
+        let exact = bind_launch(&processes, 10, AgentKind::ClaudeCode, &reads).unwrap();
         assert!(exact.line.exact);
         assert_eq!(exact.line.account(), Some("k-june@claude"));
         let line = relaunch_line(
@@ -6014,12 +6243,12 @@ pub(crate) mod tests {
         );
 
         // Codex, bare, with the prompt naming the flag twice.
-        let codex = [
+        let codex: &[&str] = &[
             "codex",
             "--yolo",
             "use --intent review, then --intent reply",
         ];
-        let codex_processes = [proc(30, 10, 1, &joined(&codex))];
+        let codex_processes = [proc(30, 10, 1, &joined(codex))];
         let codex_joined = find_launch(&codex_processes, 10, AgentKind::Codex).unwrap();
         assert!(relaunch_line(
             &codex_joined.line,
@@ -6029,10 +6258,8 @@ pub(crate) mod tests {
             BareMode::Wrap
         )
         .is_err());
-        let codex_exact = find_launch_with(&codex_processes, 10, AgentKind::Codex, |pid| {
-            (pid == 30).then(|| codex.iter().map(|w| (*w).to_owned()).collect())
-        })
-        .unwrap();
+        let reads = Reads::new(&codex_processes, &[(30, codex)]);
+        let codex_exact = bind_launch(&codex_processes, 10, AgentKind::Codex, &reads).unwrap();
         let line = relaunch_line(
             &codex_exact.line,
             AgentKind::Codex,
@@ -6045,42 +6272,174 @@ pub(crate) mod tests {
         assert!(line.contains(&format!("resume {id}")), "{line}");
     }
 
-    /// A joined line for an agent run through an interpreter is no prompt.
+    /// The argv is used only when it is the listed process's: the same
+    /// program and words, its start unchanged across the reads, and the
+    /// table read again finding the same agent and wrapper.
     #[test]
-    fn an_interpreter_run_agent_still_relaunches_from_its_joined_line() {
+    fn an_argv_not_bound_to_the_listed_process_is_not_the_launch() {
+        let agent: &[&str] = &["claude", "--dangerously-skip-permissions", "fix it"];
+        let processes = [proc(30, 10, 1, &joined(agent))];
+        let exact = |reads: &Reads| {
+            bind_launch(&processes, 10, AgentKind::ClaudeCode, reads)
+                .unwrap()
+                .line
+                .exact
+        };
+        assert!(exact(&Reads::new(&processes, &[(30, agent)])));
+        // Another program under the pid now.
+        assert!(!exact(&Reads::new(&processes, &[(30, &["zsh", "-l"])])));
+        // The same program with other words: not the listed process.
+        assert!(!exact(&Reads::new(
+            &processes,
+            &[(30, &["claude", "--model", "x", "fix it"])]
+        )));
+        // Started anew between the reads.
+        let mut reused = Reads::new(&processes, &[(30, agent)]);
+        reused.starts.insert(30, vec!["epoch:1", "epoch:2"]);
+        assert!(!exact(&reused));
+        // The table read again has another agent, or the agent another parent.
+        let mut moved = Reads::new(&processes, &[(30, agent)]);
+        moved.table = vec![proc(31, 10, 1, &joined(agent))];
+        assert!(!exact(&moved));
+        // No argv that keeps every argument (macOS lost an empty one).
+        assert!(!exact(&Reads::new(&processes, &[])));
+    }
+
+    /// `ps` escapes a newline in the prompt; the argv still binds by its
+    /// program, and keeps the prompt whole.
+    #[test]
+    fn an_escaped_prompt_still_binds_its_argv() {
+        let agent: &[&str] = &[
+            "claude",
+            "--dangerously-skip-permissions",
+            "one\ntwo --intent",
+        ];
+        let processes = [proc(
+            30,
+            10,
+            1,
+            "claude --dangerously-skip-permissions one\\012two --intent",
+        )];
+        let reads = Reads::new(&processes, &[(30, agent)]);
+        let launch = bind_launch(&processes, 10, AgentKind::ClaudeCode, &reads).unwrap();
+        assert!(launch.line.exact);
+        let line = relaunch_line(
+            &launch.line,
+            AgentKind::ClaudeCode,
+            "S",
+            "b",
+            BareMode::Wrap,
+        )
+        .unwrap();
+        assert!(!line.contains("--intent"), "{line}");
+    }
+
+    /// The options end at `--`: a dash-leading prompt after it is no flag.
+    #[test]
+    fn nothing_after_the_options_end_is_relaunched() {
+        let words: Vec<String> = [
+            "claude",
+            "--dangerously-skip-permissions",
+            "--",
+            "--intent is a flag",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        let line = LaunchLine::bare_argv(words.clone());
+        let typed = relaunch_line(&line, AgentKind::ClaudeCode, "S", "b", BareMode::Wrap).unwrap();
+        assert!(!typed.contains("intent"), "{typed}");
+        assert!(
+            typed.ends_with("--dangerously-skip-permissions --resume S"),
+            "{typed}"
+        );
+        let after: Vec<String> = [
+            "claude",
+            "--",
+            "--resume",
+            "fe0c63c6-3902-49cc-a0d9-044640b863f0",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        assert_eq!(session_id_in(&after, AgentKind::ClaudeCode, true), None);
+    }
+
+    /// A joined prompt that names a session is not the session resumed.
+    #[test]
+    fn a_session_id_in_the_prompts_prose_is_not_the_agents() {
+        let id = "fe0c63c6-3902-49cc-a0d9-044640b863f0";
+        assert_eq!(
+            argv_session_id(
+                &format!("claude --yolo fix it, then --resume {id}"),
+                AgentKind::ClaudeCode
+            ),
+            None
+        );
+        assert_eq!(
+            argv_session_id(
+                &format!("codex --yolo please resume {id}"),
+                AgentKind::Codex
+            ),
+            None
+        );
+        assert_eq!(
+            argv_session_id(&format!("codex -m o3 resume {id}"), AgentKind::Codex).as_deref(),
+            Some(id)
+        );
+    }
+
+    /// Joined, a value that may hold spaces hides where the options end:
+    /// `--append-system-prompt "be --intent x"` reads `be` as its value and
+    /// `--intent` as an option. Only an unambiguous joined line relaunches.
+    #[test]
+    fn a_joined_line_relaunches_only_when_unambiguous() {
+        let relaunch = |cmdline: &str| {
+            relaunch_line(
+                &LaunchLine::from_aas(cmdline).unwrap(),
+                AgentKind::ClaudeCode,
+                "fe0c63c6-3902-49cc-a0d9-044640b863f0",
+                "b@claude",
+                BareMode::Wrap,
+            )
+        };
+        let typed = relaunch("aas e a@claude --dangerously-skip-permissions --model opus").unwrap();
+        assert!(typed.contains("--model opus"), "{typed}");
+        for ambiguous in [
+            "aas e a@claude --append-system-prompt be --intent x",
+            "aas e a@claude --add-dir=/a --model opus",
+            "aas e a@claude --dangerously-skip-permissions fix\\012it",
+        ] {
+            assert!(relaunch(ambiguous).is_err(), "{ambiguous}");
+        }
+    }
+
+    /// A bare agent behind an interpreter relaunches with the provider's
+    /// own arguments only: `node --inspect` is no option of Codex's.
+    #[test]
+    fn an_interpreter_run_agent_relaunches_with_its_own_arguments() {
         let line = LaunchLine::bare("node /usr/lib/node_modules/@openai/codex/bin/codex --yolo");
         let typed =
             relaunch_line(&line, AgentKind::Codex, "019a", "b@codex", BareMode::Wrap).unwrap();
         assert!(typed.contains("--yolo"), "{typed}");
-    }
-
-    /// An argv read for a pid that now runs another program is not used.
-    #[test]
-    fn an_argv_of_another_program_is_not_the_launch() {
-        let processes = [proc(30, 10, 1, "claude --dangerously-skip-permissions")];
-        let launch = find_launch_with(&processes, 10, AgentKind::ClaudeCode, |_| {
-            Some(vec!["zsh".to_owned(), "-l".to_owned()])
-        })
-        .unwrap();
-        assert!(!launch.line.exact);
-        assert_eq!(launch.line.tokens[0], "claude");
-    }
-
-    /// A joined line with no prompt between its flags relaunches as before.
-    #[test]
-    fn a_joined_line_without_a_prompt_still_relaunches() {
-        let line =
-            LaunchLine::from_aas("aas e a@claude --dangerously-skip-permissions --model opus")
-                .unwrap();
+        let inspected = LaunchLine::bare_argv(
+            [
+                "node",
+                "--inspect",
+                "/usr/lib/node_modules/@openai/codex/bin/codex",
+                "--yolo",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+        );
         let typed = relaunch_line(
-            &line,
-            AgentKind::ClaudeCode,
-            "fe0c63c6-3902-49cc-a0d9-044640b863f0",
-            "b@claude",
+            &inspected,
+            AgentKind::Codex,
+            "019a",
+            "b@codex",
             BareMode::Wrap,
         )
         .unwrap();
-        assert!(typed.contains("--model opus"), "{typed}");
+        assert!(!typed.contains("--inspect"), "{typed}");
+        assert!(typed.contains("--yolo"), "{typed}");
     }
 
     #[test]
@@ -6294,8 +6653,18 @@ pub(crate) mod tests {
 
     #[test]
     fn an_aas_started_agent_moves_onto_a_configured_account_without_aas() {
-        let line = LaunchLine::from_aas("aas e e-ed@claude --dangerously-skip-permissions fix it")
-            .unwrap();
+        let line = LaunchLine::from_aas_argv(
+            [
+                "aas",
+                "e",
+                "e-ed@claude",
+                "--dangerously-skip-permissions",
+                "fix it",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+        )
+        .unwrap();
         let work = account(
             "work",
             "CLAUDE_CONFIG_DIR",
