@@ -2821,6 +2821,71 @@ async fn swap_accounts_returns_configured_metadata_even_when_jobs_are_halted() {
     handle.await.unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn work_edit_checkout_requires_the_operator_over_ipc() {
+    use crate::work::{WorkCheckout, WorkEdit, WorkIdentity};
+
+    let dir = tempdir().unwrap();
+    let sock = dir.path().join("tend-checkout-declarer.sock");
+    let store = Store::shared();
+    let backend =
+        CountingPaneBackend::new(HostKind::Tmux, vec![pid_pane("%77", std::process::id())]);
+    let server = Server::new(sock.clone(), store.clone()).with_backends(vec![backend]);
+    let (tx, rx) = broadcast::channel(1);
+    let handle = tokio::spawn(async move { server.run(rx).await.unwrap() });
+    wait_for_socket(&sock).await;
+    let client = Client::new(sock);
+    let path = dir.path().display().to_string();
+    let checkout = WorkCheckout {
+        selected: path.clone(),
+        path,
+        ..WorkCheckout::default()
+    };
+    let edit = WorkEdit {
+        checkout: Some(checkout.clone()),
+        create_only: true,
+        ..WorkEdit::default()
+    };
+    let operator = WorkIdentity::new("web", "TASK-OPERATOR");
+    assert!(!client.task_start_needs_daemon().await.unwrap());
+    let record = client.work_edit(&operator, &edit).await.unwrap();
+    assert_eq!(record.plan.unwrap().checkout, Some(checkout));
+
+    store
+        .apply(&AgentEvent::Started {
+            id: AgentId {
+                tmux_socket: None,
+                kind: AgentKind::ClaudeCode,
+                session_id: "checkout-declarer-worker".into(),
+                surface: None,
+                pane: Some("%77".into()),
+                cwd: None,
+            },
+            at: OffsetDateTime::now_utc(),
+        })
+        .await;
+    let agent = WorkIdentity::new("web", "TASK-AGENT");
+    assert!(client.task_start_needs_daemon().await.unwrap());
+    let error = client.work_edit(&agent, &edit).await.unwrap_err();
+    assert!(error.to_string().contains("only the person"), "{error}");
+    assert!(client.work_record_show(&agent).await.is_err());
+    let planned = client
+        .work_edit(
+            &agent,
+            &WorkEdit {
+                prompt: Some("A regular agent-authored Work plan".into()),
+                ..WorkEdit::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(planned.plan.unwrap().checkout.is_none());
+
+    tx.send(()).unwrap();
+    handle.await.unwrap();
+}
+
 #[tokio::test]
 async fn a_planned_work_round_trips_over_ipc_with_its_result_records() {
     use crate::review::{ActorKind, NewReview, ReviewActor, ReviewTarget};

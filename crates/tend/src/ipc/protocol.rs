@@ -381,6 +381,8 @@ pub(super) enum RequestBody {
         #[serde(default)]
         host: Option<String>,
     },
+    /// Whether this caller must let the daemon mint the checkout before starting.
+    TaskStartNeedsDaemon,
     /// Start a task with one agent through `tend new --json`
     /// (`task_start_v1`). This host only; bounded to 90 s.
     TaskStart {
@@ -1266,6 +1268,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     "work_command_v1",
     "agent_start_v1", // WS-B: new agent
     crate::task_control::CAPABILITY,
+    crate::task_control::CHECKOUT_DECLARER_CAPABILITY,
     "mux_snapshot_v1", // WS-F: snapshot
     "mux_snapshot_plan_v1",
     "mux_snapshot_continue_v1",
@@ -1556,6 +1559,8 @@ pub struct Response {
     /// `task_start_v1`: the `tend new --dry-run --json` preview, as printed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_preview: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_start_needs_daemon: Option<bool>,
     /// `task_start_v1`: the started task, as `tend new --json` printed it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_start: Option<serde_json::Value>,
@@ -1686,6 +1691,7 @@ impl Response {
             swap: None,
             agent_start: None,
             task_preview: None,
+            task_start_needs_daemon: None,
             task_start: None,
             task_start_error: None,
             mux_snapshot: None,

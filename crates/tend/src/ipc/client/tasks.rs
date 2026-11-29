@@ -11,6 +11,17 @@ const TASK_CLIENT_TIMEOUT: std::time::Duration =
     crate::work_control::WORK_UP_TIMEOUT.saturating_add(std::time::Duration::from_secs(10));
 
 impl Client {
+    /// Check caller authority without provisioning a checkout or creating a Work.
+    pub async fn task_start_needs_daemon(&self) -> Result<bool, RuntimeError> {
+        let req = serde_json::json!({
+            "protocol": PROTOCOL_VERSION,
+            "kind": "task_start_needs_daemon",
+        });
+        let response = self.call_checked(&req).await?;
+        serde_json::from_value(response["task_start_needs_daemon"].clone())
+            .map_err(RuntimeError::Json)
+    }
+
     /// What `tend new` would do, read on the daemon's host. The outer error
     /// is the transport; the inner one the daemon's refusal.
     pub async fn task_preview(
