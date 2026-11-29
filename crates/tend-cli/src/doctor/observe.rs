@@ -5,8 +5,9 @@
 //! an agent runs there, whether tendd tracks it, and from what evidence;
 //! when it does not, why, and what to do.
 //!
-//! `--self-test` (opt-in) makes a stand-in agent wait in a scratch tmux
-//! server and checks the path a real one takes: hook → tendd → `tend go`.
+//! `--self-test` (opt-in) builds a private tend (own tendd, socket, data
+//! and tmux server), makes a stand-in agent wait there and checks the path
+//! a real one takes: hook → tendd → `tend go` focusing its pane.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -83,6 +84,9 @@ pub(super) enum Observation {
     Inferred { why: String },
     /// An agent runs here and tendd has no record of it.
     Unobserved { why: String },
+    /// A record exists but cannot be trusted for this pane: it names no
+    /// server while several share the pane id, or the pane now runs a shell.
+    Uncertain { why: String },
     /// No agent in this pane.
     NoAgent,
 }
@@ -131,29 +135,97 @@ fn no_event_why(kind: AgentKind, hooks: &[ProviderHook], codex_trust_warn: bool)
         .into()
 }
 
-fn agent_for<'a>(pane: &PaneInfo, agents: &'a [Agent]) -> Option<&'a Agent> {
-    let matches = |agent: &&Agent| {
-        agent.pane.as_deref() == Some(pane.pane_id.as_str())
-            && match (agent.tmux_socket.as_deref(), pane.socket.as_deref()) {
-                (Some(left), Some(right)) => {
-                    tend::backend::pane_endpoints_match(Some(&pane.pane_id), left, right)
-                }
-                _ => true,
-            }
-    };
-    // A live row before a stopped one left behind by a pane id reused.
-    agents
-        .iter()
-        .filter(matches)
-        .min_by_key(|agent| agent.state == AgentState::Stopped)
+/// A pane across servers: its socket and id. Pane ids repeat from one
+/// tmux server to the next, so the id alone names no pane.
+pub(super) type PaneIdentity = (Option<String>, String);
+
+pub(super) fn identity(pane: &PaneInfo) -> PaneIdentity {
+    (pane.socket.clone(), pane.pane_id.clone())
 }
 
-/// Classify every pane. `discovered` maps a pane id to the agent its
-/// process tree runs.
+/// Which live record, if any, is this pane's.
+enum RecordMatch<'a> {
+    One(&'a Agent),
+    /// A record names this pane id but no server, and several servers have
+    /// a pane with that id.
+    Ambiguous(usize),
+    None,
+}
+
+/// Whether a record can be about this pane: same id, and the same server
+/// when both name one.
+fn same_endpoint(agent: &Agent, pane: &PaneInfo) -> Option<bool> {
+    if agent.pane.as_deref() != Some(pane.pane_id.as_str()) {
+        return None;
+    }
+    Some(
+        match (agent.tmux_socket.as_deref(), pane.socket.as_deref()) {
+            (Some(left), Some(right)) => {
+                tend::backend::pane_endpoints_match(Some(&pane.pane_id), left, right)
+            }
+            _ => false,
+        },
+    )
+}
+
+fn record_for<'a>(pane: &PaneInfo, panes: &[PaneInfo], agents: &'a [Agent]) -> RecordMatch<'a> {
+    let live = agents
+        .iter()
+        .filter(|agent| agent.state != AgentState::Stopped);
+    let mut loose = None;
+    for agent in live {
+        match same_endpoint(agent, pane) {
+            Some(true) => return RecordMatch::One(agent),
+            Some(false) if agent.tmux_socket.is_none() || pane.socket.is_none() => {
+                loose.get_or_insert(agent);
+            }
+            _ => {}
+        }
+    }
+    let Some(agent) = loose else {
+        return RecordMatch::None;
+    };
+    let servers = panes
+        .iter()
+        .filter(|other| other.pane_id == pane.pane_id)
+        .count();
+    if servers > 1 {
+        RecordMatch::Ambiguous(servers)
+    } else {
+        RecordMatch::One(agent)
+    }
+}
+
+/// A shell in the foreground: whatever agent was here has exited.
+fn is_shell(command: &str) -> bool {
+    let name = tend::discovery::command_name(command).trim_start_matches('-');
+    matches!(
+        name,
+        "zsh" | "bash" | "sh" | "fish" | "dash" | "ksh" | "tcsh" | "csh" | "nu" | "pwsh"
+    )
+}
+
+/// Live records that match no pane in the inventory.
+pub(super) fn orphan_records(panes: &[PaneInfo], agents: &[Agent]) -> usize {
+    agents
+        .iter()
+        .filter(|agent| agent.state != AgentState::Stopped && agent.kind != AgentKind::Task)
+        .filter(|agent| {
+            !panes.iter().any(|pane| {
+                same_endpoint(agent, pane).is_some_and(|exact| {
+                    exact || agent.tmux_socket.is_none() || pane.socket.is_none()
+                })
+            })
+        })
+        .count()
+}
+
+/// Classify every pane. `discovered` maps a pane to the agent its process
+/// tree runs now.
 pub(super) fn classify(
     panes: &[PaneInfo],
     agents: &[Agent],
-    discovered: &HashMap<String, AgentKind>,
+    discovered: &HashMap<PaneIdentity, AgentKind>,
     hooks: &[ProviderHook],
     codex_trust_warn: bool,
     now: OffsetDateTime,
@@ -162,28 +234,45 @@ pub(super) fn classify(
         .iter()
         .map(|pane| {
             let label = format!("{}:{}.{}", pane.session, pane.window_index, pane.pane_index);
-            let agent = agent_for(pane, agents).filter(|agent| agent.state != AgentState::Stopped);
-            let Some(agent) = agent else {
-                return match discovered.get(&pane.pane_id) {
-                    Some(&kind) => PaneRow {
+            let running = discovered.get(&identity(pane)).copied();
+            let agent = match record_for(pane, panes, agents) {
+                RecordMatch::One(agent) => agent,
+                RecordMatch::Ambiguous(servers) => {
+                    return PaneRow {
                         label,
-                        kind: Some(kind),
-                        observation: Observation::Unobserved {
+                        kind: running,
+                        observation: Observation::Uncertain {
                             why: format!(
-                                "{} runs here and tendd has no record of it; {}",
-                                kind_label(kind),
-                                no_event_why(kind, hooks, codex_trust_warn)
+                                "ambiguous: a tendd record names pane {} but no server, and {servers} \
+                                 servers have a pane {}; Tend cannot tell which this is",
+                                pane.pane_id, pane.pane_id
                             ),
                         },
                         source: None,
-                    },
-                    None => PaneRow {
-                        label,
-                        kind: None,
-                        observation: Observation::NoAgent,
-                        source: None,
-                    },
-                };
+                    };
+                }
+                RecordMatch::None => {
+                    return match running {
+                        Some(kind) => PaneRow {
+                            label,
+                            kind: Some(kind),
+                            observation: Observation::Unobserved {
+                                why: format!(
+                                    "{} runs here and tendd has no record of it; {}",
+                                    kind_label(kind),
+                                    no_event_why(kind, hooks, codex_trust_warn)
+                                ),
+                            },
+                            source: None,
+                        },
+                        None => PaneRow {
+                            label,
+                            kind: None,
+                            observation: Observation::NoAgent,
+                            source: None,
+                        },
+                    };
+                }
             };
             let source = agent.state_source.map(|provenance| {
                 format!(
@@ -197,6 +286,24 @@ pub(super) fn classify(
                     crate::relative_time(now, provenance.at)
                 )
             });
+            // The record says an agent is here; the pane's own process says
+            // a shell is. The agent exited and the record has not caught up.
+            if running.is_none() && agent.kind != AgentKind::Task && is_shell(&pane.current_command)
+            {
+                return PaneRow {
+                    label,
+                    kind: Some(agent.kind),
+                    observation: Observation::Uncertain {
+                        why: format!(
+                            "stale record: tendd lists {} here, but the pane now runs `{}`; \
+                             the agent has likely exited",
+                            kind_label(agent.kind),
+                            tend::discovery::command_name(&pane.current_command)
+                        ),
+                    },
+                    source,
+                };
+            }
             let synthetic = agent
                 .session_id
                 .starts_with(tend::state::SYNTHETIC_SESSION_PREFIX);
@@ -309,6 +416,7 @@ fn render_panes(out: &mut String, observed: &Observed<'_>, paint: &dyn Fn(Level,
     let observed = count(|o| matches!(o, Observation::Observed { .. }));
     let inferred = count(|o| matches!(o, Observation::Inferred { .. }));
     let unobserved = count(|o| matches!(o, Observation::Unobserved { .. }));
+    let uncertain = count(|o| matches!(o, Observation::Uncertain { .. }));
     if rows.is_empty() {
         out.push_str("\nPanes: no tmux or rmux panes found. Agents Tend watches run in a multiplexer pane.\n");
     } else {
@@ -328,32 +436,15 @@ fn render_panes(out: &mut String, observed: &Observed<'_>, paint: &dyn Fn(Level,
     let mut ordered = agent_rows.clone();
     ordered.sort_by_key(|row| match row.observation {
         Observation::Unobserved { .. } => 0,
-        Observation::Inferred { .. } => 1,
-        _ => 2,
+        Observation::Uncertain { .. } => 1,
+        Observation::Inferred { .. } => 2,
+        _ => 3,
     });
     for row in ordered {
         let kind = row.kind.map_or("-", kind_label);
         let label = crate::truncate_cell(&row.label, width);
-        let (level, text) = match &row.observation {
-            Observation::Observed { last_event } => {
-                let mut text = format!(
-                    "observed · last provider event {}",
-                    crate::relative_time(now, *last_event)
-                );
-                if let Some(source) = row.source.as_deref().filter(|s| s.starts_with('~')) {
-                    let _ = write!(text, " · state now from {source}");
-                }
-                (Level::Ok, text)
-            }
-            Observation::Inferred { why } => (
-                Level::Warn,
-                format!(
-                    "seen without hooks ({}) · {why}",
-                    row.source.as_deref().unwrap_or("process")
-                ),
-            ),
-            Observation::Unobserved { why } => (Level::Fail, format!("not observed · {why}")),
-            Observation::NoAgent => continue,
+        let Some((level, text)) = pane_line(row, now) else {
+            continue;
         };
         let _ = writeln!(
             out,
@@ -380,10 +471,39 @@ fn render_panes(out: &mut String, observed: &Observed<'_>, paint: &dyn Fn(Level,
         out,
         "\n{observed} observed · {inferred} without hooks · {unobserved} not observed"
     );
+    if uncertain > 0 {
+        let _ = write!(out, " · {uncertain} uncertain");
+    }
     if shells > 0 && !verbose {
         let _ = write!(out, " · {shells} panes without an agent (-v lists them)");
     }
     out.push('\n');
+}
+
+/// One pane's verdict; `None` for a pane without an agent.
+fn pane_line(row: &PaneRow, now: OffsetDateTime) -> Option<(Level, String)> {
+    Some(match &row.observation {
+        Observation::Observed { last_event } => {
+            let mut text = format!(
+                "observed · last provider event {}",
+                crate::relative_time(now, *last_event)
+            );
+            if let Some(source) = row.source.as_deref().filter(|s| s.starts_with('~')) {
+                let _ = write!(text, " · state now from {source}");
+            }
+            (Level::Ok, text)
+        }
+        Observation::Inferred { why } => (
+            Level::Warn,
+            format!(
+                "seen without hooks ({}) · {why}",
+                row.source.as_deref().unwrap_or("process")
+            ),
+        ),
+        Observation::Unobserved { why } => (Level::Fail, format!("not observed · {why}")),
+        Observation::Uncertain { why } => (Level::Warn, why.clone()),
+        Observation::NoAgent => return None,
+    })
 }
 
 fn mark(level: Level, paint: &dyn Fn(Level, &str) -> String) -> String {
@@ -418,6 +538,12 @@ pub(crate) async fn run(
              `tend daemon start`, then run `tend doctor --observe` again.",
             tilde(&socket.display().to_string())
         );
+        // The self-test runs its own tendd, so it still answers whether
+        // hooks reach a daemon and `tend go` gets there.
+        if self_test {
+            println!();
+            self_test_run().await?;
+        }
         return Ok(());
     };
     let panes = tend::tmux::canonical_panes(&crate::all_panes().await);
@@ -428,7 +554,7 @@ pub(crate) async fn run(
             .unwrap_or_default()
     }
     .into_iter()
-    .map(|found| (found.pane.pane_id, found.kind))
+    .map(|found| (identity(&found.pane), found.kind))
     .collect::<HashMap<_, _>>();
     let hooks = provider_hooks();
     let codex_trust = super::check_codex_hook_trust(config).await;
@@ -438,15 +564,7 @@ pub(crate) async fn run(
     );
     let now = OffsetDateTime::now_utc();
     let rows = classify(&panes, &agents, &discovered, &hooks, trust_warn, now);
-    let orphans = agents
-        .iter()
-        .filter(|agent| agent.state != AgentState::Stopped && agent.kind != AgentKind::Task)
-        .filter(|agent| {
-            !panes
-                .iter()
-                .any(|pane| agent_for(pane, std::slice::from_ref(agent)).is_some())
-        })
-        .count();
+    let orphans = orphan_records(&panes, &agents);
     println!("┌  tend doctor --observe (read-only)");
     let observed = Observed {
         hooks: &hooks,
@@ -460,11 +578,11 @@ pub(crate) async fn run(
     print!("{}", render(&observed, &paint));
     if self_test {
         println!();
-        self_test_run(&client, socket).await?;
+        self_test_run().await?;
     } else {
         println!(
-            "└  `tend doctor --observe --self-test` makes a stand-in agent wait in a scratch tmux \
-             server and checks hook → tendd → `tend go`"
+            "└  `tend doctor --observe --self-test` makes a stand-in agent wait in a private tend (own \
+             tendd and tmux server) and checks hook → tendd → `tend go`"
         );
     }
     Ok(())
@@ -472,16 +590,98 @@ pub(crate) async fn run(
 
 // ------------------------------------------------------------- self-test --
 
-/// A scratch tmux server, killed by name (never a bare `kill-server`) when
-/// dropped.
-struct Scratch {
+/// A private tend for the self-test: its own tendd, socket, config, data
+/// and tmux server, from the same `tend-sandbox.sh` the live tour uses, so
+/// nothing reaches the daemon, registry or terminals you use. `down` runs on
+/// drop and verifies everything is gone.
+struct SelfTestSandbox {
+    script: std::path::PathBuf,
     name: String,
+    tmux: std::path::PathBuf,
+    exe: std::path::PathBuf,
+    tendd: std::path::PathBuf,
+    env: std::collections::BTreeMap<String, String>,
 }
 
-impl Scratch {
+impl SelfTestSandbox {
+    fn create() -> Result<Self> {
+        let tmux = which::which("tmux").context("the self-test needs tmux on PATH")?;
+        let exe = std::env::current_exe().context("locating tend")?;
+        let tendd = crate::onboarding::live::tendd_beside(&exe)
+            .context("the self-test needs tendd beside tend or on PATH")?;
+        let name = format!("tend-selftest-{}", std::process::id());
+        let script = std::env::temp_dir().join(format!("{name}.sh"));
+        std::fs::write(&script, crate::onboarding::live::SANDBOX_SCRIPT)
+            .context("staging the sandbox script")?;
+        let mut sandbox = Self {
+            script,
+            name,
+            tmux,
+            exe,
+            tendd,
+            env: std::collections::BTreeMap::new(),
+        };
+        sandbox.script(&["up", "--tmux-config", "/dev/null", "--allow-inside-tmux"])?;
+        sandbox.script(&["daemon"])?;
+        let raw = sandbox.script(&["env"])?;
+        for line in raw.lines() {
+            let Some((key, value)) = line
+                .strip_prefix("export ")
+                .and_then(|rest| rest.split_once('='))
+            else {
+                continue;
+            };
+            let value = value
+                .split(":\"$PATH\"")
+                .next()
+                .unwrap_or_default()
+                .trim_matches('\'');
+            sandbox.env.insert(key.to_string(), value.to_string());
+        }
+        if let Some(prefix) = sandbox.env.get_mut("PATH") {
+            let path = std::env::var("PATH").unwrap_or_default();
+            *prefix = format!("{prefix}:{path}");
+        }
+        if !sandbox.env.contains_key("TEND_SOCKET") || !sandbox.env.contains_key("TEND_TMUX_SOCKET")
+        {
+            bail!("the sandbox did not report its environment");
+        }
+        Ok(sandbox)
+    }
+
+    fn script(&self, args: &[&str]) -> Result<String> {
+        let out = std::process::Command::new("bash")
+            .arg(&self.script)
+            .arg(args[0])
+            .args(["--name", &self.name])
+            .arg("--tmux")
+            .arg(&self.tmux)
+            .arg("--tend")
+            .arg(&self.exe)
+            .arg("--tendd")
+            .arg(&self.tendd)
+            .args(&args[1..])
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .output()
+            .context("running the sandbox script")?;
+        if !out.status.success() {
+            bail!(
+                "sandbox {} failed: {}",
+                args[0],
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    fn socket(&self) -> std::path::PathBuf {
+        self.env["TEND_SOCKET"].clone().into()
+    }
+
     fn tmux(&self, args: &[&str]) -> Result<String> {
-        let out = std::process::Command::new("tmux")
-            .args(["-L", &self.name, "-f", "/dev/null"])
+        let out = std::process::Command::new(&self.tmux)
+            .args(["-u", "-f", "/dev/null", "-S", &self.env["TEND_TMUX_SOCKET"]])
             .args(args)
             .env_remove("TMUX")
             .env_remove("TMUX_PANE")
@@ -496,46 +696,82 @@ impl Scratch {
         }
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
+
+    /// `tend`, run as if from `pane` of the sandbox server.
+    fn tend(&self, pane: &Pane, args: &[&str], stdin: Option<&str>) -> Result<String> {
+        use std::io::Write as _;
+        let mut command = std::process::Command::new(&self.exe);
+        command.args(args).envs(&self.env);
+        command
+            .env("TMUX", &pane.tmux_env)
+            .env("TMUX_PANE", &pane.id)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = command.spawn().context("running tend")?;
+        let mut input = child.stdin.take().context("tend stdin")?;
+        if let Some(stdin) = stdin {
+            input.write_all(stdin.as_bytes())?;
+        }
+        drop(input);
+        let out = child.wait_with_output()?;
+        if !out.status.success() {
+            bail!(
+                "`tend {}` failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
 }
 
-impl Drop for Scratch {
+impl Drop for SelfTestSandbox {
     fn drop(&mut self) {
-        let _ = self.tmux(&["kill-server"]);
+        if let Err(error) = self.script(&["down"]) {
+            eprintln!("tend: self-test cleanup: {error}");
+        }
+        let _ = std::fs::remove_file(&self.script);
     }
 }
 
-fn hook(
-    socket: &Path,
-    tmux_env: &str,
-    pane: &str,
-    event: &str,
-    body: &serde_json::Value,
-) -> Result<()> {
-    use std::io::Write as _;
-    let exe = std::env::current_exe().context("locating tend")?;
-    let mut child = std::process::Command::new(exe)
-        .args(["hook", "claude", "--event", event])
-        .env("TEND_SOCKET", socket)
-        .env("TMUX", tmux_env)
-        .env("TMUX_PANE", pane)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .context("running `tend hook`")?;
-    child
-        .stdin
-        .take()
-        .context("hook stdin")?
-        .write_all(body.to_string().as_bytes())?;
-    let out = child.wait_with_output()?;
-    if !out.status.success() {
-        bail!(
-            "`tend hook claude --event {event}` failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(())
+struct Pane {
+    id: String,
+    /// `$TMUX` as tmux sets it inside this pane.
+    tmux_env: String,
+}
+
+fn scratch_panes(sandbox: &SelfTestSandbox) -> Result<(Pane, Pane)> {
+    sandbox.tmux(&[
+        "new-session",
+        "-d",
+        "-s",
+        "self-test",
+        "-x",
+        "120",
+        "-y",
+        "30",
+        "exec cat",
+    ])?;
+    sandbox.tmux(&["split-window", "-t", "self-test", "exec cat"])?;
+    let listing = sandbox.tmux(&[
+        "list-panes",
+        "-t",
+        "self-test",
+        "-F",
+        "#{pane_id}|#{socket_path},#{pid},#{session_id}",
+    ])?;
+    let mut panes = listing.lines().filter_map(|line| {
+        let (id, env) = line.split_once('|')?;
+        Some(Pane {
+            id: id.to_string(),
+            tmux_env: env.replacen(",$", ",", 1),
+        })
+    });
+    let (Some(here), Some(waiting)) = (panes.next(), panes.next()) else {
+        bail!("the scratch session did not get two panes: {listing}");
+    };
+    Ok((here, waiting))
 }
 
 async fn wait_for<F: Fn(&Agent) -> bool>(
@@ -557,104 +793,68 @@ async fn wait_for<F: Fn(&Agent) -> bool>(
     None
 }
 
-fn step(ok: bool, text: &str) {
+/// Prints one step; returns whether it passed.
+fn step(ok: bool, text: &str) -> bool {
     let level = if ok { Level::Ok } else { Level::Fail };
     println!("  {} {text}", mark(level, &paint));
+    ok
 }
 
-async fn self_test_run(client: &Client, socket: &Path) -> Result<()> {
-    println!("Self-test: a stand-in agent waits in a scratch tmux server");
-    if which::which("tmux").is_err() {
-        step(false, "tmux is not on PATH; the self-test needs it");
-        return Ok(());
-    }
-    let id = format!("tend-self-test-{}", std::process::id());
-    let scratch = Scratch { name: id.clone() };
-    scratch.tmux(&[
-        "new-session",
-        "-d",
-        "-s",
-        "self-test",
-        "-x",
-        "80",
-        "-y",
-        "24",
-        "sh -c 'echo Tend self-test pane; exec cat'",
-    ])?;
-    let info = scratch.tmux(&[
-        "display",
-        "-p",
-        "-t",
-        "self-test",
-        "#{socket_path}|#{pid}|#{session_id}|#{pane_id}",
-    ])?;
-    let [path, pid, session, pane] = info.split('|').collect::<Vec<_>>()[..] else {
-        bail!("reading the scratch pane: {info}");
+/// The self-test. An error, or any failed step, fails the command.
+async fn self_test_run() -> Result<()> {
+    println!("Self-test: a stand-in agent waits in a private tend (its own tendd and tmux server)");
+    let sandbox = SelfTestSandbox::create()?;
+    let (here, waiting) = scratch_panes(&sandbox)?;
+    sandbox.tmux(&["select-pane", "-t", &here.id])?;
+    let id = "tend-self-test";
+    let hook = |event: &str, body: serde_json::Value| {
+        sandbox.tend(
+            &waiting,
+            &["hook", "claude", "--event", event],
+            Some(&body.to_string()),
+        )
     };
-    // `$TMUX` as tmux sets it inside a pane: socket, server pid, session.
-    let tmux_env = format!("{path},{pid},{}", session.trim_start_matches('$'));
-    let pane = pane.to_string();
-
+    hook("session_start", serde_json::json!({ "session_id": id }))?;
     hook(
-        socket,
-        &tmux_env,
-        &pane,
-        "session_start",
-        &serde_json::json!({ "session_id": id }),
-    )?;
-    hook(
-        socket,
-        &tmux_env,
-        &pane,
         "notification",
-        &serde_json::json!({
+        serde_json::json!({
             "session_id": id,
             "notification_type": "elicitation_dialog",
             "message": "Tend self-test: waiting for you",
         }),
     )?;
-    let waiting = wait_for(client, &id, |agent| agent.state == AgentState::WaitingInput).await;
-    step(
-        waiting.is_some(),
+    let client = Client::new(sandbox.socket());
+    let mut passed = step(
+        wait_for(&client, id, |agent| agent.state == AgentState::WaitingInput)
+            .await
+            .is_some(),
         "hook → tendd: the stand-in agent shows as waiting on you",
     );
-    if let Some(agents) = &waiting {
-        let panes = crate::all_panes().await;
-        match crate::attend::go_reaches(agents, &panes, &id) {
-            Some(true) => step(true, "`tend go` picks it first"),
-            Some(false) => step(
-                true,
-                "`tend go --cycle` reaches it (plain `tend go` picks an agent that has waited longer)",
-            ),
-            None => step(false, "`tend go` does not list it: its pane is not in the pane inventory"),
-        }
-        let selected = scratch.tmux(&["select-pane", "-t", &pane]).is_ok();
-        step(
-            selected,
-            "the pane `tend go` would focus exists and takes focus",
+    if passed {
+        // The real route: `tend go` from the other pane, then ask tmux which
+        // pane is active.
+        let went = sandbox.tend(&here, &["go"], None);
+        let active = sandbox.tmux(&["display", "-p", "-t", "self-test", "#{pane_id}"])?;
+        passed &= step(
+            went.is_ok() && active == waiting.id,
+            &match went {
+                Ok(_) if active == waiting.id => {
+                    format!("`tend go` focused the waiting pane ({})", waiting.id)
+                }
+                Ok(_) => format!(
+                    "`tend go` left {active} active; the waiting pane is {}",
+                    waiting.id
+                ),
+                Err(error) => format!("`tend go` failed: {error}"),
+            },
         );
     }
-
-    // Leave nothing behind: end the stand-in session, then the server.
-    let _ = hook(
-        socket,
-        &tmux_env,
-        &pane,
-        "session_end",
-        &serde_json::json!({ "session_id": id }),
-    );
-    drop(scratch);
-    let gone = wait_for(client, &id, |agent| agent.state != AgentState::Stopped)
-        .await
-        .is_none();
-    println!(
-        "└  {}",
-        if gone {
-            "scratch server and stand-in agent removed"
-        } else {
-            "scratch server removed; the stand-in agent's row stops on tendd's next sweep"
-        }
-    );
+    drop(client);
+    drop(sandbox);
+    if !passed {
+        bail!("the self-test failed (see ✗ above)");
+    }
+    println!("└  self-test passed; its tendd and tmux server are gone");
     Ok(())
 }
 
@@ -708,8 +908,8 @@ mod tests {
         synthetic.kind = AgentKind::Codex;
         let agents = vec![hooked, synthetic];
         let discovered = HashMap::from([
-            ("%2".to_string(), AgentKind::Codex),
-            ("%3".to_string(), AgentKind::ClaudeCode),
+            ((None, "%2".to_string()), AgentKind::Codex),
+            ((None, "%3".to_string()), AgentKind::ClaudeCode),
         ]);
         let rows = classify(&panes, &agents, &discovered, &hooks(false), false, now);
         assert!(matches!(rows[0].observation, Observation::Observed { .. }));
@@ -749,6 +949,71 @@ mod tests {
         observed.verbose = true;
         let verbose = render(&observed, &plain);
         assert!(verbose.contains("shell:1.0"), "{verbose}");
+    }
+
+    #[test]
+    fn the_same_pane_id_on_two_servers_is_two_panes() {
+        let now = OffsetDateTime::now_utc();
+        let on = |socket: &str, command: &str| {
+            let mut pane = pane("%5", socket);
+            pane.socket = Some(format!("/tmp/tmux-501/{socket}"));
+            pane.current_command = command.into();
+            pane
+        };
+        let panes = vec![on("one", "claude"), on("two", "codex")];
+        let mut claude = crate::tests::agent("c", Some("%5"), AgentState::Working, "go");
+        claude.tmux_socket = Some("/tmp/tmux-501/one".into());
+        claude.last_event_at = Some(now);
+        let discovered = HashMap::from([
+            (
+                (panes[0].socket.clone(), "%5".to_string()),
+                AgentKind::ClaudeCode,
+            ),
+            (
+                (panes[1].socket.clone(), "%5".to_string()),
+                AgentKind::Codex,
+            ),
+        ]);
+        let rows = classify(
+            &panes,
+            &[claude.clone()],
+            &discovered,
+            &hooks(true),
+            false,
+            now,
+        );
+        assert!(matches!(rows[0].observation, Observation::Observed { .. }));
+        assert_eq!(rows[0].kind, Some(AgentKind::ClaudeCode));
+        assert!(
+            matches!(rows[1].observation, Observation::Unobserved { .. }),
+            "server two's %5 runs codex, which has no record: {:?}",
+            rows[1].observation
+        );
+        assert_eq!(rows[1].kind, Some(AgentKind::Codex));
+
+        // A record that names no server cannot pick between them.
+        claude.tmux_socket = None;
+        let rows = classify(&panes, &[claude], &discovered, &hooks(true), false, now);
+        for row in &rows {
+            match &row.observation {
+                Observation::Uncertain { why } => assert!(why.contains("ambiguous"), "{why}"),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_record_on_a_pane_back_at_its_shell_is_stale() {
+        let now = OffsetDateTime::now_utc();
+        let mut shell = pane("%6", "old");
+        shell.current_command = "-zsh".into();
+        let mut gone = crate::tests::agent("g", Some("%6"), AgentState::Idle, "go");
+        gone.last_event_at = Some(now - time::Duration::days(2));
+        let rows = classify(&[shell], &[gone], &HashMap::new(), &hooks(true), false, now);
+        match &rows[0].observation {
+            Observation::Uncertain { why } => assert!(why.contains("stale record"), "{why}"),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

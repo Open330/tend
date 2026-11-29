@@ -2126,6 +2126,19 @@ fn agents_idle_over_a_day_fold_into_earlier_and_e_shows_them() {
     for agent in &mut agents[1..] {
         agent.last_activity_at = long_ago;
     }
+    // An old idle agent whose last turn asked the person: your turn, so it
+    // never folds, nor does its session.
+    let mut asked = topology_agent("asked", "%5", "default", AgentState::Idle, "ask", 5);
+    asked.last_activity_at = long_ago;
+    asked.awaiting_reply = Some(tend::state::AwaitingReply {
+        question: "Merge now?".into(),
+        since: long_ago,
+    });
+    agents.push(asked);
+    let mut panes = panes;
+    panes.push(fake_topology_pane(
+        "default", "$4", "asked", "@4", "ASKED", 0, "%5", 0,
+    ));
     let mut app = topology_watch(WatchView::Pane, agents, panes);
     let visible = |app: &App| -> Vec<String> {
         app.tree_targets()
@@ -2141,6 +2154,10 @@ fn agents_idle_over_a_day_fold_into_earlier_and_e_shows_them() {
     assert!(
         folded.iter().any(|key| key.contains("$3")),
         "a shell-only session never folds: {folded:?}"
+    );
+    assert!(
+        folded.iter().any(|key| key.contains("$4")),
+        "an agent waiting on you never folds: {folded:?}"
     );
 
     handle_event(

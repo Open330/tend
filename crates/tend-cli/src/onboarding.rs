@@ -3,7 +3,7 @@
 //! Interactive onboarding runs real tmux and Tend components in a throwaway
 //! sandbox. `--print` describes the same fifteen actions without starting it.
 
-mod live;
+pub(crate) mod live;
 
 use anyhow::Result;
 

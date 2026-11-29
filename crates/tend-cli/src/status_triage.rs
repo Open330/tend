@@ -30,8 +30,11 @@ pub(crate) struct Triage<'a> {
 }
 
 /// Whether an idle agent belongs to "Earlier" (idle for over a day).
+/// Never one that waits on the person: an idle agent whose last turn
+/// asked something is your turn however old it is.
 pub(crate) fn is_earlier(agent: &Agent, now: OffsetDateTime) -> bool {
     matches!(agent.state, AgentState::Idle | AgentState::Stopped)
+        && !crate::attend::agent_needs_attention(agent)
         && now - agent.last_activity_at > tend::home_board::RECENT_FINISH
 }
 
@@ -207,12 +210,15 @@ pub(crate) fn render_triage(
         ]
     };
 
-    let your_turn = triage.your_turn.len() + decisions.asks.len();
+    let reviews = usize::try_from(decisions.reviews).unwrap_or(usize::MAX);
+    let your_turn = triage.your_turn.len() + decisions.asks.len() + reviews;
+    // Something could not be read, so the count is a floor, not a total.
+    let partial = decisions.more || !decisions.unavailable.is_empty();
     let mut rows = 0;
     if your_turn > 0 {
         table.add_row(header(format!(
             "Your turn ({your_turn}{})",
-            if decisions.more { "+" } else { "" }
+            if partial { "+" } else { "" }
         )));
         for entry in &decisions.asks {
             table.add_row(vec![
@@ -234,6 +240,20 @@ pub(crate) fn render_triage(
         for agent in &triage.your_turn {
             table.add_row(agent_row(agent));
         }
+        if reviews > 0 {
+            table.add_row(vec![
+                Cell::new(truncate_cell("review queue", name_width)),
+                theme.cell("review", TableTone::Header),
+                Cell::new(""),
+                Cell::new(truncate_cell(
+                    &format!(
+                        "{reviews} result{} to review: tend review queue",
+                        plural(reviews)
+                    ),
+                    prompt_width,
+                )),
+            ]);
+        }
         rows += 1;
     }
     if !triage.working.is_empty() {
@@ -247,36 +267,43 @@ pub(crate) fn render_triage(
     let mut out = String::new();
     if rows > 0 {
         let _ = writeln!(out, "{table}");
+    } else if partial {
+        out.push_str(
+            "Nothing listed needs you, but not every source could be read (below), so this may \
+             not be everything.\n",
+        );
     } else {
         out.push_str("Nothing needs you and nothing is working.\n");
     }
+    push_footer(&mut out, &triage, decisions, your_turn > 0);
+    out.trim_end().to_string()
+}
+
+/// The lines under the table: the idle fold, FYIs, how to answer, and any
+/// source that could not be read.
+fn push_footer(out: &mut String, triage: &Triage<'_>, decisions: &Decisions, your_turn: bool) {
     let idle = triage.idle_today + triage.earlier;
     if idle > 0 {
-        let _ = write!(out, "Idle ({idle}): {} today", triage.idle_today);
-        let _ = write!(out, " · Earlier ({})", triage.earlier);
-        out.push_str(" — `tend status --all` lists every agent\n");
-    }
-    let mut also = Vec::new();
-    if decisions.reviews > 0 {
-        also.push(format!(
-            "{} result{} to review",
-            decisions.reviews,
-            plural(usize::try_from(decisions.reviews).unwrap_or(usize::MAX))
-        ));
+        let _ = writeln!(
+            out,
+            "Idle ({idle}): {} today · Earlier ({}) — `tend status --all` lists every agent",
+            triage.idle_today, triage.earlier
+        );
     }
     if decisions.fyi > 0 {
-        also.push(format!("{} FYI{}", decisions.fyi, plural(decisions.fyi)));
+        let _ = writeln!(
+            out,
+            "{} FYI{} (not your turn): tend review queue",
+            decisions.fyi,
+            plural(decisions.fyi)
+        );
     }
-    if !also.is_empty() {
-        let _ = writeln!(out, "{}: tend review queue", also.join(" · "));
-    }
-    if your_turn > 0 {
+    if your_turn {
         out.push_str("Answer: `tend go` jumps to the agent; `tend watch` (key e) answers an ask\n");
     }
     for source in &decisions.unavailable {
         let _ = writeln!(out, "unavailable: {source}");
     }
-    out.trim_end().to_string()
 }
 
 #[cfg(test)]
@@ -329,6 +356,7 @@ mod tests {
         let triage = triage(&agents, now);
         assert_eq!(triage.your_turn.len(), 1);
         assert_eq!(triage.earlier, 0, "never folded while it waits on you");
+        assert!(!is_earlier(&agents[0], now));
         assert_eq!(row_text(&agents[0], false), "? Merge the branch now?");
     }
 
@@ -439,10 +467,35 @@ mod tests {
             120,
             false,
         );
-        assert!(out.contains("Your turn (2)"), "{out}");
+        assert!(out.contains("Your turn (4)"), "reviews count: {out}");
         assert!(out.contains("Ship v0.10.44?"), "{out}");
         assert!(!out.contains("more detail"), "{out}");
         assert!(out.contains("? Claude needs your permission"), "{out}");
-        assert!(out.contains("2 results to review · 1 FYI"), "{out}");
+        assert!(out.contains("2 results to review"), "{out}");
+        assert!(out.contains("1 FYI (not your turn)"), "{out}");
+    }
+
+    #[test]
+    fn reviews_alone_are_your_turn_and_an_unread_source_is_no_all_clear() {
+        let now = OffsetDateTime::now_utc();
+        let render = |decisions: &Decisions| {
+            render_triage(&[], &[], decisions, now, CliTheme::plain(), 120, false)
+        };
+        let reviews = Decisions {
+            reviews: 1,
+            ..Decisions::default()
+        };
+        let out = render(&reviews);
+        assert!(out.contains("Your turn (1)"), "{out}");
+        assert!(!out.contains("Nothing needs you"), "{out}");
+
+        let unread = Decisions {
+            unavailable: vec!["decision queue: timed out".into()],
+            ..Decisions::default()
+        };
+        let out = render(&unread);
+        assert!(!out.contains("Nothing needs you and"), "{out}");
+        assert!(out.contains("may not be everything"), "{out}");
+        assert!(out.contains("unavailable: decision queue"), "{out}");
     }
 }

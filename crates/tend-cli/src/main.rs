@@ -467,8 +467,9 @@ enum Cmd {
         /// last event's age. Per pane: observed or not, and why. Read-only.
         #[arg(long)]
         observe: bool,
-        /// With `--observe`: make a stand-in agent wait in a scratch tmux
-        /// server and check hook → tendd → `tend go`. Removes it after.
+        /// With `--observe`: in a private tend (its own tendd and tmux
+        /// server), make a stand-in agent wait and check hook → tendd →
+        /// `tend go`. Removes it all after; a failed step fails the command.
         #[arg(long, requires = "observe")]
         self_test: bool,
     },

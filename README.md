@@ -544,7 +544,7 @@ the tour. `--print` emits the same sixteen-step workflow without starting tmux.
 | `tend reload mux [--snapshot DIR]` | Explicit name for the full multiplexer reload below. |
 | `tend reload [--snapshot DIR]` | Snapshot, restart the multiplexer, and put the workspace back — the way to pick up a new tmux/rmux build without rebuilding thirty panes by hand. Run it from outside the server it restarts; a pane tend tracked comes back on its own conversation, and an agent the reload cut off mid-turn is sent `continue` once it has resumed (`--continue TEXT` to change it, `--no-continue` to skip). |
 | `tend init` | Interactive install/uninstall wizard. |
-| `tend doctor [--observe [--self-test]] [-v]` | Setup diagnostics. `--observe` answers "can Tend see my agents?", read-only: per provider, hook installed and the last event's age; per pane, observed, seen without hooks, or not observed, with why and the fix. `--self-test` makes a stand-in agent wait in a scratch tmux server (`-L tend-self-test-<pid>`) and checks hook → tendd → `tend go`, then removes both. |
+| `tend doctor [--observe [--self-test]] [-v]` | Setup diagnostics. `--observe` answers "can Tend see my agents?", read-only: per provider, hook installed and the last event's age; per pane, observed, seen without hooks, or not observed, with why and the fix. `--self-test` builds a private tend (its own tendd, socket, data and tmux server, the live tour's sandbox), makes a stand-in agent wait there, runs the real `tend go` from another pane and checks which pane tmux made active, then tears it all down; any failed step fails the command. |
 | `tendd` | Daemon process. |
 
 Common stats queries:

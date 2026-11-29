@@ -153,18 +153,6 @@ fn longest_waiting<'c>(cands: &'c [Candidate<'_>]) -> Option<&'c Candidate<'c>> 
     })
 }
 
-/// Where an agent stands in `tend go`'s queue: `Some(true)` when a plain
-/// `tend go` would pick it, `Some(false)` when only `tend go --cycle`
-/// reaches it, `None` when it is not in the queue (it needs no one, or has
-/// no pane to focus).
-pub(crate) fn go_reaches(agents: &[Agent], panes: &[PaneInfo], session_id: &str) -> Option<bool> {
-    let cands = candidates(agents, panes);
-    cands
-        .iter()
-        .any(|c| c.agent.session_id == session_id)
-        .then(|| longest_waiting(&cands).is_some_and(|c| c.agent.session_id == session_id))
-}
-
 /// Cycle target: the first candidate positioned strictly after `current` in
 /// spatial order, wrapping to the first. `cands` must already be sorted by
 /// key. When `current` is unknown (no `$TMUX_PANE`) we start from the
