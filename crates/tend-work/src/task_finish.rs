@@ -614,23 +614,21 @@ async fn cleanup_fence(
 }
 
 /// Whether the fence still holds now, else why not.
-async fn fence_holds(
-    client: &Client,
-    identity: &WorkIdentity,
-    fence: &str,
-    hold: &str,
-) -> Result<(), String> {
-    // tendd's hold first: once it is released or lapses, nothing more is
-    // closed or removed.
-    if let Err(error) = client.work_hold_check(identity, hold).await {
-        return Err(format!("{error}"));
-    }
+async fn fence_holds(client: &Client, identity: &WorkIdentity, fence: &str) -> Result<(), String> {
     match cleanup_fence(client, identity).await {
         Ok((now, None, _)) if now == fence => Ok(()),
         Ok((_, Some(reason), _)) => Err(reason.to_owned()),
         Ok(_) => Err("The task changed during Clean up; check again.".into()),
         Err(error) => Err(format!("{error:#}")),
     }
+}
+
+/// Renew tendd's hold right before a destructive step; why not, if not.
+async fn renew(client: &Client, identity: &WorkIdentity, hold: &str) -> Result<(), String> {
+    client
+        .work_hold_check(identity, hold)
+        .await
+        .map_err(|error| format!("{error}"))
 }
 
 /// The worktree and the id of the receipt that marks it ("" without one).
@@ -765,7 +763,7 @@ async fn clean_held(
     let mut done = CleanupDone::default();
     for owned in &preview.close {
         // The fence holds through every destructive step.
-        if let Err(why) = fence_holds(client, identity, &preview.fence, hold).await {
+        if let Err(why) = fence_holds(client, identity, &preview.fence).await {
             done.skipped.push((owned.pane.clone(), why));
             continue;
         }
@@ -781,6 +779,12 @@ async fn clean_held(
             )
         } else {
             Ok(false)
+        };
+        // Last before the kill: tendd renews its hold (false once released
+        // or lapsed), so the kill starts with the whole window ahead of it.
+        let mine = match (mine, renew(client, identity, hold).await) {
+            (Ok(true), Err(why)) => Err(anyhow::anyhow!(why)),
+            (mine, _) => mine,
         };
         match mine {
             Ok(true) => match crate::tmux_work::kill_pane(&owned.pane) {
@@ -803,7 +807,7 @@ async fn clean_held(
         let panes = crate::tmux_work::panes_on_every_server();
         let owned = git::owned_worktree(&tree.path, &identity.workspace_id, &identity.work_id)
             .is_some_and(|receipt| receipt.id == preview.receipt);
-        let blocker = match fence_holds(client, identity, &preview.fence, hold).await {
+        let blocker = match fence_holds(client, identity, &preview.fence).await {
             Err(why) => Some(why),
             Ok(()) => worktree_blocker(
                 &tree.path,
@@ -811,6 +815,11 @@ async fn clean_held(
                 &[],
                 panes.as_deref().map_err(String::as_str),
             ),
+        };
+        // Last before the removal, as before a kill.
+        let blocker = match blocker {
+            None => renew(client, identity, hold).await.err(),
+            blocker => blocker,
         };
         match blocker {
             Some(reason) => done.worktree_kept = Some(reason),
@@ -942,20 +951,40 @@ fn resolves_to_itself(dir: &Path, url: &str) -> bool {
     if git_line(dir, &["ls-remote", "--get-url", url]).as_deref() != Some(url) {
         return false;
     }
-    // `--get-regexp` exits 1 when no rule matches: no rule, no rewrite.
-    let rules = git_line(
-        dir,
-        &[
+    // NUL-delimited (`key\nvalue\0`), so a value with a space or a newline
+    // is read whole. Exit 1 means no rule matches; anything else is a read
+    // failure, and an unreadable config is not trusted.
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
             "config",
+            "-z",
             "--get-regexp",
             r"^url\..*\.(pushinsteadof|insteadof)$",
-        ],
-    )
-    .unwrap_or_default();
-    !rules.lines().any(|line| {
-        line.split_once(' ')
-            .is_some_and(|(_, prefix)| !prefix.is_empty() && url.starts_with(prefix))
-    })
+        ])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .stdin(std::process::Stdio::null())
+        .output();
+    let Ok(output) = output else {
+        return false;
+    };
+    match output.status.code() {
+        Some(0) => {}
+        Some(1) if output.stdout.is_empty() => return true,
+        _ => return false,
+    }
+    !output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+        .any(|entry| {
+            let entry = String::from_utf8_lossy(entry);
+            entry
+                .split_once('\n')
+                .is_some_and(|(_, prefix)| !prefix.is_empty() && url.starts_with(prefix))
+        })
 }
 
 /// A URL without the credentials it may carry (`https://user:token@host`).
@@ -1537,6 +1566,20 @@ mod tests {
         let push_only = pr_preview_with(&client, &identity, &tools).await.unwrap();
         assert!(!push_only.enabled, "a pushInsteadOf rule is a rewrite too");
         run(&repo, &["config", "--unset", &push_rule]);
+        // A rule whose target has a space in it is still read as a rule.
+        let spaced = dir.path().join("other repo.git");
+        run(
+            dir.path(),
+            &["init", "-q", "--bare", spaced.to_str().unwrap()],
+        );
+        let spaced_rule = format!("url.{}.pushInsteadOf", spaced.display());
+        run(
+            &repo,
+            &["config", &spaced_rule, &remote_dir.display().to_string()],
+        );
+        let spaced_preview = pr_preview_with(&client, &identity, &tools).await.unwrap();
+        assert!(!spaced_preview.enabled, "a rule into a folder with a space");
+        run(&repo, &["config", "--unset", &spaced_rule]);
         run(
             &repo,
             &[
@@ -1681,6 +1724,17 @@ mod tests {
         );
         client.work_hold_check(&identity, &hold).await.unwrap();
         client.work_release(&identity, &hold).await.unwrap();
+        // A hold that lapses while Clean up is between steps: the next renew
+        // (right before a kill or a removal) is refused.
+        let brief = client
+            .work_hold(&identity, &item.id, std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        assert!(
+            client.work_hold_check(&identity, &brief).await.is_err(),
+            "lapsed"
+        );
         assert!(
             client.work_hold_check(&identity, &hold).await.is_err(),
             "a released hold authorizes nothing"

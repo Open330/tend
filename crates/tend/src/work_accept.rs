@@ -62,6 +62,29 @@ pub async fn settle(
             }
         }
     }
+    // Closures still pending past "writing Done" (a failed step, or a file
+    // loaded at start that still holds a tentative Done): readers see the
+    // journaled stage until the closure finishes.
+    if let Ok(still) = reviews.pending_work_closes().await {
+        let mut store = works.lock().await;
+        for pending in still {
+            let (ClosePhase::WritingDone | ClosePhase::PuttingBack, Some(previous)) =
+                (pending.phase, pending.previous)
+            else {
+                continue;
+            };
+            if let ReviewTarget::Work {
+                workspace, work, ..
+            } = &pending.item.target
+            {
+                mask(
+                    &mut store,
+                    &WorkIdentity::new(workspace.clone(), work.clone()),
+                    previous,
+                );
+            }
+        }
+    }
     finished
 }
 
@@ -201,7 +224,7 @@ async fn settle_one(
                     .await;
                 if let Err(rollback) = rolled_back {
                     tracing::warn!(item = %item.id, %rollback, "could not write back the stage; kept in memory");
-                    store.restore_in_memory(record.clone());
+                    mask(&mut store, &identity, previous);
                 }
             }
             return Err(error(failed));
@@ -213,6 +236,22 @@ async fn settle_one(
         put_back(reviews, &mut store, &finished, &identity, Some(previous)).await?;
     }
     Ok(Some(finished))
+}
+
+/// Show `previous` for `identity` in memory only: a Done this closure wrote
+/// and could not take back durably is never what readers see. The journaled
+/// stage, not whatever the file holds (which may be the tentative Done).
+fn mask(
+    store: &mut crate::dashboard::work_store::WorkStore,
+    identity: &WorkIdentity,
+    previous: WorkStage,
+) {
+    if let Some(mut record) = store.get(identity) {
+        if record.metadata.stage == WorkStage::Done && previous != WorkStage::Done {
+            record.metadata.stage = previous;
+            store.restore_in_memory(record);
+        }
+    }
 }
 
 /// Put the Work's stage back to what it was before this closure wrote Done,
@@ -229,7 +268,7 @@ async fn put_back(
         .get(identity)
         .is_some_and(|record| record.metadata.stage == WorkStage::Done);
     if let (true, Some(previous)) = (is_done, previous.filter(|stage| *stage != WorkStage::Done)) {
-        store
+        if let Err(failed) = store
             .edit(
                 identity.clone(),
                 WorkEdit {
@@ -237,7 +276,13 @@ async fn put_back(
                     ..WorkEdit::default()
                 },
             )
-            .await?;
+            .await
+        {
+            // Not durable: readers see the stage back anyway, and the
+            // journal stays pending until the file says so too.
+            mask(store, identity, previous);
+            return Err(failed);
+        }
     }
     reviews
         .mark_put_back(item.id.clone())
@@ -876,6 +921,85 @@ mod tests {
                 .stage,
             WorkStage::Done
         );
+    }
+
+    /// A newer result leaves the task open, and putting the stage back fails
+    /// (the folder went read-only): readers still see the stage before
+    /// Done, the closure stays pending, and after a restart (the store
+    /// reopened from a file that says Done) the next settle puts it back.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_put_back_is_masked_and_finished_after_a_restart() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("works");
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("work.json");
+        let works: SharedWorkStore =
+            Arc::new(tokio::sync::Mutex::new(WorkStore::load(Some(path.clone()))));
+        let identity = WorkIdentity::new("app", "TASK-1");
+        works
+            .lock()
+            .await
+            .edit(
+                identity.clone(),
+                WorkEdit {
+                    title: Some("Fix the login".into()),
+                    stage: Some(WorkStage::Review),
+                    ..WorkEdit::default()
+                },
+            )
+            .await
+            .unwrap();
+        let reviews_path = dir.path().join("reviews.sqlite3");
+        let reviews = ReviewStore::open(&reviews_path).unwrap();
+        let filed = result(work_target(None, None));
+        let item = reviews.create(filed.clone()).await.unwrap();
+        reviews
+            .dispose(item.id.clone(), DispositionKind::Accepted, person(), None)
+            .await
+            .unwrap();
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        PAUSE
+            .lock()
+            .unwrap()
+            .push((item.id.clone(), 1, reached.clone(), resume.clone()));
+        let task = {
+            let (reviews, works) = (reviews.clone(), works.clone());
+            tokio::spawn(async move { settle(&reviews, &works, None).await })
+        };
+        reached.notified().await;
+        reviews.create(filed).await.unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o500)).unwrap();
+        resume.notify_one();
+        let _ = task.await.unwrap();
+        assert_eq!(stage(&works, &identity).await, WorkStage::Review, "masked");
+        let pending = reviews.pending_work_closes().await.unwrap();
+        assert_eq!(pending[0].phase, crate::review::ClosePhase::PuttingBack);
+        // Restart: the file still says Done.
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        drop(reviews);
+        let reviews = ReviewStore::open(&reviews_path).unwrap();
+        let works: SharedWorkStore =
+            Arc::new(tokio::sync::Mutex::new(WorkStore::load(Some(path.clone()))));
+        assert_eq!(
+            stage(&works, &identity).await,
+            WorkStage::Done,
+            "the file before settling"
+        );
+        let _ = settle(&reviews, &works, None).await;
+        assert_eq!(stage(&works, &identity).await, WorkStage::Review);
+        assert_eq!(
+            WorkStore::load(Some(path))
+                .get(&identity)
+                .unwrap()
+                .metadata
+                .stage,
+            WorkStage::Review,
+            "durable"
+        );
+        assert!(reviews.pending_work_closes().await.unwrap().is_empty());
     }
 
     #[tokio::test]

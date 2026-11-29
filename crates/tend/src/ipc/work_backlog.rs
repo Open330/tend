@@ -123,7 +123,8 @@ pub(super) async fn response(
         ),
         RequestBody::WorkHoldCheck { identity, hold_id } => (
             "work_hold_check",
-            if crate::work_hold::holds(&identity, &hold_id) {
+            // Renewed: a step that starts now has the whole window.
+            if crate::work_hold::renew(&identity, &hold_id) {
                 Response::ok()
             } else {
                 Response::err("the Clean up hold was released or lapsed")

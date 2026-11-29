@@ -355,7 +355,9 @@ pub(super) enum RequestBody {
         accepted: String,
         ttl_secs: u64,
     },
-    /// Whether `hold_id` still holds the task (not released, not lapsed).
+    /// Whether `hold_id` still holds the task (not released, not lapsed),
+    /// renewing it for another full window: sent right before each
+    /// destructive step.
     WorkHoldCheck {
         identity: crate::work::WorkIdentity,
         hold_id: String,

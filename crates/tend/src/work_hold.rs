@@ -76,6 +76,21 @@ pub fn holds(identity: &WorkIdentity, id: &str) -> bool {
     is_held(identity) && holds_map().get(identity).is_some_and(|hold| hold.id == id)
 }
 
+/// Renew `id`'s hold on `identity` for another [`MAX_HOLD`], right before a
+/// destructive step: true only if it still held (not released, not lapsed).
+/// A step that starts after a renewal has the whole window to finish in.
+#[must_use]
+pub fn renew(identity: &WorkIdentity, id: &str) -> bool {
+    let mut holds = holds_map();
+    match holds.get_mut(identity) {
+        Some(hold) if hold.id == id && hold.until > Instant::now() => {
+            hold.until = Instant::now() + MAX_HOLD;
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Release `id`'s hold on `identity`; any other hold stays.
 pub fn release(identity: &WorkIdentity, id: &str) {
     let mut holds = holds_map();
@@ -99,8 +114,12 @@ mod tests {
         assert!(holds(&task, &id) && !holds(&task, "wh_other"));
         release(&task, &id);
         assert!(!is_held(&task));
-        take(&task, Duration::from_millis(1)).unwrap();
+        let short = take(&task, Duration::from_millis(1)).unwrap();
         std::thread::sleep(Duration::from_millis(5));
+        assert!(!renew(&task, &short), "a lapsed hold is not renewed");
         assert!(!is_held(&task), "lapsed");
+        let long = take(&task, Duration::from_secs(30)).unwrap();
+        assert!(renew(&task, &long));
+        release(&task, &long);
     }
 }
