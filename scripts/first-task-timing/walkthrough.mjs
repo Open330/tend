@@ -17,6 +17,17 @@ const page = await browser.newPage({ locale: "en-US", viewport: { width: 1440, h
 page.setDefaultTimeout(30_000);
 const started = process.hrtime.bigint();
 try {
+  const observed = new Map();
+  const mark = (request, event) => {
+    const path = new URL(request.url()).pathname;
+    for (const operation of ["task-options", "task-preview", "task-start", "up"]) {
+      if (path !== "/api/work-control/" + operation) continue;
+      observed.set(operation + "_" + event + "_ms", process.hrtime.bigint());
+      break;
+    }
+  };
+  page.on("request", (request) => mark(request, "sent"));
+  page.on("response", (response) => mark(response.request(), "response"));
   await page.goto(`${base}/home#token=${token}`);
   await page.locator("#start-work").click();
   const legacy = await page.locator("#start-work-id").isVisible();
@@ -62,6 +73,7 @@ try {
     flow: legacy ? "explicit-id" : "task-defaults",
     first_prompt_ms: ms(received),
     launch_response_ms: ms(launchResponded),
+    browser_milestones: Object.fromEntries([...observed].map(([key, ns]) => [key, ms(ns)])),
     first_result_ms: ms(visible),
   };
   await writeFile(output, `${JSON.stringify(sample)}\n`);

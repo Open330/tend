@@ -18,6 +18,7 @@ struct StartWorkView: View {
     @State private var loadedHost = ""
     @State private var lastRequest: StartWorkRequest?
     @State private var preview: TaskPreview?
+    @State private var previewStarted = false
     @State private var previewProblem: String?
     @State private var previewFor: StartWorkRequest?
     @State private var sharedCheckout = false
@@ -283,7 +284,8 @@ struct StartWorkView: View {
         sharedCheckout = false
         guard let request = previewRequest else { return }
         do {
-            try await Task.sleep(for: .milliseconds(350))
+            if previewStarted { try await Task.sleep(for: .milliseconds(150)) }
+            previewStarted = true
             let info = try await model.taskPreview(request)
             guard !Task.isCancelled, request == previewRequest else { return }
             if restoreSourcePreference {

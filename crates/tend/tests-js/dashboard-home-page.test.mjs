@@ -1098,7 +1098,7 @@ test("the task form confirms a busy checkout and retries a saved task with its o
   get("start-project").value = "/w/project";
   get("start-body").value = "Check the greeting";
   get("start-body").fire("input");
-  await new Promise((resolve) => setTimeout(resolve, 400));
+  await settle();
   assert.equal(get("start-share-checkout").hidden, false);
   assert.equal(get("start-submit").disabled, true);
   assert.match(get("start-placement").textContent, /main/);

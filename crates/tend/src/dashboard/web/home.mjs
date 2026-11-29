@@ -2869,6 +2869,7 @@ function wireStartWork() {
   let retry;
   let previewTimer;
   let previewRevision = 0;
+  let previewStarted = false;
   let checkoutInfo;
   let restorePreference;
   let choiceKey;
@@ -2923,7 +2924,7 @@ function wireStartWork() {
     }));
   }
 
-  function preview() {
+  function preview(debounce = false) {
     const ticket = ++previewRevision;
     clearTimeout(previewTimer);
     checkoutInfo = null;
@@ -2931,7 +2932,7 @@ function wireStartWork() {
     update();
     if (!project.value || !agent.value || !prompt.value.trim() || team.checked) return;
     placement.textContent = "";
-    previewTimer = setTimeout(async () => {
+    const load = async () => {
       try {
         const info = await write("/api/work-control/task-preview", {
           project: project.value, agent: agent.value, request: prompt.value.trim(), worktree: checkout.value === "worktree",
@@ -2956,7 +2957,12 @@ function wireStartWork() {
         if (error.auth) return lostAccess(error);
         placement.textContent = error.message;
       }
-    }, 350);
+    };
+    // Start checking as soon as there's a prompt. Buffer subsequent
+    // keystrokes so a pause while typing does not hold up the first check.
+    if (debounce && previewStarted) previewTimer = setTimeout(load, 150);
+    else void load();
+    previewStarted = true;
   }
 
   $("start-work").addEventListener("click", async () => {
@@ -2966,6 +2972,7 @@ function wireStartWork() {
     $("start-open-task").hidden = true;
     options = null;
     checkoutInfo = null;
+    previewStarted = false;
     restorePreference = true;
     shared.checked = false;
     team.checked = false;
@@ -3023,7 +3030,7 @@ function wireStartWork() {
         checkout.value = readPreference(storageKey());
       }
       if (element === checkout) restorePreference = false;
-      preview();
+      preview(element === prompt);
     });
   }
   $("start-form").addEventListener("submit", async (event) => {
