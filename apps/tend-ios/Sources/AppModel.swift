@@ -273,6 +273,11 @@ final class AppModel {
     private(set) var history: [HostHistory] = []
     private(set) var loaded = false
     private(set) var historyLoaded = false
+    /// The last board and history reads both succeeded: a kept board or
+    /// history from before a failed read is not a current reading
+    /// (Home's first-run card needs one).
+    private(set) var boardIsCurrent = false
+    private(set) var historyIsCurrent = false
     private(set) var refreshing = false
     /// Why the last read failed; the last good queue stays on screen.
     private(set) var problem: String?
@@ -876,14 +881,17 @@ final class AppModel {
             if held != heldMarks { heldMarks = held }
             if board != read { board = read }
             loaded = true
+            boardIsCurrent = true
             problem = nil
         } catch DashboardError.notAllowed {
             guard session == mine else { return }
+            boardIsCurrent = false
             narrow()
         } catch is CancellationError {
             return
         } catch {
             guard session == mine else { return }
+            boardIsCurrent = false
             problem = handle(error, session: mine)
         }
     }
@@ -1016,10 +1024,12 @@ final class AppModel {
             guard session == mine else { return }
             history = read
             historyLoaded = true
+            historyIsCurrent = true
         } catch is CancellationError {
             return
         } catch {
             guard session == mine else { return }
+            historyIsCurrent = false
             problem = handle(error, session: mine)
         }
     }
