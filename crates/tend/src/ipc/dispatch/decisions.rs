@@ -99,9 +99,7 @@ pub(super) async fn handle(
     // caller is checked, a Fleet relay's too (its `via_fleet` is only an
     // audit claim): a relay or this tendd's own Fleet runtime is not an
     // agent, an agent's pane or a process under one is.
-    if matches!(body, RequestBody::DecisionSeen { .. })
-        && Box::pin(refuse_agent_caller(ctx, conn)).await.is_some()
-    {
+    if matches!(body, RequestBody::DecisionSeen { .. }) && seen_refused(ctx, conn).await {
         turn.kind = "decision_seen";
         return Ok(Flow::Respond(Response::err(
             "only the person marks an FYI seen: run this from your own terminal, \
@@ -165,7 +163,8 @@ pub(super) async fn handle(
         body @ (RequestBody::ReviewGet { .. }
         | RequestBody::ReviewList { .. }
         | RequestBody::ReviewSummary
-        | RequestBody::ReviewDispose { .. }) => {
+        | RequestBody::ReviewDispose { .. }
+        | RequestBody::ReviewDisposeSubmitted { .. }) => {
             // One boxed arm keeps this dispatch frame from growing.
             let (name, response) = Box::pin(review_response(reviews, body)).await;
             *kind = name;
@@ -313,6 +312,13 @@ async fn on_host(ctx: &ServerCtx, conn: &mut Conn, turn: &mut Turn, body: Reques
         &response,
     ));
     response
+}
+
+/// Seen is the person's: refused when an agent asks.
+async fn seen_refused(ctx: &ServerCtx, conn: &mut Conn) -> bool {
+    Box::pin(refuse_agent_caller(ctx, conn, "seen"))
+        .await
+        .is_some()
 }
 
 /// Why this caller may not decide for the person over Fleet, if it may not.

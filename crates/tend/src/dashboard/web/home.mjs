@@ -69,6 +69,12 @@ const state = {
   // submission key, reused for every retry of that same body
   // (`decision_submission_v1`, docs in decision_submit.rs).
   submissions: new Map(),
+  /// A result's changes by `host\nreview id` (GET …/evidence): {loading},
+  /// {data}, or {error}; `open` shows the files and the patch.
+  evidence: new Map(),
+  /// Bumped whenever access may have changed: an evidence read started
+  /// before never lands after.
+  accessEpoch: 0,
   revealed: null,
   timer: null,
   board: null,
@@ -363,12 +369,14 @@ function draftKey(key, mode, option) {
   return `${key}#${mode}${option ? `#${option}` : ""}`;
 }
 
-function openComposer(unit, mode, prefill = null, option = null) {
+function openComposer(unit, mode, prefill = null, option = null, surface = "board") {
   const key = cardKey(unit);
-  state.composer = { key, mode, option };
+  // One composer, on the copy of the card it was opened from: a task's
+  // page shows its decisions again beside the board.
+  state.composer = { key, mode, option, surface };
   if (prefill != null) state.drafts.set(draftKey(key, mode, option), prefill);
   render();
-  const area = document.querySelector?.(`textarea[data-key="${CSS.escape(key)}"]`);
+  const area = document.querySelector?.(`textarea[data-key="${CSS.escape(key)}"][data-surface="${surface}"]`);
   area?.focus?.();
 }
 
@@ -379,6 +387,7 @@ function composer(unit) {
   const area = el("textarea", "field");
   area.rows = 2;
   area.dataset.key = key;
+  area.dataset.surface = state.composer.surface || "board";
   area.maxLength = unit.decision === "question" ? 16384 : 1024;
   const sharedApproval = unit.action === "approval" && !unit.remote;
   area.placeholder = mode === "decline" ? S.reasonOptional : mode === "approve" ? S.noteOptional : unit.decision === "question" ? S.yourAnswer : S.noteOptional;
@@ -531,8 +540,9 @@ function account(unit) {
 }
 
 /// Options, then Answer… / Other… or Accept / Return…, or the composer.
-function answering(unit) {
+function answering(unit, surface = "board") {
   const key = cardKey(unit);
+  const open = (...args) => openComposer(...args, surface);
   const nodes = [];
   if (unit.remote && unit.action === "approval") {
     const dashboard = unit.approvalDashboard;
@@ -577,30 +587,30 @@ function answering(unit) {
       if (!sharedApproval) {
         row.type = "button";
         row.title = S.optionHelp;
-        row.addEventListener("click", () => (unit.decision === "question" ? openComposer(unit, "answer", option) : openComposer(unit, "accept", null, option)));
+        row.addEventListener("click", () => (unit.decision === "question" ? open(unit, "answer", option, null) : open(unit, "accept", null, option)));
       }
       list.append(row);
     });
     nodes.push(list);
   }
-  if (state.composer?.key === key) {
+  if (state.composer?.key === key && (state.composer.surface || "board") === surface) {
     nodes.push(composer(unit));
   } else if (unit.decision === "question") {
     const row = el("div", "row");
     row.append(
       sharedApproval
-        ? button(`${S.approve}…`, () => openComposer(unit, "approve"), "btn")
+        ? button(`${S.approve}…`, () => open(unit, "approve", null, null), "btn")
         : unit.options.length
-        ? button(S.other, () => openComposer(unit, "answer"), "btn ghost")
-        : button(S.answer, () => openComposer(unit, "answer"), "btn"),
-      button(`${S.decline}…`, () => openComposer(unit, "decline"), "btn ghost"),
+        ? button(S.other, () => open(unit, "answer", null, null), "btn ghost")
+        : button(S.answer, () => open(unit, "answer", null, null), "btn"),
+      button(`${S.decline}…`, () => open(unit, "decline", null, null), "btn ghost"),
     );
     nodes.push(row);
   } else {
     const row = el("div", "row");
     row.append(
       button(S.accept, () => decide(unit, `/api/decisions/reviews/${encodeURIComponent(unit.id)}`, { disposition: "accepted" }, S.accepted), "btn"),
-      button(S.returnEllipsis, () => openComposer(unit, "return"), "btn ghost"),
+      button(S.returnEllipsis, () => open(unit, "return", null, null), "btn ghost"),
     );
     nodes.push(row);
   }
@@ -618,7 +628,7 @@ function decisionMenu(unit) {
 /// A question or a result to review. `emphasis`: the status-emphasis card
 /// (FleetDecisionCard.emphasisBody); otherwise the plain card the details
 /// panel shows.
-function decisionCard(unit, emphasis = state.layout === "emphasis") {
+function decisionCard(unit, emphasis = state.layout === "emphasis", surface = "board") {
   const key = cardKey(unit);
   const busy = state.busy.has(key);
   const card = el("article", `card decision${emphasis ? " emphasis needsYou" : ""}${busy ? " busy" : ""}`);
@@ -634,7 +644,7 @@ function decisionCard(unit, emphasis = state.layout === "emphasis") {
     card.append(head, el("div", "e-title", tx(unit.title)));
     const inset = el("div", "inset");
     if (unit.checks) inset.append(checksBox(unit.checks));
-    inset.append(...account(unit), ...answering(unit));
+    inset.append(...account(unit), ...answering(unit, surface));
     card.append(inset);
     const result = resultLine(key);
     if (result) card.append(result);
@@ -655,7 +665,7 @@ function decisionCard(unit, emphasis = state.layout === "emphasis") {
   if (menu) head.append(menu);
   card.append(head);
   if (unit.checks) card.append(checksBox(unit.checks));
-  card.append(el("div", "d-title", tx(unit.title)), ...account(unit), ...answering(unit));
+  card.append(el("div", "d-title", tx(unit.title)), ...account(unit), ...answering(unit, surface));
   const result = resultLine(key);
   if (result) card.append(result);
   return card;
@@ -1816,7 +1826,184 @@ async function steerWork(identity, text, key) {
   }
 }
 
+// ---- A result's changes (APPROACHABLE P3) ------------------------------
+
+/// The decisions that belong to a task (the Mac's TaskResult.decisions): one
+/// naming a Work belongs to that Work only, on one of its hosts (this host
+/// for a Work with no agents left), in its workspace when it names one and
+/// otherwise only when one of its agents asked; one naming none belongs to
+/// the task whose agent asked it.
+export function taskDecisions(unit, decisions) {
+  const people = [...(unit.agents || []), ...(unit.helpers || [])];
+  const sessions = new Set(people.filter((a) => a.session).map((a) => `${a.host}\n${a.session}`));
+  const hosts = new Set(unit.hosts?.length ? unit.hosts : people.map((a) => a.host).filter(Boolean));
+  const source = unit.source?.kind === "work" ? unit.source : null;
+  return decisions.filter((d) => {
+    if (d.type !== "decision" || d.unanswerable) return false;
+    const mine = Boolean(d.askerSession) && sessions.has(`${d.host}\n${d.askerSession}`);
+    if (!d.work?.work) return mine;
+    if (!source || String(source.work) !== d.work.work) return false;
+    if (!(hosts.size ? hosts.has(d.host) : !d.remote)) return false;
+    return d.work.workspace ? d.work.workspace === String(source.workspace || "") : mine;
+  });
+}
+
+/// Every decision, whatever Home's host and project filters hide: a task
+/// on screen keeps its own. Built once per read.
+let unfiltered = { key: null, decisions: [] };
+function allDecisions() {
+  const key = state.data.server || state.data.decisions;
+  if (unfiltered.key !== key || unfiltered.generation !== state.generation) {
+    const found = [];
+    findWhere(currentBoard({ filtered: false }), (unit) => {
+      if (unit.type === "decision") found.push(unit);
+      return false;
+    });
+    unfiltered = { key, generation: state.generation, decisions: found };
+  }
+  return unfiltered.decisions;
+}
+
+/// Reasons a second read can fix.
+const TRANSIENT = new Set(["busy", "timed_out", "host_unreachable"]);
+
+function evidenceKey(unit) {
+  return `${unit.host}\n${unit.id}`;
+}
+
+/// Another host's diff is read only while this page may control it.
+function evidenceAllowed(unit) {
+  return !unit.remote || unit.control !== false;
+}
+
+/// The boxes on screen showing a review's changes, refilled in place when
+/// its read lands: never a whole render under a composer being typed in.
+const evidenceBoxes = new Map();
+
+function refillEvidence(key) {
+  for (const [box, unit] of evidenceBoxes.get(key) || []) fillChanges(box, unit);
+}
+
+async function loadEvidence(unit) {
+  const key = evidenceKey(unit);
+  const entry = state.evidence.get(key);
+  if (entry?.loading || entry?.data) return;
+  const epoch = state.accessEpoch;
+  const token = {};
+  state.evidence.set(key, { loading: true, token, open: entry?.open || false });
+  refillEvidence(key);
+  const host = unit.remote ? `?host=${encodeURIComponent(unit.host)}` : "";
+  let next;
+  try {
+    const data = await read(`/api/decisions/reviews/${encodeURIComponent(unit.id)}/evidence${host}`);
+    next = { data };
+  } catch (error) {
+    // A superseded read is nobody's answer, a refusal included.
+    if (epoch !== state.accessEpoch || state.evidence.get(key)?.token !== token) return;
+    if (error.auth && error.status === 401) return lostAccess(error);
+    next = { error: error.message };
+  }
+  // Access changed, the read was replaced or the host left control while
+  // it was read: what came back is not shown.
+  if (epoch !== state.accessEpoch || state.evidence.get(key)?.token !== token) return;
+  const current = allDecisions().find((d) => evidenceKey(d) === key);
+  if (!current || !evidenceAllowed(current)) {
+    state.evidence.delete(key);
+    return refillEvidence(key);
+  }
+  state.evidence.set(key, { ...next, open: state.evidence.get(key)?.open || false });
+  refillEvidence(key);
+}
+
+/// Keep only the diffs of reviews still listed and still readable here:
+/// another host that left control mode takes its diffs with it, shown or not.
+function pruneEvidence() {
+  if (!state.evidence.size) return;
+  const keep = new Set(allDecisions().filter(evidenceAllowed).map(evidenceKey));
+  for (const key of [...state.evidence.keys()]) {
+    if (keep.has(key)) continue;
+    state.evidence.delete(key);
+    refillEvidence(key);
+  }
+}
+
+function retryEvidence(unit) {
+  state.evidence.delete(evidenceKey(unit));
+  loadEvidence(unit);
+}
+
+/// What a reported result changed, from the host that holds it: a summary
+/// line with where it was read, then on request the files and the patch.
+/// Paths and the patch are text, never markup.
+export function resultChanges(unit) {
+  const box = el("div", "result-changes");
+  const key = evidenceKey(unit);
+  if (!evidenceBoxes.has(key)) evidenceBoxes.set(key, new Map());
+  evidenceBoxes.get(key).set(box, unit);
+  fillChanges(box, unit);
+  if (!state.evidence.has(key) && evidenceAllowed(unit)) queueMicrotask(() => loadEvidence(unit));
+  return box;
+}
+
+function fillChanges(box, unit) {
+  const key = evidenceKey(unit);
+  if (!evidenceAllowed(unit)) {
+    state.evidence.delete(key);
+    box.replaceChildren(el("div", "sub", S.changesObserveOnly));
+    return;
+  }
+  const entry = state.evidence.get(key);
+  const retry = () => button(S.tryAgain, () => retryEvidence(unit), "btn small ghost");
+  if (!entry || entry.loading) {
+    box.replaceChildren(el("div", "sub", S.readingChanges));
+    return;
+  }
+  if (entry.error) {
+    const row = el("div", "row");
+    row.append(el("span", "sub", S.changesFailed(entry.error)), retry());
+    box.replaceChildren(row);
+    return;
+  }
+  const data = entry.data || {};
+  if (data.status !== "available") {
+    const row = el("div", "row");
+    row.append(el("span", "sub", String(data.message || data.reason || "")));
+    if (TRANSIENT.has(data.reason)) row.append(retry());
+    box.replaceChildren(row);
+    return;
+  }
+  const nodes = [];
+  const summary = data.summary || {};
+  const line = el("div", "row");
+  line.append(icon("diff"), el("span", "summary", S.changesSummary(summary.files || 0, summary.added || 0, summary.deleted || 0)));
+  if (summary.binary) line.append(el("span", "sub", S.changesBinary(summary.binary)));
+  line.append(button(entry.open ? S.hideChanges : S.viewChanges, () => {
+    entry.open = !entry.open;
+    refillEvidence(key);
+  }, "btn small"));
+  nodes.push(line, el("div", "sub", S.changesSource(String(data.host || unit.host), String(data.revision || "").slice(0, 12))));
+  if (data.private_paths_omitted) nodes.push(el("div", "sub", S.changesPrivateOmitted(data.private_paths_omitted)));
+  if (entry.open) {
+    const files = el("ul", "change-files");
+    for (const file of data.files || []) {
+      const row = el("li");
+      const name = file.old_path ? `${file.old_path} → ${file.path}` : String(file.path || "");
+      row.append(el("span", "st", String(file.status || "")), el("span", "path", name));
+      const counts = el("span", "counts");
+      if (file.added != null || file.deleted != null) counts.textContent = `+${file.added ?? 0} −${file.deleted ?? 0}`;
+      row.append(counts);
+      files.append(row);
+    }
+    nodes.push(files);
+    if (data.files_omitted) nodes.push(el("div", "sub", S.changesFilesOmitted(data.files_omitted)));
+    nodes.push(el("pre", "patch", String(data.diff || "")));
+    if (data.truncated) nodes.push(el("div", "sub", S.changesTruncated));
+  }
+  box.replaceChildren(...nodes);
+}
+
 function renderInspector() {
+  evidenceBoxes.clear();
   const box = $("inspector");
   const unit = findSelected(state.selected);
   if (!unit) {
@@ -1868,6 +2055,19 @@ function renderInspector() {
   body.append(now);
   const steer = steerComposer(unit);
   if (steer) body.append(steer);
+
+  // The task's own questions and reported results, each with what it
+  // changed: the result next to the conversation.
+  const mine = taskDecisions(unit, allDecisions());
+  if (mine.length) {
+    const result = el("section");
+    result.append(el("div", "section-label", S.result));
+    for (const decision of mine) {
+      result.append(decisionCard(decision, false, "task"));
+      if (decision.decision === "review") result.append(resultChanges(decision));
+    }
+    body.append(result);
+  }
 
   const stages = el("section");
   stages.append(el("div", "section-label", S.stages));
@@ -1931,6 +2131,7 @@ function renderDecisionDetail(box, unit) {
   head.append(close);
   const body = el("div", "ins-body divided");
   body.append(decisionCard(unit, false));
+  if (unit.decision === "review") body.append(resultChanges(unit));
   box.replaceChildren(head, body);
 }
 
@@ -2541,6 +2742,10 @@ function lostAccess(error) {
 /// bring it back (`state.lost` until a poll says otherwise).
 function dropPrivate() {
   state.generation += 1;
+  state.accessEpoch += 1;
+  state.evidence.clear();
+  evidenceBoxes.clear();
+  unfiltered = { key: null, generation: null, decisions: [] };
   state.lost = true;
   state.drafts.clear();
   state.replyDrafts.clear();
@@ -2691,6 +2896,9 @@ async function poll() {
   narrowed ||= Boolean(state.data.access && (!accessNow || (state.data.access.write_authorized !== false && accessNow.write_authorized === false)));
   state.data.access = accessNow;
   $("status").textContent = state.connection === "failed" ? S.disconnected : "";
+  // Before anything waits on a composer: a diff this page may no longer
+  // read leaves now.
+  pruneEvidence();
   // While someone types, the board waits, unless what this credential may
   // see or do just narrowed: then what it no longer may goes at once.
   if (composing() && !narrowed) {
