@@ -261,6 +261,8 @@ function decisionUnit(item, host, index) {
       project: repoOf(found?.agent?.cwd) || (target.kind === "work" ? String(target.workspace || "") : ""),
       askerSession: target.session_id || null,
       work: target.work ? { workspace: target.workspace || null, work: String(target.work) } : null,
+      // Another host's diff is read only under control mode.
+      control,
       ...decisionFields(item.decision, item.verification),
     };
   }

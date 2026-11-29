@@ -873,7 +873,7 @@ test("a task's page shows its result with what it changed, read from the host th
   evidenceBody = {
     review_id: "rv_task", host: "mba", status: "available",
     base_revision: "a".repeat(40), revision: "b".repeat(40),
-    summary: { files: 2, added: 7, deleted: 1, binary: 0 },
+    summary: { files: 5, added: 9, deleted: 1, binary: 0 },
     files: [{ path: "src/login.rs", status: "M", added: 5, deleted: 1 }, { path: "<b>evil</b>.md", status: "A", added: 2, deleted: 0 }],
     files_omitted: 3, private_paths_omitted: 1, diff: "diff --git a/src/login.rs b/src/login.rs\n+<script>x</script>", truncated: true,
   };
@@ -888,7 +888,7 @@ test("a task's page shows its result with what it changed, read from the host th
   assert.doesNotMatch(inspector().text, /another workspace/, "same id, other workspace");
   assert.doesNotMatch(inspector().text, /someone else/);
   assert.deepEqual(evidenceReads, ["/api/decisions/reviews/rv_task/evidence"]);
-  assert.match(inspector().text, /2 files · \+7 −1/);
+  assert.match(inspector().text, /5 files · \+9 −1/, "the totals count every file, listed or not");
   assert.match(inspector().text, /On mba at bbbbbbbbbbbb/);
   assert.match(inspector().text, /1 path changed before the task started/);
   assert.doesNotMatch(inspector().text, /src\/login\.rs/, "files wait for View changes");
@@ -899,6 +899,43 @@ test("a task's page shows its result with what it changed, read from the host th
   const patch = find(inspector(), (n) => n.tag === "pre");
   assert.equal(patch.textContent, evidenceBody.diff, "the patch is text, never markup");
   assert.equal(patch.children.length, 0);
+  const hostile = find(inspector(), (n) => n.className === "path" && n.textContent.includes("evil"));
+  assert.equal(hostile.textContent, "<b>evil</b>.md", "a path is text, never markup");
+  assert.equal(hostile.children.length, 0);
+  // Read once: drawing the page again reads nothing more.
+  await home.refresh();
+  await settle();
+  assert.deepEqual(evidenceReads, ["/api/decisions/reviews/rv_task/evidence"]);
+
+  // A project filter that hides the review keeps it on its task's page.
+  document.getElementById("filter-project").fire("change", { target: { value: "tend" } });
+  assert.doesNotMatch(lanes().text, /login fixed/, "the filter hides the review card on the board");
+  assert.match(inspector().text, /login fixed/, "the task's own result, whatever the filter hides");
+  document.getElementById("filter-project").fire("change", { target: { value: "" } });
+
+  // A lost sign-in forgets every diff; the next look reads again.
+  status.home = 401;
+  status.decisions = 401;
+  await home.refresh();
+  assert.equal(document.getElementById("inspector").hidden, true, "nothing private left");
+  status.home = 200;
+  status.decisions = 200;
+  await home.refresh();
+  find(lanes(), (n) => n.dataset?.id === "work:tend/TASK-FIX-1").click();
+  await settle();
+  assert.equal(evidenceReads.length, 2, "read again after access came back");
+
+  // A busy source host: its words, and a second read on request.
+  evidenceBody = { review_id: "rv_other_ws", host: "mba", status: "unavailable", reason: "busy", message: "The source host is already reading diffs. Try again." };
+  layoutButtons[1].click();
+  find(lanes(), (n) => n.dataset?.id === "rv_other_ws").click();
+  await settle();
+  assert.match(inspector().text, /already reading diffs/);
+  evidenceBody = { ...evidenceBody, status: "available", summary: { files: 1, added: 1, deleted: 0, binary: 0 }, files: [], diff: "", revision: "c".repeat(40) };
+  find(inspector(), (n) => n.tag === "button" && n.text.includes("Try again")).click();
+  await settle();
+  assert.match(inspector().text, /1 file · \+1 −0/);
+  layoutButtons[0].click();
 
   // Unavailable: the source host's own words, on the review's own panel.
   evidenceBody = { review_id: "rv_unrelated", host: "mba", status: "unavailable", reason: "no_checkout_record", message: "This review has no recorded task checkout." };

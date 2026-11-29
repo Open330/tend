@@ -65,6 +65,9 @@ const state = {
   /// A result's changes by `host\nreview id` (GET …/evidence): {loading},
   /// {data}, or {error}; `open` shows the files and the patch.
   evidence: new Map(),
+  /// Bumped whenever access may have changed: an evidence read started
+  /// before never lands after.
+  accessEpoch: 0,
   revealed: null,
   timer: null,
   board: null,
@@ -273,12 +276,14 @@ function draftKey(key, mode, option) {
   return `${key}#${mode}${option ? `#${option}` : ""}`;
 }
 
-function openComposer(unit, mode, prefill = null, option = null) {
+function openComposer(unit, mode, prefill = null, option = null, surface = "board") {
   const key = cardKey(unit);
-  state.composer = { key, mode, option };
+  // One composer, on the copy of the card it was opened from: a task's
+  // page shows its decisions again beside the board.
+  state.composer = { key, mode, option, surface };
   if (prefill != null) state.drafts.set(draftKey(key, mode, option), prefill);
   render();
-  const area = document.querySelector?.(`textarea[data-key="${CSS.escape(key)}"]`);
+  const area = document.querySelector?.(`textarea[data-key="${CSS.escape(key)}"][data-surface="${surface}"]`);
   area?.focus?.();
 }
 
@@ -289,6 +294,7 @@ function composer(unit) {
   const area = el("textarea", "field");
   area.rows = 2;
   area.dataset.key = key;
+  area.dataset.surface = state.composer.surface || "board";
   area.maxLength = unit.decision === "question" ? 16384 : 1024;
   const sharedApproval = unit.action === "approval" && !unit.remote;
   area.placeholder = mode === "decline" ? S.reasonOptional : mode === "approve" ? S.noteOptional : unit.decision === "question" ? S.yourAnswer : S.noteOptional;
@@ -434,8 +440,9 @@ function account(unit) {
 }
 
 /// Options, then Answer… / Other… or Accept / Return…, or the composer.
-function answering(unit) {
+function answering(unit, surface = "board") {
   const key = cardKey(unit);
+  const open = (...args) => openComposer(...args, surface);
   const nodes = [];
   if (unit.remote && unit.action === "approval") {
     const dashboard = unit.approvalDashboard;
@@ -470,30 +477,30 @@ function answering(unit) {
       if (!sharedApproval) {
         row.type = "button";
         row.title = S.optionHelp;
-        row.addEventListener("click", () => (unit.decision === "question" ? openComposer(unit, "answer", option) : openComposer(unit, "accept", null, option)));
+        row.addEventListener("click", () => (unit.decision === "question" ? open(unit, "answer", option, null) : open(unit, "accept", null, option)));
       }
       list.append(row);
     });
     nodes.push(list);
   }
-  if (state.composer?.key === key) {
+  if (state.composer?.key === key && (state.composer.surface || "board") === surface) {
     nodes.push(composer(unit));
   } else if (unit.decision === "question") {
     const row = el("div", "row");
     row.append(
       sharedApproval
-        ? button(`${S.approve}…`, () => openComposer(unit, "approve"), "btn")
+        ? button(`${S.approve}…`, () => open(unit, "approve", null, null), "btn")
         : unit.options.length
-        ? button(S.other, () => openComposer(unit, "answer"), "btn ghost")
-        : button(S.answer, () => openComposer(unit, "answer"), "btn"),
-      button(`${S.decline}…`, () => openComposer(unit, "decline"), "btn ghost"),
+        ? button(S.other, () => open(unit, "answer", null, null), "btn ghost")
+        : button(S.answer, () => open(unit, "answer", null, null), "btn"),
+      button(`${S.decline}…`, () => open(unit, "decline", null, null), "btn ghost"),
     );
     nodes.push(row);
   } else {
     const row = el("div", "row");
     row.append(
       button(S.accept, () => decide(unit, `/api/decisions/reviews/${encodeURIComponent(unit.id)}`, { disposition: "accepted" }, S.accepted), "btn"),
-      button(S.returnEllipsis, () => openComposer(unit, "return"), "btn ghost"),
+      button(S.returnEllipsis, () => open(unit, "return", null, null), "btn ghost"),
     );
     nodes.push(row);
   }
@@ -511,7 +518,7 @@ function decisionMenu(unit) {
 /// A question or a result to review. `emphasis`: the status-emphasis card
 /// (FleetDecisionCard.emphasisBody); otherwise the plain card the details
 /// panel shows.
-function decisionCard(unit, emphasis = state.layout === "emphasis") {
+function decisionCard(unit, emphasis = state.layout === "emphasis", surface = "board") {
   const key = cardKey(unit);
   const busy = state.busy.has(key);
   const card = el("article", `card decision${emphasis ? " emphasis needsYou" : ""}${busy ? " busy" : ""}`);
@@ -527,7 +534,7 @@ function decisionCard(unit, emphasis = state.layout === "emphasis") {
     card.append(head, el("div", "e-title", tx(unit.title)));
     const inset = el("div", "inset");
     if (unit.checks) inset.append(checksBox(unit.checks));
-    inset.append(...account(unit), ...answering(unit));
+    inset.append(...account(unit), ...answering(unit, surface));
     card.append(inset);
     const result = resultLine(key);
     if (result) card.append(result);
@@ -548,7 +555,7 @@ function decisionCard(unit, emphasis = state.layout === "emphasis") {
   if (menu) head.append(menu);
   card.append(head);
   if (unit.checks) card.append(checksBox(unit.checks));
-  card.append(el("div", "d-title", tx(unit.title)), ...account(unit), ...answering(unit));
+  card.append(el("div", "d-title", tx(unit.title)), ...account(unit), ...answering(unit, surface));
   const result = resultLine(key);
   if (result) card.append(result);
   return card;
@@ -1670,8 +1677,9 @@ async function steerWork(identity, text, key) {
 /// otherwise only when one of its agents asked; one naming none belongs to
 /// the task whose agent asked it.
 export function taskDecisions(unit, decisions) {
-  const sessions = new Set([...(unit.agents || []), ...(unit.helpers || [])].filter((a) => a.session).map((a) => `${a.host}\n${a.session}`));
-  const hosts = new Set(unit.hosts?.length ? unit.hosts : [...(unit.agents || [])].map((a) => a.host).filter(Boolean));
+  const people = [...(unit.agents || []), ...(unit.helpers || [])];
+  const sessions = new Set(people.filter((a) => a.session).map((a) => `${a.host}\n${a.session}`));
+  const hosts = new Set(unit.hosts?.length ? unit.hosts : people.map((a) => a.host).filter(Boolean));
   const source = unit.source?.kind === "work" ? unit.source : null;
   return decisions.filter((d) => {
     if (d.type !== "decision" || d.unanswerable) return false;
@@ -1683,33 +1691,68 @@ export function taskDecisions(unit, decisions) {
   });
 }
 
-function allDecisions(board) {
-  const found = [];
-  findWhere(board, (unit) => {
-    if (unit.type === "decision") found.push(unit);
-    return false;
-  });
-  return found;
+/// Every decision, whatever Home's host and project filters hide: a task
+/// on screen keeps its own. Built once per read.
+let unfiltered = { key: null, decisions: [] };
+function allDecisions() {
+  const key = state.data.server || state.data.decisions;
+  if (unfiltered.key !== key || unfiltered.generation !== state.generation) {
+    const found = [];
+    findWhere(currentBoard({ filtered: false }), (unit) => {
+      if (unit.type === "decision") found.push(unit);
+      return false;
+    });
+    unfiltered = { key, generation: state.generation, decisions: found };
+  }
+  return unfiltered.decisions;
 }
+
+/// Reasons a second read can fix.
+const TRANSIENT = new Set(["busy", "timed_out", "host_unreachable"]);
 
 function evidenceKey(unit) {
   return `${unit.host}\n${unit.id}`;
 }
 
+/// Another host's diff is read only while this page may control it.
+function evidenceAllowed(unit) {
+  return !unit.remote || unit.control !== false;
+}
+
+/// The boxes on screen showing a review's changes, refilled in place when
+/// its read lands: never a whole render under a composer being typed in.
+const evidenceBoxes = new Map();
+
+function refillEvidence(key) {
+  for (const [box, unit] of evidenceBoxes.get(key) || []) fillChanges(box, unit);
+}
+
 async function loadEvidence(unit) {
   const key = evidenceKey(unit);
   const entry = state.evidence.get(key);
-  if (entry && !entry.error) return;
+  if (entry?.loading || entry?.data) return;
+  const epoch = state.accessEpoch;
   state.evidence.set(key, { loading: true, open: entry?.open || false });
+  refillEvidence(key);
   const host = unit.remote ? `?host=${encodeURIComponent(unit.host)}` : "";
+  let next;
   try {
     const data = await read(`/api/decisions/reviews/${encodeURIComponent(unit.id)}/evidence${host}`);
-    state.evidence.set(key, { data, open: state.evidence.get(key)?.open || false });
+    next = { data };
   } catch (error) {
+    if (epoch !== state.accessEpoch) return;
     if (error.auth && error.status === 401) return lostAccess(error);
-    state.evidence.set(key, { error: error.message, open: false });
+    next = { error: error.message };
   }
-  render();
+  // Access changed while it was read: what came back is not shown.
+  if (epoch !== state.accessEpoch) return;
+  state.evidence.set(key, { ...next, open: state.evidence.get(key)?.open || false });
+  refillEvidence(key);
+}
+
+function retryEvidence(unit) {
+  state.evidence.delete(evidenceKey(unit));
+  loadEvidence(unit);
 }
 
 /// What a reported result changed, from the host that holds it: a summary
@@ -1717,55 +1760,73 @@ async function loadEvidence(unit) {
 /// Paths and the patch are text, never markup.
 export function resultChanges(unit) {
   const box = el("div", "result-changes");
-  const entry = state.evidence.get(evidenceKey(unit));
-  if (!entry) {
-    box.append(el("div", "sub", S.readingChanges));
-    queueMicrotask(() => loadEvidence(unit));
-    return box;
-  }
-  if (entry.loading) {
-    box.append(el("div", "sub", S.readingChanges));
-    return box;
-  }
-  if (entry.error) {
-    box.append(el("div", "sub", S.changesFailed(entry.error)));
-    return box;
-  }
-  const data = entry.data || {};
-  if (data.status !== "available") {
-    box.append(el("div", "sub", String(data.message || data.reason || "")));
-    return box;
-  }
-  const summary = data.summary || {};
-  const line = el("div", "row");
-  const text = el("span", "summary", S.changesSummary(summary.files || 0, summary.added || 0, summary.deleted || 0));
-  line.append(icon("diff"), text);
-  if (summary.binary) line.append(el("span", "sub", S.changesBinary(summary.binary)));
-  line.append(button(entry.open ? S.hideChanges : S.viewChanges, () => {
-    entry.open = !entry.open;
-    render();
-  }, "btn small"));
-  box.append(line, el("div", "sub", S.changesSource(String(data.host || unit.host), String(data.revision || "").slice(0, 12))));
-  if (data.private_paths_omitted) box.append(el("div", "sub", S.changesPrivateOmitted(data.private_paths_omitted)));
-  if (!entry.open) return box;
-  const files = el("ul", "change-files");
-  for (const file of data.files || []) {
-    const row = el("li");
-    const name = file.old_path ? `${file.old_path} → ${file.path}` : String(file.path || "");
-    row.append(el("span", `st st-${String(file.status || "M")}`, String(file.status || "")), el("span", "path", name));
-    const counts = el("span", "counts");
-    if (file.added != null || file.deleted != null) counts.textContent = `+${file.added ?? 0} −${file.deleted ?? 0}`;
-    row.append(counts);
-    files.append(row);
-  }
-  box.append(files);
-  if (data.files_omitted) box.append(el("div", "sub", S.changesFilesOmitted(data.files_omitted)));
-  box.append(el("pre", "patch", String(data.diff || "")));
-  if (data.truncated) box.append(el("div", "sub", S.changesTruncated));
+  const key = evidenceKey(unit);
+  if (!evidenceBoxes.has(key)) evidenceBoxes.set(key, new Map());
+  evidenceBoxes.get(key).set(box, unit);
+  fillChanges(box, unit);
+  if (!state.evidence.has(key) && evidenceAllowed(unit)) queueMicrotask(() => loadEvidence(unit));
   return box;
 }
 
+function fillChanges(box, unit) {
+  const key = evidenceKey(unit);
+  if (!evidenceAllowed(unit)) {
+    state.evidence.delete(key);
+    box.replaceChildren(el("div", "sub", S.changesObserveOnly));
+    return;
+  }
+  const entry = state.evidence.get(key);
+  const retry = () => button(S.tryAgain, () => retryEvidence(unit), "btn small ghost");
+  if (!entry || entry.loading) {
+    box.replaceChildren(el("div", "sub", S.readingChanges));
+    return;
+  }
+  if (entry.error) {
+    const row = el("div", "row");
+    row.append(el("span", "sub", S.changesFailed(entry.error)), retry());
+    box.replaceChildren(row);
+    return;
+  }
+  const data = entry.data || {};
+  if (data.status !== "available") {
+    const row = el("div", "row");
+    row.append(el("span", "sub", String(data.message || data.reason || "")));
+    if (TRANSIENT.has(data.reason)) row.append(retry());
+    box.replaceChildren(row);
+    return;
+  }
+  const nodes = [];
+  const summary = data.summary || {};
+  const line = el("div", "row");
+  line.append(icon("diff"), el("span", "summary", S.changesSummary(summary.files || 0, summary.added || 0, summary.deleted || 0)));
+  if (summary.binary) line.append(el("span", "sub", S.changesBinary(summary.binary)));
+  line.append(button(entry.open ? S.hideChanges : S.viewChanges, () => {
+    entry.open = !entry.open;
+    refillEvidence(key);
+  }, "btn small"));
+  nodes.push(line, el("div", "sub", S.changesSource(String(data.host || unit.host), String(data.revision || "").slice(0, 12))));
+  if (data.private_paths_omitted) nodes.push(el("div", "sub", S.changesPrivateOmitted(data.private_paths_omitted)));
+  if (entry.open) {
+    const files = el("ul", "change-files");
+    for (const file of data.files || []) {
+      const row = el("li");
+      const name = file.old_path ? `${file.old_path} → ${file.path}` : String(file.path || "");
+      row.append(el("span", "st", String(file.status || "")), el("span", "path", name));
+      const counts = el("span", "counts");
+      if (file.added != null || file.deleted != null) counts.textContent = `+${file.added ?? 0} −${file.deleted ?? 0}`;
+      row.append(counts);
+      files.append(row);
+    }
+    nodes.push(files);
+    if (data.files_omitted) nodes.push(el("div", "sub", S.changesFilesOmitted(data.files_omitted)));
+    nodes.push(el("pre", "patch", String(data.diff || "")));
+    if (data.truncated) nodes.push(el("div", "sub", S.changesTruncated));
+  }
+  box.replaceChildren(...nodes);
+}
+
 function renderInspector() {
+  evidenceBoxes.clear();
   const box = $("inspector");
   const unit = findSelected(state.selected);
   if (!unit) {
@@ -1820,12 +1881,12 @@ function renderInspector() {
 
   // The task's own questions and reported results, each with what it
   // changed: the result next to the conversation.
-  const mine = taskDecisions(unit, allDecisions(state.board));
+  const mine = taskDecisions(unit, allDecisions());
   if (mine.length) {
     const result = el("section");
     result.append(el("div", "section-label", S.result));
     for (const decision of mine) {
-      result.append(decisionCard(decision, false));
+      result.append(decisionCard(decision, false, "task"));
       if (decision.decision === "review") result.append(resultChanges(decision));
     }
     body.append(result);
@@ -2504,6 +2565,8 @@ function lostAccess(error) {
 /// bring it back (`state.lost` until a poll says otherwise).
 function dropPrivate() {
   state.generation += 1;
+  state.accessEpoch += 1;
+  state.evidence.clear();
   state.lost = true;
   state.drafts.clear();
   state.replyDrafts.clear();
