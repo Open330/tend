@@ -186,6 +186,37 @@ private func question(
             == .unavailable(.error("Couldn't compare this checkout with the task's start")))
     }
 
+    @Test func aFileTrackedAtStartThenRemovedFromTheIndexAndIgnoredCountsAsDeleted() async throws {
+        guard let git = GitRunner.shared else { return }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("tend-task-inverse-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let identity = ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
+        func run(_ args: [String]) async -> String {
+            let output = await git.run(args, in: root.path, limit: 64 * 1024, timeout: 10)
+            #expect(output.status == 0, "git \(args.joined(separator: " ")): \(output.failureReason)")
+            return output.stdoutText.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        _ = await run(["init", "-q", "-b", "main"])
+        try "keep\n".write(to: root.appendingPathComponent("secret.env"), atomically: true, encoding: .utf8)
+        _ = await run(["add", "secret.env"])
+        _ = await run(identity + ["commit", "-q", "-m", "start"])
+        // The start snapshot, staged as tend stages it: the real index, then add -A.
+        let start = await run(["rev-parse", "HEAD"])
+        // Since then: untracked from the index, ignored, still on disk.
+        _ = await run(["rm", "-q", "--cached", "secret.env"])
+        try "secret.env\n".write(to: root.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
+        let source = ChangesSource(hostAlias: "mac", isLocal: true, path: root.path)
+        guard case .loaded(let summary) = await TaskChangesSummaryModel.read(source, start: TaskStart(snapshot: start, branch: "main")) else {
+            Issue.record("no summary")
+            return
+        }
+        // .gitignore added, secret.env gone from the tree: as tend would
+        // snapshot it now.
+        #expect(summary.files == 2)
+        #expect(summary.deleted == 1)
+    }
+
     @Test func aGoneFolderSaysSo() async {
         let source = ChangesSource(hostAlias: "mac", isLocal: true, path: "/nonexistent/tend-\(UUID().uuidString)")
         let start = TaskStart(snapshot: String(repeating: "a", count: 40), branch: nil)

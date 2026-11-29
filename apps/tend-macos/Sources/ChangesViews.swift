@@ -168,27 +168,39 @@ struct ChangesWorkspaceView: View {
     @State private var sentNotice = false
     @Environment(\.colorScheme) private var colorScheme
 
-    init(pane: TendWatchPane, model: AppModel) {
+    /// Where the task started, for a task's Changes: its checkout is read,
+    /// and "Since start" is offered first.
+    let taskStart: TaskStart?
+
+    init(pane: TendWatchPane, model: AppModel, taskStart: TaskStart? = nil) {
         target = .pane(pane)
         agentState = pane.agent?.state
         self.model = model
-        _changes = StateObject(wrappedValue: ChangesModel(source: ChangesSource(pane: pane)))
+        self.taskStart = taskStart
+        _changes = StateObject(wrappedValue: ChangesModel(source: Self.source(ChangesSource(pane: pane), taskStart), taskStart: taskStart))
     }
 
-    init(work: TendWorkGroup, model: AppModel) {
+    init(work: TendWorkGroup, model: AppModel, taskStart: TaskStart? = nil) {
         target = .work(work)
         // Any participant working counts as the Work working, so the list
         // refreshes once they have all settled.
         agentState = work.participants.contains { TendAttention.activeStates.contains($0.agent.state) }
             ? "working" : "idle"
         self.model = model
-        _changes = StateObject(wrappedValue: ChangesModel(source: ChangesSource(work: work)))
+        self.taskStart = taskStart
+        _changes = StateObject(wrappedValue: ChangesModel(source: Self.source(ChangesSource(work: work), taskStart), taskStart: taskStart))
+    }
+
+    /// A recorded start names the checkout; an agent's directory can wander.
+    private static func source(_ live: ChangesSource, _ start: TaskStart?) -> ChangesSource {
+        guard let path = start?.path else { return live }
+        return ChangesSource(hostAlias: live.hostAlias, isLocal: live.isLocal, path: path)
     }
 
     private var source: ChangesSource {
         switch target {
-        case .pane(let pane): ChangesSource(pane: pane)
-        case .work(let work): ChangesSource(work: work)
+        case .pane(let pane): Self.source(ChangesSource(pane: pane), taskStart)
+        case .work(let work): Self.source(ChangesSource(work: work), taskStart)
         }
     }
 
@@ -246,9 +258,10 @@ struct ChangesWorkspaceView: View {
             if changes.failure == nil {
                 TendSegmented(
                     selection: Binding(get: { changes.compare }, set: { changes.setCompare($0) }),
-                    options: [ChangesCompare.uncommitted, .branch]
+                    options: changes.taskStart == nil ? [ChangesCompare.uncommitted, .branch] : [.taskStart, .uncommitted, .branch]
                 ) { compare in
                     switch compare {
+                    case .taskStart: Text("Since Start")
                     case .uncommitted: Text("Uncommitted")
                     case .branch, .revision: Text("Branch")
                     }
@@ -275,11 +288,13 @@ struct ChangesWorkspaceView: View {
     }
 
     private var compareHelp: String {
-        if let base = changes.branchBase {
-            String(localized: "Uncommitted: HEAD against the index and working tree. Branch: everything since \(base.ref) (\(base.shortSHA)).")
-        } else {
-            String(localized: "Branch comparison needs an upstream, origin/HEAD, main, or master to compare with.")
+        if changes.taskStart != nil, changes.compare == .taskStart {
+            return String(localized: "Since Start: this checkout now, tracked and untracked, against the tree the task started from.")
         }
+        if let base = changes.branchBase {
+            return String(localized: "Uncommitted: HEAD against the index and working tree. Branch: everything since \(base.ref) (\(base.shortSHA)).")
+        }
+        return String(localized: "Branch comparison needs an upstream, origin/HEAD, main, or master to compare with.")
     }
 
     @ViewBuilder
@@ -373,10 +388,13 @@ struct ChangesWorkspaceView: View {
 
     private func cleanView(_ snapshot: GitChangesSnapshot) -> some View {
         ChangesEmptyState(
-            title: snapshot.compare == .uncommitted ? "No uncommitted changes" : "No changes on this branch",
+            title: snapshot.compare == .uncommitted ? "No uncommitted changes"
+                : snapshot.compare == .taskStart ? "No changes since the task started" : "No changes on this branch",
             systemImage: "checkmark.seal",
             message: snapshot.compare == .uncommitted
                 ? Text("The working tree matches HEAD.")
+                : snapshot.compare == .taskStart
+                ? Text("This checkout matches the tree the task started from.")
                 : Text("Nothing differs from \(snapshot.base?.ref ?? "the branch base").")
         ) {
             if snapshot.compare == .uncommitted, changes.branchBase != nil {
@@ -1512,7 +1530,7 @@ private struct ReviewSendSheet: View {
             draft: draft,
             repositoryName: snapshot.repositoryName,
             branch: snapshot.branch.displayName,
-            base: snapshot.compare == .branch ? snapshot.base : nil
+            base: snapshot.compare == .branch || snapshot.compare == .taskStart ? snapshot.base : nil
         )
     }
 

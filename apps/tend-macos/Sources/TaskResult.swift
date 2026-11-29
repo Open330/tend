@@ -216,87 +216,81 @@ final class TaskChangesSummaryModel: ObservableObject {
         ))
     }
 
-    /// The whole tree now against the start snapshot: every file the index
-    /// tracks plus the untracked ones not ignored, staged into a scratch
-    /// index and a scratch object store, so neither what the person staged
-    /// nor the repository's objects change. Clean filters run as they do
-    /// for `git status`. A submodule counts as its recorded commit, not its
-    /// working tree. Nil when the snapshot is not a commit here, git fails,
-    /// or the answer was cut.
+    /// The whole tree now against the start snapshot, staged as tend
+    /// staged it at start (`TaskTreeSession`). Nil when the snapshot is not
+    /// a commit here, git fails, or the answer was cut.
     nonisolated static func snapshotCounts(since snapshot: String, root: String, git: GitRunner) async -> [LineCounts]? {
-        guard TendRevisionSpec.isCommitSHA(snapshot) else { return nil }
-        let verify = await git.run(["rev-parse", "--verify", "--quiet", "--end-of-options", snapshot + "^{commit}"], in: root, limit: 4096, timeout: 10)
-        guard verify.status == 0 else { return nil }
-        let objectsPath = await git.run(["rev-parse", "--path-format=absolute", "--git-path", "objects"], in: root, limit: 4096, timeout: 5)
-        let objects = objectsPath.stdoutText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard objectsPath.status == 0, objects.hasPrefix("/") else { return nil }
-        let tracked = await git.run(["ls-files", "-z"], in: root, limit: ChangesLoader.statusLimit, timeout: 15)
-        guard tracked.status == 0, !tracked.truncated else { return nil }
-
-        let dir = (NSTemporaryDirectory() as NSString).appendingPathComponent("tend-task-\(UUID().uuidString)")
-        let scratchObjects = (dir as NSString).appendingPathComponent("objects")
-        guard (try? FileManager.default.createDirectory(atPath: scratchObjects, withIntermediateDirectories: true)) != nil else { return nil }
-        defer { try? FileManager.default.removeItem(atPath: dir) }
-        let scratch = GitScratch(index: (dir as NSString).appendingPathComponent("index"), objects: scratchObjects, alternate: objects)
-        // Only the tracked files still on disk: `add -A` already records the
-        // removal of one that is gone.
-        let present = tracked.stdout.split(separator: 0).filter { path in
-            FileManager.default.fileExists(atPath: (root as NSString).appendingPathComponent(String(decoding: path, as: UTF8.self)))
-        }
-        let pathspecs = (dir as NSString).appendingPathComponent("tracked")
-        guard FileManager.default.createFile(atPath: pathspecs, contents: Data(present.joined(separator: [0]))) else { return nil }
-
-        let read = await git.run(["read-tree", snapshot], in: root, limit: 64 * 1024, timeout: 15, scratch: scratch)
-        guard read.status == 0 else { return nil }
-        let add = await git.run(["add", "-A", "--", "."], in: root, limit: 64 * 1024, timeout: 30, scratch: scratch)
-        guard add.status == 0 else { return nil }
-        // Tracked now and ignored too: `add -A` skips those; the person's
-        // index says they belong to the tree.
-        if !present.isEmpty {
-            let force = await git.run(
-                ["add", "-f", "--pathspec-from-file=" + pathspecs, "--pathspec-file-nul"],
-                in: root, limit: 64 * 1024, timeout: 30, scratch: scratch
-            )
-            guard force.status == 0 else { return nil }
-        }
-        let numstat = await git.run(
-            ["diff", "--cached", "--numstat", "-z", "-M", "--no-ext-diff", "--no-textconv", snapshot],
-            in: root, limit: ChangesLoader.statusLimit, timeout: 20, scratch: scratch
-        )
-        guard numstat.status == 0, !numstat.truncated else { return nil }
-        return Array(GitNumstatParser.parse(numstat.stdout).values)
+        guard let session = await TaskTreeSession.prepare(root: root, snapshot: snapshot, git: git) else { return nil }
+        return await session.counts(git: git)
     }
 }
 
 /// A task's Work record on this Mac: its checkout and the evidence of every
-/// review filed for it. Read when the page opens and when its agents settle.
+/// review filed for it. Read when the page opens, when its agents settle and
+/// when its decisions change.
 @MainActor
 final class TaskRecordModel: ObservableObject {
-    @Published private(set) var checkout: TendTaskCheckout?
+    /// What the page may count from: nothing until the record is read, then
+    /// the recorded start, none (older Work), or a start that cannot be used.
+    enum Start: Equatable {
+        case pending
+        case none
+        case start(TaskStart)
+        case unreadable(String)
+    }
+
+    @Published private(set) var start: Start = .pending
     @Published private(set) var evidence: [TendEvidence] = []
+    /// Pull requests on screen when a read began, kept until it lands: an
+    /// accepted result leaves the queue before its record is read again.
+    @Published private(set) var held: [TendEvidence] = []
     private var identity: TendWorkIdentity?
     private var token: UUID?
 
-    func load(_ identity: TendWorkIdentity?, client: TendIPCClient, again: Bool = false) {
+    func load(_ identity: TendWorkIdentity?, client: TendIPCClient, again: Bool = false, holding: [TendEvidence] = []) {
         guard identity != self.identity || again else { return }
         if identity != self.identity {
-            checkout = nil
+            start = identity == nil ? .none : .pending
             evidence = []
+            held = []
         }
         self.identity = identity
         guard let identity else {
             token = nil
             return
         }
+        held = Array(Set(held + holding.filter { if case .pullRequest = $0 { true } else { false } }))
         let token = UUID()
         self.token = token
         Task {
-            // A Work with no record (older, observed) leaves the page as it was.
-            let read = try? await client.workRecordShow(identity)
-            guard self.token == token, let read else { return }
-            if checkout != read.record?.plan?.checkout { checkout = read.record?.plan?.checkout }
-            let next = read.reviews.flatMap(\.allEvidence)
-            if evidence != next { evidence = next }
+            let next: Start
+            var reviews: [TendReviewItem]?
+            do {
+                if let read = try await client.workRecordShow(identity) {
+                    let checkout = read.record?.plan?.checkout
+                    if let checkout, checkout.startSnapshot != nil {
+                        next = checkout.start.map(Start.start) ?? .unreadable(String(localized: "This task's start record can't be used"))
+                    } else {
+                        next = .none
+                    }
+                    reviews = read.reviews
+                } else {
+                    next = .none
+                }
+            } catch {
+                // An observed Work has no record: that is no start, not a
+                // failure.
+                let message = error.localizedDescription
+                next = message.contains("no Work record") ? .none : .unreadable(String(localized: "Couldn't read this task's record: \(message)"))
+            }
+            guard self.token == token else { return }
+            if start != next { start = next }
+            // A record read without its reviews keeps what is known.
+            if let reviews {
+                let fresh = reviews.flatMap(\.allEvidence)
+                if evidence != fresh { evidence = fresh }
+            }
+            held = []
         }
     }
 }
@@ -327,13 +321,35 @@ struct TaskResultSection: View {
     let decisions: [FleetDecision]
     let card: (FleetDecision) -> FleetDecisionCard
     /// Opens the full Changes module; nil where none can open.
-    let viewChanges: (() -> Void)?
+    /// Opens the full Changes module, from the task's start when it has
+    /// one; nil where none can open.
+    let viewChanges: ((TaskStart?) -> Void)?
     /// Reads each reported result's changes on its host; nil shows none.
     var model: AppModel? = nil
     @StateObject private var summary = TaskChangesSummaryModel()
     @StateObject private var record = TaskRecordModel()
 
-    private var start: TaskStart? { record.checkout?.start }
+    private var start: TaskStart? {
+        if case .start(let start) = record.start { return start }
+        return nil
+    }
+
+    /// Where the summary reads: the recorded checkout, on this Mac, when the
+    /// task has one; otherwise its agent's.
+    private var readSource: ChangesSource? {
+        if let path = start?.path { return ChangesSource(hostAlias: source?.hostAlias ?? "local", isLocal: true, path: path) }
+        return source
+    }
+
+    /// Until the record is read the page counts nothing; a start that cannot
+    /// be used is said, never replaced by another comparison.
+    private func loadSummary() {
+        switch record.start {
+        case .pending where work != nil: return
+        case .unreadable: return
+        default: summary.load(readSource, start: start)
+        }
+    }
 
     private var questions: [FleetDecision] { decisions.filter(\.isHumanRequest) }
     private var results: [FleetDecision] { decisions.filter { !$0.isHumanRequest } }
@@ -356,7 +372,7 @@ struct TaskResultSection: View {
                         }
                     }
                     changesRow
-                    let pulls = TaskResult.pullRequests(in: decisions, recorded: record.evidence)
+                    let pulls = TaskResult.pullRequests(in: decisions, recorded: record.evidence + record.held)
                     if !pulls.isEmpty {
                         PipelineFlowLayout(spacing: 6) {
                             ForEach(pulls, id: \.self) { TaskPullRequestLink(url: $0) }
@@ -366,12 +382,17 @@ struct TaskResultSection: View {
             }
         }
         .onAppear {
-            summary.load(source, start: start)
             if let model { record.load(work, client: model.client) }
+            if work == nil || model == nil { summary.load(source, start: nil) } else { loadSummary() }
         }
-        .onChange(of: source) { summary.load($0, start: start) }
-        .onChange(of: start) { summary.load(source, start: $0) }
+        .onChange(of: source) { _ in loadSummary() }
+        .onChange(of: record.start) { _ in loadSummary() }
         .onChange(of: work) { next in if let model { record.load(next, client: model.client) } }
+        // A result filed, accepted or returned: read the record again, and
+        // keep the links on screen until it lands.
+        .onChange(of: decisions.map(\.id)) { _ in
+            if let model { record.load(work, client: model.client, again: true, holding: decisions.flatMap(\.evidence)) }
+        }
         .onChange(of: activity) { [activity] next in
             guard ChangesRefreshRules.settled(from: activity, to: next) else { return }
             summary.reload()
@@ -387,7 +408,7 @@ struct TaskResultSection: View {
             summaryText
                 .frame(maxWidth: .infinity, alignment: .leading)
             if let viewChanges, canView {
-                Button("View Changes", action: viewChanges)
+                Button("View Changes") { viewChanges(start) }
                     .buttonStyle(.tendSecondary)
                     .controlSize(.small)
             }
@@ -404,6 +425,18 @@ struct TaskResultSection: View {
 
     @ViewBuilder
     private var summaryText: some View {
+        if case .unreadable(let message) = record.start {
+            Text(message)
+                .font(TendType.meta)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        } else {
+            summaryPhaseText
+        }
+    }
+
+    @ViewBuilder
+    private var summaryPhaseText: some View {
         switch summary.phase {
         case .idle, .loading:
             Text("Reading git status…")
@@ -504,6 +537,8 @@ struct TaskChangesSheet: View {
     /// nil once the task's Work and pane are both gone.
     let target: ReviewTarget?
     @ObservedObject var model: AppModel
+    /// Where the task started: Changes reads its checkout, Since Start first.
+    var taskStart: TaskStart? = nil
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -520,8 +555,8 @@ struct TaskChangesSheet: View {
             .padding(.vertical, 10)
             Divider()
             switch target {
-            case .pane(let pane): ChangesWorkspaceView(pane: pane, model: model)
-            case .work(let work): ChangesWorkspaceView(work: work, model: model)
+            case .pane(let pane): ChangesWorkspaceView(pane: pane, model: model, taskStart: taskStart)
+            case .work(let work): ChangesWorkspaceView(work: work, model: model, taskStart: taskStart)
             case nil:
                 ChangesEmptyState(
                     title: "No working directory",
