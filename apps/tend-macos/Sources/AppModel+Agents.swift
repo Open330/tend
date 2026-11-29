@@ -190,14 +190,16 @@ extension AppModel {
 
     /// A no-sheet launch request: the remembered provider options, the
     /// configured split direction, and a native PTY's environment. Shared by
-    /// ⌥⌘T and the Welcome guide's first agent, which resolve the placement
-    /// themselves.
+    /// ⌥⌘T, the Welcome guide's first agent and Home's Start a task box
+    /// (which passes the task as `prompt`); each resolves the placement
+    /// itself.
     func defaultAgentStartRequest(
         program: TendAgentProgram,
         placement: TendAgentPlacementKind,
         focus: TendAgentLaunchFocus,
         windowSession: (id: String, socket: String)?,
-        cwd: String
+        cwd: String,
+        prompt: String? = nil
     ) async -> TendAgentStartRequest {
         TendAgentStartRequest.make(
             program: program,
@@ -206,6 +208,7 @@ extension AppModel {
             focus: focus,
             windowSession: windowSession,
             cwd: cwd,
+            prompt: prompt,
             options: agentLauncher.rememberedDefaults.options,
             guideDirection: agentLauncher.launchSettings?.legacyGuide.direction,
             environment: placement == .native ? await nativeAgentEnvironment() : [:]

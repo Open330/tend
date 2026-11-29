@@ -1,0 +1,358 @@
+import AppKit
+import SwiftUI
+
+// MARK: - Home's first-run box: start a task
+
+/// The pure pieces of Home's empty state (docs/proposals/APPROACHABLE.md,
+/// P1): one "Start a task" box and the sessions Tend already sees.
+enum FleetStartTask {
+    /// The prompt is the task: without one there is nothing to start.
+    static func canStart(prompt: String, blocker: OnboardingFirstAgent.Blocker?, isStarting: Bool) -> Bool {
+        blocker == nil && !isStarting && !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// One existing tmux session on this Mac, as the box lists it.
+    struct Session: Identifiable, Equatable, Sendable {
+        let id: String
+        let name: String
+        let windowCount: Int
+        let paneCount: Int
+        /// The window "Show" opens in Explore.
+        let firstWindow: TendWatchWindowIdentity?
+    }
+
+    /// This Mac's sessions that have at least one pane, by name. Only shown,
+    /// never adopted: nothing here starts, attaches or changes them.
+    static func existingSessions(in hosts: [TendWatchHost]) -> [Session] {
+        hosts
+            .filter(\.host.local)
+            .flatMap(\.sessions)
+            .compactMap { session -> Session? in
+                let panes = session.windows.reduce(0) { $0 + $1.panes.count }
+                guard panes > 0 else { return nil }
+                return Session(
+                    id: session.id,
+                    name: session.name.isEmpty ? session.sessionID : session.name,
+                    windowCount: session.windows.count,
+                    paneCount: panes,
+                    firstWindow: session.windows.first?.identity
+                )
+            }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    /// How many sessions the box lists before pointing at Explore.
+    static let sessionLimit = 6
+}
+
+/// Home when nothing is on the board: say what to do, pick a project and an
+/// agent, start. Uses the same launch as ⌥⌘T and the Welcome Guide's first
+/// agent (`defaultAgentStartRequest` + `startAgent`), with the prompt.
+struct FleetStartTaskBox: View {
+    @ObservedObject var model: AppModel
+    @ObservedObject var launcher: TendAgentLauncher
+    let isConnected: Bool
+    @Environment(\.openWindow) private var openWindow
+    @AppStorage(TendPreferences.workDirectoryKey) private var workDirectory = ""
+    @State private var prompt = ""
+    @State private var folder = ""
+    @State private var program: TendAgentProgram?
+    @State private var tmuxInstalled: Bool?
+    @State private var seeded = false
+
+    init(model: AppModel, isConnected: Bool) {
+        self.model = model
+        self.launcher = model.agentLauncher
+        self.isConnected = isConnected
+    }
+
+    private var installed: [TendAgentProgram]? {
+        launcher.installedPrograms.map { names in TendAgentProgram.allCases.filter { names.contains($0.rawValue) } }
+    }
+
+    private var expandedFolder: String {
+        (folder.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
+    }
+
+    private var folderExists: Bool {
+        var isDirectory: ObjCBool = false
+        return expandedFolder.hasPrefix("/")
+            && FileManager.default.fileExists(atPath: expandedFolder, isDirectory: &isDirectory)
+            && isDirectory.boolValue
+    }
+
+    private var blocker: OnboardingFirstAgent.Blocker? {
+        // tendd without `agent_start_v1` still starts a local agent through
+        // the bundled CLI (`startAgent`), so only "not read yet" holds it.
+        OnboardingFirstAgent.blocker(
+            isConnected: isConnected,
+            supportsAgentStart: tmuxInstalled == nil ? nil : true,
+            installed: installed,
+            folderExists: folderExists
+        )
+    }
+
+    private var selectedProgram: TendAgentProgram? {
+        guard let installed else { return nil }
+        if let program, installed.contains(program) { return program }
+        return OnboardingFirstAgent.defaultProgram(
+            preferred: launcher.rememberedDefaults.program(guide: launcher.launchSettings?.legacyGuide),
+            installed: installed
+        )
+    }
+
+    private var canStart: Bool {
+        selectedProgram != nil && FleetStartTask.canStart(prompt: prompt, blocker: blocker, isStarting: launcher.isStarting)
+    }
+
+    private var sessions: [FleetStartTask.Session] {
+        FleetStartTask.existingSessions(in: model.executionSnapshot.watchHosts)
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: TendSpace.xl) {
+                VStack(alignment: .leading, spacing: TendSpace.s) {
+                    Text("Start a task")
+                        .font(TendType.page)
+                    Text("Pick a project, say what needs to get done, and an agent starts on it. When it needs you, the task shows up in Your turn.")
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                taskBox
+
+                if !sessions.isEmpty {
+                    existingSessions
+                }
+
+                HStack(spacing: TendSpace.m) {
+                    Text("More ways to start:")
+                        .foregroundStyle(.secondary)
+                    Button("Start Work with a team…") { model.presentWorkStart() }
+                        .buttonStyle(.link)
+                        .disabled(!isConnected)
+                    Button("New Agent…") { model.presentNewAgent(prompt: prompt.isEmpty ? nil : prompt) }
+                        .buttonStyle(.link)
+                        .disabled(!isConnected)
+                    Button("Take the tour") {
+                        openWindow(id: OnboardingPreferences.windowID)
+                        NSApp.activate(ignoringOtherApps: true)
+                    }
+                    .buttonStyle(.link)
+                }
+                .font(TendType.detail)
+            }
+            .frame(maxWidth: 620, alignment: .leading)
+            .padding(32)
+            .frame(maxWidth: .infinity)
+        }
+        .onAppear(perform: seed)
+        .task {
+            if launcher.launchSettings == nil { await model.loadAgentLaunchSettings() }
+            if launcher.installedPrograms == nil {
+                let found = await InstalledTools.detect(InstalledTools.agentPrograms)
+                launcher.installedPrograms = Set(found.map(\.name))
+            }
+            if tmuxInstalled == nil {
+                tmuxInstalled = !(await InstalledTools.detect(["tmux"])).isEmpty
+            }
+        }
+    }
+
+    private var taskBox: some View {
+        VStack(alignment: .leading, spacing: TendSpace.l) {
+            TextEditor(text: $prompt)
+                .font(TendType.body)
+                .scrollContentBackground(.hidden)
+                .frame(minHeight: 96)
+                .overlay(alignment: .topLeading) {
+                    if prompt.isEmpty {
+                        Text("What needs to get done? For example: fix the login timeout on slow networks and add a test.")
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 1)
+                            .padding(.leading, 5)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .accessibilityLabel(Text("Task"))
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: TendSpace.s) {
+                Text("Project")
+                    .font(TendType.detail.weight(.semibold))
+                HStack(spacing: TendSpace.s) {
+                    TextField("Project folder", text: $folder)
+                        .tendFieldChrome()
+                    Button("Choose…", action: chooseFolder)
+                        .buttonStyle(.tendSecondary)
+                }
+                if !folder.isEmpty, !folderExists {
+                    Text("This folder does not exist on this Mac.")
+                        .font(TendType.detail)
+                        .foregroundStyle(.red)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: TendSpace.s) {
+                Text("Agent")
+                    .font(TendType.detail.weight(.semibold))
+                if let installed, !installed.isEmpty, let selectedProgram {
+                    TendSegmented(
+                        selection: Binding(get: { selectedProgram }, set: { program = $0 }),
+                        options: installed,
+                        label: { Text(verbatim: $0.displayName) },
+                        logo: { $0.logo }
+                    )
+                } else if installed == nil {
+                    HStack(spacing: TendSpace.s) {
+                        ProgressView().controlSize(.small)
+                        Text("Looking for agent CLIs…")
+                            .font(TendType.detail)
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text("No agent CLI was found on this Mac. Install Claude Code, Codex, Antigravity CLI or opencode; the tour shows how.")
+                        .font(TendType.detail)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            HStack(spacing: TendSpace.m) {
+                Button {
+                    start()
+                } label: {
+                    Label("Start", systemImage: "play.fill")
+                }
+                .buttonStyle(.tendPrimary)
+                .keyboardShortcut(.return, modifiers: .command)
+                .disabled(!canStart)
+                if launcher.isStarting {
+                    ProgressView().controlSize(.small)
+                    if let status = launcher.status {
+                        Text(status)
+                            .font(TendType.detail)
+                            .foregroundStyle(.secondary)
+                    }
+                } else if let blocker, blocker != .checking {
+                    Label { blockerMessage(blocker) } icon: { Image(systemName: "info.circle") }
+                        .font(TendType.detail)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            if let error = launcher.error, !launcher.isStarting {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(TendType.detail)
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(16)
+        .background(RoundedRectangle(cornerRadius: 12).fill(.background))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.separator))
+    }
+
+    private var existingSessions: some View {
+        VStack(alignment: .leading, spacing: TendSpace.s) {
+            Text("Your existing sessions")
+                .font(TendType.detail.weight(.semibold))
+            Text("Tend sees these tmux sessions and leaves them as they are. Agents you start in them show up here on their own.")
+                .font(TendType.detail)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            VStack(spacing: 0) {
+                ForEach(Array(sessions.prefix(FleetStartTask.sessionLimit).enumerated()), id: \.element.id) { index, session in
+                    if index > 0 { Divider() }
+                    HStack(spacing: TendSpace.s) {
+                        Image(systemName: "terminal")
+                            .foregroundStyle(.secondary)
+                        Text(verbatim: session.name)
+                            .lineLimit(1)
+                        Text("\(session.windowCount) windows · \(session.paneCount) panes")
+                            .font(TendType.detail)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if let window = session.firstWindow {
+                            Button("Show") { model.selectWatchWindow(window) }
+                                .buttonStyle(.tendSecondary)
+                                .controlSize(.small)
+                        }
+                    }
+                    .padding(.vertical, 6)
+                    .padding(.horizontal, 10)
+                }
+            }
+            .background(RoundedRectangle(cornerRadius: 10).fill(Color.secondary.opacity(0.08)))
+            if sessions.count > FleetStartTask.sessionLimit {
+                Button("\(sessions.count - FleetStartTask.sessionLimit) more in Explore") { model.select(.watch) }
+                    .buttonStyle(.link)
+                    .font(TendType.detail)
+            }
+        }
+    }
+
+    private func blockerMessage(_ blocker: OnboardingFirstAgent.Blocker) -> Text {
+        switch blocker {
+        case .notConnected: Text("Available once tendd is connected.")
+        case .checking: Text("Checking tendd and your agent CLIs…")
+        case .noAgentCLI: Text("Install an agent CLI first.")
+        case .daemonTooOld: Text("The running tendd cannot start agents. Update Tend and restart tendd.")
+        case .missingFolder: Text("Choose a folder that exists on this Mac.")
+        }
+    }
+
+    private func seed() {
+        guard !seeded else { return }
+        seeded = true
+        launcher.error = nil
+        folder = OnboardingFirstAgent.defaultFolder(
+            workDirectory: workDirectory,
+            recent: launcher.recentDirectories,
+            home: FileManager.default.homeDirectoryForCurrentUser.path
+        )
+    }
+
+    private func chooseFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = folderExists
+            ? URL(fileURLWithPath: expandedFolder, isDirectory: true)
+            : FileManager.default.homeDirectoryForCurrentUser
+        if panel.runModal() == .OK, let url = panel.url {
+            folder = url.path
+        }
+    }
+
+    /// The Welcome Guide's first-agent launch with the task as its prompt.
+    /// `startAgent` opens the agent's tab once its pane shows up; the agent
+    /// then appears on Home, which replaces this box.
+    private func start() {
+        guard canStart, let program = selectedProgram else { return }
+        let cwd = expandedFolder
+        let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let placement = OnboardingFirstAgent.placement(
+            remembered: launcher.rememberedDefaults.placement,
+            tmuxInstalled: tmuxInstalled ?? false
+        )
+        Task {
+            let request = await model.defaultAgentStartRequest(
+                program: program,
+                placement: placement,
+                focus: .directory(cwd),
+                windowSession: nil,
+                cwd: cwd,
+                prompt: text
+            )
+            if await model.startAgent(request) == nil {
+                prompt = ""
+            }
+        }
+    }
+}

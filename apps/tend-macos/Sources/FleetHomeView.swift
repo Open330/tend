@@ -579,11 +579,17 @@ struct FleetHomeView: View {
             let backlog = backlog
             let cantAnswer = cantAnswerGroup
             if FleetBoard.showsEmptyBoard(visible: works.count + decisions.count + backlog.count + queued.count + problem + (cantAnswer == nil ? 0 : 1), reviewed: reviewedCount) {
-                FleetEmptyBoard(
-                    isConnected: homeBoard.isConnected,
-                    newAgent: { model.presentNewAgent() },
-                    startWork: { model.presentWorkStart() }
-                )
+                // This Mac's Home (no other host picked) leads with one
+                // Start a task box; a host filter keeps the plain notice.
+                if hostFilter == nil || hostFilter == homeBoard.localHostAlias {
+                    FleetStartTaskBox(model: model, isConnected: homeBoard.isConnected)
+                } else {
+                    FleetEmptyBoard(
+                        isConnected: homeBoard.isConnected,
+                        newAgent: { model.presentNewAgent() },
+                        startWork: { model.presentWorkStart() }
+                    )
+                }
             } else {
                 HStack(alignment: .top, spacing: 12) {
                     // A failed backlog read shows its column with the reason.
