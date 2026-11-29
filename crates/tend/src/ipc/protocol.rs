@@ -108,12 +108,19 @@ pub(super) enum RequestBody {
         by: crate::review::ReviewActor,
         #[serde(default)]
         note: Option<String>,
-        /// `decision_submission_v1`: checked and recorded in the store's
-        /// transaction ([`crate::review::ReviewStore::dispose_submitted`]).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+    },
+    /// `decision_submission_v1`: a disposition checked and recorded in the
+    /// store's transaction ([`crate::review::ReviewStore::dispose_submitted`]);
+    /// its own kind, so an older daemon refuses it outright.
+    ReviewDisposeSubmitted {
+        id: String,
+        disposition: crate::review::DispositionKind,
+        by: crate::review::ReviewActor,
+        #[serde(default)]
+        note: Option<String>,
+        #[serde(default)]
         generation: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        submission: Option<crate::decision::Submission>,
+        submission: crate::decision::Submission,
     },
     /// Record a claim and its disposition together (`review_record_v1`):
     /// `review.requested_by` both asks and decides. Needs an idempotency key.
@@ -972,13 +979,19 @@ pub(super) enum RequestBody {
         report: Option<collaboration::TaskReport>,
         #[serde(default)]
         view: collaboration::CollaborationReadView,
-        /// `decision_submission_v1`, operator console only: the question's
-        /// generation the person saw, checked in the reply's transaction.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+    },
+    /// `decision_submission_v1`, operator console only: a person's answer,
+    /// checked against `generation` and recorded under `submission` in the
+    /// reply's transaction. Its own kind, so a daemon without it refuses the
+    /// request outright instead of replying without the checks.
+    CollaborationReplySubmitted {
+        origin: CollaborationOrigin,
+        request_id: String,
+        status: RequestStatus,
+        body: String,
+        #[serde(default)]
         generation: Option<u64>,
-        /// Likewise: the person's client key, recorded with the reply.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        submission: Option<crate::decision::Submission>,
+        submission: crate::decision::Submission,
     },
     CollaborationGet {
         origin: CollaborationOrigin,

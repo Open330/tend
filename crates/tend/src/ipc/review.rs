@@ -45,20 +45,26 @@ pub(super) async fn review_response(
             disposition,
             by,
             note,
+        } => (
+            "review_dispose",
+            reviews
+                .dispose(id, disposition, by, note)
+                .await
+                .map(Response::with_review_item),
+        ),
+        RequestBody::ReviewDisposeSubmitted {
+            id,
+            disposition,
+            by,
+            note,
             generation,
             submission,
         } => (
-            "review_dispose",
-            match submission {
-                Some(submission) => reviews
-                    .dispose_submitted(id, disposition, by, note, generation, submission)
-                    .await
-                    .map(|(item, _)| Response::with_review_item(item)),
-                None => reviews
-                    .dispose(id, disposition, by, note)
-                    .await
-                    .map(Response::with_review_item),
-            },
+            "review_dispose_submitted",
+            reviews
+                .dispose_submitted(id, disposition, by, note, generation, submission)
+                .await
+                .map(|(item, _)| Response::with_review_item(item)),
         ),
         RequestBody::ReviewRecord {
             review,

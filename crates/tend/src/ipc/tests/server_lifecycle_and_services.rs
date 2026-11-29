@@ -3685,3 +3685,155 @@ async fn fleet_keep_and_close_record_the_person_and_their_controller() {
     tx.send(()).unwrap();
     handle.await.unwrap();
 }
+
+/// A keyed decision (`decision_submission_v1`) has IPC kinds of its own: a
+/// daemon that predates them refuses the request before dispatch, never
+/// replying or disposing without the generation and key checks.
+#[tokio::test]
+async fn keyed_decisions_use_kinds_an_older_daemon_refuses() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("old-daemon.sock");
+    let listener = crate::transport::Listener::bind(&socket).unwrap();
+    // An older daemon: hello, then `unknown variant` for any kind it lacks.
+    let old = tokio::spawn(async move {
+        let mut kinds = Vec::new();
+        for _ in 0..2 {
+            let stream = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            reader
+                .get_mut()
+                .write_all(b"{\"ok\":true,\"protocol\":6,\"capabilities\":[]}\n")
+                .await
+                .unwrap();
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            let kind = serde_json::from_str::<serde_json::Value>(&line).unwrap()["kind"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let known = ["collaboration_reply", "review_dispose"].contains(&kind.as_str());
+            let answer = if known {
+                b"{\"ok\":true}\n".to_vec()
+            } else {
+                format!("{{\"ok\":false,\"error\":\"bad request: unknown variant `{kind}`\"}}\n")
+                    .into_bytes()
+            };
+            reader.get_mut().write_all(&answer).await.unwrap();
+            kinds.push(kind);
+        }
+        kinds
+    });
+    let client = Client::new(socket);
+    let submission = crate::decision::Submission {
+        key: "6f1c2b3a-0000-4000-8000-000000000001".into(),
+        actor: "web:token".into(),
+        by: None,
+    };
+    let answer = client
+        .collaboration_reply_as_operator(
+            &crate::decision_queue::operator_origin(),
+            "rq_1",
+            crate::collaboration::RequestStatus::Completed,
+            "yes",
+            Some(0),
+            &submission,
+        )
+        .await;
+    assert!(answer.is_err(), "{answer:?}");
+    let review = client
+        .review_dispose_submitted(
+            "rv_1",
+            crate::review::DispositionKind::Accepted,
+            &crate::review::ReviewActor {
+                kind: crate::review::ActorKind::User,
+                label: Some("web:token".into()),
+            },
+            None,
+            Some(1),
+            &submission,
+        )
+        .await;
+    assert!(review.is_err(), "{review:?}");
+    assert_eq!(
+        old.await.unwrap(),
+        ["collaboration_reply_submitted", "review_dispose_submitted"],
+        "never a kind an older daemon would apply without the checks"
+    );
+}
+
+/// The relay's side of a keyed review decision over a current daemon: the
+/// store checks the generation and the key; a replay needs the same key.
+#[tokio::test]
+async fn a_keyed_fleet_review_decision_is_checked_by_the_store() {
+    const K1: &str = "6f1c2b3a-0000-4000-8000-000000000001";
+    const K2: &str = "6f1c2b3a-0000-4000-8000-000000000002";
+    use crate::fleet::{FleetReviewDispose, FleetReviewOutcome as Outcome};
+    use crate::review::{ActorKind, DispositionKind, NewReview, ReviewActor, ReviewTarget};
+    let dir = tempdir().unwrap();
+    let sock = dir.path().join("tend-fleet-review-keyed.sock");
+    let reviews = crate::review::ReviewStore::open(&dir.path().join("reviews.sqlite3")).unwrap();
+    let server = Server::new(sock.clone(), Store::shared()).with_reviews(reviews);
+    let (tx, rx) = broadcast::channel(1);
+    let handle = tokio::spawn(async move { server.run(rx).await.unwrap() });
+    wait_for_socket(&sock).await;
+    let client = Client::new(sock);
+    let item = client
+        .review_create(&NewReview {
+            target: ReviewTarget::Session {
+                provider: None,
+                session_id: "s".into(),
+            },
+            summary: "check it".into(),
+            anchor: None,
+            idempotency_key: Some("k".into()),
+            requested_by: ReviewActor {
+                kind: ActorKind::Agent,
+                label: None,
+            },
+            decision: None,
+        })
+        .await
+        .unwrap();
+    let keyed = |key: &str, generation| FleetReviewDispose {
+        id: item.id.clone(),
+        disposition: DispositionKind::Accepted,
+        by: "web:token".into(),
+        option: None,
+        note: None,
+        generation: Some(generation),
+        submission: Some(crate::decision::Submission {
+            key: key.into(),
+            actor: "web:token".into(),
+            by: None,
+        }),
+    };
+    let stale = client.review_dispose_exactly(&keyed(K1, 2)).await.unwrap();
+    assert!(
+        matches!(stale, Outcome::Changed { generation: 1, .. }),
+        "{stale:?}"
+    );
+    assert!(client.review_get(&item.id).await.unwrap().is_open());
+    let Outcome::Recorded { item: decided, .. } =
+        client.review_dispose_exactly(&keyed(K1, 1)).await.unwrap()
+    else {
+        panic!("not recorded");
+    };
+    assert_eq!(decided.disposition.unwrap().submission.unwrap().key, K1);
+    assert!(matches!(
+        client.review_dispose_exactly(&keyed(K1, 1)).await.unwrap(),
+        Outcome::Recorded { replay: true, .. }
+    ));
+    let other = client.review_dispose_exactly(&keyed(K2, 1)).await.unwrap();
+    let Outcome::Conflict {
+        item: Some(now), ..
+    } = other
+    else {
+        panic!("not a conflict with the item: {other:?}");
+    };
+    assert_eq!(now.disposition.unwrap().submission.unwrap().key, K1);
+    tx.send(()).unwrap();
+    handle.await.unwrap();
+}

@@ -781,7 +781,7 @@ impl Client {
     ) -> Result<CollaborationRequest, RuntimeError> {
         let req = serde_json::json!({
             "protocol": PROTOCOL_VERSION,
-            "kind": "collaboration_reply",
+            "kind": "collaboration_reply_submitted",
             "origin": origin,
             "request_id": request_id,
             "status": status,

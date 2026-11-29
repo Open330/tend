@@ -124,7 +124,7 @@ impl Client {
     ) -> Result<ReviewItem, RuntimeError> {
         let req = serde_json::json!({
             "protocol": PROTOCOL_VERSION,
-            "kind": "review_dispose",
+            "kind": "review_dispose_submitted",
             "id": id,
             "disposition": disposition,
             "by": by,

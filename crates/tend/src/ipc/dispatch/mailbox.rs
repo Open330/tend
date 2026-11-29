@@ -54,6 +54,9 @@ pub(super) async fn handle(
         body @ RequestBody::CollaborationReply { .. } => {
             collaboration_reply(ctx, conn, turn, body).await
         }
+        body @ RequestBody::CollaborationReplySubmitted { .. } => {
+            collaboration_reply_submitted(ctx, conn, turn, body).await
+        }
         body @ RequestBody::CollaborationGet { .. } => {
             collaboration_get(ctx, conn, turn, body).await
         }
@@ -888,8 +891,6 @@ async fn collaboration_reply(
         artifacts,
         view,
         report,
-        generation,
-        submission,
     } = body
     else {
         unreachable!("dispatch routed another request to collaboration_reply")
@@ -912,25 +913,10 @@ async fn collaboration_reply(
         )
         .await;
         let response = match topology.resolve_origin(&origin) {
-            Ok(current) => match if generation.is_some() || submission.is_some() {
-                // A person's decision through the operator console
-                // (`decision_submission_v1`); refused for anyone else.
-                collaboration
-                    .reply_as_operator(
-                        &current,
-                        &request_id,
-                        status,
-                        body,
-                        None,
-                        generation,
-                        submission,
-                    )
-                    .await
-            } else {
-                collaboration
-                    .reply_with_report(&current, &request_id, status, body, artifacts, report)
-                    .await
-            } {
+            Ok(current) => match collaboration
+                .reply_with_report(&current, &request_id, status, body, artifacts, report)
+                .await
+            {
                 Ok(request) => Response::with_collaboration_request(request),
                 Err(error) => Response::err(error.to_string()),
             },
@@ -943,6 +929,70 @@ async fn collaboration_reply(
         ));
         response
     };
+    Ok(Flow::Respond(response))
+}
+
+/// `collaboration_reply_submitted` (`decision_submission_v1`): a person's
+/// answer through the operator console, refused for anyone else.
+async fn collaboration_reply_submitted(
+    ctx: &ServerCtx,
+    conn: &mut Conn,
+    turn: &mut Turn,
+    body: RequestBody,
+) -> Result<Flow, RuntimeError> {
+    let store = &ctx.store;
+    let backends = &ctx.backends;
+    let collaboration = &ctx.collaboration;
+    let collaboration_actor = &mut conn.collaboration_actor;
+    let RequestBody::CollaborationReplySubmitted {
+        origin,
+        request_id,
+        status,
+        body,
+        generation,
+        submission,
+    } = body
+    else {
+        unreachable!("dispatch routed another request to collaboration_reply_submitted")
+    };
+    turn.kind = "collaboration_reply_submitted";
+    collaboration_actor.observe_pane(backends).await;
+    let mut audit_context =
+        CollaborationAuditContext::new(CollaborationAuditOperation::Reply, origin.clone());
+    audit_context.request_id = Some(request_id.clone());
+    audit_context.status = Some(status);
+    audit_context.message_bytes = Some(body.len());
+    let topology = collaboration_participants(
+        store,
+        backends,
+        collaboration,
+        origin.agent_session_id.as_deref(),
+        collaboration_actor.take_request_panes(),
+    )
+    .await;
+    let response = match topology.resolve_origin(&origin) {
+        Ok(current) => match collaboration
+            .reply_as_operator(
+                &current,
+                &request_id,
+                status,
+                body,
+                None,
+                generation,
+                Some(submission),
+            )
+            .await
+        {
+            Ok(request) => Response::with_collaboration_request(request),
+            Err(error) => Response::err(error.to_string()),
+        },
+        Err(error) => Response::err(error.to_string()),
+    };
+    turn.pending_audit = Some(collaboration_audit_entry(
+        collaboration_actor,
+        audit_context,
+        &response,
+    ));
     Ok(Flow::Respond(response))
 }
 

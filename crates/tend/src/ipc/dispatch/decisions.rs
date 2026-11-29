@@ -131,7 +131,8 @@ pub(super) async fn handle(
         body @ (RequestBody::ReviewGet { .. }
         | RequestBody::ReviewList { .. }
         | RequestBody::ReviewSummary
-        | RequestBody::ReviewDispose { .. }) => {
+        | RequestBody::ReviewDispose { .. }
+        | RequestBody::ReviewDisposeSubmitted { .. }) => {
             // One boxed arm keeps this dispatch frame from growing.
             let (name, response) = Box::pin(review_response(reviews, body)).await;
             *kind = name;
