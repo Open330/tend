@@ -33,6 +33,8 @@ struct FleetHomeView: View {
     @State private var revisionTarget: FleetRevisionTarget?
     /// The unit whose checkout is open in the Changes sheet.
     @State private var changesUnitID: String?
+    /// Where that unit's task started, when its record says.
+    @State private var changesStart: TaskStart?
     @AppStorage("home.review.scope") private var reviewScope: FleetReviewScope = .day
     @AppStorage(TendPreferences.homeAnimatesMovesKey) private var animatesMoves = true
     @AppStorage(TendPreferences.homeCardLayoutKey) private var cardLayout: FleetCardLayout = .emphasis
@@ -131,7 +133,7 @@ struct FleetHomeView: View {
             ChangesRevisionView(repo: target.repo, revision: target.revision)
         }
         .sheet(isPresented: Binding(get: { changesUnitID != nil }, set: { if !$0 { changesUnitID = nil } })) {
-            TaskChangesSheet(target: changesUnitID.flatMap { id in allWorks.first { $0.id == id } }.flatMap(changesTarget), model: model)
+            TaskChangesSheet(target: changesUnitID.flatMap { id in allWorks.first { $0.id == id } }.flatMap(changesTarget), model: model, taskStart: changesStart)
         }
         // The decisions are read by the board (`FleetDecisionPoller`), one
         // schedule for every Home and the rail's badge. The backlog and
@@ -526,7 +528,10 @@ struct FleetHomeView: View {
             decisions: TaskResult.decisions(for: work, in: decisionFeed.decisions(model)),
             decisionCard: { decisionCard($0) { revisionTarget = $0 } },
             // Resolved when the sheet opens: Home's body reads no model state.
-            viewChanges: { changesUnitID = work.id }
+            viewChanges: { start in
+                changesStart = start
+                changesUnitID = work.id
+            }
         )
         .id(work.id)
     }
@@ -1066,7 +1071,7 @@ private struct FleetWorkInspector: View {
     /// The unit's own decisions: its questions and reported results.
     let decisions: [FleetDecision]
     let decisionCard: (FleetDecision) -> FleetDecisionCard
-    let viewChanges: (() -> Void)?
+    let viewChanges: ((TaskStart?) -> Void)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -1094,6 +1099,7 @@ private struct FleetWorkInspector: View {
                     now
                     TaskResultSection(
                         source: TaskResult.changesSource(for: work),
+                        work: TaskResult.localWork(work),
                         activity: TaskResult.activity(work.agents),
                         decisions: decisions,
                         card: decisionCard,

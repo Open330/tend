@@ -2034,3 +2034,128 @@ async fn review_evidence_respects_decision_scope_and_accepts_only_the_review_loc
         StatusCode::UNAUTHORIZED
     );
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // One task, its failed attempts, and its durable receipt.
+async fn single_agent_task_start_keeps_scope_project_and_retry_boundaries() {
+    use crate::dashboard::{TaskAgent, TaskAgents, TaskLauncher, TaskReceipt, TaskRunError};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("devices.sqlite3");
+    let devices = Devices::open(Some(database.clone())).await.unwrap();
+    let store = Arc::new(crate::fleet::FleetStore::new());
+    let now = "2026-11-16T00:00:00Z";
+    store
+        .upsert_host(
+            serde_json::from_value(json!({
+                "alias": "mini", "local": true, "ssh_target": "", "labels": {}, "annotations": {},
+                "mode": "control", "state": "online",
+                "remote": {
+                    "revision": 1, "observed_at": now, "sessions": [], "backends": [], "panes": [],
+                    "agents": [{
+                        "kind": "claude_code", "agent_session_id": "s1", "pane": "%3", "cwd": "/w/tend",
+                        "state": "idle", "started_at": now, "last_activity_at": now, "state_entered_at": now
+                    }]
+                }
+            }))
+            .unwrap(),
+        )
+        .await;
+    let (runtime, _commands) = crate::fleet::FleetRuntime::new(store);
+    let launches = Arc::new(AtomicUsize::new(0));
+    let seen = launches.clone();
+    let mut state = state(Some(TOKEN))
+        .with_fleet(Some(runtime))
+        .with_devices(devices);
+    Arc::make_mut(&mut state.config).allow_work_start = true;
+    state.task_launcher = Some(TaskLauncher {
+        agents: Arc::new(|| TaskAgents {
+            agents: vec![TaskAgent {
+                id: "claude".into(),
+                label: "Claude".into(),
+            }],
+            default_agent: Some("claude".into()),
+        }),
+        mint_id: |_| "TASK-CHECK-12345678".into(),
+        run: Arc::new(move |task, work| {
+            let attempt = seen.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async move {
+                assert_eq!(task.project, "/w/tend");
+                assert_eq!(task.expect_head.as_deref(), Some("abc"));
+                assert_eq!(work.as_deref(), Some("TASK-CHECK-12345678"));
+                if attempt == 0 {
+                    return Err(TaskRunError {
+                        message: "launch stopped after saving".into(),
+                        saved: Some(TaskReceipt {
+                            workspace_id: "tend".into(),
+                            needs_you: false,
+                        }),
+                    });
+                }
+                if attempt == 1 {
+                    return Err(TaskRunError::refused("checkout changed".into()));
+                }
+                Ok(json!({"identity": {"work_id": work, "workspace_id": "tend"}}))
+            })
+        }),
+    });
+    let app = router(state);
+    let (operate, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
+    let (decide, _) = pair_with(&app, "decide", Some("decide"), Some("decide")).await;
+    let body = json!({"idempotency_key": KEY, "task": {
+        "host": "mini", "project": "/w/tend", "request": "check", "agent": "claude",
+        "expect_head": "abc", "worktree": false,
+    }});
+    let start = "/api/device/task-start";
+    for (path, token) in [
+        (start, decide.as_str()),
+        ("/api/work-control/task-start", operate.as_str()),
+    ] {
+        let (status, _) = call(&app, "POST", path, Some(token), Some(body.clone())).await;
+        assert!(
+            matches!(status, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED),
+            "{status}"
+        );
+    }
+    let mut unlisted = body.clone();
+    unlisted["task"]["project"] = json!("/unlisted");
+    let (status, _) = call(&app, "POST", start, Some(&operate), Some(unlisted)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(launches.load(Ordering::Relaxed), 0);
+
+    let (status, failed) = call(&app, "POST", start, Some(&operate), Some(body.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{failed}");
+    assert_eq!(failed["state"], "launch_failed");
+    assert_eq!(failed["work"], "TASK-CHECK-12345678");
+    assert_eq!(failed["task"]["workspace_id"], "tend");
+    let (_, replayed) = call(&app, "POST", start, Some(&operate), Some(body.clone())).await;
+    assert_eq!(replayed, failed);
+    assert_eq!(launches.load(Ordering::Relaxed), 1);
+    let mut retry = body.clone();
+    retry["retry"] = json!(true);
+    let (_, refreshed) = call(&app, "POST", start, Some(&operate), Some(retry.clone())).await;
+    assert_eq!(refreshed["state"], "launch_failed");
+    assert_eq!(refreshed["work"], failed["work"]);
+    assert_eq!(refreshed["task"], failed["task"]);
+    assert_eq!(refreshed["detail"], "checkout changed");
+    let (status, started) = call(&app, "POST", start, Some(&operate), Some(retry)).await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    assert_eq!(started["state"], "started");
+    assert_eq!(started["work"], failed["work"]);
+    assert_eq!(started["task"], failed["task"]);
+    let mut changed = body;
+    changed["task"]["worktree"] = json!(true);
+    let (status, _) = call(&app, "POST", start, Some(&operate), Some(changed)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(launches.load(Ordering::Relaxed), 3);
+
+    drop(app);
+    let devices = Devices::open(Some(database)).await.unwrap();
+    let auth = devices
+        .authenticate(Some(&format!("Bearer {operate}")))
+        .unwrap();
+    let stored = devices.find_start(&auth.id, KEY).unwrap();
+    assert_eq!(stored.state, "started");
+    assert_eq!(stored.task_receipt.unwrap().workspace_id, "tend");
+}

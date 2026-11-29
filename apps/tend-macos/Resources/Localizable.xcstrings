@@ -2987,6 +2987,16 @@
         }
       }
     },
+    "Couldn't read this task's record: %@" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 작업의 기록을 읽지 못했습니다: %@"
+          }
+        }
+      }
+    },
     "Delete for Good" : {
       "localizations" : {
         "ko" : {
@@ -3697,6 +3707,26 @@
         }
       }
     },
+    "Since Start" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "시작 이후"
+          }
+        }
+      }
+    },
+    "Since Start: this checkout now, tracked and untracked, against the tree the task started from." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "시작 이후: 추적 여부와 관계없이 지금 이 체크아웃을 작업을 시작한 시점의 트리와 비교합니다."
+          }
+        }
+      }
+    },
     "Skipped %lld: %@" : {
       "localizations" : {
         "ko" : {
@@ -3783,6 +3813,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "둘러보기"
+          }
+        }
+      }
+    },
+    "task start" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "작업 시작"
           }
         }
       }
@@ -3997,6 +4037,16 @@
         }
       }
     },
+    "This checkout matches the tree the task started from." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 체크아웃은 작업을 시작한 시점의 트리와 같습니다."
+          }
+        }
+      }
+    },
     "This folder no longer exists" : {
       "localizations" : {
         "ko" : {
@@ -4013,6 +4063,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "이 작업에는 변경 사항을 읽을 실행 중인 에이전트가 없습니다."
+          }
+        }
+      }
+    },
+    "This task's start record can't be used" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 작업의 시작 기록을 사용할 수 없습니다"
           }
         }
       }

@@ -20,6 +20,10 @@ enum ChangesCompare: Hashable, Sendable {
     /// One recorded revision (a commit or a range a decision points at),
     /// read-only: no working tree, no review comments.
     case revision
+    /// The whole tree now against the tree when the task started (Task
+    /// contract `start_snapshot`), tracked and untracked, staged as tend
+    /// staged it at start.
+    case taskStart
 }
 
 /// A commit or a revision range to show in Changes, from a decision's
@@ -271,11 +275,32 @@ struct ChangesLoader: Sendable {
         return .success(LoadedDiff(file: diff, bytes: output.stdout.count, fingerprint: DiffFingerprint.of(diff)))
     }
 
+    /// One file's diff since the task started, from its staged tree.
+    func diff(session: TaskTreeSession, file: ChangedFile) async -> Result<LoadedDiff, ChangesFailure> {
+        let output = await session.diff(file, git: git)
+        guard output.status == 0 else { return .failure(.error(output.failureReason)) }
+        let parsed = UnifiedDiffParser.parse(output.stdoutText, truncated: output.truncated)
+        var diff = parsed.first(where: { $0.path == file.path }) ?? parsed.first ?? DiffFile()
+        if diff.newPath == nil, !diff.isDeleted { diff.newPath = file.path }
+        return .success(LoadedDiff(file: diff, bytes: output.stdout.count, fingerprint: DiffFingerprint.of(diff)))
+    }
+
     /// Current diff fingerprints for `files`, keyed by file id: one git run
     /// per list rather than one per file, since only viewed files are
     /// re-checked. Files git could not diff in full are left out.
-    func fingerprints(root: String, files: [ChangedFile], base: BranchBase?) async -> [String: String] {
+    func fingerprints(root: String, files: [ChangedFile], base: BranchBase?, session: TaskTreeSession? = nil) async -> [String: String] {
         var result: [String: String] = [:]
+        if let session {
+            // Since start: one diff from the staged tree for all of them.
+            let files = Array(files.prefix(1_000))
+            let output = await session.diff(paths: files.flatMap { [$0.origPath, $0.path].compactMap { $0 } }, git: git)
+            guard output.status == 0 else { return result }
+            let byPath = DiffFingerprint.byPath(parsing: output.stdoutText, truncated: output.truncated)
+            for file in files {
+                if let fingerprint = byPath[file.path] { result[file.id] = fingerprint }
+            }
+            return result
+        }
         let files = Array(files.prefix(1_000))
         var batches: [([String], [ChangedFile])] = [
             (["diff", "--cached", "-M"] + Self.diffFlags, files.filter { $0.group == .staged }),
@@ -637,17 +662,34 @@ final class ChangesModel: ObservableObject {
     /// working tree.
     let revision: ChangesRevision?
 
+    /// Where the task started, when the Changes are a task's: then
+    /// "Since start" is offered, and shown first.
+    @Published private(set) var taskStart: TaskStart?
+    /// The task's tree staged for the current "Since start" read; diffs of
+    /// its files read from it.
+    private var taskSession: TaskTreeSession?
+
     init(
         source: ChangesSource,
         revision: ChangesRevision? = nil,
+        taskStart: TaskStart? = nil,
         drafts: ReviewDraftStore = .shared,
         viewed: ViewedFilesStore = .shared
     ) {
         self.source = source
         self.revision = revision
+        self.taskStart = revision == nil ? taskStart : nil
         self.drafts = drafts
         self.viewed = viewed
-        if revision != nil { compare = .revision }
+        if revision != nil { compare = .revision } else if taskStart != nil { compare = .taskStart }
+    }
+
+    func updateTaskStart(_ start: TaskStart?) {
+        guard revision == nil, start != taskStart else { return }
+        taskStart = start
+        if start == nil, compare == .taskStart { compare = .uncommitted }
+        if start != nil, compare != .taskStart { compare = .taskStart }
+        restart()
     }
 
     /// Review comments go back to the agent working in the tree; a recorded
@@ -672,7 +714,7 @@ final class ChangesModel: ObservableObject {
 
     func setCompare(_ compare: ChangesCompare) {
         guard revision == nil, compare != .revision, compare != self.compare else { return }
-        guard compare == .uncommitted || branchBase != nil else { return }
+        guard compare == .uncommitted || (compare == .branch && branchBase != nil) || (compare == .taskStart && taskStart != nil) else { return }
         self.compare = compare
         restart()
     }
@@ -758,8 +800,9 @@ final class ChangesModel: ObservableObject {
         guard !marked.isEmpty else { return }
         let root = snapshot.root
         let base = snapshot.base
+        let session = snapshot.compare == .taskStart ? taskSession : nil
         viewedTask = Task { [weak self] in
-            let fresh = await loader.fingerprints(root: root, files: marked, base: base)
+            let fresh = await loader.fingerprints(root: root, files: marked, base: base, session: session)
             guard !Task.isCancelled, let self, self.snapshot?.root == root else { return }
             self.noteFingerprints(fresh, root: root)
         }
@@ -916,6 +959,23 @@ final class ChangesModel: ObservableObject {
         case .revision:
             // Loaded by `loadRevision` before the working tree is read.
             return
+        case .taskStart:
+            guard let start = taskStart,
+                  let session = await TaskTreeSession.prepare(root: root, snapshot: start.snapshot, git: loader.git),
+                  let files = await session.files(git: loader.git) else {
+                guard !Task.isCancelled else { return }
+                // Never another comparison under the task-start label.
+                taskSession = nil
+                fail(.error(String(localized: "Couldn't compare this checkout with the task's start")))
+                return
+            }
+            guard !Task.isCancelled else { return }
+            taskSession = session
+            next = GitChangesSnapshot(
+                root: root, branch: status.branch, files: files, omittedCount: 0,
+                compare: .taskStart, base: BranchBase(ref: String(localized: "task start"), sha: start.snapshot),
+                countsLoaded: true
+            )
         }
         refreshError = nil
         failure = nil
@@ -997,8 +1057,14 @@ final class ChangesModel: ObservableObject {
         let root = snapshot.root
         let base = snapshot.base
         let key = draftKey
+        let session = snapshot.compare == .taskStart ? taskSession : nil
         diffTask = Task { [weak self] in
-            let result = await loader.diff(root: root, file: file, base: base)
+            let result: Result<ChangesLoader.LoadedDiff, ChangesFailure>
+            if let session {
+                result = await loader.diff(session: session, file: file)
+            } else {
+                result = await loader.diff(root: root, file: file, base: base)
+            }
             // The repository may have changed under a slow diff (the
             // source switched): only the one it was read from may show it.
             guard !Task.isCancelled, let self, self.selectedFileID == file.id,

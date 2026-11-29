@@ -102,7 +102,8 @@ struct GitRunner: Sendable {
     /// `scratch` points git at its own index and object store, so a read
     /// can stage the whole tree without touching what the person staged or
     /// adding objects to the repository.
-    func run(_ args: [String], in directory: String, limit: Int, timeout: TimeInterval, scratch: GitScratch? = nil) async -> GitOutput {
+    /// `input` is fed to git's standard input from a file.
+    func run(_ args: [String], in directory: String, limit: Int, timeout: TimeInterval, scratch: GitScratch? = nil, input: String? = nil) async -> GitOutput {
         var environment = Self.environment
         if let scratch {
             environment["GIT_INDEX_FILE"] = scratch.index
@@ -122,7 +123,8 @@ struct GitRunner: Sendable {
             arguments: Self.arguments(args, in: directory),
             environment: environment,
             limit: limit,
-            timeout: timeout
+            timeout: timeout,
+            input: input
         )
     }
 }
@@ -136,7 +138,8 @@ enum BoundedProcess {
         arguments: [String],
         environment: [String: String]? = nil,
         limit: Int,
-        timeout: TimeInterval
+        timeout: TimeInterval,
+        input: String? = nil
     ) async -> GitOutput {
         let box = BoundedProcessBox(limit: limit)
         return await withTaskCancellationHandler {
@@ -145,7 +148,8 @@ enum BoundedProcess {
                     executable: executable,
                     arguments: arguments,
                     environment: environment,
-                    timeout: timeout
+                    timeout: timeout,
+                    input: input
                 ) { continuation.resume(returning: $0) }
             }
         } onCancel: {
@@ -177,6 +181,7 @@ private final class BoundedProcessBox: @unchecked Sendable {
         arguments: [String],
         environment: [String: String]?,
         timeout: TimeInterval,
+        input: String? = nil,
         completion: @escaping @Sendable (GitOutput) -> Void
     ) {
         process.executableURL = executable
@@ -186,7 +191,7 @@ private final class BoundedProcessBox: @unchecked Sendable {
         let err = Pipe()
         process.standardOutput = out
         process.standardError = err
-        process.standardInput = FileHandle.nullDevice
+        process.standardInput = input.flatMap { FileHandle(forReadingAtPath: $0) } ?? FileHandle.nullDevice
 
         out.fileHandleForReading.readabilityHandler = { [self] handle in
             let data = handle.availableData

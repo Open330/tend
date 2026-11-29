@@ -55,6 +55,8 @@ enabled = true
 bind = "127.0.0.1:$port"
 token = "$token"
 allow_work_start = true
+[mcp.guide]
+agent = "claude"
 [pipeline.solo]
 [[pipeline.solo.agent]]
 alias = "impl"
@@ -62,7 +64,6 @@ program = "claude"
 [[route]]
 match = '^first-task-fixture$'
 pipeline = "solo"
-cwd = "$root/project"
 TOML
 
 "$sandbox" up "${sandbox_args[@]}" --config "$root/config.toml" --extra-path "$fixture_scripts"
@@ -70,11 +71,13 @@ eval "$("$sandbox" env "${sandbox_args[@]}")"
 tmux set-environment -g TIMING_ROOT "$TIMING_ROOT"
 tmux set-environment -g TIMING_TEND "$TIMING_TEND"
 tmux set-environment -g CLAUDE_CONFIG_DIR "$CLAUDE_CONFIG_DIR"
-"$sandbox" daemon "${sandbox_args[@]}"
+# The legacy route selects a team; work up uses the daemon's working
+# directory. A route that claims the folder would block the new task path.
+(cd "$root/project" && "$sandbox" daemon "${sandbox_args[@]}")
 # The operator's project picker uses recent folders. Seed only a known
 # project, with no prompt or result that could satisfy the timing checks.
 tmux new-window -d -t "$TEND_SANDBOX_HOLDER" -n project -c "$root/project" \
-  "printf '%s' '{\"session_id\":\"timing-project\",\"cwd\":\"$root/project\"}' | '$TIMING_TEND' hook claude --event session_start; sleep 60"
+  "printf '%s' '{\"session_id\":\"timing-project\",\"cwd\":\"$root/project\"}' | '$TIMING_TEND' hook claude --event session_start; sleep infinity"
 for (( attempt=0; attempt<80; attempt++ )); do
   if curl -fsS -H "Authorization: Bearer $token" "http://127.0.0.1:$port/api/fleet" 2>/dev/null | grep -F 'timing-project' >/dev/null; then
     break
