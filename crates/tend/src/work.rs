@@ -310,6 +310,48 @@ pub struct WorkPlan {
     /// caller, never from a client's request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declared_by: Option<crate::work_verify::Declarer>,
+    /// Where a task started from `tend new` (or Home's Start a task) runs,
+    /// and the Git state it started from (docs/proposals/APPROACHABLE.md,
+    /// Task contract). Absent on other Work: read that as unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout: Option<WorkCheckout>,
+}
+
+/// Whether a task runs in the checkout the person picked or in its own
+/// worktree.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckoutMode {
+    #[default]
+    Checkout,
+    Worktree,
+}
+
+/// The checkout record of a task (Task contract, `WorkPlan.checkout`).
+/// Git fields are absent for a folder that is not a Git checkout.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkCheckout {
+    pub mode: CheckoutMode,
+    /// The folder the person picked.
+    pub selected: String,
+    /// The Git toplevel of `selected`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// The directory the agent runs in.
+    pub path: String,
+    /// The branch checked out in `path` at start (absent when detached).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// The branch (or commit, when detached) the task started from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// `HEAD` at start (absent on an unborn branch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit: Option<String>,
+    /// A commit of the whole tree at start, tracked and untracked, pinned at
+    /// `refs/tend/task/<workspace>/<work>/start`. Changes are measured from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_snapshot: Option<String>,
 }
 
 impl WorkPlan {
@@ -365,6 +407,40 @@ pub struct WorkEdit {
     /// A verification edit, held to the declarer rule like the checks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify_cwd: Option<String>,
+    /// Set the task's checkout record (Task contract). Absolute paths only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout: Option<WorkCheckout>,
+    /// Refuse the edit when the Work already exists, so a new task never
+    /// joins another one by accident.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub create_only: bool,
+}
+
+fn validate_checkout(checkout: &WorkCheckout) -> Result<(), String> {
+    for (label, path) in [
+        ("selected", Some(&checkout.selected)),
+        ("source", checkout.source.as_ref()),
+        ("path", Some(&checkout.path)),
+    ] {
+        if let Some(path) = path {
+            if path.len() > 4_096 || !std::path::Path::new(path).is_absolute() {
+                return Err(format!(
+                    "checkout {label} {path:?} must be an absolute path"
+                ));
+            }
+        }
+    }
+    for (label, value) in [
+        ("branch", checkout.branch.as_ref()),
+        ("base", checkout.base.as_ref()),
+        ("base commit", checkout.base_commit.as_ref()),
+        ("start snapshot", checkout.start_snapshot.as_ref()),
+    ] {
+        if value.is_some_and(|value| value.is_empty() || value.len() > 256) {
+            return Err(format!("checkout {label} must be 1-256 characters"));
+        }
+    }
+    Ok(())
 }
 
 impl WorkEdit {
@@ -426,6 +502,7 @@ impl WorkEdit {
         self.apply_inner(identity, record, now, Some(declarer))
     }
 
+    #[allow(clippy::too_many_lines)] // one validated edit, field by field
     fn apply_inner(
         self,
         identity: &WorkIdentity,
@@ -435,6 +512,9 @@ impl WorkEdit {
     ) -> Result<WorkRecord, String> {
         validate_identity(identity)?;
         let created = record.is_none();
+        if self.create_only && !created {
+            return Err(format!("work {} already exists", identity.work_id));
+        }
         let mut record = record.unwrap_or_else(|| WorkRecord {
             identity: identity.clone(),
             metadata: WorkMetadata {
@@ -473,6 +553,10 @@ impl WorkEdit {
         plan.pipeline = edit_text(plan.pipeline, self.pipeline, 128, "pipeline")?;
         plan.prompt = edit_text(plan.prompt, self.prompt, 16_000, "prompt")?;
         plan.external = edit_text(plan.external, self.external, 256, "external")?;
+        if let Some(checkout) = self.checkout {
+            validate_checkout(&checkout)?;
+            plan.checkout = Some(checkout);
+        }
         if self.clear_priority {
             plan.priority = None;
         }
@@ -1649,5 +1733,33 @@ mod tests {
             moved.plan.unwrap().checks_dir(),
             Some(crate::test_paths::abs("/worktrees/ENG-5").as_str())
         );
+    }
+
+    #[test]
+    fn a_create_only_edit_never_joins_an_existing_work() {
+        let identity = WorkIdentity::new("tend", "TASK-A-1A2B3C4D");
+        let now = OffsetDateTime::now_utc();
+        let create = || WorkEdit {
+            title: Some("A".into()),
+            create_only: true,
+            checkout: Some(WorkCheckout {
+                selected: crate::test_paths::abs("/src/app"),
+                path: crate::test_paths::abs("/src/app"),
+                ..WorkCheckout::default()
+            }),
+            ..WorkEdit::default()
+        };
+        let made = create().apply(&identity, None, now).unwrap();
+        assert!(made.plan.as_ref().unwrap().checkout.is_some());
+        assert!(create().apply(&identity, Some(made), now).is_err());
+        let relative = WorkEdit {
+            checkout: Some(WorkCheckout {
+                selected: "app".into(),
+                path: "app".into(),
+                ..WorkCheckout::default()
+            }),
+            ..WorkEdit::default()
+        };
+        assert!(relative.apply(&identity, None, now).is_err());
     }
 }
