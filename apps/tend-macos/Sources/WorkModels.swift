@@ -161,12 +161,12 @@ struct TendOperatorMessage: Identifiable, Hashable, Sendable {
     var isHumanRequest: Bool { request.to.console == true && request.from.console != true }
     var counterpart: TendCollaborationParticipant { isHumanRequest ? request.from : request.to }
     var needsReply: Bool {
-        if isHumanRequest { return request.needsHumanResponse }
+        if isHumanRequest { return request.asksPersonToDecide }
         return request.expectsReply && request.reply == nil && !["completed", "cancelled", "expired"].contains(request.status)
     }
     var hasUnreadReply: Bool { !isHumanRequest && request.reply != nil && request.replyReadAt == nil }
     var needsHumanDecision: Bool {
-        if isHumanRequest { return request.needsHumanResponse }
+        if isHumanRequest { return request.asksPersonToDecide }
         let terminalStatus = request.reply?.status ?? request.status
         return ["blocked", "declined", "failed"].contains(terminalStatus)
     }
