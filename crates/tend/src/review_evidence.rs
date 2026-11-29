@@ -19,6 +19,8 @@ pub const CAPABILITY: &str = "review_evidence_diff_v1";
 const PATCH_BYTES: usize = 96 * 1024;
 const METADATA_BYTES: usize = 512 * 1024;
 const FILE_LIMIT: usize = 200;
+// Leave room for quoting and the fixed arguments on Windows.
+const PRIVATE_PATHSPEC_BYTES: usize = 8 * 1024;
 const GIT_TIMEOUT: Duration = Duration::from_secs(4);
 static GIT_READS: Semaphore = Semaphore::const_new(2);
 
@@ -39,6 +41,7 @@ pub enum DiffStatus {
         summary: DiffSummary,
         files: Vec<DiffFile>,
         files_omitted: usize,
+        private_paths_omitted: usize,
         diff: String,
         truncated: bool,
     },
@@ -75,6 +78,9 @@ pub enum Reason {
     StoreUnavailable,
     NoCheckoutRecord,
     NoStartSnapshot,
+    NoBaseCommit,
+    NotFromTask,
+    PrivateBaselineUnavailable,
     NoRevision,
     CheckoutMissing,
     RevisionMissing,
@@ -83,6 +89,7 @@ pub enum Reason {
     HostUnreachable,
     Unsupported,
     TimedOut,
+    SourceMismatch,
     Busy,
     DiffFailed,
 }
@@ -94,6 +101,13 @@ impl Reason {
             Self::StoreUnavailable => "The source host could not read its review store.",
             Self::NoCheckoutRecord => "This review has no recorded task checkout.",
             Self::NoStartSnapshot => "The task has no recorded starting snapshot.",
+            Self::NoBaseCommit => "The task has no committed Git baseline to verify.",
+            Self::NotFromTask => {
+                "The result commit does not descend from the task's starting commit."
+            }
+            Self::PrivateBaselineUnavailable => {
+                "The source host could not safely exclude private changes in the starting snapshot."
+            }
             Self::NoRevision => "This review does not specify one full Git commit ID.",
             Self::CheckoutMissing => "The recorded checkout is missing or inaccessible.",
             Self::RevisionMissing => "A recorded commit is missing from the checkout.",
@@ -102,6 +116,9 @@ impl Reason {
             Self::HostUnreachable => "The source host could not be reached.",
             Self::Unsupported => "Upgrade Tend on the source host to open this diff.",
             Self::TimedOut => "The source host timed out while reading the diff.",
+            Self::SourceMismatch => {
+                "The source host returned an invalid or mismatched review diff."
+            }
             Self::Busy => "The source host is already reading diffs. Try again.",
             Self::DiffFailed => "Git could not generate the diff on the source host.",
         }
@@ -147,25 +164,91 @@ pub(crate) async fn fetch(
                 };
                 let remote = async {
                     fleet?
-                        .execute(alias, command, Duration::from_secs(6))
+                        .execute(alias, command, Duration::from_secs(7))
                         .await
-                        .ok()?
-                        .review_evidence_diff
+                        .ok()
                 };
                 match tokio::time::timeout(Duration::from_secs(6), remote).await {
-                    Ok(Some(response)) if response.review_id == review_id => {
-                        return Ok(ReviewEvidenceDiff {
-                            host: alias.to_owned(),
-                            ..*response
-                        });
+                    Ok(Some(response)) if response.accepted => {
+                        match response.review_evidence_diff {
+                            Some(response) if valid_response(&response, &review_id) => {
+                                return Ok(ReviewEvidenceDiff {
+                                    host: alias.to_owned(),
+                                    ..*response
+                                });
+                            }
+                            _ => Err(Reason::SourceMismatch),
+                        }
                     }
-                    _ => Err(Reason::HostUnreachable),
+                    Ok(_) => Err(Reason::HostUnreachable),
+                    Err(_) => Err(Reason::TimedOut),
                 }
             }
         }
         _ => Err(Reason::HostUnreachable),
     };
     Ok(result(review_id, alias.to_owned(), evidence))
+}
+
+fn valid_response(response: &ReviewEvidenceDiff, review_id: &str) -> bool {
+    if response.review_id != review_id {
+        return false;
+    }
+    let DiffStatus::Available {
+        base_revision,
+        revision,
+        summary,
+        files,
+        files_omitted,
+        diff,
+        ..
+    } = &response.evidence
+    else {
+        return true;
+    };
+    if !full_oid(base_revision)
+        || !full_oid(revision)
+        || diff.len() > PATCH_BYTES
+        || files.len() > FILE_LIMIT
+        || summary.binary > summary.files
+        || summary.files.checked_sub(files.len()) != Some(*files_omitted)
+    {
+        return false;
+    }
+    let mut visible = DiffSummary::default();
+    let mut path_bytes = 0;
+    for file in files {
+        path_bytes += file.path.len() + file.old_path.as_ref().map_or(0, String::len);
+
+        if path_bytes > METADATA_BYTES * 3
+            || file.path.is_empty()
+            || !matches!(file.status, 'A' | 'D' | 'M' | 'R')
+            || (file.status == 'R') != file.old_path.as_ref().is_some_and(|path| !path.is_empty())
+        {
+            return false;
+        }
+        match (file.added, file.deleted) {
+            (Some(added), Some(deleted)) => {
+                let Some(added) = visible.added.checked_add(added) else {
+                    return false;
+                };
+                let Some(deleted) = visible.deleted.checked_add(deleted) else {
+                    return false;
+                };
+                visible.added = added;
+                visible.deleted = deleted;
+            }
+            (None, None) => visible.binary += 1,
+            _ => return false,
+        }
+    }
+    visible.added <= summary.added
+        && visible.deleted <= summary.deleted
+        && visible.binary <= summary.binary
+        && (*files_omitted != 0
+            || (visible.added == summary.added
+                && visible.deleted == summary.deleted
+                && visible.binary == summary.binary))
 }
 
 fn result(
@@ -240,6 +323,84 @@ async fn compare(
     base_revision: String,
     revision: String,
 ) -> Result<DiffStatus, Reason> {
+    let root = checkout_root(checkout).await?;
+    let path = root.as_path();
+    let committed = checkout
+        .base_commit
+        .as_deref()
+        .filter(|oid| full_oid(oid))
+        .ok_or(Reason::NoBaseCommit)?;
+    for oid in [base_revision.as_str(), revision.as_str(), committed] {
+        // ^{commit} requires a commit, and the identity check also refuses a
+        // tag object or a ref whose name happens to look like a complete OID.
+        let object = format!("{oid}^{{commit}}");
+        let (resolved, _) = git(
+            path,
+            &["rev-parse", "--verify", "--end-of-options", &object],
+            128,
+            Reason::RevisionMissing,
+        )
+        .await?;
+        if !String::from_utf8_lossy(&resolved)
+            .trim()
+            .eq_ignore_ascii_case(oid)
+        {
+            return Err(Reason::RevisionMissing);
+        }
+    }
+    git(
+        path,
+        &["merge-base", "--is-ancestor", committed, &revision],
+        128,
+        Reason::NotFromTask,
+    )
+    .await?;
+    let excludes = private_paths(path, committed, &base_revision).await?;
+    let (metadata, too_large) = comparison(
+        path,
+        &base_revision,
+        &revision,
+        &["--raw", "--numstat", "-z"],
+        &excludes,
+        METADATA_BYTES,
+    )
+    .await?;
+    if too_large {
+        return Err(Reason::TooLarge);
+    }
+    let (summary, files) = summarize(&metadata).ok_or(Reason::DiffFailed)?;
+    let files_omitted = summary.files - files.len();
+    let (patch, mut truncated) = comparison(
+        path,
+        &base_revision,
+        &revision,
+        &["--patch", "--unified=3"],
+        &excludes,
+        PATCH_BYTES,
+    )
+    .await?;
+    let mut diff = String::from_utf8_lossy(&patch).into_owned();
+    if diff.len() > PATCH_BYTES {
+        let mut boundary = PATCH_BYTES;
+        while !diff.is_char_boundary(boundary) {
+            boundary -= 1;
+        }
+        diff.truncate(boundary);
+        truncated = true;
+    }
+    Ok(DiffStatus::Available {
+        base_revision,
+        revision,
+        summary,
+        files,
+        files_omitted,
+        private_paths_omitted: excludes.len(),
+        diff,
+        truncated,
+    })
+}
+
+async fn checkout_root(checkout: &WorkCheckout) -> Result<std::path::PathBuf, Reason> {
     let path = Path::new(&checkout.path);
     if !path.is_absolute() || !tokio::fs::metadata(path).await.is_ok_and(|m| m.is_dir()) {
         return Err(Reason::CheckoutMissing);
@@ -272,63 +433,65 @@ async fn compare(
     if too_long || actual != declared {
         return Err(Reason::NotGit);
     }
-    for oid in [&base_revision, &revision] {
-        // ^{commit} requires a commit, and the identity check also refuses a
-        // tag object or a ref whose name happens to look like a complete OID.
-        let object = format!("{oid}^{{commit}}");
-        let (resolved, _) = git(
-            path,
-            &["rev-parse", "--verify", "--end-of-options", &object],
-            128,
-            Reason::RevisionMissing,
-        )
-        .await?;
-        if !String::from_utf8_lossy(&resolved)
-            .trim()
-            .eq_ignore_ascii_case(oid)
-        {
-            return Err(Reason::RevisionMissing);
-        }
+    Ok(actual)
+}
+
+async fn private_paths(
+    path: &Path,
+    committed: &str,
+    snapshot: &str,
+) -> Result<Vec<String>, Reason> {
+    if snapshot.eq_ignore_ascii_case(committed) {
+        return Ok(Vec::new());
     }
-    let (metadata, too_large) = comparison(
+    // Starting snapshots can include the user's uncommitted content. Omit
+    // every path that differed from the committed start. Git applies the
+    // exclusions before rename detection, protecting hunks and path names.
+    let (paths, truncated) = git(
         path,
-        &base_revision,
-        &revision,
-        &["--raw", "--numstat", "-z"],
-        METADATA_BYTES,
+        &[
+            "diff-tree",
+            "-r",
+            "--no-commit-id",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--name-only",
+            "--no-renames",
+            "--no-relative",
+            "--ignore-submodules=dirty",
+            "-z",
+            committed,
+            snapshot,
+            "--",
+        ],
+        PRIVATE_PATHSPEC_BYTES,
+        Reason::PrivateBaselineUnavailable,
     )
     .await?;
-    if too_large {
-        return Err(Reason::TooLarge);
+    if truncated {
+        return Err(Reason::PrivateBaselineUnavailable);
     }
-    let (summary, files) = summarize(&metadata).ok_or(Reason::DiffFailed)?;
-    let files_omitted = summary.files - files.len();
-    let (patch, mut truncated) = comparison(
-        path,
-        &base_revision,
-        &revision,
-        &["--patch", "--unified=3"],
-        PATCH_BYTES,
-    )
-    .await?;
-    let mut diff = String::from_utf8_lossy(&patch).into_owned();
-    if diff.len() > PATCH_BYTES {
-        let mut boundary = PATCH_BYTES;
-        while !diff.is_char_boundary(boundary) {
-            boundary -= 1;
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let paths = paths
+        .strip_suffix(&[0])
+        .ok_or(Reason::PrivateBaselineUnavailable)?;
+    let mut excludes = Vec::new();
+    let mut bytes = 0;
+    for name in paths.split(|b| *b == 0) {
+        let name = std::str::from_utf8(name).map_err(|_| Reason::PrivateBaselineUnavailable)?;
+        if name.is_empty() {
+            return Err(Reason::PrivateBaselineUnavailable);
         }
-        diff.truncate(boundary);
-        truncated = true;
+        let literal = format!(":(exclude,literal){name}");
+        bytes += literal.len() + 1;
+        if bytes > PRIVATE_PATHSPEC_BYTES {
+            return Err(Reason::PrivateBaselineUnavailable);
+        }
+        excludes.push(literal);
     }
-    Ok(DiffStatus::Available {
-        base_revision,
-        revision,
-        summary,
-        files,
-        files_omitted,
-        diff,
-        truncated,
-    })
+    Ok(excludes)
 }
 
 async fn comparison(
@@ -336,6 +499,7 @@ async fn comparison(
     base: &str,
     revision: &str,
     mode: &[&str],
+    excludes: &[String],
     limit: usize,
 ) -> Result<(Vec<u8>, bool), Reason> {
     let mut args = vec![
@@ -355,6 +519,7 @@ async fn comparison(
     ];
     args.extend_from_slice(mode);
     args.extend_from_slice(&[base, revision, "--"]);
+    args.extend(excludes.iter().map(String::as_str));
     git(path, &args, limit, Reason::DiffFailed).await
 }
 
@@ -412,7 +577,7 @@ async fn git(
         .await
         .map_err(|_| Reason::DiffFailed)?;
     if bytes.len() > limit {
-        child.kill().await.ok();
+        let _ = child.kill().await;
         bytes.truncate(limit);
         return Ok((bytes, true));
     }
@@ -522,18 +687,27 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one review fixture covers patch limits and private paths
     async fn review_fetch_compares_the_recorded_trees_with_complete_summary() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path();
         git_fixture(path, &["init", "--template="]);
         std::fs::write(path.join("old name"), "old content\n").unwrap();
         std::fs::write(path.join("deleted"), "remove\n").unwrap();
+        std::fs::write(path.join("a-dirty"), "original\n").unwrap();
         git_fixture(path, &["add", "--all"]);
         git_fixture(path, &["commit", "-m", "start"]);
+        let committed = git_fixture(path, &["rev-parse", "HEAD"]);
+        std::fs::write(path.join(".env"), "UNTRACKED_SECRET\n").unwrap();
+        std::fs::write(path.join("a-dirty"), "TRACKED_SECRET\n").unwrap();
+        git_fixture(path, &["add", "--all"]);
+        git_fixture(path, &["commit", "-m", "start snapshot"]);
         let base = git_fixture(path, &["rev-parse", "HEAD"]);
+        git_fixture(path, &["reset", "--hard", &committed]);
         std::fs::rename(path.join("old name"), path.join("renamed")).unwrap();
         std::fs::remove_file(path.join("deleted")).unwrap();
         std::fs::write(path.join("binary"), [0, 1, 2]).unwrap();
+        std::fs::write(path.join("a-dirty"), "result changes the private path\n").unwrap();
         std::fs::write(path.join("patch"), "result\n".repeat(PATCH_BYTES / 4)).unwrap();
         for number in 0..FILE_LIMIT {
             std::fs::write(path.join(format!("small-{number:04}")), "line\n").unwrap();
@@ -557,6 +731,7 @@ mod tests {
                         selected: path.to_str().unwrap().into(),
                         source: Some(path.to_str().unwrap().into()),
                         start_snapshot: Some(base.clone()),
+                        base_commit: Some(committed),
                         ..WorkCheckout::default()
                     }),
                     ..WorkEdit::default()
@@ -602,6 +777,7 @@ mod tests {
             summary,
             files,
             files_omitted,
+            private_paths_omitted,
             diff,
             truncated,
         } = result.evidence
@@ -616,6 +792,13 @@ mod tests {
         assert_eq!(summary.binary, 1);
         assert_eq!(files.len(), FILE_LIMIT);
         assert_eq!(files_omitted, 4);
+        assert_eq!(private_paths_omitted, 2);
+        assert!(!files
+            .iter()
+            .any(|file| matches!(file.path.as_str(), ".env" | "a-dirty")));
+        assert!(!diff.contains(".env"));
+        assert!(!diff.contains("a-dirty"));
+        assert!(!diff.contains("_SECRET"));
         let rename = files.iter().find(|file| file.status == 'R').unwrap();
         assert_eq!(rename.path, "renamed");
         assert_eq!(rename.old_path.as_deref(), Some("old name"));
@@ -624,5 +807,40 @@ mod tests {
         assert!(diff.contains("+result"));
         assert!(!diff.contains("working tree only"));
         assert!(!diff.contains("later"));
+    }
+
+    #[tokio::test]
+    async fn review_evidence_refuses_off_task_and_rebased_revisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        git_fixture(path, &["init", "--template="]);
+        git_fixture(path, &["commit", "--allow-empty", "-m", "root"]);
+        let root = git_fixture(path, &["rev-parse", "HEAD"]);
+        std::fs::write(path.join("before"), "at task start\n").unwrap();
+        git_fixture(path, &["add", "before"]);
+        git_fixture(path, &["commit", "-m", "task start"]);
+        let base = git_fixture(path, &["rev-parse", "HEAD"]);
+        std::fs::write(path.join("result"), "task result\n").unwrap();
+        git_fixture(path, &["add", "result"]);
+        git_fixture(path, &["commit", "-m", "task result"]);
+        let tree = git_fixture(path, &["rev-parse", "HEAD^{tree}"]);
+        let unrelated = git_fixture(path, &["commit-tree", &tree, "-m", "unrelated"]);
+        git_fixture(path, &["rebase", "--onto", &root, &base]);
+        let rebased = git_fixture(path, &["rev-parse", "HEAD"]);
+
+        let path = path.to_str().unwrap();
+        let checkout = WorkCheckout {
+            path: path.into(),
+            selected: path.into(),
+            source: Some(path.into()),
+            base_commit: Some(base.clone()),
+            ..WorkCheckout::default()
+        };
+        for revision in [unrelated, rebased] {
+            assert!(matches!(
+                compare(&checkout, base.clone(), revision).await,
+                Err(Reason::NotFromTask)
+            ));
+        }
     }
 }

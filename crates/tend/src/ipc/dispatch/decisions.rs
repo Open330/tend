@@ -132,6 +132,8 @@ pub(super) async fn handle(
             *kind = "review_evidence_diff";
             // Like other operator-only cross-host actions, this IPC entry is
             // available to the Mac app but not to an agent using its local socket.
+            // Eligibility uses socket peer credentials and process ancestry.
+            // There is no caller-supplied console declaration on this read.
             if host.is_some() {
                 if let Some(refusal) = Box::pin(refuse_agent_caller(
                     ctx,

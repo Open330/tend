@@ -561,18 +561,43 @@ pub(super) async fn review_evidence_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Query(query): Query<ReviewEvidenceQuery>,
+    headers: HeaderMap,
+    device: Option<axum::Extension<super::devices::DeviceAuth>>,
 ) -> Response {
-    match crate::review_evidence::fetch(
+    use crate::review_evidence::DiffStatus;
+
+    let (by, account) = operator_identity(&state, &headers, device.as_deref());
+    let result = crate::review_evidence::fetch(
         &state.reviews,
         &state.work_store,
         state.fleet.as_ref(),
-        id,
+        id.clone(),
         query.host.as_deref(),
     )
-    .await
-    {
+    .await;
+    let (status, host, outcome) = match &result {
+        Ok(evidence) => (
+            StatusCode::OK,
+            Some(evidence.host.as_str()),
+            match &evidence.evidence {
+                DiffStatus::Available { .. } => json!("available"),
+                DiffStatus::Unavailable { reason, .. } => json!(reason),
+            },
+        ),
+        Err(_) => (
+            StatusCode::FORBIDDEN,
+            query.host.as_deref(),
+            json!("scope_denied"),
+        ),
+    };
+    audit(state.decision_audit.as_ref(), json!({
+        "at": time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).ok(),
+        "by": by, "account": account, "action": "review_evidence_diff",
+        "host": host, "id": id, "outcome": outcome, "status": status.as_u16()
+    })).await;
+    match result {
         Ok(evidence) => Json(evidence).into_response(),
-        Err(refusal) => error(StatusCode::FORBIDDEN, refusal.to_string()),
+        Err(refusal) => error(status, refusal.to_string()),
     }
 }
 

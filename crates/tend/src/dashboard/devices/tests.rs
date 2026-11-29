@@ -1984,7 +1984,13 @@ async fn the_http_history_lists_closures_only_when_asked() {
 #[tokio::test]
 async fn review_evidence_respects_decision_scope_and_accepts_only_the_review_locator() {
     let (reviews, id) = review_store().await;
-    let app = router(state(Some(TOKEN)).with_reviews(reviews));
+    let dir = tempfile::tempdir().unwrap();
+    let audit = dir.path().join("decisions.jsonl");
+    let app = router(
+        state(Some(TOKEN))
+            .with_reviews(reviews)
+            .with_decision_audit(Some(audit.clone())),
+    );
     let (decide, device) = pair(&app, "decision phone").await;
     let (operate, _) = pair_with(&app, "operator phone", Some("operate"), Some("operate")).await;
     let uri = format!("/api/decisions/reviews/{id}/evidence");
@@ -2001,6 +2007,17 @@ async fn review_evidence_respects_decision_scope_and_accepts_only_the_review_loc
         assert_eq!(body["review_id"], id);
         assert_eq!(body["reason"], "no_checkout_record");
     }
+    let audit = std::fs::read_to_string(audit).unwrap();
+    assert!(audit
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .any(|line| {
+            line["action"] == "review_evidence_diff"
+                && line["id"] == id
+                && line["account"]["device"] == device
+                && line["outcome"] == "no_checkout_record"
+        }));
+
     for query in ["path=%2Ftmp", "revision=main", "host=local&host=rtzr"] {
         let uri = format!("{uri}?{query}");
         let (status, _) = call(&app, "GET", &uri, Some(&decide), None).await;

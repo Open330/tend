@@ -4294,7 +4294,9 @@ mod tests {
     #[tokio::test]
     async fn review_evidence_routes_the_exact_id_to_its_control_host() {
         use crate::fleet::{FleetCommandResult, HostAccessMode};
-        use crate::review_evidence::{DiffStatus, DiffSummary, ReviewEvidenceDiff, CAPABILITY};
+        use crate::review_evidence::{
+            DiffFile, DiffStatus, DiffSummary, ReviewEvidenceDiff, CAPABILITY,
+        };
 
         let store = Arc::new(crate::fleet::FleetStore::new());
         let mut control = fleet_host("rtzr", "dev");
@@ -4357,15 +4359,33 @@ mod tests {
                         added: 1,
                         ..DiffSummary::default()
                     },
-                    files: Vec::new(),
+                    files: vec![DiffFile {
+                        path: "result".into(),
+                        old_path: None,
+                        status: 'A',
+                        added: Some(1),
+                        deleted: Some(0),
+                    }],
                     files_omitted: 0,
+                    private_paths_omitted: 0,
                     diff: "+source content".into(),
                     truncated: false,
                 },
             };
             command
                 .reply
-                .send(Ok(FleetCommandResult::review_evidence_diff(evidence)))
+                .send(Ok(FleetCommandResult::review_evidence_diff(
+                    evidence.clone(),
+                )))
+                .unwrap();
+            let command = commands.recv().await.unwrap();
+            let mismatched = ReviewEvidenceDiff {
+                review_id: "rv_someone_else".into(),
+                ..evidence
+            };
+            command
+                .reply
+                .send(Ok(FleetCommandResult::review_evidence_diff(mismatched)))
                 .unwrap();
         });
         let response = request("rtzr", Some("s3cret")).await;
@@ -4378,6 +4398,8 @@ mod tests {
         assert_eq!(result["review_id"], "rv_fixture");
         assert_eq!(result["host"], "rtzr");
         assert_eq!(result["diff"], "+source content");
+        let result = body_json(request("rtzr", Some("s3cret")).await).await;
+        assert_eq!(result["reason"], "source_mismatch");
         source.await.unwrap();
     }
 
