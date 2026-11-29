@@ -150,18 +150,26 @@ enum Cmd {
     New(task_start::Args),
     #[command(flatten)]
     AgentView(AgentViewCmd),
-    /// List active agents as a human-readable table.
+    /// What needs you, what is working, and one line for the rest.
+    ///
+    /// Lists your turn (decisions and agents waiting on you) and working
+    /// agents; idle agents fold into one `Idle (N): … · Earlier (M)` line.
+    /// `--all` shows every agent in the session / window / pane tree.
     Status {
         /// One-shot visual theme override.
         #[arg(long, value_enum, conflicts_with = "json")]
         theme: Option<ThemeArg>,
-        /// One row per agent instead of the session / window / pane tree.
+        /// Every agent, in the session / window / pane tree.
+        #[arg(short, long, conflicts_with = "json")]
+        all: bool,
+        /// One row per agent (every agent) instead of the tree.
         #[arg(long, conflicts_with = "json")]
         flat: bool,
         /// Emit a stable JSON snapshot for desktop widgets and other integrations.
         #[arg(long)]
         json: bool,
-        /// Also list where each agent's current state came from (a hook, the
+        /// Show prompts as delivered (tend's `[tend:…]` markers included), and
+        /// list where each agent's current state came from (a hook, the
         /// Codex rollout, the screen, a timer, …); `~` marks a heuristic.
         #[arg(short, long, conflicts_with = "json")]
         verbose: bool,
@@ -356,6 +364,10 @@ enum Cmd {
         /// detached SDK session.
         #[arg(long)]
         include_paneless: bool,
+        /// List agents idle for over a day too. By default they fold into
+        /// the footer's `Earlier (N)`; `E` toggles it at runtime.
+        #[arg(short, long)]
+        all: bool,
         /// Default expansion depth: session, window (default), or pane.
         #[arg(long, value_enum)]
         view: Option<WatchViewArg>,
@@ -451,6 +463,14 @@ enum Cmd {
         /// List every check, including the ones that pass.
         #[arg(short, long)]
         verbose: bool,
+        /// Can Tend see your agents? Per provider: hook installed and the
+        /// last event's age. Per pane: observed or not, and why. Read-only.
+        #[arg(long)]
+        observe: bool,
+        /// With `--observe`: make a stand-in agent wait in a scratch tmux
+        /// server and check hook → tendd → `tend go`. Removes it after.
+        #[arg(long, requires = "observe")]
+        self_test: bool,
     },
     /// Start, stop, restart, or inspect the local tendd process.
     Daemon {
@@ -1319,6 +1339,7 @@ mod hook_handlers;
 use hook_handlers::handle_hook;
 
 mod status_handlers;
+mod status_triage;
 use status_handlers::{
     cmd_panes, cmd_recap, cmd_status, cmd_status_line, icon_set, pane_display, relative_time,
     set_icon_set, state_icon, state_style, terminal_width, truncate_cell, use_colors,

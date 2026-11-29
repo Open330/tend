@@ -1,0 +1,448 @@
+//! `tend status` by default: what needs you, what is working, and one line
+//! for the rest. `--all` keeps the full session / window / pane tree.
+//!
+//! "Your turn" is the decisions tendd holds for the person (FYIs left out,
+//! as on Home) and the agents blocked on input, a choice, or an error.
+//! Idle agents fold into one line, split by the same one-day cut Home's
+//! "Earlier" row uses ([`tend::home_board::RECENT_FINISH`]).
+
+use std::fmt::Write as _;
+
+use tend::decision_queue::HumanRequestEntry;
+
+use crate::status_handlers::{
+    pane_display, relative_time, status_state_cell, status_state_label, status_text,
+    status_tree_table, truncate_cell,
+};
+use crate::{Agent, AgentKind, AgentState, Cell, CliTheme, OffsetDateTime, TableTone};
+
+/// The agents of one snapshot, sorted into what the default view shows.
+#[derive(Debug, Default)]
+pub(crate) struct Triage<'a> {
+    /// Waiting on input or a choice, or stopped on an error: longest first.
+    pub(crate) your_turn: Vec<&'a Agent>,
+    /// Working or starting: latest activity first.
+    pub(crate) working: Vec<&'a Agent>,
+    /// Idle or stopped within the last day.
+    pub(crate) idle_today: usize,
+    /// Idle or stopped for longer: Home's "Earlier".
+    pub(crate) earlier: usize,
+}
+
+/// Whether an idle agent belongs to "Earlier" (idle for over a day).
+pub(crate) fn is_earlier(agent: &Agent, now: OffsetDateTime) -> bool {
+    matches!(agent.state, AgentState::Idle | AgentState::Stopped)
+        && now - agent.last_activity_at > tend::home_board::RECENT_FINISH
+}
+
+pub(crate) fn triage(agents: &[Agent], now: OffsetDateTime) -> Triage<'_> {
+    let mut out = Triage::default();
+    for agent in agents {
+        // The same rule `tend go` jumps by: a blocking state, or an idle
+        // agent whose last turn asked the person something.
+        if crate::attend::agent_needs_attention(agent) {
+            out.your_turn.push(agent);
+            continue;
+        }
+        match agent.state {
+            AgentState::WaitingInput | AgentState::WaitingChoice | AgentState::Error => {
+                out.your_turn.push(agent);
+            }
+            AgentState::Working | AgentState::Starting => out.working.push(agent),
+            AgentState::Idle | AgentState::Stopped => {
+                if is_earlier(agent, now) {
+                    out.earlier += 1;
+                } else {
+                    out.idle_today += 1;
+                }
+            }
+        }
+    }
+    out.your_turn.sort_by(|a, b| {
+        waiting_since(a)
+            .cmp(&waiting_since(b))
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
+    out.working.sort_by(|a, b| {
+        b.last_activity_at
+            .cmp(&a.last_activity_at)
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
+    out
+}
+
+/// When the agent started waiting on the person.
+fn waiting_since(agent: &Agent) -> OffsetDateTime {
+    agent
+        .awaiting_reply()
+        .map_or(agent.state_entered_at, |asked| asked.since)
+}
+
+/// Decisions from tendd's queue the status view lists, and what it only
+/// counts.
+#[derive(Debug, Default)]
+pub(crate) struct Decisions {
+    pub(crate) asks: Vec<HumanRequestEntry>,
+    /// More asks than were read.
+    pub(crate) more: bool,
+    pub(crate) reviews: u64,
+    pub(crate) fyi: usize,
+    pub(crate) unavailable: Vec<String>,
+}
+
+impl From<crate::attend::PendingDecisions> for Decisions {
+    fn from(pending: crate::attend::PendingDecisions) -> Self {
+        Self {
+            // A request whose subject is gone can no longer be answered;
+            // `tend review queue` folds it the same way.
+            asks: pending
+                .human
+                .into_iter()
+                .filter(|entry| entry.unanswerable.is_none())
+                .collect(),
+            more: pending.more_human,
+            reviews: pending.reviews,
+            fyi: pending.fyi,
+            unavailable: pending.unavailable,
+        }
+    }
+}
+
+/// What a row says: an agent's question while it waits, else its task's
+/// title when the prompt is tend's own delivery marker, else the prompt.
+/// `raw` (`--verbose`) shows the prompt as delivered.
+pub(crate) fn row_text(agent: &Agent, raw: bool) -> String {
+    let prompt = agent.last_prompt.as_deref().unwrap_or("-");
+    if raw {
+        return prompt.lines().next().unwrap_or("").to_string();
+    }
+    let waiting = matches!(
+        agent.state,
+        AgentState::WaitingInput | AgentState::WaitingChoice | AgentState::Error
+    );
+    if let Some(asked) = agent.awaiting_reply() {
+        return format!("? {}", asked.question.trim());
+    }
+    if waiting {
+        if let Some(note) = agent
+            .last_notification
+            .as_deref()
+            .map(str::trim)
+            .filter(|note| !note.is_empty())
+        {
+            let marked = note.starts_with(tend::worker_startup::LAUNCH_NOTICE);
+            return format!("{}{note}", if marked { "⚠ " } else { "? " });
+        }
+    }
+    let trimmed = prompt.trim_start();
+    let marker = trimmed.starts_with("[tend:") || trimmed.starts_with("<pasted_content");
+    if marker {
+        if let Some(title) = agent
+            .ai_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+        {
+            return title.to_string();
+        }
+    }
+    status_text(agent)
+}
+
+fn location(agent: &Agent, panes: &[tend::tmux::PaneInfo]) -> String {
+    let kind = if agent.kind == AgentKind::Task {
+        "task"
+    } else {
+        crate::watch::agent_kind_short(agent.kind)
+    };
+    format!("{} · {kind}", pane_display(agent, panes))
+}
+
+fn plural(count: usize) -> &'static str {
+    if count == 1 {
+        ""
+    } else {
+        "s"
+    }
+}
+
+/// The default `tend status` screen.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_triage(
+    agents: &[Agent],
+    panes: &[tend::tmux::PaneInfo],
+    decisions: &Decisions,
+    now: OffsetDateTime,
+    theme: CliTheme,
+    terminal_width: usize,
+    raw: bool,
+) -> String {
+    let triage = triage(agents, now);
+    let (mut table, layout, name_width, prompt_width) = status_tree_table(theme, terminal_width);
+    let agent_row = |agent: &Agent| -> Vec<Cell> {
+        let state = if agent.awaiting_reply().is_some() {
+            "asked"
+        } else {
+            status_state_label(agent.state, layout)
+        }
+        .to_string();
+        let since = if matches!(agent.state, AgentState::Working | AgentState::Starting) {
+            agent.last_activity_at
+        } else {
+            waiting_since(agent)
+        };
+        vec![
+            Cell::new(truncate_cell(&location(agent, panes), name_width)),
+            status_state_cell(&state, agent.state, theme),
+            theme.right_cell(truncate_cell(&relative_time(now, since), 7), TableTone::Dim),
+            Cell::new(truncate_cell(&row_text(agent, raw), prompt_width)),
+        ]
+    };
+    let header = |label: String| -> Vec<Cell> {
+        vec![
+            theme.cell(truncate_cell(&label, name_width), TableTone::Header),
+            Cell::new(""),
+            Cell::new(""),
+            Cell::new(""),
+        ]
+    };
+
+    let your_turn = triage.your_turn.len() + decisions.asks.len();
+    let mut rows = 0;
+    if your_turn > 0 {
+        table.add_row(header(format!(
+            "Your turn ({your_turn}{})",
+            if decisions.more { "+" } else { "" }
+        )));
+        for entry in &decisions.asks {
+            table.add_row(vec![
+                Cell::new(truncate_cell(
+                    &format!("{} · ask", crate::review_cmd::asker(entry)),
+                    name_width,
+                )),
+                theme.cell("decide", TableTone::Header),
+                theme.right_cell(
+                    truncate_cell(&relative_time(now, entry.created_at), 7),
+                    TableTone::Dim,
+                ),
+                Cell::new(truncate_cell(
+                    crate::review_cmd::first_line(&entry.body),
+                    prompt_width,
+                )),
+            ]);
+        }
+        for agent in &triage.your_turn {
+            table.add_row(agent_row(agent));
+        }
+        rows += 1;
+    }
+    if !triage.working.is_empty() {
+        table.add_row(header(format!("Working ({})", triage.working.len())));
+        for agent in &triage.working {
+            table.add_row(agent_row(agent));
+        }
+        rows += 1;
+    }
+
+    let mut out = String::new();
+    if rows > 0 {
+        let _ = writeln!(out, "{table}");
+    } else {
+        out.push_str("Nothing needs you and nothing is working.\n");
+    }
+    let idle = triage.idle_today + triage.earlier;
+    if idle > 0 {
+        let _ = write!(out, "Idle ({idle}): {} today", triage.idle_today);
+        let _ = write!(out, " · Earlier ({})", triage.earlier);
+        out.push_str(" — `tend status --all` lists every agent\n");
+    }
+    let mut also = Vec::new();
+    if decisions.reviews > 0 {
+        also.push(format!(
+            "{} result{} to review",
+            decisions.reviews,
+            plural(usize::try_from(decisions.reviews).unwrap_or(usize::MAX))
+        ));
+    }
+    if decisions.fyi > 0 {
+        also.push(format!("{} FYI{}", decisions.fyi, plural(decisions.fyi)));
+    }
+    if !also.is_empty() {
+        let _ = writeln!(out, "{}: tend review queue", also.join(" · "));
+    }
+    if your_turn > 0 {
+        out.push_str("Answer: `tend go` jumps to the agent; `tend watch` (key e) answers an ask\n");
+    }
+    for source in &decisions.unavailable {
+        let _ = writeln!(out, "unavailable: {source}");
+    }
+    out.trim_end().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use time::Duration;
+
+    fn agent(session: &str, state: AgentState, idle_for: Duration, prompt: &str) -> Agent {
+        let now = OffsetDateTime::now_utc();
+        let mut agent = crate::tests::agent(session, Some("%1"), state, prompt);
+        agent.last_activity_at = now - idle_for;
+        agent.state_entered_at = now - idle_for;
+        agent
+    }
+
+    #[test]
+    fn idle_agents_fold_into_today_and_earlier() {
+        let now = OffsetDateTime::now_utc();
+        let agents = vec![
+            agent("w", AgentState::Working, Duration::seconds(3), "build it"),
+            agent("q", AgentState::WaitingInput, Duration::minutes(4), "ask"),
+            agent("e", AgentState::Error, Duration::minutes(9), "boom"),
+            agent("t", AgentState::Idle, Duration::hours(3), "done today"),
+            agent("o", AgentState::Idle, Duration::days(3), "old"),
+            agent("s", AgentState::Stopped, Duration::days(9), "older"),
+        ];
+        let triage = triage(&agents, now);
+        assert_eq!(
+            triage
+                .your_turn
+                .iter()
+                .map(|a| a.session_id.as_str())
+                .collect::<Vec<_>>(),
+            ["e", "q"],
+            "longest waiting first"
+        );
+        assert_eq!(triage.working.len(), 1);
+        assert_eq!((triage.idle_today, triage.earlier), (1, 2));
+    }
+
+    #[test]
+    fn an_idle_agent_that_asked_is_your_turn() {
+        let now = OffsetDateTime::now_utc();
+        let mut asked = agent("a", AgentState::Idle, Duration::days(2), "go");
+        asked.awaiting_reply = Some(tend::state::AwaitingReply {
+            question: "Merge the branch now?".into(),
+            since: now - Duration::hours(8),
+        });
+        let agents = [asked];
+        let triage = triage(&agents, now);
+        assert_eq!(triage.your_turn.len(), 1);
+        assert_eq!(triage.earlier, 0, "never folded while it waits on you");
+        assert_eq!(row_text(&agents[0], false), "? Merge the branch now?");
+    }
+
+    #[test]
+    fn default_view_lists_only_what_matters_and_one_fold_line() {
+        let now = OffsetDateTime::now_utc();
+        let mut agents = vec![
+            agent(
+                "w",
+                AgentState::Working,
+                Duration::seconds(3),
+                "build the parser",
+            ),
+            agent("t", AgentState::Idle, Duration::hours(3), "finished today"),
+            agent(
+                "o",
+                AgentState::Idle,
+                Duration::days(3),
+                "finished long ago",
+            ),
+        ];
+        agents.push(agent(
+            "d",
+            AgentState::Working,
+            Duration::seconds(1),
+            "[tend:dispatch-b405b317] Task from codex@%146. Claim once for instructions",
+        ));
+        let out = render_triage(
+            &agents,
+            &[],
+            &Decisions::default(),
+            now,
+            CliTheme::plain(),
+            120,
+            false,
+        );
+        assert!(out.contains("Working (2)"), "{out}");
+        assert!(out.contains("build the parser"), "{out}");
+        assert!(!out.contains("finished today"), "{out}");
+        assert!(!out.contains("finished long ago"), "{out}");
+        assert!(!out.contains("[tend:"), "markers stay out: {out}");
+        assert!(out.contains("↳ Task from codex@%146"), "{out}");
+        assert!(
+            out.contains("Idle (2): 1 today · Earlier (1)"),
+            "one fold line: {out}"
+        );
+        assert!(!out.contains("Your turn"), "{out}");
+
+        let raw = render_triage(
+            &agents,
+            &[],
+            &Decisions::default(),
+            now,
+            CliTheme::plain(),
+            120,
+            true,
+        );
+        assert!(
+            raw.contains("[tend:dispatch-b405b317]"),
+            "--verbose keeps: {raw}"
+        );
+    }
+
+    #[test]
+    fn a_marker_prompt_reads_as_the_task_title_when_there_is_one() {
+        let mut a = agent(
+            "d",
+            AgentState::Working,
+            Duration::seconds(1),
+            "[tend:dispatch-1] Task from codex@%146. Claim once",
+        );
+        a.ai_title = Some("Fix the signing env".into());
+        assert_eq!(row_text(&a, false), "Fix the signing env");
+        a.last_prompt = Some("rename the module".into());
+        assert_eq!(
+            row_text(&a, false),
+            "rename the module",
+            "typed prompts stay"
+        );
+    }
+
+    #[test]
+    fn your_turn_lists_asks_and_waiting_agents_with_their_question() {
+        let now = OffsetDateTime::now_utc();
+        let mut waiting = agent("q", AgentState::WaitingChoice, Duration::minutes(4), "go");
+        waiting.last_notification = Some("Claude needs your permission to use Bash".into());
+        let entry: HumanRequestEntry = serde_json::from_value(serde_json::json!({
+            "request_id": "req_1",
+            "body": "Ship v0.10.44?\nmore detail",
+            "from_session_id": "s",
+            "from_pane": "%9",
+            "from_alias": "codex",
+            "created_at": "2026-11-30T00:00:00Z",
+        }))
+        .unwrap();
+        let decisions = Decisions {
+            asks: vec![entry],
+            reviews: 2,
+            fyi: 1,
+            ..Decisions::default()
+        };
+        let out = render_triage(
+            &[waiting],
+            &[],
+            &decisions,
+            now,
+            CliTheme::plain(),
+            120,
+            false,
+        );
+        assert!(out.contains("Your turn (2)"), "{out}");
+        assert!(out.contains("Ship v0.10.44?"), "{out}");
+        assert!(!out.contains("more detail"), "{out}");
+        assert!(out.contains("? Claude needs your permission"), "{out}");
+        assert!(out.contains("2 results to review · 1 FYI"), "{out}");
+    }
+}

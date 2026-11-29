@@ -1,19 +1,20 @@
 use super::{
     agent_matches_query, agent_needs_attention, agent_pane_display, annotate_work_rows,
     build_watch_topology, build_work_rows, compare_topology_siblings, contains_ci,
-    default_tree_expanded, pane_display, pulse_kind, resolve_display_columns, row_matches_query,
-    row_needs_attention, sort_agents, sort_panes, sort_works, target_pane, topology_keys,
-    tree_pane_relevant, tree_session_relevant, tree_window_relevant,
-    unambiguous_session_activity_secs, visible_tree_parent_key, ActionOutcome, Agent, AgentKind,
-    AgentState, AskComposer, AskPanelState, BTreeMap, BackendEndpoint, BoardCollab,
-    BoardMailboxCache, BoardPending, BoardRefresher, BoardScreen, BoardStats, BoardWorkers,
-    BroadcastReport, CollabScreen, CollaborationComposeDefaults, CollaborationComposer,
-    CollaborationMailboxState, CollaborationMark, ConfirmPopup, DaemonError, HashMap, HashSet,
-    InitialPaneHint, InspectorSplit, Instant, MessageSkillEditor, OffsetDateTime, PaneGeometry,
-    PaneInfo, PaneKey, PaneNode, Pulse, PulseKind, RenameComposer, RenameLevel, RequestKind,
-    RowIdentity, SessionActivity, SessionInfo, SessionKey, SessionNode, SortContext, SpawnComposer,
-    TableState, Text, TopologyNodeKey, TopologyNodeRef, TopologySnapshot, TopologySortFacts,
-    TreeTarget, VecDeque, VersionSkew, VisibleTarget, WatchCollaboration, WatchColumn, WatchConfig,
+    default_tree_expanded, earlier_agents, pane_display, pane_is_earlier, pulse_kind,
+    resolve_display_columns, row_matches_query, row_needs_attention, session_is_earlier,
+    sort_agents, sort_panes, sort_works, target_pane, topology_keys, tree_pane_relevant,
+    tree_session_relevant, tree_window_relevant, unambiguous_session_activity_secs,
+    visible_tree_parent_key, window_is_earlier, ActionOutcome, Agent, AgentKind, AgentState,
+    AskComposer, AskPanelState, BTreeMap, BackendEndpoint, BoardCollab, BoardMailboxCache,
+    BoardPending, BoardRefresher, BoardScreen, BoardStats, BoardWorkers, BroadcastReport,
+    CollabScreen, CollaborationComposeDefaults, CollaborationComposer, CollaborationMailboxState,
+    CollaborationMark, ConfirmPopup, DaemonError, HashMap, HashSet, InitialPaneHint,
+    InspectorSplit, Instant, MessageSkillEditor, OffsetDateTime, PaneGeometry, PaneInfo, PaneKey,
+    PaneNode, Pulse, PulseKind, RenameComposer, RenameLevel, RequestKind, RowIdentity,
+    SessionActivity, SessionInfo, SessionKey, SessionNode, SortContext, SpawnComposer, TableState,
+    Text, TopologyNodeKey, TopologyNodeRef, TopologySnapshot, TopologySortFacts, TreeTarget,
+    VecDeque, VersionSkew, VisibleTarget, WatchCollaboration, WatchColumn, WatchConfig,
     WatchEventEntry, WatchEventKind, WatchHistoryCache, WatchLayout, WatchRow, WatchScreen,
     WatchSortPreset, WatchTreeExpansion, WatchView, WindowKey, WindowNode, WorkComposer,
     WorkIdentity, FOOTER_HINT_TTL, MAX_WATCH_EVENTS, PULSE_WINDOW, WINDOW_CAPTURE_PARALLELISM,
@@ -1221,16 +1222,20 @@ impl App {
         let query = self.search_query.trim().to_lowercase();
         let filtering = !query.is_empty() || self.attention_only;
         let sessions = self.sorted_sessions();
+        let fold = self.folds_earlier();
+        let now = OffsetDateTime::now_utc();
 
         let mut targets = Vec::new();
         let matching_sessions: Vec<_> = sessions
             .into_iter()
             .filter(|session| tree_session_relevant(session, &query, self.attention_only))
+            .filter(|session| !(fold && session_is_earlier(session, now)))
             .collect();
         let session_count = matching_sessions.len();
         for (session_index, session) in matching_sessions.into_iter().enumerate() {
             let windows = self.sorted_windows(session.windows.iter().filter(|window| {
                 tree_window_relevant(window, session, &query, self.attention_only)
+                    && !(fold && window_is_earlier(window, now))
             }));
             // Pane view is about reaching agents. When the unfiltered
             // topology has a single window, a separate session -> window
@@ -1263,7 +1268,12 @@ impl App {
             }
 
             if let Some(window) = compacted_window {
-                let panes = self.sorted_panes(window.panes.iter());
+                let panes = self.sorted_panes(
+                    window
+                        .panes
+                        .iter()
+                        .filter(|pane| !(fold && pane_is_earlier(pane, now))),
+                );
                 let pane_count = panes.len();
                 for (pane_index, pane) in panes.into_iter().enumerate() {
                     targets.push(TreeTarget {
@@ -1283,6 +1293,7 @@ impl App {
             for (window_index, window) in windows.into_iter().enumerate() {
                 let panes = self.sorted_panes(window.panes.iter().filter(|pane| {
                     tree_pane_relevant(pane, session, window, &query, self.attention_only)
+                        && !(fold && pane_is_earlier(pane, now))
                 }));
                 let window_key = window.node_key();
                 let window_expanded =
@@ -1324,6 +1335,8 @@ impl App {
     /// the selection survives a layout switch without translation.
     fn work_targets(&self) -> Vec<TreeTarget> {
         let query = self.search_query.trim().to_lowercase();
+        let fold = self.folds_earlier();
+        let now = OffsetDateTime::now_utc();
         let mut targets = Vec::new();
         let sessions: Vec<_> = self
             .sorted_sessions()
@@ -1333,6 +1346,7 @@ impl App {
         for session in sessions {
             for window in self.sorted_windows(session.windows.iter().filter(|window| {
                 tree_window_relevant(window, session, &query, self.attention_only)
+                    && !(fold && window_is_earlier(window, now))
             })) {
                 targets.push(TreeTarget {
                     key: window.node_key(),
@@ -2342,6 +2356,28 @@ impl App {
                 query.pop();
             }
         });
+    }
+
+    /// Whether agents idle for over a day are folded out of the tree. A
+    /// search looks through everything, so it lifts the fold.
+    pub(super) fn folds_earlier(&self) -> bool {
+        !self.watch_cfg.show_earlier && self.search_query.trim().is_empty()
+    }
+
+    /// Agents the fold currently hides: the footer's `Earlier (N)`.
+    pub(super) fn earlier_hidden(&self) -> usize {
+        if self.folds_earlier() && !self.attention_only {
+            earlier_agents(&self.topology, OffsetDateTime::now_utc())
+        } else {
+            0
+        }
+    }
+
+    /// `E`: list the Earlier agents, or fold them again.
+    pub(super) fn toggle_earlier(&mut self) {
+        let selected = self.selected_identity();
+        self.watch_cfg.show_earlier = !self.watch_cfg.show_earlier;
+        self.restore_selection(selected);
     }
 
     pub(super) fn toggle_attention_only(&mut self) {

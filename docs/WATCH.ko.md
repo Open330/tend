@@ -59,6 +59,7 @@ window였던 것처럼 보이지 않도록 전체 session → window → pane an
 | `Alt-I` | 넓은 화면의 상시 inspector toggle. |
 | `Alt-E` | 완료·오류·입력 요청 event inbox 열기. |
 | `Alt-A` | error/input/choice만 보는 attention filter. |
+| `E` | 하루 넘게 쉬고 있는 agent를 펼치거나 접습니다(footer의 `Earlier (N)`; `--all`이면 펼친 채 시작). |
 | `[` / `]` | preview에서 선택 work의 이전 / 다음 agent 보기. |
 | `c` | preview 안에서 content toggle. |
 | `f` | popup/fullscreen preview toggle. |

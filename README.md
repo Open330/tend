@@ -208,6 +208,7 @@ Verify:
 ```bash
 tend daemon start
 tend daemon status
+tend doctor --observe
 tend status
 tend watch
 ```
@@ -500,8 +501,8 @@ the tour. `--print` emits the same sixteen-step workflow without starting tmux.
 
 | Command | Purpose |
 | --- | --- |
-| `tend status [--flat\|--json] [-v]` | Agents as a session / window / pane tree (`--flat`: one row per agent), or a versioned JSON snapshot for desktop integrations. `-v` also lists where each row's state came from (`hook`, `provider_record`, `~screen`, `~timing`, …; `~` marks a heuristic). |
-| `tend watch [--view session\|window\|pane]` | Live workspace → work → agent TUI picker/dashboard. |
+| `tend status [--all\|--flat\|--json] [-v]` | What needs you: your turn (decisions and agents waiting on you), working agents, and one `Idle (N): … today · Earlier (M)` line for the rest (Earlier = idle over a day, as on Home). A prompt that is tend's own delivery marker reads as the task's title or sender. `--all`: every agent as a session / window / pane tree; `--flat`: one row per agent; `--json`: the versioned snapshot, unchanged. `-v` shows prompts as delivered and lists where each row's state came from (`hook`, `provider_record`, `~screen`, `~timing`, …; `~` marks a heuristic). |
+| `tend watch [--view session\|window\|pane] [--all]` | Live workspace → work → agent TUI picker/dashboard. Agents idle over a day fold into the footer's `Earlier (N)`; `E` (or `--all`) lists them, and a search always looks through everything. |
 | `tend dashboard [--since today]` | The watch Work board: per-agent and Work-wide prompt/interrupt, messages and mailbox as an agent, collaboration counts, and an ACT/WACT summary. |
 | `tend attend [--cycle] [--list]` | Focus or list agents needing attention. |
 | `tend status-line [--pane %N]` | tmux status-line output. |
@@ -543,6 +544,7 @@ the tour. `--print` emits the same sixteen-step workflow without starting tmux.
 | `tend reload mux [--snapshot DIR]` | Explicit name for the full multiplexer reload below. |
 | `tend reload [--snapshot DIR]` | Snapshot, restart the multiplexer, and put the workspace back — the way to pick up a new tmux/rmux build without rebuilding thirty panes by hand. Run it from outside the server it restarts; a pane tend tracked comes back on its own conversation, and an agent the reload cut off mid-turn is sent `continue` once it has resumed (`--continue TEXT` to change it, `--no-continue` to skip). |
 | `tend init` | Interactive install/uninstall wizard. |
+| `tend doctor [--observe [--self-test]] [-v]` | Setup diagnostics. `--observe` answers "can Tend see my agents?", read-only: per provider, hook installed and the last event's age; per pane, observed, seen without hooks, or not observed, with why and the fix. `--self-test` makes a stand-in agent wait in a scratch tmux server (`-L tend-self-test-<pid>`) and checks hook → tendd → `tend go`, then removes both. |
 | `tendd` | Daemon process. |
 
 Common stats queries:

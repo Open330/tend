@@ -204,6 +204,10 @@ const COMMAND_SPECS: &[CommandSpec] = &[
         description: "toggle attention-only rows",
     },
     CommandSpec {
+        command: "earlier",
+        description: "show or fold agents idle over a day (E)",
+    },
+    CommandSpec {
         command: "events",
         description: "open transition inbox",
     },
@@ -351,6 +355,10 @@ pub(super) fn execute_palette_command(app: &mut App, input: &str) -> Action {
         "abort" => quick_abort_action(app),
         "daemon restart" => Action::RestartDaemon,
         "help" | "?" => Action::Quick(QuickAction::ShowHelp),
+        "earlier" | "all" => {
+            toggle_earlier(app);
+            Action::None
+        }
         "attention" => {
             app.toggle_attention_only();
             app.set_hint(
@@ -550,6 +558,8 @@ fn board_palette_allows(command: &str) -> bool {
             | "collab"
             | "board"
             | "attention"
+            | "earlier"
+            | "all"
             | "events"
             | "inspector"
             | "split"
@@ -944,6 +954,10 @@ fn handle_event_on_any_screen(ev: Event, app: &mut App) -> Action {
             Action::None
         }
         KeyCode::Char('W') if app.browse_keys_active() => Action::SetLayout(app.next_work_layout()),
+        KeyCode::Char('E') if app.browse_keys_active() => {
+            toggle_earlier(app);
+            Action::None
+        }
         KeyCode::Char('A') if app.browse_keys_active() => Action::OpenAskPanel,
         KeyCode::Char('h') if app.browse_keys_active() => {
             app.move_to_work_parent();
@@ -1427,4 +1441,17 @@ fn handle_board_screen_key(
         _ => return None,
     }
     Some(Action::None)
+}
+
+/// `E` / `:earlier`: list the agents idle over a day, or fold them again.
+fn toggle_earlier(app: &mut App) {
+    app.toggle_earlier();
+    app.set_hint(
+        if app.watch_cfg.show_earlier {
+            "showing agents idle over a day; E folds them"
+        } else {
+            "agents idle over a day folded into Earlier; E shows them"
+        },
+        HintLevel::Ok,
+    );
 }
