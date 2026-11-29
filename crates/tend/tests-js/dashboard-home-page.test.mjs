@@ -104,10 +104,17 @@ let serverBoard = null;
 let historyBody = { hosts: [] };
 const posts = [];
 let postGate = null;
+// Fault injection for decisions: each POST takes the next step, if any.
+// "drop" is a connection that died with no answer; an object is the
+// answer to send instead.
+const postPlan = [];
 globalThis.fetch = async (path, init = {}) => {
   if (init.method === "POST") {
     posts.push({ path, init });
     if (postGate) await postGate;
+    const step = postPlan.shift();
+    if (step === "drop") throw new TypeError("Failed to fetch");
+    if (step) return { ok: step.status < 300, status: step.status, json: async () => step.body };
     const reply = path.includes("close-unanswerable")
       ? { closed: ["rq_a"], skipped: [{ request_id: "rq_b", reason: "no longer unanswerable" }] }
       : path.includes("/keep")
@@ -185,7 +192,9 @@ test("answering sends the audited route with the operator header", async () => {
   assert.equal(posts[0].path, "/api/decisions/requests/req_9");
   assert.equal(posts[0].init.headers["X-Tend-Operator"], "1");
   assert.equal(posts[0].init.headers.Authorization, "Bearer t0ken");
-  assert.deepEqual(JSON.parse(posts[0].init.body), { answer: "yes, behind a flag" });
+  const sent = JSON.parse(posts[0].init.body);
+  assert.match(sent.submission, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/, "a v4 submission key");
+  assert.deepEqual({ ...sent, submission: undefined }, { answer: "yes, behind a flag", submission: undefined }, "no generation: the queue gave none");
 });
 
 test("a refused optional read (a proxy or a paired device) keeps the page", async () => {
@@ -837,4 +846,114 @@ test("a partial read with nothing listed is never shown as all clear (COUNTS.md 
   const yourTurn = lanes().children.find((n) => n.className.includes("needsYou"));
   assert.match(yourTurn.text, /Your turn 0\+/);
   assert.doesNotMatch(yourTurn.text, /Nothing needs you right now/);
+});
+
+// ---- A decision is never lost on a bad connection (decision_submission_v1)
+
+const longSettle = () => new Promise((resolve) => setTimeout(resolve, 2200));
+
+function questionBoard(generation) {
+  return {
+    hosts: [{ alias: "mba", local: true, state: "online" }],
+    agent_count: 0, projects: [], backlog: [],
+    decision_hosts: [{ alias: "mba", local: true, control: true, decides_reviews: true }],
+    lanes: {
+      needs_you: { count: 1, groups: [{ project: null, system: false, items: [
+        { type: "decision", id: "human:mba:req_7", host: "mba", local: true, actionable: true, since: recent,
+          entry: { kind: "human_request", request_id: "req_7", body: "Which region?", created_at: recent, generation } },
+      ] }] },
+      running: { count: 0, groups: [] },
+      finished: { count: 0, groups: [] },
+    },
+  };
+}
+
+async function answerReq7(text) {
+  const card = () => find(lanes(), (n) => n.dataset?.id === "req_7");
+  const open = find(card(), (n) => n.tag === "button" && n.text.includes("Answer…"));
+  if (open) open.click();
+  const area = find(card(), (n) => n.tag === "textarea");
+  area.value = text;
+  area.fire("input");
+  find(card(), (n) => n.tag === "button" && n.text.trim() === "Send").click();
+}
+
+const bodies = () => posts.map((p) => JSON.parse(p.init.body));
+
+test("a lost answer after it was applied: the retry reuses the key and reads back Recorded", async () => {
+  serverBoard = questionBoard(2);
+  status.home = 200;
+  await home.refresh();
+  posts.length = 0;
+  // The server applied it, then the connection died before the answer.
+  postPlan.push("drop", { status: 200, body: { request_id: "req_7", status: "completed", receipt: { state: "recorded", submission: "x" } } });
+  await answerReq7("eu-west");
+  await longSettle();
+  assert.equal(posts.length, 2, "one retry, then the receipt ends it");
+  const [first, second] = bodies();
+  assert.equal(first.submission, second.submission, "the same submission both times");
+  assert.equal(first.generation, 2, "the generation the person read");
+  assert.deepEqual(first, second, "the retry is byte-for-byte the same decision");
+  assert.match(find(lanes(), (n) => n.dataset?.id === "req_7").text, /Answered · Recorded/);
+  postPlan.length = 0;
+});
+
+test("a lost answer before it was applied: Still pending, the draft stays, and Send retries the same key", async () => {
+  serverBoard = questionBoard(0);
+  await home.refresh();
+  posts.length = 0;
+  postPlan.push("drop", "drop", "drop");
+  await answerReq7("us-east");
+  await longSettle();
+  assert.equal(posts.length, 3, "retried, then given up");
+  const card = () => find(lanes(), (n) => n.dataset?.id === "req_7");
+  assert.match(card().text, /Still pending — not confirmed yet/);
+  assert.equal(find(card(), (n) => n.tag === "textarea").value, "us-east", "the draft is kept");
+  const key = bodies()[0].submission;
+  postPlan.push({ status: 200, body: { request_id: "req_7", status: "completed", receipt: { state: "recorded" } } });
+  find(card(), (n) => n.tag === "button" && n.text.trim() === "Send").click();
+  await settle();
+  assert.equal(bodies().at(-1).submission, key, "the person's retry is the same submission");
+  assert.match(card().text, /Recorded/);
+  // Answered: a new answer later would be a new submission.
+  postPlan.length = 0;
+});
+
+test("an edited draft is a new submission", async () => {
+  serverBoard = questionBoard(0);
+  await home.refresh();
+  posts.length = 0;
+  postPlan.push("drop", "drop", "drop");
+  await answerReq7("first words");
+  await longSettle();
+  postPlan.push({ status: 200, body: { receipt: { state: "recorded" } } });
+  await answerReq7("better words");
+  await settle();
+  const keys = new Set(bodies().map((b) => b.submission));
+  assert.equal(keys.size, 2, "the edit has its own key");
+  postPlan.length = 0;
+});
+
+test("answered elsewhere and changed since: an accurate receipt, the draft kept, nothing retried", async () => {
+  serverBoard = questionBoard(1);
+  await home.refresh();
+  posts.length = 0;
+  postPlan.push({ status: 409, body: { error: "request req_7 is already terminal", receipt: { state: "answered_elsewhere", outcome: "completed", answer: "ap-south", by: "app:Phone#1234" } } });
+  await answerReq7("eu-west");
+  await settle();
+  assert.equal(posts.length, 1, "a receipt is final: no retry");
+  const card = () => find(lanes(), (n) => n.dataset?.id === "req_7");
+  assert.match(card().text, /Answered elsewhere: ap-south \(app:Phone#1234\)/);
+
+  posts.length = 0;
+  postPlan.push({ status: 409, body: { error: "changed", receipt: { state: "changed", generation: 2 } } });
+  await answerReq7("eu-west, again");
+  await settle();
+  assert.equal(posts.length, 1);
+  assert.match(card().text, /This changed since you opened it/);
+  assert.equal(find(card(), (n) => n.tag === "textarea").value, "eu-west, again", "the draft is kept");
+  postPlan.length = 0;
+  status.home = 404;
+  serverBoard = null;
+  await home.refresh();
 });

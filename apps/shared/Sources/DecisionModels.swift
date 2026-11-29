@@ -201,9 +201,12 @@ struct TendHumanRequestEntry: Decodable, Hashable, Sendable {
     /// Nobody can answer it: tendd established its asker gone
     /// (`subject_check_v1`). Folded out of the person's turn.
     var unanswerable: TendUnanswerable?
+    /// What the asker had added when it was read, sent back with an
+    /// answer (`decision_submission_v1`); nil from an older tend.
+    var generation: UInt64?
 
     enum CodingKeys: String, CodingKey {
-        case action, body, decision, system, unanswerable
+        case action, body, decision, system, unanswerable, generation
         case requestID = "request_id"
         case fromSessionID = "from_session_id"
         case fromPane = "from_pane"
@@ -230,6 +233,7 @@ extension TendHumanRequestEntry {
         system = try values.decodeIfPresent(Bool.self, forKey: .system)
         // A shape this app cannot read leaves the item where it was.
         unanswerable = (try? values.decodeIfPresent(TendLenient<TendUnanswerable>.self, forKey: .unanswerable))??.value
+        generation = try? values.decodeIfPresent(UInt64.self, forKey: .generation)
     }
 }
 

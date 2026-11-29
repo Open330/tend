@@ -235,6 +235,8 @@ function decisionUnit(item, host, index) {
       // takes them (docs/proposals/FLEET_UNANSWERABLE.md).
       keepable: host.subject_check === true,
       closable: host.close_unanswerable === true,
+      // Sent back with the answer (`decision_submission_v1`).
+      generation: Number.isInteger(item.generation) ? item.generation : null,
       ...decisionFields(item.decision, null),
     };
   }
@@ -256,6 +258,7 @@ function decisionUnit(item, host, index) {
       detail: needed ? String(item.summary || "") : "",
       since: item.requested_at || null,
       project: repoOf(found?.agent?.cwd) || (target.kind === "work" ? String(target.workspace || "") : ""),
+      generation: Number.isInteger(item.generation) ? item.generation : null,
       ...decisionFields(item.decision, item.verification),
     };
   }

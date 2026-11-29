@@ -47,6 +47,7 @@ mod operate;
 mod push;
 mod routes;
 mod storage;
+mod submissions;
 #[cfg(test)]
 mod tests;
 
@@ -68,6 +69,7 @@ pub(in crate::dashboard) use push::{PushRegistered, PushRow};
 pub(in crate::dashboard) use routes::{
     admin_routes, audit_entry, device_auth, device_routes, operate_routes, pairing_routes,
 };
+pub(in crate::dashboard) use submissions::Begin;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -278,6 +280,9 @@ pub(in crate::dashboard) struct Devices {
     /// in-memory registry), with the generation counter. Changed only under
     /// `transitions`; taken after `registry` and `storage`.
     pushes: Mutex<push::PushMirror>,
+    /// Decision submissions (`submissions.rs`), mirrored from the store.
+    /// Taken before `storage`.
+    submissions: Mutex<submissions::Ledger>,
 }
 
 fn sha256(value: &str) -> [u8; 32] {
@@ -367,6 +372,7 @@ impl Devices {
             captures: Mutex::default(),
             starts: Mutex::default(),
             pushes: Mutex::default(),
+            submissions: Mutex::default(),
         })
     }
 
@@ -383,6 +389,7 @@ impl Devices {
             captures: Mutex::default(),
             starts: Mutex::default(),
             pushes: Mutex::default(),
+            submissions: Mutex::default(),
         });
         if let Some(path) = path.filter(|path| path.exists()) {
             let (storage, stored) =
@@ -391,6 +398,7 @@ impl Devices {
                     .map_err(std::io::Error::other)??;
             let starts = storage.starts()?;
             let pushes = push::PushMirror::load(&storage, &stored)?;
+            devices.load_submissions(storage.submissions()?);
             *devices.storage_slot() = Some(Arc::new(storage));
             devices.registry().devices = stored;
             *devices.start_list() = starts;

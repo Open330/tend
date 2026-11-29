@@ -8,6 +8,9 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
         var status: Int
         var body: String
         var delay: TimeInterval = 0
+        /// The connection dies with no answer (the request may have been
+        /// applied).
+        var drop = false
     }
 
     nonisolated(unsafe) static var replies: [String: [Reply]] = [:]
@@ -17,10 +20,12 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
     /// The last body sent to each path, and each request's query.
     nonisolated(unsafe) static var bodies: [String: Data] = [:]
     nonisolated(unsafe) static var queries: [String] = []
+    /// Every body sent, in order, with its path.
+    nonisolated(unsafe) static var sent: [(path: String, body: Data)] = []
     static let lock = NSLock()
 
     static func reset() {
-        lock.withLock { replies = [:]; seen = []; authorized = []; bodies = [:]; queries = [] }
+        lock.withLock { replies = [:]; seen = []; authorized = []; bodies = [:]; queries = []; sent = [] }
     }
 
     static func on(_ path: String, _ replies: Reply...) {
@@ -51,7 +56,7 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
             let bearer = request.value(forHTTPHeaderField: "Authorization").map { $0.replacingOccurrences(of: "Bearer ", with: "") }
             Self.authorized.append((path, bearer))
             Self.queries.append("\(path)?\(query)")
-            if let body, !body.isEmpty { Self.bodies[path] = body }
+            if let body, !body.isEmpty { Self.bodies[path] = body; Self.sent.append((path, body)) }
             guard var queue = Self.replies[path], !queue.isEmpty else {
                 return Reply(status: 404, body: #"{"error":"no stub"}"#)
             }
@@ -61,6 +66,10 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
         }
         let url = request.url!
         DispatchQueue.global().asyncAfter(deadline: .now() + reply.delay) { [self] in
+            if reply.drop {
+                client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
+                return
+            }
             let response = HTTPURLResponse(url: url, statusCode: reply.status, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: Data(reply.body.utf8))

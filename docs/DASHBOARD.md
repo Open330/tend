@@ -465,7 +465,26 @@ the Mac app:
 Both are control routes: the token, or an operator session with the CSRF
 proof (`Origin` = the public URL and `X-Tend-Operator: 1`); a viewer gets
 403. A repeated identical request changes nothing; a different decision on
-something already decided (another disposition, option or note) is a 409. The review disposition records
+something already decided (another disposition, option or note) is a 409.
+
+Both also take `"submission"` (a UUID) and `"generation"` (the item's
+`generation` from the queue), `decision_submission_v1`, which Home and the
+iOS app send so a decision survives a bad connection. The client makes one
+key per decision and sends it unchanged with every retry of that decision;
+an edited answer gets a new key. The host reserves the key before applying
+anything and answers every later try of it with the first outcome, so a
+response lost after the answer was recorded reads back as recorded, and the
+asker never gets a second reply. Every answer carries a `receipt`:
+`recorded`; `answered_elsewhere` (409: someone decided first, with what they
+recorded and who, nothing of this one kept); `recorded_earlier` (409: the
+same person's earlier submission was recorded); `changed` (409: the asker
+added to the question since, or the review generation differs; nothing
+recorded); `pending` (202: the same key is being recorded right now). With
+no receipt (no answer, a 5xx) the outcome is unknown: the client keeps the
+draft and the key and offers to send again. The same key with another
+decision is a 422. Keys live in the paired-device store for a week. A
+paired device sees `decision_submission` in `GET /api/device`'s `features`.
+The review disposition records
 `web:<email>` (or `web:token`) as its actor, and every web decision is
 written as one JSON line, with the signed-in account's issuer and subject,
 to `$XDG_DATA_HOME/tend/dashboard-decisions.jsonl`

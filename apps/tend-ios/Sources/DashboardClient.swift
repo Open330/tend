@@ -81,6 +81,10 @@ enum DashboardError: Error, Equatable, LocalizedError {
     case workStartOff
     /// Looks Good on a result that changed since it was shown (409).
     case resultChanged
+    /// A decision settled without this one (409 with a receipt): someone
+    /// decided it first, or it changed since it was read. Nothing of it
+    /// was recorded (`decision_submission_v1`).
+    case decided(DecisionReceipt)
 
     var errorDescription: String? {
         switch self {
@@ -93,8 +97,40 @@ enum DashboardError: Error, Equatable, LocalizedError {
         case .notAllowed: String(localized: "This device may only decide. Pair it again with hosts and new work to see this.")
         case .workStartOff: String(localized: "Starting work is turned off on this dashboard ([dashboard] allow_work_start).")
         case .resultChanged: String(localized: "This result changed since it was shown; look again.")
+        case .decided(let receipt): receipt.text
         }
     }
+}
+
+/// What the host says became of one decision (`decision_submission_v1`,
+/// crates/tend/src/dashboard/decision_submit.rs).
+struct DecisionReceipt: Decodable, Equatable, Sendable {
+    /// `recorded`, `recorded_earlier`, `answered_elsewhere`, `changed`
+    /// or `pending`.
+    let state: String
+    let outcome: String?
+    let answer: String?
+    let note: String?
+    let detail: String?
+    let by: String?
+
+    /// The words for the card.
+    var text: String {
+        let said = answer ?? note ?? detail ?? ""
+        let who = by.map { " (\($0))" } ?? ""
+        switch state {
+        case "recorded": return String(localized: "Recorded.")
+        case "changed": return String(localized: "This changed since you opened it. Read it again; your draft is kept.")
+        case "recorded_earlier":
+            return said.isEmpty ? String(localized: "Your earlier answer was recorded.") : String(localized: "Your earlier answer was recorded: \(said)")
+        case "pending": return DecisionReceipt.stillPending
+        default:
+            let text = (said + who).trimmingCharacters(in: .whitespaces)
+            return text.isEmpty ? String(localized: "Answered elsewhere.") : String(localized: "Answered elsewhere: \(text)")
+        }
+    }
+
+    static let stillPending = String(localized: "Still pending — not confirmed yet. Your draft is kept; send it again to retry.")
 }
 
 /// `POST /auth/devices/request`.
@@ -480,12 +516,29 @@ struct DashboardClient: Sendable {
         return try decode(Hosts<HostHistory>.self, data).hosts
     }
 
-    /// Answer (or decline) a question addressed to the person.
-    func answer(requestID: String, answer: String, declined: Bool, host: String?, via: String? = nil) async throws {
+    /// Answer (or decline) a question addressed to the person. With a
+    /// `submission` key (`decision_submission_v1`) the host answers for that
+    /// key on every retry, and refuses an answer to an older `generation`.
+    @discardableResult
+    func answer(requestID: String, answer: String, declined: Bool, host: String?, via: String? = nil, submission: String? = nil, generation: UInt64? = nil) async throws -> DecisionReceipt? {
         var body: [String: Any] = ["answer": answer, "declined": declined]
         if let host { body["host"] = host }
+        if let submission { body["submission"] = submission }
+        if let generation { body["generation"] = generation }
         let (status, data) = try await send("POST", "/api/decisions/requests/\(Self.segment(requestID))", body: body, authorized: true, via: via)
+        return try decided(status, data)
+    }
+
+    /// A decision's answer: its receipt when the host sends one; a 409
+    /// receipt (decided otherwise, or changed) is thrown as `.decided`, a
+    /// 202 (still being recorded) as a 503 so it reads as not confirmed.
+    private func decided(_ status: Int, _ data: Data) throws -> DecisionReceipt? {
+        struct Answer: Decodable { let receipt: DecisionReceipt? }
+        let receipt = (try? JSONDecoder().decode(Answer.self, from: data))?.receipt
+        if status == 409, let receipt { throw DashboardError.decided(receipt) }
+        if status == 202 { throw DashboardError.server(503, DecisionReceipt.stillPending) }
         try check(status, data)
+        return receipt
     }
 
     /// `POST /api/decisions/keep`: keep a question nobody can answer in
@@ -512,14 +565,18 @@ struct DashboardClient: Sendable {
     }
 
     /// Decide a result: accept (optionally with one of its options), send it
-    /// back with a note, or withdraw it.
-    func review(id: String, disposition: TendReviewDisposition, note: String?, option: String?, host: String?, via: String? = nil) async throws {
+    /// back with a note, or withdraw it. `submission` and `generation` as
+    /// for an answer.
+    @discardableResult
+    func review(id: String, disposition: TendReviewDisposition, note: String?, option: String?, host: String?, via: String? = nil, submission: String? = nil, generation: UInt64? = nil) async throws -> DecisionReceipt? {
         var body: [String: Any] = ["disposition": disposition.rawValue]
         if let note, !note.isEmpty { body["note"] = note }
         if let option { body["option"] = option }
         if let host { body["host"] = host }
+        if let submission { body["submission"] = submission }
+        if let generation { body["generation"] = generation }
         let (status, data) = try await send("POST", "/api/decisions/reviews/\(Self.segment(id))", body: body, authorized: true, via: via)
-        try check(status, data)
+        return try decided(status, data)
     }
 
     // MARK: The device

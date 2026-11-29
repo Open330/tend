@@ -109,6 +109,12 @@ pub struct HumanRequestEntry {
     pub work_id: Option<String>,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
+    /// [`CollaborationRequest::generation`] when read: a client sends it
+    /// back with its answer, which is refused if the asker added to the
+    /// question since (`decision_submission_v1`). Absent from older hosts,
+    /// whose answers are then not checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
     /// tendd opened this item itself (peer recovery, a reply for a gone
     /// sender), not an agent. Listed after agents' questions and results.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -134,6 +140,7 @@ impl HumanRequestEntry {
             workspace_id: request.workspace_id.clone(),
             work_id: request.work_id.clone(),
             created_at: request.created_at,
+            generation: Some(request.generation()),
             system: crate::collaboration::system_asks::system_ask_kind(request).is_some(),
             unanswerable: None,
         }

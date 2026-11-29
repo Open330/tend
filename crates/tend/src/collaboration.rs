@@ -1012,6 +1012,15 @@ impl CollaborationRequest {
     pub fn awaits_turn_boundary(&self, recipient: &Participant) -> bool {
         self.user_authorized && !self.from.console && !recipient.accepts_peer_work()
     }
+
+    /// What the person read when they decided: the sequence of the last
+    /// update on this request, 0 before any. An answer written against an
+    /// older generation did not see what the asker added since, so the
+    /// decision routes refuse it (`decision_submission_v1`).
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.updates.last().map_or(0, |update| update.sequence)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1697,6 +1706,10 @@ pub enum CollaborationError {
     InvalidReplyStatus,
     #[error("request {0} is already terminal")]
     AlreadyTerminal(String),
+    /// The person answered an older generation of an open request: the
+    /// asker added to it since. Nothing was recorded.
+    #[error("request {request} changed since it was read (now generation {generation})")]
+    Changed { request: String, generation: u64 },
     #[error("request {0} has already been claimed and can no longer be cancelled")]
     AlreadyClaimed(String),
     #[error(
@@ -3871,8 +3884,10 @@ impl CollaborationStore {
         artifacts: Vec<String>,
         report: Option<TaskReport>,
     ) -> Result<CollaborationRequest, CollaborationError> {
-        self.reply_with_provenance(caller, request_id, status, body, artifacts, report, None)
-            .await
+        self.reply_with_provenance(
+            caller, request_id, status, body, artifacts, report, None, None,
+        )
+        .await
     }
 
     #[cfg(feature = "dashboard")]
@@ -3895,6 +3910,40 @@ impl CollaborationStore {
             Vec::new(),
             None,
             Some(approval),
+            None,
+        )
+        .await
+    }
+
+    /// The operator console's answer, recorded only while the request is
+    /// still at `generation` (see [`CollaborationRequest::generation`]),
+    /// checked in the same transaction as the reply. The same answer again
+    /// is a replay whatever the generation; a newer generation is
+    /// [`CollaborationError::Changed`] with nothing recorded.
+    #[cfg(feature = "dashboard")]
+    pub(crate) async fn reply_at_generation(
+        &self,
+        caller: &Participant,
+        request_id: &str,
+        status: RequestStatus,
+        body: String,
+        approval: Option<OperatorApproval>,
+        generation: u64,
+    ) -> Result<CollaborationRequest, CollaborationError> {
+        let status = match approval.as_ref().map(|approval| approval.decision) {
+            Some(ApprovalDecision::Approved) => RequestStatus::Completed,
+            Some(ApprovalDecision::Declined) => RequestStatus::Declined,
+            None => status,
+        };
+        self.reply_with_provenance(
+            caller,
+            request_id,
+            status,
+            body,
+            Vec::new(),
+            None,
+            approval,
+            Some(generation),
         )
         .await
     }
@@ -3909,6 +3958,7 @@ impl CollaborationStore {
         artifacts: Vec<String>,
         report: Option<TaskReport>,
         operator_approval: Option<OperatorApproval>,
+        expected_generation: Option<u64>,
     ) -> Result<CollaborationRequest, CollaborationError> {
         self.ensure_enabled()?;
         if !matches!(
@@ -3994,6 +4044,14 @@ impl CollaborationStore {
                 && request.reply.is_none();
             if request.status.is_terminal() && !late {
                 return Err(CollaborationError::AlreadyTerminal(request_id.to_string()));
+            }
+            if let Some(expected) = expected_generation {
+                if request.generation() != expected {
+                    return Err(CollaborationError::Changed {
+                        request: request_id.to_string(),
+                        generation: request.generation(),
+                    });
+                }
             }
             if operator_approval.is_some() && !request.needs_human_response() {
                 return Err(CollaborationError::InvalidOperatorApproval(
