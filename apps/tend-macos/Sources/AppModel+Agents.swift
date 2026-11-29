@@ -295,7 +295,7 @@ extension AppModel {
     /// Refreshes until the new agent's pane (or native session) is listed,
     /// then hands it to ContentView to open pinned. Gives up quietly after
     /// about 15 s: the pane still appears on a later refresh.
-    private func openStartedAgent(
+    func openStartedAgent(
         _ result: TendAgentStartResult,
         hostAlias: String,
         excluding existingPanes: Set<TendWatchPaneIdentity>
