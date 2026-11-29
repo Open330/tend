@@ -239,12 +239,12 @@
         }
       }
     },
-    "Accept" : {
+    "Accept result" : {
       "localizations" : {
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "수락"
+            "value" : "결과 수락"
           }
         }
       }

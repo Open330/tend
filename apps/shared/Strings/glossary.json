@@ -20,7 +20,7 @@
     { "id": "status.finished", "en": "Finished", "ko": "완료", "web": "statusFinished" },
     { "id": "now.needsDecision", "en": "Needs your decision", "ko": "결정이 필요합니다", "mac": "Needs your decision", "ios": "Needs your decision", "web": "needsDecision" },
 
-    { "id": "review.accept", "en": "Accept", "ko": "수락", "mac": "Accept", "ios": "Accept", "web": "accept" },
+    { "id": "review.accept", "en": "Accept result", "ko": "결과 수락", "mac": "Accept result", "ios": "Accept result", "web": "accept" },
     { "id": "review.returnEllipsis", "en": "Return…", "ko": "돌려보내기…", "mac": "Return…", "ios": "Return…", "web": "returnEllipsis" },
     { "id": "review.return", "en": "Return", "ko": "돌려보내기", "mac": "Return", "ios": "Return", "web": "returnVerb" },
     { "id": "unit.looksGood", "en": "Looks Good", "ko": "확인 완료", "mac": "Looks Good", "web": "looksGood" },

@@ -47,7 +47,7 @@ The native workspace follows two proven desktop navigation patterns:
   the Work cards, in the daemon's order. A card shows what to decide, the
   asker's options as buttons, their recommendation, and the evidence as
   chips. An option fills the answer for a look before **Send**; the answer is
-  a human-request reply, and **Accept** / **Return…** / **Withdraw** dispose
+  a human-request reply, and **Accept result** / **Return…** / **Withdraw** dispose
   a review item, so the decision is recorded by tendd. A commit or a revision
   range opens a read-only Changes view of exactly that revision in one click,
   in the checkout the asker recorded (else the asking agent's working
