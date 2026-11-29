@@ -4292,6 +4292,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)] // shared Fleet fixture covers refusal and both source replies
     async fn review_evidence_routes_the_exact_id_to_its_control_host() {
         use crate::fleet::{FleetCommandResult, HostAccessMode};
         use crate::review_evidence::{

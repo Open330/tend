@@ -130,36 +130,7 @@ pub(super) async fn handle(
         }
         RequestBody::ReviewEvidenceDiff { review_id, host } => {
             *kind = "review_evidence_diff";
-            // Like other operator-only cross-host actions, this IPC entry is
-            // available to the Mac app but not to an agent using its local socket.
-            // Eligibility uses socket peer credentials and process ancestry.
-            // There is no caller-supplied console declaration on this read.
-            if host.is_some() {
-                if let Some(refusal) = Box::pin(refuse_agent_caller(
-                    ctx,
-                    conn,
-                    "only the person opens a review diff on another host",
-                ))
-                .await
-                {
-                    return Ok(Flow::Respond(Response::err(refusal)));
-                }
-            }
-            match Box::pin(crate::review_evidence::fetch(
-                reviews,
-                &ctx.work_store,
-                ctx.fleet.as_ref(),
-                review_id,
-                host.as_deref(),
-            ))
-            .await
-            {
-                Ok(evidence) => Response {
-                    review_evidence_diff: Some(Box::new(evidence)),
-                    ..Response::ok()
-                },
-                Err(refusal) => Response::err(refusal.to_string()),
-            }
+            Box::pin(review_evidence_diff(ctx, conn, review_id, host.as_deref())).await
         }
         body @ (RequestBody::ReviewGet { .. }
         | RequestBody::ReviewList { .. }
@@ -202,6 +173,43 @@ pub(super) async fn handle(
         other => unreachable!("dispatch routed {other:?} to decisions"),
     };
     Ok(Flow::Respond(response))
+}
+
+async fn review_evidence_diff(
+    ctx: &ServerCtx,
+    conn: &mut Conn,
+    review_id: String,
+    host: Option<&str>,
+) -> Response {
+    // The Mac app is eligible through socket peer credentials and process
+    // ancestry. A caller-supplied console declaration could not establish
+    // that the caller is an operator.
+    if host.is_some() {
+        if let Some(refusal) = Box::pin(refuse_agent_caller(
+            ctx,
+            conn,
+            "only the person opens a review diff on another host",
+        ))
+        .await
+        {
+            return Response::err(refusal);
+        }
+    }
+    match crate::review_evidence::fetch(
+        &ctx.reviews,
+        &ctx.work_store,
+        ctx.fleet.as_ref(),
+        review_id,
+        host,
+    )
+    .await
+    {
+        Ok(evidence) => Response {
+            review_evidence_diff: Some(Box::new(evidence)),
+            ..Response::ok()
+        },
+        Err(refusal) => Response::err(refusal.to_string()),
+    }
 }
 
 /// `decision_keep_on_host` and `decision_close_on_host`: a person's Keep

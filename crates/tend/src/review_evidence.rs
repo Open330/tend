@@ -156,9 +156,7 @@ pub(crate) async fn fetch(
                 FleetHostState::Online | FleetHostState::Degraded
             ) =>
         {
-            if !host.capabilities.iter().any(|cap| cap == CAPABILITY) {
-                Err(Reason::Unsupported)
-            } else {
+            if host.capabilities.iter().any(|cap| cap == CAPABILITY) {
                 let command = FleetOperation::ReviewEvidenceDiff {
                     review_id: review_id.clone(),
                 };
@@ -172,11 +170,11 @@ pub(crate) async fn fetch(
                     Ok(Some(response)) if response.accepted => {
                         match response.review_evidence_diff {
                             Some(mut response) if valid_response(&response, &review_id) => {
-                                response.host = alias.to_owned();
+                                alias.clone_into(&mut response.host);
                                 if let DiffStatus::Unavailable { reason, message } =
                                     &mut response.evidence
                                 {
-                                    *message = reason.message().into();
+                                    reason.message().clone_into(message);
                                 }
                                 return Ok(*response);
                             }
@@ -186,6 +184,8 @@ pub(crate) async fn fetch(
                     Ok(_) => Err(Reason::HostUnreachable),
                     Err(_) => Err(Reason::TimedOut),
                 }
+            } else {
+                Err(Reason::Unsupported)
             }
         }
         _ => Err(Reason::HostUnreachable),
@@ -373,7 +373,7 @@ async fn compare(
     }
     let (summary, files) = summarize(&metadata).ok_or(Reason::DiffFailed)?;
     let files_omitted = summary.files - files.len();
-    let (patch, mut truncated) = comparison(
+    let (patch_bytes, mut truncated) = comparison(
         path,
         &base_revision,
         &revision,
@@ -382,7 +382,7 @@ async fn compare(
         PATCH_BYTES,
     )
     .await?;
-    let mut diff = String::from_utf8_lossy(&patch).into_owned();
+    let mut diff = String::from_utf8_lossy(&patch_bytes).into_owned();
     if diff.len() > PATCH_BYTES {
         let mut boundary = PATCH_BYTES;
         while !diff.is_char_boundary(boundary) {
@@ -591,7 +591,7 @@ async fn git(
 
 fn summarize(metadata: &[u8]) -> Option<(DiffSummary, Vec<DiffFile>)> {
     let mut records = metadata.split(|b| *b == 0).peekable();
-    let mut stats = Vec::new();
+    let mut raw_files = Vec::new();
     while records
         .peek()
         .is_some_and(|record| record.starts_with(b":"))
@@ -610,14 +610,19 @@ fn summarize(metadata: &[u8]) -> Option<(DiffSummary, Vec<DiffFile>)> {
         } else {
             (first_path, None)
         };
-        stats.push((path, old_path, status));
+        raw_files.push((path, old_path, status));
     }
     let mut summary = DiffSummary::default();
     let mut files = Vec::new();
-    for (path, old_path, status) in stats {
+    for (path, old_path, status) in raw_files {
         let mut stat = records.next()?.splitn(3, |b| *b == b'\t');
-        let added = count(stat.next()?)?;
-        let deleted = count(stat.next()?)?;
+        let added = stat.next()?;
+        let deleted = stat.next()?;
+        let (added, deleted) = if added == b"-" && deleted == b"-" {
+            (None, None)
+        } else {
+            (Some(count(added)?), Some(count(deleted)?))
+        };
         let name = stat.next()?;
         if let Some(old_path) = old_path {
             if !name.is_empty() || records.next()? != old_path || records.next()? != path {
@@ -643,12 +648,8 @@ fn summarize(metadata: &[u8]) -> Option<(DiffSummary, Vec<DiffFile>)> {
     (records.next()? == b"" && records.next().is_none()).then_some((summary, files))
 }
 
-fn count(bytes: &[u8]) -> Option<Option<u64>> {
-    if bytes == b"-" {
-        Some(None)
-    } else {
-        Some(Some(std::str::from_utf8(bytes).ok()?.parse().ok()?))
-    }
+fn count(bytes: &[u8]) -> Option<u64> {
+    std::str::from_utf8(bytes).ok()?.parse().ok()
 }
 
 #[cfg(test)]
