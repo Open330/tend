@@ -495,7 +495,8 @@ struct FleetHomeView: View {
                 decision: decision,
                 card: decisionCard(decision) { revisionTarget = $0 },
                 openAsker: asker.map { hosted in { open(hosted) } },
-                close: { selectedID = nil }
+                close: { selectedID = nil },
+                model: model
             )
             .id(decision.id)
         }
@@ -1105,6 +1106,7 @@ private struct FleetWorkInspector: View {
                         decisions: decisions,
                         card: decisionCard,
                         viewChanges: viewChanges,
+                        model: model,
                         finish: finishRow
                     )
                     section("Stages") {

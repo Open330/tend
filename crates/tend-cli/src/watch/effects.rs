@@ -986,7 +986,7 @@ pub(crate) fn help_overlay_text() -> Vec<&'static str> {
         "  o / Alt-P      open preview overlay",
         "  Alt-I / Alt-E  inspector / persistent event inbox",
         "  |              cycle list/inspector split (50/50 → 70/30 → 30/70)",
-        "  Alt-A          attention-only filter",
+        "  Alt-A · E      attention-only filter · show/fold Earlier (idle > 1 day)",
         "  [/] · f/c      (in preview) agent / geometry / content",
         "  Enter          (in preview) jump to pinned pane",
         "  m / M / Alt-M  message / mailbox / move pane or window; Space marks",

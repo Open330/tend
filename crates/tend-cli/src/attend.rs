@@ -308,16 +308,16 @@ fn paneless_waiters(agents: &[Agent]) -> Vec<&Agent> {
 /// `--list`. Empty on a daemon without `decision_queue_v1`, so `attend`
 /// keeps working against an older tendd.
 #[derive(Default)]
-struct PendingDecisions {
-    human: Vec<tend::decision_queue::HumanRequestEntry>,
+pub(crate) struct PendingDecisions {
+    pub(crate) human: Vec<tend::decision_queue::HumanRequestEntry>,
     /// More human requests than were read.
-    more_human: bool,
+    pub(crate) more_human: bool,
     /// Open review items, from the store's own count rather than a page of
     /// the queue, where higher-priority entries can push every review out.
-    reviews: u64,
+    pub(crate) reviews: u64,
     /// Open FYIs: listed by count, never as a question.
-    fyi: usize,
-    unavailable: Vec<String>,
+    pub(crate) fyi: usize,
+    pub(crate) unavailable: Vec<String>,
 }
 
 impl PendingDecisions {
@@ -379,7 +379,7 @@ impl PendingDecisions {
 /// that also reached past them read them all.
 const HUMAN_PAGE: usize = 100;
 
-async fn pending_decisions(client: &Client) -> PendingDecisions {
+pub(crate) async fn pending_decisions(client: &Client) -> PendingDecisions {
     if !crate::review_cmd::queue_supported(client).await {
         return PendingDecisions::default();
     }

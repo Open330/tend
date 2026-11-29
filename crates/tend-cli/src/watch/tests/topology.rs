@@ -2108,3 +2108,71 @@ fn spawn_composer_only_edits_a_window_name_for_session_targets() {
     let _ = handle_spawn_event(KeyCode::Tab, KeyModifiers::NONE, &mut app);
     assert_eq!(app.spawn.as_ref().unwrap().focus, SpawnField::Agent);
 }
+
+#[test]
+fn agents_idle_over_a_day_fold_into_earlier_and_e_shows_them() {
+    let panes = vec![
+        fake_topology_pane("default", "$1", "live", "@1", "LIVE", 0, "%1", 0),
+        fake_topology_pane("default", "$1", "live", "@1", "LIVE", 0, "%2", 1),
+        fake_topology_pane("default", "$2", "old", "@2", "OLD", 0, "%3", 0),
+        fake_topology_pane("default", "$3", "shell", "@3", "SHELL", 0, "%4", 0),
+    ];
+    let mut agents = vec![
+        topology_agent("work", "%1", "default", AgentState::Working, "build", 1),
+        topology_agent("stale", "%2", "default", AgentState::Idle, "old", 2),
+        topology_agent("gone", "%3", "default", AgentState::Idle, "older", 3),
+    ];
+    let long_ago = OffsetDateTime::now_utc() - time::Duration::days(3);
+    for agent in &mut agents[1..] {
+        agent.last_activity_at = long_ago;
+    }
+    // An old idle agent whose last turn asked the person: your turn, so it
+    // never folds, nor does its session.
+    let mut asked = topology_agent("asked", "%5", "default", AgentState::Idle, "ask", 5);
+    asked.last_activity_at = long_ago;
+    asked.awaiting_reply = Some(tend::state::AwaitingReply {
+        question: "Merge now?".into(),
+        since: long_ago,
+    });
+    agents.push(asked);
+    let mut panes = panes;
+    panes.push(fake_topology_pane(
+        "default", "$4", "asked", "@4", "ASKED", 0, "%5", 0,
+    ));
+    let mut app = topology_watch(WatchView::Pane, agents, panes);
+    let visible = |app: &App| -> Vec<String> {
+        app.tree_targets()
+            .iter()
+            .map(|target| format!("{:?}", target.key))
+            .collect()
+    };
+    let folded = visible(&app);
+    assert_eq!(app.earlier_hidden(), 2);
+    assert!(!folded.iter().any(|key| key.contains("$2")), "{folded:?}");
+    assert!(!folded.iter().any(|key| key.contains("%2")), "{folded:?}");
+    assert!(folded.iter().any(|key| key.contains("%1")), "{folded:?}");
+    assert!(
+        folded.iter().any(|key| key.contains("$3")),
+        "a shell-only session never folds: {folded:?}"
+    );
+    assert!(
+        folded.iter().any(|key| key.contains("$4")),
+        "an agent waiting on you never folds: {folded:?}"
+    );
+
+    handle_event(
+        Event::Key(KeyEvent::new(KeyCode::Char('E'), KeyModifiers::SHIFT)),
+        &mut app,
+    );
+    assert!(app.watch_cfg.show_earlier);
+    assert_eq!(app.earlier_hidden(), 0);
+    let shown = visible(&app);
+    assert!(shown.iter().any(|key| key.contains("$2")), "{shown:?}");
+    assert!(shown.iter().any(|key| key.contains("%2")), "{shown:?}");
+
+    // A search looks through everything.
+    app.watch_cfg.show_earlier = false;
+    app.search_query = "old".into();
+    assert_eq!(app.earlier_hidden(), 0);
+    assert!(visible(&app).iter().any(|key| key.contains("$2")));
+}

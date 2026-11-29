@@ -171,6 +171,7 @@ private struct WorkResultSection: View {
                 return feed.card(decision, model: model, openRevision: openRevision, openAsker: asker.map { hosted in { model.select(.agent(hosted.id)) } })
             },
             viewChanges: viewChanges,
+            model: model,
             finish: (work.participants.isEmpty || work.participants.contains { $0.host.local }) ? { [model, identity = work.identity] refresh in
                 TaskFinishRow(identity: identity, model: model, refresh: refresh)
             } : nil

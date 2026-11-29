@@ -6,10 +6,12 @@ use super::{
     MAX_STATUS_PROMPT_WIDTH, MIN_STATUS_PROMPT_WIDTH, STATUS_LINE_IPC_TIMEOUT, UTF8_BORDERS_ONLY,
 };
 
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 pub(super) async fn cmd_status(
     client: &Client,
     cfg: &Config,
     theme: Option<ThemeArg>,
+    all: bool,
     flat: bool,
     json: bool,
     verbose: bool,
@@ -37,6 +39,26 @@ pub(super) async fn cmd_status(
     let now = OffsetDateTime::now_utc();
     let sources =
         verbose.then(|| render_state_sources(&agents, &tend::tmux::canonical_panes(&panes), now));
+    if !all && !flat {
+        let decisions: crate::status_triage::Decisions =
+            crate::attend::pending_decisions(client).await.into();
+        println!(
+            "{}",
+            crate::status_triage::render_triage(
+                &agents,
+                &tend::tmux::canonical_panes(&panes),
+                &decisions,
+                now,
+                theme,
+                terminal_width(),
+                verbose,
+            )
+        );
+        if let Some(sources) = sources {
+            println!("{sources}");
+        }
+        return Ok(());
+    }
     if flat {
         print_table(&agents, &tend::tmux::canonical_panes(&panes), now, theme);
         if let Some(sources) = sources {

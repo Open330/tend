@@ -1045,6 +1045,8 @@ struct TendIPCResponse: Decodable, Sendable {
     let reviewItem: TendReviewItem?
     let decisionQueue: TendLenient<TendPendingQueue>?
     let decisionHistory: TendLenient<TendDecisionHistory>?
+    /// `review_evidence_diff`'s answer (`review_evidence_diff_v1`).
+    var reviewEvidenceDiff: TendLenient<TendReviewEvidence>? = nil
     /// `decision_close_unanswerable`'s answer: what was closed and skipped.
     let decisionCloseUnanswerable: TendLenient<TendCloseOutcome>?
     /// `decision_seen`'s answer (`collaboration_fyi_v1`).
@@ -1070,6 +1072,7 @@ struct TendIPCResponse: Decodable, Sendable {
         case reviewItem = "review_item"
         case decisionQueue = "decision_queue"
         case decisionHistory = "decision_history"
+        case reviewEvidenceDiff = "review_evidence_diff"
         case decisionCloseUnanswerable = "decision_close_unanswerable"
         case decisionSeen = "decision_seen"
         case workRecords = "work_records"
@@ -1604,6 +1607,27 @@ actor TendIPCClient {
             throw TendIPCError.server(String(localized: "tendd sent a decision queue this app cannot read"))
         }
         return queue
+    }
+
+    /// What one review item changed, read on the host that holds it
+    /// (`review_evidence_diff_v1`): that host resolves the task's checkout
+    /// and the recorded revision; this app names only the item. nil from a
+    /// daemon without it.
+    func reviewEvidenceDiff(reviewID: String, host: String?) async throws -> TendReviewEvidence? {
+        guard capabilities.contains(tendReviewEvidenceCapability) else { return nil }
+        var request: [String: Any] = [
+            "protocol": Self.protocolVersion,
+            "kind": "review_evidence_diff",
+            "review_id": reviewID,
+        ]
+        if let host { request["host"] = host }
+        // Git and the network can take seconds: never ahead of the person's
+        // own input on the default transport.
+        let response = try await call(request, using: workTransport(for: "evidence-\(host ?? "local")"), timeout: 20)
+        guard let evidence = response.reviewEvidenceDiff?.value else {
+            throw TendIPCError.server(String(localized: "tendd sent changes this app cannot read"))
+        }
+        return evidence
     }
 
     /// `work_backlog` at `stage`; callers check `work_backlog_v1` first.
