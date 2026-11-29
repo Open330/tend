@@ -376,7 +376,9 @@ host stops listing it, and history shows it as seen. The mark and that
 reply are one write: a failed write leaves the FYI open and listed, and an
 answer that landed first wins. Seen is refused on a decision (answer it
 instead), and to an agent: like Keep or Close on another host, only the
-person marks an FYI seen.
+person marks an FYI seen. tendd tells by the caller's process, which a
+Windows named pipe does not give: there, and on a Windows Fleet host, Seen is
+not offered over IPC or Fleet; use that host's own dashboard.
 
 FYIs come after every decision in the queue, so a page cut by its limit
 drops FYIs first. An FYI is never folded as "can't be answered": it needs

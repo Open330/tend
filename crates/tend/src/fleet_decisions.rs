@@ -272,7 +272,7 @@ pub fn seen_host(hosts: &[FleetHostSnapshot], alias: &str) -> Result<(), Refusal
         .any(|c| c == crate::fleet::FLEET_DECISION_SEEN_CAPABILITY)
     {
         return Err(Refusal::Conflict(format!(
-            "{alias}'s tend cannot record Seen yet: update tend there, or mark it seen on {alias}"
+            "{alias} cannot record Seen over Fleet (an older tend, or a Windows host): mark it seen on {alias}'s own dashboard"
         )));
     }
     Ok(())

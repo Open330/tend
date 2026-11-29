@@ -835,7 +835,7 @@ fn unanswerable_refusal(
             if !has(tend::fleet::FLEET_DECISION_SEEN_CAPABILITY) =>
         {
             Some(format!(
-                "host '{alias}' cannot record Seen over Fleet; upgrade tend on that host"
+                "host '{alias}' cannot record Seen over Fleet (an older tend, or a Windows host); mark it seen on that host's own dashboard"
             ))
         }
         FleetOperation::DecisionCloseUnanswerable { .. }

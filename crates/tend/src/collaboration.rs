@@ -4927,8 +4927,10 @@ impl CollaborationStore {
         &self,
         rows: &[CollaborationRequest],
     ) -> Result<(), CollaborationError> {
-        self.persist_requests(rows)?;
+        // The memory lock first: once the rows are durable nothing awaits,
+        // so a cancelled caller cannot leave memory behind the database.
         let mut requests = self.requests.write().await;
+        self.persist_requests(rows)?;
         for row in rows {
             requests.insert(row.id.clone(), row.clone());
         }
