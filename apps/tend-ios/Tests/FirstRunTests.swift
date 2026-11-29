@@ -45,4 +45,21 @@ final class FirstRunTests: XCTestCase {
         XCTAssertNotNil(model.visibleBoard, "the last board stays on screen")
         XCTAssertFalse(model.showsFirstRun, "but it is no longer a current reading")
     }
+
+    func testEveryBoardHostNeedsItsHistory() async {
+        let twoHosts = Self.emptyBoard.replacingOccurrences(
+            of: #""hosts":[{"alias":"here","local":true,"state":"online"}]"#,
+            with: #""hosts":[{"alias":"here","local":true,"state":"online"},{"alias":"mini","local":false,"state":"online"}]"#
+        )
+        StubProtocol.on("/api/device", .init(status: 200, body: Self.device))
+        StubProtocol.on("/api/device/fleet", .init(status: 200, body: Self.fleet))
+        StubProtocol.on("/api/device/home", .init(status: 200, body: twoHosts))
+        StubProtocol.on("/api/decisions/history", .init(status: 200, body: Self.emptyHistory))
+        let model = operateModel()
+        await model.refreshDevice()
+        await model.refresh()
+        await model.refreshHistory()
+        XCTAssertEqual(model.visibleBoard?.hosts.count, 2)
+        XCTAssertFalse(model.showsFirstRun, "mini's history was not read")
+    }
 }

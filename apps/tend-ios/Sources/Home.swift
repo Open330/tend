@@ -557,8 +557,11 @@ extension AppModel {
     var showsFirstRun: Bool {
         guard operates, boardIsCurrent, historyIsCurrent, problem == nil,
               let board = visibleBoard, board.isEmptyEverywhere else { return false }
+        // Every board host answered its history in full: one that is
+        // missing (it joined between the two reads) may hide a decided task.
+        let whole = Set(history.filter { $0.history.isComplete && $0.unavailable.isEmpty }.map(\.alias))
         return historyLoaded && past.isEmpty
-            && history.allSatisfy { $0.history.isComplete && $0.unavailable.isEmpty }
+            && board.hosts.allSatisfy { whole.contains($0.alias) }
     }
 }
 

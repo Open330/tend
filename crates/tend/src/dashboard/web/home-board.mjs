@@ -839,11 +839,17 @@ export function boardAttention(server) {
   return attention;
 }
 
-/// A history read that answered for every host in full: a section cut
-/// short or unavailable may hide a decided task.
-export function historyComplete(history) {
-  if (!history || !Array.isArray(history.hosts)) return false;
-  return history.hosts.length > 0 && history.hosts.every(
-    (host) => !(host.unavailable || []).length && !host.history?.truncated && !(host.history?.unavailable || []).length,
+/// A history read that answered in full for every host in `aliases` (the
+/// board's or the Fleet's hosts): each has a section with a history in it,
+/// none cut short or unavailable. A host missing from the history may hide
+/// a decided task.
+export function historyComplete(history, aliases) {
+  if (!history || !Array.isArray(history.hosts) || !aliases?.length) return false;
+  const whole = new Set(
+    history.hosts
+      .filter((host) => host.history && typeof host.history === "object")
+      .filter((host) => !(host.unavailable || []).length && !host.history.truncated && !(host.history.unavailable || []).length)
+      .map((host) => host.alias),
   );
+  return aliases.every((alias) => whole.has(alias));
 }
