@@ -578,13 +578,25 @@ struct FleetHomeView: View {
             let problem = decisionNote == nil && backlogFeed.problem == nil && queueProblem == nil ? 0 : 1
             let backlog = backlog
             let cantAnswer = cantAnswerGroup
-            if FleetBoard.showsEmptyBoard(visible: works.count + decisions.count + backlog.count + queued.count + problem + (cantAnswer == nil ? 0 : 1), reviewed: reviewedCount) {
-                FleetEmptyBoard(
-                    isConnected: homeBoard.isConnected,
-                    newAgent: { model.presentNewAgent() },
-                    startWork: { model.presentWorkStart() }
-                )
-            } else {
+            // This Mac's Home (no other host picked) leads with one Start a
+            // task box, kept while a task is half-typed; a host filter keeps
+            // the plain notice.
+            let localScope = hostFilter == nil || hostFilter == homeBoard.localHostAlias
+            FleetStartTaskGate(
+                launcher: model.agentLauncher,
+                boardIsEmpty: FleetBoard.showsEmptyBoard(visible: works.count + decisions.count + backlog.count + queued.count + problem + (cantAnswer == nil ? 0 : 1), reviewed: reviewedCount),
+                holdsDraft: localScope
+            ) {
+                if localScope {
+                    FleetStartTaskBox(model: model, isConnected: homeBoard.isConnected)
+                } else {
+                    FleetEmptyBoard(
+                        isConnected: homeBoard.isConnected,
+                        newAgent: { model.presentNewAgent() },
+                        startWork: { model.presentWorkStart() }
+                    )
+                }
+            } board: {
                 HStack(alignment: .top, spacing: 12) {
                     // A failed backlog read shows its column with the reason.
                     if !backlog.isEmpty || backlogFeed.problem != nil {

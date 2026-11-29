@@ -3,10 +3,11 @@ import Foundation
 
 // MARK: - Preferences and the launch decision
 
-/// What opens by itself on launch: the full Welcome guide on a first run,
-/// a short What's New after an upgrade that has highlights.
+/// What opens by itself on launch: a short What's New after an upgrade
+/// that has highlights. A first run opens nothing: Home's Start a task box
+/// is the first screen, and the Welcome guide waits in Help and on Home
+/// (docs/proposals/APPROACHABLE.md, P1).
 enum OnboardingLaunchPresentation: Equatable, Sendable {
-    case welcomeGuide
     case whatsNew(version: String)
 }
 
@@ -32,10 +33,11 @@ enum OnboardingPreferences {
         return version.flatMap { $0.isEmpty ? nil : $0 } ?? "0"
     }
 
-    /// The full guide only when no version was recorded yet. A recorded
-    /// version older than the running one gets What's New instead — and only
-    /// when some release in between has highlights. Equal or newer recorded
-    /// versions stay quiet, so a downgrade does not nag either.
+    /// Nothing when no version was recorded yet (a first run; see
+    /// `consumeLaunchPresentation`, which records it). A recorded version
+    /// older than the running one gets What's New — and only when some
+    /// release in between has highlights. Equal or newer recorded versions
+    /// stay quiet, so a downgrade does not nag either.
     static func launchPresentation(
         currentVersion: String,
         completedVersion: String?,
@@ -43,7 +45,7 @@ enum OnboardingPreferences {
     ) -> OnboardingLaunchPresentation? {
         guard let completedVersion,
               !completedVersion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        else { return .welcomeGuide }
+        else { return nil }
         guard compareVersions(completedVersion, currentVersion) == .orderedAscending else { return nil }
         let pending = TendWhatsNew.releases(after: completedVersion, through: currentVersion, in: releases)
         return pending.isEmpty ? nil : .whatsNew(version: currentVersion)
@@ -103,6 +105,16 @@ enum OnboardingPreferences {
         NSApp.windows.first { $0.identifier?.rawValue == identifier }
     }
 
+    /// No version recorded yet, outside a test host.
+    static func isFirstRun(
+        defaults: UserDefaults = .standard,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        guard !isRunningTests(environment: environment) else { return false }
+        let recorded = defaults.string(forKey: completedVersionKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return recorded.isEmpty
+    }
+
     static func markCompleted(version: String = currentVersion, defaults: UserDefaults = .standard) {
         defaults.set(version, forKey: completedVersionKey)
     }
@@ -116,10 +128,16 @@ enum OnboardingLaunch {
 
     /// Returns what to open exactly once per process. What's New counts as
     /// seen as soon as it is offered, so it never comes back for the same
-    /// version; the full guide waits for "Don't show this guide again".
-    static func consumeLaunchPresentation() -> OnboardingLaunchPresentation? {
-        guard !presentedThisSession,
-              let presentation = OnboardingPreferences.launchPresentationOnLaunch()
+    /// version. A first run records the running version, so the next upgrade
+    /// with highlights gets What's New.
+    static func consumeLaunchPresentation(defaults: UserDefaults = .standard) -> OnboardingLaunchPresentation? {
+        guard !presentedThisSession else { return nil }
+        if OnboardingPreferences.isFirstRun(defaults: defaults) {
+            presentedThisSession = true
+            OnboardingPreferences.markCompleted(defaults: defaults)
+            return nil
+        }
+        guard let presentation = OnboardingPreferences.launchPresentationOnLaunch(defaults: defaults)
         else { return nil }
         presentedThisSession = true
         if case .whatsNew(let version) = presentation {

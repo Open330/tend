@@ -101,6 +101,16 @@
         }
       }
     },
+    "%lld more in Explore" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Explore에서 %lld개 더 보기"
+          }
+        }
+      }
+    },
     "%lld more not listed" : {
       "localizations" : {
         "ko" : {
@@ -137,6 +147,64 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "%lld개 선택"
+          }
+        }
+      }
+    },
+    "%lld windows · %lld panes" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%#@windows@ · %#@panes@"
+          },
+          "substitutions" : {
+            "windows" : {
+              "argNum" : 1,
+              "formatSpecifier" : "lld",
+              "variations" : {
+                "plural" : {
+                  "one" : {
+                    "stringUnit" : {
+                      "state" : "translated",
+                      "value" : "%arg window"
+                    }
+                  },
+                  "other" : {
+                    "stringUnit" : {
+                      "state" : "translated",
+                      "value" : "%arg windows"
+                    }
+                  }
+                }
+              }
+            },
+            "panes" : {
+              "argNum" : 2,
+              "formatSpecifier" : "lld",
+              "variations" : {
+                "plural" : {
+                  "one" : {
+                    "stringUnit" : {
+                      "state" : "translated",
+                      "value" : "%arg pane"
+                    }
+                  },
+                  "other" : {
+                    "stringUnit" : {
+                      "state" : "translated",
+                      "value" : "%arg panes"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "창 %1$lld개 · 페인 %2$lld개"
           }
         }
       }
@@ -2589,6 +2657,16 @@
         }
       }
     },
+    "Claude Code and Antigravity CLI start with --dangerously-skip-permissions, Codex with --yolo. The agent then edits files and runs commands with your access, not only in the project folder, and does not ask first. Tend remembers this for later starts here; untick it to stop." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Claude Code와 Antigravity CLI는 --dangerously-skip-permissions로, Codex는 --yolo로 시작합니다. 에이전트는 먼저 묻지 않고 내 권한으로 파일을 고치고 명령을 실행하며, 프로젝트 폴더 밖도 건드릴 수 있습니다. Tend는 이 선택을 기억해 이후 이곳에서 시작할 때도 적용합니다. 그만두려면 체크를 해제하세요."
+          }
+        }
+      }
+    },
     "Close %lld" : {
       "localizations" : {
         "ko" : {
@@ -2939,6 +3017,16 @@
         }
       }
     },
+    "Install an agent CLI first." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "먼저 에이전트 CLI를 설치하세요."
+          }
+        }
+      }
+    },
     "Its Work completed" : {
       "localizations" : {
         "ko" : {
@@ -3019,6 +3107,16 @@
         }
       }
     },
+    "More ways to start:" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "다른 시작 방법:"
+          }
+        }
+      }
+    },
     "Moves the preserved folder back to where it was." : {
       "localizations" : {
         "ko" : {
@@ -3035,6 +3133,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Muxa의 새 이름은 Tend입니다"
+          }
+        }
+      }
+    },
+    "No agent CLI was found on this Mac. Install Claude Code, Codex, Antigravity CLI or opencode; the tour shows how." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 Mac에서 에이전트 CLI를 찾지 못했습니다. Claude Code, Codex, Antigravity CLI, opencode 중 하나를 설치하세요. 설치 방법은 둘러보기에서 안내합니다."
           }
         }
       }
@@ -3105,6 +3213,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "호출이나 결과의 일부가 여기 표시되지 않았습니다. 아래 명령으로 전체를 볼 수 있습니다"
+          }
+        }
+      }
+    },
+    "Pick a project, say what needs to get done, and an agent starts on it. When it needs you, the task shows up in Your turn." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "프로젝트를 고르고 할 일을 적으면 에이전트가 작업을 시작합니다. 에이전트가 나를 필요로 하면 그 작업이 내 차례에 나타납니다."
           }
         }
       }
@@ -3279,6 +3397,16 @@
         }
       }
     },
+    "Show" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "보기"
+          }
+        }
+      }
+    },
     "Showing %lld of %lld. Run tend servers on %@ for all." : {
       "localizations" : {
         "ko" : {
@@ -3319,12 +3447,52 @@
         }
       }
     },
+    "Start a task" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "작업 시작하기"
+          }
+        }
+      }
+    },
+    "Start agents from Home without permission prompts" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "홈에서 권한 확인 없이 에이전트 시작"
+          }
+        }
+      }
+    },
+    "Start Work with a team…" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "팀으로 Work 시작…"
+          }
+        }
+      }
+    },
     "Status unknown" : {
       "localizations" : {
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "상태 모름"
+          }
+        }
+      }
+    },
+    "Take the tour" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "둘러보기"
           }
         }
       }
@@ -3415,6 +3583,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "%2$lld개 중 %1$lld개만 보여 줍니다(디스크에 남아 있는 것 먼저). 전체는 %3$@에서 tend worktrees를 실행하세요."
+          }
+        }
+      }
+    },
+    "Tend sees these terminal sessions and leaves them as they are. Agents you start in them show up here on their own." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tend는 이 터미널 세션을 보기만 하고 그대로 둡니다. 여기서 에이전트를 시작하면 홈에 저절로 나타납니다."
           }
         }
       }
@@ -6955,16 +7133,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "화면의 명령과 맞지 않습니다"
-          }
-        }
-      }
-    },
-    "Don't show this guide again" : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "이 안내를 다시 보지 않기"
           }
         }
       }
@@ -19413,6 +19581,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "답변"
+          }
+        }
+      }
+    },
+    "Your existing sessions" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이미 있는 세션"
           }
         }
       }
