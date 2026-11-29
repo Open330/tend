@@ -608,6 +608,7 @@ async fn collaboration_waker_delivers_to_a_launched_pane_before_it_registers() {
             pending,
             NewRequest {
                 decision: None,
+                fyi: false,
                 allow_path_overlap: false,
                 user_authorized: false,
                 task_contract: None,

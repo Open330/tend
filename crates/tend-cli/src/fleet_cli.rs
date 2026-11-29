@@ -1246,7 +1246,14 @@ fn render_hosts(
     show_labels: bool,
     terminal_width: usize,
 ) -> String {
-    render_hosts_with(hosts, output, label_columns, show_labels, terminal_width, None)
+    render_hosts_with(
+        hosts,
+        output,
+        label_columns,
+        show_labels,
+        terminal_width,
+        None,
+    )
 }
 
 /// What ATTN says for one host: its decisions (`collaboration/fyi.rs`),
@@ -1317,7 +1324,11 @@ async fn decide_counts(
                 .iter()
                 .any(|c| c == tend::fleet::FLEET_DECISION_QUEUE_CAPABILITY);
         let count = if readable {
-            let alias = if host.local { LOCAL_HOST_ALIAS } else { host.alias.as_str() };
+            let alias = if host.local {
+                LOCAL_HOST_ALIAS
+            } else {
+                host.alias.as_str()
+            };
             let operation = tend::fleet::FleetOperation::DecisionQueue { limit: 200 };
             match tokio::time::timeout(READ, client.fleet_execute(alias, &operation)).await {
                 Ok(Ok(result)) => result
@@ -1330,7 +1341,10 @@ async fn decide_counts(
         };
         (host.alias.clone(), count.to_string())
     });
-    futures_util::future::join_all(reads).await.into_iter().collect()
+    futures_util::future::join_all(reads)
+        .await
+        .into_iter()
+        .collect()
 }
 
 fn render_hosts_with(
