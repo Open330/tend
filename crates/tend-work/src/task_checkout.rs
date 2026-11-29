@@ -269,6 +269,9 @@ pub fn ensure_worktree(
         work: work.to_owned(),
     };
     if root.exists() {
+        // Compare resolved paths: a symlinked parent is still this tree.
+        let resolved = tend::paths::canonicalize(root)?;
+        let root = resolved.as_path();
         let head = git(root, ["rev-parse", "HEAD"]).ok();
         let on_branch = git(root, ["symbolic-ref", "--quiet", "--short", "HEAD"])
             .is_ok_and(|out| out.trim() == branch);
