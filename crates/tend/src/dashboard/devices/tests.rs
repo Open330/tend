@@ -1074,7 +1074,7 @@ async fn an_operate_device_reads_one_agents_output_and_nothing_else() {
     );
     let (token, device) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
     let (_, me) = call(&app, "GET", "/api/device", Some(&token), None).await;
-    assert_eq!(me["features"], json!(["home", "capture", "work"]));
+    assert_eq!(me["features"], json!(["home", "task_finish", "capture", "work"]));
     let body = |session: &str| Some(json!({"host": "mini", "session_id": session}));
 
     let (status, out) = call(
@@ -1328,7 +1328,7 @@ async fn work_options_list_only_what_a_phone_chooses_from() {
         "{text}"
     );
     let (_, me) = call(&app, "GET", "/api/device", Some(&token), None).await;
-    assert_eq!(me["features"], json!(["home", "capture", "work"]));
+    assert_eq!(me["features"], json!(["home", "task_finish", "capture", "work"]));
 }
 
 #[tokio::test]
