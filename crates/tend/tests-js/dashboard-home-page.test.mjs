@@ -964,3 +964,40 @@ test("taskDecisions: a Work id needs its workspace, or the task's own asker", ()
   ]).map((x) => x.id);
   assert.deepEqual(found, ["exact", "legacyMine", "bySession"]);
 });
+
+test("another host's diff is read only under control mode, and leaves when control does", async () => {
+  const review = { type: "decision", id: "review:mini:rv_far", host: "mini", local: false, actionable: true, since: recent,
+    entry: { kind: "review", id: "rv_far", summary: "far result", requested_at: recent, target: { kind: "session", session_id: "s-far" } } };
+  const board = (control) => ({
+    hosts: [{ alias: "mba", local: true, state: "online" }, { alias: "mini", local: false, state: "online" }],
+    decision_hosts: [{ alias: "mba", local: true, control: true, decides_reviews: true }, { alias: "mini", local: false, control, decides_reviews: true }],
+    backlog: [],
+    lanes: { needs_you: { count: 1, groups: [{ project: null, system: false, items: [review] }] }, running: { groups: [] }, finished: { groups: [] } },
+  });
+  serverBoard = board(true);
+  evidenceBody = { review_id: "rv_far", host: "mini", status: "available", base_revision: "a".repeat(40), revision: "d".repeat(40),
+    summary: { files: 1, added: 2, deleted: 0, binary: 0 }, files: [{ path: "far.rs", status: "M", added: 2, deleted: 0 }],
+    files_omitted: 0, private_paths_omitted: 0, diff: "far patch", truncated: false };
+  status.home = 200;
+  evidenceReads.length = 0;
+  await home.refresh();
+  layoutButtons[1].click();
+  const inspector = () => document.getElementById("inspector");
+  find(lanes(), (n) => n.dataset?.id === "rv_far" && n.dataset?.host === "mini").click();
+  await settle();
+  assert.deepEqual(evidenceReads, ["/api/decisions/reviews/rv_far/evidence?host=mini"]);
+  assert.match(inspector().text, /On mini at dddddddddddd/);
+  serverBoard = board(false);
+  await home.refresh();
+  assert.doesNotMatch(inspector().text, /On mini at/, "observe mode takes the diff off the page");
+  assert.match(inspector().text, /observe mode/);
+  serverBoard = board(true);
+  await home.refresh();
+  await settle();
+  assert.equal(evidenceReads.length, 2, "control back: read again, nothing kept from before");
+  layoutButtons[0].click();
+  status.home = 404;
+  serverBoard = null;
+  evidenceBody = null;
+  await home.refresh();
+});

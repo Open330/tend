@@ -1732,7 +1732,8 @@ async function loadEvidence(unit) {
   const entry = state.evidence.get(key);
   if (entry?.loading || entry?.data) return;
   const epoch = state.accessEpoch;
-  state.evidence.set(key, { loading: true, open: entry?.open || false });
+  const token = {};
+  state.evidence.set(key, { loading: true, token, open: entry?.open || false });
   refillEvidence(key);
   const host = unit.remote ? `?host=${encodeURIComponent(unit.host)}` : "";
   let next;
@@ -1744,10 +1745,28 @@ async function loadEvidence(unit) {
     if (error.auth && error.status === 401) return lostAccess(error);
     next = { error: error.message };
   }
-  // Access changed while it was read: what came back is not shown.
-  if (epoch !== state.accessEpoch) return;
+  // Access changed, the read was replaced or the host left control while
+  // it was read: what came back is not shown.
+  if (epoch !== state.accessEpoch || state.evidence.get(key)?.token !== token) return;
+  const current = allDecisions().find((d) => evidenceKey(d) === key);
+  if (!current || !evidenceAllowed(current)) {
+    state.evidence.delete(key);
+    return refillEvidence(key);
+  }
   state.evidence.set(key, { ...next, open: state.evidence.get(key)?.open || false });
   refillEvidence(key);
+}
+
+/// Keep only the diffs of reviews still listed and still readable here:
+/// another host that left control mode takes its diffs with it, shown or not.
+function pruneEvidence() {
+  if (!state.evidence.size) return;
+  const keep = new Set(allDecisions().filter(evidenceAllowed).map(evidenceKey));
+  for (const key of [...state.evidence.keys()]) {
+    if (keep.has(key)) continue;
+    state.evidence.delete(key);
+    refillEvidence(key);
+  }
 }
 
 function retryEvidence(unit) {
@@ -2567,6 +2586,8 @@ function dropPrivate() {
   state.generation += 1;
   state.accessEpoch += 1;
   state.evidence.clear();
+  evidenceBoxes.clear();
+  unfiltered = { key: null, generation: null, decisions: [] };
   state.lost = true;
   state.drafts.clear();
   state.replyDrafts.clear();
@@ -2717,6 +2738,9 @@ async function poll() {
   narrowed ||= Boolean(state.data.access && (!accessNow || (state.data.access.write_authorized !== false && accessNow.write_authorized === false)));
   state.data.access = accessNow;
   $("status").textContent = state.connection === "failed" ? S.disconnected : "";
+  // Before anything waits on a composer: a diff this page may no longer
+  // read leaves now.
+  pruneEvidence();
   // While someone types, the board waits, unless what this credential may
   // see or do just narrowed: then what it no longer may goes at once.
   if (composing() && !narrowed) {
