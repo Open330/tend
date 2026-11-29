@@ -1741,7 +1741,8 @@ async function loadEvidence(unit) {
     const data = await read(`/api/decisions/reviews/${encodeURIComponent(unit.id)}/evidence${host}`);
     next = { data };
   } catch (error) {
-    if (epoch !== state.accessEpoch) return;
+    // A superseded read is nobody's answer, a refusal included.
+    if (epoch !== state.accessEpoch || state.evidence.get(key)?.token !== token) return;
     if (error.auth && error.status === 401) return lostAccess(error);
     next = { error: error.message };
   }
