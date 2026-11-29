@@ -390,7 +390,9 @@ fn own_receipt(
 ) -> Option<tend::worktree_receipt::WorktreeReceipt> {
     use tend::worktree_receipt::{ReceiptOrigin, ReceiptState};
     tend::worktree_receipt::list().into_iter().find(|receipt| {
-        receipt.location() == root
+        // The receipt holds the path as given; compare it resolved too.
+        (receipt.location() == root
+            || tend::paths::canonicalize(receipt.location()).is_ok_and(|path| path == root))
             && matches!(
                 receipt.state,
                 ReceiptState::Creating | ReceiptState::Created

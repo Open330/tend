@@ -1,0 +1,503 @@
+// A task's result next to its conversation (APPROACHABLE P3): what changed
+// in its checkout, the pull requests its agents recorded, and the results
+// and questions waiting on the person, all on the task's own page.
+import AppKit
+import SwiftUI
+
+// MARK: - Rules
+
+enum TaskResult {
+    /// The decisions that belong to a task. One that names a Work belongs
+    /// to that Work alone, and only when nothing about it is ambiguous: the
+    /// same workspace and id, on one of the task's hosts (this Mac for a
+    /// Work with no agents left). One that names the id without its
+    /// workspace also needs its asker to be one of the task's agents, as
+    /// does one that names no Work. Questions nobody can answer stay in
+    /// Your turn's folded group.
+    static func decisions(
+        in decisions: [FleetDecision],
+        agentIDs: Set<String>,
+        work: TendWorkIdentity?,
+        hostAliases: Set<String>
+    ) -> [FleetDecision] {
+        decisions.filter { decision in
+            guard !decision.isUnanswerable else { return false }
+            let askedByMine = decision.askerAgentID.map(agentIDs.contains) ?? false
+            guard let recorded = decision.workID, !recorded.isEmpty else { return askedByMine }
+            guard let work, recorded == work.workID else { return false }
+            let onMyHost = hostAliases.isEmpty ? decision.host.local : hostAliases.contains(decision.host.alias)
+            guard onMyHost else { return false }
+            guard let workspace = decision.workspaceID, !workspace.isEmpty else { return askedByMine }
+            return workspace == work.workspaceID
+        }
+    }
+
+    static func decisions(for work: FleetWork, in decisions: [FleetDecision]) -> [FleetDecision] {
+        let identity: TendWorkIdentity? = if case .work(let identity) = work.source { identity } else { nil }
+        return self.decisions(
+            in: decisions,
+            agentIDs: Set((work.agents + work.helpers).map(\.id)),
+            work: identity,
+            hostAliases: Set(work.hostAliases)
+        )
+    }
+
+    /// The web pull requests these decisions point at, each once, in the
+    /// order they were recorded.
+    static func pullRequests(in decisions: [FleetDecision]) -> [URL] {
+        var seen = Set<String>()
+        var urls: [URL] = []
+        for decision in decisions {
+            for case .pullRequest(let raw) in decision.evidence {
+                guard let url = URL(string: raw.trimmingCharacters(in: .whitespaces)),
+                      ["https", "http"].contains(url.scheme?.lowercased() ?? ""),
+                      seen.insert(url.absoluteString.lowercased()).inserted else { continue }
+                urls.append(url)
+            }
+        }
+        return urls
+    }
+
+    /// The checkout a task's changes are read from: its focus agent's (the
+    /// one that needs the person or does the current stage), else its
+    /// first agent's.
+    static func changesSource(for work: FleetWork) -> ChangesSource? {
+        guard let hosted = work.focus ?? work.agents.first else { return nil }
+        return changesSource(for: hosted)
+    }
+
+    static func changesSource(for hosted: TendHostedAgent) -> ChangesSource {
+        let panePath = hosted.pane?.currentPath ?? ""
+        return ChangesSource(
+            hostAlias: hosted.host.alias,
+            isLocal: hosted.host.local,
+            path: panePath.isEmpty ? hosted.agent.cwd : panePath
+        )
+    }
+
+    /// Any agent of the task still at it: the summary reads again once
+    /// they have all settled.
+    static func activity(_ agents: [TendHostedAgent]) -> String {
+        agents.contains { TendAttention.activeStates.contains($0.agent.state) } ? "working" : "idle"
+    }
+}
+
+// MARK: - Changes summary
+
+/// One line on what a task changed: its branch, and the files and lines
+/// since the branch base (committed or not), else the uncommitted ones.
+struct TaskChangesSummary: Equatable, Sendable {
+    var root: String
+    var branch: String
+    /// What the counts compare with, e.g. `origin/main`; nil when only the
+    /// uncommitted changes could be read.
+    var base: String?
+    /// The counts start at the commit the task started from (the Task
+    /// contract's `checkout.base_commit`), not at a branch base.
+    var sinceTaskStart = false
+    var files: Int
+    var added: Int
+    var deleted: Int
+    /// The checkout is on this branch now, not the one the task started
+    /// on.
+    var movedTo: String? = nil
+
+    var repositoryName: String { (root as NSString).lastPathComponent }
+}
+
+@MainActor
+final class TaskChangesSummaryModel: ObservableObject {
+    enum Phase: Equatable {
+        case idle
+        case loading
+        case loaded(TaskChangesSummary)
+        case unavailable(ChangesFailure)
+    }
+
+    @Published private(set) var phase: Phase = .idle
+    private var source: ChangesSource?
+    private var start: TaskStart?
+    private var task: Task<Void, Never>?
+
+    func load(_ source: ChangesSource?, start: TaskStart? = nil) {
+        guard let source else {
+            task?.cancel()
+            self.source = nil
+            phase = .unavailable(.noPath)
+            return
+        }
+        if source == self.source, start == self.start, phase != .idle { return }
+        self.source = source
+        self.start = start
+        reload()
+    }
+
+    func reload() {
+        guard let source else { return }
+        let start = start
+        task?.cancel()
+        if case .loaded = phase {} else { phase = .loading }
+        task = Task { [weak self] in
+            let next = await Self.read(source, start: start)
+            guard !Task.isCancelled, let self, self.source == source, self.start == start else { return }
+            self.phase = next
+        }
+    }
+
+    /// Reads off the main actor with the Changes module's bounded git.
+    /// With the task's `start_snapshot` (the Task contract), the counts are
+    /// the whole tree now against the tree at start, tracked and untracked;
+    /// otherwise since the branch base, else the uncommitted changes alone.
+    nonisolated static func read(_ source: ChangesSource, start: TaskStart? = nil) async -> Phase {
+        guard source.isLocal else { return .unavailable(.remote(source.hostAlias)) }
+        // A recorded start names the checkout; a pane's directory can wander.
+        guard let path = start?.path ?? source.path, !path.isEmpty else { return .unavailable(.noPath) }
+        guard FileManager.default.fileExists(atPath: path) else {
+            return .unavailable(start == nil ? .noPath : .error(String(localized: "This folder no longer exists")))
+        }
+        guard let git = await Task.detached(operation: { GitRunner.shared }).value else {
+            return .unavailable(.gitMissing)
+        }
+        let loader = ChangesLoader(git: git)
+        let root: String
+        switch await loader.repositoryRoot(for: path) {
+        case .success(let value): root = value
+        case .failure(let failure): return .unavailable(failure)
+        }
+        let status: GitStatusSnapshot
+        switch await loader.status(root: root) {
+        case .success(let value): status = value
+        case .failure(let failure): return .unavailable(failure)
+        }
+        let branch = status.branch.displayName
+        let movedTo: String? = if let expected = start?.branch, status.branch.head != expected { branch } else { nil }
+        if let start {
+            // Never another comparison in its place: a count under the
+            // task-start label must be one.
+            guard let counts = await snapshotCounts(since: start.snapshot, root: root, git: git) else {
+                return .unavailable(.error(String(localized: "Couldn't compare this checkout with the task's start")))
+            }
+            return .loaded(TaskChangesSummary(
+                root: root, branch: branch, base: String(start.snapshot.prefix(8)), sinceTaskStart: true,
+                files: counts.count, added: counts.reduce(0) { $0 + ($1.added ?? 0) },
+                deleted: counts.reduce(0) { $0 + ($1.deleted ?? 0) }, movedTo: movedTo
+            ))
+        }
+        let untracked = await loader.uncommittedCounts(root: root, files: status.files.filter { $0.group == .untracked })
+        var files: [ChangedFile]
+        var baseRef: String?
+        if let base = await loader.branchBase(root: root, upstream: status.branch.upstream),
+           case .success(let branchFiles) = await loader.branchFiles(root: root, base: base) {
+            files = branchFiles + untracked
+            baseRef = base.ref
+        } else {
+            files = await loader.uncommittedCounts(root: root, files: status.files)
+        }
+        // A file staged and changed again counts once.
+        var byPath: [String: (added: Int, deleted: Int)] = [:]
+        for file in files {
+            let old = byPath[file.path] ?? (0, 0)
+            byPath[file.path] = (old.added + (file.added ?? 0), old.deleted + (file.deleted ?? 0))
+        }
+        return .loaded(TaskChangesSummary(
+            root: root,
+            branch: branch,
+            base: baseRef,
+            files: byPath.count + status.omittedCount,
+            added: byPath.values.reduce(0) { $0 + $1.added },
+            deleted: byPath.values.reduce(0) { $0 + $1.deleted },
+            movedTo: movedTo
+        ))
+    }
+
+    /// The whole tree now against the start snapshot: every file the index
+    /// tracks plus the untracked ones not ignored, staged into a scratch
+    /// index and a scratch object store, so neither what the person staged
+    /// nor the repository's objects change. Clean filters run as they do
+    /// for `git status`. A submodule counts as its recorded commit, not its
+    /// working tree. Nil when the snapshot is not a commit here, git fails,
+    /// or the answer was cut.
+    nonisolated static func snapshotCounts(since snapshot: String, root: String, git: GitRunner) async -> [LineCounts]? {
+        guard TendRevisionSpec.isCommitSHA(snapshot) else { return nil }
+        let verify = await git.run(["rev-parse", "--verify", "--quiet", "--end-of-options", snapshot + "^{commit}"], in: root, limit: 4096, timeout: 10)
+        guard verify.status == 0 else { return nil }
+        let objectsPath = await git.run(["rev-parse", "--path-format=absolute", "--git-path", "objects"], in: root, limit: 4096, timeout: 5)
+        let objects = objectsPath.stdoutText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard objectsPath.status == 0, objects.hasPrefix("/") else { return nil }
+        let tracked = await git.run(["ls-files", "-z"], in: root, limit: ChangesLoader.statusLimit, timeout: 15)
+        guard tracked.status == 0, !tracked.truncated else { return nil }
+
+        let dir = (NSTemporaryDirectory() as NSString).appendingPathComponent("tend-task-\(UUID().uuidString)")
+        let scratchObjects = (dir as NSString).appendingPathComponent("objects")
+        guard (try? FileManager.default.createDirectory(atPath: scratchObjects, withIntermediateDirectories: true)) != nil else { return nil }
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let scratch = GitScratch(index: (dir as NSString).appendingPathComponent("index"), objects: scratchObjects, alternate: objects)
+        // Only the tracked files still on disk: `add -A` already records the
+        // removal of one that is gone.
+        let present = tracked.stdout.split(separator: 0).filter { path in
+            FileManager.default.fileExists(atPath: (root as NSString).appendingPathComponent(String(decoding: path, as: UTF8.self)))
+        }
+        let pathspecs = (dir as NSString).appendingPathComponent("tracked")
+        guard FileManager.default.createFile(atPath: pathspecs, contents: Data(present.joined(separator: [0]))) else { return nil }
+
+        let read = await git.run(["read-tree", snapshot], in: root, limit: 64 * 1024, timeout: 15, scratch: scratch)
+        guard read.status == 0 else { return nil }
+        let add = await git.run(["add", "-A", "--", "."], in: root, limit: 64 * 1024, timeout: 30, scratch: scratch)
+        guard add.status == 0 else { return nil }
+        // Tracked now and ignored too: `add -A` skips those; the person's
+        // index says they belong to the tree.
+        if !present.isEmpty {
+            let force = await git.run(
+                ["add", "-f", "--pathspec-from-file=" + pathspecs, "--pathspec-file-nul"],
+                in: root, limit: 64 * 1024, timeout: 30, scratch: scratch
+            )
+            guard force.status == 0 else { return nil }
+        }
+        let numstat = await git.run(
+            ["diff", "--cached", "--numstat", "-z", "-M", "--no-ext-diff", "--no-textconv", snapshot],
+            in: root, limit: ChangesLoader.statusLimit, timeout: 20, scratch: scratch
+        )
+        guard numstat.status == 0, !numstat.truncated else { return nil }
+        return Array(GitNumstatParser.parse(numstat.stdout).values)
+    }
+}
+
+/// Where a task started (`WorkPlan.checkout` in the Task contract).
+struct TaskStart: Equatable, Sendable {
+    /// `start_snapshot`: a commit of the whole tree at start.
+    var snapshot: String
+    /// `path`: the directory the agent runs in.
+    var path: String?
+    /// The branch checked out at start; nil when detached.
+    var branch: String?
+}
+
+// MARK: - Views
+
+/// The task page's Result: what changed in the checkout with View Changes,
+/// the pull requests its agents recorded, and the results waiting to be
+/// accepted. Questions for the person come first, under Your turn.
+struct TaskResultSection: View {
+    let source: ChangesSource?
+    /// Where the task started (`WorkPlan.checkout`), when its Work records
+    /// it.
+    var start: TaskStart? = nil
+    /// "working" while any agent of the task is; the summary reads again
+    /// once they settle.
+    let activity: String
+    let decisions: [FleetDecision]
+    let card: (FleetDecision) -> FleetDecisionCard
+    /// Opens the full Changes module; nil where none can open.
+    let viewChanges: (() -> Void)?
+    @StateObject private var summary = TaskChangesSummaryModel()
+
+    private var questions: [FleetDecision] { decisions.filter(\.isHumanRequest) }
+    private var results: [FleetDecision] { decisions.filter { !$0.isHumanRequest } }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            if !questions.isEmpty {
+                TaskSection(title: "Your turn") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(questions) { card($0) }
+                    }
+                }
+            }
+            TaskSection(title: "Result") {
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(results) { card($0) }
+                    changesRow
+                    let pulls = TaskResult.pullRequests(in: decisions)
+                    if !pulls.isEmpty {
+                        PipelineFlowLayout(spacing: 6) {
+                            ForEach(pulls, id: \.self) { TaskPullRequestLink(url: $0) }
+                        }
+                    }
+                }
+            }
+        }
+        .onAppear { summary.load(source, start: start) }
+        .onChange(of: source) { summary.load($0, start: start) }
+        .onChange(of: start) { summary.load(source, start: $0) }
+        .onChange(of: activity) { [activity] next in
+            if ChangesRefreshRules.settled(from: activity, to: next) { summary.reload() }
+        }
+    }
+
+    @ViewBuilder
+    private var changesRow: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: "arrow.triangle.branch")
+                .foregroundStyle(.secondary)
+            summaryText
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if let viewChanges, canView {
+                Button("View Changes", action: viewChanges)
+                    .buttonStyle(.tendSecondary)
+                    .controlSize(.small)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    private var canView: Bool {
+        if case .loaded = summary.phase { return true }
+        return false
+    }
+
+    @ViewBuilder
+    private var summaryText: some View {
+        switch summary.phase {
+        case .idle, .loading:
+            Text("Reading git status…")
+                .font(TendType.meta)
+                .foregroundStyle(.secondary)
+        case .loaded(let value):
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(verbatim: value.branch)
+                        .font(TendType.detail.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(value.root)
+                    if value.files > 0 {
+                        Text("\(value.files) files")
+                            .font(TendType.detail)
+                            .foregroundStyle(.secondary)
+                        ChangeCountsLabel(added: value.added, deleted: value.deleted)
+                    }
+                }
+                Text(caption(value))
+                    .font(TendType.meta)
+                    .foregroundStyle(.secondary)
+                if let other = value.movedTo {
+                    Text("The checkout is on \(other) now")
+                        .font(TendType.meta)
+                        .foregroundStyle(.orange)
+                }
+            }
+        case .unavailable(let failure):
+            Text(reason(failure))
+                .font(TendType.meta)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func caption(_ value: TaskChangesSummary) -> String {
+        if value.sinceTaskStart {
+            return value.files > 0
+                ? String(localized: "Changes in this checkout since the task started")
+                : String(localized: "No changes since the task started")
+        }
+        return switch (value.files > 0, value.base) {
+        case (true, let base?): String(localized: "Changed since \(base), committed or not")
+        case (true, nil): String(localized: "Uncommitted changes")
+        case (false, let base?): String(localized: "No changes since \(base)")
+        case (false, nil): String(localized: "No uncommitted changes")
+        }
+    }
+
+    private func reason(_ failure: ChangesFailure) -> String {
+        switch failure {
+        case .noPath: String(localized: "No working directory recorded for this task")
+        case .remote(let alias): String(localized: "Runs on \(alias); changes are read from this Mac's checkouts")
+        case .gitMissing: String(localized: "git was not found")
+        case .notRepository: String(localized: "Its folder is not a git repository")
+        case .error(let message): message
+        }
+    }
+}
+
+/// A pull request one of the task's agents recorded, opened in the browser.
+struct TaskPullRequestLink: View {
+    let url: URL
+
+    var body: some View {
+        Button { NSWorkspace.shared.open(url) } label: {
+            Label(TendEvidence.pullRequestLabel(url.absoluteString), systemImage: "arrow.triangle.pull")
+                .font(TendType.label)
+                .lineLimit(1)
+        }
+        .buttonStyle(.tendSecondary)
+        .controlSize(.small)
+        .help(url.absoluteString)
+    }
+}
+
+/// A titled block on a task page, like the inspector's other sections.
+struct TaskSection<Content: View>: View {
+    let title: LocalizedStringKey
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(TendType.label.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .textCase(.uppercase)
+            content
+        }
+    }
+}
+
+/// The full Changes module over Home, for a task's checkout: the diff, line
+/// comments, and a review sent back to the agent, without leaving the task.
+struct TaskChangesSheet: View {
+    /// nil once the task's Work and pane are both gone.
+    let target: ReviewTarget?
+    @ObservedObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("Changes")
+                    .font(TendType.cardTitle)
+                Spacer()
+                Button("Done") { dismiss() }
+                    .buttonStyle(.tendSecondary)
+                    .keyboardShortcut(.cancelAction)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            Divider()
+            switch target {
+            case .pane(let pane): ChangesWorkspaceView(pane: pane, model: model)
+            case .work(let work): ChangesWorkspaceView(work: work, model: model)
+            case nil:
+                ChangesEmptyState(
+                    title: "No working directory",
+                    systemImage: "folder.badge.questionmark",
+                    message: Text("This task has no running agent to read changes from.")
+                ) { EmptyView() }
+            }
+        }
+        .frame(minWidth: 860, idealWidth: 1040, minHeight: 560, idealHeight: 720)
+    }
+}
+
+extension FleetDecisionFeed {
+    /// A decision card wired to this feed, as Home and a task page show it.
+    func card(
+        _ decision: FleetDecision,
+        model: AppModel,
+        openRevision: @escaping (FleetRevisionTarget) -> Void,
+        openAsker: (() -> Void)?
+    ) -> FleetDecisionCard {
+        FleetDecisionCard(
+            decision: decision,
+            busy: busy.contains(decision.id),
+            failure: failures[decision.id],
+            openRevision: openRevision,
+            answer: { [self] text in await answer(decision, text: text, model: model) },
+            decide: { [self] disposition, note in await decide(decision, disposition, note: note, model: model) },
+            openAsker: openAsker,
+            decline: decision.isHumanRequest ? { [self] reason in await decline(decision, reason: reason, model: model) } : nil,
+            dashboard: dashboard,
+            draft: drafts.row(for: decision.id)
+        )
+    }
+}
