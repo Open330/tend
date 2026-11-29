@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.43] - 2026-11-30
+
+### Changed
+
+- Tend is easier to approach: the README leads with "start a task, see
+  when it needs you, review the changes", with the Mac app first and tmux
+  lessons under Advanced. The Welcome Guide is optional, and an empty Home
+  on Mac, web and iOS offers one "Start a task" box and lists the sessions
+  you already run (shown, never adopted).
+- `tend --help` shows the everyday commands; Labs and Work authoring move
+  under `--all`. Every old command name still works.
+- The task contract (one task id, this checkout or its own worktree) that
+  the new task loop builds on.
+- CI measures time to first prompt and to a visible result on a fixture.
+
 ## [0.10.42] - 2026-11-29
 
 ### Changed
