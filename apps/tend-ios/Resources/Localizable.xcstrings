@@ -121,6 +121,16 @@
         }
       }
     },
+    "%lld binary": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "바이너리 %lld개"
+          }
+        }
+      }
+    },
     "%lld empty sessions": {
       "localizations": {
         "ko": {
@@ -131,12 +141,78 @@
         }
       }
     },
+    "%lld files · +%lld −%lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%#@files@ · +%2$lld −%3$lld"
+          },
+          "substitutions": {
+            "files": {
+              "argNum": 1,
+              "formatSpecifier": "lld",
+              "variations": {
+                "plural": {
+                  "one": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%arg file"
+                    }
+                  },
+                  "other": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%arg files"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "파일 %lld개 · +%lld −%lld"
+          }
+        }
+      }
+    },
     "%lld helper sessions": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
             "value": "보조 세션 %lld개"
+          }
+        }
+      }
+    },
+    "%lld more files not listed": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld more file not listed"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld more files not listed"
+                }
+              }
+            }
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "파일 %lld개는 목록에 없습니다"
           }
         }
       }
@@ -197,6 +273,34 @@
           "stringUnit": {
             "state": "translated",
             "value": "이전에 결정한 것 %lld개"
+          }
+        }
+      }
+    },
+    "%lld paths changed before the task started are left out": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld path changed before the task started is left out"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld paths changed before the task started are left out"
+                }
+              }
+            }
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "작업 시작 전에 바뀐 경로 %lld개는 빠졌습니다"
           }
         }
       }
@@ -851,6 +955,16 @@
         }
       }
     },
+    "Couldn't read the changes: %@": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "변경 사항을 읽지 못했습니다: %@"
+          }
+        }
+      }
+    },
     "Dashboard": {
       "localizations": {
         "ko": {
@@ -1177,6 +1291,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "보조 세션"
+          }
+        }
+      }
+    },
+    "Hide changes": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "변경 사항 숨기기"
           }
         }
       }
@@ -1651,6 +1775,16 @@
         }
       }
     },
+    "On %@ at %@": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@의 %2$@"
+          }
+        }
+      }
+    },
     "On a computer signed in to %@, open **access ▸ Devices**, enter this code, and tick **Also let this device see every host and agent…**:": {
       "localizations": {
         "ko": {
@@ -1897,6 +2031,16 @@
         }
       }
     },
+    "Reading the changes…": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "변경 사항을 읽는 중…"
+          }
+        }
+      }
+    },
     "Ready for the next instruction": {
       "localizations": {
         "ko": {
@@ -1943,6 +2087,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "%@의 회신 도착"
+          }
+        }
+      }
+    },
+    "Result": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "결과"
+          }
+        }
+      }
+    },
+    "Retry": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "다시 시도"
           }
         }
       }
@@ -2387,6 +2551,16 @@
         }
       }
     },
+    "The diff is cut here; the totals above count every file.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "diff는 여기서 잘렸습니다. 위 합계는 모든 파일을 셉니다."
+          }
+        }
+      }
+    },
     "The operator who approves this device on the dashboard chooses too, and may allow deciding only.": {
       "localizations": {
         "ko": {
@@ -2557,6 +2731,16 @@
         }
       }
     },
+    "This host is registered in observe mode; its changes are read only under control.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이 호스트는 관찰 모드로 등록되어 있습니다. 변경 사항은 제어 모드에서만 읽습니다."
+          }
+        }
+      }
+    },
     "This result changed since it was shown; look again.": {
       "localizations": {
         "ko": {
@@ -2663,6 +2847,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "버전 불일치"
+          }
+        }
+      }
+    },
+    "View changes": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "변경 사항 보기"
           }
         }
       }
