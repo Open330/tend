@@ -503,6 +503,7 @@ struct FleetStartTaskBox: View {
     /// remembered for this project. Typing settles for a moment first.
     private func loadPreview() async {
         let key = previewKey
+        let mode = checkout
         // Anything changed: the old look and the yes given for it are over.
         previewIsFresh = false
         confirmsSharedCheckout = false
@@ -513,7 +514,9 @@ struct FleetStartTaskBox: View {
             prompt: key.prompt, folder: key.folder, agent: selectedProgram,
             workID: resumingWorkID
         ))
-        guard !Task.isCancelled, key == previewKey else { return }
+        // An answer for another folder, draft or checkout choice is dropped:
+        // the look for the current one is on its way.
+        guard !Task.isCancelled, key == previewKey, mode == checkout else { return }
         let sameFolder = previewedFor?.folder == key.folder
         preview = found
         previewedFor = found == nil ? nil : key
