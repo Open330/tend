@@ -230,6 +230,35 @@ private func question(
         #expect(summary.deleted == 1)
     }
 
+    @Test func aSparseFileAbsentFromDiskIsNotDeletedUnderASplitIndex() async throws {
+        guard let git = GitRunner.shared else { return }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("tend-task-sparse-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let identity = ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
+        func run(_ args: [String]) async -> String {
+            let output = await git.run(args, in: root.path, limit: 64 * 1024, timeout: 10)
+            #expect(output.status == 0, "git \(args.joined(separator: " ")): \(output.failureReason)")
+            return output.stdoutText.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        _ = await run(["init", "-q", "-b", "main"])
+        try "kept\n".write(to: root.appendingPathComponent("kept"), atomically: true, encoding: .utf8)
+        try "here\n".write(to: root.appendingPathComponent("here"), atomically: true, encoding: .utf8)
+        _ = await run(["add", "kept", "here"])
+        _ = await run(identity + ["commit", "-q", "-m", "start"])
+        let start = await run(["rev-parse", "HEAD"])
+        _ = await run(["config", "core.splitIndex", "true"])
+        _ = await run(["update-index", "--split-index"])
+        _ = await run(["update-index", "--skip-worktree", "kept"])
+        try FileManager.default.removeItem(at: root.appendingPathComponent("kept"))
+        let source = ChangesSource(hostAlias: "mac", isLocal: true, path: root.path)
+        guard case .loaded(let summary) = await TaskChangesSummaryModel.read(source, start: TaskStart(snapshot: start, branch: "main")) else {
+            Issue.record("no summary")
+            return
+        }
+        #expect(summary.files == 0, "a skip-worktree file is not a deletion, as at task start")
+    }
+
     @Test func aGoneFolderSaysSo() async {
         let source = ChangesSource(hostAlias: "mac", isLocal: true, path: "/nonexistent/tend-\(UUID().uuidString)")
         let start = TaskStart(snapshot: String(repeating: "a", count: 40), branch: nil)

@@ -58,6 +58,25 @@ final class TaskTreeSession: @unchecked Sendable {
             guard FileManager.default.createFile(atPath: list, contents: entries.stdout) else { return nil }
             let fill = await git.run(["update-index", "-z", "--index-info"], in: root, limit: 64 * 1024, timeout: 30, scratch: scratch, input: list)
             guard fill.status == 0 else { return nil }
+            // The flags `--index-info` leaves behind: skip-worktree (a sparse
+            // checkout's files absent from disk) and assume-unchanged, each
+            // set again so `add -A` treats those files as the copy would.
+            let tagged = await git.run(["ls-files", "-v", "-z"], in: root, limit: ChangesLoader.statusLimit, timeout: 15)
+            guard tagged.status == 0, !tagged.truncated else { return nil }
+            var skip: [Data] = []
+            var assumed: [Data] = []
+            for entry in tagged.stdout.split(separator: 0) where entry.count > 2 {
+                let tag = entry[entry.startIndex]
+                let path = Data(entry.dropFirst(2))
+                if tag == UInt8(ascii: "S") || tag == UInt8(ascii: "s") { skip.append(path) }
+                if (UInt8(ascii: "a")...UInt8(ascii: "z")).contains(tag) { assumed.append(path) }
+            }
+            for (flag, paths) in [("--skip-worktree", skip), ("--assume-unchanged", assumed)] where !paths.isEmpty {
+                let file = (directory as NSString).appendingPathComponent("flag\(flag)")
+                guard FileManager.default.createFile(atPath: file, contents: Data(paths.joined(separator: [0]))) else { return nil }
+                let set = await git.run(["update-index", flag, "-z", "--stdin"], in: root, limit: 64 * 1024, timeout: 30, scratch: scratch, input: file)
+                guard set.status == 0 else { return nil }
+            }
         } else if FileManager.default.fileExists(atPath: realIndex) {
             guard (try? FileManager.default.copyItem(atPath: realIndex, toPath: scratch.index)) != nil else { return nil }
         } else {
