@@ -127,6 +127,17 @@ struct DesignCaptureTests {
         try await review.settle(seconds: 3)
         try write(review.sheetImage(), text: review.sheetText(), name: "home-review", scheme: scheme)
 
+        // A task's inspector: its conversation, then its Result (the
+        // review filed for it, its changes) beside the board.
+        if let unit = model.homeBoard.works.first(where: { $0.agents.contains { $0.agent.agentSessionID == "s-billing" } })
+            ?? model.homeBoard.works.first {
+            let inspector = OffscreenWindow(FleetHomeView(model: model, homeBoard: model.homeBoard, selecting: unit.id).environmentObject(model),
+                                            scheme: scheme, size: CGSize(width: 1440, height: 900))
+            defer { inspector.close() }
+            try await inspector.settle(seconds: 3)
+            try write(inspector.image(), text: inspector.text(), name: "home-inspector", scheme: scheme)
+        }
+
         model.isPresentingWorkStart = true
         try await window.settle(seconds: 2)
         if let sheet = window.sheetImage() { try write(sheet, text: window.sheetText(), name: "home-start-work", scheme: scheme) }

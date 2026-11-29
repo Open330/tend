@@ -31,6 +31,8 @@ struct FleetHomeView: View {
     @StateObject private var queueFeed = FleetQueueFeed()
     /// A commit or range from a decision's evidence, open in Changes.
     @State private var revisionTarget: FleetRevisionTarget?
+    /// The unit whose checkout is open in the Changes sheet.
+    @State private var changesUnitID: String?
     @AppStorage("home.review.scope") private var reviewScope: FleetReviewScope = .day
     @AppStorage(TendPreferences.homeAnimatesMovesKey) private var animatesMoves = true
     @AppStorage(TendPreferences.homeCardLayoutKey) private var cardLayout: FleetCardLayout = .emphasis
@@ -43,11 +45,13 @@ struct FleetHomeView: View {
 
     /// `presentsReview` opens with the Review sheet up: for the off-screen
     /// design capture, which cannot press the toolbar button.
-    init(model: AppModel, homeBoard: FleetHomeBoard, presentsReview: Bool = false) {
+    /// `selecting` opens with that unit's inspector up, for the same capture.
+    init(model: AppModel, homeBoard: FleetHomeBoard, presentsReview: Bool = false, selecting: String? = nil) {
         self.model = model
         self.homeBoard = homeBoard
         _decisionFeed = ObservedObject(wrappedValue: homeBoard.decisionFeed)
         _showsReview = State(initialValue: presentsReview)
+        _selectedID = State(initialValue: selecting)
     }
 
     private var allWorks: [FleetWork] {
@@ -125,6 +129,11 @@ struct FleetHomeView: View {
         }
         .sheet(item: $revisionTarget) { target in
             ChangesRevisionView(repo: target.repo, revision: target.revision)
+        }
+        .sheet(isPresented: Binding(get: { changesUnitID != nil }, set: { if !$0 { changesUnitID = nil } })) {
+            if let target = changesUnitID.flatMap({ id in allWorks.first { $0.id == id } }).flatMap(changesTarget) {
+                TaskChangesSheet(target: target, model: model)
+            }
         }
         // The decisions are read by the board (`FleetDecisionPoller`), one
         // schedule for every Home and the rail's badge. The backlog and
@@ -362,21 +371,8 @@ struct FleetHomeView: View {
     /// A decision card wired to the feed. `openRevision` is the sheet the
     /// card's host view presents Changes in.
     func decisionCard(_ decision: FleetDecision, openRevision: @escaping (FleetRevisionTarget) -> Void) -> FleetDecisionCard {
-        let feed = decisionFeed
-        let model = model
         let asker = decision.askerAgentID.flatMap(model.hostedAgent(id:))
-        return FleetDecisionCard(
-            decision: decision,
-            busy: feed.busy.contains(decision.id),
-            failure: feed.failures[decision.id],
-            openRevision: openRevision,
-            answer: { text in await feed.answer(decision, text: text, model: model) },
-            decide: { disposition, note in await feed.decide(decision, disposition, note: note, model: model) },
-            openAsker: asker.map { hosted in { open(hosted) } },
-            decline: decision.isHumanRequest ? { reason in await feed.decline(decision, reason: reason, model: model) } : nil,
-            dashboard: feed.dashboard,
-            draft: feed.drafts.row(for: decision.id)
-        )
+        return decisionFeed.card(decision, model: model, openRevision: openRevision, openAsker: asker.map { hosted in { open(hosted) } })
     }
 
     private var board: some View {
@@ -513,9 +509,25 @@ struct FleetHomeView: View {
                 selectedID = nil
             },
             agentDraft: { draftBinding(Self.agentDraftKey(work, $0)) },
-            submitAgent: { submit(for: Self.agentDraftKey(work, $0)) }
+            submitAgent: { submit(for: Self.agentDraftKey(work, $0)) },
+            decisions: TaskResult.decisions(for: work, in: decisionFeed.decisions(model)),
+            decisionCard: { decisionCard($0) { revisionTarget = $0 } },
+            viewChanges: changesTarget(work) == nil ? nil : { changesUnitID = work.id }
         )
         .id(work.id)
+    }
+
+    /// Where a unit's full Changes module reads from: its Work, else the
+    /// pane of the agent it names.
+    private func changesTarget(_ work: FleetWork) -> ReviewTarget? {
+        if case .work(let identity) = work.source,
+           let group = model.workGroups.first(where: { $0.identity == identity }) {
+            return .work(group)
+        }
+        guard let hosted = work.focus ?? work.agents.first,
+              let id = TendAgentAttentionCenter.paneIdentity(for: hosted),
+              let pane = model.executionSnapshot.watchPane(id: id) else { return nil }
+        return .pane(pane)
     }
 
     /// Sends a unit's draft. The board owns the send, so it outlives the
@@ -1042,6 +1054,10 @@ private struct FleetWorkInspector: View {
     /// board like the unit's own.
     let agentDraft: (TendHostedAgent) -> Binding<FleetReplyDraft>
     let submitAgent: (TendHostedAgent) -> Void
+    /// The unit's own decisions: its questions and reported results.
+    let decisions: [FleetDecision]
+    let decisionCard: (FleetDecision) -> FleetDecisionCard
+    let viewChanges: (() -> Void)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -1067,6 +1083,13 @@ private struct FleetWorkInspector: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     now
+                    TaskResultSection(
+                        source: TaskResult.changesSource(for: work),
+                        activity: TaskResult.activity(work.agents),
+                        decisions: decisions,
+                        card: decisionCard,
+                        viewChanges: viewChanges
+                    )
                     section("Stages") {
                         VStack(alignment: .leading, spacing: 0) {
                             ForEach(Array(work.stages.enumerated()), id: \.offset) { index, stage in

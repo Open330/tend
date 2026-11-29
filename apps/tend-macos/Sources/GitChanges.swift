@@ -99,11 +99,16 @@ struct GitRunner: Sendable {
         return environment
     }
 
-    func run(_ args: [String], in directory: String, limit: Int, timeout: TimeInterval) async -> GitOutput {
-        await BoundedProcess.run(
+    /// `indexFile` points git at a scratch index instead of the
+    /// repository's own, so a read can stage the whole tree without
+    /// touching what the person staged.
+    func run(_ args: [String], in directory: String, limit: Int, timeout: TimeInterval, indexFile: String? = nil) async -> GitOutput {
+        var environment = Self.environment
+        if let indexFile { environment["GIT_INDEX_FILE"] = indexFile }
+        return await BoundedProcess.run(
             executable: executable,
             arguments: Self.arguments(args, in: directory),
-            environment: Self.environment,
+            environment: environment,
             limit: limit,
             timeout: timeout
         )

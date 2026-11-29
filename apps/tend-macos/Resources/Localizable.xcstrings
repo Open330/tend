@@ -2637,6 +2637,26 @@
         }
       }
     },
+    "Changed since %@, committed or not" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 이후 변경 (커밋 여부 무관)"
+          }
+        }
+      }
+    },
+    "Changes in this checkout since the task started" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "작업 시작 이후 이 체크아웃의 변경"
+          }
+        }
+      }
+    },
     "Changing worktrees needs an updated tendd; update tend and restart tendd" : {
       "localizations" : {
         "ko" : {
@@ -3027,6 +3047,16 @@
         }
       }
     },
+    "Its folder is not a git repository" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "작업 폴더가 git 저장소가 아닙니다"
+          }
+        }
+      }
+    },
     "Its Work completed" : {
       "localizations" : {
         "ko" : {
@@ -3157,6 +3187,26 @@
         }
       }
     },
+    "No changes since %@" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 이후 변경 없음"
+          }
+        }
+      }
+    },
+    "No changes since the task started" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "작업 시작 이후 변경 없음"
+          }
+        }
+      }
+    },
     "No commands found, but some records could not be read." : {
       "localizations" : {
         "ko" : {
@@ -3183,6 +3233,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "이 호스트에는 tend와 연관된 열린 서버가 없습니다."
+          }
+        }
+      }
+    },
+    "No working directory recorded for this task" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 작업에 기록된 작업 폴더가 없습니다"
           }
         }
       }
@@ -3323,6 +3383,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "홈에서 검토함"
+          }
+        }
+      }
+    },
+    "Runs on %@; changes are read from this Mac's checkouts" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@에서 실행 중입니다. 변경 사항은 이 Mac의 체크아웃에서만 읽습니다"
           }
         }
       }
@@ -3627,6 +3697,36 @@
         }
       }
     },
+    "The checkout is on %@ now" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "체크아웃이 지금은 %@에 있습니다"
+          }
+        }
+      }
+    },
+    "This folder no longer exists" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 폴더가 더 이상 없습니다"
+          }
+        }
+      }
+    },
+    "Uncommitted changes" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "커밋하지 않은 변경"
+          }
+        }
+      }
+    },
     "Under %@ pane %@" : {
       "localizations" : {
         "ko" : {
@@ -3643,6 +3743,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "이 질문에 사용"
+          }
+        }
+      }
+    },
+    "View Changes" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "변경 사항 보기"
           }
         }
       }

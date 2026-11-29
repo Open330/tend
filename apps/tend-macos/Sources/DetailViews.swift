@@ -6,8 +6,17 @@ import UniformTypeIdentifiers
 struct WorkDetailView: View {
     let work: TendWorkGroup
     @ObservedObject var model: AppModel
+    /// The decision queue Home reads: this Work's questions and results.
+    @ObservedObject private var decisionFeed: FleetDecisionFeed
     @Environment(\.colorScheme) private var colorScheme
     @State private var tab: WorkDetailTab = .overview // WS-D
+    @State private var revisionTarget: FleetRevisionTarget?
+
+    init(work: TendWorkGroup, model: AppModel) {
+        self.work = work
+        self.model = model
+        _decisionFeed = ObservedObject(wrappedValue: model.homeBoard.decisionFeed)
+    }
 
     private let columns = [
         GridItem(.adaptive(minimum: 250, maximum: 390), spacing: 12, alignment: .top),
@@ -28,6 +37,9 @@ struct WorkDetailView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .tendShowChanges)) { note in
             if ChangesShowRequest.matches(note.object, work: work) { tab = .changes }
+        }
+        .sheet(item: $revisionTarget) { target in
+            ChangesRevisionView(repo: target.repo, revision: target.revision)
         }
     }
 
@@ -88,6 +100,22 @@ struct WorkDetailView: View {
                 }
 
                 WorkPromptComposer(work: work, model: model)
+
+                TaskResultSection(
+                    source: ChangesSource(work: work),
+                    activity: TaskResult.activity(work.participants),
+                    decisions: TaskResult.decisions(
+                        in: decisionFeed.decisions(model),
+                        agentIDs: Set(work.participants.map(\.id)),
+                        workID: work.workID,
+                        hostAliases: Set(work.hostAliases)
+                    ),
+                    card: { decision in
+                        let asker = decision.askerAgentID.flatMap(model.hostedAgent(id:))
+                        return decisionFeed.card(decision, model: model, openRevision: { revisionTarget = $0 }, openAsker: asker.map { hosted in { model.select(.agent(hosted.id)) } })
+                    },
+                    viewChanges: { tab = .changes }
+                )
 
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Collaborators")
