@@ -6,7 +6,9 @@ fresh local state and a new browser profile. The dashboard is already running
 and knows one project. The clock starts on navigation to Home, stops once
 when the stand-in agent receives the prompt, and again when its result is
 visible on Home. The run summary has medians. The artifact has individual
-samples and the launch flow each exercised.
+samples and the launch flow each exercised. If both sides report
+`explicit-id`, the candidate still uses the baseline web launch flow. Run
+the workflow again after the new web start form ships.
 
 ## Fresh-user walkthrough
 

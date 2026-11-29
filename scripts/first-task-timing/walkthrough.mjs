@@ -22,11 +22,13 @@ try {
   const legacy = await page.locator("#start-work-id").isVisible();
   if (legacy) await page.locator("#start-work-id").fill("first-task-fixture");
   await page.locator("#start-body").fill("Write a greeting in greeting.txt");
+  const endpoint = legacy ? "/api/work-control/up" : "/api/work-control/task-start";
   const response = page.waitForResponse(
-    (res) => res.request().method() === "POST" && new URL(res.url()).pathname.startsWith("/api/work-control/"),
+    (res) => res.request().method() === "POST" && new URL(res.url()).pathname === endpoint,
   );
   await page.locator("#start-submit").click();
   const launch = await response;
+  const launchResponded = process.hrtime.bigint();
   if (!launch.ok()) throw new Error(`Task launch returned HTTP ${launch.status()}`);
   await page.locator("#start-dialog").waitFor({ state: "hidden" });
 
@@ -53,6 +55,7 @@ try {
     variant,
     flow: legacy ? "explicit-id" : "task-defaults",
     first_prompt_ms: ms(received),
+    launch_response_ms: ms(launchResponded),
     first_result_ms: ms(visible),
   };
   await writeFile(output, `${JSON.stringify(sample)}\n`);
