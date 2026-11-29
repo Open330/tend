@@ -166,7 +166,26 @@ final class ReviewEvidenceStore {
         if let entry = entries[key] { return entry }
         let entry = ReviewEvidenceEntry()
         entries[key] = entry
+        hostOf[key] = host
         return entry
+    }
+
+    private var hostOf: [String: String] = [:]
+
+    /// The Fleet as it stands: every entry of a remote host not in control
+    /// mode now (or gone) is cleared and its read in flight fenced, whether
+    /// or not anything shows it, so a later look reads again.
+    func hostsChanged(_ hosts: [(alias: String, local: Bool, mode: String)]) {
+        let readable = Set(hosts.filter { $0.local || $0.mode == "control" }.map(\.alias))
+        let local = Set(hosts.filter(\.local).map(\.alias))
+        for (key, alias) in hostOf where !readable.contains(alias) && !local.contains(alias) {
+            // This Mac's own reviews carry its alias; an empty Fleet (a
+            // reconnect) is not a downgrade of it.
+            if hosts.isEmpty { continue }
+            guard let entry = entries[key], entry.phase != nil || entry.token != nil else { continue }
+            entry.token = nil
+            entry.phase = nil
+        }
     }
 
     /// Reads it unless it is read or being read; `again` reads once more

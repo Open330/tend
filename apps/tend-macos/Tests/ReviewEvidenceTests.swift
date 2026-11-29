@@ -57,4 +57,19 @@ import Testing
         store.load(reviewID: "rv_x", host: observe, client: client)
         #expect(entry.phase == nil)
     }
+
+    @Test func aHostLeavingControlClearsItsDiffsWithNothingOnScreen() {
+        let store = ReviewEvidenceStore()
+        let control = TendFleetHostIdentity(alias: "rtzr", local: false, state: "online", mode: "control")
+        let entry = store.entry(reviewID: "rv_y", host: "rtzr")
+        let client = TendIPCClient(socketPath: "/tmp/tend-evidence-test.sock") { _, _ in Data() }
+        store.load(reviewID: "rv_y", host: control, client: client)
+        #expect(entry.phase == .loading)
+        store.hostsChanged([("mac", true, "local"), ("rtzr", false, "control")])
+        #expect(entry.phase == .loading, "still in control: kept")
+        store.hostsChanged([("mac", true, "local"), ("rtzr", false, "observe")])
+        #expect(entry.phase == nil, "observe mode: cleared with no view mounted")
+        store.load(reviewID: "rv_y", host: control, client: client)
+        #expect(entry.phase == .loading, "back in control: read again")
+    }
 }
