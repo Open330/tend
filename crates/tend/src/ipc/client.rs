@@ -354,6 +354,7 @@ mod prompts;
 mod review;
 mod sessions;
 mod swap;
+mod tasks;
 mod transport;
 mod work;
 mod work_backlog;

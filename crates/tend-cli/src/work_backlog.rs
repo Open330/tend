@@ -253,6 +253,8 @@ pub async fn run_plan(args: PlanArgs, client: &Client) -> Result<()> {
         external: args.external,
         priority: args.priority,
         clear_priority: args.no_priority,
+        checkout: None,
+        create_only: false,
     };
     let record = client.work_edit(&identity, &edit).await?;
     if args.json {

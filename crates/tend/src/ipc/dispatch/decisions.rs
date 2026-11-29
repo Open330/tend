@@ -128,6 +128,10 @@ pub(super) async fn handle(
                 }
             }
         }
+        RequestBody::ReviewEvidenceDiff { review_id, host } => {
+            *kind = "review_evidence_diff";
+            Box::pin(review_evidence_diff(ctx, conn, review_id, host.as_deref())).await
+        }
         body @ (RequestBody::ReviewGet { .. }
         | RequestBody::ReviewList { .. }
         | RequestBody::ReviewSummary
@@ -172,6 +176,43 @@ pub(super) async fn handle(
     Ok(Flow::Respond(response))
 }
 
+async fn review_evidence_diff(
+    ctx: &ServerCtx,
+    conn: &mut Conn,
+    review_id: String,
+    host: Option<&str>,
+) -> Response {
+    // The Mac app is eligible through socket peer credentials and process
+    // ancestry. A caller-supplied console declaration could not establish
+    // that the caller is an operator.
+    if host.is_some() {
+        if let Some(refusal) = Box::pin(refuse_agent_caller(
+            ctx,
+            conn,
+            "only the person opens a review diff on another host",
+        ))
+        .await
+        {
+            return Response::err(refusal);
+        }
+    }
+    match crate::review_evidence::fetch(
+        &ctx.reviews,
+        &ctx.work_store,
+        ctx.fleet.as_ref(),
+        review_id,
+        host,
+    )
+    .await
+    {
+        Ok(evidence) => Response {
+            review_evidence_diff: Some(Box::new(evidence)),
+            ..Response::ok()
+        },
+        Err(refusal) => Response::err(refusal.to_string()),
+    }
+}
+
 /// `decision_keep_on_host` and `decision_close_on_host`: a person's Keep
 /// or Close of another Fleet host's questions, sent from here
 /// (`crate::fleet_decisions`). Only the person: the console origin, and a
@@ -210,7 +251,13 @@ async fn on_host(ctx: &ServerCtx, conn: &mut Conn, turn: &mut Turn, body: Reques
     let Some(origin) = origin.filter(|origin| origin.console) else {
         return Response::err(collaboration::CollaborationError::ScopeDenied.to_string());
     };
-    if let Some(refused) = Box::pin(refuse_agent_caller(ctx, conn)).await {
+    if let Some(refused) = Box::pin(refuse_agent_caller(
+        ctx,
+        conn,
+        "only the person keeps or closes questions on another host",
+    ))
+    .await
+    {
         return Response::err(refused);
     }
     let response = Box::pin(send_on_host(ctx, &host, body)).await;
@@ -226,11 +273,14 @@ async fn on_host(ctx: &ServerCtx, conn: &mut Conn, turn: &mut Turn, body: Reques
 }
 
 /// Why this caller may not decide for the person over Fleet, if it may not.
-async fn refuse_agent_caller(ctx: &ServerCtx, conn: &mut Conn) -> Option<String> {
-    const REFUSED: &str = "only the person keeps or closes questions on another host: \
-         run this from your own terminal, not from an agent, or use the dashboard";
+async fn refuse_agent_caller(ctx: &ServerCtx, conn: &mut Conn, action: &str) -> Option<String> {
+    let refused = || {
+        format!(
+            "{action}: run this from your own terminal, not from an agent, or use the dashboard"
+        )
+    };
     if caller_is_agent(ctx, conn).await {
-        return Some(REFUSED.into());
+        return Some(refused());
     }
     let Some(pid) = conn.collaboration_actor.caller_pid else {
         return Some("could not tell who is asking; use the dashboard".into());
@@ -241,7 +291,7 @@ async fn refuse_agent_caller(ctx: &ServerCtx, conn: &mut Conn) -> Option<String>
     .await
     {
         Ok(Some(false)) => None,
-        Ok(Some(true)) => Some(REFUSED.into()),
+        Ok(Some(true)) => Some(refused()),
         _ => Some("could not tell whether an agent runs this; use the dashboard".into()),
     }
 }

@@ -1,0 +1,1101 @@
+//! Start a task: one Work, one agent, in the checkout the person picked or in
+//! its own worktree (docs/proposals/APPROACHABLE.md, Task contract). The CLI
+//! (`tend new`), tendd (`task_start_v1`) and the dashboard call these; none
+//! of them re-implements a step.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use tend::config::Config;
+use tend::ipc::Client;
+use tend::work::{CheckoutMode, WorkCheckout, WorkEdit, WorkIdentity, WorkRecord, WorkStage};
+
+use crate::agent_launch::{
+    self, AgentProgram, NotStarted, Placement, SplitDirection, StartRequest, StartResult,
+};
+use crate::task_checkout::{self as git, Inspect};
+use crate::tmux_work;
+
+/// Where the task runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckoutChoice {
+    /// "Use this checkout": the folder the person picked.
+    #[default]
+    Here,
+    /// "Use a separate worktree": a new branch from the checkout's `HEAD`.
+    Worktree,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskStartRequest {
+    pub prompt: String,
+    /// The folder the person picked.
+    pub selected: PathBuf,
+    /// Explicit agent; else the configured default, else the only one
+    /// installed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentProgram>,
+    #[serde(default)]
+    pub checkout: CheckoutChoice,
+    /// The person's yes to starting in a checkout another task is using.
+    #[serde(default)]
+    pub shared_checkout: bool,
+    /// The person's yes to starting without the provider's permission
+    /// prompts. Never on by itself.
+    #[serde(default)]
+    pub bypass_permissions: bool,
+    /// A task id minted earlier ([`mint_id`]); the idempotency key. A retry
+    /// with the same id and prompt returns the same task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<String>,
+    /// The preview's `head_commit`: refuse when the checkout moved since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_head: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BusyTask {
+    pub workspace_id: String,
+    pub work_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WorktreePreview {
+    /// Provisional: the id is minted at start.
+    pub path: PathBuf,
+    pub branch: String,
+    pub base: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeBlocked {
+    NotGit,
+    Unborn,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockReason {
+    Route,
+    Fleet,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Blocked {
+    pub reason: BlockReason,
+    pub message: String,
+}
+
+/// What a start would do. Reading it changes nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TaskPreview {
+    pub selected: PathBuf,
+    pub source: Option<PathBuf>,
+    pub branch: Option<String>,
+    pub head_commit: Option<String>,
+    pub dirty: bool,
+    pub busy_with: Vec<BusyTask>,
+    pub recommend_worktree: bool,
+    pub worktree: Option<WorktreePreview>,
+    pub worktree_blocked: Option<WorktreeBlocked>,
+    pub blocked: Option<Blocked>,
+    pub agent: Option<AgentProgram>,
+    /// The workspace the task would be in.
+    pub workspace_id: String,
+    /// The id this preview minted (or was given). Start with it
+    /// (`work_id`) so routes match exactly what was previewed, and a retry
+    /// after a failed launch resumes the same task.
+    pub work_id: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TaskStartResult {
+    pub identity: WorkIdentity,
+    pub checkout: WorkCheckout,
+    /// The launch, when this call started the agent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution: Option<StartResult>,
+    /// The task's agent pane: the new one, a kept one waiting for the
+    /// person, or the one a retry found already running.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pane: Option<String>,
+    /// The agent stopped at startup for the person (a provider prompt).
+    pub needs_you: bool,
+    /// A retry found this task's agent already running; nothing started.
+    pub reused: bool,
+}
+
+/// A start that failed after the task was saved: enough to open, retry or
+/// clean up that exact task.
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskStartFailure {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity: Option<WorkIdentity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkout: Option<WorkCheckout>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pane: Option<String>,
+    pub message: String,
+}
+
+impl std::fmt::Display for TaskStartFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for TaskStartFailure {}
+
+impl TaskStartFailure {
+    fn plain(error: &anyhow::Error) -> Box<Self> {
+        Box::new(Self {
+            identity: None,
+            checkout: None,
+            pane: None,
+            message: format!("{error:#}"),
+        })
+    }
+}
+
+/// What a start would do, without doing any of it.
+pub async fn preview(
+    request: &TaskStartRequest,
+    client: &Client,
+    config: &Config,
+) -> Result<TaskPreview> {
+    let found = git::inspect(&request.selected)?;
+    let records = records(client).await;
+    let probe = request
+        .work_id
+        .clone()
+        .unwrap_or_else(|| mint_id(&request.prompt));
+    let (workspace, blocked) = match resolve_workspace(config, &found, &probe, &records) {
+        Ok(workspace) => (workspace, None),
+        Err(blocked) => (String::new(), Some(blocked)),
+    };
+    let busy = busy_with(&found, &records, None)?;
+    let worktree_blocked = worktree_blocked(&found);
+    let worktree = match (&found.source, &found.head, worktree_blocked) {
+        (Some(source), Some(_), None) => Some(WorktreePreview {
+            path: found.within(&git::worktree_root(source, &probe)),
+            branch: git::task_branch(&probe),
+            base: found.base().unwrap_or_default(),
+        }),
+        _ => None,
+    };
+    Ok(TaskPreview {
+        recommend_worktree: !busy.is_empty() && worktree.is_some(),
+        selected: found.selected.clone(),
+        source: found.source.clone(),
+        branch: found.branch.clone(),
+        head_commit: found.head.clone(),
+        dirty: found.dirty,
+        busy_with: busy,
+        worktree,
+        worktree_blocked,
+        blocked,
+        agent: resolve_agent(request.agent, config).ok(),
+        workspace_id: workspace,
+        work_id: probe,
+    })
+}
+
+/// Mint (or reuse) the task, provision its checkout, and start its agent.
+/// A failure after the task is saved names it ([`TaskStartFailure`]).
+///
+/// The per-checkout lock is held from the busy check through the launch, so
+/// a second start in the same checkout (or a retry of the same id) sees the
+/// first one's agent.
+#[allow(clippy::too_many_lines)] // lock, replay, busy check, provision, save, launch: one admission
+pub async fn start(
+    request: TaskStartRequest,
+    client: &Client,
+    config: &Config,
+) -> Result<TaskStartResult, Box<TaskStartFailure>> {
+    let plain = |error: anyhow::Error| TaskStartFailure::plain(&error);
+    let prompt = clean_prompt(&request.prompt);
+    if prompt.is_empty() {
+        return Err(plain(anyhow::anyhow!("enter a task prompt")));
+    }
+    let requested_id = request
+        .work_id
+        .as_deref()
+        .map(task_id)
+        .transpose()
+        .map_err(plain)?;
+    let found = git::inspect(&request.selected).map_err(plain)?;
+    let lock = {
+        let found = found.clone();
+        tokio::task::spawn_blocking(move || git::lock(&found))
+            .await
+            .context("the start lock was interrupted")
+            .and_then(|result| result)
+            .map_err(plain)?
+    };
+    let records = client
+        .work_backlog(None)
+        .await
+        .map_err(|error| plain(anyhow::Error::new(error).context("read the task list")))?;
+
+    // A replay finds its saved task first, before anything is resolved
+    // again: a moved HEAD or a changed route must not fork it.
+    if let Some(work) = &requested_id {
+        let saved: Vec<_> = records
+            .iter()
+            .filter(|record| record.identity.work_id == *work)
+            .collect();
+        match saved.as_slice() {
+            [] => {}
+            [record] => {
+                return replay(
+                    record, &records, prompt, &found, &request, lock, client, config,
+                )
+                .await
+            }
+            _ => {
+                return Err(plain(anyhow::anyhow!(
+                    "task id {work} is used in more than one workspace; it cannot be resumed by id"
+                )))
+            }
+        }
+    }
+
+    let agent = resolve_agent(request.agent, config).map_err(plain)?;
+    if let Some(expected) = &request.expect_head {
+        if found.head.as_deref() != Some(expected.as_str()) {
+            return Err(plain(anyhow::anyhow!(
+                "The checkout changed since you looked; check again"
+            )));
+        }
+    }
+    if request.checkout == CheckoutChoice::Worktree {
+        match worktree_blocked(&found) {
+            Some(WorktreeBlocked::NotGit) => {
+                return Err(plain(anyhow::anyhow!(
+                    "a separate worktree needs a Git checkout; {} is not one",
+                    found.selected.display()
+                )))
+            }
+            Some(WorktreeBlocked::Unborn) => {
+                return Err(plain(anyhow::anyhow!(
+                    "a separate worktree needs a first commit in {}",
+                    found.selected.display()
+                )))
+            }
+            None => {}
+        }
+    }
+    let taken = |work: &str| records.iter().any(|record| record.identity.work_id == work);
+    let work = match requested_id {
+        Some(work) => work,
+        // A fresh id that is somehow taken is minted again, never joined.
+        None => std::iter::repeat_with(|| mint_id(prompt))
+            .take(4)
+            .find(|work| !taken(work))
+            .ok_or_else(|| plain(anyhow::anyhow!("could not mint a free task id")))?,
+    };
+    let workspace = resolve_workspace(config, &found, &work, &records)
+        .map_err(|blocked| plain(anyhow::anyhow!(blocked.message)))?;
+    let identity = WorkIdentity::new(workspace.clone(), work.clone());
+
+    if request.checkout == CheckoutChoice::Here && !request.shared_checkout {
+        let busy = busy_with(&found, &records, Some(&identity)).map_err(plain)?;
+        if let Some(other) = busy.first() {
+            return Err(plain(anyhow::anyhow!(
+                "another task ({}) is working in this checkout; use a separate worktree, or confirm starting here (--shared-checkout)",
+                other.title.as_deref().unwrap_or(&other.work_id)
+            )));
+        }
+    }
+
+    let checkout = provision(&found, request.checkout, &workspace, &work).map_err(plain)?;
+    let title: String = prompt
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(60)
+        .collect();
+    client
+        .work_edit(
+            &identity,
+            &WorkEdit {
+                title: Some(title),
+                stage: Some(WorkStage::InProgress),
+                cwd: Some(checkout.path.clone()),
+                prompt: Some(prompt.to_owned()),
+                checkout: Some(checkout.clone()),
+                create_only: true,
+                ..WorkEdit::default()
+            },
+        )
+        .await
+        .map_err(|error| {
+            failure(
+                &identity,
+                &checkout,
+                &anyhow::Error::new(error).context(format!("save task {}", identity.key())),
+            )
+        })?;
+    // Only the creator pins the baseline: create-only succeeded, so a ref
+    // already at this name is a leftover of an attempt that saved nothing.
+    if let (Some(root), Some(snapshot)) = (&found.source, &checkout.start_snapshot) {
+        git::pin(root, &git::snapshot_ref(&workspace, &work), snapshot)
+            .map_err(|e| failure(&identity, &checkout, &e))?;
+    }
+    launch(identity, checkout, agent, &request, lock, client, config).await
+}
+
+/// The same id again: the same prompt, folder and checkout mode, or a
+/// refusal. A running agent is returned as it is; a saved task whose agent
+/// never started (or has gone) is started again in its recorded place.
+#[allow(clippy::too_many_arguments)] // one admission's inputs, passed through
+async fn replay(
+    record: &WorkRecord,
+    records: &[WorkRecord],
+    prompt: &str,
+    found: &Inspect,
+    request: &TaskStartRequest,
+    lock: git::StartLock,
+    client: &Client,
+    config: &Config,
+) -> Result<TaskStartResult, Box<TaskStartFailure>> {
+    let refuse = |error: anyhow::Error| TaskStartFailure::plain(&error);
+    let identity = record.identity.clone();
+    let plan = record.plan.as_ref();
+    let checkout = plan.and_then(|plan| plan.checkout.clone());
+    let wanted = match request.checkout {
+        CheckoutChoice::Here => CheckoutMode::Checkout,
+        CheckoutChoice::Worktree => CheckoutMode::Worktree,
+    };
+    let same = plan.and_then(|plan| plan.prompt.as_deref()) == Some(prompt)
+        && checkout.as_ref().is_some_and(|checkout| {
+            Path::new(&checkout.selected) == found.selected
+                && checkout.mode == wanted
+                && checkout.source.as_deref().map(Path::new) == found.source.as_deref()
+        });
+    let Some(checkout) = checkout.filter(|_| same) else {
+        return Err(refuse(anyhow::anyhow!(
+            "task {} already exists with a different prompt, folder or checkout",
+            identity.work_id
+        )));
+    };
+    if let Some(pane) = live_pane(&identity).map_err(|e| failure(&identity, &checkout, &e))? {
+        let needs_you = waiting_on_you(client, &pane).await;
+        return Ok(TaskStartResult {
+            identity,
+            checkout,
+            execution: None,
+            pane: Some(pane),
+            needs_you,
+            reused: true,
+        });
+    }
+    // Starting it again is a new start: the same admission as the first.
+    let fail = |error: anyhow::Error| failure(&identity, &checkout, &error);
+    if let Err(blocked) = resolve_workspace(config, found, &identity.work_id, records) {
+        return Err(fail(anyhow::anyhow!(blocked.message)));
+    }
+    // It launches in the workspace it was saved in: that one's policy too.
+    if let Some(blocked) = fleet_blocked(config, &[&identity.workspace_id]) {
+        return Err(fail(anyhow::anyhow!(blocked.message)));
+    }
+    if checkout.mode == CheckoutMode::Checkout && !request.shared_checkout {
+        let busy = busy_with(found, records, Some(&identity)).map_err(fail)?;
+        if let Some(other) = busy.first() {
+            return Err(fail(anyhow::anyhow!(
+                "another task ({}) is working in this checkout; confirm starting here (--shared-checkout)",
+                other.title.as_deref().unwrap_or(&other.work_id)
+            )));
+        }
+    }
+    let agent = resolve_agent(request.agent, config).map_err(fail)?;
+    // In a worktree the agent runs in the directory verified inside it,
+    // resolved once, so a symlink changed afterwards cannot move it.
+    let run_in = if checkout.mode == CheckoutMode::Worktree {
+        let dir = retry_worktree(found, &checkout, &identity.workspace_id, &identity.work_id)
+            .map_err(fail)?;
+        Some(utf8(&dir).map_err(fail)?)
+    } else {
+        None
+    };
+    // A save whose pin did not land (a crash, a Git error) is repaired.
+    if let (Some(root), Some(snapshot)) = (&found.source, &checkout.start_snapshot) {
+        git::pin(
+            root,
+            &git::snapshot_ref(&identity.workspace_id, &identity.work_id),
+            snapshot,
+        )
+        .map_err(fail)?;
+    }
+    let checkout = match run_in {
+        Some(path) => WorkCheckout { path, ..checkout },
+        None => checkout,
+    };
+    launch(identity, checkout, agent, request, lock, client, config).await
+}
+
+/// Whether the agent on `pane` is waiting for the person right now.
+async fn waiting_on_you(client: &Client, pane: &str) -> bool {
+    use tend::event::AgentState;
+    client.snapshot().await.is_ok_and(|agents| {
+        agents.iter().any(|agent| {
+            agent.pane.as_deref() == Some(pane)
+                && matches!(
+                    agent.state,
+                    AgentState::WaitingInput | AgentState::WaitingChoice
+                )
+        })
+    })
+}
+
+/// A caller-minted id: the `TASK-…` shape [`mint_id`] makes, nothing else.
+fn task_id(raw: &str) -> Result<String> {
+    let work = tmux_work::normalize_work_id(raw)?;
+    let rest = work.strip_prefix("TASK-").unwrap_or_default();
+    ensure!(
+        !rest.is_empty()
+            && rest
+                .bytes()
+                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'-'),
+        "a task id looks like TASK-FIX-LOGIN-1A2B3C4D, not {raw:?}"
+    );
+    Ok(work)
+}
+
+async fn launch(
+    identity: WorkIdentity,
+    checkout: WorkCheckout,
+    agent: AgentProgram,
+    request: &TaskStartRequest,
+    lock: git::StartLock,
+    client: &Client,
+    config: &Config,
+) -> Result<TaskStartResult, Box<TaskStartFailure>> {
+    let prompt = clean_prompt(&request.prompt);
+    let mut options = config.launch_options(agent.label(), None);
+    if matches!(agent, AgentProgram::Claude | AgentProgram::Codex)
+        && !options.iter().any(|arg| arg == "--")
+    {
+        // Treat the task as text even if it happens to be a flag or subcommand.
+        options.push("--".into());
+    }
+    let start = StartRequest {
+        creator: None,
+        worker_spawn: None,
+        bypass_permissions: request.bypass_permissions,
+        purpose: tend::collaboration::LaunchPurpose::Primary,
+        agent,
+        options,
+        placement: Placement::Pane,
+        target: None,
+        cwd: Some(PathBuf::from(&checkout.path)),
+        prompt: Some(prompt.to_owned()),
+        name: None,
+        workspace: Some(identity.workspace_id.clone()),
+        work: Some(identity.work_id.clone()),
+        role: None,
+        task: None,
+        alias: None,
+        generation: None,
+        direction: SplitDirection::Auto,
+        socket: client.socket().to_path_buf(),
+        account: config.account_route(agent.label()),
+    };
+    // The lock goes with the launch: a caller that stops waiting does not
+    // free the checkout while a pane may still be created.
+    let launched = tokio::task::spawn_blocking(move || {
+        let _lock = lock;
+        agent_launch::start(start)
+    })
+    .await
+    .context("task launch was interrupted")
+    .and_then(|result| result);
+    match launched {
+        Ok(execution) => Ok(TaskStartResult {
+            pane: Some(execution.pane.clone()),
+            needs_you: execution
+                .input_readiness
+                .as_ref()
+                .is_some_and(|report| report.state == tend::worker_startup::State::Blocked),
+            execution: Some(execution),
+            identity,
+            checkout,
+            reused: false,
+        }),
+        Err(error) => {
+            let kept = agent_launch::not_started_in(&error).cloned();
+            // Stopped at a startup prompt for the person: not a failure, the
+            // task row opens there.
+            if let Some(NotStarted {
+                pane: Some(pane),
+                waits_for_you: true,
+                ..
+            }) = &kept
+            {
+                return Ok(TaskStartResult {
+                    identity,
+                    checkout,
+                    execution: None,
+                    pane: Some(pane.clone()),
+                    needs_you: true,
+                    reused: false,
+                });
+            }
+            let key = identity.key();
+            let work = identity.work_id.clone();
+            let mut failed = failure(
+                &identity,
+                &checkout,
+                &error.context(format!(
+                    "launch of saved task {key} failed; retry it with the same id, or inspect it with `tend work show {work}`"
+                )),
+            );
+            failed.pane = kept.and_then(|kept| kept.pane);
+            Err(failed)
+        }
+    }
+}
+
+fn failure(
+    identity: &WorkIdentity,
+    checkout: &WorkCheckout,
+    error: &anyhow::Error,
+) -> Box<TaskStartFailure> {
+    Box::new(TaskStartFailure {
+        identity: Some(identity.clone()),
+        checkout: Some(checkout.clone()),
+        pane: None,
+        message: format!("{error:#}"),
+    })
+}
+
+fn clean_prompt(prompt: &str) -> &str {
+    prompt.trim()
+}
+
+/// Explicit, then `[mcp.guide] agent`, then the only installed provider.
+pub fn resolve_agent(explicit: Option<AgentProgram>, config: &Config) -> Result<AgentProgram> {
+    let agent = if let Some(agent) = explicit {
+        agent
+    } else if let Some(agent) = config.mcp.guide.agent.as_deref() {
+        AgentProgram::parse(agent).map_err(anyhow::Error::msg)?
+    } else {
+        use clap::ValueEnum as _;
+        let installed: Vec<_> = AgentProgram::value_variants()
+            .iter()
+            .copied()
+            .filter(|agent| which::which(agent.label()).is_ok())
+            .collect();
+        match installed.as_slice() {
+            [agent] => *agent,
+            [] => bail!("no supported agent CLI is installed"),
+            _ => bail!("several agent CLIs are installed; choose one with --agent"),
+        }
+    };
+    ensure!(
+        which::which(agent.label()).is_ok(),
+        "{} was not found on PATH",
+        agent.label()
+    );
+    Ok(agent)
+}
+
+/// `TASK-<STEM>-<8 hex>`: up to four ASCII words of the prompt.
+#[must_use]
+pub fn mint_id(prompt: &str) -> String {
+    let words: Vec<_> = prompt
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .take(4)
+        .collect();
+    let stem = words.join("-").to_ascii_uppercase();
+    let stem = stem.get(..25).unwrap_or(&stem).trim_end_matches('-');
+    let random = uuid::Uuid::new_v4().simple().to_string()[..8].to_ascii_uppercase();
+    if stem.is_empty() {
+        format!("TASK-{random}")
+    } else {
+        format!("TASK-{stem}-{random}")
+    }
+}
+
+fn worktree_blocked(found: &Inspect) -> Option<WorktreeBlocked> {
+    match (&found.source, &found.head) {
+        (None, _) => Some(WorktreeBlocked::NotGit),
+        (Some(_), None) => Some(WorktreeBlocked::Unborn),
+        _ => None,
+    }
+}
+
+fn provision(
+    found: &Inspect,
+    choice: CheckoutChoice,
+    workspace: &str,
+    work: &str,
+) -> Result<WorkCheckout> {
+    let selected = utf8(&found.selected)?;
+    let source = found.source.as_deref().map(utf8).transpose()?;
+    match choice {
+        CheckoutChoice::Here => {
+            let start_snapshot = match &found.source {
+                Some(root) => Some(git::snapshot(root, found.head.as_deref())?),
+                None => None,
+            };
+            Ok(WorkCheckout {
+                mode: CheckoutMode::Checkout,
+                selected: selected.clone(),
+                source,
+                path: selected,
+                branch: found.branch.clone(),
+                base: found.branch.clone(),
+                base_commit: found.head.clone(),
+                start_snapshot,
+            })
+        }
+        CheckoutChoice::Worktree => {
+            let (Some(root), Some(head)) = (&found.source, &found.head) else {
+                bail!("a separate worktree needs a Git checkout with a commit");
+            };
+            let made = git::ensure_worktree(
+                root,
+                &git::worktree_root(root, work),
+                &git::task_branch(work),
+                head,
+                workspace,
+                work,
+            )?;
+            Ok(WorkCheckout {
+                mode: CheckoutMode::Worktree,
+                selected,
+                source,
+                path: utf8(&found.within(&made.root))?,
+                branch: Some(made.branch),
+                base: found.base(),
+                base_commit: Some(head.clone()),
+                start_snapshot: Some(head.clone()),
+            })
+        }
+    }
+}
+
+/// A retry of a worktree task whose agent never started: its worktree must
+/// still be the one this task made.
+fn retry_worktree(
+    found: &Inspect,
+    checkout: &WorkCheckout,
+    workspace: &str,
+    work: &str,
+) -> Result<PathBuf> {
+    let (Some(root), Some(base), Some(branch)) =
+        (&found.source, &checkout.base_commit, &checkout.branch)
+    else {
+        bail!("this task's source checkout is gone or not a Git checkout any more");
+    };
+    // The worktree is this task's own (receipt, branch, base), and the
+    // directory the agent will run in resolves, symlinks and all, inside it.
+    let made = git::ensure_worktree(
+        root,
+        &git::worktree_root(root, work),
+        branch,
+        base,
+        workspace,
+        work,
+    )?;
+    let run_in = tend::paths::canonicalize(Path::new(&checkout.path))
+        .with_context(|| format!("this task's folder {} is gone", checkout.path))?;
+    ensure!(
+        run_in.starts_with(&made.root)
+            && git::toplevel(&run_in).as_deref() == Some(made.root.as_path()),
+        "this task's folder {} is not inside its worktree {}",
+        checkout.path,
+        made.root.display()
+    );
+    Ok(run_in)
+}
+
+fn utf8(path: &Path) -> Result<String> {
+    path.to_str()
+        .map(str::to_owned)
+        .with_context(|| format!("{} must be UTF-8", path.display()))
+}
+
+async fn records(client: &Client) -> Vec<WorkRecord> {
+    client.work_backlog(None).await.unwrap_or_default()
+}
+
+/// The pane of this task's agent, when one is running. A failed lookup is
+/// an error, not "none": that would start a second agent.
+fn live_pane(identity: &WorkIdentity) -> Result<Option<String>> {
+    Ok(
+        tmux_work::find_work_in(&identity.work_id, Some(&identity.workspace_id))?
+            .and_then(|work| work.agents.first().map(|agent| agent.pane.clone())),
+    )
+}
+
+/// Other Work with a live agent whose execution directory is in the same
+/// Git checkout as `found`.
+fn busy_with(
+    found: &Inspect,
+    records: &[WorkRecord],
+    exclude: Option<&WorkIdentity>,
+) -> Result<Vec<BusyTask>> {
+    let Some(root) = &found.source else {
+        return Ok(Vec::new());
+    };
+    let live = tmux_work::list_works()?;
+    let mut busy = Vec::new();
+    for work in live.into_iter().filter(|work| !work.agents.is_empty()) {
+        let identity = WorkIdentity::new(work.workspace.clone(), work.work.clone());
+        if exclude == Some(&identity) {
+            continue;
+        }
+        let record = records.iter().find(|record| record.identity == identity);
+        if record.is_some_and(|record| record.metadata.stage == WorkStage::Done) {
+            continue;
+        }
+        let dir = record
+            .and_then(|record| record.plan.as_ref())
+            .and_then(|plan| {
+                plan.checkout
+                    .as_ref()
+                    .map(|checkout| checkout.path.clone())
+                    .or_else(|| plan.cwd.clone())
+            })
+            .map_or_else(|| work.cwd.clone(), PathBuf::from);
+        if git::toplevel(&dir).as_ref() == Some(root) {
+            busy.push(BusyTask {
+                workspace_id: work.workspace,
+                work_id: work.work,
+                title: record.and_then(|record| record.metadata.title.clone()),
+            });
+        }
+    }
+    Ok(busy)
+}
+
+/// The task's workspace, or why a quick start may not place it.
+fn resolve_workspace(
+    config: &Config,
+    found: &Inspect,
+    work: &str,
+    records: &[WorkRecord],
+) -> Result<String, Blocked> {
+    let root = found.source.as_deref().unwrap_or(&found.selected);
+    let route_block = |message: &str| Blocked {
+        reason: BlockReason::Route,
+        message: message.to_owned(),
+    };
+    let route = tend::pipeline::select_route(&config.route, work)
+        .map_err(|error| route_block(&error.to_string()))?;
+    if route.is_some_and(|route| {
+        route.cwd.is_some() || route.prepare.is_some() || route.worktree.is_some()
+    }) {
+        return Err(route_block(
+            "a route assigns or provisions this task's checkout; use tend work up",
+        ));
+    }
+    // A route that runs agents in, or makes worktrees of, a folder that
+    // overlaps this checkout owns it, whatever ids it matches. Templates
+    // are rendered for this id, as `work up` would.
+    let vars = tend::pipeline::Vars::new()
+        .set("id", work.to_ascii_lowercase())
+        .set("work", work);
+    let claims = |value: &str| {
+        let rendered = vars.render(value);
+        if rendered.trim().is_empty() || rendered.contains("{{") {
+            return false;
+        }
+        let path = PathBuf::from(crate::work_up::expand_tilde(&rendered));
+        // A folder that does not exist yet still names where it would be.
+        let path = tend::paths::canonicalize(&path).unwrap_or(path);
+        path.is_absolute() && (path.starts_with(root) || root.starts_with(&path))
+    };
+    if config.route.iter().any(|route| {
+        route.cwd.as_deref().is_some_and(claims)
+            || route
+                .worktree
+                .as_ref()
+                .is_some_and(|tree| claims(&tree.repo))
+    }) {
+        return Err(route_block(
+            "a route manages this checkout; use tend work up",
+        ));
+    }
+    let derived = tmux_work::workspace_id_for_cwd(root).map_err(|e| route_block(&e.to_string()))?;
+    let workspace = match route.and_then(|route| route.workspace.as_deref()) {
+        // A templated workspace is rendered for this id, as `work up` does.
+        Some(mapped) => {
+            let rendered = vars.render(mapped);
+            if rendered.contains("{{") || rendered.trim().is_empty() {
+                return Err(route_block(
+                    "this task's route names its workspace with values only tend work up has; use tend work up",
+                ));
+            }
+            tmux_work::normalize_workspace_id(&rendered).map_err(|e| route_block(&e.to_string()))?
+        }
+        None => disambiguate(&derived, root, records),
+    };
+    if let Some(blocked) = fleet_blocked(config, &[&workspace, &derived]) {
+        return Err(blocked);
+    }
+    Ok(workspace)
+}
+
+/// A Fleet orchestration policy for any of `workspaces` (by name, or by
+/// the `repo` it places).
+fn fleet_blocked(config: &Config, workspaces: &[&str]) -> Option<Blocked> {
+    let placed = config.orchestration.enabled
+        && config
+            .orchestration
+            .workspaces
+            .iter()
+            .any(|(name, policy)| {
+                workspaces.iter().any(|workspace| {
+                    name.eq_ignore_ascii_case(workspace)
+                        || policy.repo.eq_ignore_ascii_case(workspace)
+                })
+            });
+    placed.then(|| Blocked {
+        reason: BlockReason::Fleet,
+        message: "this project has a Fleet placement policy; use tend work dispatch".into(),
+    })
+}
+
+/// Another repo's tasks already use this name: add a short hash of the root.
+fn disambiguate(derived: &str, root: &Path, records: &[WorkRecord]) -> String {
+    let foreign = records.iter().any(|record| {
+        record.identity.workspace_id == derived
+            && record
+                .plan
+                .as_ref()
+                .and_then(|plan| plan.checkout.as_ref())
+                .and_then(|checkout| {
+                    checkout
+                        .source
+                        .as_deref()
+                        .or(Some(checkout.selected.as_str()))
+                })
+                .is_some_and(|source| Path::new(source) != root)
+    });
+    if !foreign {
+        return derived.to_owned();
+    }
+    // FNV-1a: stable across Rust releases, so a root keeps its name.
+    let hash = root
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+    format!("{derived}-{:04x}", hash & 0xffff)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tend::config::{RouteConfig, WorktreeConfig};
+
+    fn plain(dir: &Path) -> Inspect {
+        Inspect {
+            selected: dir.to_path_buf(),
+            ..Inspect::default()
+        }
+    }
+
+    #[test]
+    fn task_ids_are_readable_unique_and_safe_for_work_routes() {
+        let one = mint_id("Fix the login redirect and add tests");
+        let two = mint_id("Fix the login redirect and add tests");
+        assert!(one.starts_with("TASK-FIX-THE-LOGIN-REDIRECT-"));
+        assert_eq!(one.len(), "TASK-FIX-THE-LOGIN-REDIRECT-".len() + 8);
+        assert_ne!(one, two);
+        assert!(mint_id("배포 확인").starts_with("TASK-") && mint_id("배포 확인").len() == 13);
+        for prompt in ["배포 확인", "Q task", &"a".repeat(100)] {
+            let work = mint_id(prompt);
+            assert!(work.len() <= 64);
+            assert_eq!(tmux_work::normalize_work_id(&work).unwrap(), work);
+            assert!(!tend::pipeline_run::is_queue_work_id(&work));
+        }
+    }
+
+    #[test]
+    fn a_matching_route_cannot_be_bypassed_by_a_local_checkout() {
+        let cwd = Path::new("/src/project");
+        for route in [
+            RouteConfig {
+                cwd: Some("/assigned/project".into()),
+                ..Default::default()
+            },
+            RouteConfig {
+                prepare: Some("prepare".into()),
+                ..Default::default()
+            },
+            RouteConfig {
+                worktree: Some(WorktreeConfig::default()),
+                ..Default::default()
+            },
+        ] {
+            let mut config = Config::default();
+            config.route.push(RouteConfig {
+                pattern: "^TASK-".into(),
+                ..route
+            });
+            let blocked = resolve_workspace(&config, &plain(cwd), "TASK-ID", &[]).unwrap_err();
+            assert_eq!(blocked.reason, BlockReason::Route);
+            assert_eq!(
+                resolve_workspace(&config, &plain(cwd), "OTHER-ID", &[]).unwrap(),
+                "project"
+            );
+        }
+    }
+
+    #[test]
+    fn a_route_that_manages_this_checkout_refuses_even_for_other_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = tend::paths::canonicalize(dir.path()).unwrap();
+        let mut config = Config::default();
+        config.route.push(RouteConfig {
+            pattern: "^ENG-".into(),
+            cwd: Some(root.display().to_string()),
+            ..Default::default()
+        });
+        assert!(resolve_workspace(&config, &plain(&root), "TASK-ID", &[]).is_err());
+    }
+
+    #[test]
+    fn a_route_owning_a_subfolder_or_a_templated_path_still_owns_the_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = tend::paths::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir(root.join("svc")).unwrap();
+        for cwd in [
+            root.join("svc").display().to_string(),
+            format!("{}/{{{{id}}}}", root.display()),
+            format!("{}/new/{{{{work}}}}", root.display()),
+        ] {
+            let mut config = Config::default();
+            config.route.push(RouteConfig {
+                pattern: "^ENG-".into(),
+                cwd: Some(cwd.clone()),
+                ..Default::default()
+            });
+            assert!(
+                resolve_workspace(&config, &plain(&root), "TASK-ID", &[]).is_err(),
+                "{cwd}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_templated_route_workspace_is_rendered_and_its_fleet_policy_applies() {
+        let cwd = Path::new("/src/project");
+        let mut config = Config::default();
+        config.route.push(RouteConfig {
+            pattern: ".*".into(),
+            workspace: Some("team-{{id}}".into()),
+            ..Default::default()
+        });
+        let workspace = resolve_workspace(&config, &plain(cwd), "TASK-ID", &[]).unwrap();
+        assert_eq!(
+            workspace,
+            tmux_work::normalize_workspace_id("team-task-id").unwrap()
+        );
+        config.orchestration.enabled = true;
+        config
+            .orchestration
+            .workspaces
+            .insert(workspace, tend::orchestration::WorkspacePolicy::default());
+        assert!(resolve_workspace(&config, &plain(cwd), "TASK-ID", &[]).is_err());
+    }
+
+    #[test]
+    fn caller_ids_must_have_the_task_shape() {
+        assert_eq!(task_id("TASK-FIX-1A2B3C4D").unwrap(), "TASK-FIX-1A2B3C4D");
+        for bad in ["ENG-12", "TASK-", "TASK-../x", "TASK-a b"] {
+            assert!(task_id(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn local_start_respects_workspace_mapping_and_refuses_fleet_projects() {
+        let cwd = Path::new("/src/project");
+        let mut config = Config::default();
+        config.route.push(RouteConfig {
+            pattern: ".*".into(),
+            workspace: Some("mapped".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            resolve_workspace(&config, &plain(cwd), "TASK-ID", &[]).unwrap(),
+            "mapped"
+        );
+        config.orchestration.enabled = true;
+        for workspace in ["mapped", "Project"] {
+            config.orchestration.workspaces.insert(
+                workspace.into(),
+                tend::orchestration::WorkspacePolicy::default(),
+            );
+            let blocked = resolve_workspace(&config, &plain(cwd), "TASK-ID", &[]).unwrap_err();
+            assert_eq!(blocked.reason, BlockReason::Fleet);
+            config.orchestration.workspaces.clear();
+        }
+        config.orchestration.workspaces.insert(
+            "remote".into(),
+            tend::orchestration::WorkspacePolicy {
+                repo: "project".into(),
+                ..Default::default()
+            },
+        );
+        assert!(resolve_workspace(&config, &plain(cwd), "TASK-ID", &[]).is_err());
+    }
+
+    #[test]
+    fn a_workspace_name_taken_by_another_repo_gets_a_suffix() {
+        let identity = WorkIdentity::new("project", "TASK-A");
+        let other = std::env::temp_dir()
+            .join("other/project")
+            .display()
+            .to_string();
+        let record = WorkEdit {
+            checkout: Some(WorkCheckout {
+                selected: other.clone(),
+                source: Some(other.clone()),
+                path: other.clone(),
+                ..WorkCheckout::default()
+            }),
+            ..WorkEdit::default()
+        }
+        .apply(&identity, None, time::OffsetDateTime::now_utc())
+        .unwrap();
+        let mine = disambiguate(
+            "project",
+            Path::new("/src/project"),
+            std::slice::from_ref(&record),
+        );
+        assert!(mine.starts_with("project-") && mine.len() == "project-".len() + 4);
+        assert_eq!(
+            disambiguate("project", Path::new(&other), &[record]),
+            "project"
+        );
+    }
+
+    #[test]
+    fn the_request_reads_the_contract_json() {
+        let request: TaskStartRequest = serde_json::from_str(
+            r#"{"prompt":"p","selected":"/x","agent":"codex","checkout":"worktree","shared_checkout":true,"bypass_permissions":true,"work_id":"TASK-P-1A2B3C4D","expect_head":"abc"}"#,
+        )
+        .unwrap();
+        assert_eq!(request.checkout, CheckoutChoice::Worktree);
+        assert_eq!(request.agent, Some(AgentProgram::Codex));
+        let minimal: TaskStartRequest =
+            serde_json::from_str(r#"{"prompt":"p","selected":"/x"}"#).unwrap();
+        assert_eq!(minimal.checkout, CheckoutChoice::Here);
+        assert!(!minimal.bypass_permissions && !minimal.shared_checkout);
+    }
+}

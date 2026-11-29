@@ -164,6 +164,7 @@ pub const FLEET_CAPABILITIES: &[&str] = &[
     FLEET_DECISION_QUEUE_CAPABILITY,
     FLEET_REVIEW_DISPOSE_CAPABILITY,
     FLEET_DECISION_SUBMISSION_CAPABILITY,
+    crate::review_evidence::CAPABILITY,
     FLEET_DECISION_HISTORY_CAPABILITY,
     FLEET_DECISION_HISTORY_CLOSURES_CAPABILITY,
     FLEET_DECISION_UNANSWERABLE_CAPABILITY,
@@ -634,6 +635,11 @@ pub enum RelayRequest {
         request_id: String,
         limit: usize,
     },
+    /// Read the diff bound to one of the relay host's review items.
+    ReviewEvidenceDiff {
+        request_id: String,
+        review_id: String,
+    },
     /// Decide one of the relay host's review items as the operator.
     ReviewDispose {
         request_id: String,
@@ -750,6 +756,7 @@ impl RelayRequest {
             | Self::WorktreeChange { request_id, .. }
             | Self::ServerInventory { request_id }
             | Self::DecisionQueue { request_id, .. }
+            | Self::ReviewEvidenceDiff { request_id, .. }
             | Self::ReviewDispose { request_id, .. }
             | Self::DecisionKeep { request_id, .. }
             | Self::DecisionCloseUnanswerable { request_id, .. }
@@ -903,6 +910,10 @@ pub enum FleetOperation {
     /// its operator, waiting agents, open review items). Read-only.
     DecisionQueue {
         limit: usize,
+    },
+    /// Read one review’s stored result from its source host. Requires control scope.
+    ReviewEvidenceDiff {
+        review_id: String,
     },
     /// `fleet_review_dispose_v1`: accept, return or withdraw one of the
     /// host's review items as the operator. A control action; the outcome
@@ -1063,8 +1074,8 @@ pub enum FleetReviewOutcome {
 }
 
 impl FleetOperation {
-    /// Whether the operation acts on the host rather than reading it: only
-    /// a control-mode host takes it.
+    /// Whether the operation requires a control-mode host, including reads
+    /// that expose the contents of a reviewed checkout.
     #[must_use]
     pub fn is_control(&self) -> bool {
         matches!(
@@ -1072,6 +1083,7 @@ impl FleetOperation {
             Self::SendPrompt { .. }
                 | Self::SendKeys { .. }
                 | Self::WorktreeChange { .. }
+                | Self::ReviewEvidenceDiff { .. }
                 | Self::ReviewDispose { .. }
                 | Self::DecisionKeep { .. }
                 | Self::DecisionCloseUnanswerable { .. }
@@ -1149,6 +1161,8 @@ pub struct FleetCommandResult {
     /// How a `review_dispose` ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_dispose: Option<FleetReviewOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_evidence_diff: Option<Box<crate::review_evidence::ReviewEvidenceDiff>>,
     /// The host's past decisions, for `decision_history`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_history: Option<Box<crate::decision_queue::DecisionHistory>>,
@@ -1166,6 +1180,7 @@ impl FleetCommandResult {
         Self {
             decision_queue: None,
             review_dispose: None,
+            review_evidence_diff: None,
             decision_history: None,
             decision_keep: None,
             decision_close_unanswerable: None,
@@ -1236,6 +1251,14 @@ impl FleetCommandResult {
     }
 
     #[must_use]
+    pub fn review_evidence_diff(evidence: crate::review_evidence::ReviewEvidenceDiff) -> Self {
+        Self {
+            review_evidence_diff: Some(Box::new(evidence)),
+            ..Self::accepted("review evidence diff")
+        }
+    }
+
+    #[must_use]
     pub fn review_dispose(outcome: FleetReviewOutcome) -> Self {
         Self {
             review_dispose: Some(outcome),
@@ -1265,6 +1288,7 @@ impl FleetCommandResult {
         Self {
             decision_queue: None,
             review_dispose: None,
+            review_evidence_diff: None,
             decision_history: None,
             decision_keep: None,
             decision_close_unanswerable: None,
@@ -1297,6 +1321,7 @@ impl FleetCommandResult {
         Self {
             decision_queue: None,
             review_dispose: None,
+            review_evidence_diff: None,
             decision_history: None,
             decision_keep: None,
             decision_close_unanswerable: None,
@@ -1327,6 +1352,7 @@ impl FleetCommandResult {
         Self {
             decision_queue: None,
             review_dispose: None,
+            review_evidence_diff: None,
             decision_history: None,
             decision_keep: None,
             decision_close_unanswerable: None,
@@ -1357,6 +1383,7 @@ impl FleetCommandResult {
         Self {
             decision_queue: None,
             review_dispose: None,
+            review_evidence_diff: None,
             decision_history: None,
             decision_keep: None,
             decision_close_unanswerable: None,
@@ -1387,6 +1414,7 @@ impl FleetCommandResult {
         Self {
             decision_queue: None,
             review_dispose: None,
+            review_evidence_diff: None,
             decision_history: None,
             decision_keep: None,
             decision_close_unanswerable: None,
@@ -1437,6 +1465,7 @@ impl FleetCommandResult {
         Self {
             decision_queue: None,
             review_dispose: None,
+            review_evidence_diff: None,
             decision_history: None,
             decision_keep: None,
             decision_close_unanswerable: None,
@@ -1468,6 +1497,7 @@ impl FleetCommandResult {
         Self {
             decision_queue: None,
             review_dispose: None,
+            review_evidence_diff: None,
             decision_history: None,
             decision_keep: None,
             decision_close_unanswerable: None,

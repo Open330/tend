@@ -502,6 +502,14 @@ impl LocalTask {
                     .map(FleetCommandResult::decision_history)
                     .map_err(|error| error.to_string())
             }
+            FleetOperation::ReviewEvidenceDiff { review_id } => {
+                audit_operation(LOCAL_HOST_ALIAS, "review_evidence_diff", 0);
+                self.client
+                    .review_evidence_diff(&review_id)
+                    .await
+                    .map(FleetCommandResult::review_evidence_diff)
+                    .map_err(|error| error.to_string())
+            }
             FleetOperation::ReviewDispose { dispose } => {
                 audit_operation(LOCAL_HOST_ALIAS, "review_dispose", 0);
                 self.client
@@ -782,6 +790,9 @@ fn decision_queue_refusal(
 ) -> Option<String> {
     let (capability, what) = match operation {
         FleetOperation::DecisionQueue { .. } => (FLEET_DECISION_QUEUE_CAPABILITY, "queue"),
+        FleetOperation::ReviewEvidenceDiff { .. } => {
+            (tend::review_evidence::CAPABILITY, "review evidence diff")
+        }
         // Asking for tend's own closures needs a relay that passes the
         // flag on; an older one would answer the plain history, which is
         // not what was asked for.
@@ -1937,6 +1948,14 @@ impl HostTask {
                                 limit,
                                 include_closures,
                             }
+                        }
+                        FleetOperation::ReviewEvidenceDiff { review_id } => {
+                            audit_operation(&self.alias, "review_evidence_diff", 0);
+                            pending.insert(
+                                id.clone(),
+                                PendingRequest::new(PendingReply::Command(command.reply), command_timeout),
+                            );
+                            RelayRequest::ReviewEvidenceDiff { request_id: id, review_id }
                         }
                         FleetOperation::ReviewDispose { dispose } => {
                             audit_operation(&self.alias, "review_dispose", 0);

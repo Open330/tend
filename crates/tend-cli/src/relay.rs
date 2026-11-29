@@ -100,8 +100,12 @@ pub(crate) async fn run(client: Client) -> Result<()> {
                                     .any(|c| c == "collaboration_update"))
                     })
                     .filter(|c| {
-                        !matches!(**c, "collaboration_dispatch_v1" | "orchestration_v1")
-                            || daemon.capabilities.iter().any(|d| d == *c)
+                        !matches!(
+                            **c,
+                            "collaboration_dispatch_v1"
+                                | "orchestration_v1"
+                                | tend::review_evidence::CAPABILITY
+                        ) || daemon.capabilities.iter().any(|d| d == *c)
                     })
                     .filter(|c| relays_over_daemon(c, &daemon.capabilities))
                     .map(|capability| (*capability).to_string())
@@ -521,6 +525,19 @@ async fn handle_request(
             Ok(RelayFrame::Result {
                 request_id,
                 result: Box::new(FleetCommandResult::decision_history(history)),
+            })
+        }
+        RelayRequest::ReviewEvidenceDiff {
+            request_id,
+            review_id,
+        } => {
+            let evidence = client
+                .review_evidence_diff(&review_id)
+                .await
+                .context("reading the review diff")?;
+            Ok(RelayFrame::Result {
+                request_id,
+                result: Box::new(FleetCommandResult::review_evidence_diff(evidence)),
             })
         }
         RelayRequest::ReviewDispose {

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use tend::backend::HostKind;
 use tend::ipc::Client;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentProgram {
     Claude,
@@ -22,7 +22,7 @@ pub enum AgentProgram {
     /// product; `antigravity` stays accepted
     /// as an alias on both the CLI flag and [`AgentProgram::parse`].
     #[value(name = "agy", alias = "antigravity")]
-    #[serde(rename = "agy")]
+    #[serde(rename = "agy", alias = "antigravity")]
     Antigravity,
     Opencode,
 }
@@ -937,6 +937,7 @@ fn native_outcome(
             pane: None,
             session: Some(id.to_owned()),
             alias: None,
+            waits_for_you: false,
         })),
         state => Err(anyhow::Error::new(NotStarted {
             message: format!(
@@ -950,6 +951,7 @@ fn native_outcome(
             pane: None,
             session: Some(id.to_owned()),
             alias: None,
+            waits_for_you: state == State::Blocked,
         })),
     }
 }
@@ -1142,6 +1144,10 @@ pub struct NotStarted {
     /// The pipeline alias it was launched for, when `work up` knows it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
+    /// The agent is up and stopped at a startup prompt for the person (a
+    /// trust or permission dialog), as opposed to failed, exited or capped.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waits_for_you: bool,
 }
 
 impl std::fmt::Display for NotStarted {
@@ -1158,6 +1164,19 @@ fn not_started(message: String, pane: Option<&str>) -> anyhow::Error {
         pane: pane.map(str::to_owned),
         session: None,
         alias: None,
+        waits_for_you: false,
+    })
+}
+
+/// A launch kept on `pane`; `waits_for_you` when it stopped at a startup
+/// prompt for the person.
+fn kept_for(message: String, pane: &str, waits_for_you: bool) -> anyhow::Error {
+    anyhow::Error::new(NotStarted {
+        message,
+        pane: Some(pane.to_owned()),
+        session: None,
+        alias: None,
+        waits_for_you,
     })
 }
 
@@ -2037,12 +2056,13 @@ fn await_ready(
             if state == State::Exited {
                 return Err(not_started(format!("did not start: {reason}"), kept));
             }
-            return Err(not_started(
+            return Err(kept_for(
                 format!(
                     "did not start: {reason}; pane {pane} is kept{}",
                     if blocked { " for you to answer" } else { "" }
                 ),
-                Some(pane),
+                pane,
+                blocked,
             ));
         }
     }
@@ -2209,7 +2229,11 @@ fn note_on_row(
 fn claude_session_options(options: &mut Vec<String>) -> Option<String> {
     let mut selection = false;
     let mut expected = None;
-    for (index, arg) in options.iter().enumerate() {
+    let delimiter = options
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(options.len());
+    for (index, arg) in options[..delimiter].iter().enumerate() {
         let (flag, inline) = arg
             .split_once('=')
             .map_or((arg.as_str(), None), |(flag, value)| (flag, Some(value)));
@@ -2227,14 +2251,17 @@ fn claude_session_options(options: &mut Vec<String>) -> Option<String> {
         }
     }
     if selection {
-        return if options.iter().any(|arg| arg == "--fork-session") {
+        return if options[..delimiter]
+            .iter()
+            .any(|arg| arg == "--fork-session")
+        {
             None
         } else {
             expected
         };
     }
     let id = uuid::Uuid::new_v4().to_string();
-    options.extend(["--session-id".into(), id.clone()]);
+    options.splice(delimiter..delimiter, ["--session-id".into(), id.clone()]);
     Some(id)
 }
 
@@ -2833,6 +2860,13 @@ mod tests {
 
     /// A read that sees nothing (a listing that failed, a pane not shown
     /// yet) does not end the look; only the deadline does.
+    #[test]
+    fn claude_generates_session_id_before_the_prompt_delimiter() {
+        let mut args = vec!["--model".into(), "sonnet".into(), "--".into()];
+        let id = claude_session_options(&mut args).unwrap();
+        assert_eq!(args, ["--model", "sonnet", "--session-id", &id, "--"]);
+    }
+
     #[test]
     fn claude_fresh_session_and_explicit_selection_keep_their_semantics() {
         let mut fresh = vec!["--model".into(), "sonnet".into()];

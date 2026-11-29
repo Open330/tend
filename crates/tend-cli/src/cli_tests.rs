@@ -1559,6 +1559,35 @@ fn agent_start_cli_parses_a_structured_pane_launch() {
 }
 
 #[test]
+fn new_task_accepts_a_prompt_and_separate_launch_options() {
+    for argv in [
+        vec!["tend", "new", "Fix the login redirect"],
+        vec![
+            "tend",
+            "new",
+            "--agent",
+            "claude",
+            "--cwd",
+            "/tmp",
+            "--json",
+            "--",
+            "-- literal prompt",
+        ],
+    ] {
+        assert!(matches!(
+            Args::try_parse_from(argv).unwrap().cmd,
+            Some(Cmd::New(_))
+        ));
+    }
+    assert!(Args::try_parse_from(["tend", "new", "--agent", "claude"]).is_err());
+    assert!(
+        Args::try_parse_from(["tend", "new", "--worktree", "--dry-run", "--json", "p"]).is_ok()
+    );
+    // Isolation and an explicit yes to a shared checkout contradict.
+    assert!(Args::try_parse_from(["tend", "new", "--worktree", "--shared-checkout", "p"]).is_err());
+}
+
+#[test]
 fn work_start_cli_pins_ticket_agent_and_role() {
     let args = Args::try_parse_from([
         "tend",
