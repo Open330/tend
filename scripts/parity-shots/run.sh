@@ -105,6 +105,7 @@ env -u TMUX -u TMUX_PANE \
   TEND_DEMO_DASHBOARD="127.0.0.1:$PORT" \
   TEND_DEMO_DASHBOARD_TOKEN="$TOKEN" \
   TEND_DEMO_TASK_START=1 \
+  TEND_DEMO_FYI=1 \
   bash "$REPO/docs/demo-setup.sh" > "$LOGS/demo-setup.log" 2>&1 || { log "demo-setup failed"; tail -30 "$LOGS/demo-setup.log"; exit 1; }
 # The sandbox's environment, or nothing (as mac-shots/capture.sh).
 sandbox_env=$(bash "$REPO/scripts/tend-sandbox.sh" env --name tend-demo) || { log "no sandbox environment"; exit 1; }

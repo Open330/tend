@@ -330,7 +330,8 @@ private struct OperatorMessageRow: View {
 
     private var request: TendCollaborationRequest { message.request }
     private var statusColor: Color {
-        if request.needsHumanResponse { return .orange }
+        if request.asksPersonToDecide { return .orange }
+        if request.isOpenFYI { return .secondary }
         if request.reply?.status == "completed" { return .green }
         if ["blocked", "failed", "declined", "expired", "cancelled"].contains(request.status) {
             return .red
@@ -347,7 +348,7 @@ private struct OperatorMessageRow: View {
                     .font(TendType.meta.weight(.semibold))
                     .lineLimit(1)
                 Spacer(minLength: 6)
-                Text(request.needsHumanResponse ? String(localized: "Needs Action") : collaborationStatusLabel(request.reply?.status ?? request.status))
+                Text(request.isOpenFYI ? String(localized: "FYI") : request.asksPersonToDecide ? String(localized: "Needs Action") : collaborationStatusLabel(request.reply?.status ?? request.status))
                     .font(TendType.detail.weight(.semibold))
                     .foregroundStyle(statusColor)
                 Text(compactInboxTimestamp(request.createdAt))
@@ -401,7 +402,10 @@ private struct OperatorMessageRow: View {
                     (message.hasUnreadReply ? Color.orange : Color.primary).opacity(0.06),
                     in: RoundedRectangle(cornerRadius: 8)
                 )
-            } else if request.needsHumanResponse {
+            } else if request.isOpenFYI {
+                Label("FYI · not your turn", systemImage: "info.circle")
+                    .font(TendType.detail).foregroundStyle(.secondary)
+            } else if request.asksPersonToDecide {
                 Label("Your response is required", systemImage: "person.crop.circle.badge.exclamationmark")
                     .font(TendType.detail).foregroundStyle(.orange)
             } else if message.needsHumanDecision {
@@ -460,7 +464,8 @@ private struct OperatorMessageDetail: View {
         }
     }
     private var statusColor: Color {
-        if request.needsHumanResponse { return .orange }
+        if request.asksPersonToDecide { return .orange }
+        if request.isOpenFYI { return .secondary }
         if request.reply?.status == "completed" { return .green }
         if ["blocked", "failed", "declined", "expired", "cancelled"].contains(request.status) {
             return .red
@@ -540,7 +545,11 @@ private struct OperatorMessageDetail: View {
                             source: reply.body,
                             tint: message.hasUnreadReply ? .orange : .green
                         )
-                    } else if request.needsHumanResponse {
+                    } else if request.isOpenFYI {
+                        Label("FYI: nothing to answer. Mark it seen from Home.", systemImage: "info.circle")
+                            .font(TendType.meta.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    } else if request.asksPersonToDecide {
                         Button("Respond…") { replying = true }.buttonStyle(.tendPrimary)
                     } else if message.needsHumanDecision {
                         Label(
@@ -677,7 +686,7 @@ struct TendCollaborationView: View {
 
     private var requests: [TendCollaborationRequest] {
         switch tab {
-        case .human: mailbox.incoming.filter { $0.needsHumanResponse }
+        case .human: mailbox.incoming.filter { $0.asksPersonToDecide }
         case .incoming: mailbox.incoming.filter { $0.to.console != true }
         case .sent: mailbox.sent
         }
@@ -707,7 +716,7 @@ struct TendCollaborationView: View {
                 HStack(spacing: 10) {
                     TendSegmented(selection: $tab, options: [MailboxTab.human, .incoming, .sent]) { tab in
                         switch tab {
-                        case .human: Text("Need you \(mailbox.incoming.filter { $0.needsHumanResponse }.count)")
+                        case .human: Text("Need you \(mailbox.incoming.filter { $0.asksPersonToDecide }.count)")
                         case .incoming: Text("Incoming \(mailbox.incoming.count)")
                         case .sent: Text("Sent \(mailbox.sent.count)")
                         }
@@ -739,7 +748,7 @@ struct TendCollaborationView: View {
                                         Image(systemName: "arrow.turn.down.left")
                                         Text("Reply to \(request.from.label)")
                                     }
-                                    if request.needsHumanResponse {
+                                    if request.asksPersonToDecide {
                                         Label(request.humanAction ?? "information", systemImage: "person.crop.circle.badge.exclamationmark")
                                             .foregroundStyle(.orange)
                                     }
@@ -892,9 +901,9 @@ private struct CollaborationFlowGraph: View {
                     let start = step * (CGFloat(from) + 0.5)
                     let end = step * (CGFloat(to) + 0.5)
                     let y = CGFloat(index) * 48 + 42
-                    let color: Color = (request.needsHumanResponse || request.peerInterrupted) ? .orange : .blue
+                    let color: Color = (request.asksPersonToDecide || request.peerInterrupted) ? .orange : .blue
                     context.stroke(arrow(from: start, to: end, y: y), with: .color(color), lineWidth: 1.5)
-                    let label = request.needsHumanResponse ? "Need you: \(request.humanAction ?? "information")" : (request.peerInterrupted ? "Interrupted: \(request.interruption?.reason ?? "unknown")" : request.kind)
+                    let label = request.isOpenFYI ? "FYI" : request.asksPersonToDecide ? "Need you: \(request.humanAction ?? "information")" : (request.peerInterrupted ? "Interrupted: \(request.interruption?.reason ?? "unknown")" : request.kind)
                     context.draw(Text(label).font(.caption2).foregroundColor(color), at: CGPoint(x: (start + end) / 2, y: y - 9))
                     if request.reply != nil {
                         context.stroke(arrow(from: end, to: start, y: y + 18), with: .color(.green), style: StrokeStyle(lineWidth: 1, dash: [4, 2]))
@@ -978,7 +987,7 @@ private struct CollaborationRequestCard: View {
                     if request.status == "queued" && !request.needsHumanResponse {
                         Button("Claim", action: claim)
                     }
-                    if request.status == "claimed" || request.needsHumanResponse {
+                    if request.status == "claimed" || request.asksPersonToDecide {
                         Button("Reply…", action: reply)
                             .buttonStyle(.tendPrimary)
                     }

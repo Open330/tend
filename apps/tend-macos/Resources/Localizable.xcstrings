@@ -3087,6 +3087,26 @@
         }
       }
     },
+    "FYI · not your turn" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "참고 · 응답할 필요 없음"
+          }
+        }
+      }
+    },
+    "FYI: nothing to answer. Mark it seen from Home." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "참고: 답할 것이 없습니다. 홈에서 확인함으로 표시하세요."
+          }
+        }
+      }
+    },
     "Hide Changes" : {
       "localizations" : {
         "ko" : {
