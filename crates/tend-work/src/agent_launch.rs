@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use tend::backend::HostKind;
 use tend::ipc::Client;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentProgram {
     Claude,
@@ -22,7 +22,7 @@ pub enum AgentProgram {
     /// product; `antigravity` stays accepted
     /// as an alias on both the CLI flag and [`AgentProgram::parse`].
     #[value(name = "agy", alias = "antigravity")]
-    #[serde(rename = "agy")]
+    #[serde(rename = "agy", alias = "antigravity")]
     Antigravity,
     Opencode,
 }
@@ -2209,7 +2209,11 @@ fn note_on_row(
 fn claude_session_options(options: &mut Vec<String>) -> Option<String> {
     let mut selection = false;
     let mut expected = None;
-    for (index, arg) in options.iter().enumerate() {
+    let delimiter = options
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(options.len());
+    for (index, arg) in options[..delimiter].iter().enumerate() {
         let (flag, inline) = arg
             .split_once('=')
             .map_or((arg.as_str(), None), |(flag, value)| (flag, Some(value)));
@@ -2227,14 +2231,17 @@ fn claude_session_options(options: &mut Vec<String>) -> Option<String> {
         }
     }
     if selection {
-        return if options.iter().any(|arg| arg == "--fork-session") {
+        return if options[..delimiter]
+            .iter()
+            .any(|arg| arg == "--fork-session")
+        {
             None
         } else {
             expected
         };
     }
     let id = uuid::Uuid::new_v4().to_string();
-    options.extend(["--session-id".into(), id.clone()]);
+    options.splice(delimiter..delimiter, ["--session-id".into(), id.clone()]);
     Some(id)
 }
 
@@ -2833,6 +2840,13 @@ mod tests {
 
     /// A read that sees nothing (a listing that failed, a pane not shown
     /// yet) does not end the look; only the deadline does.
+    #[test]
+    fn claude_generates_session_id_before_the_prompt_delimiter() {
+        let mut args = vec!["--model".into(), "sonnet".into(), "--".into()];
+        let id = claude_session_options(&mut args).unwrap();
+        assert_eq!(args, ["--model", "sonnet", "--session-id", &id, "--"]);
+    }
+
     #[test]
     fn claude_fresh_session_and_explicit_selection_keep_their_semantics() {
         let mut fresh = vec!["--model".into(), "sonnet".into()];

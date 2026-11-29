@@ -99,12 +99,14 @@ pub(super) async fn main() -> Result<()> {
 
     let invalidates_directory = matches!(
         &cmd,
-        Cmd::Agent {
-            action: AgentCmd::Start(_)
-                | AgentCmd::Prepare(_)
-                | AgentCmd::Control(_)
-                | AgentCmd::Move(_)
-        } | Cmd::Window { .. }
+        Cmd::New(_)
+            | Cmd::Agent {
+                action: AgentCmd::Start(_)
+                    | AgentCmd::Prepare(_)
+                    | AgentCmd::Control(_)
+                    | AgentCmd::Move(_)
+            }
+            | Cmd::Window { .. }
             | Cmd::Reload(_)
             | Cmd::Restore(_)
             | Cmd::Swap(_)
@@ -123,6 +125,7 @@ pub(super) async fn main() -> Result<()> {
     let invalidation_client = Client::new(socket.clone());
     let result = match cmd {
         Cmd::Start => start::run(&client, cfg, socket, config_path).await,
+        Cmd::New(args) => crate::task_start::run(args, &client, &cfg).await,
         Cmd::AgentView(AgentViewCmd::Agents(_)) => {
             println!(
                 "{}",

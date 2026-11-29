@@ -48,6 +48,7 @@ mod stale_agents;
 mod start;
 mod stats;
 mod swap;
+mod task_start;
 mod theme;
 mod time_range;
 mod timeline;
@@ -142,6 +143,11 @@ enum AgentViewCmd {
 enum Cmd {
     /// Open Tend: find running agents, start one, or try the short demo.
     Start,
+    /// Start a task with one local agent in the selected checkout.
+    #[command(
+        long_about = "Start a task with one local agent in the selected checkout. Requires tmux (rmux on Windows) and a running tendd. Use work up for route-managed checkouts and work dispatch for Fleet placement."
+    )]
+    New(task_start::Args),
     #[command(flatten)]
     AgentView(AgentViewCmd),
     /// List active agents as a human-readable table.

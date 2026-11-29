@@ -14,6 +14,7 @@ pub(crate) const GROUPS: &[(&str, &[&str])] = &[
         "Everyday",
         &[
             "start",
+            "new",
             "status",
             "agents",
             "watch",
