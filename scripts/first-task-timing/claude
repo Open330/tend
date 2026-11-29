@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+"""A local Claude stand-in that only handles the timing fixture's prompt."""
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+PROMPT = "Write a greeting in greeting.txt"
+RESULT = "Timing fixture greeting is ready"
+
+tend = os.environ["TIMING_TEND"]
+args = sys.argv[1:]
+session = args[args.index("--session-id") + 1]
+project = Path.cwd()
+fixture = Path(os.environ["TIMING_ROOT"])
+
+
+def record(event, **fields):
+    subprocess.run(
+        [tend, "hook", "claude", "--event", event],
+        input=json.dumps(dict(session_id=session, cwd=str(project), **fields)),
+        text=True,
+        check=True,
+    )
+
+
+record("session_start")
+# The launch can provide the prompt as an argument or type it into the
+# terminal on an already started agent.
+if not any(PROMPT in arg for arg in args):
+    print("Timing fixture ready", flush=True)
+    while PROMPT not in sys.stdin.readline():
+        if not sys.stdin.isatty():
+            sys.exit("fixture input closed")
+(fixture / "prompt-ns").write_text(str(time.monotonic_ns()))
+record("user_prompt_submit", prompt=PROMPT)
+(project / "greeting.txt").write_text("Hello from Tend.\n")
+record("stop", last_assistant_message=RESULT)
+subprocess.run(
+    [tend, "review", "request", "--session", session, "--as", "agent",
+     "--label", "timing fixture", "--summary", RESULT],
+    check=True,
+)
+while True:
+    signal.pause()

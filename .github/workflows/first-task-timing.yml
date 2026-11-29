@@ -1,0 +1,84 @@
+name: First task timing
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/first-task-timing.yml
+      - scripts/first-task-timing/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: first-task-timing-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  walkthrough:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: cf546da410252b6738de3a8ebbd20a878a5685ca
+          path: timing-baseline
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install tmux and Chromium
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tmux
+          npm install --prefix "$RUNNER_TEMP/pw" --no-audit --no-fund playwright@1.49.1
+          "$RUNNER_TEMP/pw/node_modules/.bin/playwright" install --with-deps chromium
+          echo "TEND_PLAYWRIGHT_PACKAGE=$RUNNER_TEMP/pw/node_modules/playwright" >> "$GITHUB_ENV"
+      - name: Build both revisions
+        run: |
+          set -euo pipefail
+          cargo build --locked -p tend-cli -p tendd --bins
+          cargo build --locked --manifest-path timing-baseline/Cargo.toml \
+            --target-dir "$RUNNER_TEMP/baseline-target" -p tend-cli -p tendd --bins
+      - name: Measure first prompt and first result
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/first-task-timing"
+          mkdir -p "$out"
+          baseline=$(git -C timing-baseline rev-parse HEAD)
+          candidate=$(git rev-parse HEAD)
+          for sample in 1 2 3; do
+            scripts/first-task-timing/run.sh "$RUNNER_TEMP/baseline-target/debug" "$baseline" before "$out/before-$sample.json"
+            scripts/first-task-timing/run.sh target/debug "$candidate" candidate "$out/candidate-$sample.json"
+          done
+          python3 - "$out" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          from pathlib import Path
+          import json
+          from statistics import median
+          import sys
+
+          print("## First task on the web dashboard")
+          print()
+          print("Median of three fresh fixture runs per revision. Times start at Home navigation.")
+          print()
+          print("| Revision | Flow | Agent receives prompt (ms) | Result appears on Home (ms) |")
+          print("| --- | --- | ---: | ---: |")
+          for variant in ("before", "candidate"):
+              samples = [json.loads(p.read_text()) for p in sorted(Path(sys.argv[1]).glob(f"{variant}-*.json"))]
+              prompt = median(sample["first_prompt_ms"] for sample in samples)
+              result = median(sample["first_result_ms"] for sample in samples)
+              print(f"| {samples[0]['revision'][:12]} | {samples[0]['flow']} | {prompt} | {result} |")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: first-task-timing
+          path: ${{ runner.temp }}/first-task-timing
+          if-no-files-found: ignore
