@@ -44,13 +44,18 @@ CREATE TABLE IF NOT EXISTS review_events (
     actor_kind TEXT NOT NULL
 );
 -- Accepting a Work's latest result closes the Work (`work_accept_done_v1`).
--- The acceptance and this row are written in one transaction; tendd then
--- marks the Work done and sets `applied_at_ns`, so a crash in between is
--- finished at the next start, never lost or applied twice.
+-- The acceptance and this row are written in one transaction. `phase` is
+-- where tendd got to: 0 nothing written to the Work, 1 Done being written
+-- there (`previous_stage` is what it was), 2 the fence failed after Done
+-- was written and the Work is being put back. `applied_at_ns` is set once
+-- the Work and the outcome agree, so a crash anywhere is finished at the
+-- next start, never lost, applied twice, or left contradicting itself.
 CREATE TABLE IF NOT EXISTS work_closures (
     item_id TEXT PRIMARY KEY,
     at_ns INTEGER NOT NULL,
-    applied_at_ns INTEGER
+    applied_at_ns INTEGER,
+    phase INTEGER NOT NULL DEFAULT 0,
+    previous_stage TEXT
 );
 ";
 
@@ -258,6 +263,25 @@ pub struct ReviewItem {
     /// records the acceptance, then `done` or `left_open` with the reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_close: Option<WorkClose>,
+}
+
+/// A closure not finished yet ([`ReviewStore::pending_work_closes`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingClose {
+    pub item: ReviewItem,
+    pub phase: ClosePhase,
+    /// The Work's stage before Done was written (from `WritingDone` on).
+    pub previous: Option<crate::work::WorkStage>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClosePhase {
+    /// Recorded with the acceptance; nothing written to the Work.
+    Intent,
+    /// Done may have been written to the Work.
+    WritingDone,
+    /// The outcome is `left_open`; the Work's stage is being put back.
+    PuttingBack,
 }
 
 /// Whether accepting a Work-targeted result closed the Work.
@@ -731,17 +755,67 @@ impl ReviewStore {
         .await
     }
 
-    /// Accepted Work results whose Work tendd has not closed yet, oldest
-    /// first (`work_closures` rows not applied).
-    pub async fn pending_work_closes(&self) -> Result<Vec<ReviewItem>, ReviewError> {
+    /// Accepted Work results whose closure has not finished, oldest first
+    /// (`work_closures` rows not applied), with where it got to.
+    pub async fn pending_work_closes(&self) -> Result<Vec<PendingClose>, ReviewError> {
         self.with(|connection| {
             let mut statement = connection.prepare(
-                "SELECT i.body FROM work_closures c JOIN review_items i ON i.id = c.item_id
+                "SELECT i.body, c.phase, c.previous_stage FROM work_closures c
+                 JOIN review_items i ON i.id = c.item_id
                  WHERE c.applied_at_ns IS NULL ORDER BY c.at_ns, c.rowid",
             )?;
-            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-            rows.map(|body| Ok(serde_json::from_str(&body?)?))
-                .collect::<Result<Vec<ReviewItem>, ReviewError>>()
+            let rows = statement.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })?;
+            rows.map(|row| {
+                let (body, phase, previous) = row?;
+                Ok(PendingClose {
+                    item: serde_json::from_str(&body)?,
+                    phase: match phase {
+                        1 => ClosePhase::WritingDone,
+                        2 => ClosePhase::PuttingBack,
+                        _ => ClosePhase::Intent,
+                    },
+                    previous: previous.and_then(|stage| serde_json::from_str(&stage).ok()),
+                })
+            })
+            .collect::<Result<Vec<_>, ReviewError>>()
+        })
+        .await
+    }
+
+    /// Record, before Done is written to the Work, what its stage was: the
+    /// next settle can then put it back whatever happened in between.
+    pub async fn mark_writing_done(
+        &self,
+        id: String,
+        previous: crate::work::WorkStage,
+    ) -> Result<(), ReviewError> {
+        let previous = serde_json::to_string(&previous)?;
+        self.with(move |connection| {
+            connection.execute(
+                "UPDATE work_closures SET phase = 1, previous_stage = ?2
+                 WHERE item_id = ?1 AND applied_at_ns IS NULL AND phase = 0",
+                params![id, previous],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// The Work was put back after a failed fence: the closure is finished.
+    pub async fn mark_put_back(&self, id: String) -> Result<(), ReviewError> {
+        self.with(move |connection| {
+            connection.execute(
+                "UPDATE work_closures SET applied_at_ns = ?2
+                 WHERE item_id = ?1 AND applied_at_ns IS NULL AND phase = 2",
+                params![id, nanos(OffsetDateTime::now_utc())],
+            )?;
+            Ok(())
         })
         .await
     }
@@ -919,15 +993,19 @@ fn finish_work_close(
         }
         _ => (state, reason),
     };
-    let applied: Option<Option<i64>> = tx
+    let row: Option<(Option<i64>, i64)> = tx
         .query_row(
-            "SELECT applied_at_ns FROM work_closures WHERE item_id = ?1",
+            "SELECT applied_at_ns, phase FROM work_closures WHERE item_id = ?1",
             params![id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    // Not pending (never was, or already finished): what is recorded stands.
-    if !matches!(applied, Some(None)) {
+    // Not pending (never was, or already finished), or already decided and
+    // being put back: what is recorded stands.
+    let Some((None, phase)) = row else {
+        return Ok(item);
+    };
+    if phase == 2 {
         return Ok(item);
     }
     item.work_close = Some(WorkClose {
@@ -939,10 +1017,19 @@ fn finish_work_close(
         "UPDATE review_items SET body = ?2 WHERE id = ?1",
         params![id, serde_json::to_string(&item)?],
     )?;
-    tx.execute(
-        "UPDATE work_closures SET applied_at_ns = ?2 WHERE item_id = ?1",
-        params![id, nanos(now)],
-    )?;
+    // Left open after Done was written to the Work: finished only once the
+    // Work is put back (`mark_put_back`).
+    if state == WorkCloseState::LeftOpen && phase == 1 {
+        tx.execute(
+            "UPDATE work_closures SET phase = 2 WHERE item_id = ?1",
+            params![id],
+        )?;
+    } else {
+        tx.execute(
+            "UPDATE work_closures SET applied_at_ns = ?2 WHERE item_id = ?1",
+            params![id, nanos(now)],
+        )?;
+    }
     let event = match state {
         WorkCloseState::Done => "work_done",
         WorkCloseState::LeftOpen | WorkCloseState::Pending => "work_left_open",

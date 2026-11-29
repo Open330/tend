@@ -355,6 +355,17 @@ struct Inner {
     pending_leases: BTreeMap<WorkIdentity, QueueLease>,
 }
 
+/// The Run store held ([`PipelineRunStore::hold`]).
+pub struct RunsHeld<'a>(tokio::sync::MutexGuard<'a, Inner>);
+
+impl RunsHeld<'_> {
+    /// The current generation of `identity`'s Run, if it has one.
+    #[must_use]
+    pub fn generation(&self, identity: &WorkIdentity) -> Option<u64> {
+        self.0.runs.get(identity).map(|run| run.generation)
+    }
+}
+
 #[derive(Debug)]
 pub struct PipelineRunStore {
     inner: Mutex<Inner>,
@@ -529,6 +540,13 @@ impl PipelineRunStore {
 
     pub async fn get(&self, identity: &WorkIdentity) -> Option<PipelineRun> {
         self.inner.lock().await.runs.get(identity).cloned()
+    }
+
+    /// Hold the store while a caller decides on, and records, something a
+    /// new registration must not race (an accepted result closing its Work,
+    /// `work_accept`): registration waits until the hold is dropped.
+    pub async fn hold(&self) -> RunsHeld<'_> {
+        RunsHeld(self.inner.lock().await)
     }
 
     /// Register desired state and reconcile live-pane evidence in one durable

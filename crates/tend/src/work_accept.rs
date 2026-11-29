@@ -18,7 +18,9 @@
 
 use crate::dashboard::work_store::SharedWorkStore;
 use crate::pipeline_run::PipelineRunStore;
-use crate::review::{ReviewItem, ReviewStore, ReviewTarget, WorkCloseState};
+use crate::review::{
+    ClosePhase, PendingClose, ReviewItem, ReviewStore, ReviewTarget, WorkCloseState,
+};
 use crate::work::{WorkEdit, WorkIdentity, WorkStage};
 
 /// Advertised by a daemon whose `review_dispose` closes the Work when a
@@ -50,24 +52,37 @@ pub async fn settle(
         }
     };
     let mut finished = Vec::new();
-    for item in pending {
-        match settle_one(reviews, works, runs, &item).await {
+    for pending in pending {
+        let id = pending.item.id.clone();
+        match settle_one(reviews, works, runs, pending).await {
             Ok(Some(item)) => finished.push(item),
             Ok(None) => {}
             Err(error) => {
-                tracing::warn!(item = %item.id, %error, "closing an accepted task failed; will retry");
+                tracing::warn!(item = %id, %error, "closing an accepted task failed; will retry");
             }
         }
     }
     finished
 }
 
+/// One closure, from wherever the last attempt stopped. The Run store is
+/// held throughout, so no new generation registers between the run fence
+/// and the outcome; the Work store too, so no other Work edit interleaves.
+/// The order is: the Work's stage written down on the closure, Done
+/// written, the outcome recorded with the current-result fence in its
+/// transaction, and on a failed fence the stage put back, each step
+/// durable before the next. Any crash resumes here.
 async fn settle_one(
     reviews: &ReviewStore,
     works: &SharedWorkStore,
     runs: Option<&PipelineRunStore>,
-    item: &ReviewItem,
+    pending: PendingClose,
 ) -> Result<Option<ReviewItem>, String> {
+    let PendingClose {
+        item,
+        phase,
+        previous,
+    } = pending;
     let ReviewTarget::Work {
         workspace,
         work,
@@ -78,26 +93,53 @@ async fn settle_one(
         return Ok(None);
     };
     let identity = WorkIdentity::new(workspace.clone(), work.clone());
-    let leave_open = |reason: String| async move {
-        reviews
-            .finish_work_close(item.id.clone(), WorkCloseState::LeftOpen, Some(reason))
+    let held = match runs {
+        Some(runs) => Some(runs.hold().await),
+        None => None,
+    };
+    let current_run = held.as_ref().and_then(|held| held.generation(&identity));
+    let mut store = works.lock().await;
+    let error = |error: crate::review::ReviewError| error.to_string();
+    if phase == ClosePhase::PuttingBack {
+        put_back(reviews, &mut store, &item, &identity, previous).await?;
+        return reviews.get(item.id.clone()).await.map(Some).map_err(error);
+    }
+    let Some(record) = store.get(&identity) else {
+        // The stage lives on the record: without one there is nothing to
+        // mark done (or to put back).
+        return reviews
+            .finish_work_close(
+                item.id.clone(),
+                WorkCloseState::LeftOpen,
+                Some(NO_WORK.to_owned()),
+            )
             .await
             .map(Some)
-            .map_err(|error| error.to_string())
+            .map_err(error);
     };
-    // Held to the end: no other Work edit lands between the checks, the
-    // Done and the outcome.
-    let mut store = works.lock().await;
-    let Some(before) = store.get(&identity) else {
-        // The stage lives on the record: without one there is nothing to
-        // mark done.
-        return leave_open(NO_WORK.to_owned()).await;
+    let previous = match (phase, previous) {
+        (ClosePhase::WritingDone, Some(previous)) => previous,
+        _ => record.metadata.stage,
     };
-    if let Some(reason) = run_fence(runs, &identity, *pipeline_generation).await {
-        return leave_open(reason.to_owned()).await;
+    if phase == ClosePhase::Intent {
+        reviews
+            .mark_writing_done(item.id.clone(), previous)
+            .await
+            .map_err(error)?;
     }
-    let previous = before.metadata.stage;
-    if previous != WorkStage::Done {
+    if let Some(reason) = run_fence(current_run, *pipeline_generation) {
+        let left = reviews
+            .finish_work_close(
+                item.id.clone(),
+                WorkCloseState::LeftOpen,
+                Some(reason.to_owned()),
+            )
+            .await
+            .map_err(error)?;
+        put_back(reviews, &mut store, &left, &identity, Some(previous)).await?;
+        return Ok(Some(left));
+    }
+    if record.metadata.stage != WorkStage::Done {
         let edited = store
             .edit(
                 identity.clone(),
@@ -112,73 +154,86 @@ async fn settle_one(
             // The file could not be written: stay pending, retry.
             Err(error) if error.starts_with("saving the Work record") => return Err(error),
             // The record refuses the edit: that will not change.
-            Err(error) => return leave_open(error).await,
+            Err(reason) => {
+                let left = reviews
+                    .finish_work_close(item.id.clone(), WorkCloseState::LeftOpen, Some(reason))
+                    .await
+                    .map_err(error)?;
+                put_back(reviews, &mut store, &left, &identity, Some(previous)).await?;
+                return Ok(Some(left));
+            }
         }
     }
     #[cfg(test)]
-    pause_after_done(&item.id).await;
-    // The fences, checked again now that Done is written: a run that
-    // started, or a result filed, before this point makes the Accept stale,
-    // and Done is taken back. The result fence is in the same transaction
-    // that records `done`, so nothing filed before it can slip past; what
-    // comes after it came after the task was done.
-    let stale_run = run_fence(runs, &identity, *pipeline_generation).await;
-    let (finished, held) = if let Some(reason) = stale_run {
-        let item = reviews
-            .finish_work_close(
-                item.id.clone(),
-                WorkCloseState::LeftOpen,
-                Some(reason.to_owned()),
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        (item, false)
-    } else {
-        reviews
-            .finish_work_done_fenced(item.id.clone())
-            .await
-            .map_err(|error| error.to_string())?
-    };
-    if !held && previous != WorkStage::Done {
-        if let Err(error) = store
+    pause(&item.id, 1).await;
+    // The outcome, with the current-result fence in its transaction: a
+    // result filed before this point leaves the task open; one filed after
+    // it came after the task was done.
+    let (finished, done) = reviews
+        .finish_work_done_fenced(item.id.clone())
+        .await
+        .map_err(error)?;
+    #[cfg(test)]
+    pause(&item.id, 2).await;
+    if !done {
+        put_back(reviews, &mut store, &finished, &identity, Some(previous)).await?;
+    }
+    Ok(Some(finished))
+}
+
+/// Put the Work's stage back to what it was before this closure wrote Done,
+/// then finish the closure. Only from Done: a stage the person changed
+/// since stays theirs.
+async fn put_back(
+    reviews: &ReviewStore,
+    store: &mut crate::dashboard::work_store::WorkStore,
+    item: &ReviewItem,
+    identity: &WorkIdentity,
+    previous: Option<WorkStage>,
+) -> Result<(), String> {
+    let is_done = store
+        .get(identity)
+        .is_some_and(|record| record.metadata.stage == WorkStage::Done);
+    if let (true, Some(previous)) = (is_done, previous.filter(|stage| *stage != WorkStage::Done)) {
+        store
             .edit(
-                identity,
+                identity.clone(),
                 WorkEdit {
                     stage: Some(previous),
                     ..WorkEdit::default()
                 },
             )
-            .await
-        {
-            tracing::warn!(item = %item.id, %error, "could not take back a stale Done");
-        }
+            .await?;
     }
-    Ok(Some(finished))
+    reviews
+        .mark_put_back(item.id.clone())
+        .await
+        .map_err(|error| error.to_string())
 }
 
-/// Tests stop a settle right after Done is written, to advance the result or
-/// the run under it.
+/// Tests stop a settle at a step (1: Done written; 2: outcome recorded),
+/// to advance the result under it or to stop it there as a crash would.
 #[cfg(test)]
 type Pause = (
     String,
+    u8,
     std::sync::Arc<tokio::sync::Notify>,
     std::sync::Arc<tokio::sync::Notify>,
 );
 
 #[cfg(test)]
-static PAUSE: std::sync::Mutex<Option<Pause>> = std::sync::Mutex::new(None);
+static PAUSE: std::sync::Mutex<Vec<Pause>> = std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
-async fn pause_after_done(id: &str) {
+async fn pause(id: &str, step: u8) {
     let pause = {
-        let mut slot = PAUSE.lock().unwrap();
-        if slot.as_ref().is_some_and(|(paused, ..)| paused == id) {
-            slot.take()
-        } else {
-            None
-        }
+        let mut pauses = PAUSE.lock().unwrap();
+        pauses
+            .iter()
+            .position(|(paused, at, ..)| paused == id && *at == step)
+            .map(|index| pauses.remove(index))
     };
-    if let Some((_, reached, resume)) = pause {
+    if let Some((_, _, reached, resume)) = pause {
         reached.notify_one();
         resume.notified().await;
     }
@@ -186,14 +241,10 @@ async fn pause_after_done(id: &str) {
 
 /// Why the result is not of the Work's current run, if it is not: a
 /// pipeline Work's result must name the run's generation.
-async fn run_fence(
-    runs: Option<&PipelineRunStore>,
-    identity: &WorkIdentity,
-    generation: Option<u64>,
-) -> Option<&'static str> {
-    let run = runs?.get(identity).await?;
+fn run_fence(current: Option<u64>, generation: Option<u64>) -> Option<&'static str> {
+    let current = current?;
     match generation {
-        Some(generation) if generation == run.generation => None,
+        Some(generation) if generation == current => None,
         Some(_) => Some(NEWER_RUN),
         None => Some(NOT_OF_RUN),
     }
@@ -469,58 +520,153 @@ mod tests {
         assert_eq!(stage(&works, &identity).await, WorkStage::Review);
     }
 
-    /// A result filed, or a run started, while the Accept is being applied
-    /// (after Done is written, before the outcome) takes the Done back.
+    /// Accept a pipeline task's newest result and start settling it, stopped
+    /// at `step` (1: Done written; 2: outcome recorded).
+    async fn paused_at(
+        step: u8,
+    ) -> (
+        ReviewStore,
+        SharedWorkStore,
+        Arc<PipelineRunStore>,
+        WorkIdentity,
+        NewReview,
+        Arc<tokio::sync::Notify>,
+        tokio::task::JoinHandle<ReviewItem>,
+    ) {
+        let (reviews, works, runs, identity) = fixture().await;
+        let run = runs.register(registration(&identity)).await.unwrap();
+        let filed = result(work_target(Some("impl"), Some(run.generation)));
+        let item = reviews.create(filed.clone()).await.unwrap();
+        let accepted = reviews
+            .dispose(item.id.clone(), DispositionKind::Accepted, person(), None)
+            .await
+            .unwrap();
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        PAUSE
+            .lock()
+            .unwrap()
+            .push((item.id.clone(), step, reached.clone(), resume.clone()));
+        let task = {
+            let (reviews, works, runs) = (reviews.clone(), works.clone(), runs.clone());
+            tokio::spawn(async move { settled(&reviews, &works, Some(&runs), accepted).await })
+        };
+        reached.notified().await;
+        (reviews, works, runs, identity, filed, resume, task)
+    }
+
+    /// A result filed after Done is written, before the outcome: the task
+    /// stays open and Done is taken back.
     #[tokio::test]
-    async fn what_advances_during_the_accept_takes_the_done_back() {
-        for advance_run in [false, true] {
-            let (reviews, works, runs, identity) = fixture().await;
-            let run = runs.register(registration(&identity)).await.unwrap();
-            let item = reviews
-                .create(result(work_target(Some("impl"), Some(run.generation))))
-                .await
-                .unwrap();
-            let accepted = reviews
-                .dispose(item.id.clone(), DispositionKind::Accepted, person(), None)
-                .await
-                .unwrap();
-            let reached = Arc::new(tokio::sync::Notify::new());
-            let resume = Arc::new(tokio::sync::Notify::new());
-            *PAUSE.lock().unwrap() = Some((item.id.clone(), reached.clone(), resume.clone()));
-            let task = {
-                let (reviews, works, runs) = (reviews.clone(), works.clone(), runs.clone());
-                tokio::spawn(async move { settled(&reviews, &works, Some(&runs), accepted).await })
-            };
-            reached.notified().await;
-            if advance_run {
-                runs.register(registration(&identity)).await.unwrap();
-            } else {
-                reviews
-                    .create(result(work_target(Some("impl"), Some(run.generation))))
-                    .await
-                    .unwrap();
+    async fn a_result_filed_during_the_accept_takes_the_done_back() {
+        let (reviews, works, _runs, identity, filed, resume, task) = paused_at(1).await;
+        reviews.create(filed).await.unwrap();
+        resume.notify_one();
+        let close = task.await.unwrap().work_close.unwrap();
+        assert_eq!(close.state, WorkCloseState::LeftOpen);
+        assert_eq!(close.reason.as_deref(), Some(crate::review::NEWER_RESULT));
+        assert_eq!(
+            stage(&works, &identity).await,
+            WorkStage::Review,
+            "Done taken back"
+        );
+    }
+
+    /// A new run cannot register while an Accept is being applied: it waits,
+    /// and comes after the task was done.
+    #[tokio::test]
+    async fn a_new_run_waits_for_the_accept() {
+        let (_reviews, works, runs, identity, _filed, resume, task) = paused_at(1).await;
+        let registering = {
+            let (runs, identity) = (runs.clone(), identity.clone());
+            tokio::spawn(async move { runs.register(registration(&identity)).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !registering.is_finished(),
+            "registration waits for the hold"
+        );
+        resume.notify_one();
+        assert_eq!(
+            task.await.unwrap().work_close.unwrap().state,
+            WorkCloseState::Done
+        );
+        registering.await.unwrap().unwrap();
+        assert_eq!(stage(&works, &identity).await, WorkStage::Done);
+    }
+
+    /// tendd stops after Done is written (step 1) or after the outcome is
+    /// recorded (step 2) with a newer result filed: the next settle (a
+    /// restart) leaves the task open and puts its stage back.
+    #[tokio::test]
+    async fn a_crash_mid_accept_is_finished_by_the_next_settle() {
+        for step in [1, 2] {
+            let (reviews, works, runs, identity, filed, _resume, task) = paused_at(step).await;
+            if step == 1 {
+                reviews.create(filed.clone()).await.unwrap();
             }
-            resume.notify_one();
-            let close = task.await.unwrap().work_close.unwrap();
+            task.abort();
+            let _ = task.await;
+            if step == 2 {
+                // Recorded done, then a newer result: the closure finished.
+                assert!(settle(&reviews, &works, Some(&runs)).await.is_empty());
+                assert_eq!(stage(&works, &identity).await, WorkStage::Done);
+                continue;
+            }
             assert_eq!(
-                close.state,
-                WorkCloseState::LeftOpen,
-                "run advanced: {advance_run}"
+                stage(&works, &identity).await,
+                WorkStage::Done,
+                "Done was written"
             );
+            let finished = settle(&reviews, &works, Some(&runs)).await;
+            assert_eq!(finished.len(), 1);
             assert_eq!(
-                close.reason.as_deref(),
-                Some(if advance_run {
-                    NEWER_RUN
-                } else {
-                    crate::review::NEWER_RESULT
-                })
+                finished[0].work_close.as_ref().unwrap().state,
+                WorkCloseState::LeftOpen
             );
             assert_eq!(
                 stage(&works, &identity).await,
                 WorkStage::Review,
-                "Done taken back"
+                "put back on restart"
+            );
+            assert!(
+                settle(&reviews, &works, Some(&runs)).await.is_empty(),
+                "finished once"
             );
         }
+    }
+
+    /// The outcome is left open but the Work was not put back yet (a crash
+    /// right after the outcome): the next settle puts it back.
+    #[tokio::test]
+    async fn a_left_open_outcome_is_put_back_after_a_crash() {
+        let (reviews, works, runs, identity, filed, resume, task) = paused_at(1).await;
+        reviews.create(filed).await.unwrap();
+        // Let the outcome be recorded, then stop before the put-back.
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let resume_two = Arc::new(tokio::sync::Notify::new());
+        let id = reviews.pending_work_closes().await.unwrap()[0]
+            .item
+            .id
+            .clone();
+        PAUSE
+            .lock()
+            .unwrap()
+            .push((id, 2, reached.clone(), resume_two));
+        resume.notify_one();
+        reached.notified().await;
+        task.abort();
+        let _ = task.await;
+        assert_eq!(
+            stage(&works, &identity).await,
+            WorkStage::Done,
+            "not put back yet"
+        );
+        let pending = reviews.pending_work_closes().await.unwrap();
+        assert_eq!(pending[0].phase, crate::review::ClosePhase::PuttingBack);
+        let _ = settle(&reviews, &works, Some(&runs)).await;
+        assert_eq!(stage(&works, &identity).await, WorkStage::Review);
+        assert!(reviews.pending_work_closes().await.unwrap().is_empty());
     }
 
     #[tokio::test]

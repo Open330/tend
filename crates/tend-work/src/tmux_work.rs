@@ -1904,8 +1904,11 @@ pub fn pane_incarnation(pane: &str) -> Result<String> {
 
 /// Every pane on every tmux server this user runs (each socket in the
 /// tmux socket directory, and the ambient one), with its current
-/// directory: a folder is free only if no server has a pane in it.
-pub fn panes_on_every_server() -> Vec<(String, PathBuf)> {
+/// directory: a folder is free only if no server has a pane in it. `Err`
+/// when a server that is up could not be listed: the inventory would be
+/// incomplete. A socket whose server is gone (nothing listening) has no
+/// panes and is skipped.
+pub fn panes_on_every_server() -> std::result::Result<Vec<(String, PathBuf)>, String> {
     let mut sockets: Vec<PathBuf> = Vec::new();
     let tmpdir =
         std::env::var_os("TMUX_TMPDIR").map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
@@ -1930,8 +1933,9 @@ pub fn panes_on_every_server() -> Vec<(String, PathBuf)> {
             }
         }
     };
-    if let Ok(output) = tmux_output_allow_no_server(&["list-panes", "-a", "-F", format]) {
-        read(output);
+    match tmux_output_allow_no_server(&["list-panes", "-a", "-F", format]) {
+        Ok(output) => read(output),
+        Err(error) => return Err(format!("the current tmux server: {error:#}")),
     }
     for socket in sockets {
         let output = std::process::Command::new("tmux")
@@ -1940,14 +1944,23 @@ pub fn panes_on_every_server() -> Vec<(String, PathBuf)> {
             .args(["list-panes", "-a", "-F", format])
             .env_remove("TMUX")
             .stdin(std::process::Stdio::null())
-            .output();
-        if let Some(output) = output.ok().filter(|output| output.status.success()) {
+            .output()
+            .map_err(|error| format!("{}: {error}", socket.display()))?;
+        if output.status.success() {
             read(String::from_utf8_lossy(&output.stdout).into_owned());
+            continue;
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let gone = stderr.contains("no server running")
+            || stderr.contains("error connecting to")
+            || stderr.contains("Connection refused");
+        if !gone {
+            return Err(format!("{}: {}", socket.display(), stderr.trim()));
         }
     }
     panes.sort();
     panes.dedup();
-    panes
+    Ok(panes)
 }
 
 /// Every pane on the server with its window and current directory.

@@ -126,6 +126,12 @@ pub struct CleanupPreview {
     /// Nothing to close or remove.
     pub nothing: bool,
     pub token: String,
+    /// What the token is fenced on ([`cleanup_fence`]).
+    #[serde(skip)]
+    fence: String,
+    /// The id of the receipt that marks the worktree ("" without one).
+    #[serde(skip)]
+    receipt: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -353,22 +359,35 @@ async fn pr_create_with(
             link_warning: None,
         });
     }
-    let (Some(path), Some(branch), Some(base), Some(push_url), Some(repo), Some(head)) = (
+    let (
+        Some(path),
+        Some(branch),
+        Some(base),
+        Some(remote),
+        Some(push_url),
+        Some(repo),
+        Some(head),
+    ) = (
         preview.path.as_deref(),
         preview.branch.as_deref(),
         preview.base.as_deref(),
+        preview.remote.as_deref(),
         preview.push_url.as_deref(),
         preview.repo.as_deref(),
         preview.head_commit.as_deref(),
-    ) else {
+    )
+    else {
         bail!("Create PR is not available");
     };
-    // The previewed commit to the previewed URL: neither a branch tip that
-    // moved since nor a remote edited since is pushed. Never forced.
+    // The previewed commit, through the remote whose one push URL the
+    // preview showed: Git resolves it exactly as `remote get-url --push`
+    // did (passing that URL back would rewrite it again through
+    // `insteadOf`). The token was checked against a fresh preview just now,
+    // so neither the remote nor the commit moved. Never forced.
     let refspec = format!("{head}:refs/heads/{branch}");
     if let Err(error) = git::git_env(
         path,
-        &["push", push_url, refspec.as_str()],
+        &["push", remote, refspec.as_str()],
         &[("GIT_TERMINAL_PROMPT", "0".as_ref())],
     ) {
         bail!(
@@ -451,38 +470,7 @@ async fn link_pr(
 /// The task record or the tmux layout cannot be read.
 #[allow(clippy::too_many_lines)] // the fence, the panes and the worktree: one plan, one token
 pub async fn cleanup_preview(client: &Client, identity: &WorkIdentity) -> Result<CleanupPreview> {
-    let show = client
-        .work_record_show_newest(identity, Some(1))
-        .await
-        .with_context(|| format!("read task {}", identity.key()))?;
-    let record = show
-        .record
-        .clone()
-        .with_context(|| format!("no task record for {}", identity.key()))?;
-    let accepted = show.reviews.last().filter(|item| {
-        item.disposition
-            .as_ref()
-            .is_some_and(|d| d.kind == tend::review::DispositionKind::Accepted)
-            && item
-                .work_close
-                .as_ref()
-                .is_some_and(|close| close.state == tend::review::WorkCloseState::Done)
-    });
-    let blocked = match accepted {
-        None => Some("Clean up is for a task whose newest result you accepted; this one has none, or a newer result."),
-        Some(_) if record.metadata.stage != tend::work::WorkStage::Done => {
-            Some("This task was reopened since its result was accepted, so Clean up leaves it alone.")
-        }
-        Some(_) => None,
-    };
-    let fence = [
-        accepted.map(|item| item.id.clone()).unwrap_or_default(),
-        show.run
-            .as_ref()
-            .map(|run| run.generation.to_string())
-            .unwrap_or_default(),
-        client.socket().display().to_string(),
-    ];
+    let (fence, blocked, record) = cleanup_fence(client, identity).await?;
     if let Some(reason) = blocked {
         return Ok(CleanupPreview {
             workspace_id: identity.workspace_id.clone(),
@@ -492,7 +480,9 @@ pub async fn cleanup_preview(client: &Client, identity: &WorkIdentity) -> Result
             keep_panes: Vec::new(),
             worktree: None,
             nothing: true,
-            token: token(&[&fence.join("|"), "blocked"]),
+            token: token(&[&fence, "blocked"]),
+            fence,
+            receipt: String::new(),
         });
     }
     let checkout = record.plan.as_ref().and_then(|plan| plan.checkout.clone());
@@ -529,13 +519,20 @@ pub async fn cleanup_preview(client: &Client, identity: &WorkIdentity) -> Result
     let (worktree, receipt) = checkout
         .as_ref()
         .filter(|checkout| checkout.mode == CheckoutMode::Worktree)
-        .map(|checkout| inspect_worktree(checkout, identity, &close, &everywhere))
+        .map(|checkout| {
+            inspect_worktree(
+                checkout,
+                identity,
+                &close,
+                everywhere.as_deref().map_err(String::as_str),
+            )
+        })
         .map_or((None, String::new()), |(tree, receipt)| {
             (Some(tree), receipt)
         });
     let nothing = close.is_empty() && worktree.as_ref().is_none_or(|tree| !tree.remove);
     let token = token(&[
-        &fence.join("|"),
+        &fence,
         &close
             .iter()
             .map(|pane| format!("{}={}", pane.pane, pane.incarnation))
@@ -554,7 +551,71 @@ pub async fn cleanup_preview(client: &Client, identity: &WorkIdentity) -> Result
         worktree,
         nothing,
         token,
+        fence,
+        receipt,
     })
+}
+
+/// What Clean up is fenced on: the task's newest result is the accepted
+/// one that closed it, of the task's current run, and the task is still
+/// done. Returns the fence (to bind a token to and check again before each
+/// destructive step), why Clean up is refused if it is, and the record.
+async fn cleanup_fence(
+    client: &Client,
+    identity: &WorkIdentity,
+) -> Result<(String, Option<&'static str>, WorkRecord)> {
+    let show = client
+        .work_record_show_newest(identity, Some(1))
+        .await
+        .with_context(|| format!("read task {}", identity.key()))?;
+    let record = show
+        .record
+        .clone()
+        .with_context(|| format!("no task record for {}", identity.key()))?;
+    let accepted = show.reviews.last().filter(|item| {
+        item.disposition
+            .as_ref()
+            .is_some_and(|d| d.kind == tend::review::DispositionKind::Accepted)
+            && item
+                .work_close
+                .as_ref()
+                .is_some_and(|close| close.state == tend::review::WorkCloseState::Done)
+    });
+    let generation = |item: &tend::review::ReviewItem| match &item.target {
+        tend::review::ReviewTarget::Work {
+            pipeline_generation,
+            ..
+        } => *pipeline_generation,
+        _ => None,
+    };
+    let run = show.run.as_ref().map(|run| run.generation);
+    let blocked = match accepted {
+        None => Some("Clean up is for a task whose newest result you accepted; this one has none, or a newer result."),
+        Some(_) if record.metadata.stage != tend::work::WorkStage::Done => {
+            Some("This task was reopened since its result was accepted, so Clean up leaves it alone.")
+        }
+        Some(item) if run.is_some() && generation(item) != run => {
+            Some("A newer run of this task started after the accepted result, so Clean up leaves it alone.")
+        }
+        Some(_) => None,
+    };
+    let fence = [
+        accepted.map(|item| item.id.clone()).unwrap_or_default(),
+        run.map(|run| run.to_string()).unwrap_or_default(),
+        client.socket().display().to_string(),
+    ]
+    .join("|");
+    Ok((fence, blocked, record))
+}
+
+/// Whether the fence still holds now, else why not.
+async fn fence_holds(client: &Client, identity: &WorkIdentity, fence: &str) -> Result<(), String> {
+    match cleanup_fence(client, identity).await {
+        Ok((now, None, _)) if now == fence => Ok(()),
+        Ok((_, Some(reason), _)) => Err(reason.to_owned()),
+        Ok(_) => Err("The task changed during Clean up; check again.".into()),
+        Err(error) => Err(format!("{error:#}")),
+    }
 }
 
 /// The worktree and the id of the receipt that marks it ("" without one).
@@ -562,7 +623,7 @@ fn inspect_worktree(
     checkout: &WorkCheckout,
     identity: &WorkIdentity,
     close: &[OwnedPane],
-    panes: &[(String, PathBuf)],
+    panes: Result<&[(String, PathBuf)], &str>,
 ) -> (CleanupWorktree, String) {
     let keep = |path: PathBuf, reason: &str| CleanupWorktree {
         path,
@@ -603,7 +664,7 @@ fn worktree_blocker(
     root: &Path,
     owned: bool,
     closing: &[String],
-    panes: &[(String, PathBuf)],
+    panes: Result<&[(String, PathBuf)], &str>,
 ) -> Option<String> {
     if !owned {
         return Some(
@@ -620,6 +681,15 @@ fn worktree_blocker(
         }
         Some(_) => {}
     }
+    // A server that could not be listed may have a pane in it.
+    let panes = match panes {
+        Ok(panes) => panes,
+        Err(why) => {
+            return Some(format!(
+                "Could not list every tmux server ({why}), so it stays."
+            ))
+        }
+    };
     let inside = panes.iter().find(|(pane, cwd)| {
         !closing.contains(pane)
             && tend::paths::canonicalize(cwd).is_ok_and(|cwd| cwd.starts_with(root))
@@ -645,6 +715,11 @@ pub async fn cleanup(client: &Client, identity: &WorkIdentity, token: &str) -> R
     }
     let mut done = CleanupDone::default();
     for owned in &preview.close {
+        // The fence holds through every destructive step.
+        if let Err(why) = fence_holds(client, identity, &preview.fence).await {
+            done.skipped.push((owned.pane.clone(), why));
+            continue;
+        }
         // Ownership and incarnation are checked again right before the pane
         // closes: the same server, the same process, still this task's.
         let same = crate::tmux_work::pane_incarnation(&owned.pane)
@@ -674,13 +749,23 @@ pub async fn cleanup(client: &Client, identity: &WorkIdentity, token: &str) -> R
         }
     }
     if let Some(tree) = preview.worktree.filter(|tree| tree.remove) {
-        // Dirtiness, the receipt and the panes in it, checked again now.
+        // The fence, dirtiness, the receipt (the same one) and the panes in
+        // it, checked again now.
         let panes = crate::tmux_work::panes_on_every_server();
-        let owned =
-            git::owned_worktree(&tree.path, &identity.workspace_id, &identity.work_id).is_some();
-        match worktree_blocker(&tree.path, owned, &[], &panes) {
+        let owned = git::owned_worktree(&tree.path, &identity.workspace_id, &identity.work_id)
+            .is_some_and(|receipt| receipt.id == preview.receipt);
+        let blocker = match fence_holds(client, identity, &preview.fence).await {
+            Err(why) => Some(why),
+            Ok(()) => worktree_blocker(
+                &tree.path,
+                owned,
+                &[],
+                panes.as_deref().map_err(String::as_str),
+            ),
+        };
+        match blocker {
             Some(reason) => done.worktree_kept = Some(reason),
-            None => match remove_worktree(&tree.path, identity) {
+            None => match remove_worktree(&tree.path, identity, &preview.receipt) {
                 Ok(()) => done.removed_worktree = Some(tree.path),
                 Err(error) => done.worktree_kept = Some(format!("{error:#}")),
             },
@@ -689,9 +774,10 @@ pub async fn cleanup(client: &Client, identity: &WorkIdentity, token: &str) -> R
     Ok(done)
 }
 
-fn remove_worktree(root: &Path, identity: &WorkIdentity) -> Result<()> {
+fn remove_worktree(root: &Path, identity: &WorkIdentity, expected: &str) -> Result<()> {
     let receipt = git::owned_worktree(root, &identity.workspace_id, &identity.work_id)
-        .context("the worktree's receipt is gone")?;
+        .filter(|receipt| receipt.id == expected)
+        .context("the worktree's receipt is gone or another one marks it now")?;
     let text = root.to_string_lossy();
     // Never `--force`: git refuses a tree with changes on its own too.
     git::git(&receipt.repo, ["worktree", "remove", text.as_ref()])
@@ -1114,12 +1200,12 @@ mod tests {
         let panes = vec![(agent.clone(), tree.clone())];
         // Clean, tend's, only its own agent in it: removed.
         assert_eq!(
-            worktree_blocker(&tree, true, std::slice::from_ref(&agent), &panes),
+            worktree_blocker(&tree, true, std::slice::from_ref(&agent), Ok(&panes)),
             None
         );
         // Not tend's.
         assert!(
-            worktree_blocker(&tree, false, std::slice::from_ref(&agent), &panes)
+            worktree_blocker(&tree, false, std::slice::from_ref(&agent), Ok(&panes))
                 .unwrap()
                 .contains("no receipt")
         );
@@ -1127,14 +1213,23 @@ mod tests {
         // On another server, the same id or not.
         let theirs = vec![("/tmp/tmux-1/other:%9".to_owned(), tree.join("."))];
         assert!(
-            worktree_blocker(&tree, true, std::slice::from_ref(&agent), &theirs)
+            worktree_blocker(&tree, true, std::slice::from_ref(&agent), Ok(&theirs))
                 .unwrap()
                 .contains("%9")
         );
+        // A tmux server that could not be listed: it stays.
+        assert!(worktree_blocker(
+            &tree,
+            true,
+            std::slice::from_ref(&agent),
+            Err("permission denied")
+        )
+        .unwrap()
+        .contains("every tmux server"));
         // An untracked file makes it dirty.
         std::fs::write(tree.join("notes.txt"), "keep me").unwrap();
         assert!(
-            worktree_blocker(&tree, true, std::slice::from_ref(&agent), &panes)
+            worktree_blocker(&tree, true, std::slice::from_ref(&agent), Ok(&panes))
                 .unwrap()
                 .contains("not committed")
         );
@@ -1329,6 +1424,67 @@ mod tests {
                 .matches("pr create")
                 .count(),
             1
+        );
+        // A rewrite rule on the shown URL: the push still lands where the
+        // preview said, not rewritten a second time.
+        let decoy = dir.path().join("decoy.git");
+        run(
+            dir.path(),
+            &["init", "-q", "--bare", decoy.to_str().unwrap()],
+        );
+        let alias = "alias:";
+        run(
+            &repo,
+            &[
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                &format!("{alias}app"),
+            ],
+        );
+        run(
+            &repo,
+            &[
+                "config",
+                &format!("url.{}.insteadOf", remote_dir.display()),
+                &format!("{alias}app"),
+            ],
+        );
+        run(
+            &repo,
+            &[
+                "config",
+                &format!("url.{}.insteadOf", decoy.display()),
+                &remote_dir.display().to_string(),
+            ],
+        );
+        std::fs::remove_file(&made).unwrap();
+        commit("after the rewrite");
+        let rewritten = pr_preview_with(&client, &identity, &tools).await.unwrap();
+        assert!(rewritten.enabled, "{:?}", rewritten.reason);
+        assert_eq!(
+            rewritten.remote_url.as_deref(),
+            Some(remote_dir.to_str().unwrap())
+        );
+        pr_create_with(&client, &identity, &rewritten.token, &tools)
+            .await
+            .unwrap();
+        assert_eq!(
+            Some(run(&remote_dir, &["rev-parse", "refs/heads/task/fix"])),
+            rewritten.head_commit,
+            "pushed where the preview said"
+        );
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&decoy)
+                .args(["rev-parse", "--verify", "--quiet", "refs/heads/task/fix"])
+                .output()
+                .unwrap()
+                .stdout
+                .is_empty(),
+            "never rewritten twice"
         );
         // Two push URLs: no single destination to name.
         run(
