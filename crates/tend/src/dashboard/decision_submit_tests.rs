@@ -537,16 +537,25 @@ async fn over_fleet_a_checking_host_records_the_key_and_refuses_a_stale_answer()
 }
 
 #[tokio::test]
-async fn over_fleet_an_older_host_is_answered_as_before_and_says_so() {
+async fn over_fleet_an_older_host_refuses_a_keyed_answer_and_takes_an_unkeyed_one() {
     let (state, remote, question, sent) = fleet_fixture(false).await;
     let uri = format!("/api/decisions/requests/{question}");
-    let body = json!({ "answer": "eu-west", "host": "mini", "submission": K1, "generation": 0 });
-    let (status, answer) = post(&state, &uri, &body).await;
+    let keyed = json!({ "answer": "eu-west", "host": "mini", "submission": K1, "generation": 0 });
+    let (status, refused) = post(&state, &uri, &keyed).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert!(refused["error"]
+        .as_str()
+        .unwrap()
+        .contains("upgrade tend on mini"));
+    assert!(
+        refused.get("receipt").is_none(),
+        "not a receipt: nothing was decided"
+    );
+    assert_eq!(replies(&remote, &question).await, 0);
+    assert!(sent.lock().unwrap().is_empty(), "nothing was sent");
+    let plain = json!({ "answer": "eu-west", "host": "mini" });
+    let (status, answer) = post(&state, &uri, &plain).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
-    assert_eq!(answer["receipt"]["state"], "recorded");
-    assert_eq!(answer["receipt"]["checked"], false);
-    let (status, _) = post(&state, &uri, &body).await;
-    assert_eq!(status, StatusCode::OK, "the older host's identical replay");
     assert_eq!(replies(&remote, &question).await, 1);
     assert_eq!(*sent.lock().unwrap(), vec!["collaboration_reply"]);
 }

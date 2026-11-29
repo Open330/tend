@@ -1530,7 +1530,10 @@ extension AppModel {
                 return .done(String(localized: "Returned."))
             case (PushCategory.answer, .question(let entry)):
                 guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .refused(.changed) }
-                let generation = keyed ? entry.generation : nil
+                // The generation the notification showed: the question as
+                // asked. One the host cannot say is decided at Home.
+                if keyed, entry.generation != 0 { return .refused(.changed) }
+                let generation: UInt64? = keyed ? 0 : nil
                 try await twice { _ = try await client.answer(requestID: entry.requestID, answer: text, declined: false, host: host, via: "notification", submission: submission, generation: generation) }
                 return .done(String(localized: "Answered."))
             default:

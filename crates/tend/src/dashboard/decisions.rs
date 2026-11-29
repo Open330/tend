@@ -741,6 +741,13 @@ async fn review_local(
     }
 }
 
+/// Why a keyed decision is not sent to a host too old to check it.
+fn too_old_for_keys(alias: &str) -> String {
+    format!(
+        "{alias} cannot check this decision's submission; upgrade tend on {alias}, or decide it on {alias}'s own dashboard"
+    )
+}
+
 /// Whether a Fleet host checks a decision's key and generation in its own
 /// store (`fleet_decision_submission_v1`).
 fn checks_submissions(host: &crate::fleet::FleetHostSnapshot) -> bool {
@@ -754,8 +761,8 @@ fn checks_submissions(host: &crate::fleet::FleetHostSnapshot) -> bool {
 /// checked and the note composed by that host's relay against its own copy
 /// of the item, with the same final, exact semantics as here. A keyed
 /// decision is checked there too when the host can
-/// (`fleet_decision_submission_v1`); an older host decides it as before,
-/// unproven.
+/// (`fleet_decision_submission_v1`); an older host takes only an unkeyed
+/// decision, as before.
 #[allow(clippy::too_many_lines)] // each refusal names its own reason
 async fn review_remote(
     state: &AppState,
@@ -786,6 +793,9 @@ async fn review_remote(
         );
     }
     let checked = checks_submissions(host);
+    if mine.is_some() && !checked {
+        return review_failure(StatusCode::CONFLICT, too_old_for_keys(alias));
+    }
     let operation = FleetOperation::ReviewDispose {
         dispose: FleetReviewDispose {
             id: id.to_owned(),
@@ -794,7 +804,7 @@ async fn review_remote(
             option: decision.option.clone(),
             note: decision.note.clone(),
             generation: decision.generation.filter(|_| checked),
-            submission: mine.filter(|_| checked).cloned(),
+            submission: mine.cloned(),
         },
     };
     let outcome = match fleet
@@ -837,11 +847,7 @@ async fn review_remote(
                     format!("{alias} reported review {id} without this decision"),
                 )
             } else {
-                let receipt = if mine.is_some() && !checked {
-                    decision_submit::recorded_unchecked(mine)
-                } else {
-                    decision_submit::recorded(mine)
-                };
+                let receipt = decision_submit::recorded(mine);
                 (
                     StatusCode::OK,
                     if replay {
@@ -1186,7 +1192,8 @@ async fn answer_local(
 /// would be sent as that agent). A keyed answer is checked and recorded by
 /// the host's own store when it can (`fleet_decision_submission_v1`); an
 /// older host is answered as before, its generation checked against the
-/// read-back just before, unproven.
+/// read-back just before, and only without a key: a keyed answer is
+/// refused there.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn answer_remote(
     state: &AppState,
@@ -1305,11 +1312,12 @@ async fn answer_remote(
             Err(error) => failure(StatusCode::BAD_GATEWAY, format!("{alias}: {error}")),
         };
     }
-    let receipt = if mine.is_some() {
-        decision_submit::recorded_unchecked(mine)
-    } else {
-        decision_submit::recorded(None)
-    };
+    // A keyed answer is never written where it cannot be checked: the
+    // person would read Recorded for what may be someone else's answer.
+    if mine.is_some() {
+        return failure(StatusCode::CONFLICT, too_old_for_keys(alias));
+    }
+    let receipt = decision_submit::recorded(None);
     if stored.status.is_terminal() {
         let same = stored
             .reply

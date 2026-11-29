@@ -17,6 +17,11 @@ pub const HUMAN_DECISION_CAPABILITY: &str = "collaboration_human_decision_v1";
 
 /// Upper bound on [`Decision::options`].
 pub const MAX_OPTIONS: usize = 8;
+/// Daemon capability: an operator answer and a review disposition take a
+/// [`Submission`] and the item's generation over IPC and check both in the
+/// store's own transaction. A Fleet relay advertises
+/// `fleet_decision_submission_v1` only over a daemon with this.
+pub const SUBMISSION_CAPABILITY: &str = "decision_submission_v1";
 
 /// `decision_submission_v1`: the client key a person's decision was sent
 /// under, and who sent it, recorded with the decision itself (a question's

@@ -486,8 +486,11 @@ generation differs; nothing recorded). With no receipt for its key (no
 answer, a 5xx, an empty 2xx) the client keeps the draft and the key and
 offers to send again. The same key and sender with another decision is a
 422. Over Fleet the host checks the key itself when its relay advertises
-`fleet_decision_submission_v1`; an older host is answered as before and
-its receipt says `"checked": false`. A paired device sees
+`fleet_decision_submission_v1` (only over a daemon with
+`decision_submission_v1`); a keyed decision for an older host is refused
+(409, nothing sent), and an unkeyed one is decided as before. A
+notification's Answer button decides only a question nobody added to
+since it was asked; otherwise it opens the app. A paired device sees
 `decision_submission` in `GET /api/device`'s `features`.
 The review disposition records
 `web:<email>` (or `web:token`) as its actor, and every web decision is

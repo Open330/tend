@@ -103,7 +103,7 @@ pub(crate) async fn run(client: Client) -> Result<()> {
                         !matches!(**c, "collaboration_dispatch_v1" | "orchestration_v1")
                             || daemon.capabilities.iter().any(|d| d == *c)
                     })
-                    .filter(|c| relays_unanswerable(c, &daemon.capabilities))
+                    .filter(|c| relays_over_daemon(c, &daemon.capabilities))
                     .map(|capability| (*capability).to_string())
                     .collect(),
                 daemon_generation: daemon.generation,
@@ -1164,11 +1164,19 @@ pub(crate) fn remote_attach(token: &str, fit: bool) -> Result<()> {
 /// offers them: both need `decision_via_fleet_v1` (it records the person
 /// and the controller), Keep `subject_check_v1`, Close all
 /// `close_unanswerable_v1` (on only while `[review] close_unanswerable`
-/// is). Every other capability passes.
-fn relays_unanswerable(capability: &str, daemon: &[String]) -> bool {
+/// is). Keyed decisions (`fleet_decision_submission_v1`) need the
+/// daemon's `decision_submission_v1`. Every other capability passes.
+fn relays_over_daemon(capability: &str, daemon: &[String]) -> bool {
     use tend::collaboration::subject_check::{
         CLOSE_UNANSWERABLE_CAPABILITY, DECISION_VIA_FLEET_CAPABILITY, SUBJECT_CHECK_CAPABILITY,
     };
+    // A keyed decision is checked by the daemon's store: an older daemon
+    // takes the same requests and ignores the key and generation.
+    if capability == tend::fleet::FLEET_DECISION_SUBMISSION_CAPABILITY {
+        return daemon
+            .iter()
+            .any(|d| d == tend::decision::SUBMISSION_CAPABILITY);
+    }
     let needs = match capability {
         tend::fleet::FLEET_DECISION_UNANSWERABLE_CAPABILITY => SUBJECT_CHECK_CAPABILITY,
         tend::fleet::FLEET_CLOSE_UNANSWERABLE_CAPABILITY => CLOSE_UNANSWERABLE_CAPABILITY,
@@ -1353,11 +1361,11 @@ mod tests {
         // Folding and Close all, but from before Fleet provenance: an
         // updated relay over it offers neither.
         let before_fleet = daemon(&[SUBJECT_CHECK_CAPABILITY, CLOSE_UNANSWERABLE_CAPABILITY]);
-        assert!(!super::relays_unanswerable(
+        assert!(!super::relays_over_daemon(
             FLEET_DECISION_UNANSWERABLE_CAPABILITY,
             &before_fleet
         ));
-        assert!(!super::relays_unanswerable(
+        assert!(!super::relays_over_daemon(
             FLEET_CLOSE_UNANSWERABLE_CAPABILITY,
             &before_fleet
         ));
@@ -1367,31 +1375,39 @@ mod tests {
             CLOSE_UNANSWERABLE_CAPABILITY,
             DECISION_VIA_FLEET_CAPABILITY,
         ]);
-        assert!(!super::relays_unanswerable(
+        assert!(!super::relays_over_daemon(
             FLEET_DECISION_UNANSWERABLE_CAPABILITY,
             &older
         ));
-        assert!(!super::relays_unanswerable(
+        assert!(!super::relays_over_daemon(
             FLEET_CLOSE_UNANSWERABLE_CAPABILITY,
             &older
         ));
-        assert!(super::relays_unanswerable(
+        assert!(super::relays_over_daemon(
             FLEET_DECISION_UNANSWERABLE_CAPABILITY,
             &keep_only
         ));
-        assert!(!super::relays_unanswerable(
+        assert!(!super::relays_over_daemon(
             FLEET_CLOSE_UNANSWERABLE_CAPABILITY,
             &keep_only
         ));
-        assert!(super::relays_unanswerable(
+        assert!(super::relays_over_daemon(
             FLEET_DECISION_UNANSWERABLE_CAPABILITY,
             &both
         ));
-        assert!(super::relays_unanswerable(
+        assert!(super::relays_over_daemon(
             FLEET_CLOSE_UNANSWERABLE_CAPABILITY,
             &both
         ));
-        assert!(super::relays_unanswerable("snapshot_watch", &older));
+        assert!(super::relays_over_daemon("snapshot_watch", &older));
+        // A new relay over an older daemon does not offer keyed decisions.
+        let submission = tend::fleet::FLEET_DECISION_SUBMISSION_CAPABILITY;
+        assert!(!super::relays_over_daemon(submission, &older));
+        assert!(!super::relays_over_daemon(submission, &both));
+        assert!(super::relays_over_daemon(
+            submission,
+            &daemon(&[tend::decision::SUBMISSION_CAPABILITY])
+        ));
     }
 
     /// A relay whose hello still offers Close all, over a host that turned

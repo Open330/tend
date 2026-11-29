@@ -39,8 +39,9 @@
 //!
 //! Without a receipt (no answer, a 5xx) the outcome is unknown: the client
 //! keeps the draft and the key and sends it again. The same key and sender
-//! with another decision is a 422. A Fleet host too old to check a key is
-//! answered as before, and its receipt says `"checked": false`.
+//! with another decision is a 422. A keyed decision for a Fleet host too
+//! old to check it is refused (409, nothing sent): decide it there, or
+//! upgrade it. An unkeyed one is decided as before.
 use axum::{
     http::StatusCode,
     response::{IntoResponse, Json, Response},
@@ -116,11 +117,6 @@ pub(super) fn refuse(status: StatusCode, message: impl Into<String>) -> Response
 
 pub(super) fn recorded(submission: Option<&Submission>) -> Value {
     json!({ "state": "recorded", "submission": submission.map(|s| &s.key) })
-}
-
-/// Recorded by a Fleet host too old to check the key: as before, unproven.
-pub(super) fn recorded_unchecked(submission: Option<&Submission>) -> Value {
-    json!({ "state": "recorded", "submission": submission.map(|s| &s.key), "checked": false })
 }
 
 pub(super) fn changed(generation: u64) -> Value {
