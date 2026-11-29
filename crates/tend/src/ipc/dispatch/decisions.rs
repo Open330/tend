@@ -89,6 +89,7 @@ fn decision_audit(body: &RequestBody) -> Option<CollaborationAuditContext> {
     }
 }
 
+#[allow(clippy::too_many_lines)] // one arm per decision request; each delegates
 pub(super) async fn handle(
     ctx: &ServerCtx,
     conn: &mut Conn,

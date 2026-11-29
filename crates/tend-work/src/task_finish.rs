@@ -1007,10 +1007,10 @@ mod tests {
             );
             String::from_utf8_lossy(&out.stdout).trim().to_owned()
         };
-        let bare = dir.path().join("remote.git");
+        let remote_dir = dir.path().join("remote.git");
         run(
             dir.path(),
-            &["init", "-q", "--bare", bare.to_str().unwrap()],
+            &["init", "-q", "--bare", remote_dir.to_str().unwrap()],
         );
         let repo = dir.path().join("app");
         std::fs::create_dir(&repo).unwrap();
@@ -1044,7 +1044,7 @@ mod tests {
                 "set-url",
                 "--push",
                 "origin",
-                bare.to_str().unwrap(),
+                remote_dir.to_str().unwrap(),
             ],
         );
         run(&repo, &["checkout", "-q", "-b", "task/fix"]);
@@ -1090,7 +1090,7 @@ mod tests {
         works
             .lock()
             .await
-            .edit(
+            .edit_as(
                 identity.clone(),
                 tend::work::WorkEdit {
                     title: Some("Fix the login".into()),
@@ -1106,6 +1106,7 @@ mod tests {
                     }),
                     ..tend::work::WorkEdit::default()
                 },
+                Some(&tend::work_verify::Declarer::Operator),
             )
             .await
             .unwrap();
@@ -1114,7 +1115,7 @@ mod tests {
         assert!(preview.enabled, "{:?}", preview.reason);
         assert_eq!(
             preview.remote_url.as_deref(),
-            Some(bare.to_str().unwrap()),
+            Some(remote_dir.to_str().unwrap()),
             "the push URL is shown"
         );
         assert_eq!(preview.repo.as_deref(), Some("me/app"));
@@ -1131,7 +1132,7 @@ mod tests {
         assert_eq!(created.url, "https://github.com/me/app/pull/7");
         assert!(created.link_warning.is_none(), "{:?}", created.link_warning);
         // Pushed to the push URL, the branch as it was previewed.
-        let pushed = run(&bare, &["rev-parse", "refs/heads/task/fix"]);
+        let pushed = run(&remote_dir, &["rev-parse", "refs/heads/task/fix"]);
         assert_eq!(Some(pushed), preview.head_commit);
         let asked = std::fs::read_to_string(&log).unwrap();
         assert!(
