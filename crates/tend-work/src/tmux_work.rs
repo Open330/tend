@@ -1851,6 +1851,53 @@ pub fn session_name_for_pane(pane: &str) -> Result<String> {
     Ok(session.to_string())
 }
 
+/// Whether `pane` is, right now, an agent pane tend launched for this Work:
+/// the managed mark and the Work binding tend sets when it starts one. A
+/// pane a person opened, or one bound to another Work, is not.
+pub fn owned_agent_pane(pane: &str, workspace: &str, work: &str) -> Result<bool> {
+    validate_pane_id(pane)?;
+    let output = tmux_output(&[
+        "display-message",
+        "-p",
+        "-t",
+        pane,
+        "#{pane_id}\t#{@tend_managed_agent}\t#{@tend_agent}\t#{@tend_agent_workspace_id}\t#{@tend_agent_work_id}",
+    ])?;
+    let fields: Vec<&str> = output.trim_end_matches('\n').split('\t').collect();
+    Ok(fields.len() == 5
+        && fields[0] == pane
+        && fields[1] == "1"
+        && !fields[2].trim().is_empty()
+        && fields[3].eq_ignore_ascii_case(workspace)
+        && fields[4].eq_ignore_ascii_case(work))
+}
+
+/// Every pane on the server with its window and current directory.
+pub fn all_pane_paths() -> Result<Vec<(String, String, PathBuf)>> {
+    Ok(tmux_output_allow_no_server(&[
+        "list-panes",
+        "-a",
+        "-F",
+        "#{pane_id}\t#{window_id}\t#{pane_current_path}",
+    ])?
+    .lines()
+    .filter_map(|line| {
+        let mut fields = line.splitn(3, '\t');
+        Some((
+            fields.next()?.to_owned(),
+            fields.next()?.to_owned(),
+            PathBuf::from(fields.next()?),
+        ))
+    })
+    .collect())
+}
+
+/// Close one pane. Errors when tmux refuses.
+pub fn kill_pane(pane: &str) -> Result<()> {
+    validate_pane_id(pane)?;
+    tmux_status(&["kill-pane", "-t", pane])
+}
+
 pub fn cleanup_pane(pane: &str) {
     if validate_pane_id(pane).is_ok() {
         let _ = tmux_status(&["kill-pane", "-t", pane]);

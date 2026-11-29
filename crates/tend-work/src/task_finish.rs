@@ -1,0 +1,969 @@
+//! What a person does with a task after accepting its result (C2-C): open a
+//! pull request from the task's own branch, and clean up what tend made for
+//! it. Both are explicit: a preview first (`--dry-run`), then the action
+//! with the preview's `token`, re-checked when it runs, so nothing happens
+//! that the person did not see.
+//!
+//! - **Create PR** pushes the task's branch to the previewed remote and runs
+//!   `gh pr create`. Only a task with a branch of its own: a worktree task,
+//!   or a checkout task whose branch is not the branch it started from. In
+//!   "Use this checkout" mode that branch can be the person's main.
+//! - **Clean up** closes the agent panes tend launched for the task (the
+//!   managed mark and the task binding, checked again per pane right before
+//!   it closes) and removes the task's own worktree with `git worktree
+//!   remove`, never forced: only a tree tend's receipt still marks, with no
+//!   changes (tracked or untracked) and no other pane in it. Panes a person
+//!   opened are never touched; the branch and its commits stay.
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use serde::Serialize;
+use tend::ipc::Client;
+use tend::work::{CheckoutMode, WorkCheckout, WorkIdentity, WorkRecord};
+
+use crate::task_checkout as git;
+
+/// What Create PR would do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PrPreview {
+    pub workspace_id: String,
+    pub work_id: String,
+    /// Whether Create PR can run; otherwise `reason` says why not.
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+    /// The task's branch: what is pushed, the PR's head.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// The PR's base.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_url: Option<String>,
+    /// `[HOST/]OWNER/REPO`, as `gh --repo` takes it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head_commit: Option<String>,
+    /// Commits on `branch` since the task started.
+    pub commits: u32,
+    /// Changes not committed yet: they are not in the PR.
+    pub uncommitted: bool,
+    /// An open PR from `branch` already: Create PR returns it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub existing_url: Option<String>,
+    pub title: String,
+    /// Pass back with the action; a different plan is refused.
+    pub token: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PrCreated {
+    pub url: String,
+    /// False when the PR already existed and nothing was pushed.
+    pub created: bool,
+    /// Set when the PR could not be linked on the task.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_warning: Option<String>,
+}
+
+/// One agent pane tend launched for the task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OwnedPane {
+    pub pane: String,
+    pub agent: String,
+}
+
+/// The task's worktree and whether Clean up removes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CleanupWorktree {
+    pub path: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub remove: bool,
+    /// Why it stays (`remove` false).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// What Clean up would do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CleanupPreview {
+    pub workspace_id: String,
+    pub work_id: String,
+    /// Agent panes tend launched for the task: closed.
+    pub close: Vec<OwnedPane>,
+    /// Other panes in the task's window (opened by a person): kept.
+    pub keep_panes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<CleanupWorktree>,
+    /// Nothing to close or remove.
+    pub nothing: bool,
+    pub token: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct CleanupDone {
+    pub closed: Vec<String>,
+    /// Panes not closed, with why (gone, or no longer the task's own).
+    pub skipped: Vec<(String, String)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub removed_worktree: Option<PathBuf>,
+    /// Why the worktree stayed, when it was to be removed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree_kept: Option<String>,
+}
+
+async fn record(client: &Client, identity: &WorkIdentity) -> Result<WorkRecord> {
+    client
+        .work_record_show(identity)
+        .await
+        .with_context(|| format!("read task {}", identity.key()))?
+        .record
+        .with_context(|| format!("no task record for {}", identity.key()))
+}
+
+/// What Create PR would do for this task.
+///
+/// # Errors
+/// The task record cannot be read.
+pub async fn pr_preview(client: &Client, identity: &WorkIdentity) -> Result<PrPreview> {
+    let record = record(client, identity).await?;
+    let checkout = record.plan.as_ref().and_then(|plan| plan.checkout.clone());
+    let title = pr_title(&record);
+    let mut preview = PrPreview {
+        workspace_id: identity.workspace_id.clone(),
+        work_id: identity.work_id.clone(),
+        enabled: false,
+        reason: None,
+        path: None,
+        branch: None,
+        base: None,
+        remote: None,
+        remote_url: None,
+        repo: None,
+        head_commit: None,
+        commits: 0,
+        uncommitted: false,
+        existing_url: None,
+        title,
+        token: String::new(),
+    };
+    let checkout = checkout.as_ref();
+    let tools = Tools::real();
+    let result = checkout
+        .ok_or_else(|| "This task has no checkout record; Create PR works on tasks started with Start a task or `tend new`.".to_owned())
+        .and_then(|checkout| inspect_pr(checkout, &tools, &mut preview));
+    match result {
+        Ok(()) => preview.enabled = true,
+        Err(reason) => preview.reason = Some(reason),
+    }
+    preview.token = token(&[
+        &preview.enabled.to_string(),
+        &opt_path(preview.path.as_deref()),
+        preview.branch.as_deref().unwrap_or(""),
+        preview.base.as_deref().unwrap_or(""),
+        preview.remote.as_deref().unwrap_or(""),
+        preview.remote_url.as_deref().unwrap_or(""),
+        preview.head_commit.as_deref().unwrap_or(""),
+        preview.existing_url.as_deref().unwrap_or(""),
+    ]);
+    Ok(preview)
+}
+
+/// The commands Create PR runs, so tests can stand in for `gh`.
+struct Tools {
+    gh: &'static str,
+}
+
+impl Tools {
+    fn real() -> Self {
+        Self { gh: "gh" }
+    }
+}
+
+fn inspect_pr(
+    checkout: &WorkCheckout,
+    tools: &Tools,
+    preview: &mut PrPreview,
+) -> Result<(), String> {
+    let path = PathBuf::from(&checkout.path);
+    if !path.is_dir() {
+        return Err("This task's folder no longer exists.".into());
+    }
+    preview.path = Some(path.clone());
+    let branch = checkout.branch.clone().ok_or_else(|| {
+        "The task started on a detached checkout, so it has no branch to open a PR from.".to_owned()
+    })?;
+    preview.branch = Some(branch.clone());
+    let base = checkout
+        .base
+        .clone()
+        .filter(|base| *base != branch || checkout.mode == CheckoutMode::Worktree);
+    let Some(base) = base else {
+        return Err(format!(
+            "This task ran on {branch} itself, so it has no branch of its own. Create PR needs a task started in a separate worktree, or on a branch other than the one it started from."
+        ));
+    };
+    if checkout.base_commit.as_deref() == Some(base.as_str()) || looks_like_commit(&base) {
+        return Err(format!(
+            "The task started from commit {}, not a branch, so there is no base to open a PR against.",
+            short(&base)
+        ));
+    }
+    preview.base = Some(base.clone());
+    let now = git_line(&path, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
+    if now.as_deref() != Some(branch.as_str()) {
+        return Err(match now {
+            Some(other) => format!("The checkout is on {other} now, not {branch}."),
+            None => format!("The checkout is detached now, not on {branch}."),
+        });
+    }
+    let head = git_line(&path, &["rev-parse", "HEAD"])
+        .ok_or_else(|| "The task's branch has no commit.".to_owned())?;
+    preview.head_commit = Some(head);
+    let since = checkout.base_commit.clone().unwrap_or_else(|| base.clone());
+    preview.commits = git_line(&path, &["rev-list", "--count", &format!("{since}..HEAD")])
+        .and_then(|count| count.parse().ok())
+        .unwrap_or(0);
+    preview.uncommitted = git_line(
+        &path,
+        &["status", "--porcelain", "--untracked-files=normal"],
+    )
+    .is_some_and(|status| !status.is_empty());
+    let remote = pick_remote(&path, &branch, &base)
+        .ok_or_else(|| "This repository has no Git remote to push to.".to_owned())?;
+    preview.remote = Some(remote.clone());
+    let url = git_line(&path, &["remote", "get-url", &remote])
+        .ok_or_else(|| format!("Could not read the URL of remote {remote}."))?;
+    preview.remote_url = Some(url.clone());
+    let repo = repo_slug(&url)
+        .ok_or_else(|| format!("Create PR needs a GitHub remote; {remote} is {url}."))?;
+    preview.repo = Some(repo.clone());
+    if preview.commits == 0 {
+        return Err(format!(
+            "There are no commits on {branch} since the task started. Commit the changes first."
+        ));
+    }
+    if !command_ok(tools.gh, &["--version"], &path) {
+        return Err(
+            "Create PR needs the GitHub CLI: install gh and sign in with `gh auth login`.".into(),
+        );
+    }
+    preview.existing_url = gh_line(
+        tools.gh,
+        &path,
+        &[
+            "pr", "list", "--repo", &repo, "--head", &branch, "--state", "open", "--json", "url",
+            "--jq", ".[0].url",
+        ],
+    )
+    .filter(|url| url.starts_with("https://"));
+    Ok(())
+}
+
+/// Push the task's branch and open the PR the preview described.
+///
+/// # Errors
+/// The plan changed since `token` was previewed, Create PR is not available
+/// (the reason), or the push or `gh` failed.
+pub async fn pr_create(client: &Client, identity: &WorkIdentity, token: &str) -> Result<PrCreated> {
+    let preview = pr_preview(client, identity).await?;
+    if !preview.enabled {
+        bail!(
+            "{}",
+            preview
+                .reason
+                .unwrap_or_else(|| "Create PR is not available".into())
+        );
+    }
+    if preview.token != token {
+        bail!("The task changed since you looked; check again.");
+    }
+    if let Some(url) = preview.existing_url {
+        return Ok(PrCreated {
+            url,
+            created: false,
+            link_warning: None,
+        });
+    }
+    let (Some(path), Some(branch), Some(base), Some(remote), Some(repo)) = (
+        preview.path.as_deref(),
+        preview.branch.as_deref(),
+        preview.base.as_deref(),
+        preview.remote.as_deref(),
+        preview.repo.as_deref(),
+    ) else {
+        bail!("Create PR is not available");
+    };
+    let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+    git::git_env(
+        path,
+        &["push", "--set-upstream", remote, refspec.as_str()],
+        &[("GIT_TERMINAL_PROMPT", "0".as_ref())],
+    )
+    .with_context(|| format!("push {branch} to {remote}"))?;
+    let record = record(client, identity).await?;
+    let body = pr_body(&record, identity);
+    let output = run(
+        Tools::real().gh,
+        &[
+            "pr",
+            "create",
+            "--repo",
+            repo,
+            "--head",
+            branch,
+            "--base",
+            base,
+            "--title",
+            &preview.title,
+            "--body",
+            &body,
+        ],
+        path,
+    )
+    .context("gh pr create")?;
+    let url = output
+        .lines()
+        .map(str::trim)
+        .rfind(|line| line.starts_with("https://"))
+        .map(str::to_owned)
+        .with_context(|| format!("gh pr create printed no PR URL: {}", output.trim()))?;
+    let link_warning = link_pr(client, identity, repo, &url, &preview.title)
+        .await
+        .err()
+        .map(|error| format!("{error:#}"));
+    Ok(PrCreated {
+        url,
+        created: true,
+        link_warning,
+    })
+}
+
+/// Record the PR on the task, like `tend work link` would.
+async fn link_pr(
+    client: &Client,
+    identity: &WorkIdentity,
+    repo: &str,
+    url: &str,
+    title: &str,
+) -> Result<()> {
+    let number = url.rsplit('/').next().unwrap_or_default();
+    let scope = repo.rsplitn(3, '/').take(2).collect::<Vec<_>>();
+    let item = tend::work::ExternalItemRef {
+        source: "github".into(),
+        scope: (scope.len() == 2).then(|| format!("{}/{}", scope[1], scope[0])),
+        stable_id: None,
+        display_key: format!("#{number}"),
+        title: Some(title.to_owned()),
+        url: Some(url.to_owned()),
+        status: Some("open".into()),
+        item_type: Some("pull_request".into()),
+        synced_at: time::OffsetDateTime::now_utc(),
+        fetched_at: None,
+    };
+    client
+        .work_external_upsert(identity, &item)
+        .await
+        .context("link the PR on the task")?;
+    Ok(())
+}
+
+/// What Clean up would do for this task.
+///
+/// # Errors
+/// The task record or the tmux layout cannot be read.
+pub async fn cleanup_preview(client: &Client, identity: &WorkIdentity) -> Result<CleanupPreview> {
+    let record = record(client, identity).await?;
+    let checkout = record.plan.as_ref().and_then(|plan| plan.checkout.clone());
+    let live = crate::tmux_work::find_work_in(&identity.work_id, Some(&identity.workspace_id))?;
+    let panes = crate::tmux_work::all_pane_paths()?;
+    let close: Vec<OwnedPane> = live
+        .as_ref()
+        .map(|work| {
+            work.agents
+                .iter()
+                .map(|agent| OwnedPane {
+                    pane: agent.pane.clone(),
+                    agent: agent.agent.clone(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let keep_panes: Vec<String> = live
+        .as_ref()
+        .map(|work| {
+            panes
+                .iter()
+                .filter(|(pane, window, _)| {
+                    *window == work.window && !close.iter().any(|owned| owned.pane == *pane)
+                })
+                .map(|(pane, _, _)| pane.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let worktree = checkout
+        .as_ref()
+        .filter(|checkout| checkout.mode == CheckoutMode::Worktree)
+        .map(|checkout| inspect_worktree(checkout, identity, &close, &panes));
+    let nothing = close.is_empty() && worktree.as_ref().is_none_or(|tree| !tree.remove);
+    let token = token(&[
+        &close
+            .iter()
+            .map(|pane| pane.pane.as_str())
+            .collect::<Vec<_>>()
+            .join(","),
+        &worktree.as_ref().map_or_else(String::new, |tree| {
+            format!("{}:{}", tree.path.display(), tree.remove)
+        }),
+    ]);
+    Ok(CleanupPreview {
+        workspace_id: identity.workspace_id.clone(),
+        work_id: identity.work_id.clone(),
+        close,
+        keep_panes,
+        worktree,
+        nothing,
+        token,
+    })
+}
+
+fn inspect_worktree(
+    checkout: &WorkCheckout,
+    identity: &WorkIdentity,
+    close: &[OwnedPane],
+    panes: &[(String, String, PathBuf)],
+) -> CleanupWorktree {
+    let keep = |path: PathBuf, reason: &str| CleanupWorktree {
+        path,
+        branch: checkout.branch.clone(),
+        remove: false,
+        reason: Some(reason.to_owned()),
+    };
+    let path = PathBuf::from(&checkout.path);
+    let Some(root) = git::toplevel(&path) else {
+        return keep(
+            path,
+            "This folder no longer exists or is not a Git checkout.",
+        );
+    };
+    let owned = git::owned_worktree(&root, &identity.workspace_id, &identity.work_id).is_some();
+    if let Some(reason) = worktree_blocker(&root, owned, close, panes) {
+        return keep(root, &reason);
+    }
+    CleanupWorktree {
+        path: root,
+        branch: checkout.branch.clone(),
+        remove: true,
+        reason: None,
+    }
+}
+
+/// Why the worktree at `root` must stay, if it must.
+fn worktree_blocker(
+    root: &Path,
+    owned: bool,
+    closing: &[OwnedPane],
+    panes: &[(String, String, PathBuf)],
+) -> Option<String> {
+    if !owned {
+        return Some(
+            "tend did not create this folder for the task (no receipt), so it stays.".into(),
+        );
+    }
+    match git_line(root, &["status", "--porcelain", "--untracked-files=all"]) {
+        None => return Some("Could not read the folder's Git status, so it stays.".into()),
+        Some(status) if !status.is_empty() => {
+            return Some(
+                "It has changes that are not committed, so it stays. Commit or discard them first."
+                    .into(),
+            );
+        }
+        Some(_) => {}
+    }
+    let inside = panes.iter().find(|(pane, _, cwd)| {
+        !closing.iter().any(|owned| owned.pane == *pane)
+            && tend::paths::canonicalize(cwd).is_ok_and(|cwd| cwd.starts_with(root))
+    });
+    inside.map(|(pane, _, _)| {
+        format!("Pane {pane}, which tend did not start, is open in this folder, so it stays.")
+    })
+}
+
+/// Close the task's own panes and remove its clean worktree, as previewed.
+///
+/// # Errors
+/// The plan changed since `token` was previewed, or the layout cannot be
+/// read.
+pub async fn cleanup(client: &Client, identity: &WorkIdentity, token: &str) -> Result<CleanupDone> {
+    let preview = cleanup_preview(client, identity).await?;
+    if preview.token != token {
+        bail!("The task changed since you looked; check again.");
+    }
+    let mut done = CleanupDone::default();
+    for owned in &preview.close {
+        // Ownership is checked again right before the pane closes.
+        match crate::tmux_work::owned_agent_pane(
+            &owned.pane,
+            &identity.workspace_id,
+            &identity.work_id,
+        ) {
+            Ok(true) => match crate::tmux_work::kill_pane(&owned.pane) {
+                Ok(()) => done.closed.push(owned.pane.clone()),
+                Err(error) => done
+                    .skipped
+                    .push((owned.pane.clone(), format!("{error:#}"))),
+            },
+            Ok(false) => done
+                .skipped
+                .push((owned.pane.clone(), "no longer this task's agent".into())),
+            Err(error) => done
+                .skipped
+                .push((owned.pane.clone(), format!("{error:#}"))),
+        }
+    }
+    if let Some(tree) = preview.worktree.filter(|tree| tree.remove) {
+        // Dirtiness, the receipt and the panes in it, checked again now.
+        let panes = crate::tmux_work::all_pane_paths()?;
+        let owned =
+            git::owned_worktree(&tree.path, &identity.workspace_id, &identity.work_id).is_some();
+        match worktree_blocker(&tree.path, owned, &[], &panes) {
+            Some(reason) => done.worktree_kept = Some(reason),
+            None => match remove_worktree(&tree.path, identity) {
+                Ok(()) => done.removed_worktree = Some(tree.path),
+                Err(error) => done.worktree_kept = Some(format!("{error:#}")),
+            },
+        }
+    }
+    Ok(done)
+}
+
+fn remove_worktree(root: &Path, identity: &WorkIdentity) -> Result<()> {
+    let receipt = git::owned_worktree(root, &identity.workspace_id, &identity.work_id)
+        .context("the worktree's receipt is gone")?;
+    let text = root.to_string_lossy();
+    // Never `--force`: git refuses a tree with changes on its own too.
+    git::git(&receipt.repo, ["worktree", "remove", text.as_ref()])
+        .with_context(|| format!("remove worktree {}", root.display()))?;
+    if let Err(error) = receipt.removed() {
+        tracing::warn!(%error, "could not record the removed worktree");
+    }
+    Ok(())
+}
+
+fn pr_title(record: &WorkRecord) -> String {
+    let text = record
+        .metadata
+        .title
+        .clone()
+        .or_else(|| record.plan.as_ref().and_then(|plan| plan.prompt.clone()))
+        .unwrap_or_else(|| record.identity.work_id.clone());
+    let line = text.lines().next().unwrap_or_default().trim();
+    let mut title: String = line.chars().take(72).collect();
+    if line.chars().count() > 72 {
+        title.push('…');
+    }
+    if title.is_empty() {
+        record.identity.work_id.clone()
+    } else {
+        title
+    }
+}
+
+fn pr_body(record: &WorkRecord, identity: &WorkIdentity) -> String {
+    let mut body = String::new();
+    if let Some(text) = record
+        .metadata
+        .goal
+        .clone()
+        .or_else(|| record.plan.as_ref().and_then(|plan| plan.prompt.clone()))
+    {
+        body.push_str(text.trim());
+        body.push_str("\n\n");
+    }
+    let _ = write!(
+        body,
+        "Opened from Tend task {}/{}.",
+        identity.workspace_id, identity.work_id
+    );
+    body
+}
+
+fn pick_remote(path: &Path, branch: &str, base: &str) -> Option<String> {
+    for name in [branch, base] {
+        if let Some(remote) = git_line(path, &["config", &format!("branch.{name}.remote")]) {
+            if !remote.is_empty() && remote != "." {
+                return Some(remote);
+            }
+        }
+    }
+    let remotes: Vec<String> = git_line(path, &["remote"])?
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    if remotes.iter().any(|remote| remote == "origin") {
+        return Some("origin".into());
+    }
+    (remotes.len() == 1).then(|| remotes[0].clone())
+}
+
+/// `[HOST/]OWNER/REPO` from a remote URL; `HOST/` only for a host other
+/// than github.com.
+fn repo_slug(url: &str) -> Option<String> {
+    let url = url.trim();
+    let (host, path) = if let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .or_else(|| url.strip_prefix("ssh://"))
+    {
+        let rest = rest.rsplit_once('@').map_or(rest, |(_, after)| after);
+        let (host, path) = rest.split_once('/')?;
+        (host.split(':').next()?.to_owned(), path.to_owned())
+    } else {
+        // scp-like: git@github.com:owner/repo.git
+        let (left, path) = url.split_once(':')?;
+        let host = left.rsplit_once('@').map_or(left, |(_, host)| host);
+        (host.to_owned(), path.to_owned())
+    };
+    let path = path.trim_end_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let mut parts = path.split('/');
+    let (owner, repo) = (parts.next()?, parts.next()?);
+    if parts.next().is_some() || owner.is_empty() || repo.is_empty() || host.is_empty() {
+        return None;
+    }
+    let safe = |part: &str| {
+        part.chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+    };
+    if !safe(owner) || !safe(repo) || !safe(&host) {
+        return None;
+    }
+    Some(if host.eq_ignore_ascii_case("github.com") {
+        format!("{owner}/{repo}")
+    } else {
+        format!("{host}/{owner}/{repo}")
+    })
+}
+
+fn looks_like_commit(text: &str) -> bool {
+    text.len() >= 7 && text.len() <= 64 && text.chars().all(|ch| ch.is_ascii_hexdigit())
+}
+
+fn short(text: &str) -> &str {
+    text.get(..12).unwrap_or(text)
+}
+
+fn opt_path(path: Option<&Path>) -> String {
+    path.map(|path| path.display().to_string())
+        .unwrap_or_default()
+}
+
+/// A stable fingerprint of a previewed plan (FNV-1a), so the action can
+/// refuse a plan that changed.
+fn token(parts: &[&str]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in parts {
+        for byte in part.bytes().chain(std::iter::once(0)) {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    format!("{hash:016x}")
+}
+
+fn git_line(dir: &Path, args: &[&str]) -> Option<String> {
+    git::git(dir, args).ok().map(|out| out.trim().to_owned())
+}
+
+fn command_ok(program: &str, args: &[&str], dir: &Path) -> bool {
+    run(program, args, dir).is_ok()
+}
+
+fn gh_line(program: &str, dir: &Path, args: &[&str]) -> Option<String> {
+    run(program, args, dir)
+        .ok()
+        .map(|out| out.trim().to_owned())
+        .filter(|out| !out.is_empty() && out != "null")
+}
+
+fn run(program: &str, args: &[&str], dir: &Path) -> Result<String> {
+    let mut command = std::process::Command::new(program);
+    command
+        .args(args)
+        .current_dir(dir)
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null());
+    let output =
+        crate::subprocess::output(&mut command).with_context(|| format!("run {program}"))?;
+    if !output.status.success() {
+        bail!(
+            "{program} {}: {}",
+            args.first().copied().unwrap_or_default(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_urls_name_the_repository_gh_takes() {
+        for (url, slug) in [
+            ("https://github.com/Open330/tend.git", Some("Open330/tend")),
+            ("https://github.com/Open330/tend", Some("Open330/tend")),
+            ("git@github.com:Open330/tend.git", Some("Open330/tend")),
+            (
+                "ssh://git@github.com/Open330/tend.git",
+                Some("Open330/tend"),
+            ),
+            (
+                "https://ghe.example.com/team/app.git",
+                Some("ghe.example.com/team/app"),
+            ),
+            ("/srv/git/app.git", None),
+            ("https://github.com/only-owner", None),
+            ("https://github.com/a/b/c", None),
+            ("git@github.com:o/r;rm -rf.git", None),
+        ] {
+            assert_eq!(repo_slug(url).as_deref(), slug, "{url}");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // one repository walked through every refusal
+    fn a_task_on_its_own_starting_branch_has_no_branch_to_open_a_pr_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(args)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&[
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "start",
+        ]);
+        let head = git(&["rev-parse", "HEAD"]);
+        let path = tend::paths::canonicalize(repo).unwrap();
+        let checkout = |branch: &str, base: &str, mode| WorkCheckout {
+            mode,
+            selected: path.display().to_string(),
+            source: Some(path.display().to_string()),
+            path: path.display().to_string(),
+            branch: Some(branch.into()),
+            base: Some(base.into()),
+            base_commit: Some(head.clone()),
+            start_snapshot: None,
+        };
+        let preview = || PrPreview {
+            workspace_id: "app".into(),
+            work_id: "TASK-1".into(),
+            enabled: false,
+            reason: None,
+            path: None,
+            branch: None,
+            base: None,
+            remote: None,
+            remote_url: None,
+            repo: None,
+            head_commit: None,
+            commits: 0,
+            uncommitted: false,
+            existing_url: None,
+            title: String::new(),
+            token: String::new(),
+        };
+        let tools = Tools { gh: "false" };
+        // "Use this checkout" on main: main is the person's, not the task's.
+        let mut seen = preview();
+        let reason = inspect_pr(
+            &checkout("main", "main", CheckoutMode::Checkout),
+            &tools,
+            &mut seen,
+        )
+        .unwrap_err();
+        assert!(reason.contains("has no branch of its own"), "{reason}");
+        // Its own branch, but no remote yet.
+        git(&["checkout", "-q", "-b", "task/fix"]);
+        let mut seen = preview();
+        let reason = inspect_pr(
+            &checkout("task/fix", "main", CheckoutMode::Checkout),
+            &tools,
+            &mut seen,
+        )
+        .unwrap_err();
+        assert!(reason.contains("no Git remote"), "{reason}");
+        // A remote, no commits since the start.
+        git(&["remote", "add", "origin", "git@github.com:me/app.git"]);
+        let mut seen = preview();
+        let reason = inspect_pr(
+            &checkout("task/fix", "main", CheckoutMode::Checkout),
+            &tools,
+            &mut seen,
+        )
+        .unwrap_err();
+        assert!(reason.contains("no commits"), "{reason}");
+        assert_eq!(seen.repo.as_deref(), Some("me/app"));
+        // A commit, but no gh (`false` stands in for a missing one).
+        git(&[
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "fix",
+        ]);
+        let mut seen = preview();
+        let reason = inspect_pr(
+            &checkout("task/fix", "main", CheckoutMode::Checkout),
+            &tools,
+            &mut seen,
+        )
+        .unwrap_err();
+        assert!(reason.contains("GitHub CLI"), "{reason}");
+        assert_eq!(seen.commits, 1);
+        // The checkout moved to another branch.
+        git(&["checkout", "-q", "main"]);
+        let mut seen = preview();
+        let reason = inspect_pr(
+            &checkout("task/fix", "main", CheckoutMode::Checkout),
+            &tools,
+            &mut seen,
+        )
+        .unwrap_err();
+        assert!(reason.contains("on main now"), "{reason}");
+        // `true` stands in for gh: enabled, and nothing open yet.
+        git(&["checkout", "-q", "task/fix"]);
+        let mut seen = preview();
+        inspect_pr(
+            &checkout("task/fix", "main", CheckoutMode::Checkout),
+            &Tools { gh: "true" },
+            &mut seen,
+        )
+        .unwrap();
+        assert_eq!(seen.base.as_deref(), Some("main"));
+        assert_eq!(seen.remote.as_deref(), Some("origin"));
+        assert!(seen.existing_url.is_none());
+    }
+
+    #[test]
+    fn only_a_clean_tend_made_worktree_with_no_other_pane_in_it_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "start",
+            ],
+        );
+        let tree = dir.path().join("tree");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "task/x",
+                tree.to_str().unwrap(),
+            ],
+        );
+        let tree = tend::paths::canonicalize(&tree).unwrap();
+        let agent = OwnedPane {
+            pane: "%1".into(),
+            agent: "claude".into(),
+        };
+        let panes = vec![("%1".to_owned(), "@1".to_owned(), tree.clone())];
+        // Clean, tend's, only its own agent in it: removed.
+        assert_eq!(
+            worktree_blocker(&tree, true, std::slice::from_ref(&agent), &panes),
+            None
+        );
+        // Not tend's.
+        assert!(
+            worktree_blocker(&tree, false, std::slice::from_ref(&agent), &panes)
+                .unwrap()
+                .contains("no receipt")
+        );
+        // A pane a person opened in it.
+        let theirs = vec![("%9".to_owned(), "@1".to_owned(), tree.join("."))];
+        assert!(
+            worktree_blocker(&tree, true, std::slice::from_ref(&agent), &theirs)
+                .unwrap()
+                .contains("%9")
+        );
+        // An untracked file makes it dirty.
+        std::fs::write(tree.join("notes.txt"), "keep me").unwrap();
+        assert!(
+            worktree_blocker(&tree, true, std::slice::from_ref(&agent), &panes)
+                .unwrap()
+                .contains("not committed")
+        );
+    }
+
+    #[test]
+    fn tokens_change_with_the_plan() {
+        assert_eq!(token(&["a", "b"]), token(&["a", "b"]));
+        assert_ne!(token(&["a", "b"]), token(&["ab", ""]));
+        assert_ne!(token(&["%1"]), token(&["%1,%2"]));
+    }
+}

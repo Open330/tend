@@ -383,6 +383,20 @@ fn receipts_enabled() -> bool {
     !cfg!(any(test, feature = "test-no-receipts"))
 }
 
+/// The receipt of the worktree tend created for this Work at `root`, when
+/// the tree there still carries its mark.
+#[must_use]
+pub fn owned_worktree(
+    root: &Path,
+    workspace: &str,
+    work: &str,
+) -> Option<tend::worktree_receipt::WorktreeReceipt> {
+    own_receipt(root, workspace, work).filter(|receipt| {
+        receipt.state == tend::worktree_receipt::ReceiptState::Created
+            && receipt.owns_at(root) == Some(true)
+    })
+}
+
 fn own_receipt(
     root: &Path,
     workspace: &str,
@@ -402,7 +416,7 @@ fn own_receipt(
     })
 }
 
-fn git<I, S>(dir: &Path, args: I) -> Result<String>
+pub(crate) fn git<I, S>(dir: &Path, args: I) -> Result<String>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
@@ -414,7 +428,11 @@ where
     git_env(dir, &args, &[])
 }
 
-fn git_env<S: AsRef<OsStr>>(dir: &Path, args: &[S], env: &[(&str, &OsStr)]) -> Result<String> {
+pub(crate) fn git_env<S: AsRef<OsStr>>(
+    dir: &Path,
+    args: &[S],
+    env: &[(&str, &OsStr)],
+) -> Result<String> {
     let mut command = std::process::Command::new("git");
     command.arg("-C").arg(dir).args(args);
     // Discover from `dir` alone: an inherited selector would name the

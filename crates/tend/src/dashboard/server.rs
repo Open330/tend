@@ -180,6 +180,8 @@ pub struct AppState {
     pub(in crate::dashboard) home_sources: crate::home_board::HomeSources,
     /// Tests stand in for `work up` here; `None` runs the real one.
     pub(in crate::dashboard) device_work_up: Option<super::devices::WorkUpRunner>,
+    /// Tests stand in for `tend work pr|cleanup` here; `None` runs it.
+    pub(in crate::dashboard) task_finish: Option<super::task_finish::FinishRunner>,
     /// Push notifications to paired iOS devices (`[dashboard.push]`); off
     /// unless configured.
     pub(in crate::dashboard) push: Arc<super::push::Push>,
@@ -241,6 +243,7 @@ impl AppState {
             devices: super::devices::Devices::memory(),
             home_sources: crate::home_board::HomeSources::default(),
             device_work_up: None,
+            task_finish: None,
             push: super::push::Push::off(None),
             reviews: crate::review::ReviewStore::unavailable("review items are served by tendd"),
             work_store: Arc::new(tokio::sync::Mutex::new(WorkStore::memory())),
@@ -272,6 +275,16 @@ impl AppState {
     #[must_use]
     pub fn with_decision_audit(mut self, path: Option<PathBuf>) -> Self {
         self.decision_audit = path;
+        self
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(in crate::dashboard) fn with_task_finish(
+        mut self,
+        run: super::task_finish::FinishRunner,
+    ) -> Self {
+        self.task_finish = Some(run);
         self
     }
 
@@ -435,6 +448,14 @@ pub fn router(state: AppState) -> Router {
             post(terminal_terminate_handler),
         )
         .merge(super::home::write_routes())
+        .route(
+            "/api/tasks/{workspace}/{work}/pr",
+            post(super::task_finish::pr),
+        )
+        .route(
+            "/api/tasks/{workspace}/{work}/cleanup",
+            post(super::task_finish::cleanup),
+        )
         .layer(DefaultBodyLimit::max(CONTROL_BODY_LIMIT_BYTES))
         .layer(write_auth_layer);
     // Operator-only reads. Pane output can hold secrets the redacted read

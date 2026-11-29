@@ -149,6 +149,15 @@ pub(in crate::dashboard) fn operate_routes(state: AppState) -> Router<AppState> 
             "/api/device/home/reviewed",
             post(super::super::home::reviewed_handler).layer(DefaultBodyLimit::max(1024)),
         )
+        // Create PR and Clean up on an accepted task (C2-C).
+        .route(
+            "/api/device/tasks/{workspace}/{work}/pr",
+            post(super::super::task_finish::pr).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/api/device/tasks/{workspace}/{work}/cleanup",
+            post(super::super::task_finish::cleanup).layer(DefaultBodyLimit::max(1024)),
+        )
         .layer(middleware::from_fn_with_state(state.clone(), operate_only))
         .layer(middleware::from_fn_with_state(state, device_only))
         .layer(middleware::map_response(no_store))

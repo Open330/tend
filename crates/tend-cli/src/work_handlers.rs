@@ -78,6 +78,8 @@ pub(super) async fn run_work_cmd(
         WorkCmd::Done(args) => crate::work_cmds::run_work_done(args, client, cfg).await,
         WorkCmd::Reconcile(args) => work_up::run_reconcile(args, client, cfg).await,
         WorkCmd::Close(args) | WorkCmd::Down(args) => tmux_work::run_work_close(args),
+        WorkCmd::Pr(args) => crate::task_finish::run_pr(args, client).await,
+        WorkCmd::Cleanup(args) => crate::task_finish::run_cleanup(args, client).await,
         WorkCmd::Options(args) => work_options::run_options(args, cfg, config_path),
         WorkCmd::Preset(args) => work_options::run_preset(args, config_path),
         WorkCmd::Pipeline(args) => work_pipeline::run_pipeline(args, config_path),

@@ -2034,3 +2034,86 @@ async fn review_evidence_respects_decision_scope_and_accepts_only_the_review_loc
         StatusCode::UNAUTHORIZED
     );
 }
+
+#[tokio::test]
+async fn create_pr_and_clean_up_need_operate_on_a_phone_and_the_token_on_the_web() {
+    use crate::task_control::FinishAction;
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let runner: crate::dashboard::task_finish::FinishRunner =
+        Arc::new(move |action, identity, token| {
+            log.lock().unwrap().push((action, identity, token.clone()));
+            Box::pin(async move {
+                match (action, token.as_deref()) {
+                    (FinishAction::PrPreview, _) => Ok(json!({"enabled": true, "token": "00ff"})),
+                    (FinishAction::Pr, Some("00ff")) => {
+                        Ok(json!({"url": "https://github.com/me/app/pull/1", "created": true}))
+                    }
+                    _ => Err("The task changed since you looked; check again.".to_owned()),
+                }
+            })
+        });
+    let app = router(state(Some(TOKEN)).with_task_finish(runner));
+    let path = "/api/device/tasks/app/TASK-1/pr";
+    let (decide, _) = pair(&app, "watch").await;
+    let (status, _) = call(
+        &app,
+        "POST",
+        path,
+        Some(&decide),
+        Some(json!({"dry_run": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "deciding is not enough");
+    assert!(seen.lock().unwrap().is_empty());
+    let (operate, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
+    let (status, preview) = call(
+        &app,
+        "POST",
+        path,
+        Some(&operate),
+        Some(json!({"dry_run": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["token"], "00ff");
+    let (status, made) = call(
+        &app,
+        "POST",
+        path,
+        Some(&operate),
+        Some(json!({"token": "00ff"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    assert_eq!(made["created"], true);
+    // A stale token is a conflict; the web needs the operator's token.
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/api/tasks/app/TASK-1/cleanup",
+        Some(TOKEN),
+        Some(json!({"token": "beef"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/api/tasks/app/TASK-1/cleanup",
+        None,
+        Some(json!({"dry_run": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let seen = seen.lock().unwrap();
+    assert_eq!(
+        seen.iter().map(|(action, ..)| *action).collect::<Vec<_>>(),
+        [
+            FinishAction::PrPreview,
+            FinishAction::Pr,
+            FinishAction::Cleanup
+        ]
+    );
+    assert_eq!(seen[1].1, crate::work::WorkIdentity::new("app", "TASK-1"));
+}
