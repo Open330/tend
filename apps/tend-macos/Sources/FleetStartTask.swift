@@ -427,6 +427,9 @@ struct FleetStartTaskBox: View {
                     selection: Binding(
                         get: { effectiveCheckout },
                         set: { choice in
+                            // The look was for the other choice: Start waits
+                            // for the one this change triggers.
+                            previewIsFresh = choice == effectiveCheckout && previewIsFresh
                             checkout = choice
                             confirmsSharedCheckout = false
                             TendTaskStart.remember(choice, root: preview.source, in: launcher.defaults)
