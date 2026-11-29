@@ -21,6 +21,7 @@ jobs:
     timeout-minutes: 50
     env:
       CARGO_TERM_COLOR: always
+      PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/playwright-browsers
     steps:
       - uses: actions/checkout@v5
         with:
