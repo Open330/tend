@@ -983,6 +983,9 @@ impl PipelineRunStore {
         generation: u64,
     ) -> Result<PipelineRun, PipelineRunError> {
         let mut inner = self.inner.lock().await;
+        if crate::work_hold::is_held(identity) {
+            return Err(PipelineRunError::Held(identity.key()));
+        }
         let previous = inner
             .runs
             .get(identity)

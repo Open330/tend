@@ -184,6 +184,13 @@ impl WorkStore {
             .map_err(|error| format!("saving the Work record: {error}"))
     }
 
+    /// Put `record` back in memory only, when writing it failed: what is read
+    /// stays what was committed, while the file may still say otherwise
+    /// until the next write (`work_accept`'s journal finishes it).
+    pub(crate) fn restore_in_memory(&mut self, record: WorkRecord) {
+        self.works.insert(record.identity.clone(), record);
+    }
+
     pub fn get(&self, identity: &WorkIdentity) -> Option<WorkRecord> {
         self.works.get(identity).cloned()
     }

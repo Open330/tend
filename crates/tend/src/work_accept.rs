@@ -170,14 +170,27 @@ async fn settle_one(
     // The outcome, with the current-result fence in its transaction: a
     // result filed before this point leaves the task open; one filed after
     // it came after the task was done.
-    let (finished, done) = match reviews.finish_work_done_fenced(item.id.clone()).await {
+    #[cfg(test)]
+    let forced = fail_finalize(&item.id);
+    #[cfg(not(test))]
+    let forced = false;
+    let finalized = if forced {
+        Err(crate::review::ReviewError::Storage(
+            "finalize failed (test)".into(),
+        ))
+    } else {
+        reviews.finish_work_done_fenced(item.id.clone()).await
+    };
+    let (finished, done) = match finalized {
         Ok(outcome) => outcome,
         Err(failed) => {
             // No outcome recorded: Done is tentative. Take it back before the
             // lock is released, so nothing reads it; the journal stays at
-            // "writing Done" and the next settle decides again.
+            // "writing Done" and the next settle decides again. If the file
+            // cannot be written either, memory still goes back: reads show
+            // the committed stage, and the journal fixes the file.
             if previous != WorkStage::Done {
-                let _ = store
+                let rolled_back = store
                     .edit(
                         identity.clone(),
                         WorkEdit {
@@ -186,6 +199,10 @@ async fn settle_one(
                         },
                     )
                     .await;
+                if let Err(rollback) = rolled_back {
+                    tracing::warn!(item = %item.id, %rollback, "could not write back the stage; kept in memory");
+                    store.restore_in_memory(record.clone());
+                }
             }
             return Err(error(failed));
         }
@@ -240,6 +257,19 @@ type Pause = (
 
 #[cfg(test)]
 static PAUSE: std::sync::Mutex<Vec<Pause>> = std::sync::Mutex::new(Vec::new());
+
+/// Tests make recording the outcome fail for these items.
+#[cfg(test)]
+static FAIL_FINALIZE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn fail_finalize(id: &str) -> bool {
+    FAIL_FINALIZE
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|failing| failing == id)
+}
 
 #[cfg(test)]
 async fn pause(id: &str, step: u8) {
@@ -760,6 +790,91 @@ mod tests {
             reloaded.get(&identity).unwrap().metadata.stage,
             WorkStage::Done,
             "on disk"
+        );
+    }
+
+    /// Recording the outcome fails, and so does writing the stage back:
+    /// reads still never show the tentative Done, the closure stays pending,
+    /// and once both work again the next settle finishes it, on disk too.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_finalize_and_rollback_never_show_a_tentative_done() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("works");
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("work.json");
+        let works: SharedWorkStore =
+            Arc::new(tokio::sync::Mutex::new(WorkStore::load(Some(path.clone()))));
+        let identity = WorkIdentity::new("app", "TASK-1");
+        works
+            .lock()
+            .await
+            .edit(
+                identity.clone(),
+                WorkEdit {
+                    title: Some("Fix the login".into()),
+                    stage: Some(WorkStage::Review),
+                    ..WorkEdit::default()
+                },
+            )
+            .await
+            .unwrap();
+        let reviews = ReviewStore::open(&dir.path().join("reviews.sqlite3")).unwrap();
+        let item = reviews
+            .create(result(work_target(None, None)))
+            .await
+            .unwrap();
+        reviews
+            .dispose(item.id.clone(), DispositionKind::Accepted, person(), None)
+            .await
+            .unwrap();
+        FAIL_FINALIZE.lock().unwrap().push(item.id.clone());
+        // Done is written, then the folder goes read-only before the outcome.
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        PAUSE
+            .lock()
+            .unwrap()
+            .push((item.id.clone(), 1, reached.clone(), resume.clone()));
+        let task = {
+            let (reviews, works) = (reviews.clone(), works.clone());
+            tokio::spawn(async move { settle(&reviews, &works, None).await })
+        };
+        reached.notified().await;
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o500)).unwrap();
+        resume.notify_one();
+        assert!(task.await.unwrap().is_empty(), "nothing finished");
+        assert_eq!(
+            stage(&works, &identity).await,
+            WorkStage::Review,
+            "no tentative Done"
+        );
+        assert_eq!(reviews.pending_work_closes().await.unwrap().len(), 1);
+        // The file still says Done; the journal knows it.
+        assert_eq!(
+            WorkStore::load(Some(path.clone()))
+                .get(&identity)
+                .unwrap()
+                .metadata
+                .stage,
+            WorkStage::Done
+        );
+        FAIL_FINALIZE.lock().unwrap().retain(|id| *id != item.id);
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let finished = settle(&reviews, &works, None).await;
+        assert_eq!(
+            finished[0].work_close.as_ref().unwrap().state,
+            WorkCloseState::Done
+        );
+        assert_eq!(stage(&works, &identity).await, WorkStage::Done);
+        assert_eq!(
+            WorkStore::load(Some(path))
+                .get(&identity)
+                .unwrap()
+                .metadata
+                .stage,
+            WorkStage::Done
         );
     }
 

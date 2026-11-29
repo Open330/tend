@@ -67,6 +67,21 @@ impl Client {
             .ok_or_else(|| RuntimeError::Daemon("tendd granted no hold".into()))
     }
 
+    /// Whether `hold_id` still holds the task.
+    pub async fn work_hold_check(
+        &self,
+        identity: &WorkIdentity,
+        hold_id: &str,
+    ) -> Result<(), RuntimeError> {
+        let req = serde_json::json!({
+            "protocol": PROTOCOL_VERSION,
+            "kind": "work_hold_check",
+            "identity": identity,
+            "hold_id": hold_id,
+        });
+        self.call_checked(&req).await.map(|_| ())
+    }
+
     /// Release a hold [`Self::work_hold`] granted.
     pub async fn work_release(
         &self,

@@ -121,6 +121,14 @@ pub(super) async fn response(
                 Err(refusal) => Response::err(refusal),
             },
         ),
+        RequestBody::WorkHoldCheck { identity, hold_id } => (
+            "work_hold_check",
+            if crate::work_hold::holds(&identity, &hold_id) {
+                Response::ok()
+            } else {
+                Response::err("the Clean up hold was released or lapsed")
+            },
+        ),
         RequestBody::WorkRelease { identity, hold_id } => {
             crate::work_hold::release(&identity, &hold_id);
             ("work_release", Response::ok())
@@ -139,7 +147,7 @@ async fn hold(
     accepted: &str,
     ttl_secs: u64,
 ) -> Result<String, String> {
-    use crate::review::{DispositionKind, ReviewTarget, WorkCloseState};
+    use crate::review::ReviewTarget;
     let runs = pipeline_runs.hold().await;
     let store = work_store.lock().await;
     let record = store
@@ -148,30 +156,13 @@ async fn hold(
     if record.metadata.stage != crate::work::WorkStage::Done {
         return Err("the task is not done".into());
     }
+    // The run fence, then the result fence and the hold in one step under
+    // the review store's lock (`take_hold_if_newest`), all while the Run
+    // and Work stores are held.
     let newest = reviews
-        .for_work(
-            identity.workspace_id.clone(),
-            identity.work_id.clone(),
-            1,
-            true,
-        )
+        .get(accepted.to_owned())
         .await
-        .map_err(|error| error.to_string())?
-        .items
-        .pop()
-        .filter(|item| item.id == accepted)
-        .ok_or("the accepted result is not the task's newest any more")?;
-    let closed = newest
-        .disposition
-        .as_ref()
-        .is_some_and(|d| d.kind == DispositionKind::Accepted)
-        && newest
-            .work_close
-            .as_ref()
-            .is_some_and(|close| close.state == WorkCloseState::Done);
-    if !closed {
-        return Err("the result did not close the task".into());
-    }
+        .map_err(|error| error.to_string())?;
     let generation = match &newest.target {
         ReviewTarget::Work {
             pipeline_generation,
@@ -184,7 +175,14 @@ async fn hold(
             return Err("a newer run of the task started after the accepted result".into());
         }
     }
-    let id = crate::work_hold::take(identity, std::time::Duration::from_secs(ttl_secs.max(1)))?;
+    let id = reviews
+        .take_hold_if_newest(
+            identity.clone(),
+            accepted.to_owned(),
+            std::time::Duration::from_secs(ttl_secs.max(1)),
+        )
+        .await
+        .map_err(|error| error.to_string())??;
     drop(store);
     drop(runs);
     Ok(id)

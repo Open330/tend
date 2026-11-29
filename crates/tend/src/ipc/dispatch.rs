@@ -306,6 +306,7 @@ async fn route(
         | RequestBody::WorkRecordShow { .. }
         | RequestBody::WorkExternalUpsert { .. }
         | RequestBody::WorkHold { .. }
+        | RequestBody::WorkHoldCheck { .. }
         | RequestBody::WorkRelease { .. }) => {
             let declarer = match &body {
                 RequestBody::WorkEdit { edit, .. }

@@ -30,7 +30,7 @@ struct Hold {
 
 static HOLDS: Mutex<BTreeMap<WorkIdentity, Hold>> = Mutex::new(BTreeMap::new());
 
-fn holds() -> std::sync::MutexGuard<'static, BTreeMap<WorkIdentity, Hold>> {
+fn holds_map() -> std::sync::MutexGuard<'static, BTreeMap<WorkIdentity, Hold>> {
     HOLDS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -39,7 +39,7 @@ fn holds() -> std::sync::MutexGuard<'static, BTreeMap<WorkIdentity, Hold>> {
 /// Whether `identity` is held now.
 #[must_use]
 pub fn is_held(identity: &WorkIdentity) -> bool {
-    let mut holds = holds();
+    let mut holds = holds_map();
     match holds.get(identity) {
         Some(hold) if hold.until > Instant::now() => true,
         Some(_) => {
@@ -60,7 +60,7 @@ pub fn take(identity: &WorkIdentity, ttl: Duration) -> Result<String, String> {
         return Err(HELD.into());
     }
     let id = format!("wh_{}", uuid::Uuid::new_v4().simple());
-    holds().insert(
+    holds_map().insert(
         identity.clone(),
         Hold {
             id: id.clone(),
@@ -70,9 +70,15 @@ pub fn take(identity: &WorkIdentity, ttl: Duration) -> Result<String, String> {
     Ok(id)
 }
 
+/// Whether `id` still holds `identity` (not released, not lapsed).
+#[must_use]
+pub fn holds(identity: &WorkIdentity, id: &str) -> bool {
+    is_held(identity) && holds_map().get(identity).is_some_and(|hold| hold.id == id)
+}
+
 /// Release `id`'s hold on `identity`; any other hold stays.
 pub fn release(identity: &WorkIdentity, id: &str) {
-    let mut holds = holds();
+    let mut holds = holds_map();
     if holds.get(identity).is_some_and(|hold| hold.id == id) {
         holds.remove(identity);
     }
@@ -90,6 +96,7 @@ mod tests {
         assert!(take(&task, Duration::from_secs(30)).is_err());
         release(&task, "wh_other");
         assert!(is_held(&task));
+        assert!(holds(&task, &id) && !holds(&task, "wh_other"));
         release(&task, &id);
         assert!(!is_held(&task));
         take(&task, Duration::from_millis(1)).unwrap();

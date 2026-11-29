@@ -820,6 +820,43 @@ impl ReviewStore {
         .await
     }
 
+    /// Take Clean up's hold on a Work (`work_hold_v1`) only while `accepted`
+    /// is its newest result, accepted and having closed it. Checked and taken
+    /// under the store's connection lock, the one every insertion takes, and
+    /// an insertion on a held Work is refused: no result can land between the
+    /// check and the hold, or while it stands.
+    pub async fn take_hold_if_newest(
+        &self,
+        identity: crate::work::WorkIdentity,
+        accepted: String,
+        ttl: std::time::Duration,
+    ) -> Result<Result<String, String>, ReviewError> {
+        self.with(move |connection| {
+            if newest_on_work(connection, &identity.workspace_id, &identity.work_id)?.as_deref()
+                != Some(accepted.as_str())
+            {
+                return Ok(Err(
+                    "the accepted result is not the task's newest any more".into()
+                ));
+            }
+            let item = load(connection, &accepted)?
+                .ok_or_else(|| ReviewError::NotFound(accepted.clone()))?;
+            let closed = item
+                .disposition
+                .as_ref()
+                .is_some_and(|d| d.kind == DispositionKind::Accepted)
+                && item
+                    .work_close
+                    .as_ref()
+                    .is_some_and(|close| close.state == WorkCloseState::Done);
+            if !closed {
+                return Ok(Err("the result did not close the task".into()));
+            }
+            Ok(crate::work_hold::take(&identity, ttl))
+        })
+        .await
+    }
+
     /// Whether `id` is still the newest item filed on its Work.
     pub async fn is_newest_on_work(
         &self,
@@ -942,6 +979,23 @@ impl ReviewStore {
         })
         .await
     }
+}
+
+/// Clean up holds the Work (`work_hold_v1`): no new result on it until
+/// the hold is released.
+fn refuse_if_held(target: &ReviewTarget) -> Result<(), ReviewError> {
+    if let ReviewTarget::Work {
+        workspace, work, ..
+    } = target
+    {
+        if crate::work_hold::is_held(&crate::work::WorkIdentity::new(
+            workspace.clone(),
+            work.clone(),
+        )) {
+            return Err(ReviewError::Conflict(crate::work_hold::HELD.into()));
+        }
+    }
+    Ok(())
 }
 
 /// Target keys are JSON tuples ("work", workspace, work, alias); matching
@@ -1114,6 +1168,7 @@ fn create(
     now: OffsetDateTime,
 ) -> Result<ReviewItem, ReviewError> {
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    refuse_if_held(&new.target)?;
     if let Some(key) = &new.idempotency_key {
         let existing: Option<String> = tx
             .query_row(
@@ -1185,6 +1240,7 @@ fn record(
 ) -> Result<ReviewItem, ReviewError> {
     let by = new.requested_by.clone();
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    refuse_if_held(&new.target)?;
     let key = new.idempotency_key.clone().unwrap_or_default();
     let existing: Option<String> = tx
         .query_row(

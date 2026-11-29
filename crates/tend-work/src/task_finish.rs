@@ -614,7 +614,17 @@ async fn cleanup_fence(
 }
 
 /// Whether the fence still holds now, else why not.
-async fn fence_holds(client: &Client, identity: &WorkIdentity, fence: &str) -> Result<(), String> {
+async fn fence_holds(
+    client: &Client,
+    identity: &WorkIdentity,
+    fence: &str,
+    hold: &str,
+) -> Result<(), String> {
+    // tendd's hold first: once it is released or lapses, nothing more is
+    // closed or removed.
+    if let Err(error) = client.work_hold_check(identity, hold).await {
+        return Err(format!("{error}"));
+    }
     match cleanup_fence(client, identity).await {
         Ok((now, None, _)) if now == fence => Ok(()),
         Ok((_, Some(reason), _)) => Err(reason.to_owned()),
@@ -739,7 +749,7 @@ pub async fn cleanup(client: &Client, identity: &WorkIdentity, token: &str) -> R
         .work_hold(identity, &preview.accepted, tend::work_hold::MAX_HOLD)
         .await
         .map_err(|error| anyhow::anyhow!("{error}"))?;
-    let done = clean_held(client, identity, &preview).await;
+    let done = clean_held(client, identity, &preview, &hold).await;
     let _ = client.work_release(identity, &hold).await;
     Ok(done)
 }
@@ -749,12 +759,13 @@ async fn clean_held(
     client: &Client,
     identity: &WorkIdentity,
     preview: &CleanupPreview,
+    hold: &str,
 ) -> CleanupDone {
     let preview = preview.clone();
     let mut done = CleanupDone::default();
     for owned in &preview.close {
         // The fence holds through every destructive step.
-        if let Err(why) = fence_holds(client, identity, &preview.fence).await {
+        if let Err(why) = fence_holds(client, identity, &preview.fence, hold).await {
             done.skipped.push((owned.pane.clone(), why));
             continue;
         }
@@ -792,7 +803,7 @@ async fn clean_held(
         let panes = crate::tmux_work::panes_on_every_server();
         let owned = git::owned_worktree(&tree.path, &identity.workspace_id, &identity.work_id)
             .is_some_and(|receipt| receipt.id == preview.receipt);
-        let blocker = match fence_holds(client, identity, &preview.fence).await {
+        let blocker = match fence_holds(client, identity, &preview.fence, hold).await {
             Err(why) => Some(why),
             Ok(()) => worktree_blocker(
                 &tree.path,
@@ -922,8 +933,29 @@ fn repo_slug(url: &str) -> Option<String> {
 }
 
 /// Whether Git would push to `url` as is (no `insteadOf` rewrites it).
+///
+/// Git rewrites a URL it pushes to with `url.<base>.insteadOf` (also used
+/// for fetching, which `ls-remote --get-url` shows) and with
+/// `url.<base>.pushInsteadOf` (push only, which it does not): both are
+/// checked, every rule whose prefix the URL starts with.
 fn resolves_to_itself(dir: &Path, url: &str) -> bool {
-    git_line(dir, &["ls-remote", "--get-url", url]).as_deref() == Some(url)
+    if git_line(dir, &["ls-remote", "--get-url", url]).as_deref() != Some(url) {
+        return false;
+    }
+    // `--get-regexp` exits 1 when no rule matches: no rule, no rewrite.
+    let rules = git_line(
+        dir,
+        &[
+            "config",
+            "--get-regexp",
+            r"^url\..*\.(pushinsteadof|insteadof)$",
+        ],
+    )
+    .unwrap_or_default();
+    !rules.lines().any(|line| {
+        line.split_once(' ')
+            .is_some_and(|(_, prefix)| !prefix.is_empty() && url.starts_with(prefix))
+    })
 }
 
 /// A URL without the credentials it may carry (`https://user:token@host`).
@@ -1485,6 +1517,26 @@ mod tests {
         assert!(rewritten.reason.unwrap().contains("insteadOf"));
         run(&repo, &["config", "--unset", &second]);
         run(&repo, &["config", "--unset", &first]);
+        // A push-only rewrite of the push URL itself: `ls-remote --get-url`
+        // does not see it, Git's push would. Refused too.
+        let push_rule = format!("url.{}.pushInsteadOf", decoy.display());
+        run(
+            &repo,
+            &[
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                remote_dir.to_str().unwrap(),
+            ],
+        );
+        run(
+            &repo,
+            &["config", &push_rule, &remote_dir.display().to_string()],
+        );
+        let push_only = pr_preview_with(&client, &identity, &tools).await.unwrap();
+        assert!(!push_only.enabled, "a pushInsteadOf rule is a rewrite too");
+        run(&repo, &["config", "--unset", &push_rule]);
         run(
             &repo,
             &[
@@ -1543,6 +1595,7 @@ mod tests {
     /// accepted and the task is still done: never after a reopen or a newer
     /// result, whatever an older preview said.
     #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one task walked through the fence and the hold
     async fn clean_up_needs_the_current_accepted_result() {
         use tend::review::{ActorKind, DispositionKind, NewReview, ReviewActor, ReviewTarget};
         let dir = tempfile::tempdir().unwrap();
@@ -1621,7 +1674,17 @@ mod tests {
             refused.to_string().contains("Clean up is running"),
             "{refused}"
         );
+        let no_result = client.review_create(&result).await.unwrap_err();
+        assert!(
+            no_result.to_string().contains("Clean up is running"),
+            "{no_result}"
+        );
+        client.work_hold_check(&identity, &hold).await.unwrap();
         client.work_release(&identity, &hold).await.unwrap();
+        assert!(
+            client.work_hold_check(&identity, &hold).await.is_err(),
+            "a released hold authorizes nothing"
+        );
         // Reopened after the Accept: refused, and the old token with it.
         client
             .work_edit(&identity, &edit(tend::work::WorkStage::InProgress))

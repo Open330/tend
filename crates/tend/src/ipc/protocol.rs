@@ -355,6 +355,11 @@ pub(super) enum RequestBody {
         accepted: String,
         ttl_secs: u64,
     },
+    /// Whether `hold_id` still holds the task (not released, not lapsed).
+    WorkHoldCheck {
+        identity: crate::work::WorkIdentity,
+        hold_id: String,
+    },
     /// Release a hold `work_hold` granted.
     WorkRelease {
         identity: crate::work::WorkIdentity,
