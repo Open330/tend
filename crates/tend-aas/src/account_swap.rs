@@ -657,8 +657,9 @@ struct ReadArgs {
     /// The first kept option the parse does not know: it may take a value,
     /// and joined, that value may have come apart (`--name="a --intent"`).
     unknown: Option<String>,
-    /// A session value that is no UUID — a session name, which may hold a
-    /// space (`--resume="triage --verbose"`).
+    /// A session value that may be a name, which may hold a space: one that
+    /// is no UUID (`--resume="triage --verbose"`), or one followed by more
+    /// words (`--resume="<uuid> --verbose"` joins to a UUID and an option).
     named_session: bool,
 }
 
@@ -731,8 +732,8 @@ fn read_args(args: &[String], kind: AgentKind, exact: bool) -> ReadArgs {
         unknown: None,
         named_session: false,
     };
-    let set_session = |read: &mut ReadArgs, id: Option<&String>| {
-        if id.is_some_and(|id| uuid::Uuid::parse_str(id).is_err()) {
+    let set_session = |read: &mut ReadArgs, id: Option<&String>, more: bool| {
+        if id.is_some_and(|id| more || uuid::Uuid::parse_str(id).is_err()) {
             read.named_session = true;
         }
         if read.session.is_none() && (exact || !read.positional) {
@@ -748,18 +749,21 @@ fn read_args(args: &[String], kind: AgentKind, exact: bool) -> ReadArgs {
         match (kind, arg) {
             (AgentKind::ClaudeCode, "--resume" | "-r") => {
                 let value = iter.next_if(|next| !next.starts_with('-'));
-                set_session(&mut read, value);
+                let more = iter.peek().is_some();
+                set_session(&mut read, value, more);
             }
             (AgentKind::ClaudeCode, "--session-id") => {
                 let value = iter.next();
-                set_session(&mut read, value);
+                let more = iter.peek().is_some();
+                set_session(&mut read, value, more);
             }
             (AgentKind::ClaudeCode, "--continue" | "-c" | "--fork-session") => {}
             (AgentKind::ClaudeCode, _)
                 if arg.starts_with("--resume=") || arg.starts_with("--session-id=") =>
             {
                 let value = arg.split_once('=').map(|(_, id)| id.to_owned());
-                set_session(&mut read, value.as_ref());
+                let more = iter.peek().is_some();
+                set_session(&mut read, value.as_ref(), more);
             }
             (AgentKind::Codex, "resume") if !subcommand_seen && !read.positional => {
                 subcommand_seen = true;
@@ -795,7 +799,8 @@ fn read_args(args: &[String], kind: AgentKind, exact: bool) -> ReadArgs {
             }
             _ if resuming => {
                 resuming = false;
-                set_session(&mut read, Some(&arg.to_owned()));
+                let more = iter.peek().is_some();
+                set_session(&mut read, Some(&arg.to_owned()), more);
             }
             _ => {
                 subcommand_seen = true;
@@ -6267,8 +6272,11 @@ pub(crate) mod tests {
 
     #[test]
     fn resumes_codex_with_its_subcommand_and_keeps_the_separator() {
-        let line = LaunchLine::from_aas(
-            "aas exec a@codex -- --yolo resume 0f8c2a9e-1111-4222-8333-944455556666 -m gpt-5",
+        let line = LaunchLine::from_aas_argv(
+            "aas exec a@codex -- --yolo resume 0f8c2a9e-1111-4222-8333-944455556666 -m gpt-5"
+                .split(' ')
+                .map(str::to_owned)
+                .collect(),
         )
         .unwrap();
         assert_eq!(
@@ -6659,6 +6667,11 @@ pub(crate) mod tests {
         };
         let typed = relaunch("aas e a@claude --dangerously-skip-permissions --model opus").unwrap();
         assert!(typed.contains("--model opus"), "{typed}");
+        // A session by its id, last: what a relaunch itself types.
+        relaunch(
+            "aas e a@claude --dangerously-skip-permissions --resume fe0c63c6-3902-49cc-a0d9-044640b863f0",
+        )
+        .unwrap();
         for ambiguous in [
             "aas e a@claude --append-system-prompt be --intent x",
             // `--name="triage --intent"`, joined.
@@ -6667,6 +6680,9 @@ pub(crate) mod tests {
             "aas e a@claude --resume=triage --verbose",
             "aas e a@claude --resume triage --verbose",
             "aas e a@claude --debug api --verbose",
+            // `--resume="<uuid> --verbose"`, a UUID-prefixed name, joined.
+            "aas e a@claude --resume=fe0c63c6-3902-49cc-a0d9-044640b863f0 --verbose",
+            "aas e a@claude --resume fe0c63c6-3902-49cc-a0d9-044640b863f0 --verbose",
             "aas e a@claude --add-dir=/a --model opus",
             "aas e a@claude --dangerously-skip-permissions fix\\012it",
         ] {
