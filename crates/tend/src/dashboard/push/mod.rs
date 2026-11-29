@@ -500,7 +500,9 @@ fn entry(item: &Value) -> Option<tracker::Entry> {
     use payload::Kind;
     let (kind, id, body, label, since) = match item["kind"].as_str()? {
         "human_request" => {
-            if !item["unanswerable"].is_null() {
+            // Neither a question nobody can answer nor an FYI is the
+            // person's turn: no alert, no badge.
+            if !item["unanswerable"].is_null() || item["attention"] == "fyi" {
                 return None;
             }
             (

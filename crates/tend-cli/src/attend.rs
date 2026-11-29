@@ -315,12 +315,14 @@ struct PendingDecisions {
     /// Open review items, from the store's own count rather than a page of
     /// the queue, where higher-priority entries can push every review out.
     reviews: u64,
+    /// Open FYIs: listed by count, never as a question.
+    fyi: usize,
     unavailable: Vec<String>,
 }
 
 impl PendingDecisions {
     fn is_empty(&self) -> bool {
-        self.human.is_empty() && self.reviews == 0 && self.unavailable.is_empty()
+        self.human.is_empty() && self.reviews == 0 && self.fyi == 0 && self.unavailable.is_empty()
     }
 
     fn render(&self, leading_blank: bool, now: OffsetDateTime) -> String {
@@ -349,6 +351,14 @@ impl PendingDecisions {
             if self.more_human {
                 out.push_str("  … more: tend review queue\n");
             }
+        }
+        if self.fyi > 0 {
+            let _ = writeln!(
+                out,
+                "{} FYI{} (not your turn): tend review queue",
+                self.fyi,
+                if self.fyi == 1 { "" } else { "s" }
+            );
         }
         if self.reviews > 0 {
             let _ = writeln!(
@@ -382,7 +392,15 @@ async fn pending_decisions(client: &Client) -> PendingDecisions {
             let read = queue.items.len();
             for item in queue.items {
                 if let tend::decision_queue::PendingItem::HumanRequest(entry) = item {
-                    pending.human.push(entry);
+                    // An FYI is not a question for you.
+                    if entry
+                        .attention
+                        .is_some_and(tend::collaboration::fyi::Attention::is_fyi)
+                    {
+                        pending.fyi += 1;
+                    } else {
+                        pending.human.push(entry);
+                    }
                 }
             }
             pending.more_human = queue.truncated && pending.human.len() == read;

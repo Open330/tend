@@ -117,6 +117,7 @@ fn build_case(case: &Value, now: OffsetDateTime) -> Value {
             "finished_shown": counts["finished_shown"],
             "finished_older": counts["finished_older"],
             "finished_stale": counts["finished_stale"],
+            "finished_earlier": counts["finished_earlier"],
             "reviewed": counts["reviewed"],
         },
     })

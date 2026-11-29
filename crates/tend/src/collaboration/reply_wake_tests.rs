@@ -488,6 +488,8 @@ fn legacy_rows_derive_their_release_from_timestamps() {
 
 fn legacy_request(pair: &Pair) -> CollaborationRequest {
     CollaborationRequest {
+        fyi: false,
+        seen: None,
         execute_scope: None,
         allow_path_overlap: false,
         decision: None,

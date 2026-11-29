@@ -295,6 +295,8 @@ async fn route(
         | RequestBody::SystemAskCleanup { .. }
         | RequestBody::DecisionKeep { .. }
         | RequestBody::DecisionCloseUnanswerable { .. }
+        | RequestBody::DecisionSeen { .. }
+        | RequestBody::DecisionSeenOnHost { .. }
         | RequestBody::DecisionKeepOnHost { .. }
         | RequestBody::DecisionCloseOnHost { .. }) => {
             Box::pin(decisions::handle(ctx, conn, turn, body)).await

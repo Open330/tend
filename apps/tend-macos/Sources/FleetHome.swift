@@ -720,8 +720,8 @@ enum FleetTurnItem: Identifiable, Sendable {
 
 /// Home's numbers, each with one meaning (apps/shared/Design/COUNTS.md),
 /// as `FleetBoard.counts` works them out. Your turn is its units and
-/// decisions without the questions nobody can answer, and is also the
-/// rail's Home badge; In progress and Finished count their folded units
+/// decisions without the questions nobody can answer and without FYIs,
+/// and is also the rail's Home badge; In progress and Finished count their folded units
 /// too; Finished leaves out what Looks Good set aside, which is
 /// `reviewed`. Decided history is never counted.
 struct FleetCounts: Equatable, Sendable {
@@ -731,10 +731,18 @@ struct FleetCounts: Equatable, Sendable {
     /// Of `finished`, the main list: recent, not an empty session or a
     /// possible helper. Finished's header.
     var finishedShown = 0
-    /// Of `finished`, the "N older" and "N idle over a week" rows.
+    /// Of `finished`, idle over a day and idle over a week (tendd's
+    /// `AgeGroup`). Both fold into the one Earlier row.
     var finishedOlder = 0
     var finishedStale = 0
     var reviewed = 0
+    /// Declared FYIs (`collaboration_fyi_v1`): Your turn's FYI group, never
+    /// in Your turn's number or a badge. tendd's `counts.fyi`.
+    var fyi = 0
+
+    /// Of `finished`, the one Earlier row: every unit idle over a day.
+    /// tendd's `counts.finished_earlier`.
+    var finishedEarlier: Int { finishedOlder + finishedStale }
 
     /// The number a lane's header shows: Finished's counts only its main
     /// list, each fold row says its own.
@@ -787,8 +795,9 @@ struct FleetTurnGroup: Identifiable, Sendable {
 extension FleetBoard {
     /// How long a finished unit stays in the Finished lane's main list.
     static let recentFinish: TimeInterval = 24 * 3600
-    /// Idle longer than this, a finished unit folds into "N idle over a
-    /// week", after "N older".
+    /// Idle longer than this, a finished unit is `stale` (tendd's
+    /// `AgeGroup`); in Home it folds into Earlier like any unit idle over
+    /// `recentFinish`.
     static let staleFinish: TimeInterval = 7 * 24 * 3600
 
     /// Units grouped by project, a project placed where its first unit
@@ -858,7 +867,9 @@ extension FleetBoard {
     /// filter leaves.
     static func counts(works: [FleetWork], decisions: [FleetDecision], marks: FleetReviewMarks, now: Date = .now) -> FleetCounts {
         var counts = FleetCounts()
-        counts.yourTurn = decisions.lazy.filter { !$0.isUnanswerable }.count
+        // Your turn is decisions only: an FYI is not the person's turn.
+        counts.yourTurn = decisions.lazy.filter(\.isYourTurn).count
+        counts.fyi = decisions.lazy.filter(\.isFYI).count
         for work in works {
             switch work.lane {
             case .needsYou: counts.yourTurn += 1

@@ -49,6 +49,11 @@ struct FleetDecision: Identifiable, Hashable, Sendable {
     /// host Home does not decide reviews for. Listed and counted, as tendd
     /// counts it, but decided only on that host.
     var observeOnly = false
+    /// The asker declared it FYI (`collaboration_fyi_v1`): information, no
+    /// answer owed. Listed in Your turn's FYI group with Seen, never in Your
+    /// turn's number or any badge. A question nobody can answer is folded
+    /// as that instead, as tendd's board does.
+    var isFYI = false
 
     /// Whether `host` only lets this Mac look: an observe-mode Fleet host.
     static func observes(_ host: TendFleetHostIdentity) -> Bool {
@@ -60,6 +65,10 @@ struct FleetDecision: Identifiable, Hashable, Sendable {
     var decidedElsewhere: Bool { decidedOnDashboard || observeOnly }
 
     var isUnanswerable: Bool { unanswerable != nil }
+
+    /// Counted as the person's turn: a live decision, not an FYI and not a
+    /// question nobody can answer.
+    var isYourTurn: Bool { !isUnanswerable && !isFYI }
 
     /// How long a question must have waited before an unlisted asker is
     /// shown: longer than any board refresh, so a fresh asker is not
@@ -143,6 +152,7 @@ struct FleetDecision: Identifiable, Hashable, Sendable {
         isSystemAsk = entry.system == true || Self.tendServices.contains(entry.fromSessionID)
         unanswerable = entry.unanswerable
         observeOnly = Self.observes(host)
+        isFYI = entry.isFYI && entry.unanswerable == nil
     }
 
     /// The services an older tendd's own items come from.
@@ -162,6 +172,7 @@ struct FleetDecision: Identifiable, Hashable, Sendable {
         evidence = request.decision?.evidence ?? []
         isSystemAsk = Self.tendServices.contains(request.from.agentSessionID)
         observeOnly = Self.observes(message.host)
+        isFYI = request.isFYI
     }
 
     init(review item: TendReviewItem, host: TendFleetHostIdentity) {

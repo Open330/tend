@@ -66,7 +66,7 @@ struct WorkCommandCenterView: View {
                     openHosts: { model.show(.watch) }
                 )
 
-                let humanRequests = model.operatorMessages.filter { $0.isHumanRequest && $0.needsHumanDecision }
+                let humanRequests = model.operatorMessages.filter { $0.isHumanRequest && $0.needsHumanDecision && !$0.request.isFYI }
                 if !humanRequests.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
                         Label("Your decision needed", systemImage: "person.crop.circle.badge.exclamationmark")

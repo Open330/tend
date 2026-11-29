@@ -1177,6 +1177,77 @@ pub(super) async fn keep_handler(
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(super) struct SeenRequest {
+    request_id: String,
+    /// The Fleet host the FYI is on; absent (or this host's alias) for one
+    /// here.
+    #[serde(default)]
+    host: Option<String>,
+}
+
+/// `POST /api/decisions/seen`: record that the person saw one FYI
+/// (`collaboration/fyi.rs`), on this host or the Fleet host that holds it.
+/// It leaves the queue on every client; a decision is refused (409).
+pub(super) async fn seen_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    device: Option<axum::Extension<super::devices::DeviceAuth>>,
+    Json(seen): Json<SeenRequest>,
+) -> Response {
+    let (by, account) = operator_identity(&state, &headers, device.as_deref());
+    let surface = if device.is_some() { "ios" } else { "web" };
+    let hosts = fleet_hosts(&state).await;
+    let remote = remote_alias(seen.host.as_deref(), &hosts);
+    let result: Result<crate::collaboration::fyi::SeenOutcome, (StatusCode, String)> = match remote
+    {
+        Some(alias) => match &state.fleet {
+            Some(fleet) => {
+                let decider = crate::fleet_decisions::Decider {
+                    actor: &by,
+                    surface,
+                };
+                crate::fleet_decisions::seen_remote(
+                    fleet,
+                    &hosts,
+                    alias,
+                    &seen.request_id,
+                    &decider,
+                )
+                .await
+                .map_err(refusal)
+            }
+            None => Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "fleet is not enabled in tendd".into(),
+            )),
+        },
+        None => state
+            .collaboration
+            .mark_seen(&seen.request_id, surface, Some(by.clone()))
+            .await
+            .map_err(|e| subject_error(&e)),
+    };
+    let (code, outcome) = match &result {
+        Ok(_) => (StatusCode::OK, "seen".to_owned()),
+        Err((code, message)) => (*code, message.clone()),
+    };
+    audit(
+        state.decision_audit.as_ref(),
+        json!({
+            "at": time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).ok(),
+            "by": by, "account": account, "action": "seen", "id": seen.request_id,
+            "host": remote, "outcome": outcome, "status": code.as_u16(),
+        }),
+    )
+    .await;
+    match result {
+        Ok(seen) => Json(seen).into_response(),
+        Err(_) => error(code, outcome),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct CloseUnanswerableRequest {
     items: Vec<crate::collaboration::subject_check::CloseItem>,
     /// The surface: `web` or `ios` (`mac` from Tend for Mac); defaults to
@@ -1250,7 +1321,7 @@ fn subject_error(error: &E) -> (StatusCode, String) {
         {
             StatusCode::FORBIDDEN
         }
-        E::AlreadyTerminal(_) | E::SubjectCheck(_) => StatusCode::CONFLICT,
+        E::AlreadyTerminal(_) | E::SubjectCheck(_) | E::NotFyi(_) => StatusCode::CONFLICT,
         _ => StatusCode::SERVICE_UNAVAILABLE,
     };
     (code, error.to_string())

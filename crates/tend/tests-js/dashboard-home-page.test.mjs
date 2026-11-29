@@ -104,10 +104,13 @@ let serverBoard = null;
 let historyBody = { hosts: [] };
 const posts = [];
 let postGate = null;
+/// What POST /api/decisions/seen answers: {status, body}.
+let seenReply = null;
 globalThis.fetch = async (path, init = {}) => {
   if (init.method === "POST") {
     posts.push({ path, init });
     if (postGate) await postGate;
+    if (path.includes("/seen") && seenReply) return { ok: seenReply.status === 200, status: seenReply.status, json: async () => seenReply.body };
     const reply = path.includes("close-unanswerable")
       ? { closed: ["rq_a"], skipped: [{ request_id: "rq_b", reason: "no longer unanswerable" }] }
       : path.includes("/keep")
@@ -307,7 +310,8 @@ test("a Finished lane of only folded units is not empty; its header counts the m
   status.home = 200;
   await home.refresh();
   const text = lanes().text;
-  assert.match(text, /2 idle over a week/);
+  assert.match(text, /Earlier \(2\)/, "one Earlier row for everything idle over a day");
+  assert.doesNotMatch(text, /idle over a week/, "no separate week row");
   assert.doesNotMatch(text, /Nothing finished yet/, "folded units are still there");
   assert.doesNotMatch(text, /old a/, "folded until opened");
   status.home = 404;
@@ -818,6 +822,67 @@ test("questions nobody can answer fold out of Your turn; Keep and Close all send
     "the result must remain visible when the refreshed fold is empty");
   find(yourTurn(), (n) => n.tag === "button" && n.text.includes("Dismiss")).click();
   assert.doesNotMatch(yourTurn().text, /Skipped 1/, "Dismiss clears it");
+  status.home = 404;
+  serverBoard = null;
+  await home.refresh();
+});
+
+test("FYI sits below Your turn, outside its number; Seen posts and removes the row (C1-A)", async () => {
+  const fyiItem = (id, host, local) => ({
+    type: "decision", id: `human:${host}:${id}`, host, local, actionable: true, since: recent, attention: "fyi",
+    entry: { kind: "human_request", request_id: id, body: `Deployed ${id} to staging.`, created_at: recent, from_alias: "impl", attention: "fyi" },
+  });
+  serverBoard = {
+    hosts: [{ alias: "mba", local: true, state: "online" }, { alias: "mini", local: false, state: "online" }],
+    agent_count: 0, projects: [], backlog: [],
+    decision_hosts: [{ alias: "mba", local: true, control: true, decides_reviews: true }, { alias: "mini", local: false, control: true }],
+    lanes: {
+      needs_you: { count: 1, groups: [{ project: null, system: false, items: [
+        { type: "decision", id: "human:mba:req_9", host: "mba", local: true, actionable: true, since: recent, attention: "decide",
+          entry: { kind: "human_request", request_id: "req_9", body: "Ship it?", created_at: recent, attention: "decide" } },
+      ] }] },
+      fyi: { count: 2, groups: [{ project: null, system: false, items: [fyiItem("fy_1", "mba", true), fyiItem("fy_2", "mini", false)] }] },
+      running: { count: 0, groups: [] },
+      finished: { count: 0, groups: [] },
+    },
+    counts: { your_turn: 1, fyi: 2, in_progress: 0, finished: 0, coverage: "complete" },
+  };
+  status.home = 200;
+  await home.refresh();
+  const yourTurn = () => lanes().children.find((n) => n.className.includes("needsYou"));
+  let section = yourTurn();
+  assert.match(section.text, /Your turn 1 Decide or review/, "FYIs are not counted");
+  assert.equal(document.getElementById("rail-badge").textContent, "1");
+  assert.match(document.title, /^\(1\) /, "the tab title counts decisions only");
+  assert.match(section.text, /FYI 2 Not your turn/);
+  assert.match(section.text, /Deployed fy_1 to staging\./, "the body is readable");
+  const row = find(section, (n) => n.dataset?.id === "fy_1");
+  assert.equal(find(row, (n) => n.tag === "button" && n.text.includes("Answer")), null, "no answer box");
+  assert.equal(find(row, (n) => n.tag === "textarea"), null);
+  const before = posts.length;
+  row.click();
+  await settle();
+  assert.equal(posts.length, before, "opening the row marks nothing seen");
+
+  find(row, (n) => n.tag === "button" && n.text.includes("Seen")).click();
+  await settle();
+  assert.equal(posts.at(-1).path, "/api/decisions/seen");
+  assert.equal(posts.at(-1).init.headers["X-Tend-Operator"], "1");
+  assert.deepEqual(JSON.parse(posts.at(-1).init.body), { request_id: "fy_1" }, "this host: no host field");
+  section = yourTurn();
+  assert.equal(find(section, (n) => n.dataset?.id === "fy_1"), null, "the row leaves at once");
+  assert.match(section.text, /FYI 1/);
+
+  // Another host's: the host goes along; a refusal is said on the row.
+  seenReply = { status: 409, body: { error: "mini cannot take Seen: upgrade tend there" } };
+  const remote = find(section, (n) => n.dataset?.id === "fy_2");
+  find(remote, (n) => n.tag === "button" && n.text.includes("Seen")).click();
+  await settle();
+  assert.deepEqual(JSON.parse(posts.at(-1).init.body), { request_id: "fy_2", host: "mini" });
+  section = yourTurn();
+  assert.ok(find(section, (n) => n.dataset?.id === "fy_2"), "kept on an error");
+  assert.match(section.text, /mini cannot take Seen: upgrade tend there/);
+  seenReply = null;
   status.home = 404;
   serverBoard = null;
   await home.refresh();

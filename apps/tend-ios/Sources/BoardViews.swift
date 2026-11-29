@@ -157,25 +157,25 @@ struct BoardYourTurn: View {
                 ForEach(group.items) { BoardItemView(item: $0, project: group.project) }
             }
         }
+        FYIGroup()
         CantAnswerGroup()
     }
 }
 
 /// In progress or Finished from the board, with the Mac's folds: possible
-/// helpers, empty sessions and older units each behind a button, reviewed
-/// results behind "Show N reviewed".
+/// helpers, empty sessions and units idle over a day ("Earlier") each
+/// behind a button, reviewed results behind "Show N reviewed".
 struct BoardLaneItems: View {
     let board: DeviceHome
     let lane: Lane
     @State private var showsHelpers = false
     @State private var showsEmpty = false
-    @State private var showsOlder = false
-    @State private var showsStale = false
+    @State private var showsEarlier = false
     @State private var showsReviewed = false
 
     var body: some View {
         let folded = FoldedLane(board, lane: lane)
-        if folded.groups.isEmpty, lane == .inProgress, folded.helpers.isEmpty, folded.empty.isEmpty, folded.older.isEmpty, folded.stale.isEmpty {
+        if folded.groups.isEmpty, lane == .inProgress, folded.helpers.isEmpty, folded.empty.isEmpty, folded.earlier.isEmpty {
             Empty(text: lane.empty)
         }
         ForEach(folded.groups) { group in
@@ -186,8 +186,10 @@ struct BoardLaneItems: View {
         }
         fold(folded.helpers, shown: $showsHelpers, show: { String(localized: "\($0) possible helper sessions") }, hide: String(localized: "Hide possible helpers"), id: "foldHelpers")
         fold(folded.empty, shown: $showsEmpty, show: { String(localized: "\($0) empty sessions") }, hide: String(localized: "Hide empty sessions"), id: "foldEmpty")
-        fold(folded.older, shown: $showsOlder, show: { String(localized: "\($0) older") }, hide: String(localized: "Hide older"), id: "foldOlder")
-        fold(folded.stale, shown: $showsStale, show: { String(localized: "\($0) idle over a week") }, hide: String(localized: "Hide idle over a week"), id: "foldStale")
+        // One row for everything idle over a day: tendd's number when it
+        // sends one.
+        let earlier = board.earlierCount(folded)
+        fold(folded.earlier, shown: $showsEarlier, show: { _ in String(localized: "Earlier (\(earlier))") }, hide: String(localized: "Hide earlier"), id: "foldEarlier")
         // The number tendd counted when it read the Looks Good marks.
         let reviewed = board.reviewedCount(lane)
         fold(folded.reviewed, shown: $showsReviewed, show: { _ in String(localized: "Show \(reviewed) reviewed") }, hide: String(localized: "Hide reviewed"), id: "foldReviewed")
