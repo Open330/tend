@@ -3901,8 +3901,31 @@ impl CollaborationStore {
         artifacts: Vec<String>,
         report: Option<TaskReport>,
     ) -> Result<CollaborationRequest, CollaborationError> {
-        self.reply_with_provenance(caller, request_id, status, body, artifacts, report, None)
-            .await
+        self.reply_with_provenance(
+            caller, request_id, status, body, artifacts, report, None, None,
+        )
+        .await
+    }
+
+    /// Seen's write (`fyi.rs`): the mark and the terminal reply together.
+    pub(crate) async fn reply_seen(
+        &self,
+        caller: &Participant,
+        request_id: &str,
+        body: String,
+        seen: fyi::SeenMark,
+    ) -> Result<CollaborationRequest, CollaborationError> {
+        self.reply_with_provenance(
+            caller,
+            request_id,
+            RequestStatus::Completed,
+            body,
+            Vec::new(),
+            None,
+            None,
+            Some(seen),
+        )
+        .await
     }
 
     #[cfg(feature = "dashboard")]
@@ -3925,6 +3948,7 @@ impl CollaborationStore {
             Vec::new(),
             None,
             Some(approval),
+            None,
         )
         .await
     }
@@ -3939,6 +3963,7 @@ impl CollaborationStore {
         artifacts: Vec<String>,
         report: Option<TaskReport>,
         operator_approval: Option<OperatorApproval>,
+        seen: Option<fyi::SeenMark>,
     ) -> Result<CollaborationRequest, CollaborationError> {
         self.ensure_enabled()?;
         if !matches!(
@@ -4011,6 +4036,23 @@ impl CollaborationStore {
                     && previous.report == report
                     && previous.operator_approval == operator_approval
             };
+            // Seen: the mark and its reply in this one write, only on an open
+            // FYI; whatever answered it first wins (`fyi.rs`).
+            if let Some(seen) = &seen {
+                if !fyi::attention_of(request).is_fyi() {
+                    return Err(CollaborationError::NotFyi(format!(
+                        "request {request_id} is a decision, not an FYI: answer it instead"
+                    )));
+                }
+                // A Seen that raced this one already wrote both.
+                if request.seen.is_some() && request.reply.as_ref().is_some_and(identical) {
+                    return Ok(request.clone());
+                }
+                if !request.needs_human_response() {
+                    return Err(CollaborationError::AlreadyTerminal(request_id.to_string()));
+                }
+                request.seen = Some(seen.clone());
+            }
             if request.reply.as_ref().is_some_and(identical) {
                 return Ok(request.clone());
             }

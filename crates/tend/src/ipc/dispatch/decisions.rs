@@ -95,6 +95,19 @@ pub(super) async fn handle(
     turn: &mut Turn,
     body: RequestBody,
 ) -> Result<Flow, RuntimeError> {
+    // Seen: only the person, like Keep or Close on another host. Every
+    // caller is checked, a Fleet relay's too (its `via_fleet` is only an
+    // audit claim): a relay or this tendd's own Fleet runtime is not an
+    // agent, an agent's pane or a process under one is.
+    if matches!(body, RequestBody::DecisionSeen { .. })
+        && Box::pin(refuse_agent_caller(ctx, conn)).await.is_some()
+    {
+        turn.kind = "decision_seen";
+        return Ok(Flow::Respond(Response::err(
+            "only the person marks an FYI seen: run this from your own terminal, \
+             not from an agent, or use the Mac app or the dashboard",
+        )));
+    }
     let store = &ctx.store;
     let collaboration = &ctx.collaboration;
     let reviews = &ctx.reviews;

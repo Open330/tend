@@ -502,6 +502,9 @@ pub fn assemble_queue_folded(
             .then(a.request_id.cmp(&b.request_id))
     });
     human.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+    // FYIs after every decision, before the unanswerable: a page cut by
+    // `limit` drops FYIs first, never a decision.
+    let (fyi, human): (Vec<_>, Vec<_>) = human.into_iter().partition(|request| request.fyi);
     // tendd's own items (recovery, gone-sender replies) go last: an agent's
     // question or a result to review is never buried under them.
     let (system, human): (Vec<_>, Vec<_>) = human
@@ -537,6 +540,9 @@ pub fn assemble_queue_folded(
                         .map(|item| PendingItem::Review(Box::new(item))),
                 )
                 .chain(system.into_iter().map(|request| {
+                    PendingItem::HumanRequest(HumanRequestEntry::from_request(request))
+                }))
+                .chain(fyi.into_iter().map(|request| {
                     PendingItem::HumanRequest(HumanRequestEntry::from_request(request))
                 }))
                 .chain(gone.into_iter().map(PendingItem::HumanRequest)),

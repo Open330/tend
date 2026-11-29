@@ -5,9 +5,8 @@
 //! asker declared, never inferred from prose:
 //!
 //! - **FYI**: information to see, no answer owed. Only a request declared
-//!   FYI: `tend msg attention --fyi`, MCP `fyi: true`, and tendd's own
-//!   notices of a reply nobody was left to read. Its sender is never woken
-//!   for it.
+//!   FYI: `tend msg attention --fyi` or MCP `fyi: true`. Its sender is
+//!   never woken for it.
 //! - **Decide**: everything else, including every request stored before
 //!   the flag existed: an empty `decision.needed` is missing structure, not
 //!   a sign that nobody waits.
@@ -23,7 +22,6 @@ use time::OffsetDateTime;
 
 use super::{
     CollaborationError, CollaborationRequest, CollaborationStore, HumanAction, NewRequest,
-    RequestStatus,
 };
 
 /// Daemons that store [`CollaborationRequest::fyi`], classify open requests
@@ -126,8 +124,7 @@ impl CollaborationStore {
                 "unknown surface {surface:?}: one of cli, mac, web, ios"
             )));
         }
-        let transaction = self.transaction_lock.lock().await;
-        let mut row = self
+        let row = self
             .requests
             .read()
             .await
@@ -139,47 +136,30 @@ impl CollaborationStore {
                 "request {request_id} is a decision, not an FYI: answer it instead"
             )));
         }
-        if !row.needs_human_response() {
-            // Seen already and answered by Seen: the same outcome again.
-            if let (Some(seen), Some(reply)) = (row.seen.clone(), row.reply.as_ref()) {
-                if reply.body == SEEN_REPLY {
-                    return Ok(SeenOutcome {
-                        request_id: request_id.to_owned(),
-                        seen,
-                        replay: true,
-                    });
-                }
-            }
-            return Err(CollaborationError::AlreadyTerminal(request_id.to_owned()));
+        // Seen already: the same outcome again.
+        if let Some(seen) = row.seen.clone() {
+            return Ok(SeenOutcome {
+                request_id: request_id.to_owned(),
+                seen,
+                replay: true,
+            });
         }
-        let (seen, replay) = if let Some(seen) = row.seen.clone() {
-            (seen, true)
-        } else {
-            let seen = SeenMark {
-                at: OffsetDateTime::now_utc(),
-                surface: surface.to_owned(),
-                by,
-            };
-            row.seen = Some(seen.clone());
-            self.commit_request_rows(std::slice::from_ref(&row)).await?;
-            tracing::info!(request_id, surface, "the person saw an FYI");
-            (seen, false)
+        let seen = SeenMark {
+            at: OffsetDateTime::now_utc(),
+            surface: surface.to_owned(),
+            by,
         };
-        drop(transaction);
-        // The mark alone already takes it off every queue; the reply makes
-        // it terminal and is history's record. A replay retries a reply
-        // that did not land.
-        self.reply(
-            &row.to,
-            request_id,
-            RequestStatus::Completed,
-            SEEN_REPLY.into(),
-            Vec::new(),
-        )
-        .await?;
+        // One write: the mark and its reply, rechecked under the store's
+        // lock, so nothing is ever hidden and still open. An answer that
+        // landed first wins and this is refused as already answered.
+        let updated = self
+            .reply_seen(&row.to, request_id, SEEN_REPLY.into(), seen.clone())
+            .await?;
+        let replay = updated.seen.as_ref() != Some(&seen);
+        tracing::info!(request_id, surface, "the person saw an FYI");
         Ok(SeenOutcome {
             request_id: request_id.to_owned(),
-            seen,
+            seen: updated.seen.unwrap_or(seen),
             replay,
         })
     }
@@ -187,6 +167,7 @@ impl CollaborationStore {
 
 #[cfg(test)]
 mod tests {
+    use super::super::RequestStatus;
     use super::*;
     use crate::decision::Decision;
 
@@ -308,5 +289,100 @@ mod tests {
         };
         assert_eq!(seen.request.seen.as_deref(), Some(&first.seen));
         assert_eq!(seen.request.attention, Some(Attention::Fyi));
+    }
+
+    #[tokio::test]
+    async fn a_gone_senders_fyi_is_never_unanswerable_and_fyis_never_crowd_out_a_decision() {
+        let store = CollaborationStore::in_memory(super::super::CollaborationOptions::default());
+        let dir = tempfile::tempdir().unwrap();
+        let reviews = crate::review::ReviewStore::open(&dir.path().join("reviews")).unwrap();
+        let mut fyis = Vec::new();
+        for _ in 0..3 {
+            fyis.push(ask(&store, true, HumanAction::Information).await);
+        }
+        let decide = ask(&store, false, HumanAction::Choice).await;
+        let gone_decide = ask(&store, false, HumanAction::Choice).await;
+        let cause = crate::collaboration::subject_check::GoneCause::PaneGone;
+        store.fold_for_test(&fyis[0], cause).await;
+        store.fold_for_test(&gone_decide, cause).await;
+
+        let queue = crate::decision_queue::read_pending(&reviews, &store, &[], 50, true).await;
+        let ids: Vec<(String, bool, Option<Attention>)> = queue
+            .items
+            .iter()
+            .map(|item| match item {
+                crate::decision_queue::PendingItem::HumanRequest(e) => {
+                    (e.request_id.clone(), e.unanswerable.is_some(), e.attention)
+                }
+                _ => unreachable!(),
+            })
+            .collect();
+        // The decision first, then every FYI (the gone sender's too, still
+        // live), then only the unanswerable decision.
+        assert_eq!(ids[0], (decide.clone(), false, Some(Attention::Decide)));
+        assert!(ids[1..4]
+            .iter()
+            .all(|(_, folded, attention)| !folded && *attention == Some(Attention::Fyi)));
+        assert_eq!(ids[4], (gone_decide.clone(), true, Some(Attention::Decide)));
+        assert_eq!(queue.unanswerable_count, 1);
+
+        // A page that fits one item holds the decision, not an FYI.
+        let page = crate::decision_queue::read_pending(&reviews, &store, &[], 1, true).await;
+        assert!(page.truncated);
+        assert!(matches!(&page.items[0],
+            crate::decision_queue::PendingItem::HumanRequest(e) if e.request_id == decide));
+
+        // The gone sender's FYI is still cleared by Seen.
+        assert!(!store.mark_seen(&fyis[0], "mac", None).await.unwrap().replay);
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_landed_first_wins_over_seen() {
+        let store = CollaborationStore::in_memory(super::super::CollaborationOptions::default());
+        let fyi = ask(&store, true, HumanAction::Information).await;
+        let to = store.requests.read().await.get(&fyi).unwrap().to.clone();
+        store
+            .reply(
+                &to,
+                &fyi,
+                RequestStatus::Completed,
+                "thanks".into(),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.mark_seen(&fyi, "web", None).await,
+            Err(CollaborationError::AlreadyTerminal(_))
+        ));
+        let row = store.requests.read().await.get(&fyi).cloned().unwrap();
+        assert!(row.seen.is_none());
+        assert_eq!(row.reply.unwrap().body, "thanks");
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_leaves_the_fyi_open_unseen_and_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CollaborationStore::load(super::super::CollaborationOptions {
+            path: Some(dir.path().join("collaboration.json")),
+            ..super::super::CollaborationOptions::default()
+        })
+        .await
+        .unwrap();
+        let fyi = ask(&store, true, HumanAction::Information).await;
+        let db = rusqlite::Connection::open(&store.database.as_ref().unwrap().path).unwrap();
+        db.execute_batch("CREATE TRIGGER reject_request_write BEFORE INSERT ON collaboration_requests BEGIN SELECT RAISE(ABORT,'injected persistence failure'); END;").unwrap();
+        assert!(store.mark_seen(&fyi, "mac", None).await.is_err());
+        let row = store.requests.read().await.get(&fyi).cloned().unwrap();
+        assert!(row.seen.is_none());
+        assert!(row.needs_human_response());
+        let dir2 = tempfile::tempdir().unwrap();
+        let reviews = crate::review::ReviewStore::open(&dir2.path().join("reviews")).unwrap();
+        let queue = crate::decision_queue::read_pending(&reviews, &store, &[], 50, true).await;
+        assert_eq!(queue.items.len(), 1);
+        // Once writes work again, Seen goes through.
+        db.execute_batch("DROP TRIGGER reject_request_write;")
+            .unwrap();
+        assert!(!store.mark_seen(&fyi, "mac", None).await.unwrap().replay);
     }
 }

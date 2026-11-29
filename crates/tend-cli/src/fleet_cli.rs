@@ -1258,6 +1258,10 @@ fn render_hosts(
 
 /// What ATTN says for one host: its decisions (`collaboration/fyi.rs`),
 /// read from its decision queue, never FYIs or questions nobody can answer.
+/// It counts queue items: each question, each result to review and each
+/// agent waiting in its pane. Home's Your turn counts cards instead (two
+/// agents blocked in one Work are one card), so the two are separate
+/// numbers and named so in docs/FLEET.md.
 /// `N+` when the queue was cut or part of it unreadable, or when only the
 /// agents waiting in their panes are known; `?` when nothing reliable is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1301,9 +1305,10 @@ fn decide_count(queue: &tend::decision_queue::PendingQueue) -> DecideCount {
 }
 
 /// When a host's queue cannot be read: the agents waiting in their panes are
-/// decisions too, so they are a floor; with no live agent list, unknown.
+/// decisions too, so they are a floor, but only from a host online now; a
+/// cached snapshot of an offline or lagging host says nothing current.
 fn fallback_count(host: &FleetHostSnapshot) -> DecideCount {
-    if host.remote.is_some() {
+    if host.remote.is_some() && host.state == tend::fleet::FleetHostState::Online {
         DecideCount::AtLeast(host.needs_attention())
     } else {
         DecideCount::Unknown

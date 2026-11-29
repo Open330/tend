@@ -353,8 +353,8 @@ Every open question to the person is one of two things, read only from what
 its asker declared (`collaboration_fyi_v1`):
 
 - **FYI**: information to see, with no answer owed. Only a question declared
-  FYI: `tend msg attention BODY --fyi`, MCP `tend_request_attention` with
-  `fyi: true`, and tend's own notice of a reply whose sender is gone. An FYI
+  FYI: `tend msg attention BODY --fyi` or MCP `tend_request_attention` with
+  `fyi: true`. An FYI
   takes `action information` and no `decision_needed` or options, and its
   sender is never woken for it.
 - **Decide**: everything else, including every question stored before the
@@ -372,5 +372,12 @@ Mac, web and iOS (`decision_seen`, `decision_seen_on_host`, `POST
 /api/decisions/seen`, Fleet `fleet_decision_seen_v1`) record who saw it,
 from where and when on the host that holds it, then complete it with
 "Seen by the person. This FYI needed no answer." Every client reading that
-host stops listing it, and history shows it as seen. Seen is refused on a
-decision: answer it instead.
+host stops listing it, and history shows it as seen. The mark and that
+reply are one write: a failed write leaves the FYI open and listed, and an
+answer that landed first wins. Seen is refused on a decision (answer it
+instead), and to an agent: like Keep or Close on another host, only the
+person marks an FYI seen.
+
+FYIs come after every decision in the queue, so a page cut by its limit
+drops FYIs first. An FYI is never folded as "can't be answered": it needs
+nobody to answer it, and Seen clears it after its sender is gone.
