@@ -29,6 +29,24 @@ impl Client {
         field(&response, "review_item")
     }
 
+    /// Open one result held by this daemon. The Fleet controller handles
+    /// host routing before handing off the ID to the source relay.
+    pub async fn review_evidence_diff(
+        &self,
+        review_id: &str,
+    ) -> Result<crate::review_evidence::ReviewEvidenceDiff, RuntimeError> {
+        let req = serde_json::json!({
+            "protocol": PROTOCOL_VERSION,
+            "kind": "review_evidence_diff",
+            "review_id": review_id,
+        });
+        let response = self.call_with_timeout(&req, Duration::from_secs(5)).await?;
+        if !response["ok"].as_bool().unwrap_or(false) {
+            return Err(super::response_error(&response));
+        }
+        field(&response, "review_evidence_diff")
+    }
+
     pub async fn review_get(&self, id: &str) -> Result<ReviewItem, RuntimeError> {
         let req = serde_json::json!({
             "protocol": PROTOCOL_VERSION,

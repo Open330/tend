@@ -149,7 +149,7 @@ pub struct AppState {
     pub fleet: Option<FleetRuntime>,
     /// Durable operator-authored work metadata. Execution topology remains in
     /// the backend; only workflow annotations are stored here.
-    work_store: Arc<tokio::sync::Mutex<WorkStore>>,
+    pub(super) work_store: Arc<tokio::sync::Mutex<WorkStore>>,
     /// 1-second cache for the `agents_by_state` histogram. See the
     /// [`AGENTS_BY_STATE_CACHE_TTL`] doc-comment for the perf rationale
     /// and the eventual plan to replace this with per-state atomics.
@@ -462,6 +462,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/decisions/history",
             get(super::decisions::history_handler),
+        )
+        .route(
+            "/api/decisions/reviews/{id}/evidence",
+            get(super::decisions::review_evidence_handler),
         )
         .route(
             "/api/decisions/reviews/{id}",
@@ -1347,6 +1351,13 @@ async fn fleet_command_handler(
         )
             .into_response();
     };
+    if matches!(request.operation, FleetOperation::ReviewEvidenceDiff { .. }) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "open evidence through /api/decisions/reviews/{id}/evidence" })),
+        )
+            .into_response();
+    }
     // A review decision carries the person who took it: only the audited
     // `/api/decisions/reviews/{id}` route, which names them itself, sends one.
     if matches!(request.operation, FleetOperation::ReviewDispose { .. }) {
@@ -4278,6 +4289,119 @@ mod tests {
         assert_eq!(close_line["action"], "close_unanswerable");
         assert_eq!(close_line["status"], 200);
         assert!(lines.iter().all(|line| line["by"] == "web:token"));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // shared Fleet fixture covers refusal and both source replies
+    async fn review_evidence_routes_the_exact_id_to_its_control_host() {
+        use crate::fleet::{FleetCommandResult, HostAccessMode};
+        use crate::review_evidence::{
+            DiffFile, DiffStatus, DiffSummary, ReviewEvidenceDiff, CAPABILITY,
+        };
+
+        let store = Arc::new(crate::fleet::FleetStore::new());
+        let mut control = fleet_host("rtzr", "dev");
+        control.mode = HostAccessMode::Control;
+        control.capabilities.push(CAPABILITY.to_owned());
+        let mut observe = fleet_host("observe", "dev");
+        observe.capabilities.push(CAPABILITY.to_owned());
+        let mut old = fleet_host("old", "dev");
+        old.mode = HostAccessMode::Control;
+        for host in [control, observe, old] {
+            store.upsert_host(host).await;
+        }
+        let (runtime, mut commands) = FleetRuntime::new(store);
+        let app = router(state_with_token("s3cret").with_fleet(Some(runtime)));
+        let path = "/api/decisions/reviews/rv_fixture/evidence";
+        let request = |host, token| {
+            let app = app.clone();
+            let uri = format!("{path}?host={host}");
+            async move {
+                let mut request = Request::builder().uri(uri);
+                if let Some(token) = token {
+                    request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+                }
+                app.oneshot(request.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(
+            request("rtzr", None).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            request("observe", Some("s3cret")).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            body_json(request("old", Some("s3cret")).await).await["reason"],
+            "unsupported"
+        );
+        assert_eq!(
+            body_json(request("missing", Some("s3cret")).await).await["reason"],
+            "host_unreachable"
+        );
+        let source = tokio::spawn(async move {
+            let command = commands.recv().await.unwrap();
+            assert_eq!(command.host, "rtzr");
+            let FleetOperation::ReviewEvidenceDiff { review_id } = command.operation else {
+                panic!("unexpected operation");
+            };
+            assert_eq!(review_id, "rv_fixture");
+            let evidence = ReviewEvidenceDiff {
+                review_id,
+                host: "local".into(),
+                evidence: DiffStatus::Available {
+                    base_revision: "a".repeat(40),
+                    revision: "b".repeat(40),
+                    summary: DiffSummary {
+                        files: 1,
+                        added: 1,
+                        ..DiffSummary::default()
+                    },
+                    files: vec![DiffFile {
+                        path: "result".into(),
+                        old_path: None,
+                        status: 'A',
+                        added: Some(1),
+                        deleted: Some(0),
+                    }],
+                    files_omitted: 0,
+                    private_paths_omitted: 0,
+                    diff: "+source content".into(),
+                    truncated: false,
+                },
+            };
+            command
+                .reply
+                .send(Ok(FleetCommandResult::review_evidence_diff(
+                    evidence.clone(),
+                )))
+                .unwrap();
+            let command = commands.recv().await.unwrap();
+            let mismatched = ReviewEvidenceDiff {
+                review_id: "rv_someone_else".into(),
+                ..evidence
+            };
+            command
+                .reply
+                .send(Ok(FleetCommandResult::review_evidence_diff(mismatched)))
+                .unwrap();
+        });
+        let response = request("rtzr", Some("s3cret")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers()[header::CACHE_CONTROL]
+            .to_str()
+            .unwrap()
+            .contains("no-store"));
+        let result = body_json(response).await;
+        assert_eq!(result["review_id"], "rv_fixture");
+        assert_eq!(result["host"], "rtzr");
+        assert_eq!(result["diff"], "+source content");
+        let result = body_json(request("rtzr", Some("s3cret")).await).await;
+        assert_eq!(result["reason"], "source_mismatch");
+        source.await.unwrap();
     }
 
     #[tokio::test]

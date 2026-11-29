@@ -86,6 +86,11 @@ pub(super) enum RequestBody {
     ReviewCreate {
         review: Box<crate::review::NewReview>,
     },
+    ReviewEvidenceDiff {
+        review_id: String,
+        #[serde(default)]
+        host: Option<String>,
+    },
     ReviewGet {
         id: String,
     },
@@ -1223,6 +1228,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     collaboration::USER_AUTHORIZED_DELIVERY_CAPABILITY,
     "pipeline_runs_v1",
     crate::review::REVIEW_CAPABILITY,
+    crate::review_evidence::CAPABILITY,
     "turn_evidence_v1",
     crate::review::REVIEW_RECORD_CAPABILITY,
     crate::decision::REVIEW_DECISION_CAPABILITY,
@@ -1481,6 +1487,8 @@ pub struct Response {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review_item: Option<Box<crate::review::ReviewItem>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_evidence_diff: Option<Box<crate::review_evidence::ReviewEvidenceDiff>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub review_items: Option<Vec<crate::review::ReviewItem>>,
     /// With `review_items`: another page follows.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1633,6 +1641,7 @@ impl Response {
             pipeline_runs: None,
             pipeline_run: None,
             review_item: None,
+            review_evidence_diff: None,
             review_items: None,
             review_has_more: None,
             review_summary: None,

@@ -1511,6 +1511,16 @@ async fn fleet_snapshot_selector_and_command_round_trip_over_ipc() {
         .await
         .expect_err("refused before it reaches the host");
     assert!(refused.to_string().contains("Needs you"), "{refused}");
+    let refused = client
+        .fleet_execute(
+            "dev",
+            &FleetOperation::ReviewEvidenceDiff {
+                review_id: "rv_1".into(),
+            },
+        )
+        .await
+        .expect_err("generic Fleet IPC cannot dispatch review evidence");
+    assert!(refused.to_string().contains("dedicated"), "{refused}");
     // Nor a Keep or a Close all on another host's questions.
     for operation in [
         FleetOperation::DecisionKeep {
