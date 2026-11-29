@@ -515,6 +515,9 @@ impl WorkEdit {
         if self.create_only && !created {
             return Err(format!("work {} already exists", identity.work_id));
         }
+        if !created && self.checkout.is_some() {
+            return Err("the task checkout is recorded when the Work is created".into());
+        }
         let mut record = record.unwrap_or_else(|| WorkRecord {
             identity: identity.clone(),
             metadata: WorkMetadata {
@@ -1751,6 +1754,25 @@ mod tests {
         };
         let made = create().apply(&identity, None, now).unwrap();
         assert!(made.plan.as_ref().unwrap().checkout.is_some());
+        let replacement = WorkEdit {
+            checkout: Some(WorkCheckout {
+                selected: crate::test_paths::abs("/src/other"),
+                path: crate::test_paths::abs("/src/other"),
+                ..WorkCheckout::default()
+            }),
+            ..WorkEdit::default()
+        };
+        let error = replacement
+            .apply_as(
+                &identity,
+                Some(made.clone()),
+                now,
+                &crate::work_verify::Declarer::Agent {
+                    session_id: "worker".into(),
+                },
+            )
+            .unwrap_err();
+        assert!(error.contains("checkout is recorded"), "{error}");
         assert!(create().apply(&identity, Some(made), now).is_err());
         let relative = WorkEdit {
             checkout: Some(WorkCheckout {

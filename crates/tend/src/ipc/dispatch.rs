@@ -285,6 +285,7 @@ async fn route(
         | RequestBody::Capture { .. }) => Box::pin(agents::handle(ctx, conn, turn, body)).await,
         body @ (RequestBody::ReviewCreate { .. }
         | RequestBody::ReviewGet { .. }
+        | RequestBody::ReviewEvidenceDiff { .. }
         | RequestBody::ReviewList { .. }
         | RequestBody::ReviewSummary
         | RequestBody::ReviewDispose { .. }
