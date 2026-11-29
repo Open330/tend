@@ -538,6 +538,32 @@ async fn handle_request(
                 result: Box::new(FleetCommandResult::review_dispose(outcome)),
             })
         }
+        RelayRequest::DecisionAnswer {
+            request_id,
+            collaboration_request_id,
+            status,
+            body,
+            generation,
+            submission,
+        } => {
+            // As this host's operator console, like the queue it was read
+            // from; the store checks the generation and key itself.
+            let request = client
+                .collaboration_reply_as_operator(
+                    &tend::decision_queue::operator_origin(),
+                    &collaboration_request_id,
+                    status,
+                    &body,
+                    generation,
+                    &submission,
+                )
+                .await
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            Ok(RelayFrame::Result {
+                request_id,
+                result: Box::new(FleetCommandResult::collaboration_request(request)),
+            })
+        }
         RelayRequest::DecisionKeep { request_id, keep } => {
             // As this host's operator, like a review decision; the daemon
             // records where it came from in its collaboration audit.

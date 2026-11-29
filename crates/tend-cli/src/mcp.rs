@@ -6699,6 +6699,7 @@ mod tests {
         let mut request = crate::collaboration_output::fixture();
         request.status = RequestStatus::Completed;
         request.reply = Some(tend::collaboration::CollaborationReply {
+            submission: None,
             operator_approval: None,
             report: None,
             status: RequestStatus::Completed,
@@ -8617,6 +8618,7 @@ mod tests {
         let mut newer = crate::collaboration_output::fixture();
         newer.status = RequestStatus::Completed;
         newer.reply = Some(tend::collaboration::CollaborationReply {
+            submission: None,
             operator_approval: None,
             report: None,
             status: RequestStatus::Completed,

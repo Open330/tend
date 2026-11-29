@@ -1485,6 +1485,7 @@ mod tests {
             work_id: Some("storage".into()),
             created_at: datetime!(2026-11-12 11:00 UTC),
             generation: None,
+            updates: Vec::new(),
             system: false,
             unanswerable: None,
         };

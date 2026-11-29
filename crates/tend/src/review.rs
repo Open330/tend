@@ -209,6 +209,10 @@ pub struct ReviewDisposition {
     pub at: OffsetDateTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// The person's client key and sender (`decision_submission_v1`), when
+    /// decided through the operator routes with one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission: Option<crate::decision::Submission>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -351,6 +355,10 @@ pub enum ReviewError {
     NotFound(String),
     #[error("{0}")]
     Conflict(String),
+    /// A decision sent for another generation of this item; nothing was
+    /// recorded (`decision_submission_v1`).
+    #[error("review {id} is generation {generation}")]
+    Changed { id: String, generation: u64 },
     #[error("review store unavailable: {0}")]
     Unavailable(String),
     #[error("review store: {0}")]
@@ -686,7 +694,7 @@ impl ReviewStore {
                 kind,
                 by,
                 note,
-                false,
+                Exact::Kind,
                 OffsetDateTime::now_utc(),
             )
             .map(|(item, _)| item)
@@ -717,12 +725,64 @@ impl ReviewStore {
                 kind,
                 by,
                 note,
-                true,
+                Exact::Content,
                 OffsetDateTime::now_utc(),
             )
         })
         .await
     }
+
+    /// [`Self::dispose_exact`] for a person's decision sent under a client
+    /// key (`decision_submission_v1`), checked in the same transaction: a
+    /// `generation` other than the item's is [`ReviewError::Changed`]; an
+    /// existing disposition is a replay only when recorded under the same
+    /// key and sender with the same kind and note, anything else a
+    /// conflict.
+    pub async fn dispose_submitted(
+        &self,
+        id: String,
+        kind: DispositionKind,
+        by: ReviewActor,
+        note: Option<String>,
+        generation: Option<u64>,
+        submission: crate::decision::Submission,
+    ) -> Result<(ReviewItem, bool), ReviewError> {
+        by.validate_client()?;
+        if let Some(note) = &note {
+            bounded("note", note, MAX_NOTE_BYTES, Text::Prose)?;
+        }
+        if !submission.valid() {
+            return Err(ReviewError::Invalid("invalid submission".into()));
+        }
+        self.with(move |connection| {
+            dispose(
+                connection,
+                &id,
+                kind,
+                by,
+                note,
+                Exact::Submitted {
+                    generation,
+                    submission,
+                },
+                OffsetDateTime::now_utc(),
+            )
+        })
+        .await
+    }
+}
+
+/// How an existing disposition must match for a new one to be a replay.
+enum Exact {
+    /// The same kind.
+    Kind,
+    /// The same kind and note.
+    Content,
+    /// The same kind, note and submission; and the item at `generation`.
+    Submitted {
+        generation: Option<u64>,
+        submission: crate::decision::Submission,
+    },
 }
 
 /// Create the database owner-only, or tighten an existing one, through the
@@ -941,6 +1001,7 @@ fn record(
         by,
         at: now,
         note,
+        submission: None,
     });
     tx.execute(
         "UPDATE review_items SET disposed_at_ns = ?2, body = ?3 WHERE id = ?1",
@@ -961,14 +1022,31 @@ fn dispose(
     kind: DispositionKind,
     by: ReviewActor,
     note: Option<String>,
-    exact: bool,
+    exact: Exact,
     now: OffsetDateTime,
 ) -> Result<(ReviewItem, bool), ReviewError> {
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut item = load(&tx, id)?.ok_or_else(|| ReviewError::NotFound(id.to_owned()))?;
     if let Some(existing) = &item.disposition {
-        if existing.kind == kind && (!exact || existing.note == note) {
+        let same = match &exact {
+            Exact::Kind => existing.kind == kind,
+            Exact::Content => existing.kind == kind && existing.note == note,
+            Exact::Submitted { submission, .. } => {
+                existing.kind == kind
+                    && existing.note == note
+                    && existing.submission.as_ref().is_some_and(|recorded| {
+                        recorded.key == submission.key && recorded.actor == submission.actor
+                    })
+            }
+        };
+        if same {
             return Ok((item, true));
+        }
+        if matches!(exact, Exact::Submitted { .. }) {
+            return Err(ReviewError::Conflict(format!(
+                "review {id} is already {}",
+                existing.kind.as_str()
+            )));
         }
         if existing.kind == kind {
             return Err(ReviewError::Conflict(format!(
@@ -981,12 +1059,26 @@ fn dispose(
             existing.kind.as_str()
         )));
     }
+    let submission = match exact {
+        Exact::Submitted {
+            generation: Some(seen),
+            ..
+        } if seen != item.generation => {
+            return Err(ReviewError::Changed {
+                id: id.to_owned(),
+                generation: item.generation,
+            });
+        }
+        Exact::Submitted { submission, .. } => Some(submission),
+        Exact::Kind | Exact::Content => None,
+    };
     let actor_kind = by.kind;
     item.disposition = Some(ReviewDisposition {
         kind,
         by,
         at: now,
         note,
+        submission,
     });
     tx.execute(
         "UPDATE review_items SET disposed_at_ns = ?2, body = ?3 WHERE id = ?1",

@@ -1349,10 +1349,13 @@ async fn fleet_command_handler(
     };
     // A review decision carries the person who took it: only the audited
     // `/api/decisions/reviews/{id}` route, which names them itself, sends one.
-    if matches!(request.operation, FleetOperation::ReviewDispose { .. }) {
+    if matches!(
+        request.operation,
+        FleetOperation::ReviewDispose { .. } | FleetOperation::DecisionAnswer { .. }
+    ) {
         return (
             StatusCode::FORBIDDEN,
-            Json(json!({ "error": "decide review items through /api/decisions/reviews/{id}" })),
+            Json(json!({ "error": "decide through /api/decisions/reviews/{id} or /api/decisions/requests/{id}" })),
         )
             .into_response();
     }
@@ -4389,6 +4392,7 @@ mod tests {
                                     replay: false,
                                 },
                                 "rv_done" => FleetReviewOutcome::Conflict {
+                                    item: None,
                                     message: "review rv_done is already returned".into(),
                                 },
                                 "rv_bad" => FleetReviewOutcome::Invalid {
@@ -4494,6 +4498,8 @@ mod tests {
             (
                 "ctl".to_owned(),
                 FleetReviewDispose {
+                    generation: None,
+                    submission: None,
                     id: "rv_ok".into(),
                     disposition: crate::review::DispositionKind::Accepted,
                     by: "web:token".into(),

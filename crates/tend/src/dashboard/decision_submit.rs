@@ -7,31 +7,40 @@
 //!   again, unchanged, with every retry of it. A new decision (or the same
 //!   one with any field changed, an edited answer included) gets a new key.
 //! - `generation`: the item's `generation` as the client read it. A
-//!   question's grows when its asker adds to it; an answer to an older one
-//!   is refused (409, nothing recorded) so the person reads the addition
-//!   first. A review item's never changes; a mismatch is refused the same
-//!   way.
+//!   question's grows when its asker adds to it (the queue lists the
+//!   additions); an answer to an older one is refused (409, nothing
+//!   recorded) so the person reads them first. A review item's never
+//!   changes; a mismatch is refused the same way.
 //!
-//! Every answer then carries a `receipt` whose `state` is what the client
+//! The key is recorded **with the decision itself** (the question's reply,
+//! the review item's disposition), with the authenticated sender, in the
+//! same store transaction that checks the generation, on the host that
+//! holds the item (over Fleet, `fleet_decision_submission_v1`). A retry is
+//! therefore proven by the record: the same key, sender and content is a
+//! replay; anything else already recorded is someone's earlier decision.
+//! Nothing is kept beside the stores, so a cut-off request, a restart or a
+//! dropped handler leaves nothing to reconcile: the next try reads the
+//! record. The store write runs in its own task, so a client that goes away
+//! mid-write never cancels it half-way.
+//!
+//! Every keyed answer carries a `receipt` whose `state` is what the client
 //! shows:
 //!
-//! - `recorded`: this decision is recorded (now, or by an earlier try of
-//!   this submission whose answer was lost).
-//! - `recorded_earlier`: someone already decided it, and that was this same
-//!   person and client in an earlier submission (an edited retry after a
-//!   lost answer); the recorded decision is in `outcome`/`answer`/`note`.
-//! - `answered_elsewhere`: someone else decided it first: `outcome`, `by`,
-//!   `at` and the recorded `answer` or `note` when the host says them, else
-//!   its words in `detail`. Nothing of this submission was recorded.
-//! - `changed`: the item changed since it was read (`generation` is the
-//!   current one). Nothing was recorded.
-//! - `pending`: the same submission is being recorded right now (202).
+//! - `recorded`: this decision is recorded under this key (now, or by an
+//!   earlier try whose answer was lost).
+//! - `recorded_earlier` (409): the same sender's earlier decision, under
+//!   another key, is what is recorded (an edited retry after a lost
+//!   answer); `outcome`/`answer`/`note` say what it was.
+//! - `answered_elsewhere` (409): someone else decided first: `outcome`,
+//!   `by`, `at`, the recorded `answer` or `note`, or the host's words in
+//!   `detail`. Nothing of this submission was recorded.
+//! - `changed` (409): the item changed since it was read (`generation` is
+//!   the current one). Nothing was recorded.
 //!
-//! Without a receipt (a 5xx, a timeout, no response at all) the outcome is
-//! unknown: the client keeps the draft and the key and retries; the retry
-//! reads what is recorded before writing anything (see
-//! [`super::devices::Begin`] and the stores' replay of an identical
-//! decision), so the asker never gets a second reply.
+//! Without a receipt (no answer, a 5xx) the outcome is unknown: the client
+//! keeps the draft and the key and sends it again. The same key and sender
+//! with another decision is a 422. A Fleet host too old to check a key is
+//! answered as before, and its receipt says `"checked": false`.
 use axum::{
     http::StatusCode,
     response::{IntoResponse, Json, Response},
@@ -39,122 +48,79 @@ use axum::{
 use serde_json::{json, Value};
 use std::future::Future;
 
-use super::devices::{Begin, DeviceAuth};
-use super::server::AppState;
+use crate::decision::Submission;
 
 /// How much of a recorded answer or note a receipt repeats.
 const EXCERPT_CHARS: usize = 280;
 
-pub(super) struct Submit<'a> {
-    pub key: Option<&'a str>,
-    pub actor: String,
-    pub item: String,
-    /// Everything the decision depends on, for the key's fingerprint.
-    pub payload: Value,
-}
-
-/// Whose keys these are: a paired device's id, else the web operator's
-/// label (`web:<email>`, `web:token`).
-pub(super) fn actor(device: Option<&DeviceAuth>, by: &str) -> String {
-    device.map_or_else(|| by.to_owned(), |device| format!("device:{}", device.id))
-}
-
-/// What a submission decides: `<host>/<kind>/<id>`, `local` for here.
-pub(super) fn item(host: Option<&str>, kind: &str, id: &str) -> String {
-    format!("{}/{kind}/{id}", host.unwrap_or("local"))
-}
-
-fn fingerprint(item: &str, payload: &Value) -> Vec<u8> {
-    use sha2::{Digest, Sha256};
-    let mut hash = Sha256::new();
-    for part in [item.to_owned(), payload.to_string()] {
-        hash.update((part.len() as u64).to_le_bytes());
-        hash.update(part.as_bytes());
+/// The authenticated sender, for keys: a device by id, a signed-in
+/// operator by issuer and subject, else the token. `account` is the audit
+/// identity [`super::decisions::operator_identity`] returns.
+pub(super) fn actor(
+    device: Option<&super::devices::DeviceAuth>,
+    by: &str,
+    account: &Value,
+) -> String {
+    if let Some(device) = device {
+        return format!("device:{}", device.id);
     }
-    hash.finalize().to_vec()
+    match (
+        account.get("issuer").and_then(Value::as_str),
+        account.get("subject").and_then(Value::as_str),
+    ) {
+        (Some(issuer), Some(subject)) => format!("oidc:{issuer}#{subject}"),
+        _ => by.to_owned(),
+    }
 }
 
-/// Responses worth keeping for a key: the decision's final outcome. Any
-/// other (a host not answering, a store not open) leaves the submission
-/// to be applied again on its next retry.
-fn settles(status: StatusCode) -> bool {
-    matches!(
-        status,
-        StatusCode::OK | StatusCode::BAD_REQUEST | StatusCode::CONFLICT
-    )
-}
-
-/// Apply `decide` under the submission's key, or answer for the key
-/// without applying anything.
-pub(super) async fn run<F>(state: &AppState, submit: Submit<'_>, decide: F) -> Response
-where
-    F: Future<Output = (StatusCode, Value)>,
-{
-    let Some(key) = submit.key else {
-        let (status, body) = decide.await;
-        return (status, Json(body)).into_response();
+/// The submission a request names, checked; `Err` is the response.
+pub(super) fn submission(
+    key: Option<&str>,
+    actor: String,
+    by: &str,
+) -> Result<Option<Submission>, Box<Response>> {
+    let Some(key) = key else { return Ok(None) };
+    let submission = Submission {
+        key: key.to_ascii_lowercase(),
+        actor,
+        by: Some(by.to_owned()),
     };
-    if uuid::Uuid::parse_str(key).is_err() {
-        return refuse(StatusCode::BAD_REQUEST, "submission must be a UUID");
-    }
-    let print = fingerprint(&submit.item, &submit.payload);
-    let begin = state
-        .devices
-        .begin_submission(&submit.actor, key, &print, &submit.item);
-    match begin {
-        // Nothing applied: without the reservation a lost answer could not
-        // be told apart later.
-        Err(error) => refuse(
-            StatusCode::SERVICE_UNAVAILABLE,
-            format!("could not record this submission: {error}"),
-        ),
-        Ok(Begin::Settled(status, body)) => (
-            StatusCode::from_u16(status).unwrap_or(StatusCode::OK),
-            Json(body),
-        )
-            .into_response(),
-        Ok(Begin::InFlight) => (
-            StatusCode::ACCEPTED,
-            Json(json!({
-                "error": "this decision is being recorded; ask again in a moment",
-                "receipt": { "state": "pending", "submission": key },
-            })),
-        )
-            .into_response(),
-        Ok(Begin::Reused) => refuse(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "this submission key was already used for a different decision",
-        ),
-        Ok(Begin::Apply) => {
-            let (status, mut body) = decide.await;
-            if let Some(receipt) = body.get_mut("receipt").and_then(Value::as_object_mut) {
-                receipt.insert("submission".into(), json!(key));
-                if receipt.get("state").and_then(Value::as_str) == Some("answered_elsewhere")
-                    && state
-                        .devices
-                        .recorded_before(&submit.actor, key, &submit.item)
-                {
-                    receipt.insert("state".into(), json!("recorded_earlier"));
-                }
-            }
-            if settles(status) {
-                state
-                    .devices
-                    .settle_submission(&submit.actor, key, status.as_u16(), &body);
-            } else {
-                state.devices.release_submission(&submit.actor, key);
-            }
-            (status, Json(body)).into_response()
-        }
+    if submission.valid() {
+        Ok(Some(submission))
+    } else {
+        Err(Box::new(refuse(
+            StatusCode::BAD_REQUEST,
+            "submission must be a UUID",
+        )))
     }
 }
 
-fn refuse(status: StatusCode, message: impl Into<String>) -> Response {
+/// Run the decision in its own task: a client that disconnects drops this
+/// handler, never a store write half-way through.
+pub(super) async fn detached<F>(decide: F) -> Response
+where
+    F: Future<Output = (StatusCode, Value)> + Send + 'static,
+{
+    match tokio::spawn(decide).await {
+        Ok((status, body)) => (status, Json(body)).into_response(),
+        Err(error) => refuse(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("the decision did not finish: {error}"),
+        ),
+    }
+}
+
+pub(super) fn refuse(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({ "error": message.into() }))).into_response()
 }
 
-pub(super) fn recorded() -> Value {
-    json!({ "state": "recorded" })
+pub(super) fn recorded(submission: Option<&Submission>) -> Value {
+    json!({ "state": "recorded", "submission": submission.map(|s| &s.key) })
+}
+
+/// Recorded by a Fleet host too old to check the key: as before, unproven.
+pub(super) fn recorded_unchecked(submission: Option<&Submission>) -> Value {
+    json!({ "state": "recorded", "submission": submission.map(|s| &s.key), "checked": false })
 }
 
 pub(super) fn changed(generation: u64) -> Value {
@@ -173,31 +139,112 @@ fn rfc3339(at: time::OffsetDateTime) -> Option<String> {
         .ok()
 }
 
-/// A question someone answered first, as its reply records it.
-pub(super) fn answer_elsewhere(reply: &crate::collaboration::CollaborationReply) -> Value {
-    json!({
-        "state": "answered_elsewhere",
-        "outcome": reply.status,
-        "answer": excerpt(&reply.body),
-        "at": rfc3339(reply.at),
-        "by": reply.operator_approval.as_ref().map(|approval| &approval.recorded_by),
-    })
+/// Whose decision is recorded, against this submission.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Whose {
+    /// This sender under another key.
+    Earlier,
+    /// This key and sender, with another decision: a client bug.
+    Reused,
+    /// Anyone else, or a decision without a key.
+    Elsewhere,
 }
 
-/// A review item someone decided first, as its disposition records it.
-pub(super) fn review_elsewhere(recorded: &crate::review::ReviewDisposition) -> Value {
-    json!({
-        "state": "answered_elsewhere",
-        "outcome": recorded.kind,
-        "note": recorded.note.as_deref().map(excerpt),
-        "at": rfc3339(recorded.at),
-        "by": recorded.by.label,
-    })
+pub(super) fn whose(recorded: Option<&Submission>, mine: Option<&Submission>) -> Whose {
+    match (recorded, mine) {
+        (Some(recorded), Some(mine)) if recorded.actor == mine.actor => {
+            if recorded.key == mine.key {
+                Whose::Reused
+            } else {
+                Whose::Earlier
+            }
+        }
+        _ => Whose::Elsewhere,
+    }
+}
+
+fn state(whose: &Whose) -> &'static str {
+    match whose {
+        Whose::Earlier => "recorded_earlier",
+        _ => "answered_elsewhere",
+    }
+}
+
+/// The 409 (or 422) for a question already answered, from its reply.
+pub(super) fn answered(
+    reply: &crate::collaboration::CollaborationReply,
+    mine: Option<&Submission>,
+    message: String,
+) -> (StatusCode, Value) {
+    let whose = whose(reply.submission.as_deref(), mine);
+    if whose == Whose::Reused {
+        return reused();
+    }
+    let by = reply
+        .submission
+        .as_ref()
+        .and_then(|s| s.by.clone())
+        .or_else(|| {
+            reply
+                .operator_approval
+                .as_ref()
+                .map(|a| a.recorded_by.clone())
+        });
+    (
+        StatusCode::CONFLICT,
+        json!({
+            "error": message,
+            "receipt": {
+                "state": state(&whose),
+                "outcome": reply.status,
+                "answer": excerpt(&reply.body),
+                "at": rfc3339(reply.at),
+                "by": by,
+            },
+        }),
+    )
+}
+
+/// The 409 (or 422) for a review item already decided, from its
+/// disposition.
+pub(super) fn disposed(
+    recorded: &crate::review::ReviewDisposition,
+    mine: Option<&Submission>,
+    message: String,
+) -> (StatusCode, Value) {
+    let whose = whose(recorded.submission.as_ref(), mine);
+    if whose == Whose::Reused {
+        return reused();
+    }
+    (
+        StatusCode::CONFLICT,
+        json!({
+            "error": message,
+            "receipt": {
+                "state": state(&whose),
+                "outcome": recorded.kind,
+                "note": recorded.note.as_deref().map(excerpt),
+                "at": rfc3339(recorded.at),
+                "by": recorded.by.label,
+            },
+        }),
+    )
+}
+
+fn reused() -> (StatusCode, Value) {
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        json!({ "error": "this submission key was already used for a different decision" }),
+    )
 }
 
 /// Decided first on another host, which said so only in words.
-pub(super) fn elsewhere_said(message: &str) -> Value {
-    json!({ "state": "answered_elsewhere", "detail": excerpt(message) })
+pub(super) fn elsewhere_said(message: String) -> (StatusCode, Value) {
+    let detail = excerpt(&message);
+    (
+        StatusCode::CONFLICT,
+        json!({ "error": message, "receipt": { "state": "answered_elsewhere", "detail": detail } }),
+    )
 }
 
 #[cfg(test)]

@@ -65,6 +65,9 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
             return next
         }
         let url = request.url!
+        // `$SUBMISSION` in a stubbed answer is the key the request sent.
+        let sentKey = body.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["submission"] as? String
+        let replyBody = reply.body.replacingOccurrences(of: "$SUBMISSION", with: sentKey ?? "")
         DispatchQueue.global().asyncAfter(deadline: .now() + reply.delay) { [self] in
             if reply.drop {
                 client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
@@ -72,7 +75,7 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
             }
             let response = HTTPURLResponse(url: url, statusCode: reply.status, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-            client?.urlProtocol(self, didLoad: Data(reply.body.utf8))
+            client?.urlProtocol(self, didLoad: Data(replyBody.utf8))
             client?.urlProtocolDidFinishLoading(self)
         }
     }

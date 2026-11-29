@@ -204,9 +204,12 @@ struct TendHumanRequestEntry: Decodable, Hashable, Sendable {
     /// What the asker had added when it was read, sent back with an
     /// answer (`decision_submission_v1`); nil from an older tend.
     var generation: UInt64?
+    /// What the asker added since asking, newest last; an answer at
+    /// `generation` has read them.
+    var updates: [TendQuestionUpdate]?
 
     enum CodingKeys: String, CodingKey {
-        case action, body, decision, system, unanswerable, generation
+        case action, body, decision, system, unanswerable, generation, updates
         case requestID = "request_id"
         case fromSessionID = "from_session_id"
         case fromPane = "from_pane"
@@ -234,7 +237,14 @@ extension TendHumanRequestEntry {
         // A shape this app cannot read leaves the item where it was.
         unanswerable = (try? values.decodeIfPresent(TendLenient<TendUnanswerable>.self, forKey: .unanswerable))??.value
         generation = try? values.decodeIfPresent(UInt64.self, forKey: .generation)
+        updates = try? values.decodeIfPresent([TendQuestionUpdate].self, forKey: .updates)
     }
+}
+
+/// One addition to an open question (`decision_submission_v1`).
+struct TendQuestionUpdate: Decodable, Hashable, Sendable {
+    let sequence: UInt64
+    let body: String
 }
 
 /// Why a question can no longer be answered and since when

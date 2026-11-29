@@ -629,6 +629,27 @@ impl LocalTask {
                     .map(FleetCommandResult::collaboration_request)
                     .map_err(|error| error.to_string())
             }
+            FleetOperation::DecisionAnswer {
+                request_id,
+                status,
+                body,
+                generation,
+                submission,
+            } => {
+                audit_operation(LOCAL_HOST_ALIAS, "decision_answer", body.len());
+                self.client
+                    .collaboration_reply_as_operator(
+                        &tend::decision_queue::operator_origin(),
+                        &request_id,
+                        status,
+                        &body,
+                        generation,
+                        &submission,
+                    )
+                    .await
+                    .map(FleetCommandResult::collaboration_request)
+                    .map_err(|error| error.to_string())
+            }
             FleetOperation::WorkCommand { .. } => {
                 Err("work commands run in their own task; see spawn_work_command".into())
             }
@@ -779,6 +800,34 @@ fn decision_queue_refusal(
     }
     Some(format!(
         "host '{alias}' cannot send its decision {what}; upgrade tend on that host"
+    ))
+}
+
+/// A keyed decision (`decision_submission_v1`) goes only to a relay that
+/// checks and records it in its host's own transaction: an older one would
+/// drop the key and generation, or refuse the unknown fields.
+fn decision_submission_refusal(
+    alias: &str,
+    hello: &RelayHello,
+    operation: &FleetOperation,
+) -> Option<String> {
+    let keyed = match operation {
+        FleetOperation::DecisionAnswer { .. } => true,
+        FleetOperation::ReviewDispose { dispose } => {
+            dispose.submission.is_some() || dispose.generation.is_some()
+        }
+        _ => false,
+    };
+    if !keyed
+        || hello
+            .capabilities
+            .iter()
+            .any(|c| c == tend::fleet::FLEET_DECISION_SUBMISSION_CAPABILITY)
+    {
+        return None;
+    }
+    Some(format!(
+        "host '{alias}' cannot check a decision's submission; upgrade tend on that host"
     ))
 }
 
@@ -1744,6 +1793,13 @@ impl HostTask {
                                 )
                             })
                             .or_else(|| {
+                                decision_submission_refusal(
+                                    &self.alias,
+                                    &connected.hello,
+                                    &command.operation,
+                                )
+                            })
+                            .or_else(|| {
                                 unanswerable_refusal(
                                     &self.alias,
                                     &connected.hello,
@@ -1970,6 +2026,14 @@ impl HostTask {
                             } else {
                                 RelayRequest::CollaborationReply {request_id:id,pane,collaboration_request_id:request_id,status,body,report}
                             }
+                        }
+                        FleetOperation::DecisionAnswer { request_id, status, body, generation, submission } => {
+                            audit_operation(&self.alias, "decision_answer", body.len());
+                            pending.insert(
+                                id.clone(),
+                                PendingRequest::new(PendingReply::Command(command.reply), command_timeout),
+                            );
+                            RelayRequest::DecisionAnswer { request_id: id, collaboration_request_id: request_id, status, body, generation, submission }
                         }
                         FleetOperation::WorkCommand { args, stdin } => {
                             audit_operation(&self.alias, "work_command", stdin.as_ref().map_or(0, String::len));
@@ -2549,6 +2613,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // one hello per capability, side by side
     fn navigation_keys_reach_only_relays_that_take_them() {
         let pane = PaneKey {
             window: WindowKey {
@@ -2646,6 +2711,8 @@ mod tests {
         // and only to a control-mode host.
         let dispose = FleetOperation::ReviewDispose {
             dispose: tend::fleet::FleetReviewDispose {
+                generation: None,
+                submission: None,
                 id: "rv_1".into(),
                 disposition: tend::review::DispositionKind::Accepted,
                 by: "web:token".into(),
@@ -2659,6 +2726,33 @@ mod tests {
         assert!(review_dispose_refusal("remote", &older, &queue).is_none());
         assert!(dispose.is_control());
         assert!(!queue.is_control());
+        // A keyed decision goes only to a relay that checks the key in its
+        // host's store (`fleet_decision_submission_v1`); an unkeyed one as
+        // before.
+        let submission = tend::decision::Submission {
+            key: "6f1c2b3a-0000-4000-8000-000000000001".into(),
+            actor: "web:token".into(),
+            by: None,
+        };
+        let answer = FleetOperation::DecisionAnswer {
+            request_id: "rq_1".into(),
+            status: tend::collaboration::RequestStatus::Completed,
+            body: "yes".into(),
+            generation: Some(0),
+            submission: submission.clone(),
+        };
+        let mut keyed = dispose.clone();
+        if let FleetOperation::ReviewDispose { dispose } = &mut keyed {
+            dispose.submission = Some(submission);
+        }
+        let checking = hello(&[tend::fleet::FLEET_DECISION_SUBMISSION_CAPABILITY]);
+        for operation in [&answer, &keyed] {
+            let refusal = decision_submission_refusal("remote", &older, operation).unwrap();
+            assert!(refusal.contains("upgrade tend"), "{refusal}");
+            assert!(decision_submission_refusal("remote", &checking, operation).is_none());
+        }
+        assert!(decision_submission_refusal("remote", &older, &dispose).is_none());
+        assert!(answer.is_control());
     }
 
     #[test]

@@ -471,19 +471,24 @@ Both also take `"submission"` (a UUID) and `"generation"` (the item's
 `generation` from the queue), `decision_submission_v1`, which Home and the
 iOS app send so a decision survives a bad connection. The client makes one
 key per decision and sends it unchanged with every retry of that decision;
-an edited answer gets a new key. The host reserves the key before applying
-anything and answers every later try of it with the first outcome, so a
-response lost after the answer was recorded reads back as recorded, and the
-asker never gets a second reply. Every answer carries a `receipt`:
-`recorded`; `answered_elsewhere` (409: someone decided first, with what they
-recorded and who, nothing of this one kept); `recorded_earlier` (409: the
-same person's earlier submission was recorded); `changed` (409: the asker
-added to the question since, or the review generation differs; nothing
-recorded); `pending` (202: the same key is being recorded right now). With
-no receipt (no answer, a 5xx) the outcome is unknown: the client keeps the
-draft and the key and offers to send again. The same key with another
-decision is a 422. Keys live in the paired-device store for a week. A
-paired device sees `decision_submission` in `GET /api/device`'s `features`.
+an edited answer gets a new key. The key and the authenticated sender (a
+device id, an OIDC issuer and subject, or the token) are recorded with the
+decision itself, in the same store transaction that checks the generation,
+on the host that holds the item: a retry is the same key, sender and
+content, and is answered `recorded` without a second reply to the asker;
+anything else already recorded is someone's decision. Every keyed answer
+carries a `receipt`: `recorded`; `answered_elsewhere` (409: someone decided
+first, with what they recorded and who, nothing of this one kept, even when
+the words are the same); `recorded_earlier` (409: the same sender's earlier
+submission under another key); `changed` (409: the asker added to the
+question since, listed in the queue entry's `updates`, or the review
+generation differs; nothing recorded). With no receipt for its key (no
+answer, a 5xx, an empty 2xx) the client keeps the draft and the key and
+offers to send again. The same key and sender with another decision is a
+422. Over Fleet the host checks the key itself when its relay advertises
+`fleet_decision_submission_v1`; an older host is answered as before and
+its receipt says `"checked": false`. A paired device sees
+`decision_submission` in `GET /api/device`'s `features`.
 The review disposition records
 `web:<email>` (or `web:token`) as its actor, and every web decision is
 written as one JSON line, with the signed-in account's issuer and subject,

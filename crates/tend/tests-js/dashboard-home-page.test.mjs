@@ -108,18 +108,22 @@ let postGate = null;
 // "drop" is a connection that died with no answer; an object is the
 // answer to send instead.
 const postPlan = [];
+const ECHO = "<the submission sent>";
 globalThis.fetch = async (path, init = {}) => {
   if (init.method === "POST") {
     posts.push({ path, init });
     if (postGate) await postGate;
     const step = postPlan.shift();
     if (step === "drop") throw new TypeError("Failed to fetch");
-    if (step) return { ok: step.status < 300, status: step.status, json: async () => step.body };
+    // A server's receipt names the submission it was sent.
+    const submission = JSON.parse(init.body || "{}").submission;
+    const echo = (body) => (body?.receipt?.submission === ECHO ? { ...body, receipt: { ...body.receipt, submission } } : body);
+    if (step) return { ok: step.status < 300, status: step.status, json: async () => echo(step.body) };
     const reply = path.includes("close-unanswerable")
       ? { closed: ["rq_a"], skipped: [{ request_id: "rq_b", reason: "no longer unanswerable" }] }
       : path.includes("/keep")
         ? { request_id: "rq_a", episode: "ep_a" }
-        : { request_id: "req_9", status: "completed" };
+        : { request_id: "req_9", status: "completed", ...(submission ? { receipt: { state: "recorded", submission } } : {}) };
     return { ok: true, status: 200, json: async () => reply };
   }
   const name = path.includes("/api/home") ? "home" : path.includes("history") ? "history" : path.includes("decisions") ? "decisions" : path.includes("fleet") ? "fleet" : "access";
@@ -886,7 +890,7 @@ test("a lost answer after it was applied: the retry reuses the key and reads bac
   await home.refresh();
   posts.length = 0;
   // The server applied it, then the connection died before the answer.
-  postPlan.push("drop", { status: 200, body: { request_id: "req_7", status: "completed", receipt: { state: "recorded", submission: "x" } } });
+  postPlan.push("drop", { status: 200, body: { request_id: "req_7", status: "completed", receipt: { state: "recorded", submission: ECHO } } });
   await answerReq7("eu-west");
   await longSettle();
   assert.equal(posts.length, 2, "one retry, then the receipt ends it");
@@ -910,7 +914,7 @@ test("a lost answer before it was applied: Still pending, the draft stays, and S
   assert.match(card().text, /Still pending — not confirmed yet/);
   assert.equal(find(card(), (n) => n.tag === "textarea").value, "us-east", "the draft is kept");
   const key = bodies()[0].submission;
-  postPlan.push({ status: 200, body: { request_id: "req_7", status: "completed", receipt: { state: "recorded" } } });
+  postPlan.push({ status: 200, body: { request_id: "req_7", status: "completed", receipt: { state: "recorded", submission: ECHO } } });
   find(card(), (n) => n.tag === "button" && n.text.trim() === "Send").click();
   await settle();
   assert.equal(bodies().at(-1).submission, key, "the person's retry is the same submission");
@@ -926,7 +930,7 @@ test("an edited draft is a new submission", async () => {
   postPlan.push("drop", "drop", "drop");
   await answerReq7("first words");
   await longSettle();
-  postPlan.push({ status: 200, body: { receipt: { state: "recorded" } } });
+  postPlan.push({ status: 200, body: { receipt: { state: "recorded", submission: ECHO } } });
   await answerReq7("better words");
   await settle();
   const keys = new Set(bodies().map((b) => b.submission));
@@ -953,6 +957,44 @@ test("answered elsewhere and changed since: an accurate receipt, the draft kept,
   assert.match(card().text, /This changed since you opened it/);
   assert.equal(find(card(), (n) => n.tag === "textarea").value, "eu-west, again", "the draft is kept");
   postPlan.length = 0;
+  status.home = 404;
+  serverBoard = null;
+  await home.refresh();
+});
+
+test("a keyed 2xx without this submission's receipt is not taken as recorded", async () => {
+  serverBoard = questionBoard(0);
+  status.home = 200;
+  await home.refresh();
+  posts.length = 0;
+  // A proxy's empty 200, then a receipt for some other key, then pending.
+  postPlan.push({ status: 200, body: null }, { status: 200, body: { receipt: { state: "recorded", submission: "other" } } },
+    { status: 202, body: { receipt: { state: "pending" } } });
+  await answerReq7("eu-west");
+  await longSettle();
+  const card = () => find(lanes(), (n) => n.dataset?.id === "req_7");
+  assert.match(card().text, /Still pending/);
+  assert.equal(find(card(), (n) => n.tag === "textarea").value, "eu-west", "the draft is kept");
+  const key = bodies()[0].submission;
+  postPlan.push({ status: 200, body: { receipt: { state: "recorded", submission: ECHO } } });
+  find(card(), (n) => n.tag === "button" && n.text.trim() === "Send").click();
+  await settle();
+  assert.equal(bodies().at(-1).submission, key, "the key was kept through it all");
+  assert.match(card().text, /Recorded/);
+  postPlan.length = 0;
+  status.home = 404;
+  serverBoard = null;
+  await home.refresh();
+});
+
+test("what the asker added since asking is on the card, so a retry at the new generation has read it", async () => {
+  serverBoard = questionBoard(1);
+  serverBoard.lanes.needs_you.groups[0].items[0].entry.updates = [{ sequence: 1, body: "Also: EU only.", at: recent }];
+  status.home = 200;
+  await home.refresh();
+  const card = find(lanes(), (n) => n.dataset?.id === "req_7");
+  assert.match(card.text, /Added since it was asked/);
+  assert.match(card.text, /Also: EU only\./);
   status.home = 404;
   serverBoard = null;
   await home.refresh();

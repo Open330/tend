@@ -108,6 +108,8 @@ struct DecisionReceipt: Decodable, Equatable, Sendable {
     /// `recorded`, `recorded_earlier`, `answered_elsewhere`, `changed`
     /// or `pending`.
     let state: String
+    /// The key this receipt is for.
+    let submission: String?
     let outcome: String?
     let answer: String?
     let note: String?
@@ -526,18 +528,22 @@ struct DashboardClient: Sendable {
         if let submission { body["submission"] = submission }
         if let generation { body["generation"] = generation }
         let (status, data) = try await send("POST", "/api/decisions/requests/\(Self.segment(requestID))", body: body, authorized: true, via: via)
-        return try decided(status, data)
+        return try decided(status, data, submission: submission)
     }
 
     /// A decision's answer: its receipt when the host sends one; a 409
-    /// receipt (decided otherwise, or changed) is thrown as `.decided`, a
-    /// 202 (still being recorded) as a 503 so it reads as not confirmed.
-    private func decided(_ status: Int, _ data: Data) throws -> DecisionReceipt? {
+    /// receipt (decided otherwise, or changed) is thrown as `.decided`. A
+    /// keyed decision is recorded only by a receipt saying so for its key:
+    /// anything else that is not a refusal (a 202, an empty or foreign 2xx)
+    /// is thrown as a 503, not confirmed.
+    private func decided(_ status: Int, _ data: Data, submission: String?) throws -> DecisionReceipt? {
         struct Answer: Decodable { let receipt: DecisionReceipt? }
         let receipt = (try? JSONDecoder().decode(Answer.self, from: data))?.receipt
-        if status == 409, let receipt { throw DashboardError.decided(receipt) }
-        if status == 202 { throw DashboardError.server(503, DecisionReceipt.stillPending) }
+        if status == 409, let receipt, receipt.state != "pending" { throw DashboardError.decided(receipt) }
         try check(status, data)
+        if let submission, receipt?.state != "recorded" || receipt?.submission != submission {
+            throw DashboardError.server(503, DecisionReceipt.stillPending)
+        }
         return receipt
     }
 
@@ -576,7 +582,7 @@ struct DashboardClient: Sendable {
         if let submission { body["submission"] = submission }
         if let generation { body["generation"] = generation }
         let (status, data) = try await send("POST", "/api/decisions/reviews/\(Self.segment(id))", body: body, authorized: true, via: via)
-        return try decided(status, data)
+        return try decided(status, data, submission: submission)
     }
 
     // MARK: The device

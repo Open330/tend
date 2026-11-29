@@ -11,8 +11,6 @@ const APPLICATION_ID: i64 = 0x4D58_4456;
 /// `device_push` (push registrations) is an extra table at version 2, with
 /// no foreign key or trigger: an older tendd opens the store, ignores it,
 /// and can still delete a device (its row is then an orphan, deleted here).
-/// `decision_submissions` (decision idempotency keys, `submissions.rs`) is
-/// another such table, likewise ignored by an older tendd.
 const SCHEMA_VERSION: i64 = 2;
 
 pub(super) struct Storage {
@@ -74,11 +72,7 @@ impl Storage {
                  CREATE TABLE IF NOT EXISTS device_push (device_id TEXT PRIMARY KEY, \
                  token TEXT NOT NULL UNIQUE, environment TEXT NOT NULL, \
                  content INTEGER NOT NULL, channel TEXT NOT NULL, ref_key BLOB NOT NULL, \
-                 generation INTEGER NOT NULL, updated_at INTEGER NOT NULL); \
-                 CREATE TABLE IF NOT EXISTS decision_submissions (actor TEXT NOT NULL, \
-                 key TEXT NOT NULL, fingerprint BLOB NOT NULL, item TEXT NOT NULL, \
-                 status INTEGER, response TEXT, created_at INTEGER NOT NULL, \
-                 updated_at INTEGER NOT NULL, PRIMARY KEY (actor, key));",
+                 generation INTEGER NOT NULL, updated_at INTEGER NOT NULL);",
             )
             .map_err(io::Error::other)?;
         migrate(&connection)?;
@@ -147,7 +141,7 @@ impl Storage {
         ))
     }
 
-    pub(super) fn connection(&self) -> io::Result<std::sync::MutexGuard<'_, Connection>> {
+    fn connection(&self) -> io::Result<std::sync::MutexGuard<'_, Connection>> {
         self.connection
             .lock()
             .map_err(|_| io::Error::other("device storage unavailable"))

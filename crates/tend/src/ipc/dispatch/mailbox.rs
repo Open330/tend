@@ -888,6 +888,8 @@ async fn collaboration_reply(
         artifacts,
         view,
         report,
+        generation,
+        submission,
     } = body
     else {
         unreachable!("dispatch routed another request to collaboration_reply")
@@ -910,10 +912,25 @@ async fn collaboration_reply(
         )
         .await;
         let response = match topology.resolve_origin(&origin) {
-            Ok(current) => match collaboration
-                .reply_with_report(&current, &request_id, status, body, artifacts, report)
-                .await
-            {
+            Ok(current) => match if generation.is_some() || submission.is_some() {
+                // A person's decision through the operator console
+                // (`decision_submission_v1`); refused for anyone else.
+                collaboration
+                    .reply_as_operator(
+                        &current,
+                        &request_id,
+                        status,
+                        body,
+                        None,
+                        generation,
+                        submission,
+                    )
+                    .await
+            } else {
+                collaboration
+                    .reply_with_report(&current, &request_id, status, body, artifacts, report)
+                    .await
+            } {
                 Ok(request) => Response::with_collaboration_request(request),
                 Err(error) => Response::err(error.to_string()),
             },

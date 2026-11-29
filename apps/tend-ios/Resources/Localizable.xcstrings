@@ -331,6 +331,16 @@
         }
       }
     },
+    "Added since it was asked": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "물어본 뒤 덧붙인 내용"
+          }
+        }
+      }
+    },
     "Agent": {
       "localizations": {
         "ko": {

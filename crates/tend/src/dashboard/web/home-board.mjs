@@ -237,6 +237,7 @@ function decisionUnit(item, host, index) {
       closable: host.close_unanswerable === true,
       // Sent back with the answer (`decision_submission_v1`).
       generation: Number.isInteger(item.generation) ? item.generation : null,
+      updates: Array.isArray(item.updates) ? item.updates.filter((u) => u && typeof u.body === "string") : [],
       ...decisionFields(item.decision, null),
     };
   }

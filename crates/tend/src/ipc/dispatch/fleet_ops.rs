@@ -40,10 +40,12 @@ pub(super) async fn handle(
                 // A person's decision on a result, taken only through the
                 // dashboard's operator-authenticated, audited path: over
                 // this socket an agent could accept its own work elsewhere.
-                FleetOperation::ReviewDispose { .. } => Some(
-                    "review decisions over Fleet are taken from the dashboard's Needs you page"
-                        .into(),
-                ),
+                FleetOperation::ReviewDispose { .. } | FleetOperation::DecisionAnswer { .. } => {
+                    Some(
+                        "review decisions over Fleet are taken from the dashboard's Needs you page"
+                            .into(),
+                    )
+                }
                 // Likewise a person's Keep or Close all on another host's
                 // questions: over this socket an agent could close them.
                 FleetOperation::DecisionKeep { .. }

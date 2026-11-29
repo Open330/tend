@@ -3078,6 +3078,8 @@ async fn a_fleet_review_decision_is_applied_exactly_or_reported_as_it_stands() {
     };
     let item = client.review_create(&new("one")).await.unwrap();
     let dispose = |disposition, option: Option<&str>, note: Option<&str>| FleetReviewDispose {
+        generation: None,
+        submission: None,
         id: item.id.clone(),
         disposition,
         by: "web:op@example.com".into(),
@@ -3122,6 +3124,8 @@ async fn a_fleet_review_decision_is_applied_exactly_or_reported_as_it_stands() {
         assert!(matches!(outcome, Outcome::Conflict { .. }), "{outcome:?}");
     }
     let missing = FleetReviewDispose {
+        generation: None,
+        submission: None,
         id: "rv_nope".into(),
         ..accept
     };

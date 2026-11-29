@@ -25,7 +25,7 @@ final class DecisionSubmissionTests: XCTestCase {
     private static let path = "/api/decisions/requests/r1"
     private static let device = #"{"device":{"id":"dev_1","name":"phone"},"scope":["decide"],"features":["decision_submission"]}"#
     private static let queue = #"{"hosts":[{"alias":"here","local":true,"control":true,"covers":[],"unavailable":[],"queue":{"items":[{"kind":"human_request","request_id":"r1","body":"Which region?","from_session_id":"s1","from_pane":"%1","created_at":"2026-11-29T10:00:00Z","generation":3}],"truncated":false,"unavailable":[]}}]}"#
-    private static let recorded = #"{"request_id":"r1","status":"completed","receipt":{"state":"recorded"}}"#
+    private static let recorded = #"{"request_id":"r1","status":"completed","receipt":{"state":"recorded","submission":"$SUBMISSION"}}"#
 
     private func model() async -> AppModel {
         let origin = try! ServerOrigin(parsing: "https://tend.test")
@@ -105,6 +105,22 @@ final class DecisionSubmissionTests: XCTestCase {
         let ok = await model.answer(question, text: "eu-west")
         XCTAssertFalse(ok)
         XCTAssertEqual(model.failures[question.id], "This changed since you opened it. Read it again; your draft is kept.")
+    }
+
+    func testAKeyedAnswerWithoutItsReceiptIsNotRecorded() async throws {
+        let model = await model()
+        let question = try XCTUnwrap(model.pending.first)
+        // An empty 200 (a proxy), a receipt for another key, a 202.
+        StubProtocol.on(Self.path, .init(status: 200, body: "{}"),
+                        .init(status: 200, body: #"{"receipt":{"state":"recorded","submission":"other"}}"#),
+                        .init(status: 202, body: #"{"receipt":{"state":"pending"}}"#),
+                        .init(status: 200, body: Self.recorded))
+        let first = await model.answer(question, text: "eu-west")
+        XCTAssertFalse(first)
+        XCTAssertEqual(model.failures[question.id], DecisionReceipt.stillPending)
+        let again = await model.answer(question, text: "eu-west")
+        XCTAssertTrue(again)
+        XCTAssertEqual(Set(sentBodies().compactMap { $0["submission"] as? String }).count, 1, "one key throughout")
     }
 
     func testAnOlderDashboardGetsNeitherField() async throws {

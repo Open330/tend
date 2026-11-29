@@ -172,17 +172,20 @@ function submissionKey(card, path, body) {
 
 const RETRY_DELAYS_MS = [400, 1500];
 
-/// Send a decision; on no answer, a 5xx or 202 (still being recorded),
-/// send the same submission again a few times. A receipt or any other
-/// answer ends it. Throws the last failure.
+/// Send a decision; on no answer, a 5xx, or a 2xx that does not say this
+/// submission is recorded (a keyed decision needs that receipt), send the
+/// same submission again a few times. A settled refusal ends it. Throws
+/// the last failure; status 0 means not confirmed.
 async function submit(path, body) {
   let failure;
   for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
     if (attempt) await new Promise((resolve) => setTimeout(resolve, RETRY_DELAYS_MS[attempt - 1]));
     try {
       const payload = await write(path, body);
-      if (payload?.receipt?.state !== "pending") return payload;
-      failure = new ApiError(payload.error || "pending", 202, false, payload);
+      if (!body.submission) return payload;
+      const receipt = payload?.receipt;
+      if (receipt?.state === "recorded" && receipt.submission === body.submission) return payload;
+      failure = new ApiError(S.stillPending, 0);
     } catch (error) {
       if (error.auth || (error.status >= 400 && error.status < 500)) throw error;
       failure = error;
@@ -322,12 +325,12 @@ async function decide(unit, path, body, done) {
   } catch (error) {
     if (error.auth) return lostAccess(error);
     const receipt = error.payload?.receipt;
-    if (receipt) {
+    if (receipt && receipt.state !== "pending") {
       // Settled without this decision: a new one gets a new key.
       state.submissions.delete(key);
       state.results.set(key, { ok: false, text: receiptText(receipt, error.message) });
       setTimeout(refresh, 400);
-    } else if (error.status === 0 || error.status >= 500 || error.status === 202) {
+    } else if (receipt || error.status === 0 || error.status >= 500) {
       // Not known to be recorded: the draft and the key stay, and the same
       // button sends this submission again.
       state.results.set(key, { ok: false, text: S.stillPending });
@@ -494,6 +497,13 @@ function checksBox(checks) {
 function account(unit) {
   const nodes = [];
   if (unit.detail) nodes.push(el("div", "d-detail", unit.detail));
+  // What the asker added since asking: an answer is checked against it.
+  if (unit.updates?.length) {
+    const list = el("div", "d-updates");
+    list.append(el("div", "d-updates-head", S.addedSince));
+    for (const update of unit.updates) list.append(el("div", "d-update", String(update.body || "")));
+    nodes.push(list);
+  }
   if (unit.recommendation) {
     const rec = el("div", "d-rec");
     rec.append(icon("bulb"), el("span", null, unit.recommendation));

@@ -788,6 +788,18 @@ pub struct CollaborationReply {
     pub artifacts: Vec<String>,
     #[serde(with = "time::serde::rfc3339")]
     pub at: OffsetDateTime,
+    /// The operator decision's client key and sender
+    /// (`decision_submission_v1`); absent on every other reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission: Option<Box<crate::decision::Submission>>,
+}
+
+/// What an operator decision's reply is checked against
+/// (`decision_submission_v1`); empty for every other reply.
+#[derive(Debug, Default)]
+struct OperatorGuard {
+    generation: Option<u64>,
+    submission: Option<crate::decision::Submission>,
 }
 
 /// A progress report or guidance update, separate from the one terminal reply.
@@ -3885,7 +3897,14 @@ impl CollaborationStore {
         report: Option<TaskReport>,
     ) -> Result<CollaborationRequest, CollaborationError> {
         self.reply_with_provenance(
-            caller, request_id, status, body, artifacts, report, None, None,
+            caller,
+            request_id,
+            status,
+            body,
+            artifacts,
+            report,
+            None,
+            OperatorGuard::default(),
         )
         .await
     }
@@ -3910,26 +3929,35 @@ impl CollaborationStore {
             Vec::new(),
             None,
             Some(approval),
-            None,
+            OperatorGuard::default(),
         )
         .await
     }
 
-    /// The operator console's answer, recorded only while the request is
-    /// still at `generation` (see [`CollaborationRequest::generation`]),
-    /// checked in the same transaction as the reply. The same answer again
-    /// is a replay whatever the generation; a newer generation is
-    /// [`CollaborationError::Changed`] with nothing recorded.
-    #[cfg(feature = "dashboard")]
-    pub(crate) async fn reply_at_generation(
+    /// The operator console's answer (`decision_submission_v1`). With a
+    /// `generation`, recorded only while the request is still at it (see
+    /// [`CollaborationRequest::generation`]), checked in the same
+    /// transaction as the reply: a newer one is
+    /// [`CollaborationError::Changed`] with nothing recorded. With a
+    /// `submission`, an existing reply is a replay only when it was recorded
+    /// under that same key and sender with the same content; any other
+    /// existing reply is [`CollaborationError::AlreadyTerminal`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn reply_as_operator(
         &self,
         caller: &Participant,
         request_id: &str,
         status: RequestStatus,
         body: String,
         approval: Option<OperatorApproval>,
-        generation: u64,
+        generation: Option<u64>,
+        submission: Option<crate::decision::Submission>,
     ) -> Result<CollaborationRequest, CollaborationError> {
+        if !caller.console || submission.as_ref().is_some_and(|s| !s.valid()) {
+            return Err(CollaborationError::InvalidOperatorApproval(
+                request_id.to_string(),
+            ));
+        }
         let status = match approval.as_ref().map(|approval| approval.decision) {
             Some(ApprovalDecision::Approved) => RequestStatus::Completed,
             Some(ApprovalDecision::Declined) => RequestStatus::Declined,
@@ -3943,7 +3971,10 @@ impl CollaborationStore {
             Vec::new(),
             None,
             approval,
-            Some(generation),
+            OperatorGuard {
+                generation,
+                submission,
+            },
         )
         .await
     }
@@ -3958,8 +3989,12 @@ impl CollaborationStore {
         artifacts: Vec<String>,
         report: Option<TaskReport>,
         operator_approval: Option<OperatorApproval>,
-        expected_generation: Option<u64>,
+        guard: OperatorGuard,
     ) -> Result<CollaborationRequest, CollaborationError> {
+        let OperatorGuard {
+            generation: expected_generation,
+            submission,
+        } = guard;
         self.ensure_enabled()?;
         if !matches!(
             status,
@@ -4024,12 +4059,19 @@ impl CollaborationStore {
                     request_id.to_string(),
                 ));
             }
+            // With a submission key, only a reply recorded under that same
+            // key and sender is this decision again.
             let identical = |previous: &CollaborationReply| {
                 previous.status == status
                     && previous.body == body
                     && previous.artifacts == artifacts
                     && previous.report == report
                     && previous.operator_approval == operator_approval
+                    && submission.as_ref().is_none_or(|mine| {
+                        previous.submission.as_ref().is_some_and(|recorded| {
+                            recorded.key == mine.key && recorded.actor == mine.actor
+                        })
+                    })
             };
             if request.reply.as_ref().is_some_and(identical) {
                 return Ok(request.clone());
@@ -4080,6 +4122,7 @@ impl CollaborationStore {
                 body,
                 artifacts,
                 at: OffsetDateTime::now_utc(),
+                submission: submission.map(Box::new),
             };
             if late {
                 if request.late_replies.len() >= 4 {
@@ -4913,8 +4956,11 @@ impl CollaborationStore {
         &self,
         rows: &[CollaborationRequest],
     ) -> Result<(), CollaborationError> {
-        self.persist_requests(rows)?;
+        // The lock first: from the durable write to the memory one there is
+        // no await, so a caller dropped here (a client that went away)
+        // never leaves a row written to disk but not to memory.
         let mut requests = self.requests.write().await;
+        self.persist_requests(rows)?;
         for row in rows {
             requests.insert(row.id.clone(), row.clone());
         }
@@ -10528,6 +10574,7 @@ mod tests {
         unread.created_at = old;
         unread.status = RequestStatus::Completed;
         unread.reply = Some(CollaborationReply {
+            submission: None,
             operator_approval: None,
             report: None,
             status: RequestStatus::Completed,
