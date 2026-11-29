@@ -253,7 +253,10 @@ pub async fn start(
         match saved.as_slice() {
             [] => {}
             [record] => {
-                return replay(record, prompt, &found, &request, lock, client, config).await
+                return replay(
+                    record, &records, prompt, &found, &request, lock, client, config,
+                )
+                .await
             }
             _ => {
                 return Err(plain(anyhow::anyhow!(
@@ -352,8 +355,10 @@ pub async fn start(
 /// The same id again: the same prompt, folder and checkout mode, or a
 /// refusal. A running agent is returned as it is; a saved task whose agent
 /// never started (or has gone) is started again in its recorded place.
+#[allow(clippy::too_many_arguments)] // one admission's inputs, passed through
 async fn replay(
     record: &WorkRecord,
+    records: &[WorkRecord],
     prompt: &str,
     found: &Inspect,
     request: &TaskStartRequest,
@@ -393,13 +398,16 @@ async fn replay(
         });
     }
     // Starting it again is a new start: the same admission as the first.
-    let records = client.work_backlog(None).await.unwrap_or_default();
     let fail = |error: anyhow::Error| failure(&identity, &checkout, &error);
-    if let Err(blocked) = resolve_workspace(config, found, &identity.work_id, &records) {
+    if let Err(blocked) = resolve_workspace(config, found, &identity.work_id, records) {
+        return Err(fail(anyhow::anyhow!(blocked.message)));
+    }
+    // It launches in the workspace it was saved in: that one's policy too.
+    if let Some(blocked) = fleet_blocked(config, &[&identity.workspace_id]) {
         return Err(fail(anyhow::anyhow!(blocked.message)));
     }
     if checkout.mode == CheckoutMode::Checkout && !request.shared_checkout {
-        let busy = busy_with(found, &records, Some(&identity)).map_err(fail)?;
+        let busy = busy_with(found, records, Some(&identity)).map_err(fail)?;
         if let Some(other) = busy.first() {
             return Err(fail(anyhow::anyhow!(
                 "another task ({}) is working in this checkout; confirm starting here (--shared-checkout)",
@@ -680,15 +688,26 @@ fn retry_worktree(
     else {
         bail!("this task's source checkout is gone or not a Git checkout any more");
     };
-    // The worktree is the recorded one: the recorded path is inside the tree
-    // this task made, at the place a new one would be made.
-    let tree = git::worktree_root(root, work);
+    // The worktree is this task's own (receipt, branch, base), and the
+    // directory the agent will run in resolves, symlinks and all, inside it.
+    let made = git::ensure_worktree(
+        root,
+        &git::worktree_root(root, work),
+        branch,
+        base,
+        workspace,
+        work,
+    )?;
+    let run_in = tend::paths::canonicalize(Path::new(&checkout.path))
+        .with_context(|| format!("this task's folder {} is gone", checkout.path))?;
     ensure!(
-        Path::new(&checkout.path) == found.within(&tree),
-        "this task's worktree {} is not where it was recorded",
-        checkout.path
+        run_in.starts_with(&made.root)
+            && git::toplevel(&run_in).as_deref() == Some(made.root.as_path()),
+        "this task's folder {} is not inside its worktree {}",
+        checkout.path,
+        made.root.display()
     );
-    git::ensure_worktree(root, &tree, branch, base, workspace, work).map(drop)
+    Ok(())
 }
 
 fn utf8(path: &Path) -> Result<String> {
@@ -801,29 +820,35 @@ fn resolve_workspace(
     }
     let derived = tmux_work::workspace_id_for_cwd(root).map_err(|e| route_block(&e.to_string()))?;
     let workspace = match route.and_then(|route| route.workspace.as_deref()) {
-        Some(mapped) => {
-            tmux_work::normalize_workspace_id(mapped).map_err(|e| route_block(&e.to_string()))?
-        }
+        // A templated workspace is rendered for this id, as `work up` does.
+        Some(mapped) => tmux_work::normalize_workspace_id(&vars.render(mapped))
+            .map_err(|e| route_block(&e.to_string()))?,
         None => disambiguate(&derived, root, records),
     };
-    if config.orchestration.enabled
+    if let Some(blocked) = fleet_blocked(config, &[&workspace, &derived]) {
+        return Err(blocked);
+    }
+    Ok(workspace)
+}
+
+/// A Fleet orchestration policy for any of `workspaces` (by name, or by
+/// the `repo` it places).
+fn fleet_blocked(config: &Config, workspaces: &[&str]) -> Option<Blocked> {
+    let placed = config.orchestration.enabled
         && config
             .orchestration
             .workspaces
             .iter()
             .any(|(name, policy)| {
-                name.eq_ignore_ascii_case(&workspace)
-                    || name.eq_ignore_ascii_case(&derived)
-                    || policy.repo.eq_ignore_ascii_case(&workspace)
-                    || policy.repo.eq_ignore_ascii_case(&derived)
-            })
-    {
-        return Err(Blocked {
-            reason: BlockReason::Fleet,
-            message: "this project has a Fleet placement policy; use tend work dispatch".into(),
-        });
-    }
-    Ok(workspace)
+                workspaces.iter().any(|workspace| {
+                    name.eq_ignore_ascii_case(workspace)
+                        || policy.repo.eq_ignore_ascii_case(workspace)
+                })
+            });
+    placed.then(|| Blocked {
+        reason: BlockReason::Fleet,
+        message: "this project has a Fleet placement policy; use tend work dispatch".into(),
+    })
 }
 
 /// Another repo's tasks already use this name: add a short hash of the root.
@@ -949,6 +974,28 @@ mod tests {
                 "{cwd}"
             );
         }
+    }
+
+    #[test]
+    fn a_templated_route_workspace_is_rendered_and_its_fleet_policy_applies() {
+        let cwd = Path::new("/src/project");
+        let mut config = Config::default();
+        config.route.push(RouteConfig {
+            pattern: ".*".into(),
+            workspace: Some("team-{{id}}".into()),
+            ..Default::default()
+        });
+        let workspace = resolve_workspace(&config, &plain(cwd), "TASK-ID", &[]).unwrap();
+        assert_eq!(
+            workspace,
+            tmux_work::normalize_workspace_id("team-task-id").unwrap()
+        );
+        config.orchestration.enabled = true;
+        config
+            .orchestration
+            .workspaces
+            .insert(workspace, tend::orchestration::WorkspacePolicy::default());
+        assert!(resolve_workspace(&config, &plain(cwd), "TASK-ID", &[]).is_err());
     }
 
     #[test]
