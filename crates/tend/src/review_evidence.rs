@@ -542,12 +542,11 @@ async fn git(
             command.env_remove(key);
         }
     }
+    let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let mut child = command
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env(
-            "GIT_CONFIG_GLOBAL",
-            if cfg!(windows) { "NUL" } else { "/dev/null" },
-        )
+        .env("GIT_CONFIG_GLOBAL", null)
+        .env("GIT_GRAFT_FILE", null)
         .env("GIT_ATTR_NOSYSTEM", "1")
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_ALLOW_PROTOCOL", "")
@@ -701,6 +700,9 @@ mod tests {
         std::fs::write(path.join(".env"), "UNTRACKED_SECRET\n").unwrap();
         std::fs::write(path.join("a-dirty"), "TRACKED_SECRET\n").unwrap();
         git_fixture(path, &["add", "--all"]);
+        // Model a checkout where .env is unignored, independently of the
+        // machine's Git ignore file.
+        git_fixture(path, &["add", "--force", "--", ".env"]);
         git_fixture(path, &["commit", "-m", "start snapshot"]);
         let base = git_fixture(path, &["rev-parse", "HEAD"]);
         git_fixture(path, &["reset", "--hard", &committed]);
