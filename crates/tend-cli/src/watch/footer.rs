@@ -49,6 +49,16 @@ pub(super) fn render_footer(
         ));
         spans.push(Span::raw("    "));
     }
+    let earlier = app.earlier_hidden();
+    if earlier > 0 {
+        spans.push(Span::styled(
+            format!("Earlier ({earlier}) · E shows"),
+            theme
+                .dim_style()
+                .add_modifier(Modifier::DIM | Modifier::ITALIC),
+        ));
+        spans.push(Span::raw("    "));
+    }
     if app.paneless_hidden > 0 {
         spans.push(Span::styled(
             format!(

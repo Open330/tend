@@ -81,6 +81,7 @@ children keep their aggregate state markers.
 | `Alt-I` | Toggle the persistent wide-screen inspector. |
 | `Alt-E` | Open the completion/error/attention event inbox. |
 | `Alt-A` | Toggle attention-only filtering. |
+| `E` | Show or fold agents idle over a day (the footer's `Earlier (N)`; `--all` starts shown). |
 | `[` / `]` | In preview, show the previous / next agent in the selected work. |
 | `c` | In preview, toggle content. |
 | `f` | Toggle popup/fullscreen preview. |
@@ -169,6 +170,14 @@ and returns to browsing. Search and the `Alt-A` attention-only filter compose.
 With no query, `Esc` disables attention-only mode before a subsequent `Esc`
 quits.
 
+Agents idle (or stopped) for over a day fold out of the tree by default, the
+same one-day cut as Home's Earlier row and `tend status`. A session or window
+folds when every agent in it is Earlier; panes without an agent never fold, and
+an agent waiting on you never does. The footer counts what is folded as
+`Earlier (N)`; `E` or `:earlier` lists them, `tend watch --all` starts with
+them listed, and any search looks through everything. The sidebar keeps the
+whole tree.
+
 In work view, the selected work window's child agents appear automatically, but
 `↑`/`↓` (and `j`/`k` while browsing) skip them and continue moving between
 work rows. Press `→` or `l` to enter child selection; then the same vertical
@@ -225,7 +234,7 @@ count.
 
 Press `:` while browsing to open the command palette. Type a command and press
 `Enter`; `Tab` completes the first visible match and `Esc` cancels. Available
-commands include `refresh`, `preview`, `copy`, `attention`, `events`,
+commands include `refresh`, `preview`, `copy`, `attention`, `earlier`, `events`,
 `inspector`, `sort latest|duration|session|state`, `view pane|session|swarm`,
 `layout tree|swarm|work`, `layout table|sequence`,
 `screen topology|collab|board`, `help`, and `quit`. The table/sequence commands only

@@ -258,6 +258,7 @@ hook commands without overwriting existing user hooks.
 ## Verify
 
 ```bash
+tend doctor --observe   # every pane: observed or not, and why
 tend status
 tend status-line --pane "$TMUX_PANE"
 tend watch

@@ -12,7 +12,7 @@ pub(crate) fn interactive() -> bool {
 }
 
 pub(crate) fn print_help() {
-    println!("Tend — see your coding agents and go to the one waiting for you.\n\nRun `tend` in a terminal to get started.\n  tend status --json          inspect running agents\n  tend watch                 open the live view\n  tend onboard --quick        try the three-step demo\n  tend onboard --quick --print  read the demo guide\n  tend --help                list all commands");
+    println!("Tend — see your coding agents and go to the one waiting for you.\n\nRun `tend` in a terminal to get started.\n  tend status --json          inspect running agents\n  tend watch                 open the live view\n  tend doctor --observe      check that Tend sees your agents\n  tend onboard --quick        try the three-step demo\n  tend onboard --quick --print  read the demo guide\n  tend --help                list all commands");
 }
 
 pub(crate) async fn run(
@@ -35,6 +35,9 @@ pub(crate) async fn run(
     let choice = choose(&cwd)?;
     if choice == "exit" {
         return Ok(());
+    }
+    if choice == "observe" {
+        return crate::doctor::run_observe(&socket, config_path.as_deref(), false, false).await;
     }
     if choice == "demo" {
         return crate::onboarding::run(crate::onboarding::Args {
@@ -160,6 +163,17 @@ fn choose(cwd: &std::path::Path) -> Result<&'static str> {
         text(
             "Find agents already running in your multiplexer",
             "이미 실행 중인 에이전트를 찾습니다.",
+        ),
+    );
+    choices = choices.item(
+        "observe",
+        text(
+            "Check what Tend can see (tend doctor --observe)",
+            "Tend가 무엇을 보는지 확인 (tend doctor --observe)",
+        ),
+        text(
+            "Hooks per provider and every terminal pane; changes nothing",
+            "제공자별 훅과 모든 터미널 창을 확인합니다. 아무것도 바꾸지 않습니다.",
         ),
     );
     // The isolated tour cannot nest inside a real tmux client.
