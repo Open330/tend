@@ -3746,3 +3746,72 @@ async fn fleet_keep_and_close_record_the_person_and_their_controller() {
     tx.send(()).unwrap();
     handle.await.unwrap();
 }
+
+#[tokio::test]
+async fn seen_is_the_persons_alone_and_clears_only_an_fyi() {
+    use crate::collaboration::fyi::FYI_CAPABILITY;
+    use crate::collaboration::{
+        CollaborationOptions, CollaborationStore, HumanAction, NewRequest, Participant,
+    };
+    let dir = tempdir().unwrap();
+    let sock = dir.path().join("tend-seen.sock");
+    let (_, _, registry) = unanswerable_fixture().await;
+    let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+    let asker: Participant = serde_json::from_value(serde_json::json!({
+        "launch_purpose": "worker", "agent_kind": "claude_code", "agent_session_id": "a",
+        "pane": "%42", "socket": "default",
+        "room": {"host": "tmux", "socket": "default", "window_id": "@1"}, "state": "idle"
+    }))
+    .unwrap();
+    let mut ids = Vec::new();
+    for fyi in [true, false] {
+        ids.push(
+            mailbox
+                .create(
+                    asker.clone(),
+                    Participant::console(asker.room.clone()),
+                    NewRequest {
+                        human_action: Some(HumanAction::Information),
+                        body: if fyi { "Deployed." } else { "Which key?" }.into(),
+                        fyi,
+                        ..NewRequest::default()
+                    },
+                )
+                .await
+                .unwrap()
+                .id,
+        );
+    }
+    let server = Server::new(sock.clone(), registry).with_collaboration(mailbox.clone());
+    let (tx, rx) = broadcast::channel(1);
+    let handle = tokio::spawn(async move { server.run(rx).await.unwrap() });
+    wait_for_socket(&sock).await;
+    let client = Client::new(sock.clone());
+    let hello = client
+        .hello(std::time::Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert!(hello.capabilities.iter().any(|c| c == FYI_CAPABILITY));
+    // An agent's origin is refused.
+    let refused = raw_call(
+        &sock,
+        &serde_json::json!({"protocol": crate::ipc::PROTOCOL_VERSION, "kind": "decision_seen",
+            "request_id": ids[0], "origin": {"pane": "%1", "socket": "default", "console": false}}),
+    )
+    .await;
+    assert_eq!(refused["ok"], false, "{refused}");
+    // The console origin: applied, or refused as an agent's call when this
+    // test runs under one. A decision is never cleared either way.
+    match client.decision_seen(&ids[0], "cli").await {
+        Ok(seen) => {
+            assert!(!seen.replay);
+            let decision = client.decision_seen(&ids[1], "cli").await.unwrap_err();
+            assert!(decision.to_string().contains("not an FYI"), "{decision}");
+        }
+        Err(error) => assert!(error.to_string().contains("only the person"), "{error}"),
+    }
+    let decision = mailbox.row_for_test(&ids[1]).await.unwrap();
+    assert!(decision.needs_human_response());
+    tx.send(()).unwrap();
+    handle.await.unwrap();
+}

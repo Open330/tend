@@ -522,7 +522,7 @@ final class FleetDecisionFeed: ObservableObject {
 
     /// The write went through: the card leaves at once, and the queue that
     /// listed it is read again.
-    private func settle(_ decision: FleetDecision, model: AppModel) {
+    func settle(_ decision: FleetDecision, model: AppModel) {
         noteWritten(decision, mailboxAfter: model.inboxReadsStarted)
         model.homeBoard.requestDecisions(decision.host.local ? [.local] : [.remote])
     }
@@ -608,7 +608,7 @@ final class FleetDecisionFeed: ObservableObject {
         }
     }
 
-    private func record(_ decision: FleetDecision, model: AppModel, _ body: () async throws -> Void) async -> Bool {
+    func record(_ decision: FleetDecision, model: AppModel, _ body: () async throws -> Void) async -> Bool {
         busy.insert(decision.id)
         failures[decision.id] = nil
         defer { busy.remove(decision.id) }
@@ -1443,7 +1443,7 @@ struct FleetDecisionCard: View {
                         .help(String(localized: "Close this question without answering it"))
                 }
             case .review:
-                Button("Accept") { Task { _ = await decide(.accepted, nil) } }
+                Button("Accept result") { Task { _ = await decide(.accepted, nil) } }
                     .buttonStyle(.tendSecondary)
                 Button("Return…") { compose(.decline) }
                     .buttonStyle(.tendGhost)
@@ -1493,7 +1493,7 @@ struct FleetDecisionCard: View {
                         .buttonStyle(.tendPrimary)
                         .keyboardShortcut(.return, modifiers: .command)
                 case (.review, .answer):
-                    Button("Accept") { submit { await decide(.accepted, FleetDecisions.decisionNote(option: chosenOption, note: answerText)) } }
+                    Button("Accept result") { submit { await decide(.accepted, FleetDecisions.decisionNote(option: chosenOption, note: answerText)) } }
                         .buttonStyle(.tendPrimary)
                         .keyboardShortcut(.return, modifiers: .command)
                 case (.review, .decline):

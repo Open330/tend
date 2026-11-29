@@ -77,7 +77,7 @@ final class PushDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCen
         // Every button needs an unlocked phone; none opens the app.
         let accept = UNNotificationAction(
             identifier: PushCategory.accept,
-            title: String(localized: "Accept"),
+            title: String(localized: "Accept result"),
             options: [.authenticationRequired]
         )
         let sendBack = UNTextInputNotificationAction(

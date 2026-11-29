@@ -60,8 +60,8 @@ the platform's prominent style.
 
 | Where | |
 |---|---|
-| Action row | option rows (when the asker offered options), then **Accept** · **Return…** |
-| An option chosen | composer with the option shown; **Cancel** · **Accept** (primary) |
+| Action row | option rows (when the asker offered options), then **Accept result** · **Return…** |
+| An option chosen | composer with the option shown; **Cancel** · **Accept result** (primary) |
 | Return composer | field "Note for the asker (optional)" / "요청자에게 남길 메모 (선택)"; **Cancel** · **Return** (primary, enabled without text) |
 | ⋯ | **Withdraw** / 철회 |
 

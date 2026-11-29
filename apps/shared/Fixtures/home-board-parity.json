@@ -3,6 +3,7 @@
     {
       "counts": {
         "finished": 1,
+        "finished_earlier": 0,
         "finished_older": 0,
         "finished_shown": 1,
         "finished_stale": 0,
@@ -128,6 +129,7 @@
     {
       "counts": {
         "finished": 0,
+        "finished_earlier": 0,
         "finished_older": 0,
         "finished_shown": 0,
         "finished_stale": 0,
@@ -186,6 +188,7 @@
     {
       "counts": {
         "finished": 1,
+        "finished_earlier": 0,
         "finished_older": 0,
         "finished_shown": 1,
         "finished_stale": 0,
@@ -277,6 +280,7 @@
     {
       "counts": {
         "finished": 1,
+        "finished_earlier": 0,
         "finished_older": 0,
         "finished_shown": 1,
         "finished_stale": 0,
@@ -366,6 +370,7 @@
     {
       "counts": {
         "finished": 4,
+        "finished_earlier": 0,
         "finished_older": 0,
         "finished_shown": 3,
         "finished_stale": 0,
@@ -524,6 +529,7 @@
     {
       "counts": {
         "finished": 1,
+        "finished_earlier": 0,
         "finished_older": 0,
         "finished_shown": 1,
         "finished_stale": 0,
@@ -683,6 +689,7 @@
     {
       "counts": {
         "finished": 4,
+        "finished_earlier": 3,
         "finished_older": 1,
         "finished_shown": 1,
         "finished_stale": 2,

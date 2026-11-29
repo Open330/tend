@@ -846,6 +846,9 @@ dialog.share-dialog ul { margin: 0; padding-left: 18px; }
 }
 
 /* ---- Can't be answered (Your turn's folded group) --------------------- */
+/* FYI (C1-A): below Your turn's decisions, outside its number. */
+.fyi-group { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; padding-top: 6px; border-top: 1px solid var(--border); }
+.fyi-head .sub { color: var(--text-tertiary); font-weight: 400; margin-left: auto; }
 .cant-answer { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; padding-top: 6px; border-top: 1px solid var(--border); }
 .cant-answer-toggle { color: var(--text-secondary); }
 .cant-answer:not(.open) .cant-answer-toggle .i-chevron { transform: rotate(-90deg); }

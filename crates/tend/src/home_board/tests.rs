@@ -805,4 +805,47 @@ fn finished_folds_by_the_last_turn_and_its_header_counts_what_it_shows() {
     assert_eq!(counts["finished_shown"], 1);
     assert_eq!(counts["finished_older"], 2);
     assert_eq!(counts["finished_stale"], 2);
+    // One "Earlier" row holds both: everything idle over a day.
+    assert_eq!(counts["finished_earlier"], 4);
+}
+
+#[test]
+fn an_fyi_is_listed_apart_and_never_counted_as_your_turn() {
+    let decisions = vec![json!({
+        "alias": "mba", "local": true, "control": true, "decides_reviews": true,
+        "covers": ["questions", "waiting agents", "review items"],
+        "queue": {"items": [
+            {"kind": "human_request", "request_id": "ask", "action": "information",
+             "body": "Which signing key?", "created_at": at(30), "from_session_id": "a",
+             "attention": "decide"},
+            {"kind": "human_request", "request_id": "note", "action": "information",
+             "body": "Deployed 1.2 to staging.", "created_at": at(20), "from_session_id": "a",
+             "attention": "fyi"},
+            // An older tendd sends no attention: a decision.
+            {"kind": "human_request", "request_id": "old", "action": "information",
+             "body": "Done.", "created_at": at(10), "from_session_id": "a"},
+        ], "truncated": false},
+        "unavailable": [],
+    })];
+    let b = board(BoardInput {
+        hosts: vec![host("mba", true, vec![], vec![])],
+        decisions,
+        ..Default::default()
+    });
+    let counts = &b["counts"];
+    assert_eq!(counts["your_turn"], 2, "{counts}");
+    assert_eq!(counts["your_turn"], b["lanes"]["needs_you"]["count"]);
+    assert_eq!(counts["fyi"], 1);
+    assert_eq!(b["lanes"]["fyi"]["count"], 1);
+    let turn: Vec<String> = items(&b, "needs_you")
+        .iter()
+        .map(|i| i["entry"]["request_id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(turn, ["ask", "old"]);
+    let fyi = items(&b, "fyi");
+    assert_eq!(fyi[0]["entry"]["request_id"], "note");
+    assert_eq!(fyi[0]["attention"], "fyi");
+    assert_eq!(items(&b, "needs_you")[0]["attention"], "decide");
+    // The FYI changes nothing about how much was read.
+    assert_eq!(counts["coverage"], "complete");
 }

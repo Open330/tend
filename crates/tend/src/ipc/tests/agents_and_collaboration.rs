@@ -1696,6 +1696,7 @@ async fn widening_a_listing_over_ipc_is_console_only() {
                     &from,
                     to,
                     &NewRequest {
+                        fyi: false,
                         allow_path_overlap: false,
                         decision: None,
                         user_authorized: false,
@@ -1852,6 +1853,7 @@ async fn collaboration_round_trip_over_ipc_tracks_reply_and_cancellation() {
             &sender,
             "role:review",
             &NewRequest {
+                fyi: false,
                 allow_path_overlap: false,
                 decision: None,
                 user_authorized: false,
@@ -1887,6 +1889,7 @@ async fn collaboration_round_trip_over_ipc_tracks_reply_and_cancellation() {
             &sender,
             "@reviewer",
             &NewRequest {
+                fyi: false,
                 allow_path_overlap: false,
                 decision: None,
                 user_authorized: false,
@@ -2016,6 +2019,7 @@ async fn collaboration_round_trip_over_ipc_tracks_reply_and_cancellation() {
             &sender,
             "role:rust",
             &NewRequest {
+                fyi: false,
                 allow_path_overlap: false,
                 decision: None,
                 user_authorized: false,
@@ -2177,6 +2181,7 @@ async fn collaboration_round_trip_over_ipc_tracks_reply_and_cancellation() {
             },
             "pane:%1",
             &NewRequest {
+                fyi: false,
                 allow_path_overlap: false,
                 decision: None,
                 user_authorized: false,

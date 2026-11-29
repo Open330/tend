@@ -593,6 +593,12 @@ enum MsgCmd {
         body: String,
         #[arg(long, default_value = "information", value_parser = ["approval", "choice", "information"])]
         action: String,
+        /// Information to see, not a decision: no answer owed, you are not
+        /// woken, and it is not counted as the person's turn. It clears
+        /// when they mark it seen (`tend review seen`). Only with
+        /// `--action information`.
+        #[arg(long)]
+        fyi: bool,
         #[arg(long)]
         json: bool,
         /// Return the legacy full request, including bodies and audit data.

@@ -116,6 +116,8 @@ pub fn snapshot(decisions: &Value) -> Snapshot {
         for item in items {
             let text = |key: &str| item.get(key).and_then(Value::as_str).unwrap_or("");
             let (kind, id, title, generation) = match text("kind") {
+                // An FYI is not attention (`collaboration/fyi.rs`).
+                "human_request" if text("attention") == "fyi" => continue,
                 "human_request" => (Kind::Question, text("request_id"), text("body"), None),
                 "review" => (
                     Kind::Review,

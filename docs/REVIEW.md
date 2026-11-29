@@ -234,6 +234,7 @@ On the wire (`subject_check_v1`), a folded `human_request` carries
 after every live one, so they never crowd a live question out. Older readers
 ignore both and list the item as before.
 
+- **Seen** applies to an FYI only; see [Decide or FYI](#decide-or-fyi).
 - **Keep** (`decision_keep {request_id, episode}`, `POST
   /api/decisions/keep`, `tend review keep <id>`) puts the item back in the
   person's turn until its subject is seen alive and then gone again.
@@ -345,3 +346,40 @@ file for later flow metrics. If the file cannot be opened, tendd still
 starts and refuses review requests with the reason.
 
 Requires a tendd that advertises `review_items_v1`.
+
+## Decide or FYI
+
+Every open question to the person is one of two things, read only from what
+its asker declared (`collaboration_fyi_v1`):
+
+- **FYI**: information to see, with no answer owed. Only a question declared
+  FYI: `tend msg attention BODY --fyi` or MCP `tend_request_attention` with
+  `fyi: true`. An FYI
+  takes `action information` and no `decision_needed` or options, and its
+  sender is never woken for it.
+- **Decide**: everything else, including every question stored before the
+  flag existed. An empty `decision_needed` is missing structure, not a sign
+  that nobody waits.
+
+The queue marks each `human_request` with `attention: "decide" | "fyi"`.
+Home's Your turn, its header, every badge, push alerts, the tray, `tend
+attend` and `tend fleet`'s ATTN count decisions only; FYIs are listed apart
+(Home's `lanes.fyi`, the "FYI" group in `tend review queue`).
+
+An FYI clears once the person marks it **seen**, explicitly: opening it is
+not seen. `tend review seen <id> [--host <alias>]`, the Seen button on the
+Mac, web and iOS (`decision_seen`, `decision_seen_on_host`, `POST
+/api/decisions/seen`, Fleet `fleet_decision_seen_v1`) record who saw it,
+from where and when on the host that holds it, then complete it with
+"Seen by the person. This FYI needed no answer." Every client reading that
+host stops listing it, and history shows it as seen. The mark and that
+reply are one write: a failed write leaves the FYI open and listed, and an
+answer that landed first wins. Seen is refused on a decision (answer it
+instead), and to an agent: like Keep or Close on another host, only the
+person marks an FYI seen. tendd tells by the caller's process, which a
+Windows named pipe does not give: there, and on a Windows Fleet host, Seen is
+not offered over IPC or Fleet; use that host's own dashboard.
+
+FYIs come after every decision in the queue, so a page cut by its limit
+drops FYIs first. An FYI is never folded as "can't be answered": it needs
+nobody to answer it, and Seen clears it after its sender is gone.

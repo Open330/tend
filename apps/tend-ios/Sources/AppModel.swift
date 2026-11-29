@@ -23,6 +23,10 @@ struct PendingDecision: Identifiable, Hashable, Sendable {
     /// shown and decided on its own host (an observe-only Fleet host, an
     /// older tend, or an agent waiting in its pane).
     let decidable: Bool
+    /// Its asker said it only tells (`attention: "fyi"`): listed under FYI,
+    /// outside Your turn and every badge, cleared with Seen. Only a
+    /// question can be one; absent from an older tendd, it is a decision.
+    var fyi = false
 
     var id: String {
         switch kind {
@@ -109,8 +113,8 @@ struct PendingDecision: Identifiable, Hashable, Sendable {
     }
 
     /// A queue entry; `decidable` as its host's queue says (the board's
-    /// `actionable`).
-    init(_ item: TendPendingItem, host: String, hostIsLocal: Bool, decidable: Bool) {
+    /// `actionable`); `fyi` as its `attention` says (questions only).
+    init(_ item: TendPendingItem, host: String, hostIsLocal: Bool, decidable: Bool, fyi: Bool = false) {
         let kind: Kind = switch item {
         case .humanRequest(let entry): .question(entry)
         case .review(let review): .result(review)
@@ -120,28 +124,45 @@ struct PendingDecision: Identifiable, Hashable, Sendable {
         if case .waiting = kind {
             self.init(kind: kind, host: host, hostIsLocal: hostIsLocal, decidable: false)
         } else {
-            self.init(kind: kind, host: host, hostIsLocal: hostIsLocal, decidable: decidable)
+            self.init(kind: kind, host: host, hostIsLocal: hostIsLocal, decidable: decidable, fyi: fyi)
         }
     }
 
-    init(kind: Kind, host: String, hostIsLocal: Bool, decidable: Bool) {
+    init(kind: Kind, host: String, hostIsLocal: Bool, decidable: Bool, fyi: Bool = false) {
         self.kind = kind
         self.host = host
         self.hostIsLocal = hostIsLocal
         self.decidable = decidable
+        // Only a question tells; one nobody can answer stays a question
+        // (tendd's rule: Can't be answered wins).
+        if case .question(let entry) = kind {
+            self.fyi = fyi && entry.unanswerable == nil
+        }
+    }
+
+    /// The request a question answers to; nil for a result or a pane.
+    var requestID: String? {
+        if case .question(let entry) = kind { return entry.requestID }
+        return nil
     }
 
     /// A host's part of Your turn: its queue without the questions nobody
-    /// can answer.
+    /// can answer and without what only tells.
     static func waiting(_ section: HostQueue) -> [PendingDecision] {
-        from(section).filter { $0.unanswerable == nil }
+        from(section).filter { $0.unanswerable == nil && !$0.fyi }
+    }
+
+    /// A host's FYIs, in its queue's order.
+    static func fyi(_ section: HostQueue) -> [PendingDecision] {
+        from(section).filter(\.fyi)
     }
 
     static func from(_ section: HostQueue) -> [PendingDecision] {
         section.queue.items.map { item in
             switch item {
             case .humanRequest(let entry):
-                PendingDecision(kind: .question(entry), host: section.alias, hostIsLocal: section.local, decidable: section.local || section.control)
+                PendingDecision(kind: .question(entry), host: section.alias, hostIsLocal: section.local, decidable: section.local || section.control,
+                                fyi: section.fyiRequests.contains(entry.requestID))
             case .review(let review):
                 PendingDecision(kind: .result(review), host: section.alias, hostIsLocal: section.local, decidable: section.local || section.decidesReviews)
             case .agentWaiting(let entry):
@@ -260,6 +281,10 @@ final class AppModel {
     /// do, until a board shows the unit reviewed, with another key, or
     /// not at all. A failed read after a mark never brings its card back.
     private(set) var heldMarks: [String: String] = [:]
+    /// FYIs Seen here that tendd confirmed and the last read still listed:
+    /// kept off screen until a read no longer lists them, so a failed
+    /// refresh never brings a row back.
+    private(set) var seenHeld: Set<String> = []
     /// What this device may do, as the dashboard last said.
     private(set) var scope: DeviceScope = .decide
     /// Why the hosts could not be read (the queue may still be fine).
@@ -368,7 +393,7 @@ final class AppModel {
     /// Whether Home reads the daemon's board.
     var readsBoard: Bool { operates && features.contains("home") }
     /// The board, only while this device may read it.
-    var visibleBoard: DeviceHome? { readsBoard ? board?.holding(heldMarks) : nil }
+    var visibleBoard: DeviceHome? { readsBoard ? board?.holding(heldMarks).hidingFYI(seenHeld) : nil }
 
     /// Re-read what the dashboard says this device is and may do. Scope
     /// only ever narrows for one key: an answer can never widen it, and an
@@ -430,6 +455,15 @@ final class AppModel {
     var pending: [PendingDecision] {
         visibleBoard?.decisions ?? hosts.flatMap(PendingDecision.waiting)
     }
+
+    /// FYI: what only tells, below Your turn, outside its number and every
+    /// badge. Seen clears one.
+    var fyi: [PendingDecision] {
+        visibleBoard?.fyi ?? hosts.flatMap(PendingDecision.fyi).filter { !seenHeld.contains($0.id) }
+    }
+
+    /// FYI's number: tendd's on the board, else what is listed.
+    var fyiCount: Int { visibleBoard?.fyiCount ?? fyi.count }
 
     /// Your turn's Can't be answered group: questions whose asker is gone,
     /// not in Your turn and not counted on the badge.
@@ -504,11 +538,14 @@ final class AppModel {
     static func allClear(_ hosts: [HostQueue]) -> Bool {
         // No host in the answer: nothing was read, so nothing is known.
         guard !hosts.isEmpty else { return false }
-        // Questions nobody can answer wait in their own group, not here.
+        // Questions nobody can answer wait in their own group, not here;
+        // what only tells waits under FYI.
         return hosts.allSatisfy { section in
             section.queue.isComplete && section.unavailable.isEmpty
                 && section.queue.items.allSatisfy { item in
-                    if case .humanRequest(let entry) = item { return entry.unanswerable != nil }
+                    if case .humanRequest(let entry) = item {
+                        return entry.unanswerable != nil || section.fyiRequests.contains(entry.requestID)
+                    }
                     return false
                 }
         }
@@ -745,6 +782,7 @@ final class AppModel {
         fleet = nil
         board = nil
         heldMarks = [:]
+        seenHeld = []
         fleetProblem = nil
         features = []
         scope = .decide
@@ -835,6 +873,9 @@ final class AppModel {
             let read = try await client.queue()
             guard session == mine else { await fleetRead; return false }
             hosts = read
+            let listed = Set(read.flatMap(PendingDecision.fyi).map(\.id))
+            let seen = seenHeld.intersection(listed)
+            if seen != seenHeld { seenHeld = seen }
             loaded = true
             problem = nil
         } catch is CancellationError {
@@ -879,6 +920,9 @@ final class AppModel {
             guard session == mine, capability == generation, readsBoard else { return }
             let held = heldMarks.filter { read.awaitsMark(id: $0.key, key: $0.value) }
             if held != heldMarks { heldMarks = held }
+            let listed = Set(read.fyi.map(\.id))
+            let seen = seenHeld.intersection(listed)
+            if seen != seenHeld { seenHeld = seen }
             if board != read { board = read }
             loaded = true
             boardIsCurrent = true
@@ -901,6 +945,7 @@ final class AppModel {
     private func leaveBoard() {
         board = nil
         heldMarks = [:]
+        seenHeld = []
         hosts = []
         loaded = false
         refreshAgain = refreshing
@@ -916,6 +961,7 @@ final class AppModel {
         fleet = nil
         board = nil
         heldMarks = [:]
+        seenHeld = []
         fleetProblem = DashboardError.notAllowed.localizedDescription
         if var pairing {
             pairing.scope = .decide
@@ -929,10 +975,10 @@ final class AppModel {
     var visibleFleet: FleetSnapshot? { operates ? fleet : nil }
     var inProgress: [LaneAgent] { visibleFleet.map(FleetLanes.inProgress) ?? [] }
     var finishedAgents: [LaneAgent] { visibleFleet.map { FleetLanes.finished($0) } ?? [] }
-    /// Finished's folds without tendd's board: idle a day to a week, and
-    /// over a week.
-    var foldedFinishedAgents: (older: [LaneAgent], stale: [LaneAgent]) {
-        visibleFleet.map { FleetLanes.folded($0) } ?? ([], [])
+    /// Finished's one Earlier row without tendd's board: idle agents
+    /// whose last turn is over a day old, newest first.
+    var earlierFinishedAgents: [LaneAgent] {
+        visibleFleet.map { FleetLanes.earlier($0) } ?? []
     }
 
     /// Home's lanes: the backlog first when there is planned Work.
@@ -1061,6 +1107,33 @@ final class AppModel {
         let host = decision.hostIsLocal ? nil : decision.host
         return await act(decision, done: declined ? String(localized: "Declined.") : String(localized: "Answered.")) {
             try await $0.answer(requestID: entry.requestID, answer: text, declined: declined, host: host)
+        }
+    }
+
+    /// Seen on an FYI: tendd records who saw it and completes it, with no
+    /// wake. On success its row goes at once and the board is read again;
+    /// a refusal (a decision now, already answered, a host that cannot
+    /// take it) is said on the row. Opening it never does this.
+    func seen(_ decision: PendingDecision) async -> Bool {
+        guard decision.fyi, let requestID = decision.requestID else { return false }
+        let host = decision.hostIsLocal ? nil : decision.host
+        guard let client else { return false }
+        let mine = session
+        busy.insert(decision.id)
+        defer { busy.remove(decision.id) }
+        do {
+            try await client.seen(requestID: requestID, host: host)
+            guard session == mine else { return false }
+            failures[decision.id] = nil
+            seenHeld.insert(decision.id)
+            outcome = String(localized: "Seen.")
+            await refresh()
+            await refreshHistory()
+            return true
+        } catch {
+            guard session == mine else { return false }
+            failures[decision.id] = handle(error, session: mine)
+            return false
         }
     }
 
