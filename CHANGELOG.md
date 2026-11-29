@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.44] - 2026-11-30
+
+### Added
+
+- `tend new "prompt"` starts one task with one agent, in this checkout or
+  its own worktree; tendd records the task's checkout once, and only Tend
+  or the person can set it.
+- A task's page shows its result next to the conversation on Mac, web and
+  iOS, with what it changed read on the host that made it (the source
+  host serves a bounded diff at the recorded revision, authorized per
+  review item).
+- Accept result on the review card, on Mac, iOS and the web.
+
+### Changed
+
+- Your turn means decisions: FYIs (declared by the asker) sit apart and
+  clear when the person marks them Seen on any device. Every badge and
+  `tend fleet` ATTN count decisions only, with "N+" for partial hosts and
+  "?" when unknown. Idle agents fold into one Earlier row.
+
 ## [0.10.43] - 2026-11-30
 
 ### Changed
