@@ -250,6 +250,54 @@ impl WorkUpManager {
         }
     }
 
+    /// `tend new --json` (`--dry-run` for a preview) on this host, sharing
+    /// the `work_command` concurrency cap. Another host is refused: v1 of
+    /// the Task contract starts tasks where the daemon runs.
+    pub(super) async fn task(
+        &self,
+        request: crate::task_control::TaskStartRequest,
+        host: Option<&str>,
+        dry_run: bool,
+    ) -> Result<serde_json::Value, crate::task_control::TaskStartFailure> {
+        use crate::task_control::TaskStartFailure;
+        if host.is_some_and(|host| host.trim().is_empty()) {
+            return Err(TaskStartFailure::message("host must not be empty"));
+        }
+        if let Some(host) = work_control::remote_host_alias(host) {
+            return Err(TaskStartFailure::message(format!(
+                "tasks start on this host's tendd only; run `tend new` on {host}"
+            )));
+        }
+        // A start names its task: whatever happens to this call (a timeout,
+        // a lost answer), the caller resumes it by that id, never twice.
+        if !dry_run && request.work_id.is_none() {
+            return Err(TaskStartFailure::message(
+                "task_start needs a work_id (mint it first, or take the preview's)",
+            ));
+        }
+        request.validate()?;
+        let mut args = request.arguments(dry_run);
+        if let Some(path) = &self.config_path {
+            args.splice(0..0, ["--config".into(), path.display().to_string()]);
+        }
+        let _permit = self.commands.try_acquire().map_err(|_| {
+            TaskStartFailure::message(format!(
+                "at most {MAX_CONCURRENT_WORK_COMMANDS} work commands may run at once"
+            ))
+        })?;
+        let output = crate::task_control::execute_local(&args, &self.socket_path)
+        .await
+        .map_err(|error| {
+            TaskStartFailure::message(match &request.work_id {
+                Some(work) if !dry_run => format!(
+                    "{error}; task {work} may have been saved or started: start it again with the same work_id to resume it"
+                ),
+                _ => error.to_string(),
+            })
+        })?;
+        crate::task_control::parse_output(&output)
+    }
+
     pub(super) async fn start(
         self: &Arc<Self>,
         request: WorkUpRequest,

@@ -15,6 +15,31 @@ pub(super) async fn handle(
         body @ RequestBody::WorkUpStatus { .. } => work_up_status(ctx, conn, turn, body).await,
         body @ RequestBody::WorkCommand { .. } => work_command(ctx, conn, turn, body).await,
         body @ RequestBody::AgentStart { .. } => agent_start(ctx, conn, turn, body).await,
+        RequestBody::TaskPreview { request, host } => {
+            turn.kind = "task_preview";
+            Ok(Flow::Respond(task_response(
+                true,
+                ctx.work_up.task(request, host.as_deref(), true).await,
+            )))
+        }
+        RequestBody::TaskStartNeedsDaemon => {
+            turn.kind = "task_start_needs_daemon";
+            let agent = matches!(
+                Box::pin(declarer(ctx, conn)).await,
+                crate::work_verify::Declarer::Agent { .. }
+            );
+            Ok(Flow::Respond(Response {
+                task_start_needs_daemon: Some(agent),
+                ..Response::ok()
+            }))
+        }
+        RequestBody::TaskStart { request, host } => {
+            turn.kind = "task_start";
+            Ok(Flow::Respond(task_response(
+                false,
+                ctx.work_up.task(request, host.as_deref(), false).await,
+            )))
+        }
         body @ RequestBody::MuxSnapshotList => mux_snapshot_list(ctx, conn, turn, body).await,
         body @ RequestBody::MuxSnapshotSave => mux_snapshot_save(ctx, conn, turn, body).await,
         body @ RequestBody::MuxSnapshotPlan { .. } => {
@@ -117,6 +142,16 @@ async fn agent_start(
         }
     };
     Ok(Flow::Respond(response))
+}
+
+fn task_response(
+    preview: bool,
+    result: Result<serde_json::Value, crate::task_control::TaskStartFailure>,
+) -> Response {
+    match result {
+        Ok(value) => Response::with_task(preview, value),
+        Err(failure) => Response::task_failed(failure),
+    }
 }
 
 // WS-F: snapshot
@@ -298,7 +333,7 @@ async fn work_compose(
     Ok(Flow::Respond(response))
 }
 
-/// Who is declaring a Work's acceptance and checks: the agent whose pane
+/// Who is declaring a Work's verification or checkout: the agent whose pane
 /// the caller runs in, as tendd observes the caller's process, or else the
 /// person.
 pub(super) async fn declarer(ctx: &ServerCtx, conn: &mut Conn) -> crate::work_verify::Declarer {

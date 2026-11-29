@@ -89,6 +89,7 @@ pub mod process_snapshot;
 pub mod process_tree;
 mod prompt_headline;
 pub mod provenance;
+pub mod task_control;
 #[cfg(test)]
 pub(crate) mod test_paths;
 #[cfg(unix)]
@@ -100,6 +101,7 @@ pub mod reconcile;
 pub mod request;
 pub mod retention;
 pub mod review;
+pub mod review_evidence;
 pub mod scope_filter;
 pub mod screen;
 pub mod session;

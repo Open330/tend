@@ -86,6 +86,11 @@ pub(super) enum RequestBody {
     ReviewCreate {
         review: Box<crate::review::NewReview>,
     },
+    ReviewEvidenceDiff {
+        review_id: String,
+        #[serde(default)]
+        host: Option<String>,
+    },
     ReviewGet {
         id: String,
     },
@@ -368,6 +373,22 @@ pub(super) enum RequestBody {
     /// this host or a control-mode Fleet host. Synchronous, bounded to 30 s.
     AgentStart {
         request: crate::agent_control::AgentStartRequest,
+    },
+    /// What `tend new` would do (`task_start_v1`, Task contract). Reads
+    /// only. This host only.
+    TaskPreview {
+        request: crate::task_control::TaskStartRequest,
+        #[serde(default)]
+        host: Option<String>,
+    },
+    /// Whether this caller must let the daemon mint the checkout before starting.
+    TaskStartNeedsDaemon,
+    /// Start a task with one agent through `tend new --json`
+    /// (`task_start_v1`). This host only; bounded to 90 s.
+    TaskStart {
+        request: crate::task_control::TaskStartRequest,
+        #[serde(default)]
+        host: Option<String>,
     },
     // WS-F: snapshot
     /// Workspace snapshots, run through `tend snapshot` / `tend restore
@@ -1223,6 +1244,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     collaboration::USER_AUTHORIZED_DELIVERY_CAPABILITY,
     "pipeline_runs_v1",
     crate::review::REVIEW_CAPABILITY,
+    crate::review_evidence::CAPABILITY,
     "turn_evidence_v1",
     crate::review::REVIEW_RECORD_CAPABILITY,
     crate::decision::REVIEW_DECISION_CAPABILITY,
@@ -1244,7 +1266,9 @@ pub(super) const CAPABILITIES: &[&str] = &[
     "pipeline_subscribe",
     "work_control_v1",
     "work_command_v1",
-    "agent_start_v1",  // WS-B: new agent
+    "agent_start_v1", // WS-B: new agent
+    crate::task_control::CAPABILITY,
+    crate::task_control::CHECKOUT_DECLARER_CAPABILITY,
     "mux_snapshot_v1", // WS-F: snapshot
     "mux_snapshot_plan_v1",
     "mux_snapshot_continue_v1",
@@ -1481,6 +1505,8 @@ pub struct Response {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review_item: Option<Box<crate::review::ReviewItem>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_evidence_diff: Option<Box<crate::review_evidence::ReviewEvidenceDiff>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub review_items: Option<Vec<crate::review::ReviewItem>>,
     /// With `review_items`: another page follows.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1530,6 +1556,18 @@ pub struct Response {
     /// `agent_start_v1`: the started agent's surface. WS-B: new agent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_start: Option<crate::agent_control::AgentStartResult>,
+    /// `task_start_v1`: the `tend new --dry-run --json` preview, as printed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_preview: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_start_needs_daemon: Option<bool>,
+    /// `task_start_v1`: the started task, as `tend new --json` printed it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_start: Option<serde_json::Value>,
+    /// `task_start_v1`: why a start failed, with the saved task when there
+    /// is one. Set together with `ok: false` and `error`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_start_error: Option<crate::task_control::TaskStartFailure>,
     // WS-F: snapshot
     /// `mux_snapshot_v1`: the CLI's own JSON — the listing, a saved
     /// snapshot, or a restore plan — passed through untouched.
@@ -1633,6 +1671,7 @@ impl Response {
             pipeline_runs: None,
             pipeline_run: None,
             review_item: None,
+            review_evidence_diff: None,
             review_items: None,
             review_has_more: None,
             review_summary: None,
@@ -1651,6 +1690,10 @@ impl Response {
             work_command: None,
             swap: None,
             agent_start: None,
+            task_preview: None,
+            task_start_needs_daemon: None,
+            task_start: None,
+            task_start_error: None,
             mux_snapshot: None,
             mux_snapshot_operation: None,
             work_compose: None,
@@ -1733,6 +1776,20 @@ impl Response {
     pub(super) fn with_agent_start(result: crate::agent_control::AgentStartResult) -> Self {
         let mut response = Self::ok();
         response.agent_start = Some(result);
+        response
+    }
+    pub(super) fn with_task(preview: bool, value: serde_json::Value) -> Self {
+        let mut response = Self::ok();
+        if preview {
+            response.task_preview = Some(value);
+        } else {
+            response.task_start = Some(value);
+        }
+        response
+    }
+    pub(super) fn task_failed(failure: crate::task_control::TaskStartFailure) -> Self {
+        let mut response = Self::err(failure.message.clone());
+        response.task_start_error = Some(failure);
         response
     }
     // WS-F: snapshot

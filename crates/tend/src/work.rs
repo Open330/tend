@@ -407,7 +407,7 @@ pub struct WorkEdit {
     /// A verification edit, held to the declarer rule like the checks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify_cwd: Option<String>,
-    /// Set the task's checkout record (Task contract). Absolute paths only.
+    /// Record the task's checkout when the person or task start creates the Work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkout: Option<WorkCheckout>,
     /// Refuse the edit when the Work already exists, so a new task never
@@ -475,8 +475,8 @@ fn edit_text(
 
 impl WorkEdit {
     /// Apply to `record` (or a fresh queued one) at `now`. Validates every
-    /// given field; nothing is changed on error. An edit that touches the
-    /// verification is refused here; use [`Self::apply_as`].
+    /// given field; nothing is changed on error. Edits to verification or
+    /// the checkout require a declarer through [`Self::apply_as`].
     pub fn apply(
         self,
         identity: &WorkIdentity,
@@ -514,6 +514,14 @@ impl WorkEdit {
         let created = record.is_none();
         if self.create_only && !created {
             return Err(format!("work {} already exists", identity.work_id));
+        }
+        if !created && self.checkout.is_some() {
+            return Err("the task checkout is recorded when the Work is created".into());
+        }
+        if self.checkout.is_some()
+            && !matches!(declarer, Some(crate::work_verify::Declarer::Operator))
+        {
+            return Err("only the person or Tend task start can record a task checkout".into());
         }
         let mut record = record.unwrap_or_else(|| WorkRecord {
             identity: identity.clone(),
@@ -1737,6 +1745,8 @@ mod tests {
 
     #[test]
     fn a_create_only_edit_never_joins_an_existing_work() {
+        use crate::work_verify::Declarer;
+
         let identity = WorkIdentity::new("tend", "TASK-A-1A2B3C4D");
         let now = OffsetDateTime::now_utc();
         let create = || WorkEdit {
@@ -1749,9 +1759,31 @@ mod tests {
             }),
             ..WorkEdit::default()
         };
-        let made = create().apply(&identity, None, now).unwrap();
+        assert!(create().apply(&identity, None, now).is_err());
+        let agent = Declarer::Agent {
+            session_id: "worker".into(),
+        };
+        let error = create().apply_as(&identity, None, now, &agent).unwrap_err();
+        assert!(error.contains("only the person"), "{error}");
+        let made = create()
+            .apply_as(&identity, None, now, &Declarer::Operator)
+            .unwrap();
         assert!(made.plan.as_ref().unwrap().checkout.is_some());
-        assert!(create().apply(&identity, Some(made), now).is_err());
+        let replacement = WorkEdit {
+            checkout: Some(WorkCheckout {
+                selected: crate::test_paths::abs("/src/other"),
+                path: crate::test_paths::abs("/src/other"),
+                ..WorkCheckout::default()
+            }),
+            ..WorkEdit::default()
+        };
+        let error = replacement
+            .apply_as(&identity, Some(made.clone()), now, &Declarer::Operator)
+            .unwrap_err();
+        assert!(error.contains("checkout is recorded"), "{error}");
+        assert!(create()
+            .apply_as(&identity, Some(made), now, &Declarer::Operator)
+            .is_err());
         let relative = WorkEdit {
             checkout: Some(WorkCheckout {
                 selected: "app".into(),
@@ -1760,6 +1792,9 @@ mod tests {
             }),
             ..WorkEdit::default()
         };
-        assert!(relative.apply(&identity, None, now).is_err());
+        let error = relative
+            .apply_as(&identity, None, now, &Declarer::Operator)
+            .unwrap_err();
+        assert!(error.contains("must be an absolute path"), "{error}");
     }
 }

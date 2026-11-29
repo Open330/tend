@@ -38,6 +38,7 @@ impl Scratch {
             .env("XDG_STATE_HOME", root.join("state"))
             .env("XDG_CACHE_HOME", root.join("cache"))
             .env("TEND_CONFIG", root.join("config.toml"))
+            .env("TEND_CLI", env!("CARGO_BIN_EXE_tend"))
             .env("TEND_SOCKET", root.join("daemon.sock"))
             .env("CLAUDE_CONFIG_DIR", root.join("claude"))
             .env("TEND_TMUX_SOCKET", &self.socket)
@@ -527,16 +528,30 @@ fn a_second_task_in_a_busy_checkout_is_steered_to_its_own_worktree() {
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stdout).contains("working in this checkout"));
 
-    let second = scratch.cli(&[
-        "new",
-        "--agent",
-        "claude",
-        "--cwd",
-        dir,
-        "--worktree",
-        "--json",
-        "second task",
-    ]);
+    // A CLI child in the first task's tracked pane must ask tendd to
+    // provision the second checkout before any local WorkEdit.
+    let second = scratch
+        .command(env!("CARGO_BIN_EXE_tend"))
+        .env("TMUX_PANE", first["pane"].as_str().unwrap())
+        .args([
+            "new",
+            "--agent",
+            "claude",
+            "--cwd",
+            dir,
+            "--worktree",
+            "--json",
+            "second task",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        second.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&second.stdout),
+        String::from_utf8_lossy(&second.stderr),
+    );
+    let second: serde_json::Value = serde_json::from_slice(&second.stdout).unwrap();
     assert_eq!(second["checkout"]["mode"], "worktree");
     assert_eq!(second["checkout"]["base"], "main");
     assert_eq!(second["checkout"]["base_commit"], head.as_str());
