@@ -95,13 +95,7 @@ pub(super) async fn handle(
     turn: &mut Turn,
     body: RequestBody,
 ) -> Result<Flow, RuntimeError> {
-    // Seen: only the person, like Keep or Close on another host. Every
-    // caller is checked, a Fleet relay's too (its `via_fleet` is only an
-    // audit claim): a relay or this tendd's own Fleet runtime is not an
-    // agent, an agent's pane or a process under one is.
-    if matches!(body, RequestBody::DecisionSeen { .. })
-        && Box::pin(refuse_agent_caller(ctx, conn, "mark seen")).await.is_some()
-    {
+    if matches!(body, RequestBody::DecisionSeen { .. }) && seen_refused(ctx, conn).await {
         turn.kind = "decision_seen";
         return Ok(Flow::Respond(Response::err(
             "only the person marks an FYI seen: run this from your own terminal, \
@@ -313,6 +307,16 @@ async fn on_host(ctx: &ServerCtx, conn: &mut Conn, turn: &mut Turn, body: Reques
         &response,
     ));
     response
+}
+
+/// Seen: only the person, like Keep or Close on another host. Every caller
+/// is checked, a Fleet relay's too (its `via_fleet` is only an audit claim):
+/// a relay or this tendd's own Fleet runtime is not an agent, an agent's
+/// pane or a process under one is.
+async fn seen_refused(ctx: &ServerCtx, conn: &mut Conn) -> bool {
+    Box::pin(refuse_agent_caller(ctx, conn, "mark seen"))
+        .await
+        .is_some()
 }
 
 /// Why this caller may not decide for the person over Fleet, if it may not.
