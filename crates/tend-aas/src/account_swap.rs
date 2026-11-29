@@ -657,6 +657,9 @@ struct ReadArgs {
     /// The first kept option the parse does not know: it may take a value,
     /// and joined, that value may have come apart (`--name="a --intent"`).
     unknown: Option<String>,
+    /// A session value that is no UUID — a session name, which may hold a
+    /// space (`--resume="triage --verbose"`).
+    named_session: bool,
 }
 
 /// Value flags whose value never holds a space: a model, a mode, a count.
@@ -692,7 +695,6 @@ fn known_switch(kind: AgentKind, flag: &str) -> bool {
             "--dangerously-skip-permissions"
                 | "--allow-dangerously-skip-permissions"
                 | "--verbose"
-                | "--debug"
                 | "--ide"
                 | "--strict-mcp-config"
                 | "--chrome"
@@ -727,8 +729,12 @@ fn read_args(args: &[String], kind: AgentKind, exact: bool) -> ReadArgs {
         positional: false,
         spaced_value: None,
         unknown: None,
+        named_session: false,
     };
     let set_session = |read: &mut ReadArgs, id: Option<&String>| {
+        if id.is_some_and(|id| uuid::Uuid::parse_str(id).is_err()) {
+            read.named_session = true;
+        }
         if read.session.is_none() && (exact || !read.positional) {
             read.session = id.cloned();
         }
@@ -759,7 +765,9 @@ fn read_args(args: &[String], kind: AgentKind, exact: bool) -> ReadArgs {
                 subcommand_seen = true;
                 resuming = true;
             }
-            (AgentKind::Codex, "--last" | "--all") if subcommand_seen => resuming = false,
+            // `--last` is the session; `--all` only widens the picker.
+            (AgentKind::Codex, "--last") if subcommand_seen => resuming = false,
+            (AgentKind::Codex, "--all") if subcommand_seen => {}
             (_, "--") => {
                 // Whatever follows is positional — a prompt that starts
                 // with a dash among it — and is dropped with the `--`.
@@ -819,6 +827,8 @@ fn check_flags_are_the_agents(
         Some(format!("`{flag}`, whose value may hold spaces"))
     } else if let Some(flag) = read.unknown {
         Some(format!("`{flag}`, an option it does not know"))
+    } else if read.named_session {
+        Some("a session named rather than by its id".to_owned())
     } else if args.iter().any(|word| word.contains('\\')) {
         Some("an escaped character".to_owned())
     } else {
@@ -1007,6 +1017,25 @@ pub struct Bound {
     pub line_pid: u32,
     pub line_start: String,
     pub agent_start: String,
+    /// The pane's top process under its shell (a launcher above `aas`,
+    /// the wrapper, or the agent): a stop signals it too.
+    pub top_start: String,
+}
+
+impl Bound {
+    /// The start `pid` was bound to, for the agent, the line's process and
+    /// the top process of `launch`.
+    fn start_of(&self, pid: u32, launch: &PaneLaunch) -> Option<&str> {
+        if pid == launch.agent_pid {
+            Some(&self.agent_start)
+        } else if pid == self.line_pid {
+            Some(&self.line_start)
+        } else if pid == launch.top_pid {
+            Some(&self.top_start)
+        } else {
+            None
+        }
+    }
 }
 
 /// The provider session id an agent's joined command line names.
@@ -1154,8 +1183,15 @@ pub(crate) fn bind_launch(
         .ok_or_else(|| format!("no running {kind} process in the pane"))?;
     let line_pid = first.line_pid;
     let agent_pid = first.launch.agent_pid;
-    let starts = || Some((reads.start(line_pid)?, reads.start(agent_pid)?));
-    let (line_start, agent_start) =
+    let top_pid = first.launch.top_pid;
+    let starts = || {
+        Some((
+            reads.start(line_pid)?,
+            reads.start(agent_pid)?,
+            reads.start(top_pid)?,
+        ))
+    };
+    let (line_start, agent_start, top_start) =
         starts().ok_or("could not read when the agent's processes started; left alone")?;
     let line_argv = reads.argv(line_pid);
     let agent_argv = if agent_pid == line_pid {
@@ -1174,10 +1210,10 @@ pub(crate) fn bind_launch(
     let unchanged = second.line_pid == line_pid
         && second.launch.agent_pid == agent_pid
         && second.launch.top_pid == first.launch.top_pid
-        && [line_pid, agent_pid].iter().all(|&pid| {
+        && [line_pid, agent_pid, top_pid].iter().all(|&pid| {
             cmdline(&fresh, pid).is_some() && cmdline(&fresh, pid) == cmdline(processes, pid)
         })
-        && starts() == Some((line_start.clone(), agent_start.clone()));
+        && starts() == Some((line_start.clone(), agent_start.clone(), top_start.clone()));
     if !unchanged {
         return Err(CHANGED.into());
     }
@@ -1185,6 +1221,7 @@ pub(crate) fn bind_launch(
         line_pid,
         line_start,
         agent_start,
+        top_start,
     });
     let (Some(line_argv), Some(agent_argv)) = (line_argv, agent_argv) else {
         // Not readable whole (macOS loses an empty argument): the joined
@@ -3181,10 +3218,11 @@ fn still_as_planned(planned: &Planned) -> Result<(), String> {
     // The line was read from these processes: the wrapper (or the agent)
     // it came from, and the pane's top process, must still be them.
     if let Some(bound) = &planned.launch.bound {
+        let start = |pid: u32| tend::agent_conversation::process_start(pid);
         let same = now.as_ref().is_some_and(|now| {
             now.line_pid == bound.line_pid && now.launch.top_pid == planned.launch.top_pid
-        }) && tend::agent_conversation::process_start(bound.line_pid).as_deref()
-            == Some(bound.line_start.as_str());
+        }) && start(bound.line_pid).as_deref() == Some(bound.line_start.as_str())
+            && start(planned.launch.top_pid).as_deref() == Some(bound.top_start.as_str());
         if !same {
             return Err(
                 "the processes the relaunch was read from changed since the swap was planned; \
@@ -5053,6 +5091,41 @@ fn owns_scheduled_tasks(screen: &str) -> bool {
 
 /// `SIGTERM` the agent (the wrapper exits with it), then the wrapper, then
 /// `SIGKILL` whatever is left.
+/// `pids` that may be signalled: each still the process it was bound to
+/// (its start unchanged), checked again before every signal. One gone
+/// since is left out; one started anew under the pid, or whose start can
+/// no longer be read while it runs, refuses the stop.
+fn signal_targets(
+    io: &dyn io::SwapIo,
+    launch: &PaneLaunch,
+    pids: &[u32],
+) -> Result<Vec<u32>, String> {
+    let Some(bound) = &launch.bound else {
+        return Ok(pids.to_vec());
+    };
+    let mut targets = Vec::new();
+    for &pid in pids {
+        match (bound.start_of(pid, launch), io.start_of(pid)) {
+            (Some(want), Some(now)) if now != want => {
+                return Err(
+                    "a process to stop was started anew under its pid; nothing more is signalled"
+                        .into(),
+                );
+            }
+            (Some(_), None) if io.alive(pid) => {
+                return Err(
+                    "could not confirm a process to stop is still the one planned; nothing more is \
+                     signalled"
+                        .into(),
+                );
+            }
+            (Some(_), None) => {}
+            _ => targets.push(pid),
+        }
+    }
+    Ok(targets)
+}
+
 fn stop(runner: &Runner, launch: &PaneLaunch) -> Result<(), String> {
     let io = runner.io;
     let pids: Vec<u32> = if launch.top_pid == launch.agent_pid {
@@ -5075,7 +5148,11 @@ fn stop(runner: &Runner, launch: &PaneLaunch) -> Result<(), String> {
         } else {
             &alive[..]
         };
-        runner.signal(Purpose::Stop, signal, first);
+        let first = signal_targets(io, launch, first)?;
+        if first.is_empty() {
+            continue;
+        }
+        runner.signal(Purpose::Stop, signal, &first);
         let started = io.now();
         while io.now().saturating_duration_since(started) < wait
             && pids.iter().any(|pid| io.alive(*pid))
@@ -5639,7 +5716,7 @@ pub(crate) mod tests {
         assert!(claude.ends_with("--model opus --session-id S"), "{claude}");
         assert!(!claude.contains("--resume"), "{claude}");
         let codex = relaunch_line(
-            &LaunchLine::bare("codex --yolo resume old"),
+            &LaunchLine::bare("codex --yolo resume 0f8c2a9e-1111-4222-8333-944455556666"),
             AgentKind::Codex,
             Start::Fresh("S"),
             "b",
@@ -6142,7 +6219,7 @@ pub(crate) mod tests {
     #[test]
     fn swaps_the_account_and_resumes_a_claude_session() {
         let line = LaunchLine::from_aas(
-            "aas e e-ed@claude --dangerously-skip-permissions --resume old-id",
+            "aas e e-ed@claude --dangerously-skip-permissions --resume 0f8c2a9e-1111-4222-8333-944455556666",
         )
         .unwrap();
         assert_eq!(
@@ -6190,7 +6267,10 @@ pub(crate) mod tests {
 
     #[test]
     fn resumes_codex_with_its_subcommand_and_keeps_the_separator() {
-        let line = LaunchLine::from_aas("aas exec a@codex -- --yolo resume old -m gpt-5").unwrap();
+        let line = LaunchLine::from_aas(
+            "aas exec a@codex -- --yolo resume 0f8c2a9e-1111-4222-8333-944455556666 -m gpt-5",
+        )
+        .unwrap();
         assert_eq!(
             relaunch_line(&line, AgentKind::Codex, "sid", "b@codex", BareMode::Skip).unwrap(),
             "aas exec b@codex -- -c check_for_update_on_startup=false -c 'tui.resume_cwd=\"session\"' --yolo -m gpt-5 resume sid"
@@ -6208,7 +6288,9 @@ pub(crate) mod tests {
 
     #[test]
     fn bare_launches_are_skipped_or_wrapped() {
-        let line = LaunchLine::bare("claude --dangerously-skip-permissions --resume old");
+        let line = LaunchLine::bare(
+            "claude --dangerously-skip-permissions --resume 0f8c2a9e-1111-4222-8333-944455556666",
+        );
         assert!(relaunch_line(&line, AgentKind::ClaudeCode, "sid", "b", BareMode::Skip).is_err());
         assert_eq!(
             relaunch_line(
@@ -6371,6 +6453,7 @@ pub(crate) mod tests {
                 line_pid: 30,
                 line_start: "epoch:1".into(),
                 agent_start: "epoch:1".into(),
+                top_start: "epoch:1".into(),
             })
         );
         // Another program under the pid now.
@@ -6447,6 +6530,11 @@ pub(crate) mod tests {
         assert!(typed.contains("--model o3"), "{typed}");
         assert!(typed.ends_with("resume 019a"), "{typed}");
         assert!(!typed.contains(id), "{typed}");
+        let all = words(&format!("codex resume --all {id}"));
+        assert_eq!(
+            session_id_in(&all, AgentKind::Codex, true).as_deref(),
+            Some(id)
+        );
         let last = words("codex resume --last --yolo");
         let typed = relaunch_line(
             &LaunchLine::bare_argv(last),
@@ -6575,6 +6663,10 @@ pub(crate) mod tests {
             "aas e a@claude --append-system-prompt be --intent x",
             // `--name="triage --intent"`, joined.
             "aas e a@claude --name=triage --intent",
+            // `--resume="triage --verbose"`, a session name, joined.
+            "aas e a@claude --resume=triage --verbose",
+            "aas e a@claude --resume triage --verbose",
+            "aas e a@claude --debug api --verbose",
             "aas e a@claude --add-dir=/a --model opus",
             "aas e a@claude --dangerously-skip-permissions fix\\012it",
         ] {
@@ -6856,7 +6948,9 @@ pub(crate) mod tests {
 
     #[test]
     fn a_bare_codex_behind_node_keeps_its_own_binary_and_flags() {
-        let line = LaunchLine::bare("node /opt/bin/codex --yolo resume 019a-old");
+        let line = LaunchLine::bare(
+            "node /opt/bin/codex --yolo resume 0f8c2a9e-1111-4222-8333-944455556666",
+        );
         let home = account("home", "CODEX_HOME", "/h/.codex-home");
         let command = profile_relaunch_line(&line, AgentKind::Codex, "019a-new", &home).unwrap();
         assert_eq!(
