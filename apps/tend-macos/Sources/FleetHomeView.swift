@@ -131,9 +131,7 @@ struct FleetHomeView: View {
             ChangesRevisionView(repo: target.repo, revision: target.revision)
         }
         .sheet(isPresented: Binding(get: { changesUnitID != nil }, set: { if !$0 { changesUnitID = nil } })) {
-            if let target = changesUnitID.flatMap({ id in allWorks.first { $0.id == id } }).flatMap(changesTarget) {
-                TaskChangesSheet(target: target, model: model)
-            }
+            TaskChangesSheet(target: changesUnitID.flatMap { id in allWorks.first { $0.id == id } }.flatMap(changesTarget), model: model)
         }
         // The decisions are read by the board (`FleetDecisionPoller`), one
         // schedule for every Home and the rail's badge. The backlog and
@@ -512,7 +510,8 @@ struct FleetHomeView: View {
             submitAgent: { submit(for: Self.agentDraftKey(work, $0)) },
             decisions: TaskResult.decisions(for: work, in: decisionFeed.decisions(model)),
             decisionCard: { decisionCard($0) { revisionTarget = $0 } },
-            viewChanges: changesTarget(work) == nil ? nil : { changesUnitID = work.id }
+            // Resolved when the sheet opens: Home's body reads no model state.
+            viewChanges: { changesUnitID = work.id }
         )
         .id(work.id)
     }

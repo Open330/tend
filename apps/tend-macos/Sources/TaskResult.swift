@@ -404,7 +404,8 @@ struct TaskSection<Content: View>: View {
 /// The full Changes module over Home, for a task's checkout: the diff, line
 /// comments, and a review sent back to the agent, without leaving the task.
 struct TaskChangesSheet: View {
-    let target: ReviewTarget
+    /// nil once the task's Work and pane are both gone.
+    let target: ReviewTarget?
     @ObservedObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
 
@@ -424,6 +425,12 @@ struct TaskChangesSheet: View {
             switch target {
             case .pane(let pane): ChangesWorkspaceView(pane: pane, model: model)
             case .work(let work): ChangesWorkspaceView(work: work, model: model)
+            case nil:
+                ChangesEmptyState(
+                    title: "No working directory",
+                    systemImage: "folder.badge.questionmark",
+                    message: Text("This task has no running agent to read changes from.")
+                ) { EmptyView() }
             }
         }
         .frame(minWidth: 860, idealWidth: 1040, minHeight: 560, idealHeight: 720)
