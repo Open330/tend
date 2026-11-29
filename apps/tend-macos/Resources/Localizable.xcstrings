@@ -11,6 +11,16 @@
         }
       }
     },
+    "%@ is registered in observe mode; its changes are read only under control." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 호스트는 관찰 모드로 등록되어 있습니다. 변경 사항은 제어 모드에서만 읽습니다."
+          }
+        }
+      }
+    },
     "%@ is taken by another app or by macOS. Pick another shortcut." : {
       "localizations" : {
         "ko" : {
@@ -3873,6 +3883,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "이 작업에는 변경 사항을 읽을 실행 중인 에이전트가 없습니다."
+          }
+        }
+      }
+    },
+    "Try Again" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "다시 시도"
           }
         }
       }

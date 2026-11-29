@@ -35,3 +35,26 @@ import Testing
         #expect(bare.unavailableText == "no_revision")
     }
 }
+
+@MainActor
+@Suite struct ReviewEvidenceStoreTests {
+    @Test func anotherHostIsReadOnlyUnderControlAndLosesWhatWasReadWhenItLeaves() {
+        let local = TendFleetHostIdentity(alias: "mac", local: true, state: "online", mode: "local")
+        let control = TendFleetHostIdentity(alias: "rtzr", local: false, state: "online", mode: "control")
+        let observe = TendFleetHostIdentity(alias: "rtzr", local: false, state: "online", mode: "observe")
+        #expect(ReviewEvidenceStore.readable(local))
+        #expect(ReviewEvidenceStore.readable(control))
+        #expect(!ReviewEvidenceStore.readable(observe))
+
+        let store = ReviewEvidenceStore()
+        let entry = store.entry(reviewID: "rv_x", host: "rtzr")
+        #expect(store.entry(reviewID: "rv_x", host: "rtzr") === entry, "one entry per review")
+        let client = TendIPCClient(socketPath: "/tmp/tend-evidence-test.sock") { _, _ in Data() }
+        store.load(reviewID: "rv_x", host: control, client: client)
+        #expect(entry.phase == .loading)
+        // Observe mode: what was read or being read goes, and a late reply
+        // never lands.
+        store.load(reviewID: "rv_x", host: observe, client: client)
+        #expect(entry.phase == nil)
+    }
+}

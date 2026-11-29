@@ -1621,7 +1621,9 @@ actor TendIPCClient {
             "review_id": reviewID,
         ]
         if let host { request["host"] = host }
-        let response = try await call(request, timeout: 20)
+        // Git and the network can take seconds: never ahead of the person's
+        // own input on the default transport.
+        let response = try await call(request, using: workTransport(for: "evidence-\(host ?? "local")"), timeout: 20)
         guard let evidence = response.reviewEvidenceDiff?.value else {
             throw TendIPCError.server(String(localized: "tendd sent changes this app cannot read"))
         }

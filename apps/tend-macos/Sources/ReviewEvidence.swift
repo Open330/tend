@@ -120,10 +120,9 @@ struct TendReviewEvidence: Decodable, Equatable, Sendable {
 
 // MARK: - Store
 
-/// Each review's changes, read once and kept while the app runs: Home and a
-/// task page redraw often, and the source host reads git for every ask.
+/// One review's changes on screen: each block observes only its own.
 @MainActor
-final class ReviewEvidenceStore: ObservableObject {
+final class ReviewEvidenceEntry: ObservableObject {
     enum Phase: Equatable {
         case loading
         case loaded(TendReviewEvidence)
@@ -132,35 +131,75 @@ final class ReviewEvidenceStore: ObservableObject {
         case failed(String)
     }
 
+    @Published fileprivate(set) var phase: Phase?
+    /// The read in flight: a reply to an older one never lands.
+    fileprivate var token: UUID?
+
+    /// Reasons a second read can fix: the person is offered Try Again.
+    var retryable: Bool {
+        switch phase {
+        case .failed?: true
+        case .loaded(let evidence)?: ["busy", "timed_out", "host_unreachable"].contains(evidence.reason ?? "")
+        default: false
+        }
+    }
+}
+
+/// Each review's changes, read once and kept while the app runs: Home and a
+/// task page redraw often, and the source host reads git for every ask.
+/// Another host's are read and kept only while it is in control mode.
+@MainActor
+final class ReviewEvidenceStore {
     static let shared = ReviewEvidenceStore()
 
-    @Published private(set) var phases: [String: Phase] = [:]
+    private var entries: [String: ReviewEvidenceEntry] = [:]
 
     static func key(reviewID: String, host: String) -> String { "\(host)\n\(reviewID)" }
 
-    func phase(reviewID: String, host: String) -> Phase? {
-        phases[Self.key(reviewID: reviewID, host: host)]
+    /// This Mac's own reviews, and another host's while this Mac controls it.
+    static func readable(_ host: TendFleetHostIdentity) -> Bool {
+        host.local || host.mode == "control"
     }
 
-    /// Reads it unless it is read or being read. A failed read is tried
-    /// again on the next ask; so is a host that was busy.
-    func load(reviewID: String, host: TendFleetHostIdentity, client: TendIPCClient) {
-        let key = Self.key(reviewID: reviewID, host: host.alias)
-        switch phases[key] {
-        case .loading, .unsupported: return
-        case .loaded(let evidence) where evidence.reason != "busy": return
-        default: break
+    func entry(reviewID: String, host: String) -> ReviewEvidenceEntry {
+        let key = Self.key(reviewID: reviewID, host: host)
+        if let entry = entries[key] { return entry }
+        let entry = ReviewEvidenceEntry()
+        entries[key] = entry
+        return entry
+    }
+
+    /// Reads it unless it is read or being read; `again` reads once more
+    /// after a failure or a transient reason. A host no longer readable
+    /// loses what was read from it.
+    func load(reviewID: String, host: TendFleetHostIdentity, client: TendIPCClient, again: Bool = false) {
+        let entry = entry(reviewID: reviewID, host: host.alias)
+        guard Self.readable(host) else {
+            entry.token = nil
+            entry.phase = nil
+            return
         }
-        phases[key] = .loading
+        switch entry.phase {
+        case .loading?, .unsupported?: return
+        case .loaded?, .failed?: if !again { return }
+        case nil: break
+        }
+        let token = UUID()
+        entry.token = token
+        entry.phase = .loading
+        let remote: String? = host.local ? nil : host.alias
         Task {
-            let next: Phase
+            let next: ReviewEvidenceEntry.Phase
             do {
-                let evidence = try await client.reviewEvidenceDiff(reviewID: reviewID, host: host.local ? nil : host.alias)
-                next = evidence.map(Phase.loaded) ?? .unsupported
+                let evidence = try await client.reviewEvidenceDiff(reviewID: reviewID, host: remote)
+                next = evidence.map(ReviewEvidenceEntry.Phase.loaded) ?? .unsupported
             } catch {
                 next = .failed(error.localizedDescription)
             }
-            phases[key] = next
+            // Replaced or dropped while it was read.
+            guard entry.token == token else { return }
+            entry.token = nil
+            entry.phase = next
         }
     }
 }
@@ -174,31 +213,58 @@ struct ResultChangesView: View {
     let reviewID: String
     let host: TendFleetHostIdentity
     let model: AppModel
-    @ObservedObject private var store = ReviewEvidenceStore.shared
+    @ObservedObject private var entry: ReviewEvidenceEntry
     @State private var open = false
+
+    init(reviewID: String, host: TendFleetHostIdentity, model: AppModel) {
+        self.reviewID = reviewID
+        self.host = host
+        self.model = model
+        _entry = ObservedObject(wrappedValue: ReviewEvidenceStore.shared.entry(reviewID: reviewID, host: host.alias))
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            switch store.phase(reviewID: reviewID, host: host.alias) {
-            case nil, .loading?:
-                line(String(localized: "Reading the changes…"))
-            case .unsupported?:
-                line(String(localized: "Update Tend on this Mac to see a result's changes"))
-            case .failed(let message)?:
-                line(String(localized: "Couldn't read the changes: \(message)"))
-            case .loaded(let evidence)?:
-                if evidence.isAvailable {
-                    available(evidence)
-                } else {
-                    line(evidence.unavailableText)
+            if !ReviewEvidenceStore.readable(host) {
+                line(String(localized: "\(host.alias) is registered in observe mode; its changes are read only under control."))
+            } else {
+                switch entry.phase {
+                case nil, .loading?:
+                    line(String(localized: "Reading the changes…"))
+                case .unsupported?:
+                    line(String(localized: "Update Tend on this Mac to see a result's changes"))
+                case .failed(let message)?:
+                    retryRow(String(localized: "Couldn't read the changes: \(message)"))
+                case .loaded(let evidence)?:
+                    if evidence.isAvailable {
+                        available(evidence)
+                    } else if entry.retryable {
+                        retryRow(evidence.unavailableText)
+                    } else {
+                        line(evidence.unavailableText)
+                    }
                 }
             }
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .task(id: ReviewEvidenceStore.key(reviewID: reviewID, host: host.alias)) {
-            store.load(reviewID: reviewID, host: host, client: model.client)
+        // The host's mode is part of the key: a change to it reads again or
+        // drops what was read.
+        .task(id: "\(ReviewEvidenceStore.key(reviewID: reviewID, host: host.alias))|\(host.mode)") {
+            ReviewEvidenceStore.shared.load(reviewID: reviewID, host: host, client: model.client)
+        }
+    }
+
+    private func retryRow(_ text: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            line(text)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button("Try Again") {
+                ReviewEvidenceStore.shared.load(reviewID: reviewID, host: host, client: model.client, again: true)
+            }
+            .buttonStyle(.tendSecondary)
+            .controlSize(.small)
         }
     }
 
