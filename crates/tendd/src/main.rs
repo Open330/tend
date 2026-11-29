@@ -44,6 +44,7 @@ use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::broadcast;
 
 mod binary_watch;
+mod dashboard_task_start;
 #[cfg(feature = "aas")]
 mod swap_runner;
 #[cfg(not(feature = "aas"))]
@@ -624,6 +625,10 @@ async fn run() -> Result<()> {
                 .map(|dir| dir.join("tend").join("dashboard-decisions.jsonl")),
             stats_config: dashboard_stats_config,
             fleet: Some(fleet_runtime.clone()),
+            task_launcher: Some(dashboard_task_start::launcher(
+                Arc::new(cfg.clone()),
+                socket.clone(),
+            )),
             home: Some(tend::home_board::HomeSources::new(
                 Some(pipeline_runs.clone()),
                 Some(automation.clone()),

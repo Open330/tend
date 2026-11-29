@@ -30,6 +30,10 @@ try {
   const launch = await response;
   const launchResponded = process.hrtime.bigint();
   if (!launch.ok()) throw new Error(`Task launch returned HTTP ${launch.status()}`);
+  if (!legacy) {
+    const receipt = await launch.json();
+    if (receipt.state !== "started") throw new Error(receipt.detail || `Task launch state: ${receipt.state}`);
+  }
   await page.locator("#start-dialog").waitFor({ state: "hidden" });
 
   const result = page.locator("#lanes").getByText("Timing fixture greeting is ready", { exact: true });
@@ -37,6 +41,8 @@ try {
   // to show the result, through its normal refresh path.
   await result.first().waitFor({ timeout: 90_000 });
   const visible = process.hrtime.bigint();
+  const greeting = await readFile(join(root, "project", "greeting.txt"), "utf8");
+  if (greeting !== "Hello from Tend.\n") throw new Error("The fixture task did not write the greeting");
   let received;
   for (let i = 0; i < 20 && received === undefined; i++) {
     const content = await readFile(join(root, "prompt-ns"), "utf8").catch((error) => {

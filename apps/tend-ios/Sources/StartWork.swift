@@ -1,22 +1,28 @@
-// Start Work, as on the Mac (`WorkStartView`): say what needs to get done,
-// where, and which team; the agents work out the rest. It goes through the
-// dashboard's device route `POST /api/device/work`, which mints the Work id
-// (so it only ever starts new work), takes a project only from its own
-// list, and checks `allow_work_start`. The app asks for Face ID or the
-// passcode every time: the agents it starts can do anything on that host.
+// Start a task on the dashboard host, or choose a configured team and
+// placement. Device scope and owner authentication gate both launch paths.
 import LocalAuthentication
 import SwiftUI
 
 struct StartWorkView: View {
+    let onTaskStarted: (StartedWork) -> Void
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var task = ""
     @State private var host = ""
     @State private var folder = ""
     @State private var pipeline = ""
-    /// One per sheet: a retry after a lost answer sends the same key, so
-    /// the dashboard never starts the same request twice.
-    @State private var idempotencyKey = UUID().uuidString
+    @State private var agent = ""
+    @State private var useWorktree = false
+    @State private var useTeam = false
+    @State private var showOptions = false
+    @State private var loadedHost = ""
+    @State private var lastRequest: StartWorkRequest?
+    @State private var preview: TaskPreview?
+    @State private var previewProblem: String?
+    @State private var previewFor: StartWorkRequest?
+    @State private var sharedCheckout = false
+    @State private var savedResult: StartedWork?
+    @State private var restoreSourcePreference = false
     @State private var options: WorkOptions?
     @State private var optionsProblem: String?
     @State private var starting = false
@@ -28,15 +34,21 @@ struct StartWorkView: View {
         (model.visibleFleet?.ordered ?? []).filter { $0.online && ($0.local || $0.control) }
     }
 
+    private var usesPipeline: Bool {
+        useTeam || options?.task == nil || (options?.task?.agents.isEmpty == true && options?.pipelines.isEmpty == false)
+    }
+    private var selectedHost: FleetHost? { hosts.first { $0.alias == host } }
+    private var prompt: String { task.trimmingCharacters(in: .whitespacesAndNewlines) }
+
     private var canStart: Bool {
-        model.canStartWork
-            && !task.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !host.isEmpty
-            && !starting
-            && options?.allowed == true
-            && !(options?.pipelines.isEmpty ?? true)
-            && !pipeline.isEmpty
-            && !folder.isEmpty
+        guard model.canStartWork, !starting, !prompt.isEmpty, prompt.utf8.count <= 8192,
+              !host.isEmpty, loadedHost == host, selectedHost != nil,
+              let options, options.allowed, options.projects.contains(folder)
+        else { return false }
+        if usesPipeline { return options.pipelines.contains { $0.name == pipeline } }
+        guard let preview, previewFor == previewRequest, preview.blocked == nil,
+              options.task?.agents.contains(where: { $0.id == agent }) == true else { return false }
+        return useWorktree ? preview.worktreeBlocked == nil : !preview.busy || sharedCheckout
     }
 
     var body: some View {
@@ -70,60 +82,104 @@ struct StartWorkView: View {
                                 .focused($taskFocused)
                                 .accessibilityIdentifier("workTask")
                         }
-                    } header: {
-                        Text("Say what needs to get done. The agents work out the rest.")
-                            .textCase(nil)
-                            .font(TendType.meta)
                     }
-                    Section(String(localized: "Where")) {
-                        Picker(String(localized: "Host"), selection: $host) {
-                            ForEach(hosts) { host in
-                                Text(verbatim: host.local ? String(localized: "\(host.alias) (dashboard host)") : host.alias)
-                                    .tag(host.alias)
-                            }
-                        }
-                        .accessibilityIdentifier("workHost")
-                        if let projects = options?.projects {
-                            if projects.isEmpty {
-                                Text("No agent has worked on \(host) yet, so there is no project to start in. Start one there first.")
+                    if let options, options.allowed {
+                        Section {
+                            if options.projects.isEmpty {
+                                Text("Start an agent in a project on \(host) to make that folder available here.")
                                     .font(TendType.meta)
                                     .foregroundStyle(TendInk.secondary)
                             } else {
                                 Picker(String(localized: "Project"), selection: $folder) {
-                                    ForEach(projects, id: \.self) { path in
-                                        Text(verbatim: (path as NSString).lastPathComponent).tag(path)
+                                    ForEach(options.projects, id: \.self) { path in
+                                        Text(verbatim: path).tag(path)
                                     }
                                 }
                                 .accessibilityIdentifier("workProject")
-                                Text(verbatim: folder).font(TendType.mono).foregroundStyle(TendInk.secondary).lineLimit(1).truncationMode(.middle)
                             }
-                        }
-                    }
-                    Section(String(localized: "Team")) {
-                        if let options, !options.allowed {
-                            Label(String(localized: "Turned off on this dashboard"), systemImage: "lock")
-                                .font(TendType.meta)
-                                .foregroundStyle(TendInk.secondary)
-                        } else if let options {
-                            if options.pipelines.isEmpty {
-                                Label(String(localized: "\(host) has no pipeline configured. Add one to its tend config to start work there."), systemImage: "exclamationmark.triangle")
-                                    .font(TendType.meta)
-                                    .foregroundStyle(TendPalette.orange)
-                            } else {
-                                Picker(String(localized: "Pipeline"), selection: $pipeline) {
-                                    ForEach(options.pipelines) { pipeline in
-                                        Text(verbatim: pipeline.name).tag(pipeline.name)
+                            if let quick = options.task, !usesPipeline {
+                                if quick.agents.isEmpty {
+                                    Text("Install a supported agent on the dashboard host to start a task.")
+                                        .font(TendType.meta)
+                                        .foregroundStyle(TendInk.secondary)
+                                } else {
+                                    Picker(String(localized: "Agent"), selection: $agent) {
+                                        if agent.isEmpty { Text("Choose an agent").tag("") }
+                                        ForEach(quick.agents) { agent in
+                                            Text(verbatim: agent.label).tag(agent.id)
+                                        }
+                                    }
+                                    .accessibilityIdentifier("workAgent")
+                                    Picker(String(localized: "Where to edit"), selection: Binding(
+                                        get: { useWorktree },
+                                        set: { useWorktree = $0; restoreSourcePreference = false }
+                                    )) {
+                                        Text("Use this checkout").tag(false)
+                                        Text("Use a separate worktree").tag(true)
+                                    }
+                                    .accessibilityIdentifier("workCheckout")
+                                    if let previewProblem {
+                                        Text(verbatim: previewProblem).font(TendType.meta).foregroundStyle(TendInk.secondary)
+                                    } else if let reason = preview?.blocked?.message {
+                                        Text(verbatim: reason).font(TendType.meta).foregroundStyle(TendInk.secondary)
+                                    } else if useWorktree && preview?.worktreeBlocked != nil {
+                                        Text("A separate worktree is unavailable for this project. Choose Use this checkout.")
+                                            .font(TendType.meta).foregroundStyle(TendInk.secondary)
+                                    } else if useWorktree && preview?.dirty == true {
+                                        Text("The separate worktree starts from the last commit. It will leave out uncommitted edits.")
+                                            .font(TendType.meta).foregroundStyle(TendInk.secondary)
+                                    } else if preview?.recommendWorktree == true {
+                                        if let branch = preview?.base {
+                                            Text("Another task is using this checkout. A separate worktree starts from \(branch).")
+                                                .font(TendType.meta).foregroundStyle(TendInk.secondary)
+                                        } else {
+                                            Text("Another task is using this checkout. Consider using a separate worktree.")
+                                                .font(TendType.meta).foregroundStyle(TendInk.secondary)
+                                        }
+                                    }
+                                    if let titles = preview?.busyTitles, !titles.isEmpty {
+                                        Text("Using this checkout: \(titles.joined(separator: ", ")).")
+                                            .font(TendType.meta).foregroundStyle(TendInk.secondary)
+                                    }
+                                    if !useWorktree, preview?.busy == true {
+                                        Toggle(String(localized: "Use this checkout for both tasks"), isOn: $sharedCheckout)
                                     }
                                 }
-                                .accessibilityIdentifier("workPipeline")
-                                if let description = options.pipelines.first(where: { $0.name == pipeline })?.description {
-                                    Text(verbatim: description).font(TendType.meta).foregroundStyle(TendInk.secondary)
+                            }
+                        }
+                    } else if let optionsProblem {
+                        Label(optionsProblem, systemImage: "exclamationmark.triangle")
+                            .font(TendType.meta)
+                            .foregroundStyle(TendInk.secondary)
+                    } else if options == nil {
+                        ProgressView()
+                    }
+                    Section {
+                        DisclosureGroup(String(localized: "Task options"), isExpanded: $showOptions) {
+                            Picker(String(localized: "Host"), selection: $host) {
+                                ForEach(hosts) { host in
+                                    Text(verbatim: host.local ? String(localized: "\(host.alias) (dashboard host)") : host.alias)
+                                        .tag(host.alias)
                                 }
                             }
-                        } else if let optionsProblem {
-                            Label(optionsProblem, systemImage: "exclamationmark.triangle").font(TendType.meta).foregroundStyle(TendInk.secondary)
-                        } else {
-                            ProgressView()
+                            .accessibilityIdentifier("workHost")
+                            if options?.task != nil {
+                                Toggle(String(localized: "Use a team"), isOn: $useTeam)
+                            }
+                            if let options, options.allowed, usesPipeline {
+                                if options.pipelines.isEmpty {
+                                    Label(String(localized: "No teams are configured on \(host)."), systemImage: "exclamationmark.triangle")
+                                        .font(TendType.meta)
+                                        .foregroundStyle(TendPalette.orange)
+                                } else {
+                                    Picker(String(localized: "Team"), selection: $pipeline) {
+                                        ForEach(options.pipelines) { pipeline in
+                                            Text(verbatim: pipeline.name).tag(pipeline.name)
+                                        }
+                                    }
+                                    .accessibilityIdentifier("workPipeline")
+                                }
+                            }
                         }
                     }
                     if let problem {
@@ -131,13 +187,19 @@ struct StartWorkView: View {
                             Label(problem, systemImage: "exclamationmark.circle")
                                 .foregroundStyle(TendPalette.red)
                                 .accessibilityIdentifier("workProblem")
+                            if let savedResult, savedResult.boardID != nil {
+                                Button(String(localized: "Open task")) {
+                                    onTaskStarted(savedResult)
+                                    dismiss()
+                                }
+                            }
                         }
                     }
                 }
             }
             .scrollContentBackground(.hidden)
             .background(TendSurface.panel)
-            .navigationTitle(String(localized: "Start Work"))
+            .navigationTitle(String(localized: "Start a task"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -147,18 +209,20 @@ struct StartWorkView: View {
                     if starting {
                         ProgressView()
                     } else {
-                        Button(String(localized: "Start")) { Task { await start() } }
+                        Button(isRetry ? String(localized: "Retry task") : String(localized: "Start")) { Task { await start() } }
                             .disabled(!canStart)
                             .accessibilityIdentifier("workStart")
                     }
                 }
             }
-            .onAppear {
-                if host.isEmpty { host = hosts.first?.alias ?? "" }
-                taskFocused = true
+            .onAppear { taskFocused = true }
+            .onChange(of: hosts.map(\.alias), initial: true) { _, aliases in
+                if !aliases.contains(host) { host = aliases.first ?? "" }
             }
-            .task(id: host) { await loadOptions() }
-            // The device lost Start Work (narrowed, or the dashboard stopped
+            .task(id: host) { await loadOptions(for: host) }
+            .task(id: previewRequest) { await loadPreview() }
+            .onChange(of: folder) { _, _ in restoreCheckoutChoice() }
+            // The device lost the launch capability (narrowed, or the dashboard stopped
             // offering it) while the sheet was open.
             .onChange(of: model.canStartWork) { _, allowed in
                 if !allowed { dismiss() }
@@ -166,54 +230,129 @@ struct StartWorkView: View {
         }
     }
 
-    private func loadOptions() async {
-        guard model.operates, !host.isEmpty else { return }
+    private var isRetry: Bool {
+        guard savedResult?.state == "launch_failed", let lastRequest else { return false }
+        return currentRequest(key: lastRequest.idempotencyKey) == lastRequest
+    }
+
+    private func checkoutPreference(source: String?) -> String {
+        let dashboard = model.pairing?.origin.display ?? ""
+        return "tend.task.checkoutMode.\(dashboard).\(host).\(source ?? folder)"
+    }
+
+    private func restoreCheckoutChoice() {
+        useWorktree = UserDefaults.standard.bool(forKey: checkoutPreference(source: nil))
+        restoreSourcePreference = true
+    }
+
+    private func loadOptions(for requestedHost: String) async {
+        guard model.operates, !requestedHost.isEmpty else { return }
         options = nil
         optionsProblem = nil
         do {
-            let loaded = try await model.workOptions(host: host)
-            options = loaded
+            let loaded = try await model.workOptions(host: requestedHost)
+            guard !Task.isCancelled, host == requestedHost else { return }
             if !loaded.projects.contains(folder) { folder = loaded.projects.first ?? "" }
             if !loaded.pipelines.contains(where: { $0.name == pipeline }) {
                 pipeline = loaded.pipelines.first?.name ?? ""
             }
+            agent = loaded.task?.defaultAgent ?? ""
+            useTeam = false
+            if loaded.task == nil || (loaded.task?.agents.isEmpty == true && !loaded.pipelines.isEmpty) {
+                showOptions = true
+            }
+            restoreCheckoutChoice()
+            loadedHost = requestedHost
+            options = loaded
         } catch {
+            guard !Task.isCancelled, host == requestedHost else { return }
             optionsProblem = error.localizedDescription
         }
     }
 
+    private var previewRequest: StartWorkRequest? {
+        guard !usesPipeline, loadedHost == host, !folder.isEmpty, !agent.isEmpty,
+              !prompt.isEmpty, prompt.utf8.count <= 8192 else { return nil }
+        return currentRequest(key: "", reviewing: true)
+    }
+
+    private func loadPreview() async {
+        preview = nil
+        previewFor = nil
+        previewProblem = nil
+        sharedCheckout = false
+        guard let request = previewRequest else { return }
+        do {
+            try await Task.sleep(for: .milliseconds(350))
+            let info = try await model.taskPreview(request)
+            guard !Task.isCancelled, request == previewRequest else { return }
+            if restoreSourcePreference {
+                restoreSourcePreference = false
+                useWorktree = UserDefaults.standard.bool(forKey: checkoutPreference(source: info.source))
+            }
+            preview = info
+            previewFor = request
+        } catch {
+            guard !Task.isCancelled, request == previewRequest else { return }
+            previewProblem = error.localizedDescription
+        }
+    }
+
+    private func currentRequest(key: String, reviewing: Bool = false) -> StartWorkRequest {
+        .init(
+            idempotencyKey: key, host: host, project: folder,
+            pipeline: usesPipeline ? pipeline : nil, request: prompt,
+            agent: usesPipeline ? nil : agent, worktree: !usesPipeline && useWorktree,
+            sharedCheckout: !reviewing && !usesPipeline && !useWorktree && sharedCheckout,
+            expectHead: reviewing || usesPipeline ? nil : preview?.headCommit
+        )
+    }
+
     private func start() async {
+        guard canStart else { return }
         problem = nil
         let pairing = model.pairing
-        guard await Self.confirmOwner(reason: String(localized: "Start agents on \(host)")) else {
-            problem = String(localized: "Not started: Face ID or the passcode is needed to start work.")
+        var request = currentRequest(key: lastRequest?.idempotencyKey ?? UUID().uuidString)
+        if request != lastRequest { request.idempotencyKey = UUID().uuidString }
+        let preference = checkoutPreference(source: preview?.source)
+        let retry = isRetry
+        starting = true
+        let confirmed = await Self.confirmOwner(reason: String(localized: "Start agents on \(request.host)"))
+        starting = false
+        guard confirmed else {
+            problem = String(localized: "Face ID or the passcode is needed to start a task.")
             return
         }
-        // Face ID takes a while: check again that this device, this host and
-        // these choices still hold before anything is sent.
-        guard canStart, model.pairing == pairing,
-              hosts.contains(where: { $0.alias == host }),
-              options?.projects.contains(folder) == true,
-              options?.pipelines.contains(where: { $0.name == pipeline }) == true
-        else {
-            problem = String(localized: "Not started: what this device may do changed. Check and try again.")
+        // The device scope or the entered choices may change during Face ID.
+        guard canStart, model.pairing == pairing, request == currentRequest(key: request.idempotencyKey) else {
+            problem = String(localized: "Task options changed. Check them and try again.")
             return
         }
         starting = true
         defer { starting = false }
-        let request = StartWorkRequest(
-            idempotencyKey: idempotencyKey,
-            host: host,
-            project: folder,
-            pipeline: pipeline,
-            request: task.trimmingCharacters(in: .whitespacesAndNewlines)
-        )
+        lastRequest = request
+        savedResult = nil
         do {
-            let started = try await model.startWork(request)
+            let started = try await model.startWork(request, retry: retry)
             switch started.state {
-            case "started": dismiss()
-            case "unknown": problem = String(localized: "It may have started: the host did not answer in time. Check \(host) before trying again.")
-            default: problem = String(localized: "\(host) did not start it.")
+            case "started":
+                if request.agent != nil, model.pairing == pairing {
+                    UserDefaults.standard.set(request.worktree, forKey: preference)
+                    onTaskStarted(started)
+                }
+                dismiss()
+            case "launch_failed":
+                savedResult = started
+                problem = started.detail ?? String(localized: "The task could not start.")
+            case "unknown", "reserved":
+                savedResult = started
+                let context = String(localized: "The task may have started. Check \(request.host) before starting another task.")
+                problem = [context, started.detail].compactMap { $0 }.joined(separator: " ")
+            default:
+                lastRequest = nil
+                savedResult = nil
+                problem = started.detail ?? String(localized: "\(request.host) did not start it.")
+                await loadPreview()
             }
         } catch {
             problem = error.localizedDescription

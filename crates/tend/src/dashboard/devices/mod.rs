@@ -64,6 +64,7 @@ pub(in crate::dashboard) type WorkUpRunner = std::sync::Arc<
         + Sync,
 >;
 
+pub(in crate::dashboard) use operate::{local_projects, start_answer};
 pub(in crate::dashboard) use push::{PushRegistered, PushRow};
 pub(in crate::dashboard) use routes::{
     admin_routes, audit_entry, device_auth, device_routes, operate_routes, pairing_routes,
@@ -74,6 +75,9 @@ use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// A store namespace reserved for starts authorized by the operator gate.
+pub(in crate::dashboard) const OPERATOR_START_ID: &str = ":dashboard-operator";
 
 const DEFAULT_STORAGE_PATH: &str = "tend/dashboard-devices/devices.sqlite3";
 const TOKEN_PREFIX: &str = "tdv_";
@@ -213,9 +217,9 @@ struct Registry {
 
 /// One start of new work by a device (`POST /api/device/work`), reserved
 /// before anything is dispatched. `state`: `reserved` (dispatching now),
-/// `started`, `failed`, `refused` or `unknown` (it may have run: a timeout,
-/// or a restart while reserved). A reserved or unknown start is never
-/// dispatched again.
+/// `started`, `failed`, `refused`, `launch_failed` (a task was saved), or
+/// `unknown` (a timeout or restart may have cut off the answer). Only a saved
+/// task can be retried, using its reserved Work ID.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::dashboard) struct Start {
     pub device: String,
@@ -224,6 +228,7 @@ pub(in crate::dashboard) struct Start {
     pub work: String,
     pub state: String,
     pub detail: Option<String>,
+    pub task_receipt: Option<super::TaskReceipt>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -739,14 +744,14 @@ impl Devices {
     ) -> std::io::Result<Reservation> {
         let _transition = self.transition();
         let at = now_unix();
-        if !self.registry().devices.iter().any(|d| d.id == device) {
+        if device != OPERATOR_START_ID && !self.registry().devices.iter().any(|d| d.id == device) {
             return Ok(Reservation::Conflict);
         }
         {
             let mut starts = self.start_list();
             starts.retain(|start| match start.state.as_str() {
                 "reserved" | "unknown" => true,
-                _ => at - start.created_at < SETTLED_START_KEPT,
+                _ => at - start.updated_at < SETTLED_START_KEPT,
             });
             if let Some(start) = starts.iter().find(|s| s.device == device && s.key == key) {
                 return Ok(if start.fingerprint == fingerprint {
@@ -756,10 +761,12 @@ impl Devices {
                 });
             }
             let mine = starts.iter().filter(|s| s.device == device);
-            if mine.clone().any(|s| s.state == "reserved") {
+            if device != OPERATOR_START_ID && mine.clone().any(|s| s.state == "reserved") {
                 return Ok(Reservation::Busy);
             }
-            if mine.filter(|s| at - s.created_at < 3600).count() >= MAX_STARTS_PER_HOUR {
+            if device != OPERATOR_START_ID
+                && mine.filter(|s| at - s.created_at < 3600).count() >= MAX_STARTS_PER_HOUR
+            {
                 return Ok(Reservation::RateLimited);
             }
         }
@@ -770,6 +777,7 @@ impl Devices {
             work: work.to_owned(),
             state: "reserved".into(),
             detail: None,
+            task_receipt: None,
             created_at: at,
             updated_at: at,
         };
@@ -781,6 +789,59 @@ impl Devices {
         Ok(Reservation::New(start))
     }
 
+    /// A deliberate retry after the Work was saved may dispatch the same
+    /// Work again. The lock and durable state transition allow one caller.
+    pub(in crate::dashboard) fn retry_task_start(
+        &self,
+        original: &Start,
+    ) -> std::io::Result<Reservation> {
+        let _transition = self.transition();
+        if original.device != OPERATOR_START_ID
+            && !self
+                .registry()
+                .devices
+                .iter()
+                .any(|d| d.id == original.device)
+        {
+            return Ok(Reservation::Conflict);
+        }
+        let mut starts = self.start_list();
+        if original.device != OPERATOR_START_ID
+            && starts
+                .iter()
+                .any(|s| s.device == original.device && s.state == "reserved")
+        {
+            return Ok(Reservation::Busy);
+        }
+        let Some(start) = starts
+            .iter_mut()
+            .find(|s| s.device == original.device && s.key == original.key)
+        else {
+            return Ok(Reservation::Conflict);
+        };
+        if start.state != "launch_failed" {
+            return Ok(Reservation::Replay(start.clone()));
+        }
+        if start.fingerprint != original.fingerprint || start.work != original.work {
+            return Ok(Reservation::Conflict);
+        }
+        let at = now_unix();
+        if let Some(storage) = self.storage()? {
+            storage.finish_start(
+                &start.device,
+                &start.key,
+                "reserved",
+                None,
+                start.task_receipt.as_ref(),
+                at,
+            )?;
+        }
+        start.state = "reserved".into();
+        start.detail = None;
+        start.updated_at = at;
+        Ok(Reservation::New(start.clone()))
+    }
+
     /// The start this device made with this key, if any.
     pub(in crate::dashboard) fn find_start(&self, device: &str, key: &str) -> Option<Start> {
         self.start_list()
@@ -790,8 +851,8 @@ impl Devices {
     }
 
     /// Record how a reserved start ended. A store that cannot be written
-    /// leaves it reserved in the store, which a restart turns into
-    /// unknown: never into a second dispatch.
+    /// leaves its last durable state in place. On restart a reservation
+    /// becomes unknown and keeps any receipt already written.
     pub(in crate::dashboard) fn finish_start(
         &self,
         device: &str,
@@ -799,10 +860,21 @@ impl Devices {
         state: &str,
         detail: Option<&str>,
     ) {
+        self.finish_start_with_receipt(device, key, state, detail, None);
+    }
+
+    pub(in crate::dashboard) fn finish_start_with_receipt(
+        &self,
+        device: &str,
+        key: &str,
+        state: &str,
+        detail: Option<&str>,
+        task_receipt: Option<&super::TaskReceipt>,
+    ) {
         let _transition = self.transition();
         let at = now_unix();
         if let Ok(Some(storage)) = self.storage() {
-            if let Err(error) = storage.finish_start(device, key, state, detail, at) {
+            if let Err(error) = storage.finish_start(device, key, state, detail, task_receipt, at) {
                 tracing::warn!(%error, %device, "could not record how a device start ended");
             }
         }
@@ -813,6 +885,9 @@ impl Devices {
         {
             state.clone_into(&mut start.state);
             start.detail = detail.map(str::to_owned);
+            if let Some(receipt) = task_receipt {
+                start.task_receipt = Some(receipt.clone());
+            }
             start.updated_at = at;
         }
     }
