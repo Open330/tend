@@ -47,7 +47,18 @@ final class TaskTreeSession: @unchecked Sendable {
         // As at start: the real index first, so a file staged and since
         // ignored stays in the tree and one removed from it goes; without
         // an index yet, HEAD.
-        if FileManager.default.fileExists(atPath: realIndex) {
+        let shared = await git.run(["rev-parse", "--shared-index-path"], in: root, limit: 4096, timeout: 5)
+        let split = shared.status == 0 && !shared.stdoutText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if split {
+            // A split index links a shared part in the git directory that a
+            // copy would touch: rebuild its entries into the scratch index.
+            let entries = await git.run(["ls-files", "-s", "-z"], in: root, limit: ChangesLoader.statusLimit, timeout: 15)
+            guard entries.status == 0, !entries.truncated else { return nil }
+            let list = (directory as NSString).appendingPathComponent("entries")
+            guard FileManager.default.createFile(atPath: list, contents: entries.stdout) else { return nil }
+            let fill = await git.run(["update-index", "-z", "--index-info"], in: root, limit: 64 * 1024, timeout: 30, scratch: scratch, input: list)
+            guard fill.status == 0 else { return nil }
+        } else if FileManager.default.fileExists(atPath: realIndex) {
             guard (try? FileManager.default.copyItem(atPath: realIndex, toPath: scratch.index)) != nil else { return nil }
         } else {
             let head = await git.run(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], in: root, limit: 4096, timeout: 5)

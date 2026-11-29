@@ -1636,7 +1636,9 @@ actor TendIPCClient {
     /// One Work's record and every review filed for it, decided or not
     /// (`work_record_show`, `work_backlog_v1`): where a task started and
     /// the results its agents reported. nil from a daemon without it.
-    func workRecordShow(_ identity: TendWorkIdentity) async throws -> (record: TendWorkRecord?, reviews: [TendReviewItem])? {
+    /// `reviews` is nil when the reply has no review list (tendd could not
+    /// read its review store): not the same as none.
+    func workRecordShow(_ identity: TendWorkIdentity) async throws -> (record: TendWorkRecord?, reviews: [TendReviewItem]?)? {
         guard capabilities.contains(tendWorkBacklogCapability) else { return nil }
         let response = try await call([
             "protocol": Self.protocolVersion,
@@ -1644,7 +1646,7 @@ actor TendIPCClient {
             "identity": ["workspace_id": identity.workspaceID, "work_id": identity.workID],
             "newest": 50,
         ], using: workTransport(for: "record-local"), timeout: 10)
-        return (response.workRecord?.value, response.reviewItems ?? [])
+        return (response.workRecord?.value, response.reviewItems)
     }
 
     /// `work_backlog` at `stage`; callers check `work_backlog_v1` first.

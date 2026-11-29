@@ -137,6 +137,17 @@ private func question(
         _ = try await run(["config", "core.splitIndex", "true"])
         _ = try await run(["update-index", "--split-index"])
         let gitDirBefore = try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent(".git").path).sorted()
+        // Contents, not times: any git read of a split index (`status`
+        // too) refreshes the shared part's mtime so it is not expired.
+        func sharedIndexTimes() throws -> [String: Data] {
+            let dir = root.appendingPathComponent(".git").path
+            var contents: [String: Data] = [:]
+            for name in try FileManager.default.contentsOfDirectory(atPath: dir) where name.hasPrefix("sharedindex") || name == "index" {
+                contents[name] = FileManager.default.contents(atPath: (dir as NSString).appendingPathComponent(name))
+            }
+            return contents
+        }
+        let indexTimesBefore = try sharedIndexTimes()
         let stagedBefore = try await run(["diff", "--cached", "--name-only"])
         let objectsBefore = try await run(["count-objects", "-v"])
 
@@ -157,6 +168,8 @@ private func question(
         // Nothing was written into the repository's object store.
         #expect(try await run(["count-objects", "-v"]) == objectsBefore)
         #expect(try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent(".git").path).sorted() == gitDirBefore)
+        let indexTimesAfter = try sharedIndexTimes()
+        #expect(indexTimesAfter == indexTimesBefore, "the real index and its shared part keep their contents")
 
         guard case .loaded(let moved) = await TaskChangesSummaryModel.read(source, start: TaskStart(snapshot: snapshot, branch: "feature")) else {
             Issue.record("no summary")
@@ -254,5 +267,65 @@ private func question(
     @Test func pullRequestsStayOnceTheirResultIsDecided() {
         let urls = TaskResult.pullRequests(in: [], recorded: [.pullRequest(url: "https://github.com/o/r/pull/7"), .commit(sha: "abcdef12", repo: nil)])
         #expect(urls.map(\.absoluteString) == ["https://github.com/o/r/pull/7"])
+    }
+}
+
+@MainActor
+@Suite struct TaskRecordModelTests {
+    nonisolated private static func hello() throws -> Data {
+        try JSONSerialization.data(withJSONObject: [
+            "ok": true, "min_protocol": 1, "max_protocol": 6,
+            "capabilities": ["session_bytes_v1", "session_attachment_identity_v1", "work_control_v1", "work_backlog_v1"],
+        ])
+    }
+
+    private static func settle(_ condition: () -> Bool) async {
+        for _ in 0..<200 where !condition() { try? await Task.sleep(nanoseconds: 5_000_000) }
+    }
+
+    @Test func aRecordWithoutItsReviewListKeepsTheLinksItHad() async throws {
+        let reply = Lock(with: #"{"ok":true,"work_record":{"identity":{"workspace_id":"tend","work_id":"T"},"metadata":{"stage":"in_progress"}},"review_items":[{"id":"rv_1","target":{"kind":"work","workspace":"tend","work":"T"},"generation":1,"summary":"done","requested_by":{"kind":"agent"},"decision":{"evidence":[{"kind":"pull_request","url":"https://github.com/o/r/pull/9"}]}}]}"#)
+        let client = TendIPCClient(socketPath: "/tmp/tend-record-test.sock") { _, payload in
+            let object = try #require(JSONSerialization.jsonObject(with: payload) as? [String: Any])
+            if object["kind"] as? String == "hello" { return try Self.hello() }
+            return Data(reply.value.utf8)
+        }
+        try await client.hello()
+        let record = TaskRecordModel()
+        let identity = TendWorkIdentity(workspaceID: "tend", workID: "T")
+        record.load(identity, client: client)
+        await Self.settle { record.start != .pending }
+        #expect(record.start == .none)
+        #expect(TaskResult.pullRequests(in: [], recorded: record.evidence).count == 1)
+
+        // tendd could not read its review store: no list, not an empty one.
+        reply.value = #"{"ok":true,"work_record":{"identity":{"workspace_id":"tend","work_id":"T"},"metadata":{"stage":"done"}}}"#
+        record.load(identity, client: client, again: true, holding: [.pullRequest(url: "https://github.com/o/r/pull/10")])
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        #expect(TaskResult.pullRequests(in: [], recorded: record.evidence + record.held).map(\.absoluteString)
+            == ["https://github.com/o/r/pull/9", "https://github.com/o/r/pull/10"], "known links and the held one stay")
+    }
+
+    @Test func aMalformedCheckoutIsUnreadableNotAbsent() async throws {
+        let client = TendIPCClient(socketPath: "/tmp/tend-record-test2.sock") { _, payload in
+            let object = try #require(JSONSerialization.jsonObject(with: payload) as? [String: Any])
+            if object["kind"] as? String == "hello" { return try Self.hello() }
+            return Data(#"{"ok":true,"work_record":{"identity":{"workspace_id":"tend","work_id":"T"},"metadata":{"stage":"in_progress"},"plan":{"checkout":{"mode":7}}},"review_items":[]}"#.utf8)
+        }
+        try await client.hello()
+        let record = TaskRecordModel()
+        record.load(TendWorkIdentity(workspaceID: "tend", workID: "T"), client: client)
+        await Self.settle { record.start != .pending }
+        if case .unreadable = record.start {} else { Issue.record("expected unreadable, got \(record.start)") }
+    }
+}
+
+private final class Lock<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Value
+    init(with value: Value) { stored = value }
+    var value: Value {
+        get { lock.lock(); defer { lock.unlock() }; return stored }
+        set { lock.lock(); stored = newValue; lock.unlock() }
     }
 }

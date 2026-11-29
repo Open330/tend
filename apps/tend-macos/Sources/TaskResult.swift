@@ -268,7 +268,9 @@ final class TaskRecordModel: ObservableObject {
             do {
                 if let read = try await client.workRecordShow(identity) {
                     let checkout = read.record?.plan?.checkout
-                    if let checkout, checkout.startSnapshot != nil {
+                    if read.record?.plan?.checkoutUnreadable == true {
+                        next = .unreadable(String(localized: "This task's start record can't be used"))
+                    } else if let checkout, checkout.startSnapshot != nil {
                         next = checkout.start.map(Start.start) ?? .unreadable(String(localized: "This task's start record can't be used"))
                     } else {
                         next = .none
@@ -285,12 +287,13 @@ final class TaskRecordModel: ObservableObject {
             }
             guard self.token == token else { return }
             if start != next { start = next }
-            // A record read without its reviews keeps what is known.
+            // Only a read with its review list replaces what is known, and
+            // only then do the links held across it go.
             if let reviews {
                 let fresh = reviews.flatMap(\.allEvidence)
                 if evidence != fresh { evidence = fresh }
+                held = []
             }
-            held = []
         }
     }
 }
@@ -390,7 +393,9 @@ struct TaskResultSection: View {
         .onChange(of: work) { next in if let model { record.load(next, client: model.client) } }
         // A result filed, accepted or returned: read the record again, and
         // keep the links on screen until it lands.
-        .onChange(of: decisions.map(\.id)) { _ in
+        .onChange(of: decisions.map(\.id)) { [decisions] _ in
+            // `decisions` here is what was on screen before the change: an
+            // accepted result's link is held from it.
             if let model { record.load(work, client: model.client, again: true, holding: decisions.flatMap(\.evidence)) }
         }
         .onChange(of: activity) { [activity] next in
@@ -418,7 +423,14 @@ struct TaskResultSection: View {
         .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
+    /// Only while the summary on screen is the one the record allows: never
+    /// a branch comparison under a start that is loading or unreadable.
     private var canView: Bool {
+        switch record.start {
+        case .unreadable: return false
+        case .pending where work != nil: return false
+        default: break
+        }
         if case .loaded = summary.phase { return true }
         return false
     }

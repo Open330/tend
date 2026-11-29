@@ -38,6 +38,9 @@ struct TendWorkRecord: Decodable, Hashable, Identifiable, Sendable {
         /// Where a task started (Task contract `WorkPlan.checkout`); nil on
         /// older Work and on a shape this app cannot read.
         var checkout: TendTaskCheckout? = nil
+        /// A checkout was recorded in a shape this app cannot read: not the
+        /// same as none.
+        var checkoutUnreadable = false
 
         private enum CodingKeys: String, CodingKey { case cwd, pipeline, prompt, external, priority, checkout }
 
@@ -48,7 +51,10 @@ struct TendWorkRecord: Decodable, Hashable, Identifiable, Sendable {
             prompt = try values.decodeIfPresent(String.self, forKey: .prompt)
             external = try values.decodeIfPresent(String.self, forKey: .external)
             priority = try values.decodeIfPresent(Int.self, forKey: .priority)
-            checkout = (try? values.decodeIfPresent(TendLenient<TendTaskCheckout>.self, forKey: .checkout))??.value
+            if values.contains(.checkout), (try? values.decodeNil(forKey: .checkout)) != true {
+                checkout = try? values.decode(TendTaskCheckout.self, forKey: .checkout)
+                checkoutUnreadable = checkout == nil
+            }
         }
     }
 
