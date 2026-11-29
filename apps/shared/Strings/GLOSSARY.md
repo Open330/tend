@@ -8,6 +8,32 @@ something else. A new string for one of these concepts uses the word below.
 A new concept that two surfaces show belongs here first. See
 `docs/proposals/PARITY.md` §2.2.
 
+## User words first
+
+A newcomer meets four words: **Project, Task, Agent, Your turn**
+(`docs/proposals/APPROACHABLE.md`). The words in the right column are still
+correct and still used in the CLI, IPC, config and details views, but a
+first screen, an empty state or a primary button uses the left one.
+`glossary.json` lists them under `user_words`.
+
+| User word | English | Korean | Stands for (internal) |
+|---|---|---|---|
+| Project | Project | 프로젝트 | folder, cwd, repository |
+| Task | Task | 작업 | Work, Work ID, unit. Work stays the CLI/IPC/config name. |
+| Agent | Agent | 에이전트 | session, pane, run, worker, primary, lead |
+| Your turn | Your turn | 내 차례 | needs you, attention, decision queue |
+
+"Review" meant three things. Each now has its own verb:
+
+| Meaning | English | Korean | Internal |
+|---|---|---|---|
+| Another agent looks at the work | Ask for feedback | 의견 요청 | peer review, `tend peer` |
+| The person decides a reported result | Accept result | 결과 수락 | review request, `tend review` |
+| The Git diff | View changes | 변경 사항 보기 | Changes |
+
+Room, peer, worker, lead, pipeline, route and fleet stay behind details: a
+screen shows them once the person has opted into what they describe.
+
 ## Terms
 
 | Concept | English | Korean | Notes |

@@ -1,5 +1,15 @@
 {
   "$comment": "A curated glossary, not a full catalog check: one word per concept on Tend for Mac, the iOS app and the web dashboard (docs/proposals/PARITY.md §2.2). Each term names the key that shows it on each surface: the xcstrings key (the English source) for mac and ios, the path in home-strings.mjs for web. crates/tend/tests-js/vocabulary.test.mjs checks every listed key says exactly `en` and `ko`, and that no Korean string breaks a `ko_rules` entry. Add a surface's key here when it starts showing the concept.",
+  "user_words_comment": "The first words a newcomer meets (docs/proposals/APPROACHABLE.md), with the internal words they stand for. Not checked against surface keys: when a surface shows one of these, add a `terms` entry with its key.",
+  "user_words": [
+    { "id": "user.project", "en": "Project", "ko": "프로젝트", "internal": ["folder", "cwd", "repository", "workspace (when it means the project)"], "notes": "The folder where the code changes." },
+    { "id": "user.task", "en": "Task", "ko": "작업", "internal": ["Work", "Work ID", "unit"], "notes": "One thing the person asked for, from the first prompt to its result. Work stays the name in the CLI, IPC and config." },
+    { "id": "user.agent", "en": "Agent", "ko": "에이전트", "internal": ["session", "pane", "run", "worker", "primary", "lead"], "notes": "The coding agent doing the task: a conversation the person can return to." },
+    { "id": "user.yourTurn", "en": "Your turn", "ko": "내 차례", "internal": ["needs you", "attention", "decision queue", "review request"], "notes": "Everything waiting on the person: a question, an error, a result to accept." },
+    { "id": "user.askForFeedback", "en": "Ask for feedback", "ko": "의견 요청", "internal": ["peer review", "peer request", "tend peer"], "notes": "Another agent looks at the work." },
+    { "id": "user.acceptResult", "en": "Accept result", "ko": "결과 수락", "internal": ["review request", "tend review", "decision"], "notes": "The person decides a result an agent reported." },
+    { "id": "user.viewChanges", "en": "View changes", "ko": "변경 사항 보기", "internal": ["Changes", "diff", "review (Git)"], "notes": "The Git diff of what changed." }
+  ],
   "terms": [
     { "id": "lane.yourTurn", "en": "Your turn", "ko": "내 차례", "mac": "Your turn", "ios": "Your turn", "web": "yourTurn" },
     { "id": "lane.inProgress", "en": "In progress", "ko": "진행 중", "mac": "In progress", "ios": "In progress", "web": "inProgress" },

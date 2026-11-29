@@ -2,12 +2,12 @@
 
 <img src="assets/logo.svg" alt="Tend 로고" width="300" />
 
-**코딩 에이전트 팀을 위한 운영 플랫폼.**
+**작업을 맡기고, 나를 부르면 답하고, 바뀐 내용을 확인합니다.**
 
-나를 기다리는 에이전트를 알려 주고 바로 데려다 줍니다. 그리고 팀 전체를 Work로
-운영합니다. 에이전트를 띄우고, 서로 리뷰하게 하고, 여러 호스트에 걸쳐 따라갑니다.
-이미 tmux에서 돌리는 Claude Code, Codex, Antigravity CLI 세션에 설정 없이 붙어 시작하고,
-더 필요할 때 Tend가 에이전트를 직접 띄우고 소유하게 할 수 있습니다.
+Tend는 코딩 에이전트(Claude Code, Codex, Antigravity CLI, Copilot CLI,
+opencode)를 내 컴퓨터에서 실행합니다. 프로젝트 폴더에서 에이전트에게 작업을
+맡기면, 에이전트가 나를 필요로 할 때 알려 주고 결과를 대화 옆에 남깁니다.
+이미 돌리고 있는 에이전트 세션도 바꾸지 않고 그대로 보여 줍니다.
 
 [![CI](https://github.com/Open330/tend/actions/workflows/ci.yml/badge.svg)](https://github.com/Open330/tend/actions/workflows/ci.yml)
 ![MSRV](https://img.shields.io/badge/MSRV-1.89-informational)
@@ -24,33 +24,19 @@
 > **Muxa의 새 이름은 Tend입니다.** Muxa를 쓰고 있었다면 `scripts/migrate-from-muxa.py`로 옮겨 오세요.
 > [docs/MIGRATING_FROM_MUXA.ko.md](docs/MIGRATING_FROM_MUXA.ko.md)를 참고하세요.
 
-## 미리 써보기
-
-설치 없이 [브라우저에서 Tend를 미리 써보세요](https://open330.github.io/tend/learn/).
-터미널에 직접 입력하고, 지금 필요한 키를 한 단계씩 안내받습니다.
-
-| 어디서 시작할까요? | 해볼 수 있는 것 |
-| --- | --- |
-| [tmux 기본부터](https://open330.github.io/tend/learn/?track=basics) | 일반 셸에서 준비된 session에 연결하고 session → window → pane 구조, pane 이동·확대, window 전환을 익힙니다. |
-| [watch에서 협업까지](https://open330.github.io/tend/learn/?track=attention) | 기다리는 에이전트에 답하고 리뷰를 요청한 뒤 mailbox에서 답장을 읽습니다. |
-| [작업공간 이동](https://open330.github.io/tend/learn/?track=workspace) | watch의 트리와 검색으로 session·window·pane을 찾아 이동합니다. |
-| [화면 살펴보기](https://open330.github.io/tend/learn/?track=inspect) | 미리보기, 터미널 원문, inspector 비율, 도움말을 사용합니다. |
-| [자유 탐색](https://open330.github.io/tend/learn/?track=free) | 전체 단축키를 보며 여러 session과 window를 자유롭게 둘러봅니다. |
-
-다음 안내가 표시되면 **Alt + Enter**(Mac에서는 Option + Return)로 클릭 없이
-진행할 수 있습니다. 안내를 바꿔도 같은 터미널과 요청 기록이 이어집니다. 브라우저 안에서 동작하는
-시뮬레이션으로, 실제 셸 명령이나 에이전트/API를 실행하지 않습니다. 실제 tmux에서
-익히려면 설치 후 아래의 `tend onboard`를 사용하세요.
-
 ## 시작하기
 
-macOS와 Linux에서는 tmux 3.x(또는 herdr)가, Windows 11에서는 rmux가 필요합니다.
-플랫폼마다 무엇을 쓸 수 있는지는 [플랫폼](#플랫폼)에 정리했습니다.
+### Mac용 Tend
 
 ```bash
-brew install open330/tap/tend
-tend           # 기존 에이전트 보기, 새 에이전트 시작, 데모 체험
+brew install --cask open330/tap/tend-app
 ```
+
+Tend를 열고 홈에서 작업을 시작하세요. 프로젝트 폴더를 고르고 할 일을 적으면
+Tend가 그 폴더에서 에이전트를 시작합니다. 에이전트가 질문하거나 일을 마치면 그
+작업은 **내 차례**로 옮겨 갑니다. 작업을 열어 답하거나 바뀐 내용을 확인하면
+됩니다. 앱에 `tend`와 `tendd`가 들어 있어서 다른 것을 설치하지 않아도 바로 시작할
+수 있습니다. 둘러보고 싶을 때는 도움말 › 환영 안내…를 여세요.
 
 <div align="center">
   <a href="docs/demo-video/tend-demo-ko.mp4"><img src="docs/demo-video/poster.png" alt="Mac용 Tend 홈에서 에이전트의 질문에 답한 뒤: 답한 카드가 진행 중으로 옮겨 가고 에이전트 패널에 Working이 표시됩니다" width="900" /></a>
@@ -58,55 +44,62 @@ tend           # 기존 에이전트 보기, 새 에이전트 시작, 데모 체
   <sub>▶ <a href="docs/demo-video/tend-demo-ko.mp4">70초 데모 영상 보기</a>: Mac용 Tend, 그리고 iPhone과 iPad (<a href="docs/demo-video/tend-demo.mp4">English captions</a>)</sub>
 </div>
 
-<div align="center">
-  <img src="docs/demo.gif" alt="tend watch에서 여러 agent의 상태를 한눈에 확인하고 필요한 agent로 이동하는 모습" width="900" />
-</div>
+### 터미널에서 시작하기
+
+```bash
+brew install open330/tap/tend
+tend           # 이미 돌리는 에이전트 보기, 여기서 새 에이전트 시작, 데모 체험
+```
 
 `tend`는 추적 중인 에이전트가 있으면 바로 watch를 엽니다. 처음에는 설치된
 에이전트를 골라 현재 폴더에서 시작하거나 기존 터미널을 볼 수 있습니다. 새
 에이전트의 hook·tmux 연결은 변경 미리보기와 백업을 거쳐 설정하며 MCP는 필요하지
-않습니다. 설정을 취소하면 에이전트도 실행하지 않습니다.
+않습니다. 설정을 취소하면 에이전트도 실행하지 않습니다. 터미널 도구를 쓰려면
+macOS와 Linux에서는 tmux 3.x(또는 herdr)가, Windows 11에서는 rmux가 필요합니다.
+[플랫폼](#플랫폼)을 참고하세요.
 
-먼저 핵심 기능만 체험하려면 tmux 밖 터미널에서 다음을 실행하세요. 연습용
-에이전트가 준비된 상태에서 **watch 열기 → 상태 확인 → 기다리는 에이전트로 이동**을
-3단계로 경험합니다. 실제 에이전트/API를 호출하지 않고 종료 시 sandbox를 삭제합니다.
+`tend onboard --quick --lang ko`는 연습용 에이전트로 **watch 열기 → 상태 확인 →
+기다리는 에이전트로 이동**을 3단계로 해 보는 체험입니다. 실제 에이전트/API를
+호출하지 않고, 끝나면 sandbox를 지웁니다.
 
-```bash
-tend onboard --quick --lang ko
-```
+Linux, Windows, 소스 빌드는 [다른 설치 방법](#다른-설치-방법)에, 휴대폰은
+[휴대폰에서 쓰기](#휴대폰에서-쓰기)에 정리했습니다.
 
-기존 16단계 상세 학습은 `tend onboard`, 문서 체험은
-`tend onboard --quick --print --lang ko`로 볼 수 있습니다.
+## 알아 둘 말
 
-실제 CLI를 설치 없이 실행해보려면 일회용 tmux server에서 전체 tour를 체험할 수
-있습니다. script가 checksum을 검증한 release 바이너리로 진짜 `tend onboard`를
-실행하고, 끝나면 지웁니다. 기존 tmux server는 건드리지 않습니다. 지원되는
-release 플랫폼과 network가 필요하고 live tour에는 tmux도 필요합니다.
-non-interactive 가이드는 `tend onboard --print`로 볼 수 있습니다.
+| 말 | 뜻 |
+| --- | --- |
+| **프로젝트** | 코드가 바뀌는 폴더입니다. |
+| **작업** | 첫 프롬프트부터 결과까지, 내가 맡긴 일 하나입니다. CLI와 문서에서는 *Work*라고 부릅니다. |
+| **에이전트** | 작업을 하는 코딩 에이전트입니다. 언제든 다시 돌아갈 수 있는 대화입니다. |
+| **내 차례** | 나를 기다리는 모든 것입니다. 질문, 오류, 수락할 결과가 여기에 모입니다. |
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/Open330/tend/main/scripts/onboard.sh | sh -s -- --lang ko
-```
+예전에는 서로 다른 세 가지를 모두 "리뷰"라고 불렀습니다.
+
+- **의견 요청**: 다른 에이전트가 작업을 살펴봅니다(`tend peer`).
+- **결과 수락**: 에이전트가 보고한 결과를 내가 결정합니다(`tend review`, 내 차례).
+- **변경 사항 보기**: 무엇이 바뀌었는지 Git diff로 봅니다.
+
+workspace, run, pane, room, peer, worker, pipeline, route, fleet은 필요할 때
+그대로 쓸 수 있습니다. [tmux에서 작업 단위로 정리하기](#tmux에서-작업-단위로-정리하기)와
+[docs/WORK_MODEL.md](docs/WORK_MODEL.md)를 참고하세요.
 
 ## 왜 Tend인가
 
-Tend는 두 층으로 되어 있습니다. **Attention** 층은 이미 돌리는 에이전트에 붙고,
-**Runtime** 층은 Tend가 띄운 에이전트를 Work로 조직합니다. Attention은 Runtime 없이도
-동작합니다. [Direction](docs/DIRECTION.md)을 참고하세요.
-
-- **지금 환경을 그대로 둡니다.** Claude Code, Codex, Antigravity CLI(`agy`)의
-  hook에서 에이전트 상태를 읽고(hook이 없는
-  에이전트는 화면으로 감지), 이미 열어 둔 tmux pane에 연결합니다. 에이전트를 Tend로 띄울 필요도, 멀티플렉서를 바꿀 필요도
-  없습니다. tmux, [rmux](https://rmux.io), [herdr](https://herdr.dev)를 동시에
-  관찰할 수 있고 zellij는 CLI baseline을 지원합니다.
-- **누가 기다리는지 알려 줍니다.** tmux 상태바, `tend watch` TUI, 데스크톱
-  알림으로 보여 줍니다.
-- **그 자리로 데려다 줍니다.** `tend attend`는 가장 오래 막혀 있는 pane으로
-  이동하고, `--cycle`은 나를 기다리는 에이전트를 차례로 돕니다.
-- **리뷰와 답장을 한곳에 남깁니다.** watch에서 `m`으로 동료에게 요청하고
-  `M`으로 요청·답장 이력을 확인합니다.
-- **한 에이전트가 나머지를 움직이게 합니다.** `tend mcp`로 코딩 에이전트에게
-  같은 상태 정보와 prompt 전송, 변화 대기 도구를 줍니다.
+- **지금 환경을 그대로 둡니다.** Claude Code, Codex, Antigravity CLI(`agy`),
+  Copilot CLI의 hook과 opencode plugin event에서 에이전트 상태를 읽고, hook이
+  없는 에이전트는 화면으로 감지합니다. 직접 띄운 에이전트도 함께 보이며, Tend로
+  다시 띄울 필요가 없습니다.
+- **누가 기다리는지 알려 줍니다.** Mac·웹·휴대폰 홈의 내 차례, 알림, tmux
+  상태바, `tend watch` TUI로 보여 줍니다.
+- **그 자리로 데려다 줍니다.** 작업을 열어 바로 답하거나, `tend attend`로 가장
+  오래 막힌 pane으로 이동합니다. `--cycle`은 나를 기다리는 에이전트를 차례로 돕니다.
+- **결과를 작업과 함께 남깁니다.** 답변, 보고된 결과, 바뀐 내용이 내가 시작한
+  작업에 그대로 남습니다.
+- **필요한 만큼 키울 수 있습니다.** 에이전트끼리 의견을 주고받게 하거나, 한
+  작업에 여러 에이전트를 팀으로 붙이거나, 여러 호스트에 걸쳐 따라가거나,
+  `tend mcp`로 한 에이전트가 나머지를 움직이게 할 수 있습니다. 알림과 이동은
+  이 기능 없이도 동작합니다. [Direction](docs/DIRECTION.md)을 참고하세요.
 
 > [!IMPORTANT]
 > Beta입니다. event ingest, daemon, CLI, live TUI, desktop notification,
@@ -116,6 +109,10 @@ Tend는 두 층으로 되어 있습니다. **Attention** 층은 이미 돌리는
 
 | Surface | 기능 |
 | --- | --- |
+| Tend for Mac | Home(작업을 Your turn·In progress·Finished lane으로 표시)에서 시작해 Explore·Inbox·Ask·Shells·Files를 제공하는 네이티브 앱, libghostty 터미널과 알림. 네이티브 PTY는 `tendd`가 소유. |
+| Tend for iPhone and iPad | 휴대폰에서 보는 Home. 질문에 답하고 결과를 결정하며, 허용하면 host와 agent를 보고 새 작업도 시작. 대시보드 하나와 페어링. [휴대폰에서 쓰기](#휴대폰에서-쓰기) 참고. |
+| Tend for Windows | Home 창(WebView2)과 알림 토스트를 제공하는 트레이 앱. [docs/WINDOWS.md](docs/WINDOWS.md#tend-for-windows-the-app) 참고. |
+| Dashboard | `tendd`가 제공하는 선택적 loopback 웹 UI. Home(Mac과 같은 lane), Explore(모든 host의 pane), Settings(접근 권한, 페어링한 기기, 공유), Explore → Messages(협업 graph와 sequence)를 제공하고, [OIDC 로그인 기반 pane/window 공유](docs/DASHBOARD.md#invite-someone-to-a-pane)(조회/프롬프트 권한)를 지원. |
 | `tend status-line` | active pane 기준 tmux `status-right` 한 줄 요약. |
 | `tend peek` | `prefix + q` 오버레이: 각 pane의 실제 화면을 dim 배경으로 깔고 그 위에 handle(`@claude`)·tmux pane id와 agent의 상태·요약·최근 프롬프트/응답과 마지막 프롬프트 시각을 얹으며, 가장 최근에 프롬프트를 보낸 pane은 따로 표시함. 숫자 키로 이동. `|`로 확대하고 `Tab`으로 저장된 텍스트/터미널 원문을 전환. |
 | `tend watch` | agent/pane 관측, prompt, live preview, hierarchy-aware mailbox와 table/sequence 협업을 제공하는 기본 TUI. |
@@ -124,10 +121,6 @@ Tend는 두 층으로 되어 있습니다. **Attention** 층은 이미 돌리는
 | `tend stats` / `tend stats report` | prompt history, agent 상태 시간, tmux foreground, human thinking 시간 분석. |
 | `tend timeline` | agent 작업/대기/error, human interaction, tmux foreground를 full-screen TUI timeline으로 표시. |
 | `tend stats activity` | stats/report에 들어간 raw duration ledger 조회. |
-| Tend for Mac | Home(Work 단위를 Your turn·In progress·Finished lane으로 표시)에서 시작해 Explore·Inbox·Ask·Shells·Files를 제공하는 네이티브 앱, libghostty 터미널과 알림. 네이티브 PTY는 `tendd`가 소유. |
-| Dashboard | `tendd`가 제공하는 선택적 loopback 웹 UI. Home(Mac과 같은 lane), Explore(모든 host의 pane), Settings(접근 권한, 페어링한 기기, 공유), Explore → Messages(협업 graph와 sequence)를 제공하고, [OIDC 로그인 기반 pane/window 공유](docs/DASHBOARD.md#invite-someone-to-a-pane)(조회/프롬프트 권한)를 지원. |
-| Tend for iPhone and iPad | 휴대폰에서 보는 Home. 질문에 답하고 결과를 결정하며, 허용하면 host와 agent를 보고 새 작업도 시작. 대시보드 하나와 페어링. [휴대폰에서 쓰기](#휴대폰에서-쓰기) 참고. |
-| Tend for Windows | Home 창(WebView2)과 알림 토스트를 제공하는 트레이 앱. [docs/WINDOWS.md](docs/WINDOWS.md#tend-for-windows-the-app) 참고. |
 | BarShelf widget (macOS) | active/working/waiting/error agent를 host별(로컬 또는 SSH)로 메뉴바 popover에서 요약. |
 | Notifications | agent가 attention을 필요로 할 때 desktop alert. |
 
@@ -150,14 +143,10 @@ App Store, Mac App Store, winget에 올라가 있지 않습니다. Mac 앱은 �
 
 ### macOS
 
-위의 Homebrew 명령이 `tend`와 `tendd`를 설치합니다. Mac 앱은 cask로 설치합니다.
-공증된 앱이고, 앱 안에 업데이트 기능이 없으므로 Homebrew로 업데이트합니다.
-
-```bash
-brew install --cask open330/tap/tend-app
-```
-
-앱 안에 `tend`와 `tendd`가 들어 있으므로 formula 없이도 동작합니다.
+위의 cask 명령이 Mac용 Tend를 설치합니다. 공증된 앱이고, 앱 안에 업데이트
+기능이 없으므로 Homebrew로 업데이트합니다. 앱 안에 `tend`와 `tendd`가 들어 있어서
+formula 없이도 동작합니다. CLI를 `PATH`에 두려면 `brew install open330/tap/tend`를
+실행하세요.
 [docs/INSTALL.ko.md](docs/INSTALL.ko.md#tend-for-mac)를 참고하세요.
 
 ### Linux
@@ -263,6 +252,39 @@ proxy나 터널을 둡니다([docs/DASHBOARD.md](docs/DASHBOARD.md) 참고). 일
 **Limit to deciding**이나 **Remove**를 누르세요. 승인한 operator를 제거하거나
 대시보드 토큰을 바꿔도 페어링은 풀리지 않습니다. 자세한 내용은
 [docs/DASHBOARD.md](docs/DASHBOARD.md#paired-devices)에 있습니다.
+
+## 고급: tmux와 `tend watch` 익히기
+
+설치 없이 [브라우저에서 Tend를 미리 써보세요](https://open330.github.io/tend/learn/).
+터미널에 직접 입력하고, 지금 필요한 키를 한 단계씩 안내받습니다.
+
+| 어디서 시작할까요? | 해볼 수 있는 것 |
+| --- | --- |
+| [tmux 기본부터](https://open330.github.io/tend/learn/?track=basics) | 일반 셸에서 준비된 session에 연결하고 session → window → pane 구조, pane 이동·확대, window 전환을 익힙니다. |
+| [watch에서 협업까지](https://open330.github.io/tend/learn/?track=attention) | 기다리는 에이전트에 답하고 리뷰를 요청한 뒤 mailbox에서 답장을 읽습니다. |
+| [작업공간 이동](https://open330.github.io/tend/learn/?track=workspace) | watch의 트리와 검색으로 session·window·pane을 찾아 이동합니다. |
+| [화면 살펴보기](https://open330.github.io/tend/learn/?track=inspect) | 미리보기, 터미널 원문, inspector 비율, 도움말을 사용합니다. |
+| [자유 탐색](https://open330.github.io/tend/learn/?track=free) | 전체 단축키를 보며 여러 session과 window를 자유롭게 둘러봅니다. |
+
+다음 안내가 표시되면 **Alt + Enter**(Mac에서는 Option + Return)로 클릭 없이
+진행할 수 있습니다. 안내를 바꿔도 같은 터미널과 요청 기록이 이어집니다. 브라우저 안에서 동작하는
+시뮬레이션으로, 실제 셸 명령이나 에이전트/API를 실행하지 않습니다.
+
+<div align="center">
+  <img src="docs/demo.gif" alt="tend watch에서 여러 agent의 상태를 한눈에 확인하고 필요한 agent로 이동하는 모습" width="900" />
+</div>
+
+기존 16단계 상세 학습은 `tend onboard`, 문서 체험은
+`tend onboard --quick --print --lang ko`로 볼 수 있습니다. 실제 CLI를 설치 없이
+실행해보려면 일회용 tmux server에서 전체 tour를 체험할 수 있습니다. script가
+checksum을 검증한 release 바이너리로 진짜 `tend onboard`를 실행하고, 끝나면
+지웁니다. 기존 tmux server는 건드리지 않습니다. 지원되는 release 플랫폼과
+network가 필요하고 live tour에는 tmux도 필요합니다. non-interactive 가이드는
+`tend onboard --print`로 볼 수 있습니다.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Open330/tend/main/scripts/onboard.sh | sh -s -- --lang ko
+```
 
 ## tmux에서 작업 단위로 정리하기
 
