@@ -578,6 +578,18 @@ struct DashboardClient: Sendable {
         return try decode(Value.self, data)
     }
 
+    /// `GET /api/decisions/reviews/{id}/evidence`: what a reported result
+    /// changed, read on the host that holds it (`host` only for a review on
+    /// another Fleet host). 403 is an observe-only host's refusal, said in
+    /// its own words.
+    func reviewEvidence(id: String, host: String?) async throws -> ReviewEvidence {
+        var path = "/api/decisions/reviews/\(Self.segment(id))/evidence"
+        if let host { path += "?host=\(Self.segment(host))" }
+        let (status, data) = try await send("GET", path, authorized: true)
+        try check(status, data)
+        return try decode(ReviewEvidence.self, data)
+    }
+
     // MARK: The device
 
     /// `GET /api/device`: who this device is and what it may do.
@@ -687,5 +699,136 @@ struct DashboardClient: Sendable {
 
     private static func segment(_ id: String) -> String {
         id.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-_.~"))) ?? id
+    }
+}
+
+/// What a reported result changed (`GET …/reviews/{id}/evidence`,
+/// review_evidence.rs): the diff from the task's start to its result, or
+/// why it cannot be read. Read field by field: a field this app cannot
+/// read falls back, and an unknown reason is still shown by its message.
+struct ReviewEvidence: Decodable, Hashable, Sendable {
+    struct Summary: Hashable, Sendable {
+        var files = 0
+        var added = 0
+        var deleted = 0
+        var binary = 0
+    }
+
+    struct File: Decodable, Hashable, Sendable {
+        let path: String
+        let oldPath: String?
+        let status: String
+        let added: Int?
+        let deleted: Int?
+
+        enum CodingKeys: String, CodingKey {
+            case path, status, added, deleted
+            case oldPath = "old_path"
+        }
+
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            path = try values.decode(String.self, forKey: .path)
+            oldPath = ((try? values.decodeIfPresent(String.self, forKey: .oldPath)) ?? nil)?.nonEmpty
+            status = ((try? values.decodeIfPresent(String.self, forKey: .status)) ?? nil) ?? ""
+            added = (try? values.decodeIfPresent(Int.self, forKey: .added)) ?? nil
+            deleted = (try? values.decodeIfPresent(Int.self, forKey: .deleted)) ?? nil
+        }
+
+        /// The path, or "old → new" for a rename or copy.
+        var name: String { oldPath.map { "\($0) → \(path)" } ?? path }
+
+        /// "+A −D", when the host counted lines (not for a binary file).
+        var counts: String? {
+            guard added != nil || deleted != nil else { return nil }
+            return "+\(added ?? 0) −\(deleted ?? 0)"
+        }
+    }
+
+    let reviewID: String
+    let host: String
+    /// `available`, or anything else: then `message` says why not.
+    let status: String
+    let reason: String?
+    let message: String?
+    let baseRevision: String?
+    let revision: String?
+    let summary: Summary
+    let files: [File]
+    let filesOmitted: Int
+    let privatePathsOmitted: Int
+    let diff: String
+    let truncated: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case host, status, reason, message, revision, summary, files, diff, truncated
+        case reviewID = "review_id"
+        case baseRevision = "base_revision"
+        case filesOmitted = "files_omitted"
+        case privatePathsOmitted = "private_paths_omitted"
+    }
+
+    private enum SummaryKeys: String, CodingKey { case files, added, deleted, binary }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        func text(_ key: CodingKeys) -> String? { ((try? values.decodeIfPresent(String.self, forKey: key)) ?? nil)?.nonEmpty }
+        func number(_ key: CodingKeys) -> Int { max(0, ((try? values.decodeIfPresent(Int.self, forKey: key)) ?? nil) ?? 0) }
+        reviewID = text(.reviewID) ?? ""
+        host = text(.host) ?? ""
+        status = text(.status) ?? "unavailable"
+        reason = text(.reason)
+        message = text(.message)
+        baseRevision = text(.baseRevision)
+        revision = text(.revision)
+        var summary = Summary()
+        if let counts = try? values.nestedContainer(keyedBy: SummaryKeys.self, forKey: .summary) {
+            func count(_ key: SummaryKeys) -> Int { max(0, ((try? counts.decodeIfPresent(Int.self, forKey: key)) ?? nil) ?? 0) }
+            summary = Summary(files: count(.files), added: count(.added), deleted: count(.deleted), binary: count(.binary))
+        }
+        self.summary = summary
+        files = ((try? values.decodeIfPresent([TendLenient<File>].self, forKey: .files)) ?? nil)?.compactMap(\.value) ?? []
+        filesOmitted = number(.filesOmitted)
+        privatePathsOmitted = number(.privatePathsOmitted)
+        diff = ((try? values.decodeIfPresent(String.self, forKey: .diff)) ?? nil) ?? ""
+        truncated = ((try? values.decodeIfPresent(Bool.self, forKey: .truncated)) ?? nil) ?? false
+    }
+
+    var available: Bool { status == "available" }
+
+    /// Reasons a second read can fix: the source host was busy, slow, or
+    /// out of reach.
+    static let transientReasons: Set<String> = ["busy", "timed_out", "host_unreachable"]
+
+    /// Not available, for a reason a second read can fix.
+    var transient: Bool { !available && reason.map(Self.transientReasons.contains) == true }
+
+    /// Why it cannot be shown, in the host's own words.
+    var unavailableText: String { message ?? reason ?? "" }
+
+    /// "N files · +A −D".
+    var summaryText: String {
+        String(localized: "\(summary.files) files · +\(summary.added) −\(summary.deleted)")
+    }
+
+    /// "N binary", when any file is binary.
+    var binaryText: String? {
+        summary.binary > 0 ? String(localized: "\(summary.binary) binary") : nil
+    }
+
+    /// The listed files' remainder, when the host cut the list.
+    var filesOmittedText: String? {
+        filesOmitted > 0 ? String(localized: "\(filesOmitted) more files not listed") : nil
+    }
+
+    /// The paths left out because they changed before the task started.
+    var privatePathsText: String? {
+        privatePathsOmitted > 0 ? String(localized: "\(privatePathsOmitted) paths changed before the task started are left out") : nil
+    }
+
+    /// "On <host> at <revision's first 12>".
+    func sourceText(fallbackHost: String) -> String {
+        let place = host.nonEmpty ?? fallbackHost
+        return String(localized: "On \(place) at \(String((revision ?? "").prefix(12)))")
     }
 }
