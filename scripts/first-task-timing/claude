@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""A local Claude stand-in that only handles the timing fixture's prompt."""
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+PROMPT = "Write a greeting in greeting.txt"
+RESULT = "Timing fixture greeting is ready"
+
+tend = os.environ["TIMING_TEND"]
+args = sys.argv[1:]
+session = args[args.index("--session-id") + 1]
+project = Path.cwd()
+fixture = Path(os.environ["TIMING_ROOT"])
+
+
+def record(event, **fields):
+    subprocess.run(
+        [tend, "hook", "claude", "--event", event],
+        input=json.dumps(dict(session_id=session, cwd=str(project), **fields)),
+        text=True,
+        check=True,
+    )
+
+
+def show_composer():
+    # Tend recognizes the same idle composer frame it watches in real Claude.
+    print("Claude Code\n─────────────────\n❯ \n─────────────────\n? for shortcuts", flush=True)
+
+
+# Capture delivery before the first hook when the prompt is in argv. The
+# pipeline may instead type into an already started agent.
+received = time.monotonic_ns() if any(PROMPT in arg for arg in args) else None
+record("session_start")
+if received is None:
+    show_composer()
+    for line in sys.stdin:
+        if PROMPT in line:
+            received = time.monotonic_ns()
+            break
+    else:
+        sys.exit("fixture input closed")
+(fixture / "prompt-ns").write_text(str(received))
+record("user_prompt_submit", prompt=PROMPT)
+(project / "greeting.txt").write_text("Hello from Tend.\n")
+record("stop", last_assistant_message=RESULT)
+subprocess.run(
+    [tend, "review", "request", "--session", session, "--as", "agent",
+     "--label", "timing fixture", "--summary", RESULT],
+    check=True,
+)
+show_composer()
+while True:
+    signal.pause()
