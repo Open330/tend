@@ -146,6 +146,13 @@ There is no new record type.
   on this Work, so Home and Your turn show **one task row** keyed by
   `WorkIdentity`; answering, following progress and seeing the result all
   open that row. The pane stays reachable through "Open terminal".
+- **Permissions.** The start carries `bypass_permissions` from the
+  person's explicit consent (the Mac box's "without permission prompts"
+  tick, CLI `--yes`); without it the agent starts with its normal prompts.
+  A task start never turns it on by itself.
+- **No tmux.** A task needs the managed tmux (rmux on Windows) layout. When
+  it is missing, the Mac box starts a plain native agent as it does today,
+  with no task id, and says so; the CLI refuses with the install hint.
 - **Agent choice.** An explicit choice wins, then the configured default
   (`[mcp.guide] agent`), then the only installed provider; with several
   installed and no default, ask (CLI: `--agent`).
@@ -179,7 +186,7 @@ There is no new record type.
   `not_git` blocks only the worktree choice; a plain folder can still start
   in place.
 - **Surfaces.** `tend new "prompt" [--agent A] [--cwd DIR] [--worktree]
-  [--dry-run] [--json]`: `--dry-run --json` prints the preview, `--json` the
+  [--yes] [--dry-run] [--json]`: `--dry-run --json` prints the preview, `--json` the
   result. tendd serves the same function over IPC as `task_preview` and
   `task_start` (capability `task_start_v1`, local host first); the Mac app
   uses the IPC and falls back to the bundled `tend new --json` when the
