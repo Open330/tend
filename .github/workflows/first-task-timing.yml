@@ -7,7 +7,10 @@ on:
     paths:
       - .github/workflows/first-task-timing.yml
       - scripts/first-task-timing/**
-      - crates/tend/src/dashboard/**
+      - crates/tend/src/dashboard/web/home.html
+      - crates/tend/src/dashboard/web/home.mjs
+      - crates/tend/src/dashboard/task_start.rs
+      - crates/tendd/src/dashboard_task_start.rs
       - crates/tend-work/src/task_start.rs
 
 permissions:

@@ -27,15 +27,24 @@ def record(event, **fields):
     )
 
 
+def show_composer():
+    # Tend recognizes the same idle composer frame it watches in real Claude.
+    print("Claude Code\n─────────────────\n❯ \n─────────────────\n? for shortcuts", flush=True)
+
+
+# Capture delivery before the first hook when the prompt is in argv. The
+# pipeline may instead type into an already started agent.
+received = time.monotonic_ns() if any(PROMPT in arg for arg in args) else None
 record("session_start")
-# The launch can provide the prompt as an argument or type it into the
-# terminal on an already started agent.
-if not any(PROMPT in arg for arg in args):
-    print("Timing fixture ready", flush=True)
-    while PROMPT not in sys.stdin.readline():
-        if not sys.stdin.isatty():
-            sys.exit("fixture input closed")
-(fixture / "prompt-ns").write_text(str(time.monotonic_ns()))
+if received is None:
+    show_composer()
+    for line in sys.stdin:
+        if PROMPT in line:
+            received = time.monotonic_ns()
+            break
+    else:
+        sys.exit("fixture input closed")
+(fixture / "prompt-ns").write_text(str(received))
 record("user_prompt_submit", prompt=PROMPT)
 (project / "greeting.txt").write_text("Hello from Tend.\n")
 record("stop", last_assistant_message=RESULT)
@@ -44,5 +53,6 @@ subprocess.run(
      "--label", "timing fixture", "--summary", RESULT],
     check=True,
 )
+show_composer()
 while True:
     signal.pause()
