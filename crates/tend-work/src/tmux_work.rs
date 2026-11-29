@@ -1909,12 +1909,15 @@ pub fn pane_incarnation(pane: &str) -> Result<String> {
 /// incomplete. A socket whose server is gone (nothing listening) has no
 /// panes and is skipped.
 pub fn panes_on_every_server() -> std::result::Result<Vec<(String, PathBuf)>, String> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut sockets: Vec<PathBuf> = Vec::new();
-    let tmpdir =
-        std::env::var_os("TMUX_TMPDIR").map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
+    // Other tmux servers live in the per-user socket directory; Windows
+    // (rmux) has no such directory, only the ambient server.
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileTypeExt;
+        let tmpdir =
+            std::env::var_os("TMUX_TMPDIR").map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
         let uid = nix::unistd::getuid().as_raw();
         let dir = tmpdir.join(format!("tmux-{uid}"));
         match std::fs::read_dir(&dir) {
