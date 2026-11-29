@@ -1,7 +1,7 @@
 # Approachable Tend: one task, one place to answer, one result
 
-Status: proposal (2026-11-29). Wave 17. P0 and P1 proceed; P2–P4 wait for the
-owner's go.
+Status: approved (2026-11-29). Wave 17. P0 and P1 shipped; the owner approved
+P2–P5, which run in parallel. P3 and P4 build on the Task contract below.
 
 The owner's request: popular tools like T3 Code are widely used, but Tend is
 hard to approach. Its mental model is unusual and it doesn't blend in.
@@ -93,6 +93,111 @@ user didn't expect. The first task therefore runs in the checkout the user
 picked. Isolation is one click away and is recommended exactly when it
 matters: another Tend task is already active in that checkout.
 
+## Task contract (P2)
+
+Version 1, 2026-11-29. Written by the P2 lead. P3 (task detail: changes,
+PR, Accept result) and P4 (web/iOS) read it, and so does the CLI. A change
+to it ships as an edit to this section first.
+
+**A Task is a Work.** The UI says Task; the store, IPC and CLI keep `work`.
+There is no new record type.
+
+- **Identity.** `WorkIdentity { workspace_id, work_id }`, the same pair every
+  Work already has. Starting a task mints the `work_id` as
+  `TASK-<STEM>-<8 hex>`: `STEM` is the first four ASCII words of the prompt,
+  upper-cased and joined with `-` (at most 25 characters); a prompt with no
+  ASCII words gives `TASK-<8 hex>`. The id is valid for `normalize_work_id`,
+  never a queue id, and at most 64 characters. Read it as an id only; show
+  the title.
+- **Workspace.** A matching `[[route]]` with a `workspace` wins; otherwise the
+  workspace derived from the source checkout (`workspace_id_for_cwd`). The
+  managed tmux layout is unchanged: workspace = session, Run = window,
+  agent = pane.
+- **Metadata on start.** `title` = the prompt's first line, at most 60
+  characters; `stage = auto`; `prompt` = the whole prompt; `cwd` = the
+  directory the agent runs in (the checkout or the new worktree).
+- **Checkout record.** New `WorkPlan.checkout` (optional; older Work has
+  none and is read as unknown, not as "this checkout"):
+
+  ```json
+  {
+    "mode": "checkout" | "worktree",
+    "source": "/abs/path/of/the/checkout/the/person/picked",
+    "path": "/abs/path/the/agent/runs/in",
+    "branch": "feature-x",
+    "base": "main",
+    "base_commit": "<40-hex sha>"
+  }
+  ```
+
+  `checkout` mode: `path == source`; `branch` is the branch checked out at
+  start (absent when detached); `base` is the same branch; `base_commit` is
+  `HEAD` at start. `worktree` mode: `path` is a new worktree made with the
+  existing `ensure_worktree` (receipt written, origin = this Work),
+  `branch` = the work id lower-cased, `base` = the branch the source checkout
+  had checked out (or its `HEAD` commit when detached), `base_commit` = that
+  commit. **Changes for a task = `git diff base_commit` in `path`**, plus
+  untracked files; in `checkout` mode that includes edits the person makes
+  there too, and the UI says so ("Changes in this checkout since the task
+  started").
+- **One agent.** One primary agent (`LaunchPurpose::Primary`) in a pane bound
+  to the Work (`workspace` + `work` on the launch), started with the prompt.
+  No pipeline, no team. Its attention (question, error, result) is attention
+  on this Work, so Home and Your turn show **one task row** keyed by
+  `WorkIdentity`; answering, following progress and seeing the result all
+  open that row. The pane stays reachable through "Open terminal".
+- **Agent choice.** An explicit choice wins, then the configured default
+  (`[mcp.guide] agent`), then the only installed provider; with several
+  installed and no default, ask (CLI: `--agent`).
+- **Checkout choice.** Default "Use this checkout". "Use a separate worktree"
+  sits beside it. The Mac app remembers the last choice per source repo root
+  (`tend.task.checkoutMode.<repo root>` in UserDefaults); the CLI takes
+  `--worktree` and has no memory (explicit is the default there).
+- **Busy checkout.** A checkout is busy when another Work that is not done or
+  archived has `plan.checkout.path` (or, for older Work, `plan.cwd`) equal to
+  this checkout's root and a live bound agent. Then the preview recommends
+  the worktree and names the base branch. It is a recommendation: the person
+  can still pick this checkout.
+- **Policies still win.** A matching route that sets `cwd`, `prepare` or
+  `worktree` refuses the quick start with "use `tend work up`"; a project
+  under a Fleet orchestration policy refuses with "use `tend work dispatch`".
+  The Mac app shows the reason and offers the Team path instead.
+- **Preview.** Before starting, a client may ask what will happen:
+
+  ```json
+  {
+    "source": "/abs/checkout", "repo_root": "/abs/checkout",
+    "branch": "main", "head_commit": "<sha>", "dirty": true,
+    "busy_with": [{"workspace_id": "tend", "work_id": "TASK-…", "title": "…"}],
+    "recommend_worktree": true,
+    "worktree_path": "/abs/tend-worktrees/task-fix-…",
+    "blocked": null | {"reason": "route" | "fleet" | "not_git", "message": "…"},
+    "agent": "claude" | null
+  }
+  ```
+
+  `not_git` blocks only the worktree choice; a plain folder can still start
+  in place.
+- **Surfaces.** `tend new "prompt" [--agent A] [--cwd DIR] [--worktree]
+  [--dry-run] [--json]`: `--dry-run --json` prints the preview, `--json` the
+  result. tendd serves the same function over IPC as `task_preview` and
+  `task_start` (capability `task_start_v1`, local host first); the Mac app
+  uses the IPC and falls back to the bundled `tend new --json` when the
+  daemon lacks it. Web and iOS start tasks only where their scopes already
+  allow Work start (P4) and send the same fields.
+- **Result.**
+
+  ```json
+  {
+    "identity": {"workspace_id": "tend", "work_id": "TASK-FIX-THE-LOGIN-1A2B3C4D"},
+    "checkout": { …the checkout record… },
+    "execution": { …StartResult: pane, session, window, agent… }
+  }
+  ```
+
+  If the Work is saved but the launch fails, the error names the saved Work
+  (`tend work show <id>`) so it can be retried, not lost.
+
 ## What stays
 
 tmux layout and attach, the raw terminal, `tend work up`, `tend fleet`,
@@ -102,7 +207,8 @@ do.
 
 ## Rollout
 
-P0 and P1 are small and reversible and go now. P2–P4 wait for the owner.
+P0 and P1 shipped first. The owner approved P2–P5 on 2026-11-29; they run in
+parallel, one lead each, and P3 and P4 build on the Task contract.
 P5's baseline is pinned to the revision before P0 (`cf546da4`, v0.10.42) and
 the screens above, so the README and first-run changes are measured too,
 not taken as the starting point.
