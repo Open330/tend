@@ -347,8 +347,13 @@ struct LaneContent: View {
         if !model.loaded {
             ProgressView().frame(maxWidth: .infinity).padding(.top, 32)
         } else if AppModel.allClear(model.hosts) {
-            Empty(text: lane.empty, mark: true)
-                .accessibilityIdentifier("emptyQueue")
+            if model.showsFirstRun {
+                FirstRunEmpty()
+                    .accessibilityIdentifier("emptyQueue")
+            } else {
+                Empty(text: lane.empty, mark: true)
+                    .accessibilityIdentifier("emptyQueue")
+            }
         }
         if model.loaded, model.hosts.isEmpty {
             // An answer that covers no host is not all clear.
@@ -535,6 +540,48 @@ struct MaybeMore: View {
 }
 
 /// A lane with nothing in it (the Mac's tertiary line).
+extension AppModel {
+    /// Nothing anywhere yet: a device that may see agents finds no unit in
+    /// any lane and nothing decided. Home then says how a task starts
+    /// (docs/proposals/APPROACHABLE.md, P1) instead of "nothing needs you".
+    var showsFirstRun: Bool {
+        operates && historyLoaded && past.isEmpty && lanes.allSatisfy { count($0) == 0 }
+    }
+}
+
+/// Your turn on a fleet with no tasks yet: where tasks start, and Start
+/// Work where this device may start one.
+struct FirstRunEmpty: View {
+    @Environment(AppModel.self) private var model
+    @State private var startingWork = false
+
+    var body: some View {
+        VStack(spacing: 12) {
+            TendMark(waiting: false, error: false, working: true, done: true)
+                .frame(width: 44, height: 44)
+            Text(String(localized: "No tasks yet"))
+                .font(TendType.body.weight(.semibold))
+            Text(String(localized: "Start a task in Tend for Mac, or with the tend command in a terminal. It shows up here, and moves to Your turn when the agent needs you."))
+                .font(TendType.detail)
+                .foregroundStyle(TendInk.secondary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+            if model.canStartWork {
+                Button {
+                    startingWork = true
+                } label: {
+                    Label(String(localized: "Start Work"), systemImage: "play.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier("firstRunStartWork")
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 28)
+        .sheet(isPresented: $startingWork) { StartWorkView() }
+    }
+}
+
 struct Empty: View {
     let text: String
     var mark = false
