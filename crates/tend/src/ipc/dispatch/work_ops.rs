@@ -322,7 +322,7 @@ async fn work_compose(
     Ok(Flow::Respond(response))
 }
 
-/// Who is declaring a Work's acceptance and checks: the agent whose pane
+/// Who is declaring a Work's verification or checkout: the agent whose pane
 /// the caller runs in, as tendd observes the caller's process, or else the
 /// person.
 pub(super) async fn declarer(ctx: &ServerCtx, conn: &mut Conn) -> crate::work_verify::Declarer {

@@ -304,7 +304,9 @@ async fn route(
         | RequestBody::WorkRecordShow { .. }
         | RequestBody::WorkExternalUpsert { .. }) => {
             let declarer = match &body {
-                RequestBody::WorkEdit { edit, .. } if edit.touches_verification() => {
+                RequestBody::WorkEdit { edit, .. }
+                    if edit.touches_verification() || edit.checkout.is_some() =>
+                {
                     Some(Box::pin(work_ops::declarer(ctx, conn)).await)
                 }
                 _ => None,

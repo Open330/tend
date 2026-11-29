@@ -149,7 +149,7 @@ impl WorkStore {
     }
 
     /// [`Self::edit`] on behalf of `declarer`, needed for an edit that
-    /// touches acceptance criteria or checks.
+    /// touches verification or records a task checkout.
     pub async fn edit_as(
         &mut self,
         identity: WorkIdentity,
