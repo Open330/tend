@@ -236,6 +236,9 @@ function decisionUnit(item, host, index) {
       unanswerable: unanswerableOf(item),
       // Keep and Close all, here or on a Fleet host whose section says it
       // takes them (docs/proposals/FLEET_UNANSWERABLE.md).
+      // What the task page matches it by (taskDecisions in home.mjs).
+      askerSession: item.from_session_id || null,
+      work: item.work_id ? { workspace: item.workspace_id || null, work: String(item.work_id) } : null,
       keepable: host.subject_check === true,
       closable: host.close_unanswerable === true,
       ...decisionFields(item.decision, null),
@@ -259,6 +262,10 @@ function decisionUnit(item, host, index) {
       detail: needed ? String(item.summary || "") : "",
       since: item.requested_at || null,
       project: repoOf(found?.agent?.cwd) || (target.kind === "work" ? String(target.workspace || "") : ""),
+      askerSession: target.session_id || null,
+      work: target.work ? { workspace: target.workspace || null, work: String(target.work) } : null,
+      // Another host's diff is read only under control mode.
+      control,
       ...decisionFields(item.decision, item.verification),
     };
   }
