@@ -1,0 +1,270 @@
+// What a reported result changed, read on the host that holds the review
+// (C1-B, `review_evidence_diff_v1`): the files and lines between the task's
+// start and the recorded revision. The host resolves the checkout and both
+// revisions itself; this app names the review and renders what comes back,
+// paths and patch as plain text.
+import SwiftUI
+
+let tendReviewEvidenceCapability = "review_evidence_diff_v1"
+
+struct TendReviewEvidence: Decodable, Equatable, Sendable {
+    struct Summary: Decodable, Equatable, Sendable {
+        var files = 0
+        var added = 0
+        var deleted = 0
+        var binary = 0
+
+        init(files: Int = 0, added: Int = 0, deleted: Int = 0, binary: Int = 0) {
+            self.files = files
+            self.added = added
+            self.deleted = deleted
+            self.binary = binary
+        }
+
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            files = (try? values.decodeIfPresent(Int.self, forKey: .files)) ?? 0
+            added = (try? values.decodeIfPresent(Int.self, forKey: .added)) ?? 0
+            deleted = (try? values.decodeIfPresent(Int.self, forKey: .deleted)) ?? 0
+            binary = (try? values.decodeIfPresent(Int.self, forKey: .binary)) ?? 0
+        }
+
+        private enum CodingKeys: String, CodingKey { case files, added, deleted, binary }
+    }
+
+    struct File: Decodable, Equatable, Sendable {
+        var path: String
+        var oldPath: String?
+        var status: String
+        var added: Int?
+        var deleted: Int?
+
+        private enum CodingKeys: String, CodingKey {
+            case path, status, added, deleted
+            case oldPath = "old_path"
+        }
+
+        /// "old → new" for a rename, else the path.
+        var name: String { oldPath.map { "\($0) → \(path)" } ?? path }
+    }
+
+    var reviewID: String
+    var host: String
+    /// `available`, or `unavailable` with `reason` and `message`.
+    var status: String
+    var baseRevision: String?
+    var revision: String?
+    var summary = Summary()
+    var files: [File] = []
+    var filesOmitted = 0
+    var privatePathsOmitted = 0
+    var diff = ""
+    var truncated = false
+    var reason: String?
+    var message: String?
+
+    var isAvailable: Bool { status == "available" }
+
+    private enum CodingKeys: String, CodingKey {
+        case host, status, revision, summary, files, diff, truncated, reason, message
+        case reviewID = "review_id"
+        case baseRevision = "base_revision"
+        case filesOmitted = "files_omitted"
+        case privatePathsOmitted = "private_paths_omitted"
+    }
+
+    init(
+        reviewID: String, host: String, status: String, baseRevision: String? = nil, revision: String? = nil,
+        summary: Summary = Summary(), files: [File] = [], filesOmitted: Int = 0, privatePathsOmitted: Int = 0,
+        diff: String = "", truncated: Bool = false, reason: String? = nil, message: String? = nil
+    ) {
+        self.reviewID = reviewID
+        self.host = host
+        self.status = status
+        self.baseRevision = baseRevision
+        self.revision = revision
+        self.summary = summary
+        self.files = files
+        self.filesOmitted = filesOmitted
+        self.privatePathsOmitted = privatePathsOmitted
+        self.diff = diff
+        self.truncated = truncated
+        self.reason = reason
+        self.message = message
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        reviewID = try values.decode(String.self, forKey: .reviewID)
+        host = (try? values.decodeIfPresent(String.self, forKey: .host)) ?? ""
+        status = try values.decode(String.self, forKey: .status)
+        baseRevision = try? values.decodeIfPresent(String.self, forKey: .baseRevision)
+        revision = try? values.decodeIfPresent(String.self, forKey: .revision)
+        summary = (try? values.decodeIfPresent(Summary.self, forKey: .summary)) ?? Summary()
+        // One row this app cannot read never hides the rest.
+        files = ((try? values.decodeIfPresent([TendLenient<File>].self, forKey: .files)) ?? []).compactMap(\.value)
+        filesOmitted = (try? values.decodeIfPresent(Int.self, forKey: .filesOmitted)) ?? 0
+        privatePathsOmitted = (try? values.decodeIfPresent(Int.self, forKey: .privatePathsOmitted)) ?? 0
+        diff = (try? values.decodeIfPresent(String.self, forKey: .diff)) ?? ""
+        truncated = (try? values.decodeIfPresent(Bool.self, forKey: .truncated)) ?? false
+        reason = try? values.decodeIfPresent(String.self, forKey: .reason)
+        message = try? values.decodeIfPresent(String.self, forKey: .message)
+    }
+
+    /// Why it cannot be shown, in the source host's words.
+    var unavailableText: String {
+        if let message = message?.trimmingCharacters(in: .whitespacesAndNewlines), !message.isEmpty { return message }
+        return reason ?? String(localized: "The changes are not available")
+    }
+}
+
+// MARK: - Store
+
+/// Each review's changes, read once and kept while the app runs: Home and a
+/// task page redraw often, and the source host reads git for every ask.
+@MainActor
+final class ReviewEvidenceStore: ObservableObject {
+    enum Phase: Equatable {
+        case loading
+        case loaded(TendReviewEvidence)
+        /// The daemon has no `review_evidence_diff` (an older tendd).
+        case unsupported
+        case failed(String)
+    }
+
+    static let shared = ReviewEvidenceStore()
+
+    @Published private(set) var phases: [String: Phase] = [:]
+
+    static func key(reviewID: String, host: String) -> String { "\(host)\n\(reviewID)" }
+
+    func phase(reviewID: String, host: String) -> Phase? {
+        phases[Self.key(reviewID: reviewID, host: host)]
+    }
+
+    /// Reads it unless it is read or being read. A failed read is tried
+    /// again on the next ask; so is a host that was busy.
+    func load(reviewID: String, host: TendFleetHostIdentity, client: TendIPCClient) {
+        let key = Self.key(reviewID: reviewID, host: host.alias)
+        switch phases[key] {
+        case .loading, .unsupported: return
+        case .loaded(let evidence) where evidence.reason != "busy": return
+        default: break
+        }
+        phases[key] = .loading
+        Task {
+            let next: Phase
+            do {
+                let evidence = try await client.reviewEvidenceDiff(reviewID: reviewID, host: host.local ? nil : host.alias)
+                next = evidence.map(Phase.loaded) ?? .unsupported
+            } catch {
+                next = .failed(error.localizedDescription)
+            }
+            phases[key] = next
+        }
+    }
+}
+
+// MARK: - View
+
+/// A reported result's changes under its card: a summary line, where and at
+/// which revision they were read, then on View Changes the files and the
+/// patch.
+struct ResultChangesView: View {
+    let reviewID: String
+    let host: TendFleetHostIdentity
+    let model: AppModel
+    @ObservedObject private var store = ReviewEvidenceStore.shared
+    @State private var open = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            switch store.phase(reviewID: reviewID, host: host.alias) {
+            case nil, .loading?:
+                line(String(localized: "Reading the changes…"))
+            case .unsupported?:
+                line(String(localized: "Update Tend on this Mac to see a result's changes"))
+            case .failed(let message)?:
+                line(String(localized: "Couldn't read the changes: \(message)"))
+            case .loaded(let evidence)?:
+                if evidence.isAvailable {
+                    available(evidence)
+                } else {
+                    line(evidence.unavailableText)
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .task(id: ReviewEvidenceStore.key(reviewID: reviewID, host: host.alias)) {
+            store.load(reviewID: reviewID, host: host, client: model.client)
+        }
+    }
+
+    private func line(_ text: String) -> some View {
+        Text(verbatim: text)
+            .font(TendType.meta)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
+    }
+
+    @ViewBuilder
+    private func available(_ evidence: TendReviewEvidence) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: "plusminus")
+                .foregroundStyle(.secondary)
+            Text("\(evidence.summary.files) files")
+                .font(TendType.detail.weight(.medium))
+            ChangeCountsLabel(added: evidence.summary.added, deleted: evidence.summary.deleted)
+            if evidence.summary.binary > 0 {
+                Text("\(evidence.summary.binary) binary")
+                    .font(TendType.meta)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 4)
+            Button(open ? String(localized: "Hide Changes") : String(localized: "View Changes")) { open.toggle() }
+                .buttonStyle(.tendSecondary)
+                .controlSize(.small)
+        }
+        line(String(localized: "On \(evidence.host.isEmpty ? host.alias : evidence.host) at \(String((evidence.revision ?? "").prefix(12)))"))
+        if evidence.privatePathsOmitted > 0 {
+            line(String(localized: "\(evidence.privatePathsOmitted) paths changed before the task started are left out"))
+        }
+        if open {
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(Array(evidence.files.enumerated()), id: \.offset) { _, file in
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(verbatim: file.status)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 14, alignment: .leading)
+                        Text(verbatim: file.name)
+                            .lineLimit(2)
+                            .truncationMode(.middle)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        ChangeCountsLabel(added: file.added, deleted: file.deleted)
+                    }
+                    .font(TendType.monoSmall)
+                }
+            }
+            .textSelection(.enabled)
+            if evidence.filesOmitted > 0 {
+                line(String(localized: "\(evidence.filesOmitted) more files not listed"))
+            }
+            ScrollView([.horizontal, .vertical]) {
+                Text(verbatim: evidence.diff)
+                    .font(TendType.monoSmall)
+                    .textSelection(.enabled)
+                    .fixedSize()
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 360)
+            .background(.background.opacity(0.6), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            if evidence.truncated {
+                line(String(localized: "The diff is cut here; the totals above count every file."))
+            }
+        }
+    }
+}

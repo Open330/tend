@@ -51,6 +51,16 @@
         }
       }
     },
+    "%lld binary" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "바이너리 %lld개"
+          }
+        }
+      }
+    },
     "%lld empty sessions" : {
       "localizations" : {
         "ko" : {
@@ -91,6 +101,16 @@
         }
       }
     },
+    "%lld more files not listed" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "파일 %lld개는 목록에 없습니다"
+          }
+        }
+      }
+    },
     "%lld more in Explore" : {
       "localizations" : {
         "ko" : {
@@ -107,6 +127,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "목록에 없는 질문이 %lld개 더 있습니다"
+          }
+        }
+      }
+    },
+    "%lld paths changed before the task started are left out" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "작업 시작 전에 바뀐 경로 %lld개는 빠졌습니다"
           }
         }
       }
@@ -2887,6 +2917,16 @@
         }
       }
     },
+    "Couldn't read the changes: %@" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "변경 사항을 읽지 못했습니다: %@"
+          }
+        }
+      }
+    },
     "Delete for Good" : {
       "localizations" : {
         "ko" : {
@@ -3023,6 +3063,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "%@에서 옴"
+          }
+        }
+      }
+    },
+    "Hide Changes" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "변경 사항 숨기기"
           }
         }
       }
@@ -3297,6 +3347,16 @@
         }
       }
     },
+    "On %@ at %@" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@의 %2$@"
+          }
+        }
+      }
+    },
     "Pane gone" : {
       "localizations" : {
         "ko" : {
@@ -3363,6 +3423,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "기록된 명령을 읽으려면 새 tendd가 필요합니다."
+          }
+        }
+      }
+    },
+    "Reading the changes…" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "변경 사항을 읽는 중…"
           }
         }
       }
@@ -3717,6 +3787,16 @@
         }
       }
     },
+    "tendd sent changes this app cannot read" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "tendd가 보낸 변경 사항을 이 앱이 읽을 수 없습니다"
+          }
+        }
+      }
+    },
     "The agent that asked is not listed on its host; it may have exited. Tend folds the question once it is sure the asker is gone." : {
       "localizations" : {
         "ko" : {
@@ -3747,12 +3827,32 @@
         }
       }
     },
+    "The changes are not available" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "변경 사항을 볼 수 없습니다"
+          }
+        }
+      }
+    },
     "The checkout is on %@ now" : {
       "localizations" : {
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "체크아웃이 지금은 %@에 있습니다"
+          }
+        }
+      }
+    },
+    "The diff is cut here; the totals above count every file." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "diff는 여기서 잘렸습니다. 위 합계는 모든 파일을 셉니다."
           }
         }
       }
@@ -3793,6 +3893,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "%1$@ 페인 %2$@ 아래"
+          }
+        }
+      }
+    },
+    "Update Tend on this Mac to see a result's changes" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "결과의 변경 사항을 보려면 이 Mac의 Tend를 업데이트하세요"
           }
         }
       }
