@@ -406,6 +406,23 @@ async fn a_task_on_another_host_is_refused_before_anything_runs() {
     assert!(error.message.contains("this host"), "{error}");
 }
 
+#[tokio::test]
+async fn a_task_start_needs_its_id_and_a_named_host() {
+    let manager = WorkUpManager::new(PathBuf::from("/tmp/tend-work-remote-test.sock"));
+    let request = crate::task_control::TaskStartRequest {
+        prompt: "p".into(),
+        selected: crate::test_paths::abs("/srv/app"),
+        ..Default::default()
+    };
+    let error = manager
+        .task(request.clone(), None, false)
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("needs a work_id"), "{error}");
+    let error = manager.task(request, Some("  "), true).await.unwrap_err();
+    assert!(error.message.contains("host must not be empty"), "{error}");
+}
+
 // WS-F: snapshot
 #[test]
 fn mux_snapshot_requests_decode_the_documented_shapes() {

@@ -12,9 +12,10 @@ use crate::work_control::{self, WorkCommandLimits, WorkCommandOutput};
 /// Daemons that serve `task_preview` and `task_start`.
 pub const CAPABILITY: &str = "task_start_v1";
 
-/// A task start waits for the worktree and the agent's readiness.
+/// A task start waits for the worktree and the agent's readiness: the same
+/// bound as `work up`, which provisions worktrees too.
 pub const LIMITS: WorkCommandLimits = WorkCommandLimits {
-    timeout: std::time::Duration::from_secs(90),
+    timeout: work_control::WORK_UP_TIMEOUT,
     max_output_bytes: work_control::MAX_WORK_COMMAND_OUTPUT_BYTES,
 };
 

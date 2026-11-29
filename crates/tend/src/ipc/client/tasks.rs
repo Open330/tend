@@ -5,7 +5,10 @@ use crate::task_control::{TaskStartFailure, TaskStartRequest};
 
 /// A task start waits for the worktree and the agent; the daemon bounds the
 /// child at 90 s.
-const TASK_CLIENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(100);
+/// Past the daemon's own bound (`task_control::LIMITS`), so its answer,
+/// not ours, ends the wait.
+const TASK_CLIENT_TIMEOUT: std::time::Duration =
+    crate::work_control::WORK_UP_TIMEOUT.saturating_add(std::time::Duration::from_secs(10));
 
 impl Client {
     /// What `tend new` would do, read on the daemon's host. The outer error
@@ -43,7 +46,15 @@ impl Client {
 
 fn decode(kind: &str, response: &serde_json::Value) -> Result<serde_json::Value, TaskStartFailure> {
     if response["ok"].as_bool().unwrap_or(false) {
-        return Ok(response[kind].clone());
+        let value = &response[kind];
+        // A success must carry its result; a bare `ok` is not one.
+        return if value.is_object() {
+            Ok(value.clone())
+        } else {
+            Err(TaskStartFailure::message(format!(
+                "the daemon answered {kind} without a result"
+            )))
+        };
     }
     Err(
         serde_json::from_value(response["task_start_error"].clone()).unwrap_or_else(|_| {
@@ -54,6 +65,12 @@ fn decode(kind: &str, response: &serde_json::Value) -> Result<serde_json::Value,
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_bare_ok_without_its_result_is_not_a_success() {
+        let bare = super::decode("task_start", &serde_json::json!({"ok": true}));
+        assert!(bare.unwrap_err().message.contains("without a result"));
+    }
+
     #[test]
     fn decode_reads_the_value_the_structured_failure_or_the_error() {
         let ok = super::decode(
