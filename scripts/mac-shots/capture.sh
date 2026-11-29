@@ -74,7 +74,7 @@ tend review request --session s-data --as agent --label data \
 # What each language must produce: a missing one fails the run.
 screens=(home home-compact home-narrow home-compact-narrow home-hosts home-hosts-narrow home-review home-start-work home-material explore-material explore inbox ask detail-work detail-agent detail-host menubar onboarding
   onboarding-checklist onboarding-firstAgent onboarding-notifications onboarding-workbench onboarding-flow onboarding-done
-  work-templates automation-editor-new automation-editor automation-test whats-new home-unconnected
+  work-templates automation-editor-new automation-editor automation-test whats-new home-empty home-unconnected
   settings-general settings-notifications settings-menuBar settings-accounts settings-ask settings-agents
   settings-automations settings-fleet settings-advanced)
 

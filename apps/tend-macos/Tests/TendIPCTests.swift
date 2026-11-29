@@ -2648,17 +2648,29 @@ private let onboardingTestReleases = [
     ]),
 ]
 
-@Test func onboardingShowsTheFullGuideOnlyOnFirstLaunch() {
+@Test func onboardingOpensNothingOnFirstLaunch() {
+    // Home's Start a task box is the first screen; the guide waits in Help.
     #expect(OnboardingPreferences.launchPresentation(
         currentVersion: "0.2.0", completedVersion: nil, releases: onboardingTestReleases
-    ) == .welcomeGuide)
+    ) == nil)
     #expect(OnboardingPreferences.launchPresentation(
         currentVersion: "0.2.0", completedVersion: " ", releases: onboardingTestReleases
-    ) == .welcomeGuide)
-    // First run with no highlights at all is still the full guide.
-    #expect(OnboardingPreferences.launchPresentation(
-        currentVersion: "0.2.0", completedVersion: nil, releases: []
-    ) == .welcomeGuide)
+    ) == nil)
+}
+
+@Test func onboardingFirstRunIsAnUnrecordedVersionOutsideTests() throws {
+    let suite = "dev.tend.tests.onboarding.first.\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let app = ["PATH": "/usr/bin"]
+    #expect(OnboardingPreferences.isFirstRun(defaults: defaults, environment: app))
+    defaults.set(" ", forKey: OnboardingPreferences.completedVersionKey)
+    #expect(OnboardingPreferences.isFirstRun(defaults: defaults, environment: app))
+    OnboardingPreferences.markCompleted(version: "0.2.0", defaults: defaults)
+    #expect(!OnboardingPreferences.isFirstRun(defaults: defaults, environment: app))
+    // Inside a test host nothing is a first run, so nothing gets recorded.
+    defaults.removeObject(forKey: OnboardingPreferences.completedVersionKey)
+    #expect(!OnboardingPreferences.isFirstRun(defaults: defaults))
 }
 
 @Test func onboardingShowsWhatsNewAfterAnUpgradeWithHighlights() {
@@ -2704,7 +2716,7 @@ private let onboardingTestReleases = [
 
     #expect(OnboardingPreferences.launchPresentationOnLaunch(
         defaults: defaults, currentVersion: "0.1.0", environment: environment, releases: onboardingTestReleases
-    ) == .welcomeGuide)
+    ) == nil)
     OnboardingPreferences.markCompleted(version: "0.1.0", defaults: defaults)
     #expect(defaults.string(forKey: OnboardingPreferences.completedVersionKey) == "0.1.0")
     #expect(OnboardingPreferences.launchPresentationOnLaunch(

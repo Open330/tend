@@ -4,8 +4,8 @@ import SwiftUI
 // The launch decision, checklist evaluation, and other pure pieces live in
 // OnboardingLogic.swift; this file is the Welcome window itself.
 
-/// Attached to the workbench root in `TendApp`: opens the Welcome window on
-/// the first launch, or What's New after an upgrade, once the workbench has
+/// Attached to the workbench root in `TendApp`: opens What's New after an
+/// upgrade (a first launch opens nothing; Home leads), once the workbench has
 /// finished its own make-key-and-order-front retries so it lands on top.
 struct OnboardingLaunchPresenter: ViewModifier {
     @Environment(\.openWindow) private var openWindow
@@ -20,8 +20,6 @@ struct OnboardingLaunchPresenter: ViewModifier {
                 return
             }
             switch presentation {
-            case .welcomeGuide:
-                openWindow(id: OnboardingPreferences.windowID)
             case .whatsNew:
                 openWindow(id: OnboardingPreferences.whatsNewWindowID)
             }
@@ -31,8 +29,8 @@ struct OnboardingLaunchPresenter: ViewModifier {
 }
 
 extension View {
-    /// Opens the Welcome guide on first launch, What's New after an upgrade
-    /// (see `OnboardingPreferences`). Never fires inside unit tests.
+    /// Opens What's New after an upgrade (see `OnboardingPreferences`).
+    /// Never fires inside unit tests.
     func presentsOnboardingOnLaunch() -> some View {
         modifier(OnboardingLaunchPresenter())
     }
@@ -88,7 +86,6 @@ struct OnboardingView: View {
     @Environment(\.openWindow) private var openWindow
     @Environment(\.colorScheme) private var colorScheme
     @State private var step: OnboardingStep
-    @State private var dontShowAgain = true
     @State private var detectedTools: [InstalledTool]?
     @State private var isDetectingTools = false
     @State private var supportsAgentStart: Bool?
@@ -175,7 +172,7 @@ struct OnboardingView: View {
         case .flow:
             OnboardingScrollPage { OnboardingFlowPage(model: model, openMainWindow: openMainWindow) }
         case .done:
-            OnboardingDonePage(dontShowAgain: $dontShowAgain)
+            OnboardingDonePage()
                 .padding(TendSpace.xxl)
         }
     }
@@ -212,9 +209,6 @@ struct OnboardingView: View {
     }
 
     private func finish() {
-        if dontShowAgain {
-            OnboardingPreferences.markCompleted()
-        }
         // Only ever close the guide itself. Falling back to `NSApp.keyWindow`
         // could close the workbench, which left the app with no window.
         (hostWindow ?? OnboardingPreferences.existingWindow())?.close()
@@ -1304,7 +1298,6 @@ private struct OnboardingFlowArrow: View {
 // MARK: - Page 7: Done
 
 private struct OnboardingDonePage: View {
-    @Binding var dontShowAgain: Bool
 
     var body: some View {
         VStack(spacing: TendSpace.l) {
@@ -1321,9 +1314,6 @@ private struct OnboardingDonePage: View {
             Label("Show this guide again from Help › Welcome Guide.", systemImage: "questionmark.circle")
                 .font(TendType.detail)
                 .foregroundStyle(.secondary)
-            Toggle("Don't show this guide again", isOn: $dontShowAgain)
-                .toggleStyle(.checkbox)
-                .padding(.top, TendSpace.s)
             Spacer(minLength: 0)
         }
         .frame(maxWidth: 480)
