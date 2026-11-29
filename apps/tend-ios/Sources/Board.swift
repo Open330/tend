@@ -291,13 +291,16 @@ struct BoardUnit: Decodable, Hashable, Sendable, Identifiable {
     /// The questions and results that belong to this unit, in the order
     /// given (the Mac's `TaskResult.decisions`, the web's `taskDecisions`):
     /// one naming a Work belongs to that Work only, on one of its hosts
-    /// (this host for a unit with none), in its workspace when it names
+    /// (its agents' and helpers' when the board names none; this host for
+    /// a unit with none at all), in its workspace when it names
     /// one and otherwise only when one of its agents asked; one naming no
     /// Work belongs to the unit whose agent or helper asked it. Questions
     /// nobody can answer are never in it.
     func ownDecisions(_ decisions: [PendingDecision]) -> [PendingDecision] {
         let sessions = Set((agents + helpers).compactMap { ref in ref.sessionID.map { "\(ref.host)\n\($0)" } })
-        let onHosts = Set(hosts)
+        // Its hosts as the board names them; without them, where its
+        // agents and helpers are (the web's `taskDecisions`).
+        let onHosts = Set((hostAliases.isEmpty ? (agents + helpers).map(\.host) : hostAliases).filter { !$0.isEmpty })
         let work = source?.kind == "work" ? source : nil
         return decisions.filter { decision in
             guard decision.unanswerable == nil else { return false }

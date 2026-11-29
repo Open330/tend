@@ -26,43 +26,57 @@ struct ResultChanges: View {
     let decision: PendingDecision
     var autoLoad = true
     @Environment(AppModel.self) private var model
+
+    var body: some View {
+        if let key = AppModel.evidenceKey(decision), let entry = model.evidenceEntry(decision) {
+            let allowed = model.evidenceAllowed(decision)
+            Group {
+                if allowed {
+                    ResultChangesBox(decision: decision, entry: entry, autoLoad: autoLoad)
+                } else {
+                    InsetBox { ResultChangesBox.sub(String(localized: "This host is registered in observe mode; its changes are read only under control.")) }
+                        .accessibilityIdentifier("resultChangesObserveOnly")
+                }
+            }
+            // Stable while shown: a change of the host's control reads
+            // again or drops what was read. The read itself belongs to the
+            // model, so leaving the screen never cancels it.
+            .task(id: "\(key)\n\(allowed)") {
+                if autoLoad { model.loadEvidence(decision) }
+            }
+        }
+    }
+}
+
+/// One result's changes, observing only its own entry.
+private struct ResultChangesBox: View {
+    let decision: PendingDecision
+    let entry: EvidenceEntry
+    let autoLoad: Bool
+    @Environment(AppModel.self) private var model
     @State private var open = false
 
     var body: some View {
-        if let key = AppModel.evidenceKey(decision) {
-            if !model.evidenceAllowed(decision) {
-                InsetBox { sub(String(localized: "This host is registered in observe mode; its changes are read only under control.")) }
-                    .accessibilityIdentifier("resultChangesObserveOnly")
-            } else if !autoLoad, model.evidence[key] == nil {
-                Button {
-                    open = true
-                    Task { await model.loadEvidence(decision) }
-                } label: {
-                    Label(String(localized: "View changes"), systemImage: "plusminus")
-                }
-                .buttonStyle(.bordered)
-                .font(TendType.meta.weight(.medium))
-                .accessibilityIdentifier("viewChanges")
-            } else {
-                let state = model.evidence[key]
-                Group {
-                    if autoLoad {
-                        InsetBox { content(state) }
-                            // Again when the read was dropped (its screen left).
-                            .task(id: "\(key)\n\(state == nil)") { await model.loadEvidence(decision) }
-                    } else {
-                        InsetBox { content(state) }
-                    }
-                }
+        if !autoLoad, entry.phase == nil {
+            Button {
+                open = true
+                model.loadEvidence(decision)
+            } label: {
+                Label(String(localized: "View changes"), systemImage: "plusminus")
+            }
+            .buttonStyle(.bordered)
+            .font(TendType.meta.weight(.medium))
+            .accessibilityIdentifier("viewChanges")
+        } else {
+            InsetBox { content(entry.phase) }
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("resultChanges")
-            }
         }
     }
 
     private var retry: some View {
         Button(String(localized: "Retry")) {
-            Task { await model.loadEvidence(decision, retry: true) }
+            model.loadEvidence(decision, retry: true)
         }
         .buttonStyle(.bordered)
         .font(TendType.meta.weight(.medium))
@@ -70,7 +84,7 @@ struct ResultChanges: View {
     }
 
     @ViewBuilder
-    private func content(_ state: AppModel.EvidenceRead?) -> some View {
+    private func content(_ state: EvidenceEntry.Phase?) -> some View {
         switch state {
         case nil, .loading?:
             HStack(spacing: 8) {
@@ -154,7 +168,9 @@ struct ResultChanges: View {
         }
     }
 
-    private func sub(_ text: String) -> some View {
+    private func sub(_ text: String) -> some View { Self.sub(text) }
+
+    static func sub(_ text: String) -> some View {
         Text(verbatim: text)
             .font(TendType.meta)
             .foregroundStyle(TendInk.secondary)
