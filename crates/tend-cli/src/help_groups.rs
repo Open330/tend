@@ -66,30 +66,43 @@ pub(crate) const ADVANCED: &[(&str, &[&str])] = &[("Labs", &["stats", "timeline"
 /// by `--all`. The Mac app and editors call them; people rarely type them.
 pub(crate) const ADVANCED_WORK: &[&str] = &["compose", "preset", "pipeline", "route"];
 
-/// Strips `--all` from a help request (`-h`, `--help`, or `help …`) and
-/// says whether it was there. Any other `--all` (`tend swap --all`) is
-/// left for its command.
-pub(crate) fn take_help_all(mut argv: Vec<OsString>) -> (Vec<OsString>, bool) {
-    let asks_help = argv
+/// Strips `--all` from a pure help request and says whether it was there.
+/// A pure request is `--all` plus only help words (`-h`, `--help`, `help`)
+/// and at most `work`: `tend --help --all`, `tend help --all`,
+/// `tend work --help --all`, `tend help work --all`, `tend work help --all`.
+/// Anything else is left exactly as typed, so an `--all` meant for a
+/// command (`tend swap --all -h`) or forwarded to a child process
+/// (`tend proc run -- echo --all --help`) is never touched.
+pub(crate) fn take_help_all(argv: Vec<OsString>) -> (Vec<OsString>, bool) {
+    let rest = argv.get(1..).unwrap_or_default();
+    let count = |word: &str| rest.iter().filter(|arg| *arg == word).count();
+    let help = rest
         .iter()
-        .skip(1)
-        .any(|arg| arg == "-h" || arg == "--help")
-        || argv.get(1).is_some_and(|arg| arg == "help");
-    let Some(at) = argv.iter().skip(1).position(|arg| arg == "--all") else {
-        return (argv, false);
-    };
-    if !asks_help {
+        .any(|arg| arg == "-h" || arg == "--help" || arg == "help");
+    let pure = rest.iter().all(|arg| {
+        ["--all", "-h", "--help", "help", "work"]
+            .iter()
+            .any(|word| arg == word)
+    });
+    if count("--all") != 1 || !help || !pure || count("work") > 1 {
         return (argv, false);
     }
-    argv.remove(at + 1);
-    (argv, true)
+    (
+        argv.into_iter().filter(|arg| arg != "--all").collect(),
+        true,
+    )
 }
 
 /// With `all`, un-hides [`ADVANCED`] and `work`'s [`ADVANCED_WORK`] so clap
-/// lists them; without it the command is unchanged.
+/// lists them; without it, `tend work --help` ends with how to see them.
 pub(crate) fn with_advanced(mut command: Command, all: bool) -> Command {
     if !all {
-        return command;
+        return command.mut_subcommand("work", |work| {
+            work.after_help(
+                "More: `tend work --help --all` also lists Work authoring \
+                 (pipeline, route, preset, compose).",
+            )
+        });
     }
     for name in ADVANCED.iter().flat_map(|(_, names)| names.iter()) {
         command = command.mut_subcommand(*name, |sub| sub.hide(false));
@@ -281,10 +294,43 @@ mod tests {
             take_help_all(argv(&["tend", "help", "--all"])),
             (argv(&["tend", "help"]), true)
         );
-        let swap = argv(&["tend", "swap", "--all", "--to", "same"]);
-        assert_eq!(take_help_all(swap.clone()), (swap, false));
-        let help = argv(&["tend", "--help"]);
-        assert_eq!(take_help_all(help.clone()), (help, false));
+        assert_eq!(
+            take_help_all(argv(&["tend", "help", "work", "--all"])),
+            (argv(&["tend", "help", "work"]), true)
+        );
+        assert_eq!(
+            take_help_all(argv(&["tend", "work", "help", "--all"])),
+            (argv(&["tend", "work", "help"]), true)
+        );
+        // Left exactly as typed: a command's own --all, forwarded child
+        // arguments (with or without `--`), and plain help.
+        for kept in [
+            &["tend", "swap", "--all", "--to", "same"][..],
+            &["tend", "swap", "--all", "-h"],
+            &[
+                "tend",
+                "proc",
+                "run",
+                "--detach",
+                "--",
+                "/bin/echo",
+                "--all",
+                "--help",
+            ],
+            &[
+                "tend",
+                "proc",
+                "run",
+                "--detach",
+                "/bin/echo",
+                "--all",
+                "-h",
+            ],
+            &["tend", "--help"],
+            &["tend", "--all"],
+        ] {
+            assert_eq!(take_help_all(argv(kept)), (argv(kept), false), "{kept:?}");
+        }
     }
 
     /// Hidden from help, still typed and scripted the same way.
