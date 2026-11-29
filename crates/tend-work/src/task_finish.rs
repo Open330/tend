@@ -45,8 +45,11 @@ pub struct PrPreview {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    /// Where the push goes.
+    /// Where the push goes, credentials removed.
     pub remote_url: Option<String>,
+    /// The push URL as configured: what is pushed to (never shown).
+    #[serde(skip)]
+    push_url: Option<String>,
     /// `[HOST/]OWNER/REPO`, as `gh --repo` takes it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
@@ -79,6 +82,17 @@ pub struct PrCreated {
 pub struct OwnedPane {
     pub pane: String,
     pub agent: String,
+    /// The server and process behind `pane`, so a reused `%N` is not it.
+    #[serde(skip)]
+    incarnation: String,
+}
+
+impl OwnedPane {
+    /// `<server socket>:<pane id>`, as [`crate::tmux_work::panes_on_every_server`] names it.
+    fn server_key(&self) -> String {
+        let socket = self.incarnation.split('\t').next().unwrap_or_default();
+        format!("{socket}:{}", self.pane)
+    }
 }
 
 /// The task's worktree and whether Clean up removes it.
@@ -98,6 +112,11 @@ pub struct CleanupWorktree {
 pub struct CleanupPreview {
     pub workspace_id: String,
     pub work_id: String,
+    /// Why Clean up is not offered: the task's newest result is not an
+    /// accepted one that closed it (reopened, or a newer result). Then it
+    /// closes and removes nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     /// Agent panes tend launched for the task: closed.
     pub close: Vec<OwnedPane>,
     /// Other panes in the task's window (opened by a person): kept.
@@ -156,6 +175,7 @@ async fn pr_preview_with(
         base: None,
         remote: None,
         remote_url: None,
+        push_url: None,
         repo: None,
         head_commit: None,
         commits: 0,
@@ -178,7 +198,8 @@ async fn pr_preview_with(
         preview.branch.as_deref().unwrap_or(""),
         preview.base.as_deref().unwrap_or(""),
         preview.remote.as_deref().unwrap_or(""),
-        preview.remote_url.as_deref().unwrap_or(""),
+        preview.push_url.as_deref().unwrap_or(""),
+        preview.repo.as_deref().unwrap_or(""),
         preview.head_commit.as_deref().unwrap_or(""),
         preview.existing_url.as_deref().unwrap_or(""),
     ]);
@@ -252,11 +273,29 @@ fn inspect_pr(
     // goes (a separate `pushurl` when there is one).
     let url = git_line(&path, &["remote", "get-url", &remote])
         .ok_or_else(|| format!("Could not read the URL of remote {remote}."))?;
-    preview.remote_url = Some(
-        git_line(&path, &["remote", "get-url", "--push", &remote]).unwrap_or_else(|| url.clone()),
-    );
-    let repo = repo_slug(&url)
-        .ok_or_else(|| format!("Create PR needs a GitHub remote; {remote} is {url}."))?;
+    // Git pushes to every `pushurl` a remote has: Create PR names one
+    // destination, so it needs exactly one.
+    let pushes: Vec<String> = git_line(&path, &["remote", "get-url", "--push", "--all", &remote])
+        .unwrap_or_else(|| url.clone())
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let [push] = pushes.as_slice() else {
+        return Err(format!(
+            "Remote {remote} pushes to {} URLs; Create PR pushes to one. Set a single push URL for it.",
+            pushes.len()
+        ));
+    };
+    preview.remote_url = Some(redact(push));
+    preview.push_url = Some(push.clone());
+    let repo = repo_slug(&url).ok_or_else(|| {
+        format!(
+            "Create PR needs a GitHub remote; {remote} is {}.",
+            redact(&url)
+        )
+    })?;
     preview.repo = Some(repo.clone());
     if preview.commits == 0 {
         return Err(format!(
@@ -314,22 +353,31 @@ async fn pr_create_with(
             link_warning: None,
         });
     }
-    let (Some(path), Some(branch), Some(base), Some(remote), Some(repo)) = (
+    let (Some(path), Some(branch), Some(base), Some(push_url), Some(repo), Some(head)) = (
         preview.path.as_deref(),
         preview.branch.as_deref(),
         preview.base.as_deref(),
-        preview.remote.as_deref(),
+        preview.push_url.as_deref(),
         preview.repo.as_deref(),
+        preview.head_commit.as_deref(),
     ) else {
         bail!("Create PR is not available");
     };
-    let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
-    git::git_env(
+    // The previewed commit to the previewed URL: neither a branch tip that
+    // moved since nor a remote edited since is pushed. Never forced.
+    let refspec = format!("{head}:refs/heads/{branch}");
+    if let Err(error) = git::git_env(
         path,
-        &["push", "--set-upstream", remote, refspec.as_str()],
+        &["push", push_url, refspec.as_str()],
         &[("GIT_TERMINAL_PROMPT", "0".as_ref())],
-    )
-    .with_context(|| format!("push {branch} to {remote}"))?;
+    ) {
+        bail!(
+            "push {} to {}: {}",
+            short(head),
+            redact(push_url),
+            scrub(&format!("{error:#}"), push_url)
+        );
+    }
     let record = record(client, identity).await?;
     let body = pr_body(&record, identity);
     let output = run(
@@ -401,19 +449,66 @@ async fn link_pr(
 ///
 /// # Errors
 /// The task record or the tmux layout cannot be read.
+#[allow(clippy::too_many_lines)] // the fence, the panes and the worktree: one plan, one token
 pub async fn cleanup_preview(client: &Client, identity: &WorkIdentity) -> Result<CleanupPreview> {
-    let record = record(client, identity).await?;
+    let show = client
+        .work_record_show_newest(identity, Some(1))
+        .await
+        .with_context(|| format!("read task {}", identity.key()))?;
+    let record = show
+        .record
+        .clone()
+        .with_context(|| format!("no task record for {}", identity.key()))?;
+    let accepted = show.reviews.last().filter(|item| {
+        item.disposition
+            .as_ref()
+            .is_some_and(|d| d.kind == tend::review::DispositionKind::Accepted)
+            && item
+                .work_close
+                .as_ref()
+                .is_some_and(|close| close.state == tend::review::WorkCloseState::Done)
+    });
+    let blocked = match accepted {
+        None => Some("Clean up is for a task whose newest result you accepted; this one has none, or a newer result."),
+        Some(_) if record.metadata.stage != tend::work::WorkStage::Done => {
+            Some("This task was reopened since its result was accepted, so Clean up leaves it alone.")
+        }
+        Some(_) => None,
+    };
+    let fence = [
+        accepted.map(|item| item.id.clone()).unwrap_or_default(),
+        show.run
+            .as_ref()
+            .map(|run| run.generation.to_string())
+            .unwrap_or_default(),
+        client.socket().display().to_string(),
+    ];
+    if let Some(reason) = blocked {
+        return Ok(CleanupPreview {
+            workspace_id: identity.workspace_id.clone(),
+            work_id: identity.work_id.clone(),
+            reason: Some(reason.to_owned()),
+            close: Vec::new(),
+            keep_panes: Vec::new(),
+            worktree: None,
+            nothing: true,
+            token: token(&[&fence.join("|"), "blocked"]),
+        });
+    }
     let checkout = record.plan.as_ref().and_then(|plan| plan.checkout.clone());
     let live = crate::tmux_work::find_work_in(&identity.work_id, Some(&identity.workspace_id))?;
-    let panes = crate::tmux_work::all_pane_paths()?;
+    let window_panes = crate::tmux_work::all_pane_paths()?;
     let close: Vec<OwnedPane> = live
         .as_ref()
         .map(|work| {
             work.agents
                 .iter()
-                .map(|agent| OwnedPane {
-                    pane: agent.pane.clone(),
-                    agent: agent.agent.clone(),
+                .filter_map(|agent| {
+                    Some(OwnedPane {
+                        pane: agent.pane.clone(),
+                        agent: agent.agent.clone(),
+                        incarnation: crate::tmux_work::pane_incarnation(&agent.pane).ok()?,
+                    })
                 })
                 .collect()
         })
@@ -421,7 +516,7 @@ pub async fn cleanup_preview(client: &Client, identity: &WorkIdentity) -> Result
     let keep_panes: Vec<String> = live
         .as_ref()
         .map(|work| {
-            panes
+            window_panes
                 .iter()
                 .filter(|(pane, window, _)| {
                     *window == work.window && !close.iter().any(|owned| owned.pane == *pane)
@@ -430,24 +525,30 @@ pub async fn cleanup_preview(client: &Client, identity: &WorkIdentity) -> Result
                 .collect()
         })
         .unwrap_or_default();
-    let worktree = checkout
+    let everywhere = crate::tmux_work::panes_on_every_server();
+    let (worktree, receipt) = checkout
         .as_ref()
         .filter(|checkout| checkout.mode == CheckoutMode::Worktree)
-        .map(|checkout| inspect_worktree(checkout, identity, &close, &panes));
+        .map(|checkout| inspect_worktree(checkout, identity, &close, &everywhere))
+        .map_or((None, String::new()), |(tree, receipt)| {
+            (Some(tree), receipt)
+        });
     let nothing = close.is_empty() && worktree.as_ref().is_none_or(|tree| !tree.remove);
     let token = token(&[
+        &fence.join("|"),
         &close
             .iter()
-            .map(|pane| pane.pane.as_str())
+            .map(|pane| format!("{}={}", pane.pane, pane.incarnation))
             .collect::<Vec<_>>()
             .join(","),
         &worktree.as_ref().map_or_else(String::new, |tree| {
-            format!("{}:{}", tree.path.display(), tree.remove)
+            format!("{}:{}:{receipt}", tree.path.display(), tree.remove)
         }),
     ]);
     Ok(CleanupPreview {
         workspace_id: identity.workspace_id.clone(),
         work_id: identity.work_id.clone(),
+        reason: None,
         close,
         keep_panes,
         worktree,
@@ -456,12 +557,13 @@ pub async fn cleanup_preview(client: &Client, identity: &WorkIdentity) -> Result
     })
 }
 
+/// The worktree and the id of the receipt that marks it ("" without one).
 fn inspect_worktree(
     checkout: &WorkCheckout,
     identity: &WorkIdentity,
     close: &[OwnedPane],
-    panes: &[(String, String, PathBuf)],
-) -> CleanupWorktree {
+    panes: &[(String, PathBuf)],
+) -> (CleanupWorktree, String) {
     let keep = |path: PathBuf, reason: &str| CleanupWorktree {
         path,
         branch: checkout.branch.clone(),
@@ -470,29 +572,38 @@ fn inspect_worktree(
     };
     let path = PathBuf::from(&checkout.path);
     let Some(root) = git::toplevel(&path) else {
-        return keep(
-            path,
-            "This folder no longer exists or is not a Git checkout.",
+        return (
+            keep(
+                path,
+                "This folder no longer exists or is not a Git checkout.",
+            ),
+            String::new(),
         );
     };
-    let owned = git::owned_worktree(&root, &identity.workspace_id, &identity.work_id).is_some();
-    if let Some(reason) = worktree_blocker(&root, owned, close, panes) {
-        return keep(root, &reason);
+    let receipt = git::owned_worktree(&root, &identity.workspace_id, &identity.work_id)
+        .map(|receipt| receipt.id)
+        .unwrap_or_default();
+    let closing: Vec<String> = close.iter().map(OwnedPane::server_key).collect();
+    if let Some(reason) = worktree_blocker(&root, !receipt.is_empty(), &closing, panes) {
+        return (keep(root, &reason), receipt);
     }
-    CleanupWorktree {
-        path: root,
-        branch: checkout.branch.clone(),
-        remove: true,
-        reason: None,
-    }
+    (
+        CleanupWorktree {
+            path: root,
+            branch: checkout.branch.clone(),
+            remove: true,
+            reason: None,
+        },
+        receipt,
+    )
 }
 
 /// Why the worktree at `root` must stay, if it must.
 fn worktree_blocker(
     root: &Path,
     owned: bool,
-    closing: &[OwnedPane],
-    panes: &[(String, String, PathBuf)],
+    closing: &[String],
+    panes: &[(String, PathBuf)],
 ) -> Option<String> {
     if !owned {
         return Some(
@@ -509,11 +620,12 @@ fn worktree_blocker(
         }
         Some(_) => {}
     }
-    let inside = panes.iter().find(|(pane, _, cwd)| {
-        !closing.iter().any(|owned| owned.pane == *pane)
+    let inside = panes.iter().find(|(pane, cwd)| {
+        !closing.contains(pane)
             && tend::paths::canonicalize(cwd).is_ok_and(|cwd| cwd.starts_with(root))
     });
-    inside.map(|(pane, _, _)| {
+    inside.map(|(pane, _)| {
+        let pane = pane.rsplit(':').next().unwrap_or(pane);
         format!("Pane {pane}, which tend did not start, is open in this folder, so it stays.")
     })
 }
@@ -528,14 +640,25 @@ pub async fn cleanup(client: &Client, identity: &WorkIdentity, token: &str) -> R
     if preview.token != token {
         bail!("The task changed since you looked; check again.");
     }
+    if let Some(reason) = preview.reason {
+        bail!("{reason}");
+    }
     let mut done = CleanupDone::default();
     for owned in &preview.close {
-        // Ownership is checked again right before the pane closes.
-        match crate::tmux_work::owned_agent_pane(
-            &owned.pane,
-            &identity.workspace_id,
-            &identity.work_id,
-        ) {
+        // Ownership and incarnation are checked again right before the pane
+        // closes: the same server, the same process, still this task's.
+        let same = crate::tmux_work::pane_incarnation(&owned.pane)
+            .is_ok_and(|now| now == owned.incarnation);
+        let mine = if same {
+            crate::tmux_work::owned_agent_pane(
+                &owned.pane,
+                &identity.workspace_id,
+                &identity.work_id,
+            )
+        } else {
+            Ok(false)
+        };
+        match mine {
             Ok(true) => match crate::tmux_work::kill_pane(&owned.pane) {
                 Ok(()) => done.closed.push(owned.pane.clone()),
                 Err(error) => done
@@ -552,7 +675,7 @@ pub async fn cleanup(client: &Client, identity: &WorkIdentity, token: &str) -> R
     }
     if let Some(tree) = preview.worktree.filter(|tree| tree.remove) {
         // Dirtiness, the receipt and the panes in it, checked again now.
-        let panes = crate::tmux_work::all_pane_paths()?;
+        let panes = crate::tmux_work::panes_on_every_server();
         let owned =
             git::owned_worktree(&tree.path, &identity.workspace_id, &identity.work_id).is_some();
         match worktree_blocker(&tree.path, owned, &[], &panes) {
@@ -672,6 +795,43 @@ fn repo_slug(url: &str) -> Option<String> {
     } else {
         format!("{host}/{owner}/{repo}")
     })
+}
+
+/// A URL without the credentials it may carry (`https://user:token@host`).
+fn redact(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let Some((userinfo, host)) = authority.rsplit_once('@') else {
+        return url.to_owned();
+    };
+    // `ssh://git@host` names a user, not a secret.
+    let kept = if scheme == "ssh" && !userinfo.contains(':') {
+        authority
+    } else {
+        host
+    };
+    if rest.contains('/') {
+        format!("{scheme}://{kept}/{path}")
+    } else {
+        format!("{scheme}://{kept}")
+    }
+}
+
+/// `text` with `url`, and any other credentialed URL in it, redacted.
+fn scrub(text: &str, url: &str) -> String {
+    text.replace(url, &redact(url))
+        .split(' ')
+        .map(|word| {
+            if word.contains("://") && word.contains('@') {
+                redact(word)
+            } else {
+                word.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn looks_like_commit(text: &str) -> bool {
@@ -817,6 +977,7 @@ mod tests {
             base: None,
             remote: None,
             remote_url: None,
+            push_url: None,
             repo: None,
             head_commit: None,
             commits: 0,
@@ -949,11 +1110,8 @@ mod tests {
             ],
         );
         let tree = tend::paths::canonicalize(&tree).unwrap();
-        let agent = OwnedPane {
-            pane: "%1".into(),
-            agent: "claude".into(),
-        };
-        let panes = vec![("%1".to_owned(), "@1".to_owned(), tree.clone())];
+        let agent = "/tmp/tmux-1/default:%1".to_owned();
+        let panes = vec![(agent.clone(), tree.clone())];
         // Clean, tend's, only its own agent in it: removed.
         assert_eq!(
             worktree_blocker(&tree, true, std::slice::from_ref(&agent), &panes),
@@ -966,7 +1124,8 @@ mod tests {
                 .contains("no receipt")
         );
         // A pane a person opened in it.
-        let theirs = vec![("%9".to_owned(), "@1".to_owned(), tree.join("."))];
+        // On another server, the same id or not.
+        let theirs = vec![("/tmp/tmux-1/other:%9".to_owned(), tree.join("."))];
         assert!(
             worktree_blocker(&tree, true, std::slice::from_ref(&agent), &theirs)
                 .unwrap()
@@ -1124,6 +1283,14 @@ mod tests {
             .await
             .is_err());
         assert!(!made.exists(), "a stale token runs nothing");
+        // The branch moves after the preview: its token no longer holds.
+        commit("one more");
+        assert!(pr_create_with(&client, &identity, &preview.token, &tools)
+            .await
+            .is_err());
+        assert!(!made.exists());
+        let preview = pr_preview_with(&client, &identity, &tools).await.unwrap();
+        assert_eq!(preview.commits, 2);
 
         let created = pr_create_with(&client, &identity, &preview.token, &tools)
             .await
@@ -1163,6 +1330,128 @@ mod tests {
                 .count(),
             1
         );
+        // Two push URLs: no single destination to name.
+        run(
+            &repo,
+            &[
+                "remote",
+                "set-url",
+                "--add",
+                "--push",
+                "origin",
+                "/elsewhere.git",
+            ],
+        );
+        let two = pr_preview_with(&client, &identity, &tools).await.unwrap();
+        assert!(!two.enabled);
+        assert!(two.reason.unwrap().contains("pushes to 2 URLs"));
+        let _ = shutdown.send(());
+        handle.await.unwrap();
+    }
+
+    #[test]
+    fn credentials_never_leave_a_url() {
+        assert_eq!(
+            redact("https://me:ghp_secret@github.com/me/app.git"),
+            "https://github.com/me/app.git"
+        );
+        assert_eq!(
+            redact("https://ghp_secret@github.com/me/app"),
+            "https://github.com/me/app"
+        );
+        assert_eq!(
+            redact("ssh://git@github.com/me/app.git"),
+            "ssh://git@github.com/me/app.git"
+        );
+        assert_eq!(
+            redact("git@github.com:me/app.git"),
+            "git@github.com:me/app.git"
+        );
+        let error = scrub(
+            "fatal: https://me:tok@ghe.example/x.git denied",
+            "https://me:tok@ghe.example/x.git",
+        );
+        assert!(!error.contains("tok"), "{error}");
+    }
+
+    /// Clean up is offered only while the task's newest result is the one
+    /// accepted and the task is still done: never after a reopen or a newer
+    /// result, whatever an older preview said.
+    #[tokio::test]
+    async fn clean_up_needs_the_current_accepted_result() {
+        use tend::review::{ActorKind, DispositionKind, NewReview, ReviewActor, ReviewTarget};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("tend.sock");
+        let works = std::sync::Arc::new(tokio::sync::Mutex::new(
+            tend::dashboard::work_store::WorkStore::memory(),
+        ));
+        let server = tend::ipc::Server::new(socket.clone(), tend::Store::shared())
+            .with_work_store(works.clone());
+        let (shutdown, rx) = tokio::sync::broadcast::channel(1);
+        let handle = tokio::spawn(async move { server.run(rx).await.unwrap() });
+        for _ in 0..100 {
+            if socket.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let client = Client::new(socket);
+        let identity = WorkIdentity::new("app", "TASK-8");
+        let edit = |stage| tend::work::WorkEdit {
+            title: Some("Fix the login".into()),
+            stage: Some(stage),
+            ..tend::work::WorkEdit::default()
+        };
+        client
+            .work_edit(&identity, &edit(tend::work::WorkStage::Review))
+            .await
+            .unwrap();
+        let result = NewReview {
+            target: ReviewTarget::Work {
+                workspace: "app".into(),
+                work: "TASK-8".into(),
+                alias: None,
+                pipeline_generation: None,
+            },
+            summary: "fixed".into(),
+            anchor: None,
+            idempotency_key: None,
+            requested_by: ReviewActor {
+                kind: ActorKind::Agent,
+                label: None,
+            },
+            decision: None,
+        };
+        let item = client.review_create(&result).await.unwrap();
+        let blocked = cleanup_preview(&client, &identity).await.unwrap();
+        assert!(
+            blocked.reason.is_some() && blocked.nothing,
+            "nothing accepted yet"
+        );
+        let person = ReviewActor {
+            kind: ActorKind::User,
+            label: None,
+        };
+        client
+            .review_dispose(&item.id, DispositionKind::Accepted, &person, None)
+            .await
+            .unwrap();
+        // Reopened after the Accept: refused, and the old token with it.
+        client
+            .work_edit(&identity, &edit(tend::work::WorkStage::InProgress))
+            .await
+            .unwrap();
+        let reopened = cleanup_preview(&client, &identity).await.unwrap();
+        assert!(reopened.reason.unwrap().contains("reopened"));
+        assert!(cleanup(&client, &identity, &reopened.token).await.is_err());
+        // A newer result than the accepted one: refused too.
+        client
+            .work_edit(&identity, &edit(tend::work::WorkStage::Done))
+            .await
+            .unwrap();
+        client.review_create(&result).await.unwrap();
+        let newer = cleanup_preview(&client, &identity).await.unwrap();
+        assert!(newer.reason.unwrap().contains("newest result"));
         let _ = shutdown.send(());
         handle.await.unwrap();
     }

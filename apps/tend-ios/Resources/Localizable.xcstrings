@@ -1035,6 +1035,16 @@
         }
       }
     },
+    "Create PR or Clean up…": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PR 만들기 또는 정리…"
+          }
+        }
+      }
+    },
     "Create PR…": {
       "localizations": {
         "ko": {
@@ -2141,12 +2151,12 @@
         }
       }
     },
-    "Pushes %@ to %@ (%@) and opens a pull request into %@: %lld commits.": {
+    "Pushes %@ to %@ (%@) and opens a pull request on %@ into %@: %lld commits.": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$@ 브랜치를 %2$@(%3$@)에 푸시하고 %4$@ 브랜치로 풀 리퀘스트를 엽니다. 커밋 %5$lld개."
+            "value": "%1$@ 브랜치를 %2$@(%3$@)에 푸시하고 %4$@에서 %5$@ 브랜치로 풀 리퀘스트를 엽니다. 커밋 %6$lld개."
           }
         }
       }

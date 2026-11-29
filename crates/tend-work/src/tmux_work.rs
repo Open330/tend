@@ -1887,6 +1887,69 @@ pub fn owned_agent_pane(pane: &str, workspace: &str, work: &str) -> Result<bool>
         && fields[4].eq_ignore_ascii_case(work))
 }
 
+/// Which pane this is, beyond its id: the server it lives on and its
+/// process. A pane closed and another opened can reuse `%N`; not both.
+pub fn pane_incarnation(pane: &str) -> Result<String> {
+    validate_pane_id(pane)?;
+    Ok(tmux_output(&[
+        "display-message",
+        "-p",
+        "-t",
+        pane,
+        "#{socket_path}\t#{pane_pid}",
+    ])?
+    .trim()
+    .to_owned())
+}
+
+/// Every pane on every tmux server this user runs (each socket in the
+/// tmux socket directory, and the ambient one), with its current
+/// directory: a folder is free only if no server has a pane in it.
+pub fn panes_on_every_server() -> Vec<(String, PathBuf)> {
+    let mut sockets: Vec<PathBuf> = Vec::new();
+    let tmpdir =
+        std::env::var_os("TMUX_TMPDIR").map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        let uid = nix::unistd::getuid().as_raw();
+        if let Ok(entries) = std::fs::read_dir(tmpdir.join(format!("tmux-{uid}"))) {
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|kind| kind.is_socket()) {
+                    sockets.push(entry.path());
+                }
+            }
+        }
+    }
+    let mut panes = Vec::new();
+    let format = "#{socket_path}:#{pane_id}\t#{pane_current_path}";
+    let mut read = |output: String| {
+        for line in output.lines() {
+            if let Some((pane, path)) = line.split_once('\t') {
+                panes.push((pane.to_owned(), PathBuf::from(path)));
+            }
+        }
+    };
+    if let Ok(output) = tmux_output_allow_no_server(&["list-panes", "-a", "-F", format]) {
+        read(output);
+    }
+    for socket in sockets {
+        let output = std::process::Command::new("tmux")
+            .arg("-S")
+            .arg(&socket)
+            .args(["list-panes", "-a", "-F", format])
+            .env_remove("TMUX")
+            .stdin(std::process::Stdio::null())
+            .output();
+        if let Some(output) = output.ok().filter(|output| output.status.success()) {
+            read(String::from_utf8_lossy(&output.stdout).into_owned());
+        }
+    }
+    panes.sort();
+    panes.dedup();
+    panes
+}
+
 /// Every pane on the server with its window and current directory.
 pub fn all_pane_paths() -> Result<Vec<(String, String, PathBuf)>> {
     Ok(tmux_output_allow_no_server(&[

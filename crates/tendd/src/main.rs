@@ -626,6 +626,7 @@ async fn run() -> Result<()> {
             session_activity_path: dashboard_session_activity_path,
             work_store_path: paths::default_dashboard_work_file(),
             work_store: Some(work_store.clone()),
+            socket_path: Some(socket.clone()),
             reviews: Some(reviews.clone()),
             decision_audit_path: paths::data_dir()
                 .map(|dir| dir.join("tend").join("dashboard-decisions.jsonl")),

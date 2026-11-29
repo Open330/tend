@@ -194,6 +194,15 @@ struct PastDecision: Identifiable, Hashable, Sendable {
         }
     }
 
+    /// The task an accepted result closed, on the dashboard's own host:
+    /// the card offers Create PR and Clean up (C2-C).
+    var finishedTask: FinishedTask? {
+        guard hostIsLocal, case .review(let review) = item, review.disposition?.kind == "accepted",
+              review.workClose?.isDone == true, review.target.kind == "work",
+              let workspace = review.target.workspace, let work = review.target.work else { return nil }
+        return FinishedTask(workspace: workspace, work: work, title: review.summary)
+    }
+
     /// The Mac app's words: Accepted, Returned, Withdrawn, Answered, Declined.
     var outcome: String {
         switch item {

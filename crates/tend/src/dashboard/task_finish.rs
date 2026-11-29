@@ -82,7 +82,15 @@ async fn handle(
     let token = if body.dry_run { None } else { body.token };
     let result = match &state.task_finish {
         Some(run) => run(action, identity.clone(), token).await,
-        None => crate::task_control::finish(action, &identity, token.as_deref()).await,
+        None => {
+            crate::task_control::finish(
+                action,
+                &identity,
+                token.as_deref(),
+                state.tend_socket.as_deref(),
+            )
+            .await
+        }
     };
     // A preview changes nothing and is not worth a ledger line; a push, a
     // PR and closed panes are.

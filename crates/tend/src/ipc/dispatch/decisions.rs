@@ -215,8 +215,8 @@ pub(super) async fn handle(
 }
 
 /// `review_dispose`. A person accepting a Work's newest result closes the
-/// Work with it (`work_accept_done_v1`); a request from an agent's pane
-/// never does, whatever actor it declares.
+/// Work with it (`work_accept_done_v1`). A request from an agent's pane that
+/// declares the person is refused.
 async fn review_dispose(
     ctx: &ServerCtx,
     conn: &mut Conn,
@@ -225,9 +225,16 @@ async fn review_dispose(
     by: crate::review::ReviewActor,
     note: Option<String>,
 ) -> Response {
+    // An agent's pane cannot decide as the person: refused before anything
+    // is stored, so its claim can neither close the task nor stand in for
+    // the person's own Accept later.
+    if by.kind == crate::review::ActorKind::User && caller_is_agent(ctx, conn).await {
+        return Response::err(
+            "invalid review request: an agent cannot record the person's decision",
+        );
+    }
     let may_close = disposition == crate::review::DispositionKind::Accepted
-        && by.kind == crate::review::ActorKind::User
-        && !caller_is_agent(ctx, conn).await;
+        && by.kind == crate::review::ActorKind::User;
     match ctx
         .reviews
         .dispose_closing(id, disposition, by, note, false, may_close)

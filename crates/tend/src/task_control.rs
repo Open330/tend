@@ -272,13 +272,14 @@ pub async fn finish(
     action: FinishAction,
     identity: &WorkIdentity,
     token: Option<&str>,
+    socket: Option<&std::path::Path>,
 ) -> Result<serde_json::Value, String> {
     let args = action.arguments(identity, token)?;
     let output = work_control::execute_work_command(
         &work_control::resolve_tend_binary(),
         &args,
         None,
-        None,
+        socket,
         FINISH_LIMITS,
     )
     .await

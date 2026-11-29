@@ -62,10 +62,11 @@ pub(super) async fn run_pr(args: Args, client: &Client) -> Result<()> {
                 (None, None) => {
                     let _ = writeln!(
                         out,
-                        "Pushes {} to {} ({}) and opens a PR into {}: {} commit(s).",
+                        "Pushes {} to {} ({}) and opens a PR on {} into {}: {} commit(s).",
                         preview.branch.as_deref().unwrap_or("?"),
                         preview.remote.as_deref().unwrap_or("?"),
                         preview.remote_url.as_deref().unwrap_or("?"),
+                        preview.repo.as_deref().unwrap_or("?"),
                         preview.base.as_deref().unwrap_or("?"),
                         preview.commits
                     );
@@ -107,6 +108,10 @@ pub(super) async fn run_cleanup(args: Args, client: &Client) -> Result<()> {
         let preview = task_finish::cleanup_preview(client, &identity).await?;
         return print(&preview, args.json, |preview| {
             let mut out = String::new();
+            if let Some(reason) = &preview.reason {
+                let _ = writeln!(out, "Clean up is not available: {reason}");
+                return out;
+            }
             for pane in &preview.close {
                 let _ = writeln!(
                     out,

@@ -768,7 +768,40 @@ impl ReviewStore {
         reason: Option<String>,
     ) -> Result<ReviewItem, ReviewError> {
         self.with(move |connection| {
-            finish_work_close(connection, &id, state, reason, OffsetDateTime::now_utc())
+            finish_work_close(
+                connection,
+                &id,
+                state,
+                reason,
+                false,
+                OffsetDateTime::now_utc(),
+            )
+        })
+        .await
+    }
+
+    /// [`Self::finish_work_close`] recording `done` only while the item is
+    /// still its Work's newest result, checked in the same transaction (the
+    /// current-result fence). A result filed since records `left_open`
+    /// instead. Returns the item and whether the fence held.
+    pub async fn finish_work_done_fenced(
+        &self,
+        id: String,
+    ) -> Result<(ReviewItem, bool), ReviewError> {
+        self.with(move |connection| {
+            let item = finish_work_close(
+                connection,
+                &id,
+                WorkCloseState::Done,
+                None,
+                true,
+                OffsetDateTime::now_utc(),
+            )?;
+            let held = item
+                .work_close
+                .as_ref()
+                .is_some_and(|close| close.state == WorkCloseState::Done);
+            Ok((item, held))
         })
         .await
     }
@@ -870,10 +903,22 @@ fn finish_work_close(
     id: &str,
     state: WorkCloseState,
     reason: Option<String>,
+    fenced: bool,
     now: OffsetDateTime,
 ) -> Result<ReviewItem, ReviewError> {
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut item = load(&tx, id)?.ok_or_else(|| ReviewError::NotFound(id.to_owned()))?;
+    let (state, reason) = match (&item.target, fenced) {
+        (
+            ReviewTarget::Work {
+                workspace, work, ..
+            },
+            true,
+        ) if newest_on_work(&tx, workspace, work)?.as_deref() != Some(id) => {
+            (WorkCloseState::LeftOpen, Some(NEWER_RESULT.to_owned()))
+        }
+        _ => (state, reason),
+    };
     let applied: Option<Option<i64>> = tx
         .query_row(
             "SELECT applied_at_ns FROM work_closures WHERE item_id = ?1",

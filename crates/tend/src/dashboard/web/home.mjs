@@ -310,10 +310,11 @@ function finishLines(kind, preview) {
   if (kind === "pr") {
     if (preview.reason) return [String(preview.reason)];
     if (preview.existing_url) return [S.prAlreadyOpen];
-    const lines = [S.prPushes(preview.branch || "?", preview.remote || "?", preview.remote_url || "?", preview.base || "?", preview.commits || 0)];
+    const lines = [S.prPushes(preview.branch || "?", preview.remote || "?", preview.remote_url || "?", preview.repo || "?", preview.base || "?", preview.commits || 0)];
     if (preview.uncommitted) lines.push(S.prUncommitted);
     return lines;
   }
+  if (preview.reason) return [String(preview.reason)];
   const lines = (preview.close || []).map((p) => S.cleanCloses(p.pane, p.agent));
   for (const pane of preview.keep_panes || []) lines.push(S.cleanKeepsPane(pane));
   const tree = preview.worktree;

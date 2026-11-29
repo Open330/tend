@@ -182,6 +182,8 @@ pub struct AppState {
     pub(in crate::dashboard) device_work_up: Option<super::devices::WorkUpRunner>,
     /// Tests stand in for `tend work pr|cleanup` here; `None` runs it.
     pub(in crate::dashboard) task_finish: Option<super::task_finish::FinishRunner>,
+    /// tendd's own socket, pinned on the `tend` children it runs.
+    pub(in crate::dashboard) tend_socket: Option<PathBuf>,
     /// Push notifications to paired iOS devices (`[dashboard.push]`); off
     /// unless configured.
     pub(in crate::dashboard) push: Arc<super::push::Push>,
@@ -199,6 +201,9 @@ pub struct DashboardRuntimeConfig {
     /// The daemon's shared Work store; when set, `work_store_path` is not
     /// loaded a second time.
     pub work_store: Option<crate::dashboard::work_store::SharedWorkStore>,
+    /// tendd's IPC socket, pinned on the `tend` children the dashboard runs
+    /// (Create PR, Clean up) so they talk to this daemon.
+    pub socket_path: Option<PathBuf>,
     /// The daemon's review store, shared with IPC.
     pub reviews: Option<crate::review::ReviewStore>,
     /// Audit file for decisions made from the web; `None` logs them only.
@@ -244,6 +249,7 @@ impl AppState {
             home_sources: crate::home_board::HomeSources::default(),
             device_work_up: None,
             task_finish: None,
+            tend_socket: None,
             push: super::push::Push::off(None),
             reviews: crate::review::ReviewStore::unavailable("review items are served by tendd"),
             work_store: Arc::new(tokio::sync::Mutex::new(WorkStore::memory())),
@@ -619,6 +625,7 @@ pub async fn serve(
         .with_message_skills(runtime.message_skills)
         .with_fleet(runtime.fleet);
     state.home_sources = runtime.home.unwrap_or_default();
+    state.tend_socket = runtime.socket_path;
     state.sharing = sharing;
     state.operator = operator;
     state.devices = devices;

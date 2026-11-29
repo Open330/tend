@@ -12,13 +12,15 @@ enum TendTaskFinish {
         let base: String?
         let remote: String?
         let remoteURL: String?
+        /// `[HOST/]OWNER/REPO`: where the pull request opens.
+        let repo: String?
         let commits: Int
         let uncommitted: Bool
         let existingURL: String?
         let token: String
 
         enum CodingKeys: String, CodingKey {
-            case enabled, reason, branch, base, remote, commits, uncommitted, token
+            case enabled, reason, branch, base, remote, repo, commits, uncommitted, token
             case remoteURL = "remote_url"
             case existingURL = "existing_url"
         }
@@ -48,6 +50,8 @@ enum TendTaskFinish {
     }
 
     struct CleanupPreview: Decodable, Equatable, Sendable {
+        /// Why Clean up is not offered now (a reopened task, a newer result).
+        let reason: String?
         let close: [Pane]
         let keepPanes: [String]
         let worktree: Worktree?
@@ -55,7 +59,7 @@ enum TendTaskFinish {
         let token: String
 
         enum CodingKeys: String, CodingKey {
-            case close, worktree, nothing, token
+            case reason, close, worktree, nothing, token
             case keepPanes = "keep_panes"
         }
     }
@@ -77,11 +81,12 @@ enum TendTaskFinish {
     static func prLine(_ preview: PRPreview) -> String {
         if let reason = preview.reason { return reason }
         if preview.existingURL != nil { return String(localized: "A pull request from this branch is already open.") }
-        return String(localized: "Pushes \(preview.branch ?? "?") to \(preview.remote ?? "?") (\(preview.remoteURL ?? "?")) and opens a pull request into \(preview.base ?? "?"): \(preview.commits) commits.")
+        return String(localized: "Pushes \(preview.branch ?? "?") to \(preview.remote ?? "?") (\(preview.remoteURL ?? "?")) and opens a pull request on \(preview.repo ?? "?") into \(preview.base ?? "?"): \(preview.commits) commits.")
     }
 
     /// The preview in words, one line per thing Clean up does or keeps.
     static func cleanupLines(_ preview: CleanupPreview) -> [String] {
+        if let reason = preview.reason { return [reason] }
         var lines = preview.close.map { String(localized: "Closes \($0.pane) (\($0.agent)), which tend started.") }
         lines += preview.keepPanes.map { String(localized: "Keeps \($0): tend did not start it.") }
         if let tree = preview.worktree {
