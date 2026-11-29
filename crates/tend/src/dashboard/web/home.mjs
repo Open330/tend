@@ -7,7 +7,7 @@
 
 import { boardAttention, buildBoard, byProject, digest, fromServerBoard, historyComplete, hostHue, keepPayload, LANES, productOf, replyTarget, reviewQueue, sameTarget, TEND_PROJECT, withLater } from "./home-board.mjs";
 import { languageOf, relativeTime, stringsFor, textOf } from "./home-strings.mjs";
-import { itemHash, linkedHostOf, linkedItemOf } from "./needs-model.mjs";
+import { itemHash, linkedHostOf, linkedItemOf, safeHref } from "./needs-model.mjs";
 import { mountExplore } from "./explore.mjs";
 import { MESSAGES_PATH, messagesReturnPath } from "./messages-model.mjs";
 import { legacyLink } from "./legacy-link.mjs";
@@ -51,6 +51,9 @@ const state = {
   folds: { needsYou: {}, running: {}, finished: {}, reviewed: false },
   /// Can't be answered: Close all asked for its one confirmation.
   confirmCloseAll: false,
+  /// Create PR and Clean up on an accepted task, by decided card id:
+  /// `{ kind, preview, busy, result, error }` (C2-C).
+  finish: new Map(),
   reviewScope: "day",
   /// The review sheet's own state: the mode, what was put off with Later
   /// while it is open, the selection, and whether Send Back is open.
@@ -262,6 +265,114 @@ async function decide(unit, path, body, done) {
     state.busy.delete(key);
     render();
   }
+}
+
+/// The task's path under `/api/tasks/`.
+function taskPath(task, what) {
+  return `/api/tasks/${encodeURIComponent(task.workspace)}/${encodeURIComponent(task.work)}/${what}`;
+}
+
+/// Preview (`{dry_run: true}`) or, with the preview's token, do Create PR
+/// ("pr") or Clean up ("cleanup") on an accepted task.
+async function finishStep(unit, kind, token = null) {
+  const entry = { ...(state.finish.get(unit.id) || {}), kind, busy: true, error: null };
+  if (!token) entry.result = null;
+  state.finish.set(unit.id, entry);
+  render();
+  try {
+    const answer = await write(taskPath(unit.task, kind), token ? { token } : { dry_run: true });
+    if (token) {
+      entry.preview = null;
+      entry.result = answer;
+    } else {
+      entry.preview = answer;
+    }
+  } catch (error) {
+    if (error.auth) return lostAccess(error);
+    entry.error = error.message;
+  } finally {
+    entry.busy = false;
+    render();
+  }
+}
+
+/// What the preview says, line by line.
+function finishLines(kind, preview) {
+  if (kind === "pr") {
+    if (preview.reason) return [String(preview.reason)];
+    if (preview.existing_url) return [S.prAlreadyOpen];
+    const lines = [S.prPushes(preview.branch || "?", preview.remote || "?", preview.remote_url || "?", preview.base || "?", preview.commits || 0)];
+    if (preview.uncommitted) lines.push(S.prUncommitted);
+    return lines;
+  }
+  const lines = (preview.close || []).map((p) => S.cleanCloses(p.pane, p.agent));
+  for (const pane of preview.keep_panes || []) lines.push(S.cleanKeepsPane(pane));
+  const tree = preview.worktree;
+  if (tree) lines.push(tree.remove ? S.cleanRemovesTree(tree.path, tree.branch || "?") : S.cleanKeepsTree(tree.path, tree.reason || ""));
+  if (preview.nothing) lines.push(S.cleanNothing);
+  return lines;
+}
+
+/// What was done, in words, with the PR's link when one was opened.
+function finishResult(kind, result) {
+  const box = el("div", "finish-result");
+  if (kind === "pr") {
+    box.append(el("span", null, result.created ? S.prOpened : S.prAlreadyOpen));
+    const href = safeHref(result.url);
+    if (href) {
+      const link = el("a", "btn ghost", S.openPr);
+      link.href = href;
+      link.target = "_blank";
+      link.rel = "noopener";
+      box.append(link);
+    }
+    return box;
+  }
+  const parts = [];
+  if (result.closed?.length) parts.push(S.cleanClosed(result.closed.join(", ")));
+  if (result.removed_worktree) parts.push(S.cleanRemoved(result.removed_worktree));
+  if (result.worktree_kept) parts.push(S.cleanKept(result.worktree_kept));
+  for (const [pane, why] of result.skipped || []) parts.push(S.cleanLeft(pane, why));
+  box.append(el("span", null, parts.length ? parts.join(" ") : S.cleanNothing));
+  return box;
+}
+
+function finishActions(unit) {
+  const entry = state.finish.get(unit.id) || {};
+  const box = el("div", "finish");
+  box.append(el("div", "task-done", S.taskDone));
+  const row = el("div", "row");
+  const pr = button(S.createPr, () => finishStep(unit, "pr"), "btn");
+  const clean = button(S.cleanUp, () => finishStep(unit, "cleanup"), "btn ghost");
+  pr.disabled = clean.disabled = !!entry.busy;
+  row.append(pr, clean);
+  box.append(row);
+  if (entry.preview) {
+    const panel = el("div", "finish-preview");
+    for (const line of finishLines(entry.kind, entry.preview)) panel.append(el("div", null, line));
+    const actions = el("div", "row end");
+    actions.append(button(S.cancel, () => {
+      entry.preview = null;
+      render();
+    }, "btn ghost"));
+    const href = entry.kind === "pr" ? safeHref(entry.preview.existing_url) : null;
+    if (href) {
+      const link = el("a", "btn primary", S.openPr);
+      link.href = href;
+      link.target = "_blank";
+      link.rel = "noopener";
+      actions.append(link);
+    } else if (entry.kind === "pr" ? entry.preview.enabled : !entry.preview.nothing) {
+      const go = button(entry.kind === "pr" ? S.createPrNow : S.cleanUpNow, () => finishStep(unit, entry.kind, entry.preview.token), "btn primary");
+      go.disabled = !!entry.busy;
+      actions.append(go);
+    }
+    panel.append(actions);
+    box.append(panel);
+  }
+  if (entry.result) box.append(finishResult(entry.kind, entry.result));
+  if (entry.error) box.append(el("p", "result error", entry.error));
+  return box;
 }
 
 /// A composer's draft is its own: an answer never becomes a decline's
@@ -644,7 +755,10 @@ function decidedCard(unit) {
   const outcome = el("div", "outcome");
   outcome.append(icon(unit.outcome === "accepted" || unit.outcome === "answered" ? "check" : "turn"), el("span", null, outcomeText(unit)));
   inset.append(outcome);
+  if (unit.taskLeftOpen) inset.append(el("div", "task-note", S.taskLeftOpen(unit.taskLeftOpen)));
   card.append(inset);
+  // Create PR and Clean up, on this host's task only, for an operator.
+  if (unit.task && !unit.remote && !state.readOnly) card.append(finishActions(unit));
   card.append(metaLine("finished", [
     icon(unit.decision === "question" ? "question" : "checklist"),
     unit.by ? el("span", "who", S.by(unit.by)) : null,

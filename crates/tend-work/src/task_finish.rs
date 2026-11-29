@@ -45,6 +45,7 @@ pub struct PrPreview {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// Where the push goes.
     pub remote_url: Option<String>,
     /// `[HOST/]OWNER/REPO`, as `gh --repo` takes it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -134,6 +135,14 @@ async fn record(client: &Client, identity: &WorkIdentity) -> Result<WorkRecord> 
 /// # Errors
 /// The task record cannot be read.
 pub async fn pr_preview(client: &Client, identity: &WorkIdentity) -> Result<PrPreview> {
+    pr_preview_with(client, identity, &Tools::real()).await
+}
+
+async fn pr_preview_with(
+    client: &Client,
+    identity: &WorkIdentity,
+    tools: &Tools,
+) -> Result<PrPreview> {
     let record = record(client, identity).await?;
     let checkout = record.plan.as_ref().and_then(|plan| plan.checkout.clone());
     let title = pr_title(&record);
@@ -156,10 +165,9 @@ pub async fn pr_preview(client: &Client, identity: &WorkIdentity) -> Result<PrPr
         token: String::new(),
     };
     let checkout = checkout.as_ref();
-    let tools = Tools::real();
     let result = checkout
         .ok_or_else(|| "This task has no checkout record; Create PR works on tasks started with Start a task or `tend new`.".to_owned())
-        .and_then(|checkout| inspect_pr(checkout, &tools, &mut preview));
+        .and_then(|checkout| inspect_pr(checkout, tools, &mut preview));
     match result {
         Ok(()) => preview.enabled = true,
         Err(reason) => preview.reason = Some(reason),
@@ -179,12 +187,12 @@ pub async fn pr_preview(client: &Client, identity: &WorkIdentity) -> Result<PrPr
 
 /// The commands Create PR runs, so tests can stand in for `gh`.
 struct Tools {
-    gh: &'static str,
+    gh: String,
 }
 
 impl Tools {
     fn real() -> Self {
-        Self { gh: "gh" }
+        Self { gh: "gh".into() }
     }
 }
 
@@ -240,9 +248,13 @@ fn inspect_pr(
     let remote = pick_remote(&path, &branch, &base)
         .ok_or_else(|| "This repository has no Git remote to push to.".to_owned())?;
     preview.remote = Some(remote.clone());
+    // The repository is the fetch URL's; what is shown is where the push
+    // goes (a separate `pushurl` when there is one).
     let url = git_line(&path, &["remote", "get-url", &remote])
         .ok_or_else(|| format!("Could not read the URL of remote {remote}."))?;
-    preview.remote_url = Some(url.clone());
+    preview.remote_url = Some(
+        git_line(&path, &["remote", "get-url", "--push", &remote]).unwrap_or_else(|| url.clone()),
+    );
     let repo = repo_slug(&url)
         .ok_or_else(|| format!("Create PR needs a GitHub remote; {remote} is {url}."))?;
     preview.repo = Some(repo.clone());
@@ -251,13 +263,13 @@ fn inspect_pr(
             "There are no commits on {branch} since the task started. Commit the changes first."
         ));
     }
-    if !command_ok(tools.gh, &["--version"], &path) {
+    if !command_ok(&tools.gh, &["--version"], &path) {
         return Err(
             "Create PR needs the GitHub CLI: install gh and sign in with `gh auth login`.".into(),
         );
     }
     preview.existing_url = gh_line(
-        tools.gh,
+        &tools.gh,
         &path,
         &[
             "pr", "list", "--repo", &repo, "--head", &branch, "--state", "open", "--json", "url",
@@ -274,7 +286,16 @@ fn inspect_pr(
 /// The plan changed since `token` was previewed, Create PR is not available
 /// (the reason), or the push or `gh` failed.
 pub async fn pr_create(client: &Client, identity: &WorkIdentity, token: &str) -> Result<PrCreated> {
-    let preview = pr_preview(client, identity).await?;
+    pr_create_with(client, identity, token, &Tools::real()).await
+}
+
+async fn pr_create_with(
+    client: &Client,
+    identity: &WorkIdentity,
+    token: &str,
+    tools: &Tools,
+) -> Result<PrCreated> {
+    let preview = pr_preview_with(client, identity, tools).await?;
     if !preview.enabled {
         bail!(
             "{}",
@@ -312,7 +333,7 @@ pub async fn pr_create(client: &Client, identity: &WorkIdentity, token: &str) ->
     let record = record(client, identity).await?;
     let body = pr_body(&record, identity);
     let output = run(
-        Tools::real().gh,
+        &tools.gh,
         &[
             "pr",
             "create",
@@ -804,7 +825,7 @@ mod tests {
             title: String::new(),
             token: String::new(),
         };
-        let tools = Tools { gh: "false" };
+        let tools = Tools { gh: "false".into() };
         // "Use this checkout" on main: main is the person's, not the task's.
         let mut seen = preview();
         let reason = inspect_pr(
@@ -871,7 +892,7 @@ mod tests {
         let mut seen = preview();
         inspect_pr(
             &checkout("task/fix", "main", CheckoutMode::Checkout),
-            &Tools { gh: "true" },
+            &Tools { gh: "true".into() },
             &mut seen,
         )
         .unwrap();
@@ -958,6 +979,191 @@ mod tests {
                 .unwrap()
                 .contains("not committed")
         );
+    }
+
+    /// The whole Create PR: a task on its own branch, a remote whose fetch
+    /// URL is GitHub's and whose push URL is a scratch bare repository, and
+    /// a `gh` that records what it was asked. Preview, refuse a stale token,
+    /// push, open, link; a second press finds the open PR.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one scratch repository, end to end
+    async fn create_pr_pushes_the_previewed_branch_and_opens_the_pr() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let run = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .args(args)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let bare = dir.path().join("remote.git");
+        run(
+            dir.path(),
+            &["init", "-q", "--bare", bare.to_str().unwrap()],
+        );
+        let repo = dir.path().join("app");
+        std::fs::create_dir(&repo).unwrap();
+        run(&repo, &["init", "-q", "-b", "main"]);
+        let commit = |message: &str| {
+            run(
+                &repo,
+                &[
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "user.name=t",
+                    "commit",
+                    "-q",
+                    "--allow-empty",
+                    "-m",
+                    message,
+                ],
+            );
+        };
+        commit("start");
+        let base = run(&repo, &["rev-parse", "HEAD"]);
+        run(
+            &repo,
+            &["remote", "add", "origin", "git@github.com:me/app.git"],
+        );
+        run(
+            &repo,
+            &[
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                bare.to_str().unwrap(),
+            ],
+        );
+        run(&repo, &["checkout", "-q", "-b", "task/fix"]);
+        commit("fix the login");
+        // `gh`: `pr list` finds an open PR once `pr create` made one.
+        let log = dir.path().join("gh.log");
+        let made = dir.path().join("made");
+        let gh = dir.path().join("gh");
+        std::fs::write(
+            &gh,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> '{log}'\ncase \"$1 $2\" in\n  'pr create') touch '{made}'; echo https://github.com/me/app/pull/7 ;;\n  'pr list') [ -f '{made}' ] && echo https://github.com/me/app/pull/7 ;;\nesac\nexit 0\n",
+                log = log.display(),
+                made = made.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tools = Tools {
+            gh: gh.display().to_string(),
+        };
+
+        let socket = dir.path().join("tend.sock");
+        let works = std::sync::Arc::new(tokio::sync::Mutex::new(
+            tend::dashboard::work_store::WorkStore::memory(),
+        ));
+        let server = tend::ipc::Server::new(socket.clone(), tend::Store::shared())
+            .with_work_store(works.clone());
+        let (shutdown, rx) = tokio::sync::broadcast::channel(1);
+        let handle = tokio::spawn(async move { server.run(rx).await.unwrap() });
+        for _ in 0..100 {
+            if socket.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let client = Client::new(socket);
+        let identity = WorkIdentity::new("app", "TASK-7");
+        let path = tend::paths::canonicalize(&repo)
+            .unwrap()
+            .display()
+            .to_string();
+        works
+            .lock()
+            .await
+            .edit(
+                identity.clone(),
+                tend::work::WorkEdit {
+                    title: Some("Fix the login".into()),
+                    checkout: Some(WorkCheckout {
+                        mode: CheckoutMode::Checkout,
+                        selected: path.clone(),
+                        source: Some(path.clone()),
+                        path: path.clone(),
+                        branch: Some("task/fix".into()),
+                        base: Some("main".into()),
+                        base_commit: Some(base),
+                        start_snapshot: None,
+                    }),
+                    ..tend::work::WorkEdit::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let preview = pr_preview_with(&client, &identity, &tools).await.unwrap();
+        assert!(preview.enabled, "{:?}", preview.reason);
+        assert_eq!(
+            preview.remote_url.as_deref(),
+            Some(bare.to_str().unwrap()),
+            "the push URL is shown"
+        );
+        assert_eq!(preview.repo.as_deref(), Some("me/app"));
+        assert_eq!(preview.commits, 1);
+        assert!(pr_create_with(&client, &identity, "stale", &tools)
+            .await
+            .is_err());
+        assert!(!made.exists(), "a stale token runs nothing");
+
+        let created = pr_create_with(&client, &identity, &preview.token, &tools)
+            .await
+            .unwrap();
+        assert!(created.created);
+        assert_eq!(created.url, "https://github.com/me/app/pull/7");
+        assert!(created.link_warning.is_none(), "{:?}", created.link_warning);
+        // Pushed to the push URL, the branch as it was previewed.
+        let pushed = run(&bare, &["rev-parse", "refs/heads/task/fix"]);
+        assert_eq!(Some(pushed), preview.head_commit);
+        let asked = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            asked.contains(
+                "pr create --repo me/app --head task/fix --base main --title Fix the login"
+            ),
+            "{asked}"
+        );
+        // Linked on the task.
+        let record = works.lock().await.get(&identity).unwrap();
+        assert!(record.external_items.iter().any(|item| item.url.as_deref()
+            == Some("https://github.com/me/app/pull/7")
+            && item.item_type.as_deref() == Some("pull_request")));
+        // Again: the open PR, nothing pushed or opened twice.
+        let again = pr_preview_with(&client, &identity, &tools).await.unwrap();
+        assert_eq!(
+            again.existing_url.as_deref(),
+            Some("https://github.com/me/app/pull/7")
+        );
+        let reopened = pr_create_with(&client, &identity, &again.token, &tools)
+            .await
+            .unwrap();
+        assert!(!reopened.created);
+        assert_eq!(
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .matches("pr create")
+                .count(),
+            1
+        );
+        let _ = shutdown.send(());
+        handle.await.unwrap();
     }
 
     #[test]

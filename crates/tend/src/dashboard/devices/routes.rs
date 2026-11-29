@@ -446,6 +446,8 @@ async fn whoami(
     if device.scope == Scope::Operate {
         // Home's board (GET /api/device/home), the Mac's lanes for the app.
         features.push("home");
+        // Create PR and Clean up on this host's accepted tasks (C2-C).
+        features.push("task_finish");
         if state.fleet.is_some() {
             features.extend(["capture", "work"]);
         }

@@ -47,6 +47,10 @@ struct HomeView: View {
         .sheet(isPresented: $startingWork) {
             StartWorkView()
         }
+        // Accept just closed a task on this host: Create PR and Clean up.
+        .sheet(item: Binding(get: { model.finishedTask }, set: { model.finishedTask = $0 })) { task in
+            TaskFinishSheet(task: task)
+        }
     }
 
     // MARK: iPhone

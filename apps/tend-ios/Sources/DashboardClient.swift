@@ -513,13 +513,31 @@ struct DashboardClient: Sendable {
 
     /// Decide a result: accept (optionally with one of its options), send it
     /// back with a note, or withdraw it.
-    func review(id: String, disposition: TendReviewDisposition, note: String?, option: String?, host: String?, via: String? = nil) async throws {
+    /// The answer carries the item as decided, with what accepting it did to
+    /// its task (`work_close`).
+    @discardableResult
+    func review(id: String, disposition: TendReviewDisposition, note: String?, option: String?, host: String?, via: String? = nil) async throws -> TendReviewItem? {
         var body: [String: Any] = ["disposition": disposition.rawValue]
         if let note, !note.isEmpty { body["note"] = note }
         if let option { body["option"] = option }
         if let host { body["host"] = host }
         let (status, data) = try await send("POST", "/api/decisions/reviews/\(Self.segment(id))", body: body, authorized: true, via: via)
         try check(status, data)
+        struct Answer: Decodable { let review: TendReviewItem? }
+        return (try? JSONDecoder().decode(Answer.self, from: data))?.review
+    }
+
+    /// `POST /api/device/tasks/{workspace}/{work}/pr|cleanup`: Create PR or
+    /// Clean up on an accepted task, previewed without a token and done with
+    /// the preview's. 409 means the task changed since the preview; 403 that
+    /// this device only decides.
+    func taskFinish<Value: Decodable>(_ command: String, workspace: String, work: String, token: String?) async throws -> Value {
+        let body: [String: Any] = token.map { ["token": $0] } ?? ["dry_run": true]
+        let path = "/api/device/tasks/\(Self.segment(workspace))/\(Self.segment(work))/\(command)"
+        let (status, data) = try await send("POST", path, body: body, authorized: true)
+        if status == 403 { throw DashboardError.notAllowed }
+        try check(status, data)
+        return try decode(Value.self, data)
     }
 
     // MARK: The device

@@ -1008,6 +1008,21 @@ pub fn pane_pipeline(
     ))
 }
 
+/// The Work an agent pane tend launched is bound to (`tend new`, Start a
+/// task): the managed mark and the Work binding, with or without a pipeline
+/// alias. None for a pane tend did not launch or one bound to no Work.
+pub fn pane_work(pane: &str) -> Result<Option<tend::work::WorkIdentity>> {
+    validate_pane_id(pane)?;
+    if pane_option(pane, MANAGED_AGENT_OPTION)?.as_deref() != Some("1") {
+        return Ok(None);
+    }
+    let workspace = pane_option(pane, PANE_WORKSPACE_OPTION)?;
+    let work = pane_option(pane, PANE_WORK_OPTION)?;
+    Ok(workspace
+        .zip(work)
+        .map(|(workspace, work)| tend::work::WorkIdentity::new(workspace, work)))
+}
+
 /// Give `pane` a room-local handle if nothing has named it yet. Returns the
 /// alias the pane now answers to, or `None` when it already had one or the
 /// room has no free name left.

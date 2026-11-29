@@ -170,7 +170,10 @@ private struct WorkResultSection: View {
                 let asker = decision.askerAgentID.flatMap(model.hostedAgent(id:))
                 return feed.card(decision, model: model, openRevision: openRevision, openAsker: asker.map { hosted in { model.select(.agent(hosted.id)) } })
             },
-            viewChanges: viewChanges
+            viewChanges: viewChanges,
+            finish: (work.participants.isEmpty || work.participants.contains { $0.host.local }) ? { [model, identity = work.identity] refresh in
+                TaskFinishRow(identity: identity, model: model, refresh: refresh)
+            } : nil
         )
     }
 }

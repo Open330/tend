@@ -59,6 +59,17 @@ struct TendReviewItem: Decodable, Hashable, Identifiable, Sendable {
     /// What tendd ran itself (the Work's declared checks) before the item
     /// reached the person; nil when it ran nothing.
     var verification: TendVerification? = nil
+    /// What accepting this result did to its task (`work_accept_done_v1`):
+    /// nil from an older daemon or for a result that names no task.
+    var workClose: WorkClose? = nil
+
+    struct WorkClose: Decodable, Hashable, Sendable {
+        /// `pending`, `done` or `left_open`.
+        let state: String
+        let reason: String?
+
+        var isDone: Bool { state == "done" }
+    }
 
     struct Disposition: Decodable, Hashable, Sendable {
         let kind: String
@@ -69,6 +80,7 @@ struct TendReviewItem: Decodable, Hashable, Identifiable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case id, target, generation, summary, anchor, decision, disposition, verification
+        case workClose = "work_close"
         case requestedAt = "requested_at"
         case requestedBy = "requested_by"
         case idempotencyKey = "idempotency_key"
@@ -89,6 +101,7 @@ struct TendReviewItem: Decodable, Hashable, Identifiable, Sendable {
         // A verification record this app cannot read leaves the item
         // visible, without its checks.
         verification = (try? values.decodeIfPresent(TendLenient<TendVerification>.self, forKey: .verification))?.value
+        workClose = try? values.decodeIfPresent(WorkClose.self, forKey: .workClose)
     }
 
     /// Who asked, as they declared it (not verified).

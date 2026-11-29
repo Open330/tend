@@ -56,6 +56,13 @@ The native workspace follows two proven desktop navigation patterns:
   blocked in their pane stay Work cards. The Review sheet lists the same
   decisions at its top. Against a tendd without the queue, Home shows this
   Mac's open review items and every host's questions instead.
+- **Accept result** on a task's newest result also closes the task (tendd
+  marks the Work done with the acceptance, `work_accept_done_v1`). The
+  task's page then says so in its Result, with **Create PR…** (push the
+  task's own branch and open a pull request with `gh`) and **Clean up…**
+  (close the agents tend started for the task and remove its clean
+  worktree). Each shows what it will do first and does only that; see
+  [DASHBOARD](DASHBOARD.md#a-task-after-accept-result).
 - Decisions made from Home are recorded by tendd, not in the app's settings
   (`review_record_v1`): **Looks Good** is an `accepted` review record keyed
   to the unit and its exact revision, and that record is what hides the

@@ -82,7 +82,7 @@ async fn settle_one(
             Decision::LeaveOpen(reason) => (WorkCloseState::LeftOpen, Some(reason.to_owned())),
             Decision::AlreadyDone => (WorkCloseState::Done, None),
             Decision::Close => {
-                works
+                let edited = works
                     .lock()
                     .await
                     .edit(
@@ -92,8 +92,14 @@ async fn settle_one(
                             ..WorkEdit::default()
                         },
                     )
-                    .await?;
-                (WorkCloseState::Done, None)
+                    .await;
+                match edited {
+                    Ok(_) => (WorkCloseState::Done, None),
+                    // The file could not be written: stay pending, retry.
+                    Err(error) if error.starts_with("saving the Work record") => return Err(error),
+                    // The record refuses the edit: that will not change.
+                    Err(error) => (WorkCloseState::LeftOpen, Some(error)),
+                }
             }
         };
     reviews
@@ -141,7 +147,8 @@ async fn decide(
     match record {
         Some(record) if record.metadata.stage == WorkStage::Done => Ok(Decision::AlreadyDone),
         Some(_) => Ok(Decision::Close),
-        None if run.is_some() => Ok(Decision::Close),
+        // The stage lives on the record: without one there is nothing to
+        // mark done.
         None => Ok(Decision::LeaveOpen(NO_WORK)),
     }
 }

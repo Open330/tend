@@ -395,20 +395,31 @@ async fn own_target(me: &tend::collaboration::Participant) -> tend::review::Revi
     let Some((endpoint, pane)) = caller_pane(me) else {
         return session;
     };
-    let pipeline = tokio::task::spawn_blocking(move || {
+    let found = tokio::task::spawn_blocking(move || {
         crate::mux_control::with_endpoint(Some(endpoint), || {
-            crate::tmux_work::pane_pipeline(&pane, None, None).ok()
+            match crate::tmux_work::pane_pipeline(&pane, None, None) {
+                Ok(pipeline) => Some(Ok(pipeline)),
+                // A task's own agent (`tend new`, Start a task) has a Work
+                // and no pipeline alias: its result is the task's.
+                Err(_) => crate::tmux_work::pane_work(&pane).ok().flatten().map(Err),
+            }
         })
     })
     .await
     .ok()
     .flatten();
-    match pipeline {
-        Some((identity, alias, generation)) => tend::review::ReviewTarget::Work {
+    match found {
+        Some(Ok((identity, alias, generation))) => tend::review::ReviewTarget::Work {
             workspace: identity.workspace_id,
             work: identity.work_id,
             alias: Some(alias),
             pipeline_generation: Some(generation),
+        },
+        Some(Err(identity)) => tend::review::ReviewTarget::Work {
+            workspace: identity.workspace_id,
+            work: identity.work_id,
+            alias: None,
+            pipeline_generation: None,
         },
         None => session,
     }

@@ -281,6 +281,16 @@
         }
       }
     },
+    "A pull request from this branch is already open.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이 브랜치의 풀 리퀘스트가 이미 열려 있습니다."
+          }
+        }
+      }
+    },
     "Accept result": {
       "localizations": {
         "ko": {
@@ -317,6 +327,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "수락했습니다."
+          }
+        }
+      }
+    },
+    "Accepted. This task is done.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "수락했습니다. 이 작업은 완료되었습니다."
           }
         }
       }
@@ -591,6 +611,26 @@
         }
       }
     },
+    "Clean up": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "정리"
+          }
+        }
+      }
+    },
+    "Clean up…": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "정리…"
+          }
+        }
+      }
+    },
     "Close %lld": {
       "localizations": {
         "ko": {
@@ -677,6 +717,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "닫음"
+          }
+        }
+      }
+    },
+    "Closed %@.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@을(를) 닫았습니다."
           }
         }
       }
@@ -791,6 +841,16 @@
         }
       }
     },
+    "Closes %@ (%@), which tend started.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "tend가 시작한 %1$@(%2$@)을(를) 닫습니다."
+          }
+        }
+      }
+    },
     "Collapsed": {
       "localizations": {
         "ko": {
@@ -857,6 +917,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "알림 키를 이 기기의 키체인에 저장하지 못했습니다. 알림은 꺼진 상태로 둡니다. 다시 시도하세요."
+          }
+        }
+      }
+    },
+    "Create PR": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PR 만들기"
+          }
+        }
+      }
+    },
+    "Create PR…": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PR 만들기…"
           }
         }
       }
@@ -1331,12 +1411,52 @@
         }
       }
     },
+    "Keeps %@: tend did not start it.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@은(는) 그대로 둡니다. tend가 시작하지 않았습니다."
+          }
+        }
+      }
+    },
+    "Keeps the worktree %@: %@": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "worktree %1$@은(는) 그대로 둡니다: %2$@"
+          }
+        }
+      }
+    },
+    "Kept the worktree: %@": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "worktree를 그대로 두었습니다: %@"
+          }
+        }
+      }
+    },
     "Last result": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
             "value": "마지막 결과"
+          }
+        }
+      }
+    },
+    "Left %@: %@": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@을(를) 그대로 두었습니다: %2$@"
           }
         }
       }
@@ -1591,6 +1711,16 @@
         }
       }
     },
+    "Nothing to clean up.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "정리할 것이 없습니다."
+          }
+        }
+      }
+    },
     "Notifications": {
       "localizations": {
         "ko": {
@@ -1661,12 +1791,32 @@
         }
       }
     },
+    "Open Pull Request": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "풀 리퀘스트 열기"
+          }
+        }
+      }
+    },
     "Open Tend to decide this.": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
             "value": "Tend를 열어 결정하세요."
+          }
+        }
+      }
+    },
+    "Opened a pull request.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "풀 리퀘스트를 열었습니다."
           }
         }
       }
@@ -1837,6 +1987,16 @@
         }
       }
     },
+    "Pushes %@ to %@ (%@) and opens a pull request into %@: %lld commits.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ 브랜치를 %2$@(%3$@)에 푸시하고 %4$@ 브랜치로 풀 리퀘스트를 엽니다. 커밋 %5$lld개."
+          }
+        }
+      }
+    },
     "Put it back in Your turn": {
       "localizations": {
         "ko": {
@@ -1903,6 +2063,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "최근 출력"
+          }
+        }
+      }
+    },
+    "Removed %@.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@을(를) 지웠습니다."
+          }
+        }
+      }
+    },
+    "Removes the worktree %@. Branch %@ and its commits stay.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "worktree %1$@을(를) 지웁니다. 브랜치 %2$@와 커밋은 남습니다."
           }
         }
       }
@@ -2223,6 +2403,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "중지됨"
+          }
+        }
+      }
+    },
+    "Task done": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "작업 완료"
           }
         }
       }
@@ -2553,6 +2743,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "이 대시보드에서 꺼져 있음"
+          }
+        }
+      }
+    },
+    "Uncommitted changes are not in the pull request.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "커밋하지 않은 변경 사항은 풀 리퀘스트에 들어가지 않습니다."
           }
         }
       }

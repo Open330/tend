@@ -1074,7 +1074,10 @@ async fn an_operate_device_reads_one_agents_output_and_nothing_else() {
     );
     let (token, device) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
     let (_, me) = call(&app, "GET", "/api/device", Some(&token), None).await;
-    assert_eq!(me["features"], json!(["home", "capture", "work"]));
+    assert_eq!(
+        me["features"],
+        json!(["home", "task_finish", "capture", "work"])
+    );
     let body = |session: &str| Some(json!({"host": "mini", "session_id": session}));
 
     let (status, out) = call(
@@ -1328,7 +1331,10 @@ async fn work_options_list_only_what_a_phone_chooses_from() {
         "{text}"
     );
     let (_, me) = call(&app, "GET", "/api/device", Some(&token), None).await;
-    assert_eq!(me["features"], json!(["home", "capture", "work"]));
+    assert_eq!(
+        me["features"],
+        json!(["home", "task_finish", "capture", "work"])
+    );
 }
 
 #[tokio::test]
@@ -2116,4 +2122,66 @@ async fn create_pr_and_clean_up_need_operate_on_a_phone_and_the_token_on_the_web
         ]
     );
     assert_eq!(seen[1].1, crate::work::WorkIdentity::new("app", "TASK-1"));
+}
+
+#[tokio::test]
+async fn accepting_a_tasks_result_on_a_phone_closes_the_task_and_says_so() {
+    use crate::work::{WorkEdit, WorkIdentity, WorkStage};
+    let reviews = ReviewStore::in_memory();
+    let item = reviews
+        .create(NewReview {
+            target: ReviewTarget::Work {
+                workspace: "app".into(),
+                work: "TASK-1".into(),
+                alias: None,
+                pipeline_generation: None,
+            },
+            summary: "fixed the login".into(),
+            anchor: None,
+            idempotency_key: None,
+            requested_by: ReviewActor {
+                kind: ActorKind::Agent,
+                label: None,
+            },
+            decision: None,
+        })
+        .await
+        .unwrap();
+    let works: crate::dashboard::work_store::SharedWorkStore = Arc::new(tokio::sync::Mutex::new(
+        crate::dashboard::work_store::WorkStore::memory(),
+    ));
+    let identity = WorkIdentity::new("app", "TASK-1");
+    works
+        .lock()
+        .await
+        .edit(
+            identity.clone(),
+            WorkEdit {
+                title: Some("Fix the login".into()),
+                stage: Some(WorkStage::Review),
+                ..WorkEdit::default()
+            },
+        )
+        .await
+        .unwrap();
+    let app = router(
+        state(Some(TOKEN))
+            .with_reviews(reviews)
+            .with_work_store_path(None, Some(works.clone())),
+    );
+    let (token, _) = pair(&app, "phone").await;
+    let (status, decided) = call(
+        &app,
+        "POST",
+        &format!("/api/decisions/reviews/{}", item.id),
+        Some(&token),
+        Some(json!({"disposition": "accepted"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{decided}");
+    assert_eq!(decided["review"]["work_close"]["state"], "done");
+    assert_eq!(
+        works.lock().await.get(&identity).unwrap().metadata.stage,
+        WorkStage::Done
+    );
 }

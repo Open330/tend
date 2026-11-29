@@ -289,6 +289,10 @@ struct TaskResultSection: View {
     let card: (FleetDecision) -> FleetDecisionCard
     /// Opens the full Changes module; nil where none can open.
     let viewChanges: (() -> Void)?
+    /// Create PR and Clean up once the task's result is accepted (C2-C),
+    /// given the task's open results as a refresh key; nil for a task not
+    /// on this Mac.
+    var finish: ((String) -> TaskFinishRow)? = nil
     @StateObject private var summary = TaskChangesSummaryModel()
 
     private var questions: [FleetDecision] { decisions.filter(\.isHumanRequest) }
@@ -306,6 +310,9 @@ struct TaskResultSection: View {
             TaskSection(title: "Result") {
                 VStack(alignment: .leading, spacing: 10) {
                     ForEach(results) { card($0) }
+                    if let finish {
+                        finish(results.map(\.id).joined(separator: ","))
+                    }
                     changesRow
                     let pulls = TaskResult.pullRequests(in: decisions)
                     if !pulls.isEmpty {
