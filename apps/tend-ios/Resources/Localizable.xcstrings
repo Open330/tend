@@ -425,6 +425,16 @@
         }
       }
     },
+    "Added since it was asked": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "물어본 뒤 덧붙인 내용"
+          }
+        }
+      }
+    },
     "Agent": {
       "localizations": {
         "ko": {
@@ -531,6 +541,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "답변 완료"
+          }
+        }
+      }
+    },
+    "Answered elsewhere.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "다른 곳에서 이미 답했습니다."
+          }
+        }
+      }
+    },
+    "Answered elsewhere: %@": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "다른 곳에서 이미 답했습니다: %@"
           }
         }
       }
@@ -2151,6 +2181,16 @@
         }
       }
     },
+    "Recorded.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "기록됐습니다."
+          }
+        }
+      }
+    },
     "Replaced by another agent": {
       "localizations": {
         "ko": {
@@ -2531,6 +2571,16 @@
         }
       }
     },
+    "Still pending — not confirmed yet. Your draft is kept; send it again to retry.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "아직 확인되지 않았습니다. 작성한 내용은 그대로 있으니 다시 보내 주세요."
+          }
+        }
+      }
+    },
     "Stopped": {
       "localizations": {
         "ko": {
@@ -2757,6 +2807,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "그다음 대시보드의 access ▸ Devices에서 지우세요. 그때까지는 이 기기의 키가 대시보드에서 계속 유효합니다."
+          }
+        }
+      }
+    },
+    "This changed since you opened it. Read it again; your draft is kept.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "연 뒤에 내용이 바뀌었습니다. 다시 읽어 보세요. 작성한 내용은 그대로 있습니다."
           }
         }
       }
@@ -3307,6 +3367,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "답변"
+          }
+        }
+      }
+    },
+    "Your earlier answer was recorded.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "앞서 보낸 답이 기록됐습니다."
+          }
+        }
+      }
+    },
+    "Your earlier answer was recorded: %@": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "앞서 보낸 답이 기록됐습니다: %@"
           }
         }
       }

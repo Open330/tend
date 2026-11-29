@@ -116,6 +116,10 @@ pub const FLEET_DECISION_QUEUE_CAPABILITY: &str = "fleet_decision_queue_v1";
 /// Relay capability: the relay applies [`RelayRequest::ReviewDispose`] to
 /// one of its host's review items, exactly or not at all.
 pub const FLEET_REVIEW_DISPOSE_CAPABILITY: &str = "fleet_review_dispose_v1";
+/// Relay capability (`decision_submission_v1` over Fleet): the relay
+/// applies [`RelayRequest::DecisionAnswer`], and a [`FleetReviewDispose`]'s
+/// `generation` and `submission`, in its host's own store transaction.
+pub const FLEET_DECISION_SUBMISSION_CAPABILITY: &str = "fleet_decision_submission_v1";
 /// Relay capability: the relay answers [`RelayRequest::DecisionHistory`]
 /// with its host's past decisions, read as the operator console.
 pub const FLEET_DECISION_HISTORY_CAPABILITY: &str = "fleet_decision_history_v1";
@@ -163,6 +167,7 @@ pub const FLEET_CAPABILITIES: &[&str] = &[
     FLEET_SERVER_INVENTORY_CAPABILITY,
     FLEET_DECISION_QUEUE_CAPABILITY,
     FLEET_REVIEW_DISPOSE_CAPABILITY,
+    FLEET_DECISION_SUBMISSION_CAPABILITY,
     crate::review_evidence::CAPABILITY,
     FLEET_DECISION_HISTORY_CAPABILITY,
     FLEET_DECISION_HISTORY_CLOSURES_CAPABILITY,
@@ -724,6 +729,19 @@ pub enum RelayRequest {
         #[serde(deserialize_with = "crate::collaboration::deserialize_report_input")]
         report: Option<crate::collaboration::TaskReport>,
     },
+    /// A person's answer to a question addressed to this host's operator
+    /// console, checked against `generation` and recorded under
+    /// `submission` in the reply's own transaction
+    /// ([`FLEET_DECISION_SUBMISSION_CAPABILITY`]).
+    DecisionAnswer {
+        request_id: String,
+        collaboration_request_id: String,
+        status: RequestStatus,
+        body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        generation: Option<u64>,
+        submission: crate::decision::Submission,
+    },
     /// Run an allowlisted `tend work …` argv on the remote node with its own
     /// binary. Advertised by [`FLEET_WORK_COMMAND_CAPABILITY`].
     WorkCommand {
@@ -762,6 +780,7 @@ impl RelayRequest {
             | Self::CollaborationReply { request_id, .. }
             | Self::CollaborationSendContract { request_id, .. }
             | Self::CollaborationReplyContract { request_id, .. }
+            | Self::DecisionAnswer { request_id, .. }
             | Self::WorkCommand { request_id, .. } => request_id,
         }
     }
@@ -970,6 +989,17 @@ pub enum FleetOperation {
         #[serde(deserialize_with = "crate::collaboration::deserialize_report_input")]
         report: Option<crate::collaboration::TaskReport>,
     },
+    /// `fleet_decision_submission_v1`: answer a question addressed to the
+    /// host's operator console as the person, checked and recorded in the
+    /// host's own transaction. Only the dashboard sends it.
+    DecisionAnswer {
+        request_id: String,
+        status: RequestStatus,
+        body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        generation: Option<u64>,
+        submission: crate::decision::Submission,
+    },
     /// Run an allowlisted `tend work …` argv on the host and return its exit
     /// code and streams in the `command_*` result fields. See
     /// [`crate::work_control::validate_work_command`] for the allowlist.
@@ -995,6 +1025,14 @@ pub struct FleetReviewDispose {
     pub option: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Sent only to a relay with [`FLEET_DECISION_SUBMISSION_CAPABILITY`]
+    /// (an older one refuses the unknown field): the item's generation the
+    /// person saw, checked in the host's own transaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    /// Likewise: the person's client key, recorded with the disposition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission: Option<crate::decision::Submission>,
 }
 
 /// Keep sent to the host that holds the question. The host's daemon keeps
@@ -1052,8 +1090,15 @@ pub enum FleetReviewOutcome {
     },
     /// The host holds no item with that id.
     NotFound { message: String },
-    /// The item was already decided another way.
-    Conflict { message: String },
+    /// The item was already decided another way; `item` as it is now,
+    /// from a relay with [`FLEET_DECISION_SUBMISSION_CAPABILITY`].
+    Conflict {
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item: Option<Box<crate::review::ReviewItem>>,
+    },
+    /// A decision for another `generation` of the item; nothing recorded.
+    Changed { message: String, generation: u64 },
     /// Refused as asked: an option the item does not offer, a note too long.
     Invalid { message: String },
 }
@@ -1078,6 +1123,7 @@ impl FleetOperation {
                 | Self::CollaborationClaim { .. }
                 | Self::CollaborationReply { .. }
                 | Self::CollaborationUpdate { .. }
+                | Self::DecisionAnswer { .. }
         )
     }
 

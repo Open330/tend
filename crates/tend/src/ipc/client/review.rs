@@ -128,6 +128,30 @@ impl Client {
         });
         field(&self.call_checked(&req).await?, "review_item")
     }
+
+    /// [`Self::review_dispose`] under a person's client key, checked in the
+    /// store's transaction (`decision_submission_v1`).
+    pub async fn review_dispose_submitted(
+        &self,
+        id: &str,
+        disposition: DispositionKind,
+        by: &ReviewActor,
+        note: Option<&str>,
+        generation: Option<u64>,
+        submission: &crate::decision::Submission,
+    ) -> Result<ReviewItem, RuntimeError> {
+        let req = serde_json::json!({
+            "protocol": PROTOCOL_VERSION,
+            "kind": "review_dispose_submitted",
+            "id": id,
+            "disposition": disposition,
+            "by": by,
+            "note": note,
+            "generation": generation,
+            "submission": submission,
+        });
+        field(&self.call_checked(&req).await?, "review_item")
+    }
 }
 
 impl Client {
@@ -382,6 +406,11 @@ impl Client {
             }
         }
         let note = crate::review::decision_note(request.option.as_deref(), request.note.as_deref());
+        if let Some(submission) = &request.submission {
+            return self
+                .review_dispose_under(request, &before, note.as_deref(), submission)
+                .await;
+        }
         if before.decided_as(request.disposition, note.as_deref()) {
             return Ok(Outcome::Recorded {
                 item: Box::new(before),
@@ -390,6 +419,7 @@ impl Client {
         }
         if let Some(existing) = &before.disposition {
             return Ok(Outcome::Conflict {
+                item: None,
                 message: format!(
                     "review {} is already {}",
                     request.id,
@@ -435,6 +465,7 @@ impl Client {
             }
         } else {
             Outcome::Conflict {
+                item: None,
                 message: match &after.disposition {
                     Some(existing) => {
                         format!(
@@ -451,6 +482,56 @@ impl Client {
 }
 
 impl Client {
+    /// The relay's side of a keyed review decision: the store checks the
+    /// generation and the key itself; what it holds after is the answer.
+    async fn review_dispose_under(
+        &self,
+        request: &crate::fleet::FleetReviewDispose,
+        before: &ReviewItem,
+        note: Option<&str>,
+        submission: &crate::decision::Submission,
+    ) -> Result<crate::fleet::FleetReviewOutcome, RuntimeError> {
+        use crate::fleet::FleetReviewOutcome as Outcome;
+        let by = ReviewActor {
+            kind: crate::review::ActorKind::User,
+            label: Some(request.by.clone()),
+        };
+        match self
+            .review_dispose_submitted(
+                &request.id,
+                request.disposition,
+                &by,
+                note,
+                request.generation,
+                submission,
+            )
+            .await
+        {
+            Ok(item) if item.id == request.id => Ok(Outcome::Recorded {
+                replay: before.disposition.is_some(),
+                item: Box::new(item),
+            }),
+            Ok(item) => Err(RuntimeError::Daemon(format!(
+                "asked to decide review {} and got {}",
+                request.id, item.id
+            ))),
+            Err(RuntimeError::Daemon(message)) if message.contains("invalid review request") => {
+                Ok(Outcome::Invalid { message })
+            }
+            Err(RuntimeError::Daemon(message)) if message.contains(" is generation ") => {
+                Ok(Outcome::Changed {
+                    message,
+                    generation: before.generation,
+                })
+            }
+            Err(RuntimeError::Daemon(message)) if message.contains("is already") => {
+                let item = self.review_get(&request.id).await.ok().map(Box::new);
+                Ok(Outcome::Conflict { message, item })
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Record that the person saw the FYI `request_id`, from `surface`
     /// (`collaboration_fyi_v1`). Refused on a decision.
     pub async fn decision_seen(

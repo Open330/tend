@@ -832,6 +832,7 @@ mod tests {
         first.created_at = now - time::Duration::minutes(5);
         first.status = RequestStatus::Completed;
         first.reply = Some(CollaborationReply {
+            submission: None,
             operator_approval: None,
             report: None,
             status: RequestStatus::Completed,

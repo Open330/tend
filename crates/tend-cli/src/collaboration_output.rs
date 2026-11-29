@@ -473,6 +473,7 @@ mod tests {
             let mut request = fixture();
             request.status = status;
             request.reply = Some(CollaborationReply {
+                submission: None,
                 operator_approval: None,
                 report: None,
                 status,
@@ -904,6 +905,7 @@ mod tests {
         assert!(first.get("body").is_none());
         assert!(first.get("to").is_some());
         request.reply = Some(CollaborationReply {
+            submission: None,
             operator_approval: None,
             status: RequestStatus::Completed,
             body: "reply-body-marker".repeat(512),

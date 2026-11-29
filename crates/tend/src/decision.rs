@@ -17,6 +17,38 @@ pub const HUMAN_DECISION_CAPABILITY: &str = "collaboration_human_decision_v1";
 
 /// Upper bound on [`Decision::options`].
 pub const MAX_OPTIONS: usize = 8;
+/// Daemon capability: an operator answer and a review disposition take a
+/// [`Submission`] and the item's generation over IPC and check both in the
+/// store's own transaction. A Fleet relay advertises
+/// `fleet_decision_submission_v1` only over a daemon with this.
+pub const SUBMISSION_CAPABILITY: &str = "decision_submission_v1";
+
+/// `decision_submission_v1`: the client key a person's decision was sent
+/// under, and who sent it, recorded with the decision itself (a question's
+/// reply, a review item's disposition). A retry under the same key is the
+/// same decision; any other key finds it already decided. Set only by the
+/// operator decision routes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Submission {
+    /// The client's UUID for this decision.
+    pub key: String,
+    /// The authenticated sender: `device:<id>`, `oidc:<issuer>#<subject>`
+    /// or `web:token`. Compared, never shown.
+    pub actor: String,
+    /// The sender as shown (`app:phone#ab12cd34`, `web:<email>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+}
+
+impl Submission {
+    /// Bounded: a key and labels a client cannot grow without limit.
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        uuid::Uuid::parse_str(&self.key).is_ok()
+            && (1..=512).contains(&self.actor.len())
+            && self.by.as_ref().is_none_or(|by| by.len() <= 256)
+    }
+}
 /// Upper bound on [`Decision::evidence`].
 pub const MAX_EVIDENCE: usize = 16;
 const MAX_NEEDED_BYTES: usize = 1024;

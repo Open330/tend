@@ -56,6 +56,22 @@ struct DecisionCard: View {
                         .lineLimit(5)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                if case .question(let entry) = decision.kind, let updates = entry.updates, !updates.isEmpty {
+                    // What the asker added since asking: an answer is
+                    // checked against it.
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Added since it was asked")
+                            .font(TendType.meta.weight(.semibold))
+                            .foregroundStyle(TendInk.secondary)
+                        ForEach(updates, id: \.sequence) { update in
+                            Text(verbatim: update.body)
+                                .font(TendType.body)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("questionUpdates")
+                }
                 if let recommendation = decision.recommendation {
                     Label {
                         Text(verbatim: recommendation).foregroundStyle(.primary)

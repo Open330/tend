@@ -790,6 +790,20 @@ pub struct CollaborationReply {
     pub artifacts: Vec<String>,
     #[serde(with = "time::serde::rfc3339")]
     pub at: OffsetDateTime,
+    /// The operator decision's client key and sender
+    /// (`decision_submission_v1`); absent on every other reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission: Option<Box<crate::decision::Submission>>,
+}
+
+/// What an operator decision's reply is checked against
+/// (`decision_submission_v1`); empty for every other reply.
+#[derive(Debug, Default)]
+struct OperatorGuard {
+    generation: Option<u64>,
+    submission: Option<crate::decision::Submission>,
+    /// Seen's mark (`fyi.rs`), written with its reply.
+    seen: Option<fyi::SeenMark>,
 }
 
 /// A progress report or guidance update, separate from the one terminal reply.
@@ -1023,6 +1037,15 @@ impl CollaborationRequest {
     /// there, and pasting plus Enter would submit it with the request.
     pub fn awaits_turn_boundary(&self, recipient: &Participant) -> bool {
         self.user_authorized && !self.from.console && !recipient.accepts_peer_work()
+    }
+
+    /// What the person read when they decided: the sequence of the last
+    /// update on this request, 0 before any. An answer written against an
+    /// older generation did not see what the asker added since, so the
+    /// decision routes refuse it (`decision_submission_v1`).
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.updates.last().map_or(0, |update| update.sequence)
     }
 }
 
@@ -1720,6 +1743,10 @@ pub enum CollaborationError {
     InvalidReplyStatus,
     #[error("request {0} is already terminal")]
     AlreadyTerminal(String),
+    /// The person answered an older generation of an open request: the
+    /// asker added to it since. Nothing was recorded.
+    #[error("request {request} changed since it was read (now generation {generation})")]
+    Changed { request: String, generation: u64 },
     #[error("request {0} has already been claimed and can no longer be cancelled")]
     AlreadyClaimed(String),
     #[error(
@@ -3902,7 +3929,14 @@ impl CollaborationStore {
         report: Option<TaskReport>,
     ) -> Result<CollaborationRequest, CollaborationError> {
         self.reply_with_provenance(
-            caller, request_id, status, body, artifacts, report, None, None,
+            caller,
+            request_id,
+            status,
+            body,
+            artifacts,
+            report,
+            None,
+            OperatorGuard::default(),
         )
         .await
     }
@@ -3923,7 +3957,10 @@ impl CollaborationStore {
             Vec::new(),
             None,
             None,
-            Some(seen),
+            OperatorGuard {
+                seen: Some(seen),
+                ..OperatorGuard::default()
+            },
         )
         .await
     }
@@ -3948,7 +3985,53 @@ impl CollaborationStore {
             Vec::new(),
             None,
             Some(approval),
+            OperatorGuard::default(),
+        )
+        .await
+    }
+
+    /// The operator console's answer (`decision_submission_v1`). With a
+    /// `generation`, recorded only while the request is still at it (see
+    /// [`CollaborationRequest::generation`]), checked in the same
+    /// transaction as the reply: a newer one is
+    /// [`CollaborationError::Changed`] with nothing recorded. With a
+    /// `submission`, an existing reply is a replay only when it was recorded
+    /// under that same key and sender with the same content; any other
+    /// existing reply is [`CollaborationError::AlreadyTerminal`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn reply_as_operator(
+        &self,
+        caller: &Participant,
+        request_id: &str,
+        status: RequestStatus,
+        body: String,
+        approval: Option<OperatorApproval>,
+        generation: Option<u64>,
+        submission: Option<crate::decision::Submission>,
+    ) -> Result<CollaborationRequest, CollaborationError> {
+        if !caller.console || submission.as_ref().is_some_and(|s| !s.valid()) {
+            return Err(CollaborationError::InvalidOperatorApproval(
+                request_id.to_string(),
+            ));
+        }
+        let status = match approval.as_ref().map(|approval| approval.decision) {
+            Some(ApprovalDecision::Approved) => RequestStatus::Completed,
+            Some(ApprovalDecision::Declined) => RequestStatus::Declined,
+            None => status,
+        };
+        self.reply_with_provenance(
+            caller,
+            request_id,
+            status,
+            body,
+            Vec::new(),
             None,
+            approval,
+            OperatorGuard {
+                generation,
+                submission,
+                seen: None,
+            },
         )
         .await
     }
@@ -3963,8 +4046,13 @@ impl CollaborationStore {
         artifacts: Vec<String>,
         report: Option<TaskReport>,
         operator_approval: Option<OperatorApproval>,
-        seen: Option<fyi::SeenMark>,
+        guard: OperatorGuard,
     ) -> Result<CollaborationRequest, CollaborationError> {
+        let OperatorGuard {
+            generation: expected_generation,
+            submission,
+            seen,
+        } = guard;
         self.ensure_enabled()?;
         if !matches!(
             status,
@@ -4029,12 +4117,19 @@ impl CollaborationStore {
                     request_id.to_string(),
                 ));
             }
+            // With a submission key, only a reply recorded under that same
+            // key and sender is this decision again.
             let identical = |previous: &CollaborationReply| {
                 previous.status == status
                     && previous.body == body
                     && previous.artifacts == artifacts
                     && previous.report == report
                     && previous.operator_approval == operator_approval
+                    && submission.as_ref().is_none_or(|mine| {
+                        previous.submission.as_ref().is_some_and(|recorded| {
+                            recorded.key == mine.key && recorded.actor == mine.actor
+                        })
+                    })
             };
             // Seen: the mark and its reply in this one write, only on an open
             // FYI; whatever answered it first wins (`fyi.rs`).
@@ -4067,6 +4162,14 @@ impl CollaborationStore {
             if request.status.is_terminal() && !late {
                 return Err(CollaborationError::AlreadyTerminal(request_id.to_string()));
             }
+            if let Some(expected) = expected_generation {
+                if request.generation() != expected {
+                    return Err(CollaborationError::Changed {
+                        request: request_id.to_string(),
+                        generation: request.generation(),
+                    });
+                }
+            }
             if operator_approval.is_some() && !request.needs_human_response() {
                 return Err(CollaborationError::InvalidOperatorApproval(
                     request_id.to_string(),
@@ -4094,6 +4197,7 @@ impl CollaborationStore {
                 body,
                 artifacts,
                 at: OffsetDateTime::now_utc(),
+                submission: submission.map(Box::new),
             };
             if late {
                 if request.late_replies.len() >= 4 {
@@ -10544,6 +10648,7 @@ mod tests {
         unread.created_at = old;
         unread.status = RequestStatus::Completed;
         unread.reply = Some(CollaborationReply {
+            submission: None,
             operator_approval: None,
             report: None,
             status: RequestStatus::Completed,

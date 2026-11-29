@@ -316,6 +316,15 @@ final class AppModel {
     /// Per card: why its decision failed.
     private(set) var failures: [String: String] = [:]
     private(set) var busy: Set<String> = []
+    /// Whether the dashboard takes a submission key and the item's
+    /// generation with a decision (`decision_submission_v1`), from
+    /// `GET /api/device`.
+    private(set) var submitsDecisions = false
+    /// Per card: the decision sent and its submission key, kept while it
+    /// is not confirmed so every retry of it is the same submission.
+    private var submissions: [String: (sent: String, key: String)] = [:]
+    /// Waits between automatic retries of a decision whose answer was lost.
+    static var decisionRetryDelays: [UInt64] = [400_000_000, 1_500_000_000]
     /// What each reported result changed, one entry per host and review,
     /// kept across redraws until the device's access changes. Each view
     /// observes only its own entry.
@@ -419,6 +428,7 @@ final class AppModel {
             let info = try await client.device()
             guard session == mine, capability == generation else { return }
             pushSupport = info.push
+            submitsDecisions = info.features.contains("decision_submission")
             // A read that started before a write says nothing about now. An
             // older tend does not say at all: then the last write's answer
             // stands for a few minutes (one launch's burst), and a later
@@ -796,6 +806,8 @@ final class AppModel {
         seenHeld = []
         fleetProblem = nil
         features = []
+        submitsDecisions = false
+        submissions = [:]
         scope = .decide
         loaded = false
         historyLoaded = false
@@ -1203,21 +1215,69 @@ final class AppModel {
 
     // MARK: Deciding
 
-    private func act(_ decision: PendingDecision, done: String, _ call: (DashboardClient) async throws -> Void) async -> Bool {
+    /// The key for this card's decision: the one already used for exactly
+    /// `sent`, else a new one. An edited answer is a new submission.
+    private func submissionKey(_ decision: PendingDecision, _ sent: String) -> String? {
+        guard submitsDecisions else { return nil }
+        if let held = submissions[decision.id], held.sent == sent { return held.key }
+        let key = UUID().uuidString.lowercased()
+        submissions[decision.id] = (sent, key)
+        return key
+    }
+
+    /// Whether a failure leaves the decision unknown: no answer, a 5xx, or
+    /// still being recorded. Retried with the same submission.
+    static func unconfirmed(_ error: Error) -> Bool {
+        switch error {
+        case DashboardError.transport: true
+        case DashboardError.server(let status, _): status >= 500
+        default: false
+        }
+    }
+
+    /// Send one decision. With a submission key, an unconfirmed failure is
+    /// retried a few times under the same key; the host reads what is
+    /// recorded before writing, so the asker never gets it twice.
+    private func act(_ decision: PendingDecision, done: String, sent: String?, _ call: @escaping (DashboardClient, String?) async throws -> Void) async -> Bool {
         guard let client else { return false }
         let mine = session
         busy.insert(decision.id)
         defer { busy.remove(decision.id) }
+        let key = sent.flatMap { submissionKey(decision, $0) }
         do {
-            try await call(client)
+            var attempt = 0
+            while true {
+                do {
+                    try await call(client, key)
+                    break
+                } catch where key != nil && Self.unconfirmed(error) && attempt < Self.decisionRetryDelays.count {
+                    try? await Task.sleep(nanoseconds: Self.decisionRetryDelays[attempt])
+                    attempt += 1
+                    guard session == mine else { return false }
+                }
+            }
             guard session == mine else { return false }
             failures[decision.id] = nil
-            outcome = done
+            submissions[decision.id] = nil
+            outcome = key == nil ? done : "\(done) \(String(localized: "Recorded."))"
             await refresh()
             await refreshHistory()
             return true
+        } catch DashboardError.decided(let receipt) {
+            guard session == mine else { return false }
+            // Settled without this decision: a new one gets a new key.
+            submissions[decision.id] = nil
+            failures[decision.id] = receipt.text
+            await refresh()
+            return false
         } catch {
             guard session == mine else { return false }
+            if key != nil, Self.unconfirmed(error) {
+                // Not known to be recorded: the draft and the key stay.
+                failures[decision.id] = DecisionReceipt.stillPending
+                return false
+            }
+            submissions[decision.id] = nil
             failures[decision.id] = handle(error, session: mine)
             return false
         }
@@ -1226,8 +1286,10 @@ final class AppModel {
     func answer(_ decision: PendingDecision, text: String, declined: Bool = false) async -> Bool {
         guard case .question(let entry) = decision.kind else { return false }
         let host = decision.hostIsLocal ? nil : decision.host
-        return await act(decision, done: declined ? String(localized: "Declined.") : String(localized: "Answered.")) {
-            try await $0.answer(requestID: entry.requestID, answer: text, declined: declined, host: host)
+        let generation = submitsDecisions ? entry.generation : nil
+        let sent = "answer\u{0}\(declined)\u{0}\(generation.map(String.init) ?? "")\u{0}\(text)"
+        return await act(decision, done: declined ? String(localized: "Declined.") : String(localized: "Answered."), sent: sent) {
+            _ = try await $0.answer(requestID: entry.requestID, answer: text, declined: declined, host: host, submission: $1, generation: generation)
         }
     }
 
@@ -1317,8 +1379,8 @@ final class AppModel {
     func keep(_ decision: PendingDecision) async -> Bool {
         guard case .question(let entry) = decision.kind, let unanswerable = entry.unanswerable else { return false }
         let host = decision.hostIsLocal ? nil : decision.host
-        return await act(decision, done: String(localized: "Back in Your turn.")) {
-            try await $0.keep(requestID: entry.requestID, episode: unanswerable.episode, host: host)
+        return await act(decision, done: String(localized: "Back in Your turn."), sent: nil) { client, _ in
+            try await client.keep(requestID: entry.requestID, episode: unanswerable.episode, host: host)
         }
     }
 
@@ -1370,8 +1432,10 @@ final class AppModel {
         case .returned: String(localized: "Returned.")
         case .withdrawn: String(localized: "Withdrawn.")
         }
-        return await act(decision, done: done) {
-            try await $0.review(id: item.id, disposition: disposition, note: note, option: option, host: host)
+        let generation = submitsDecisions ? item.generation : nil
+        let sent = "review\u{0}\(disposition.rawValue)\u{0}\(option ?? "")\u{0}\(generation.map(String.init) ?? "")\u{0}\(note ?? "")"
+        return await act(decision, done: done, sent: sent) {
+            _ = try await $0.review(id: item.id, disposition: disposition, note: note, option: option, host: host, submission: $1, generation: generation)
         }
     }
 }
@@ -1634,19 +1698,37 @@ extension AppModel {
         case .failure(let refusal): return .refused(refusal)
         }
         let host = decision.hostIsLocal ? nil : decision.host
+        // One submission for this button press, sent again once if its
+        // answer is lost: the host reads what it recorded first
+        // (`decision_submission_v1`).
+        let keyed = info.features.contains("decision_submission")
+        let submission = keyed ? UUID().uuidString.lowercased() : nil
+        func twice(_ send: () async throws -> Void) async throws {
+            do {
+                try await send()
+            } catch where keyed && Self.unconfirmed(error) {
+                try await send()
+            }
+        }
         do {
             switch (action, decision.kind) {
             case (PushCategory.accept, .result(let item)):
-                try await client.review(id: item.id, disposition: .accepted, note: nil, option: nil, host: host, via: "notification")
+                let generation = keyed ? item.generation : nil
+                try await twice { _ = try await client.review(id: item.id, disposition: .accepted, note: nil, option: nil, host: host, via: "notification", submission: submission, generation: generation) }
                 return .done(String(localized: "Accepted."))
             case (PushCategory.sendBack, .result(let item)):
                 // The note is optional: an empty one returns it without.
                 let note = text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? text : nil
-                try await client.review(id: item.id, disposition: .returned, note: note, option: nil, host: host, via: "notification")
+                let generation = keyed ? item.generation : nil
+                try await twice { _ = try await client.review(id: item.id, disposition: .returned, note: note, option: nil, host: host, via: "notification", submission: submission, generation: generation) }
                 return .done(String(localized: "Returned."))
             case (PushCategory.answer, .question(let entry)):
                 guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .refused(.changed) }
-                try await client.answer(requestID: entry.requestID, answer: text, declined: false, host: host, via: "notification")
+                // The generation the notification showed: the question as
+                // asked. One the host cannot say is decided at Home.
+                if keyed, entry.generation != 0 { return .refused(.changed) }
+                let generation: UInt64? = keyed ? 0 : nil
+                try await twice { _ = try await client.answer(requestID: entry.requestID, answer: text, declined: false, host: host, via: "notification", submission: submission, generation: generation) }
                 return .done(String(localized: "Answered."))
             default:
                 return .refused(.otherKind)
@@ -1656,6 +1738,7 @@ extension AppModel {
             // relay to another host, say) or a lost answer may have come
             // after the decision was taken.
             switch error {
+            case .decided: return .refused(.changed)
             case .server(let status, _) where (400..<500).contains(status): return .refused(.changed)
             case .signedOut: return .refused(.otherChannel)
             default: return .unknown

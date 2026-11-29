@@ -226,6 +226,10 @@ img.logo { display: block; }
 .d-head .more { margin: -4px -6px -4px 0; }
 .d-title { font-weight: 600; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; }
 .d-detail { font-size: var(--size-detail); color: var(--text-secondary); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; overflow-wrap: anywhere; }
+/* What the asker added since asking (decision_submission_v1). */
+.d-updates { display: flex; flex-direction: column; gap: 4px; border-left: 2px solid var(--border); padding-left: 8px; }
+.d-updates-head { font-size: var(--size-meta); color: var(--text-secondary); font-weight: 600; }
+.d-update { font-size: var(--size-detail); overflow-wrap: anywhere; white-space: pre-wrap; }
 .d-rec { display: flex; gap: 6px; font-size: var(--size-detail); color: var(--text-secondary); }
 .d-rec .icon { color: var(--orange); margin-top: 1px; }
 .checks { display: grid; gap: 3px; font-size: var(--size-detail); }

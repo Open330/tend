@@ -241,6 +241,9 @@ function decisionUnit(item, host, index) {
       work: item.work_id ? { workspace: item.workspace_id || null, work: String(item.work_id) } : null,
       keepable: host.subject_check === true,
       closable: host.close_unanswerable === true,
+      // Sent back with the answer (`decision_submission_v1`).
+      generation: Number.isInteger(item.generation) ? item.generation : null,
+      updates: Array.isArray(item.updates) ? item.updates.filter((u) => u && typeof u.body === "string") : [],
       ...decisionFields(item.decision, null),
     };
   }
@@ -262,6 +265,7 @@ function decisionUnit(item, host, index) {
       detail: needed ? String(item.summary || "") : "",
       since: item.requested_at || null,
       project: repoOf(found?.agent?.cwd) || (target.kind === "work" ? String(target.workspace || "") : ""),
+      generation: Number.isInteger(item.generation) ? item.generation : null,
       askerSession: target.session_id || null,
       work: target.work ? { workspace: target.workspace || null, work: String(target.work) } : null,
       // Another host's diff is read only under control mode.
