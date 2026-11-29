@@ -22,6 +22,17 @@ pub(super) async fn handle(
                 ctx.work_up.task(request, host.as_deref(), true).await,
             )))
         }
+        RequestBody::TaskStartNeedsDaemon => {
+            turn.kind = "task_start_needs_daemon";
+            let agent = matches!(
+                Box::pin(declarer(ctx, conn)).await,
+                crate::work_verify::Declarer::Agent { .. }
+            );
+            Ok(Flow::Respond(Response {
+                task_start_needs_daemon: Some(agent),
+                ..Response::ok()
+            }))
+        }
         RequestBody::TaskStart { request, host } => {
             turn.kind = "task_start";
             Ok(Flow::Respond(task_response(

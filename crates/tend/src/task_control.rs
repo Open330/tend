@@ -11,6 +11,33 @@ use crate::work_control::{self, WorkCommandLimits, WorkCommandOutput};
 
 /// Daemons that serve `task_preview` and `task_start`.
 pub const CAPABILITY: &str = "task_start_v1";
+pub const CHECKOUT_DECLARER_CAPABILITY: &str = "task_checkout_declarer_v1";
+
+const TASK_CHILD_PARENT: &str = "TEND_TASK_START_PARENT_PID";
+
+/// A daemon-launched `tend new` implements the task-start request locally.
+/// This marker only prevents forwarding it again. It grants no IPC authority.
+#[must_use]
+pub fn is_task_start_child() -> bool {
+    std::env::var(TASK_CHILD_PARENT)
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .is_some_and(|pid| {
+            crate::adapters::proc_ancestry::parent_pid(std::process::id()) == Some(pid)
+        })
+}
+
+pub(crate) async fn execute_local(
+    args: &[String],
+    socket: &std::path::Path,
+) -> Result<WorkCommandOutput, work_control::WorkCommandError> {
+    let mut command = tokio::process::Command::new(work_control::resolve_tend_binary());
+    command
+        .args(args)
+        .env("TEND_SOCKET", socket)
+        .env(TASK_CHILD_PARENT, std::process::id().to_string());
+    work_control::run_bounded(command, args, None, LIMITS).await
+}
 
 /// A task start waits for the worktree and the agent's readiness: the same
 /// bound as `work up`, which provisions worktrees too.

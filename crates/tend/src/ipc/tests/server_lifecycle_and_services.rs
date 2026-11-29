@@ -2848,6 +2848,7 @@ async fn work_edit_checkout_requires_the_operator_over_ipc() {
         ..WorkEdit::default()
     };
     let operator = WorkIdentity::new("web", "TASK-OPERATOR");
+    assert!(!client.task_start_needs_daemon().await.unwrap());
     let record = client.work_edit(&operator, &edit).await.unwrap();
     assert_eq!(record.plan.unwrap().checkout, Some(checkout));
 
@@ -2865,6 +2866,7 @@ async fn work_edit_checkout_requires_the_operator_over_ipc() {
         })
         .await;
     let agent = WorkIdentity::new("web", "TASK-AGENT");
+    assert!(client.task_start_needs_daemon().await.unwrap());
     let error = client.work_edit(&agent, &edit).await.unwrap_err();
     assert!(error.to_string().contains("only the person"), "{error}");
     assert!(client.work_record_show(&agent).await.is_err());

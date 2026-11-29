@@ -353,6 +353,7 @@ async fn route(
         | RequestBody::WorkCommand { .. }
         | RequestBody::AgentStart { .. }
         | RequestBody::TaskPreview { .. }
+        | RequestBody::TaskStartNeedsDaemon
         | RequestBody::TaskStart { .. }
         | RequestBody::MuxSnapshotList
         | RequestBody::MuxSnapshotSave
