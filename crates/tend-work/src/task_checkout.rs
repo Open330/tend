@@ -121,7 +121,19 @@ pub fn snapshot(source: &Path, parent: Option<&str>) -> Result<String> {
     let result = (|| {
         let with_index =
             |args: &[&str]| git_env(source, args, &[("GIT_INDEX_FILE", index.as_os_str())]);
-        if let Some(parent) = parent {
+        // Start from the real index, so a file staged and then ignored is
+        // still in the tree; `add -A` then takes every file's content from
+        // disk. Without an index yet, start from the parent.
+        let real = PathBuf::from(
+            git(
+                source,
+                ["rev-parse", "--path-format=absolute", "--git-path", "index"],
+            )?
+            .trim(),
+        );
+        if real.exists() {
+            std::fs::copy(&real, &index).context("copy the index")?;
+        } else if let Some(parent) = parent {
             with_index(&["read-tree", parent])?;
         }
         with_index(&["add", "-A", "--", ":/"])?;
@@ -147,10 +159,35 @@ pub fn snapshot(source: &Path, parent: Option<&str>) -> Result<String> {
     result
 }
 
-/// The ref that keeps a task's start snapshot from being collected.
+/// The ref that keeps a task's start snapshot from being collected. Each
+/// id is one ref component: anything Git does not allow in one, and `%`,
+/// is written as `%XX`.
 #[must_use]
 pub fn snapshot_ref(workspace: &str, work: &str) -> String {
-    format!("refs/tend/task/{workspace}/{work}/start")
+    format!(
+        "refs/tend/task/{}/{}/start",
+        ref_component(workspace),
+        ref_component(work)
+    )
+}
+
+fn ref_component(raw: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(raw.len());
+    for (index, byte) in raw.bytes().enumerate() {
+        let plain = byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'_')
+            || (byte == b'.' && index > 0);
+        if plain {
+            out.push(char::from(byte));
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    if out.to_ascii_lowercase().ends_with(".lock") || out.contains("..") {
+        out = out.replace('.', "%2E");
+    }
+    out
 }
 
 pub fn pin(source: &Path, refname: &str, commit: &str) -> Result<()> {
@@ -232,20 +269,35 @@ pub fn ensure_worktree(
         work: work.to_owned(),
     };
     if root.exists() {
-        let ours = receipts_enabled()
-            .then(|| own_receipt(root, workspace, work))
-            .flatten();
+        // Compare resolved paths: a symlinked parent is still this tree.
+        let resolved = tend::paths::canonicalize(root)?;
+        let root = resolved.as_path();
         let head = git(root, ["rev-parse", "HEAD"]).ok();
         let on_branch = git(root, ["symbolic-ref", "--quiet", "--short", "HEAD"])
             .is_ok_and(|out| out.trim() == branch);
         let at_base = head.as_deref().map(str::trim) == Some(base_commit);
-        let mine = !receipts_enabled() || ours.is_some();
-        if mine && on_branch && at_base && toplevel(root).as_deref() == Some(root) {
-            if let Some(mut receipt) = ours {
-                if receipt.state == tend::worktree_receipt::ReceiptState::Creating {
-                    receipt.mark_created(Some(base_commit.to_owned()))?;
+        let same_repo = common_dir(root).is_some() && common_dir(root) == common_dir(source);
+        let shape = on_branch && at_base && same_repo && toplevel(root).as_deref() == Some(root);
+        let owned = if receipts_enabled() {
+            match own_receipt(root, workspace, work) {
+                // Made and marked: the mark and the common dir must match.
+                Some(receipt) if receipt.state == tend::worktree_receipt::ReceiptState::Created => {
+                    receipt.owns_at(root) == Some(true)
                 }
+                // Git made it, then the receipt was not completed: finish
+                // it now (saved) when the tree is exactly what was asked.
+                Some(receipt) if shape => {
+                    receipt
+                        .finish(Some(base_commit.to_owned()))
+                        .context("complete the worktree receipt")?;
+                    true
+                }
+                _ => false,
             }
+        } else {
+            true
+        };
+        if owned && shape {
             return Ok(Worktree {
                 root: root.to_path_buf(),
                 branch: branch.to_owned(),
@@ -318,6 +370,15 @@ pub fn ensure_worktree(
     })
 }
 
+fn common_dir(dir: &Path) -> Option<PathBuf> {
+    let out = git(
+        dir,
+        ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .ok()?;
+    tend::paths::canonicalize(Path::new(out.trim())).ok()
+}
+
 fn receipts_enabled() -> bool {
     !cfg!(any(test, feature = "test-no-receipts"))
 }
@@ -329,7 +390,9 @@ fn own_receipt(
 ) -> Option<tend::worktree_receipt::WorktreeReceipt> {
     use tend::worktree_receipt::{ReceiptOrigin, ReceiptState};
     tend::worktree_receipt::list().into_iter().find(|receipt| {
-        receipt.location() == root
+        // The receipt holds the path as given; compare it resolved too.
+        (receipt.location() == root
+            || tend::paths::canonicalize(receipt.location()).is_ok_and(|path| path == root))
             && matches!(
                 receipt.state,
                 ReceiptState::Creating | ReceiptState::Created
@@ -472,6 +535,29 @@ mod tests {
         let later = snapshot(&repo, Some(&head)).unwrap();
         let diff = git(&repo, ["diff", "--name-only", &snap, &later]).unwrap();
         assert_eq!(diff.trim(), "later.txt");
+    }
+
+    #[test]
+    fn a_file_staged_and_then_ignored_stays_in_the_snapshot() {
+        let (_dir, repo) = repo();
+        std::fs::write(repo.join("staged.txt"), "s\n").unwrap();
+        run(&repo, &["add", "staged.txt"]);
+        std::fs::write(repo.join(".gitignore"), "ignored\nstaged.txt\n").unwrap();
+        let head = inspect(&repo).unwrap().head.unwrap();
+        let snap = snapshot(&repo, Some(&head)).unwrap();
+        let files = git(&repo, ["ls-tree", "--name-only", &snap]).unwrap();
+        assert!(files.contains("staged.txt"), "{files}");
+    }
+
+    #[test]
+    fn snapshot_refs_are_valid_for_any_workspace_name() {
+        let (_dir, repo) = repo();
+        let head = inspect(&repo).unwrap().head.unwrap();
+        for workspace in ["my project", "a..b", "x.lock", ".hidden", "100%"] {
+            let name = snapshot_ref(workspace, "TASK-X");
+            pin(&repo, &name, &head).unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+        assert_ne!(snapshot_ref("a b", "T"), snapshot_ref("a%20b", "T"));
     }
 
     #[test]

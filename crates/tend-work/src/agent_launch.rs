@@ -937,6 +937,7 @@ fn native_outcome(
             pane: None,
             session: Some(id.to_owned()),
             alias: None,
+            waits_for_you: false,
         })),
         state => Err(anyhow::Error::new(NotStarted {
             message: format!(
@@ -950,6 +951,7 @@ fn native_outcome(
             pane: None,
             session: Some(id.to_owned()),
             alias: None,
+            waits_for_you: state == State::Blocked,
         })),
     }
 }
@@ -1142,6 +1144,10 @@ pub struct NotStarted {
     /// The pipeline alias it was launched for, when `work up` knows it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
+    /// The agent is up and stopped at a startup prompt for the person (a
+    /// trust or permission dialog), as opposed to failed, exited or capped.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waits_for_you: bool,
 }
 
 impl std::fmt::Display for NotStarted {
@@ -1158,6 +1164,19 @@ fn not_started(message: String, pane: Option<&str>) -> anyhow::Error {
         pane: pane.map(str::to_owned),
         session: None,
         alias: None,
+        waits_for_you: false,
+    })
+}
+
+/// A launch kept on `pane`; `waits_for_you` when it stopped at a startup
+/// prompt for the person.
+fn kept_for(message: String, pane: &str, waits_for_you: bool) -> anyhow::Error {
+    anyhow::Error::new(NotStarted {
+        message,
+        pane: Some(pane.to_owned()),
+        session: None,
+        alias: None,
+        waits_for_you,
     })
 }
 
@@ -2037,12 +2056,13 @@ fn await_ready(
             if state == State::Exited {
                 return Err(not_started(format!("did not start: {reason}"), kept));
             }
-            return Err(not_started(
+            return Err(kept_for(
                 format!(
                     "did not start: {reason}; pane {pane} is kept{}",
                     if blocked { " for you to answer" } else { "" }
                 ),
-                Some(pane),
+                pane,
+                blocked,
             ));
         }
     }

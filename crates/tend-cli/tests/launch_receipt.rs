@@ -446,6 +446,7 @@ fn new_task_returns_the_managed_execution_and_keeps_its_record_after_close() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // one walk through busy, refused, isolated
 fn a_second_task_in_a_busy_checkout_is_steered_to_its_own_worktree() {
     let scratch = Scratch::new();
     let project = scratch.root.path().join("busy-project");

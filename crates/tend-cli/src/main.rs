@@ -295,11 +295,15 @@ enum Cmd {
         action: IdentityCmd,
     },
     /// Summarize retained prompt history, live agents, and session duration.
+    /// Labs: listed by `tend --help --all` (see `help_groups::ADVANCED`).
+    #[command(hide = true)]
     Stats(stats::StatsCommand),
     /// Former name of `tend stats report`.
     #[command(hide = true)]
     Report(stats::ReportInvocation),
     /// Explore agent work/wait/error intervals as an interactive timeline.
+    /// Labs: listed by `tend --help --all`.
+    #[command(hide = true)]
     Timeline(timeline::Args),
     /// The Work board: `tend watch` opened on its board screen, tracking Work,
     /// Runs, external issues, agents and their collaboration.
@@ -1002,6 +1006,7 @@ enum WorkCmd {
     Init(work_init::InitArgs),
     /// Draft one pipeline from a description as the JSON `work pipeline
     /// set` reads, with a read-only agent turn. Prints it; writes nothing.
+    #[command(hide = true)]
     Compose(work_compose::ComposeArgs),
     /// Converge a Work's current Run to its pipeline: optionally link an
     /// external issue, route the Work, and create missing agent sessions.
@@ -1040,11 +1045,14 @@ enum WorkCmd {
     Options(work_options::OptionsArgs),
     /// Built-in pipeline presets: list them, or write one into config.toml
     /// as `[pipeline.<name>]` without spending an agent turn.
+    #[command(hide = true)]
     Preset(work_options::PresetArgs),
     /// Write, replace, or remove a `[pipeline.<name>]` from the JSON shape
     /// `work options` prints, so an editor never parses config.toml.
+    #[command(hide = true)]
     Pipeline(work_pipeline::PipelineArgs),
     /// Add, update, or remove one `[[route]]` by its `match` regex.
+    #[command(hide = true)]
     Route(work_pipeline::RouteArgs),
 }
 
@@ -1248,17 +1256,19 @@ fn collaboration_client_kind(command: &Cmd) -> CollaborationClientKind {
     }
 }
 
-/// Parse argv with the grouped top-level help (see `help_groups`).
+/// Parse argv with the grouped top-level help (see `help_groups`). Help
+/// with `--all` also lists the Labs and authoring commands it hides.
 fn parse_args() -> Args {
     use clap::{CommandFactory, FromArgMatches};
-    let command = Args::command();
+    let (argv, all) = help_groups::take_help_all(std::env::args_os().collect());
+    let command = help_groups::with_advanced(Args::command(), all);
     let template = format!(
         "{{before-help}}{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\n{}\
          Options:\n{{options}}{{after-help}}",
-        help_groups::grouped_commands(&command)
+        help_groups::grouped_commands(&command, all)
     );
     let mut command = command.help_template(template);
-    let matches = command.clone().get_matches();
+    let matches = command.clone().get_matches_from(argv);
     stats::check_flag_placement(&mut command, &matches).unwrap_or_else(|error| error.exit());
     Args::from_arg_matches(&matches).unwrap_or_else(|error| error.exit())
 }

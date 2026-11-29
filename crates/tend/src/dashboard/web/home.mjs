@@ -5,7 +5,7 @@
 // Windows app, in which case the page never sees it) or the OIDC operator
 // session cookie. Everything an agent wrote is set with textContent only.
 
-import { boardAttention, buildBoard, byProject, digest, fromServerBoard, hostHue, keepPayload, LANES, productOf, replyTarget, reviewQueue, sameTarget, TEND_PROJECT, withLater } from "./home-board.mjs";
+import { boardAttention, buildBoard, byProject, digest, fromServerBoard, historyComplete, hostHue, keepPayload, LANES, productOf, replyTarget, reviewQueue, sameTarget, TEND_PROJECT, withLater } from "./home-board.mjs";
 import { languageOf, relativeTime, stringsFor, textOf } from "./home-strings.mjs";
 import { itemHash, linkedHostOf, linkedItemOf } from "./needs-model.mjs";
 import { mountExplore } from "./explore.mjs";
@@ -1866,6 +1866,8 @@ function renderHeader(board) {
   // Shown to whoever may write, like the Mac's; where this host turned
   // dashboard starts off, the sheet says so instead of starting.
   $("start-work").hidden = !canWrite();
+  // The empty Home offers the same start where it is allowed at all.
+  $("empty-start-work").hidden = !canWrite();
 }
 
 function fillSelect(select, all, values, current) {
@@ -1940,11 +1942,14 @@ function render() {
   renderHeader(board);
   renderStatus(board);
   const lanes = $("lanes");
-  // "No work yet" only when every read answered and nothing is noted: an
+  // "No tasks yet" only when every read answered and nothing is noted: an
   // empty board beside a failed Fleet read is not an empty fleet.
   const quiet = !Object.values(state.errors).some(Boolean) && LANES.every((lane) => !board.lanes[lane].notes.length);
   // Never all clear on a partial read: what could not be read may need you.
-  const nothing = board.empty && quiet && !board.partial && Boolean(state.data.decisions || state.data.server) && !board.reviewedCount;
+  // "No tasks yet" also promises a started agent shows up here: only
+  // with an agent inventory read: the board or the Fleet snapshot (a
+  // queue-only read keeps the plain lanes).
+  const nothing = board.empty && quiet && !board.partial && Boolean(state.data.decisions || state.data.server) && Boolean(state.data.server || state.data.fleet) && historyComplete(state.data.history, (state.data.server?.hosts || state.data.fleet?.hosts || []).map((host) => host.alias)) && !board.reviewedCount;
   $("empty-board").hidden = !nothing;
   lanes.hidden = nothing;
   const columns = LANES.map((lane) => renderLane(lane, board.lanes[lane]));
@@ -2405,6 +2410,7 @@ function dropPrivate() {
   $("filter-label").textContent = S.filter;
   for (const menu of document.querySelectorAll("details.menu[open]")) menu.open = false;
   $("start-work").hidden = true;
+  $("empty-start-work").hidden = true;
   $("start-work-id").value = "";
   $("start-body").value = "";
   $("start-dialog").close?.();
@@ -2560,6 +2566,7 @@ function currentBoard({ filtered = true } = {}) {
 
 function wireStartWork() {
   const dialog = $("start-dialog");
+  $("empty-start-work").addEventListener("click", () => $("start-work").click());
   $("start-work").addEventListener("click", () => {
     const allowed = Boolean(state.data.access?.capabilities?.work_start);
     $("start-error").textContent = allowed ? "" : S.startNotAllowed;
