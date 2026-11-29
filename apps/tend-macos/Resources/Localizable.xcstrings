@@ -2657,6 +2657,16 @@
         }
       }
     },
+    "Claude Code and Antigravity CLI start with --dangerously-skip-permissions, Codex with --yolo. The agent then edits files and runs commands with your access, not only in the project folder, and does not ask first. Tend remembers this for later starts here; untick it to stop." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Claude Code와 Antigravity CLI는 --dangerously-skip-permissions로, Codex는 --yolo로 시작합니다. 에이전트는 먼저 묻지 않고 내 권한으로 파일을 고치고 명령을 실행하며, 프로젝트 폴더 밖도 건드릴 수 있습니다. Tend는 이 선택을 기억해 이후 이곳에서 시작할 때도 적용합니다. 그만두려면 체크를 해제하세요."
+          }
+        }
+      }
+    },
     "Close %lld" : {
       "localizations" : {
         "ko" : {
@@ -3067,16 +3077,6 @@
         }
       }
     },
-    "Let the agent edit files and run commands in this folder without asking" : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "에이전트가 묻지 않고 이 폴더의 파일을 고치고 명령을 실행하도록 허용"
-          }
-        }
-      }
-    },
     "Listing servers needs an updated tendd; update tend and restart tendd" : {
       "localizations" : {
         "ko" : {
@@ -3457,6 +3457,16 @@
         }
       }
     },
+    "Start agents from Home without permission prompts" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "홈에서 권한 확인 없이 에이전트 시작"
+          }
+        }
+      }
+    },
     "Start Work with a team…" : {
       "localizations" : {
         "ko" : {
@@ -3583,16 +3593,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Tend는 이 터미널 세션을 보기만 하고 그대로 둡니다. 여기서 에이전트를 시작하면 홈에 저절로 나타납니다."
-          }
-        }
-      }
-    },
-    "Tend starts agents with their permission prompts off, so the agent works on the task right away. Pick a folder you are happy for it to change." : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Tend는 에이전트의 권한 확인을 끈 채로 시작하므로, 에이전트가 바로 작업에 들어갑니다. 바뀌어도 괜찮은 폴더를 고르세요."
           }
         }
       }

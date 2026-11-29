@@ -20,7 +20,8 @@ enum FleetStartTask {
             && !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    /// Set once the person ticked "without asking" in the box.
+    /// The person's standing yes, for every later start from this box,
+    /// until they untick it.
     static let allowsUnattendedKey = "tend.home.startTask.allowsUnattended"
 
     /// The draft is cleared after a start only when it is still the text
@@ -177,12 +178,9 @@ struct FleetStartTaskBox: View {
                     Button("Start Work with a team…") { model.presentWorkStart() }
                         .buttonStyle(.link)
                         .disabled(!isConnected)
-                    // The sheet takes the half-typed task over.
-                    Button("New Agent…") {
-                        let handed = prompt
-                        launcher.homeTaskDraft = ""
-                        model.presentNewAgent(prompt: handed.isEmpty ? nil : handed)
-                    }
+                    // The task stays here: the sheet starts its own agent and
+                    // never inherits a prompt past this box's consent.
+                    Button("New Agent…") { model.presentNewAgent() }
                         .buttonStyle(.link)
                         .disabled(!isConnected)
                     Button("Take the tour") {
@@ -288,9 +286,9 @@ struct FleetStartTaskBox: View {
             }
 
             VStack(alignment: .leading, spacing: TendSpace.xs) {
-                Toggle("Let the agent edit files and run commands in this folder without asking", isOn: $allowsUnattended)
+                Toggle("Start agents from Home without permission prompts", isOn: $allowsUnattended)
                     .toggleStyle(.checkbox)
-                Text("Tend starts agents with their permission prompts off, so the agent works on the task right away. Pick a folder you are happy for it to change.")
+                Text("Claude Code and Antigravity CLI start with --dangerously-skip-permissions, Codex with --yolo. The agent then edits files and runs commands with your access, not only in the project folder, and does not ask first. Tend remembers this for later starts here; untick it to stop.")
                     .font(TendType.detail)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
