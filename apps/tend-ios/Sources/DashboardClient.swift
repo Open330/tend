@@ -295,6 +295,7 @@ struct StartWorkRequest: Sendable, Hashable {
     var worktree: Bool = false
     var sharedCheckout: Bool = false
     var expectHead: String? = nil
+    var previewReceipt: String? = nil
 
     var bodyJSON: [String: Any] {
         if let taskJSON {
@@ -310,6 +311,7 @@ struct StartWorkRequest: Sendable, Hashable {
             "worktree": worktree, "shared_checkout": sharedCheckout,
         ]
         if let expectHead { body["expect_head"] = expectHead }
+        if let previewReceipt { body["preview_receipt"] = previewReceipt }
         return body
     }
 }
@@ -323,6 +325,7 @@ struct TaskPreview: Decodable, Sendable, Equatable {
     let blocked: Blocked?
     let recommendWorktree: Bool
     let headCommit: String?
+    let previewReceipt: String?
     let dirty: Bool
     let busy: Bool
     let busyTitles: [String]
@@ -333,6 +336,7 @@ struct TaskPreview: Decodable, Sendable, Equatable {
         case busyTitles = "busy_titles"
         case recommendWorktree = "recommend_worktree"
         case headCommit = "head_commit"
+        case previewReceipt = "preview_receipt"
         case worktreeBlocked = "worktree_blocked"
     }
 }

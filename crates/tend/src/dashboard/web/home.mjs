@@ -2897,7 +2897,7 @@ function wireStartWork() {
     return {
       project: project.value, agent: agent.value, request: prompt.value.trim(),
       worktree: checkout.value === "worktree", shared_checkout: shared.checked,
-      expect_head: checkoutInfo?.head_commit,
+      expect_head: checkoutInfo?.head_commit, preview_receipt: checkoutInfo?.preview_receipt,
     };
   }
 
@@ -3097,7 +3097,10 @@ function wireStartWork() {
       setTimeout(refresh, 600);
     } catch (error) {
       if (error.auth && error.status === 401) return lostAccess(error);
-      if (generation === opened) errorLine.textContent = error.status === 501 ? S.startNotAllowed : error.message;
+      if (generation === opened) {
+        errorLine.textContent = error.status === 501 ? S.startNotAllowed : error.message;
+        if (!useTeam && error.status === 409 && !retry?.saved) preview();
+      }
     } finally {
       pending = false;
       update();

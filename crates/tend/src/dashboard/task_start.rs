@@ -1,6 +1,10 @@
 //! Browser and operate-device adapters for the daemon's local task launcher.
 
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{Arc, LazyLock},
+};
 
 use axum::{
     extract::State,
@@ -8,6 +12,8 @@ use axum::{
     response::{IntoResponse, Response},
     Extension, Json,
 };
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -64,7 +70,7 @@ pub struct TaskLauncher {
     pub run: RunTask,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskInput {
     pub host: Option<String>,
@@ -76,6 +82,7 @@ pub struct TaskInput {
     #[serde(default)]
     pub shared_checkout: bool,
     pub expect_head: Option<String>,
+    preview_receipt: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -85,6 +92,38 @@ pub(super) struct StartBody {
     task: TaskInput,
     #[serde(default)]
     retry: bool,
+}
+
+// A preview ID can select an existing task on replay. Only accept IDs
+// issued here, bound to the inputs that determine the task and its checkout.
+static PREVIEW_KEY: LazyLock<[u8; 32]> = LazyLock::new(|| {
+    let mut key = [0; 32];
+    key[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    key[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    key
+});
+
+fn preview_mac(task: &TaskInput, id: &str, head: Option<&str>) -> Hmac<sha2::Sha256> {
+    let mut mac = Hmac::new_from_slice(&*PREVIEW_KEY).expect("HMAC accepts a 32-byte key");
+    let fields = (
+        &task.host,
+        &task.project,
+        &task.agent,
+        task.request.trim(),
+        id,
+        head,
+    );
+    mac.update(&serde_json::to_vec(&fields).expect("task preview fields serialize"));
+    mac
+}
+
+fn checked_preview_id(task: &TaskInput) -> Option<&str> {
+    let (id, signature) = task.preview_receipt.as_deref()?.split_once('.')?;
+    let signature = URL_SAFE_NO_PAD.decode(signature).ok()?;
+    preview_mac(task, id, task.expect_head.as_deref())
+        .verify_slice(&signature)
+        .ok()?;
+    Some(id)
 }
 
 fn error(status: StatusCode, message: impl Into<String>) -> Response {
@@ -173,8 +212,13 @@ pub(super) async fn preview(
         Ok(launcher) => launcher,
         Err((status, message)) => return error(status, message),
     };
-    match (launcher.run)(task, None).await {
+    let result = (launcher.run)(task.clone(), None).await;
+    match result {
         Ok(info) => Json(json!({
+            "preview_receipt": info["work_id"].as_str().map(|id| {
+                let mac = preview_mac(&task, id, info["head_commit"].as_str());
+                format!("{id}.{}", URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()))
+            }),
             "base": info["worktree"]["base"], "source": info["source"],
             "blocked": info["blocked"], "head_commit": info["head_commit"],
             "recommend_worktree": info["recommend_worktree"], "dirty": info["dirty"],
@@ -243,7 +287,17 @@ async fn start(state: AppState, actor: &str, audit: Value, body: StartBody) -> R
     let reserved = if let Some(original) = retry {
         state.devices.retry_task_start(&original)
     } else {
-        let work = (launcher.mint_id)(body.task.request.trim());
+        let work = if body.task.preview_receipt.is_some() {
+            let Some(work) = checked_preview_id(&body.task) else {
+                return error(
+                    StatusCode::CONFLICT,
+                    "The task preview expired. Check the checkout and try again.",
+                );
+            };
+            work.to_owned()
+        } else {
+            (launcher.mint_id)(body.task.request.trim())
+        };
         state
             .devices
             .reserve_start(actor, &key, &fingerprint, &work)
@@ -398,4 +452,40 @@ async fn run_reserved(
         task_receipt,
         ..reservation
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_receipt_binds_the_task_id_prompt_and_head() {
+        let mut task = TaskInput {
+            host: Some("mini".into()),
+            project: "/w/tend".into(),
+            agent: "claude".into(),
+            request: "Check the greeting".into(),
+            worktree: false,
+            shared_checkout: false,
+            expect_head: Some("abc".into()),
+            preview_receipt: None,
+        };
+        let id = "TASK-CHECK-THE-GREETING-12345678";
+        let signature = preview_mac(&task, id, task.expect_head.as_deref())
+            .finalize()
+            .into_bytes();
+        let encoded = URL_SAFE_NO_PAD.encode(signature);
+        task.preview_receipt = Some(format!("{id}.{encoded}"));
+        assert_eq!(checked_preview_id(&task), Some(id));
+        task.worktree = true; // The person can choose either checkout after preview.
+        assert_eq!(checked_preview_id(&task), Some(id));
+        task.expect_head = Some("moved".into());
+        assert_eq!(checked_preview_id(&task), None);
+        task.expect_head = Some("abc".into());
+        task.request.push('!');
+        assert_eq!(checked_preview_id(&task), None);
+        task.request.pop();
+        task.preview_receipt = Some(format!("TASK-OTHER-12345678.{encoded}"));
+        assert_eq!(checked_preview_id(&task), None);
+    }
 }

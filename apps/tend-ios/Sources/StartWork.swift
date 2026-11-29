@@ -306,7 +306,8 @@ struct StartWorkView: View {
             pipeline: usesPipeline ? pipeline : nil, request: prompt,
             agent: usesPipeline ? nil : agent, worktree: !usesPipeline && useWorktree,
             sharedCheckout: !reviewing && !usesPipeline && !useWorktree && sharedCheckout,
-            expectHead: reviewing || usesPipeline ? nil : preview?.headCommit
+            expectHead: reviewing || usesPipeline ? nil : preview?.headCommit,
+            previewReceipt: reviewing || usesPipeline ? nil : preview?.previewReceipt
         )
     }
 
