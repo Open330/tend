@@ -225,7 +225,14 @@ pub async fn start(
         .transpose()
         .map_err(plain)?;
     let found = git::inspect(&request.selected).map_err(plain)?;
-    let lock = git::lock(&found).map_err(plain)?;
+    let lock = {
+        let found = found.clone();
+        tokio::task::spawn_blocking(move || git::lock(&found))
+            .await
+            .context("the start lock was interrupted")
+            .and_then(|result| result)
+            .map_err(plain)?
+    };
     let records = client
         .work_backlog(None)
         .await
@@ -234,13 +241,20 @@ pub async fn start(
     // A replay finds its saved task first, before anything is resolved
     // again: a moved HEAD or a changed route must not fork it.
     if let Some(work) = &requested_id {
-        if let Some(record) = records
+        let saved: Vec<_> = records
             .iter()
-            .find(|record| record.identity.work_id == *work)
-        {
-            let result = replay(record, prompt, &found, &request, client, config).await;
-            drop(lock);
-            return result;
+            .filter(|record| record.identity.work_id == *work)
+            .collect();
+        match saved.as_slice() {
+            [] => {}
+            [record] => {
+                return replay(record, prompt, &found, &request, lock, client, config).await
+            }
+            _ => {
+                return Err(plain(anyhow::anyhow!(
+                    "task id {work} is used in more than one workspace; it cannot be resumed by id"
+                )))
+            }
         }
     }
 
@@ -327,9 +341,7 @@ pub async fn start(
         git::pin(root, &git::snapshot_ref(&workspace, &work), snapshot)
             .map_err(|e| failure(&identity, &checkout, &e))?;
     }
-    let result = launch(identity, checkout, prompt, agent, &request, client, config).await;
-    drop(lock);
-    result
+    launch(identity, checkout, agent, &request, lock, client, config).await
 }
 
 /// The same id again: the same prompt, folder and checkout mode, or a
@@ -340,6 +352,7 @@ async fn replay(
     prompt: &str,
     found: &Inspect,
     request: &TaskStartRequest,
+    lock: git::StartLock,
     client: &Client,
     config: &Config,
 ) -> Result<TaskStartResult, Box<TaskStartFailure>> {
@@ -353,7 +366,9 @@ async fn replay(
     };
     let same = plan.and_then(|plan| plan.prompt.as_deref()) == Some(prompt)
         && checkout.as_ref().is_some_and(|checkout| {
-            Path::new(&checkout.selected) == found.selected && checkout.mode == wanted
+            Path::new(&checkout.selected) == found.selected
+                && checkout.mode == wanted
+                && checkout.source.as_deref().map(Path::new) == found.source.as_deref()
         });
     let Some(checkout) = checkout.filter(|_| same) else {
         return Err(refuse(anyhow::anyhow!(
@@ -372,13 +387,36 @@ async fn replay(
             reused: true,
         });
     }
-    let agent =
-        resolve_agent(request.agent, config).map_err(|e| failure(&identity, &checkout, &e))?;
+    // Starting it again is a new start: the same admission as the first.
+    let records = client.work_backlog(None).await.unwrap_or_default();
+    let fail = |error: anyhow::Error| failure(&identity, &checkout, &error);
+    if let Err(blocked) = resolve_workspace(config, found, &identity.work_id, &records) {
+        return Err(fail(anyhow::anyhow!(blocked.message)));
+    }
+    if checkout.mode == CheckoutMode::Checkout && !request.shared_checkout {
+        let busy = busy_with(found, &records, Some(&identity)).map_err(fail)?;
+        if let Some(other) = busy.first() {
+            return Err(fail(anyhow::anyhow!(
+                "another task ({}) is working in this checkout; confirm starting here (--shared-checkout)",
+                other.title.as_deref().unwrap_or(&other.work_id)
+            )));
+        }
+    }
+    let agent = resolve_agent(request.agent, config).map_err(fail)?;
     if checkout.mode == CheckoutMode::Worktree {
         retry_worktree(found, &checkout, &identity.workspace_id, &identity.work_id)
-            .map_err(|e| failure(&identity, &checkout, &e))?;
+            .map_err(fail)?;
     }
-    launch(identity, checkout, prompt, agent, request, client, config).await
+    // A save whose pin did not land (a crash, a Git error) is repaired.
+    if let (Some(root), Some(snapshot)) = (&found.source, &checkout.start_snapshot) {
+        git::pin(
+            root,
+            &git::snapshot_ref(&identity.workspace_id, &identity.work_id),
+            snapshot,
+        )
+        .map_err(fail)?;
+    }
+    launch(identity, checkout, agent, request, lock, client, config).await
 }
 
 /// Whether the agent on `pane` is waiting for the person right now.
@@ -412,12 +450,13 @@ fn task_id(raw: &str) -> Result<String> {
 async fn launch(
     identity: WorkIdentity,
     checkout: WorkCheckout,
-    prompt: &str,
     agent: AgentProgram,
     request: &TaskStartRequest,
+    lock: git::StartLock,
     client: &Client,
     config: &Config,
 ) -> Result<TaskStartResult, Box<TaskStartFailure>> {
+    let prompt = clean_prompt(&request.prompt);
     let mut options = config.launch_options(agent.label(), None);
     if matches!(agent, AgentProgram::Claude | AgentProgram::Codex)
         && !options.iter().any(|arg| arg == "--")
@@ -447,10 +486,15 @@ async fn launch(
         socket: client.socket().to_path_buf(),
         account: config.account_route(agent.label()),
     };
-    let launched = tokio::task::spawn_blocking(move || agent_launch::start(start))
-        .await
-        .context("task launch was interrupted")
-        .and_then(|result| result);
+    // The lock goes with the launch: a caller that stops waiting does not
+    // free the checkout while a pane may still be created.
+    let launched = tokio::task::spawn_blocking(move || {
+        let _lock = lock;
+        agent_launch::start(start)
+    })
+    .await
+    .context("task launch was interrupted")
+    .and_then(|result| result);
     match launched {
         Ok(execution) => Ok(TaskStartResult {
             pane: Some(execution.pane.clone()),
@@ -626,18 +670,20 @@ fn retry_worktree(
     workspace: &str,
     work: &str,
 ) -> Result<()> {
-    let (Some(root), Some(base)) = (&found.source, &checkout.base_commit) else {
-        return Ok(());
+    let (Some(root), Some(base), Some(branch)) =
+        (&found.source, &checkout.base_commit, &checkout.branch)
+    else {
+        bail!("this task's source checkout is gone or not a Git checkout any more");
     };
-    git::ensure_worktree(
-        root,
-        &git::worktree_root(root, work),
-        &git::task_branch(work),
-        base,
-        workspace,
-        work,
-    )
-    .map(drop)
+    // The worktree is the recorded one: the recorded path is inside the tree
+    // this task made, at the place a new one would be made.
+    let tree = git::worktree_root(root, work);
+    ensure!(
+        Path::new(&checkout.path) == found.within(&tree),
+        "this task's worktree {} is not where it was recorded",
+        checkout.path
+    );
+    git::ensure_worktree(root, &tree, branch, base, workspace, work).map(drop)
 }
 
 fn utf8(path: &Path) -> Result<String> {
@@ -724,14 +770,18 @@ fn resolve_workspace(
     // A route that runs agents in, or makes worktrees of, a folder that
     // overlaps this checkout owns it, whatever ids it matches. Templates
     // are rendered for this id, as `work up` would.
-    let vars = tend::pipeline::Vars::new().set("id", work);
+    let vars = tend::pipeline::Vars::new()
+        .set("id", work.to_ascii_lowercase())
+        .set("work", work);
     let claims = |value: &str| {
         let rendered = vars.render(value);
         if rendered.trim().is_empty() || rendered.contains("{{") {
             return false;
         }
-        tend::paths::canonicalize(Path::new(&crate::work_up::expand_tilde(&rendered)))
-            .is_ok_and(|path| path.starts_with(root) || root.starts_with(&path))
+        let path = PathBuf::from(crate::work_up::expand_tilde(&rendered));
+        // A folder that does not exist yet still names where it would be.
+        let path = tend::paths::canonicalize(&path).unwrap_or(path);
+        path.is_absolute() && (path.starts_with(root) || root.starts_with(&path))
     };
     if config.route.iter().any(|route| {
         route.cwd.as_deref().is_some_and(claims)
@@ -881,10 +931,8 @@ mod tests {
         for cwd in [
             root.join("svc").display().to_string(),
             format!("{}/{{{{id}}}}", root.display()),
+            format!("{}/new/{{{{work}}}}", root.display()),
         ] {
-            if cwd.contains("{{") {
-                std::fs::create_dir(root.join("TASK-ID")).unwrap();
-            }
             let mut config = Config::default();
             config.route.push(RouteConfig {
                 pattern: "^ENG-".into(),
