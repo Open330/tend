@@ -1691,6 +1691,7 @@ impl Response {
             swap: None,
             agent_start: None,
             task_preview: None,
+            task_start_needs_daemon: None,
             task_start: None,
             task_start_error: None,
             mux_snapshot: None,
