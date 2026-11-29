@@ -95,7 +95,7 @@ matters: another Tend task is already active in that checkout.
 
 ## Task contract (P2)
 
-Version 1, 2026-11-29, reviewed by a Codex peer. Written by the P2 lead. P3
+Version 1, 2026-11-29, after two Codex review rounds. Written by the P2 lead. P3
 (task detail: changes, PR, Accept result) and P4 (web/iOS) read it, and so
 does the CLI. A change to it ships as an edit to this section first.
 
@@ -142,9 +142,12 @@ There is no new record type.
     (no commit yet): `base_commit` null, worktree mode refused.
   - `checkout` mode: `path` = `selected`; `branch` = the branch checked out
     at start; `base` = the same; `base_commit` = `HEAD` at start;
-    `start_snapshot` = `git stash create` of the tree at start (or
-    `base_commit` when clean). It touches nothing in the working tree and is
-    pinned at `refs/tend/task/<work_id>/start` so it is never collected.
+    `start_snapshot` = a commit of the whole tree at start, tracked and
+    untracked (not ignored) files, written through a temporary index
+    (`GIT_INDEX_FILE=… git add -A; git write-tree; git commit-tree`, parent
+    `HEAD`, or none when unborn). It touches nothing in the working tree or
+    the real index and is pinned at
+    `refs/tend/task/<workspace_id>/<work_id>/start` so it is never collected.
   - `worktree` mode: the branch `task/<work_id lower-cased>` is created from
     `base_commit` (the OID captured in the preview, not a moving name) and
     must not exist yet; `path` = the new worktree plus the same subdirectory
@@ -157,9 +160,10 @@ There is no new record type.
 
 ### Changes (what P3 shows)
 
-**Changes = `git diff start_snapshot` in `path`, plus untracked files.** In
-`checkout` mode that leaves out edits that were already there and includes
-edits the person makes later; the UI says "Changes in this checkout since the
+**Changes = the diff from `start_snapshot` to the whole tree in `path`
+(tracked and untracked, snapshotted the same way).** Files that existed at
+start, tracked or not, are not counted as new. In `checkout` mode the diff
+includes edits the person makes later; the UI says "Changes in this checkout since the
 task started". If `path` is gone, say "This folder no longer exists"; if the
 checked-out branch is no longer `branch`, show the diff with "The checkout is
 on <other> now". The result a person accepts is pinned: the agent's result is
@@ -187,17 +191,24 @@ no Git side effect (no merge, no push, no branch delete).
   beside it. The Mac remembers the last choice per `source` root
   (`tend.task.checkoutMode.<root>`); the CLI takes `--worktree`.
 - **Busy checkout.** Busy = another local Work, in any workspace, that is
-  not done, has a live bound agent, and whose `checkout.source` (or, for older
-  Work, the Git toplevel of `plan.cwd`) is the same canonical root. Then the
+  not done, has a live bound agent, and whose execution directory
+  (`checkout.path`, or `plan.cwd` for older Work) has the same canonical Git
+  toplevel as the folder being started in. A task in its own worktree
+  therefore never makes its source busy. Then the
   preview recommends the worktree and names `base`. Starting in a busy
   checkout needs an explicit yes every time (Mac: a confirm; CLI:
   `--shared-checkout`), even with a remembered "this checkout". Busy is
-  checked again at start.
-- **Policies still win.** Routes are matched against the minted id and also
-  against the checkout: a route whose `cwd` or `worktree.repo` is this root,
-  or that sets `prepare`, refuses the quick start with "use `tend work up`".
-  A project under an enabled Fleet orchestration policy for the resolved
-  workspace or root refuses with "use `tend work dispatch`".
+  checked again at start, under a per-checkout lock (a lock file in the
+  checkout's Git common dir) held from the check until the Work is saved,
+  so two starts cannot both see the checkout free.
+- **Policies still win.** The first `[[route]]` whose pattern matches the
+  minted id applies, as for any Work: if it sets `cwd`, `prepare` or
+  `worktree`, the quick start refuses with "use `tend work up`" (a catch-all
+  `prepare` rule is the person's policy for all Work, so it applies here
+  too). Any route whose rendered `cwd` or `worktree.repo` is this root also
+  refuses. An enabled Fleet orchestration policy keyed by the resolved
+  workspace (or whose `repo` is that workspace) refuses with "use
+  `tend work dispatch`"; Fleet policy is workspace-keyed, not path-keyed.
 - **Idempotent.** The work id is the idempotency key. A caller may mint it
   first (`tend_work::task_start::mint_id(prompt)`, or any id of the same
   `TASK-…` shape) and pass it as `work_id`; a web or phone start reserves it
@@ -206,7 +217,19 @@ no Git side effect (no merge, no push, no branch delete).
   bound agent no second one starts. The same id with a different prompt or
   source is refused. If the launch fails after the Work is saved, the error is
   structured: `{identity, checkout, pane | null, message}`, so a client can
-  open, retry or clean up that exact task.
+  open, retry or clean up that exact task. A launch that stops for the
+  person (a provider prompt at startup) is not a failure: the result carries
+  the identity and the pane with `"needs_you": true`, and the task row opens
+  there.
+- **No drift.** `start` takes the preview's `head_commit` as `expect_head`;
+  if the checkout's `HEAD` moved since, it refuses ("The checkout changed
+  since you looked; check again") and the client previews again. A minted id
+  is created only if absent (re-minted on collision); `work_edit` is never
+  used as a blind upsert for a new task.
+- **Worktree recovery.** The receipt is begun (`creating`) before
+  `git worktree add`. A retry that finds this Work's `creating` receipt and
+  a worktree at `path` on the expected branch at `base_commit` completes the
+  receipt and reuses it; anything else at `path` refuses.
 - **Rust.** `tend_work::task_start::{preview, start, mint_id}` taking
   `TaskStartRequest { prompt, selected, agent, checkout: Here | Worktree,
   shared_checkout, bypass_permissions, work_id: Option }`. tendd, the CLI and
@@ -239,7 +262,9 @@ no Git side effect (no merge, no push, no branch delete).
 - **Web and iOS (P4)** version their own HTTP preview/start next to the IPC,
   behind the existing `allow_work_start` and operate scopes, with the folder
   resolved server-side from a host-scoped project, and a `work_id` the server
-  reserved before dispatch.
+  reserved before dispatch. The result and diff summary they show come
+  from a bounded, authorized host-side read (P3/P4 define it), never from
+  the client reading files.
 - **Result.**
 
   ```json
