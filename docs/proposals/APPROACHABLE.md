@@ -35,19 +35,26 @@ A walkthrough, not a measurement (P5 measures it). Screens are from the
 `mac-shots` capture of current `main` on the hosted macOS runner, against
 the demo fixture fleet.
 
-1. **0–2 min, README.** Leads with the CLI, `brew install`, then a five-row
-   table of browser lessons starting with tmux basics. The Mac app appears in
-   a table far down the page. Likely drop: topology before the first prompt.
+1. **0–2 min, README.** Five browser lessons, starting with tmux basics,
+   come before the first install command, which is the CLI. The Mac cask is
+   under More install options. In the CLI, `tend` opens watch when agents are
+   tracked; otherwise a new agent needs tmux and an accepted setup preview,
+   then opens watch with no prompt (`crates/tend-cli/src/start.rs`). Likely
+   drop: topology before the first prompt.
 2. **2–6 min, Tend for Mac.** A seven-step Welcome Guide: tools, first agent
    (folder + provider), notifications, a workbench tour, a flow page.
-   Home's Start Work takes a prompt and a folder but also shows Team; a fresh
-   config offers "Start One Agent" next to presets. Likely drop: two ways to
-   start, and no obvious place to continue.
-3. **6–10 min, web and phone.** The dashboard needs
-   `tend init --component dashboard` and a bootstrap URL; its Start Work asks
-   for a Work ID. iOS needs reachable HTTPS, pairing approval and operate
-   scope before it can start anything. These are a later handoff, not a first
-   run.
+   An empty Home offers two buttons, Start Work and New Agent. Start Work
+   takes a prompt and a folder but also shows Team, which on a fresh config is
+   a preset gallery (Install, Design your own, Describe with an agent; the
+   single-agent preset is "solo"). Likely drop: two ways to start, and no
+   obvious place to continue.
+3. **6–10 min, web and phone.** The recommended dashboard setup is
+   `tend init --component dashboard` and a bootstrap URL (a manual token setup
+   is documented too). Its Start Work is opt-in, gated by write access and
+   `allow_work_start`, and asks for a Work ID. iOS needs HTTPS from another
+   device, pairing approval and operate scope, and a start also needs an
+   eligible host, a known project and a configured pipeline. These are a
+   later handoff, not a first run.
 
 | Step | Screen |
 | --- | --- |
@@ -96,7 +103,9 @@ do.
 ## Rollout
 
 P0 and P1 are small and reversible and go now. P2–P4 wait for the owner.
-P5's walkthrough runs before P2 starts, so the "after" has a "before".
+P5's baseline is pinned to the revision before P0 (`cf546da4`, v0.10.42) and
+the screens above, so the README and first-run changes are measured too,
+not taken as the starting point.
 
 ## Sources
 
