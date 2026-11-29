@@ -549,6 +549,33 @@ impl Via for serde_json::Value {
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ReviewEvidenceQuery {
+    host: Option<String>,
+}
+
+/// Open the one reviewed comparison, under the same credentials as the
+/// decision queue. Only the source host resolves the item and reads Git.
+pub(super) async fn review_evidence_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<ReviewEvidenceQuery>,
+) -> Response {
+    match crate::review_evidence::fetch(
+        &state.reviews,
+        &state.work_store,
+        state.fleet.as_ref(),
+        id,
+        query.host.as_deref(),
+    )
+    .await
+    {
+        Ok(evidence) => Json(evidence).into_response(),
+        Err(refusal) => error(StatusCode::FORBIDDEN, refusal.to_string()),
+    }
+}
+
 /// `POST /api/decisions/reviews/{id}`: accept, return or withdraw a review
 /// item as the operator, here or on the Fleet host that holds it.
 pub(super) async fn review_handler(

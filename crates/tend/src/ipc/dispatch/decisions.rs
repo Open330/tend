@@ -128,6 +128,37 @@ pub(super) async fn handle(
                 }
             }
         }
+        RequestBody::ReviewEvidenceDiff { review_id, host } => {
+            *kind = "review_evidence_diff";
+            // Like other operator-only cross-host actions, this IPC entry is
+            // available to the Mac app but not to an agent using its local socket.
+            if host.is_some() {
+                if let Some(refusal) = Box::pin(refuse_agent_caller(
+                    ctx,
+                    conn,
+                    "only the person opens a review diff on another host",
+                ))
+                .await
+                {
+                    return Ok(Flow::Respond(Response::err(refusal)));
+                }
+            }
+            match Box::pin(crate::review_evidence::fetch(
+                reviews,
+                &ctx.work_store,
+                ctx.fleet.as_ref(),
+                review_id,
+                host.as_deref(),
+            ))
+            .await
+            {
+                Ok(evidence) => Response {
+                    review_evidence_diff: Some(Box::new(evidence)),
+                    ..Response::ok()
+                },
+                Err(refusal) => Response::err(refusal.to_string()),
+            }
+        }
         body @ (RequestBody::ReviewGet { .. }
         | RequestBody::ReviewList { .. }
         | RequestBody::ReviewSummary
@@ -209,7 +240,13 @@ async fn on_host(ctx: &ServerCtx, conn: &mut Conn, turn: &mut Turn, body: Reques
     let Some(origin) = origin.filter(|origin| origin.console) else {
         return Response::err(collaboration::CollaborationError::ScopeDenied.to_string());
     };
-    if let Some(refused) = Box::pin(refuse_agent_caller(ctx, conn)).await {
+    if let Some(refused) = Box::pin(refuse_agent_caller(
+        ctx,
+        conn,
+        "only the person keeps or closes questions on another host",
+    ))
+    .await
+    {
         return Response::err(refused);
     }
     let response = Box::pin(send_on_host(ctx, &host, body)).await;
@@ -225,11 +262,14 @@ async fn on_host(ctx: &ServerCtx, conn: &mut Conn, turn: &mut Turn, body: Reques
 }
 
 /// Why this caller may not decide for the person over Fleet, if it may not.
-async fn refuse_agent_caller(ctx: &ServerCtx, conn: &mut Conn) -> Option<String> {
-    const REFUSED: &str = "only the person keeps or closes questions on another host: \
-         run this from your own terminal, not from an agent, or use the dashboard";
+async fn refuse_agent_caller(ctx: &ServerCtx, conn: &mut Conn, action: &str) -> Option<String> {
+    let refused = || {
+        format!(
+            "{action}: run this from your own terminal, not from an agent, or use the dashboard"
+        )
+    };
     if caller_is_agent(ctx, conn).await {
-        return Some(REFUSED.into());
+        return Some(refused());
     }
     let Some(pid) = conn.collaboration_actor.caller_pid else {
         return Some("could not tell who is asking; use the dashboard".into());
@@ -240,7 +280,7 @@ async fn refuse_agent_caller(ctx: &ServerCtx, conn: &mut Conn) -> Option<String>
     .await
     {
         Ok(Some(false)) => None,
-        Ok(Some(true)) => Some(REFUSED.into()),
+        Ok(Some(true)) => Some(refused()),
         _ => Some("could not tell whether an agent runs this; use the dashboard".into()),
     }
 }
