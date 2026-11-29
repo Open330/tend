@@ -5504,6 +5504,7 @@ dependencies = [
  "tracing",
  "uuid",
  "vt100",
+ "which",
 ]
 
 [[package]]

@@ -33,6 +33,7 @@ time = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
+which = "7"
 # Renders a native session's raw output into the screen startup checks read.
 vt100 = "0.15"
 

@@ -398,3 +398,164 @@ sys.exit(out.returncode)
     );
     assert_eq!(std::fs::read_to_string(count).unwrap().lines().count(), 1);
 }
+
+#[test]
+fn new_task_returns_the_managed_execution_and_keeps_its_record_after_close() {
+    let scratch = Scratch::new();
+    let project = scratch.root.path().join("selected-project");
+    std::fs::create_dir(&project).unwrap();
+    let result = scratch.cli(&[
+        "new",
+        "--agent",
+        "claude",
+        "--cwd",
+        project.to_str().unwrap(),
+        "--json",
+        "--",
+        "--flag-shaped prompt",
+    ]);
+    let identity = &result["identity"];
+    let work = identity["work_id"].as_str().unwrap();
+    let workspace = identity["workspace_id"].as_str().unwrap();
+    assert_eq!(workspace, "selected-project");
+    let execution = &result["execution"];
+    assert_eq!(execution["work"], work);
+    assert_eq!(execution["workspace"], workspace);
+    assert_eq!(execution["created_work"], true);
+    let window = execution["window"].as_str().unwrap();
+    let pane = execution["pane"].as_str().unwrap();
+    let binding = scratch.tmux(&[
+        "display-message",
+        "-p",
+        "-t",
+        pane,
+        "#{@tend_agent_work_id}",
+    ]);
+    assert_eq!(binding, work);
+    let show_args = ["work", "show", work, "--workspace", workspace, "--json"];
+    let live = scratch.cli(&show_args);
+    assert_eq!(live["window"]["window"], window);
+    assert_eq!(live["record"]["identity"], *identity);
+    assert_eq!(live["record"]["plan"]["prompt"], "--flag-shaped prompt");
+    assert_eq!(live["record"]["plan"]["cwd"], project.to_str().unwrap());
+
+    scratch.tmux(&["kill-window", "-t", window]);
+    let closed = scratch.cli(&show_args);
+    assert!(closed["window"].is_null());
+    assert_eq!(closed["record"]["identity"], *identity);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // one walk through busy, refused, isolated
+fn a_second_task_in_a_busy_checkout_is_steered_to_its_own_worktree() {
+    let scratch = Scratch::new();
+    let project = scratch.root.path().join("busy-project");
+    std::fs::create_dir(&project).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&project)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "-q", "-b", "main"]);
+    std::fs::write(project.join("a.txt"), "one\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "init"]);
+    let head = git(&["rev-parse", "HEAD"]);
+    let dir = project.to_str().unwrap();
+
+    let first = scratch.cli(&[
+        "new",
+        "--agent",
+        "claude",
+        "--cwd",
+        dir,
+        "--json",
+        "first task",
+    ]);
+    assert_eq!(first["checkout"]["mode"], "checkout");
+    assert_eq!(first["checkout"]["branch"], "main");
+    assert_eq!(first["checkout"]["base_commit"], head.as_str());
+    // The start snapshot is pinned so the task's changes stay measurable.
+    let work = first["identity"]["work_id"].as_str().unwrap();
+    let workspace = first["identity"]["workspace_id"].as_str().unwrap();
+    let pinned = git(&[
+        "rev-parse",
+        &format!("refs/tend/task/{workspace}/{work}/start"),
+    ]);
+    assert_eq!(
+        pinned,
+        first["checkout"]["start_snapshot"].as_str().unwrap()
+    );
+
+    let preview = scratch.cli(&[
+        "new",
+        "--agent",
+        "claude",
+        "--cwd",
+        dir,
+        "--dry-run",
+        "--json",
+        "second task",
+    ]);
+    assert_eq!(preview["recommend_worktree"], true);
+    assert_eq!(preview["busy_with"][0]["work_id"], work);
+    assert_eq!(preview["worktree"]["base"], "main");
+
+    let refused = scratch
+        .command(env!("CARGO_BIN_EXE_tend"))
+        .args([
+            "new",
+            "--agent",
+            "claude",
+            "--cwd",
+            dir,
+            "--json",
+            "second task",
+        ])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stdout).contains("working in this checkout"));
+
+    let second = scratch.cli(&[
+        "new",
+        "--agent",
+        "claude",
+        "--cwd",
+        dir,
+        "--worktree",
+        "--json",
+        "second task",
+    ]);
+    assert_eq!(second["checkout"]["mode"], "worktree");
+    assert_eq!(second["checkout"]["base"], "main");
+    assert_eq!(second["checkout"]["base_commit"], head.as_str());
+    let path = std::path::PathBuf::from(second["checkout"]["path"].as_str().unwrap());
+    assert!(path.join("a.txt").exists());
+    let branch = second["checkout"]["branch"].as_str().unwrap();
+    assert!(branch.starts_with("task/task-second-task-"));
+    // The source checkout keeps its branch and its working tree.
+    assert_eq!(git(&["symbolic-ref", "--short", "HEAD"]), "main");
+    let pane = second["pane"].as_str().unwrap();
+    assert_eq!(
+        std::fs::canonicalize(scratch.tmux(&[
+            "display-message",
+            "-p",
+            "-t",
+            pane,
+            "#{pane_current_path}"
+        ]))
+        .unwrap(),
+        std::fs::canonicalize(&path).unwrap()
+    );
+}
