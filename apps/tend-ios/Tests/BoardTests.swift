@@ -169,6 +169,25 @@ final class BoardTests: XCTestCase {
         XCTAssertFalse(cut.allClear)
     }
 
+    /// The first-run card needs a board known to be empty everywhere.
+    func testEmptyEverywhereNeedsOnlineHostsAndNothingInAnyLane() throws {
+        let host = #""decision_hosts": [{"alias": "a", "local": true}], "counts": {"your_turn": 0, "coverage": "complete"}"#
+        let online = #""hosts": [{"alias": "a", "local": true, "state": "online"}]"#
+        let none = #""lanes": {"needs_you": {"groups": []}, "running": {"groups": []}, "finished": {"groups": []}}"#
+        XCTAssertTrue(try board(#"{\#(online), \#(none), \#(host)}"#).isEmptyEverywhere)
+        // No host read, or one offline: unknown, not empty.
+        XCTAssertFalse(try board(#"{"hosts": [], \#(none), \#(host)}"#).isEmptyEverywhere)
+        let offline = #""hosts": [{"alias": "a", "local": true, "state": "online"}, {"alias": "b", "state": "offline"}]"#
+        XCTAssertFalse(try board(#"{\#(offline), \#(none), \#(host)}"#).isEmptyEverywhere)
+        // Anything in another lane, folded or not, is a task.
+        let idle = #"{"kind": "unit", "id": "old", "lane": "finished", "title": "old", "idle_secs": 600000}"#
+        let finished = #""lanes": {"needs_you": {"groups": []}, "finished": {"groups": [{"items": [\#(idle)]}]}}"#
+        XCTAssertFalse(try board(#"{\#(online), \#(finished), \#(host)}"#).isEmptyEverywhere)
+        // An entry this app cannot read is not nothing.
+        let odd = #""lanes": {"needs_you": {"groups": []}, "running": {"groups": [{"items": [{"kind": "something_new"}]}]}}"#
+        XCTAssertFalse(try board(#"{\#(online), \#(odd), \#(host)}"#).isEmptyEverywhere)
+    }
+
     func testFoldsFollowTheMac() throws {
         let unit = { (id: String, flags: String) in
             #"{"kind": "unit", "id": "\#(id)", "lane": "running", "title": "\#(id)", \#(flags)}"#
