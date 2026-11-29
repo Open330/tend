@@ -8,6 +8,7 @@
 
 use anyhow::{bail, Context, Result};
 use std::fmt::Write as _;
+use tend::collaboration::fyi::Attention;
 use tend::collaboration::subject_check::{
     CloseItem, CloseOutcome, GoneCause as SubjectGoneCause, CLOSE_UNANSWERABLE_CAPABILITY,
     CLOSE_UNANSWERABLE_OFF, DECISION_ON_HOST_CAPABILITY, SUBJECT_CHECK_CAPABILITY,
@@ -368,6 +369,17 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
+    /// Mark one FYI seen: it leaves your turn's FYI list on every device.
+    /// Its sender is not woken. A decision is refused: answer it instead.
+    Seen {
+        /// The request id, as `tend review queue` prints it.
+        id: String,
+        /// The Fleet host the FYI is on. Only from your own terminal.
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Close one question that can't be answered, as Close all would close
     /// it: its asker gets the declined reply, and it is recorded as closed
     /// by you. Only while it is folded and not kept.
@@ -488,6 +500,7 @@ pub(crate) async fn run(args: Args, client: &Client) -> Result<()> {
             Some(host) => keep_on_host(client, &host, &id, json).await,
             None => keep(client, &id, json).await,
         },
+        Action::Seen { id, host, json } => seen(client, host.as_deref(), &id, json).await,
         Action::Close { id, host, json } => close(client, host.as_deref(), &id, json).await,
         Action::Show { id, json } => show(client, &id, json).await,
         Action::Accept(a) => dispose(client, DispositionKind::Accepted, a).await,
@@ -613,14 +626,19 @@ fn render_queue(queue: &PendingQueue, now: OffsetDateTime) -> String {
             |item| matches!(item, PendingItem::HumanRequest(entry) if entry.unanswerable.is_some()),
         )
         .count();
-    let live = queue.items.len() - folded;
+    let is_fyi = |item: &PendingItem| {
+        matches!(item, PendingItem::HumanRequest(entry)
+            if entry.unanswerable.is_none() && entry.attention.is_some_and(Attention::is_fyi))
+    };
+    let fyi: Vec<&PendingItem> = queue.items.iter().filter(|item| is_fyi(item)).collect();
+    let live = queue.items.len() - folded - fyi.len();
     if live == 0 {
         out.push_str("nothing is waiting on you\n");
     } else {
         let _ = writeln!(out, "{live} waiting on you:");
     }
     let mut group = false;
-    for item in &queue.items {
+    for item in queue.items.iter().filter(|item| !is_fyi(item)) {
         match item {
             PendingItem::HumanRequest(entry) if entry.unanswerable.is_some() => {
                 if !group {
@@ -674,6 +692,18 @@ fn render_queue(queue: &PendingQueue, now: OffsetDateTime) -> String {
                     describe_target(&item.target),
                     first_line(what),
                 );
+            }
+        }
+    }
+    if !fyi.is_empty() {
+        let _ = writeln!(
+            out,
+            "FYI ({}): not your turn; `tend review seen ID` clears one",
+            fyi.len()
+        );
+        for item in fyi {
+            if let PendingItem::HumanRequest(entry) = item {
+                let _ = writeln!(out, "  i fyi     {}", render_human_request(entry, now));
             }
         }
     }
@@ -855,6 +885,22 @@ fn render_questions(report: &CleanupReport, now: OffsetDateTime) -> String {
 }
 
 /// `tend review keep <id>`: keep the question through its current episode.
+async fn seen(client: &Client, host: Option<&str>, id: &str, json: bool) -> Result<()> {
+    crate::require_capability(client, tend::collaboration::fyi::FYI_CAPABILITY, "Seen").await?;
+    let seen = match host {
+        Some(host) => client.decision_seen_on_host(host, id).await?,
+        None => client.decision_seen(id, "cli").await?,
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&seen)?);
+    } else if seen.replay {
+        println!("{id} was already seen ({})", seen.seen.surface);
+    } else {
+        println!("seen  {id}");
+    }
+    Ok(())
+}
+
 async fn keep(client: &Client, id: &str, json: bool) -> Result<()> {
     require_queue_capability(client).await?;
     let hello = client
@@ -1083,7 +1129,11 @@ fn render_history(history: &DecisionHistory, now: OffsetDateTime) -> String {
                         .trim_end()
                         .to_owned(),
                     ),
-                    None => (label, first_line(&answer.answer).to_owned()),
+                    None => match &answer.request.seen {
+                        // Seen answered it: who saw it, from where.
+                        Some(seen) => ("seen", format!("seen from {}", seen.surface)),
+                        None => (label, first_line(&answer.answer).to_owned()),
+                    },
                 };
                 let _ = writeln!(
                     out,
@@ -1483,6 +1533,8 @@ mod tests {
     fn queue_and_history_render_one_line_per_item() {
         let now = datetime!(2026-11-12 12:00 UTC);
         let entry = HumanRequestEntry {
+            attention: None,
+            seen: None,
             request_id: "rq_1".into(),
             action: None,
             body: "Merge #12?\nmore".into(),
@@ -1508,6 +1560,27 @@ mod tests {
         };
         let out = render_queue(&queue, now);
         assert!(out.contains("1 waiting on you:"), "{out}");
+        // An FYI is listed apart and never counted as waiting on you.
+        let mut note = entry.clone();
+        note.request_id = "rq_fyi".into();
+        note.body = "Deployed 1.2 to staging.".into();
+        note.decision = None;
+        note.attention = Some(Attention::Fyi);
+        let with_fyi = PendingQueue {
+            items: vec![
+                PendingItem::HumanRequest(entry.clone()),
+                PendingItem::HumanRequest(note),
+            ],
+            ..PendingQueue::default()
+        };
+        let fyi_out = render_queue(&with_fyi, now);
+        assert!(fyi_out.contains("1 waiting on you:"), "{fyi_out}");
+        assert!(
+            fyi_out.contains(
+                "FYI (1): not your turn; `tend review seen ID` clears one\n  i fyi     rq_fyi"
+            ),
+            "{fyi_out}"
+        );
         assert!(
             out.contains("rq_1    1h  @impl tend/storage  Merge #12?  [merge | hold] → merge"),
             "{out}"

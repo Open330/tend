@@ -940,7 +940,7 @@ fn device_decision(item: &Map<String, Value>) -> Value {
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    for field in ["host", "actionable", "repo", "system"] {
+    for field in ["host", "actionable", "attention", "repo", "system"] {
         if let Some(v) = item.get(field) {
             entry.insert(field.to_owned(), bounded_tree(v));
         }
@@ -1036,7 +1036,11 @@ pub(super) fn device_board(board: &Value, history: Option<&Value>) -> Value {
         "generated_at": board.get("generated_at"),
         "hosts": hosts,
         "backlog": backlog,
-        "lanes": {"needs_you": lane("needs_you"), "running": lane("running"), "finished": lane("finished")},
+        "lanes": {
+            "needs_you": lane("needs_you"), "running": lane("running"), "finished": lane("finished"),
+            // Declared FYIs, outside Your turn (C1-A).
+            "fyi": lane("fyi"),
+        },
         "decided": decided,
         "decision_hosts": board.get("decision_hosts").map(bounded_tree),
         "agent_count": board.get("agent_count"),

@@ -631,6 +631,16 @@
         }
       }
     },
+    "Clear it everywhere; nobody is woken": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "모든 곳에서 지웁니다. 아무도 깨우지 않습니다"
+          }
+        }
+      }
+    },
     "Close %lld": {
       "localizations": {
         "ko": {
@@ -1131,6 +1141,16 @@
         }
       }
     },
+    "Earlier (%lld)": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이전 (%lld)"
+          }
+        }
+      }
+    },
     "Enter only the address, like https://tend.example.com, without a path.": {
       "localizations": {
         "ko": {
@@ -1177,6 +1197,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "펼쳐짐"
+          }
+        }
+      }
+    },
+    "FYI": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "참고"
           }
         }
       }
@@ -1247,6 +1277,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "보조 세션"
+          }
+        }
+      }
+    },
+    "Hide earlier": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이전 숨기기"
           }
         }
       }
@@ -1647,6 +1687,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "시작하지 않았습니다. 이 기기의 권한이 바뀌었습니다. 확인한 뒤 다시 시도하세요."
+          }
+        }
+      }
+    },
+    "Not your turn": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "응답할 필요 없음"
           }
         }
       }
@@ -2163,6 +2213,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "해야 할 일만 적으세요. 나머지는 에이전트가 판단합니다."
+          }
+        }
+      }
+    },
+    "Seen": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "확인함"
+          }
+        }
+      }
+    },
+    "Seen.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "확인했습니다."
           }
         }
       }

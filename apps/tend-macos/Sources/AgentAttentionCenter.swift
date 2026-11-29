@@ -388,7 +388,8 @@ final class TendAgentAttentionCenter: ObservableObject {
         humanRequests = active
         let preferences = settings(), date = now()
         if preferences.notifyAttention {
-            for message in pending where humanNotified[message.id] == nil {
+            // An FYI owes no answer: Home lists it, nothing alerts for it.
+            for message in pending where humanNotified[message.id] == nil && !message.request.isFYI {
                 let notification = TendAgentNotification(
                     identifier: "human:\(message.id)",
                     title: String(localized: "\(message.request.from.label) needs your decision"),

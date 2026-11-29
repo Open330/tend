@@ -850,6 +850,9 @@ dialog.share-dialog ul { margin: 0; padding-left: 18px; }
 }
 
 /* ---- Can't be answered (Your turn's folded group) --------------------- */
+/* FYI (C1-A): below Your turn's decisions, outside its number. */
+.fyi-group { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; padding-top: 6px; border-top: 1px solid var(--border); }
+.fyi-head .sub { color: var(--text-tertiary); font-weight: 400; margin-left: auto; }
 .cant-answer { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; padding-top: 6px; border-top: 1px solid var(--border); }
 .cant-answer-toggle { color: var(--text-secondary); }
 .cant-answer:not(.open) .cant-answer-toggle .i-chevron { transform: rotate(-90deg); }
@@ -866,3 +869,15 @@ dialog.share-dialog ul { margin: 0; padding-left: 18px; }
 .cant-answer-report { display: flex; gap: 6px; align-items: flex-start; justify-content: space-between; }
 .cant-answer-report .result { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .cant-answer .confirm-close p.undo { font-weight: 700; color: var(--red); }
+
+/* A result's changes (APPROACHABLE P3): summary, then files and patch. */
+.result-changes { display: grid; gap: 6px; padding: var(--inset-padding); border-radius: var(--inset-radius); background: var(--inset); border: 1px solid var(--inset-border); min-width: 0; }
+.result-changes .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.result-changes .summary { font-weight: 600; font-variant-numeric: tabular-nums; flex: 1; }
+.result-changes .sub { font-size: var(--size-meta); color: var(--text-secondary); overflow-wrap: anywhere; }
+.result-changes .change-files { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; font-family: var(--font-mono); font-size: var(--size-meta); }
+.result-changes .change-files li { display: flex; gap: 8px; min-width: 0; }
+.result-changes .change-files .st { width: 1.2em; color: var(--text-secondary); flex: none; }
+.result-changes .change-files .path { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.result-changes .change-files .counts { color: var(--text-secondary); flex: none; font-variant-numeric: tabular-nums; }
+.result-changes .patch { margin: 0; max-height: 420px; overflow: auto; padding: 8px; border-radius: 6px; background: var(--editor); font-family: var(--font-mono); font-size: var(--size-meta); white-space: pre; }

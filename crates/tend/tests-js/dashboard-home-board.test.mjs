@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildBoard, cantAnswerGroup, evidenceChip, fromServerBoard, groupByProject, hostHue, isPaneless, lastTurn, needsAttention, productOf, taskOf, TEND_PROJECT } from "../src/dashboard/web/home-board.mjs";
+import { buildBoard, cantAnswerGroup, evidenceChip, fromServerBoard, groupByProject, hostHue, isPaneless, lastTurn, needsAttention, productOf, seenPayload, taskOf, TEND_PROJECT } from "../src/dashboard/web/home-board.mjs";
 
 const fixtures = join(dirname(fileURLToPath(import.meta.url)), "../../../apps/shared/Fixtures");
 const load = (name) => JSON.parse(readFileSync(join(fixtures, name), "utf8"));
@@ -305,7 +305,7 @@ test("an older daemon's board still says N of M under a filter, and partial from
   assert.equal(board.partial, true, "a cut queue: not all there is");
 });
 
-test("finished: age is the last turn, and over a week folds into its own row", () => {
+test("finished: age is the last turn, and everything idle over a day is one Earlier row", () => {
   const now = Date.parse("2026-11-26T09:00:00Z");
   const ago = (h) => new Date(now - h * 3600_000).toISOString();
   const idle = (id, turnHoursAgo) => ({
@@ -316,8 +316,9 @@ test("finished: age is the last turn, and over a week folds into its own row", (
   const fleet = { hosts: [{ alias: "mba", local: true, remote: { agents: [idle("1", 1), idle("2", 72), idle("3", 24 * 20)], panes: [] } }] };
   const board = buildBoard({ fleet, now });
   assert.deepEqual(board.lanes.finished.groups.flatMap((g) => g.units).map((u) => u.title), ["task 1"]);
-  assert.equal(board.lanes.finished.older.length, 1);
-  assert.equal(board.lanes.finished.stale.length, 1);
+  assert.equal(board.lanes.finished.older.length, 2, "older and over a week: one fold");
+  assert.equal(board.lanes.finished.stale, undefined, "no separate idle-over-a-week row");
+  assert.equal(board.lanes.finished.earlier, 2, "counted locally");
   assert.equal(board.lanes.finished.count, 1, "the header counts the main list");
   assert.equal(lastTurn(idle("x", 5)), now - 5 * 3600_000);
 
@@ -329,8 +330,74 @@ test("finished: age is the last turn, and over a week folds into its own row", (
   };
   const fromServer = fromServerBoard(server, { now });
   assert.equal(fromServer.lanes.finished.count, 1);
-  assert.deepEqual(fromServer.lanes.finished.folds.older.map((u) => u.id), ["b"]);
-  assert.deepEqual(fromServer.lanes.finished.folds.stale.map((u) => u.id), ["c", "d"]);
+  assert.deepEqual(fromServer.lanes.finished.folds.older.map((u) => u.id), ["b", "c", "d"], "older and stale: one Earlier fold");
+  assert.equal(fromServer.lanes.finished.folds.stale, undefined);
+  assert.equal(fromServer.lanes.finished.earlier, 3, "an older tendd: older + stale");
+  // tendd's one number when it sends it, unfiltered; filtered, what is listed.
+  const counted = fromServerBoard({ ...server, counts: { ...server.counts, finished_earlier: 5 } }, { now });
+  assert.equal(counted.lanes.finished.earlier, 5);
+  const narrowed = fromServerBoard({ ...server, counts: { ...server.counts, finished_earlier: 5 } }, { now, filter: { host: "x" } });
+  assert.equal(narrowed.lanes.finished.earlier, 0);
+});
+
+test("FYI: listed apart from Your turn, never in its number or the badge (C1-A)", () => {
+  const at = new Date(NOW - 3600_000).toISOString();
+  const decision = (id, attention, host = "mba", local = true) => ({
+    type: "decision", id: `human:${host}:${id}`, host, local, actionable: true, since: at, attention,
+    entry: { kind: "human_request", request_id: id, body: `body ${id}`, created_at: at, attention },
+  });
+  const server = {
+    hosts: [{ alias: "mba", local: true, state: "online" }, { alias: "mini", local: false, state: "online" }],
+    decision_hosts: [{ alias: "mba", local: true, control: true }, { alias: "mini", local: false, control: true }],
+    lanes: {
+      needs_you: { count: 1, groups: [{ items: [decision("d1", "decide")] }] },
+      fyi: { count: 2, groups: [{ items: [decision("f1", "fyi"), decision("f2", "fyi", "mini", false)] }] },
+      running: { groups: [] }, finished: { groups: [] },
+    },
+    counts: { your_turn: 1, fyi: 2, coverage: "complete" },
+  };
+  const board = fromServerBoard(server, { now: NOW });
+  assert.equal(board.yourTurn, 1, "the badge counts decisions only");
+  assert.equal(board.lanes.needsYou.count, 1);
+  assert.deepEqual(board.lanes.needsYou.groups.flatMap((g) => g.units).map((u) => u.id), ["d1"]);
+  assert.equal(board.lanes.needsYou.fyi.count, 2);
+  assert.deepEqual(board.lanes.needsYou.fyi.units.map((u) => u.id), ["f1", "f2"]);
+  assert.ok(board.lanes.needsYou.fyi.units.every((u) => u.fyi));
+  assert.deepEqual(seenPayload(board.lanes.needsYou.fyi.units[0]), { request_id: "f1" }, "this host: no host");
+  assert.deepEqual(seenPayload(board.lanes.needsYou.fyi.units[1]), { request_id: "f2", host: "mini" });
+  assert.equal(board.empty, false);
+
+  // An older tendd: no lanes.fyi; an FYI it lists in needs_you still moves.
+  const older = fromServerBoard({ ...server, lanes: { ...server.lanes, fyi: undefined, needs_you: { groups: [{ items: [decision("d1"), decision("f1", "fyi")] }] } }, counts: {} }, { now: NOW });
+  assert.equal(older.yourTurn, 1);
+  assert.deepEqual(older.lanes.needsYou.fyi.units.map((u) => u.id), ["f1"]);
+});
+
+test("the fallback board: attention fyi is FYI, absent attention is a decision", () => {
+  const at = (m) => new Date(NOW - m * 60_000).toISOString();
+  const decisions = { hosts: [{ alias: "mba", local: true, control: true, queue: { items: [
+    { kind: "human_request", request_id: "q1", body: "Ship it?", created_at: at(30) },
+    { kind: "human_request", request_id: "q2", body: "Deploy?", created_at: at(20), attention: "decide" },
+    { kind: "human_request", request_id: "n1", body: "Deployed to staging.", created_at: at(10), attention: "fyi" },
+    { kind: "human_request", request_id: "n0", body: "Tests green.", created_at: at(40), attention: "fyi" },
+  ] } }] };
+  const board = buildBoard({ decisions, now: NOW });
+  assert.deepEqual(board.lanes.needsYou.groups.flatMap((g) => g.units).map((u) => u.id), ["q1", "q2"]);
+  assert.equal(board.lanes.needsYou.count, 2);
+  assert.equal(board.yourTurn, 2, "FYIs never reach the badge");
+  assert.equal(board.lanes.needsYou.fyi.count, 2);
+  assert.deepEqual(board.lanes.needsYou.fyi.units.map((u) => u.id), ["n0", "n1"], "oldest first");
+});
+
+test("the shared home-board fixture: FYI apart, the badge is Decide only", () => {
+  const server = load("home-board.json");
+  const board = fromServerBoard(server, { now: Date.parse(server.generated_at || "2026-11-16T10:00:00Z") });
+  assert.equal(board.yourTurn, server.counts.your_turn);
+  assert.equal(board.lanes.needsYou.fyi.count, server.counts.fyi);
+  const fyiIds = board.lanes.needsYou.fyi.units.map((u) => u.id);
+  assert.ok(fyiIds.length > 0);
+  const turnIds = board.lanes.needsYou.groups.flatMap((g) => g.units).map((u) => u.id);
+  assert.ok(fyiIds.every((id) => !turnIds.includes(id)), "an FYI is never also in Your turn");
 });
 
 test("only an accepted result that closed its task offers Create PR and Clean up", () => {

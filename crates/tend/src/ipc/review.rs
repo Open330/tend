@@ -138,6 +138,26 @@ pub(super) async fn decision_response(
             };
             ("system_ask_cleanup", response)
         }
+        RequestBody::DecisionSeen {
+            request_id,
+            origin,
+            by_label,
+            actor,
+            ..
+        } => {
+            if let Some(refused) = operator_only(origin.as_ref()) {
+                return ("decision_seen", Response::err(refused.to_string()));
+            }
+            let surface = by_label.as_deref().unwrap_or("cli");
+            let response = match collaboration.mark_seen(&request_id, surface, actor).await {
+                Ok(seen) => Response {
+                    decision_seen: Some(Box::new(seen)),
+                    ..Response::ok()
+                },
+                Err(error) => Response::err(error.to_string()),
+            };
+            ("decision_seen", response)
+        }
         body @ (RequestBody::DecisionKeep { .. }
         | RequestBody::DecisionCloseUnanswerable { .. }) => {
             Box::pin(subject_response(collaboration, store, body)).await

@@ -22,6 +22,17 @@ pub(super) async fn handle(
                 ctx.work_up.task(request, host.as_deref(), true).await,
             )))
         }
+        RequestBody::TaskStartNeedsDaemon => {
+            turn.kind = "task_start_needs_daemon";
+            let agent = matches!(
+                Box::pin(declarer(ctx, conn)).await,
+                crate::work_verify::Declarer::Agent { .. }
+            );
+            Ok(Flow::Respond(Response {
+                task_start_needs_daemon: Some(agent),
+                ..Response::ok()
+            }))
+        }
         RequestBody::TaskStart { request, host } => {
             turn.kind = "task_start";
             Ok(Flow::Respond(task_response(
@@ -322,7 +333,7 @@ async fn work_compose(
     Ok(Flow::Respond(response))
 }
 
-/// Who is declaring a Work's acceptance and checks: the agent whose pane
+/// Who is declaring a Work's verification or checkout: the agent whose pane
 /// the caller runs in, as tendd observes the caller's process, or else the
 /// person.
 pub(super) async fn declarer(ctx: &ServerCtx, conn: &mut Conn) -> crate::work_verify::Declarer {

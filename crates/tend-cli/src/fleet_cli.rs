@@ -414,12 +414,20 @@ pub(crate) async fn run_fleet(
                 .context("reading fleet state from tendd")?;
             match table.output() {
                 HostOutputArg::Json => println!("{}", serde_json::to_string_pretty(&snapshot)?),
-                output => print_hosts(
-                    &snapshot.hosts,
-                    output,
-                    &table.label_columns,
-                    table.show_labels,
-                ),
+                output => {
+                    let attention = decide_counts(client, &snapshot.hosts).await;
+                    println!(
+                        "{}",
+                        render_hosts_with(
+                            &snapshot.hosts,
+                            output,
+                            &table.label_columns,
+                            table.show_labels,
+                            crate::terminal_width(),
+                            Some(&attention),
+                        )
+                    );
+                }
             }
             Ok(())
         }
@@ -1238,12 +1246,133 @@ fn render_hosts(
     show_labels: bool,
     terminal_width: usize,
 ) -> String {
+    render_hosts_with(
+        hosts,
+        output,
+        label_columns,
+        show_labels,
+        terminal_width,
+        None,
+    )
+}
+
+/// What ATTN says for one host: its decisions (`collaboration/fyi.rs`),
+/// read from its decision queue, never FYIs or questions nobody can answer.
+/// It counts queue items: each question, each result to review and each
+/// agent waiting in its pane. Home's Your turn counts cards instead (two
+/// agents blocked in one Work are one card), so the two are separate
+/// numbers and named so in docs/FLEET.md.
+/// `N+` when the queue was cut or part of it unreadable, or when only the
+/// agents waiting in their panes are known; `?` when nothing reliable is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DecideCount {
+    Exact(usize),
+    AtLeast(usize),
+    Unknown,
+}
+
+impl std::fmt::Display for DecideCount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Exact(n) => write!(f, "{n}"),
+            Self::AtLeast(n) => write!(f, "{n}+"),
+            Self::Unknown => f.write_str("?"),
+        }
+    }
+}
+
+/// The decisions in one host's queue, by the same rules as Home's Your turn.
+fn decide_count(queue: &tend::decision_queue::PendingQueue) -> DecideCount {
+    use tend::decision_queue::PendingItem;
+    let decide = queue
+        .items
+        .iter()
+        .filter(|item| match item {
+            PendingItem::HumanRequest(entry) => {
+                entry.unanswerable.is_none()
+                    && !entry
+                        .attention
+                        .is_some_and(tend::collaboration::fyi::Attention::is_fyi)
+            }
+            PendingItem::AgentWaiting(_) | PendingItem::Review(_) => true,
+        })
+        .count();
+    if queue.truncated || !queue.unavailable.is_empty() {
+        DecideCount::AtLeast(decide)
+    } else {
+        DecideCount::Exact(decide)
+    }
+}
+
+/// When a host's queue cannot be read: the agents waiting in their panes are
+/// decisions too, so they are a floor, but only from a host online now; a
+/// cached snapshot of an offline or lagging host says nothing current.
+fn fallback_count(host: &FleetHostSnapshot) -> DecideCount {
+    if host.remote.is_some() && host.state == tend::fleet::FleetHostState::Online {
+        DecideCount::AtLeast(host.needs_attention())
+    } else {
+        DecideCount::Unknown
+    }
+}
+
+/// Each host's ATTN, read from its decision queue over Fleet, all at once
+/// and briefly: a slow host shows its floor, not a stalled table.
+async fn decide_counts(
+    client: &Client,
+    hosts: &[FleetHostSnapshot],
+) -> std::collections::BTreeMap<String, String> {
+    const READ: std::time::Duration = std::time::Duration::from_secs(4);
+    let reads = hosts.iter().map(|host| async move {
+        let readable = host.local
+            || host
+                .capabilities
+                .iter()
+                .any(|c| c == tend::fleet::FLEET_DECISION_QUEUE_CAPABILITY);
+        let count = if readable {
+            let alias = if host.local {
+                LOCAL_HOST_ALIAS
+            } else {
+                host.alias.as_str()
+            };
+            let operation = tend::fleet::FleetOperation::DecisionQueue { limit: 200 };
+            match tokio::time::timeout(READ, client.fleet_execute(alias, &operation)).await {
+                Ok(Ok(result)) => result
+                    .decision_queue
+                    .map_or_else(|| fallback_count(host), |queue| decide_count(&queue)),
+                _ => fallback_count(host),
+            }
+        } else {
+            fallback_count(host)
+        };
+        (host.alias.clone(), count.to_string())
+    });
+    futures_util::future::join_all(reads)
+        .await
+        .into_iter()
+        .collect()
+}
+
+fn render_hosts_with(
+    hosts: &[FleetHostSnapshot],
+    output: HostOutputArg,
+    label_columns: &[String],
+    show_labels: bool,
+    terminal_width: usize,
+    attention: Option<&std::collections::BTreeMap<String, String>>,
+) -> String {
+    let cell = |host: &FleetHostSnapshot, kind: &HostColumnKind, now| match (kind, attention) {
+        (HostColumnKind::Attention, Some(attention)) => attention
+            .get(&host.alias)
+            .cloned()
+            .unwrap_or_else(|| fallback_count(host).to_string()),
+        _ => host_column_value(host, kind, now),
+    };
     let mut columns = host_columns(output, label_columns, show_labels, terminal_width);
     let now = time::OffsetDateTime::now_utc();
     for column in &mut columns {
         let content_width = hosts
             .iter()
-            .map(|host| UnicodeWidthStr::width(host_column_value(host, &column.kind, now).as_str()))
+            .map(|host| UnicodeWidthStr::width(cell(host, &column.kind, now).as_str()))
             .max()
             .unwrap_or(0);
         column.width = column.width.max(content_width).min(column.cap());
@@ -1267,7 +1396,7 @@ fn render_hosts(
     for host in hosts {
         table.add_row(columns.iter().map(|column| {
             Cell::new(crate::truncate_cell(
-                &host_column_value(host, &column.kind, now),
+                &cell(host, &column.kind, now),
                 column.width,
             ))
         }));
@@ -1698,6 +1827,39 @@ async fn request_reload(client: &Client) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn attn_counts_decisions_only_and_never_reads_a_cut_queue_as_all() {
+        use tend::decision_queue::{PendingItem, PendingQueue};
+        let human = |id: &str, fyi: bool| {
+            let mut entry: tend::decision_queue::HumanRequestEntry =
+                serde_json::from_value(serde_json::json!({
+                    "request_id": id, "body": "b", "from_session_id": "s", "from_pane": "%1",
+                    "created_at": "2026-11-29T00:00:00Z",
+                }))
+                .unwrap();
+            if fyi {
+                entry.attention = Some(tend::collaboration::fyi::Attention::Fyi);
+            }
+            PendingItem::HumanRequest(entry)
+        };
+        let queue = PendingQueue {
+            items: vec![human("a", false), human("b", true), human("c", false)],
+            ..PendingQueue::default()
+        };
+        assert_eq!(decide_count(&queue).to_string(), "2");
+        let cut = PendingQueue {
+            truncated: true,
+            ..queue.clone()
+        };
+        assert_eq!(decide_count(&cut).to_string(), "2+");
+        let partly = PendingQueue {
+            unavailable: vec!["review items: closed".into()],
+            ..queue
+        };
+        assert_eq!(decide_count(&partly).to_string(), "2+");
+        assert_eq!(DecideCount::Unknown.to_string(), "?");
+    }
+
     use super::*;
     use tempfile::tempdir;
 

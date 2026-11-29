@@ -378,9 +378,18 @@ pub(super) async fn cmd_msg(client: &Client, action: MsgCmd) -> Result<()> {
         MsgCmd::Attention {
             body,
             action,
+            fyi,
             json,
             full,
         } => {
+            if fyi {
+                crate::require_capability(
+                    client,
+                    tend::collaboration::fyi::FYI_CAPABILITY,
+                    "an FYI",
+                )
+                .await?;
+            }
             mcp_output::require_human_actions(client)
                 .await
                 .map_err(anyhow::Error::msg)?;
@@ -394,6 +403,7 @@ pub(super) async fn cmd_msg(client: &Client, action: MsgCmd) -> Result<()> {
                             action,
                         ))?),
                         notify: Some(true),
+                        fyi,
                         ..NewRequest::default()
                     },
                     if full {
@@ -456,6 +466,7 @@ pub(super) async fn cmd_msg(client: &Client, action: MsgCmd) -> Result<()> {
                     &origin,
                     &target,
                     &NewRequest {
+                        fyi: false,
                         allow_path_overlap,
                         decision: None,
                         task_contract: task_contract

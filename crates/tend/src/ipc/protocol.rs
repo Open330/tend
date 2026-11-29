@@ -200,6 +200,37 @@ pub(super) enum RequestBody {
         #[serde(default)]
         via_fleet: Option<crate::collaboration_audit::FleetVia>,
     },
+    /// Record that the person saw one open FYI (`collaboration_fyi_v1`):
+    /// it leaves the queue on every client. Refused on a decision. The
+    /// console origin is required, as for `decision_keep`.
+    /// Also `fleet_decision_seen` (`fleet_decision_seen_v1`), sent by a
+    /// Fleet relay.
+    #[serde(alias = "fleet_decision_seen")]
+    DecisionSeen {
+        request_id: String,
+        #[serde(default)]
+        origin: Option<collaboration::CollaborationOrigin>,
+        /// `cli` (the default), `mac`, `web` or `ios`.
+        #[serde(default)]
+        by_label: Option<String>,
+        /// Who saw it, as the surface authenticated them.
+        #[serde(default)]
+        actor: Option<String>,
+        /// As for `decision_keep`.
+        #[serde(default)]
+        via_fleet: Option<crate::collaboration_audit::FleetVia>,
+    },
+    /// Seen for one of another Fleet host's FYIs, sent from here over Fleet
+    /// (`collaboration_fyi_v1`). As for `decision_keep_on_host`.
+    DecisionSeenOnHost {
+        host: String,
+        request_id: String,
+        #[serde(default)]
+        origin: Option<collaboration::CollaborationOrigin>,
+        /// `cli` (the default) or `mac`.
+        #[serde(default)]
+        by_label: Option<String>,
+    },
     /// Keep one of another Fleet host's unanswerable questions, sent from
     /// here over Fleet (`decision_on_host_v1`): what the dashboard's
     /// `POST /api/decisions/keep` with `host` does, for the CLI. The console
@@ -381,6 +412,8 @@ pub(super) enum RequestBody {
         #[serde(default)]
         host: Option<String>,
     },
+    /// Whether this caller must let the daemon mint the checkout before starting.
+    TaskStartNeedsDaemon,
     /// Start a task with one agent through `tend new --json`
     /// (`task_start_v1`). This host only; bounded to 90 s.
     TaskStart {
@@ -1253,6 +1286,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     collaboration::subject_check::SUBJECT_CHECK_CAPABILITY,
     collaboration::subject_check::DECISION_VIA_FLEET_CAPABILITY,
     collaboration::subject_check::DECISION_ON_HOST_CAPABILITY,
+    collaboration::fyi::FYI_CAPABILITY,
     crate::work::WORK_BACKLOG_CAPABILITY,
     crate::work::WORK_VERIFY_CAPABILITY,
     crate::work_complete::CAPABILITY,
@@ -1267,6 +1301,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     "work_command_v1",
     "agent_start_v1", // WS-B: new agent
     crate::task_control::CAPABILITY,
+    crate::task_control::CHECKOUT_DECLARER_CAPABILITY,
     "mux_snapshot_v1", // WS-F: snapshot
     "mux_snapshot_plan_v1",
     "mux_snapshot_continue_v1",
@@ -1542,6 +1577,9 @@ pub struct Response {
     /// and skipped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_close_unanswerable: Option<Box<collaboration::subject_check::CloseOutcome>>,
+    /// `collaboration_fyi_v1`: what `decision_seen` recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_seen: Option<Box<collaboration::fyi::SeenOutcome>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pipeline_claims: Option<Vec<PipelineClaim>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1557,6 +1595,8 @@ pub struct Response {
     /// `task_start_v1`: the `tend new --dry-run --json` preview, as printed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_preview: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_start_needs_daemon: Option<bool>,
     /// `task_start_v1`: the started task, as `tend new --json` printed it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_start: Option<serde_json::Value>,
@@ -1676,6 +1716,7 @@ impl Response {
             system_ask_cleanup: None,
             decision_keep: None,
             decision_close_unanswerable: None,
+            decision_seen: None,
             work_records: None,
             work_record: None,
             work_queue: None,
@@ -1687,6 +1728,7 @@ impl Response {
             swap: None,
             agent_start: None,
             task_preview: None,
+            task_start_needs_daemon: None,
             task_start: None,
             task_start_error: None,
             mux_snapshot: None,

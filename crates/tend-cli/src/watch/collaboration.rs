@@ -1324,6 +1324,7 @@ async fn run_watch_collaboration_broadcast(
     for (pane, label) in recipients {
         let pane = pane.clone();
         let request = NewRequest {
+            fyi: false,
             allow_path_overlap: false,
             decision: None,
             user_authorized: false,
@@ -1400,6 +1401,7 @@ async fn run_watch_collaboration_single(
                 }
             };
             let request = NewRequest {
+                fyi: false,
                 allow_path_overlap: false,
                 decision: None,
                 user_authorized: false,

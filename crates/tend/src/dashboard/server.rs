@@ -497,6 +497,7 @@ pub fn router(state: AppState) -> Router {
             post(super::decisions::answer_handler),
         )
         .route("/api/decisions/keep", post(super::decisions::keep_handler))
+        .route("/api/decisions/seen", post(super::decisions::seen_handler))
         .route(
             "/api/decisions/close-unanswerable",
             post(super::decisions::close_unanswerable_handler),
@@ -1393,7 +1394,9 @@ async fn fleet_command_handler(
     // send them.
     if matches!(
         request.operation,
-        FleetOperation::DecisionKeep { .. } | FleetOperation::DecisionCloseUnanswerable { .. }
+        FleetOperation::DecisionKeep { .. }
+            | FleetOperation::DecisionCloseUnanswerable { .. }
+            | FleetOperation::DecisionSeen { .. }
     ) {
         return (
             StatusCode::FORBIDDEN,
@@ -3433,6 +3436,7 @@ mod tests {
                         from.clone(),
                         to.clone(),
                         NewRequest {
+                            fyi: false,
                             allow_path_overlap: false,
                             decision: None,
                             user_authorized: false,
@@ -3470,6 +3474,7 @@ mod tests {
                     from,
                     to,
                     NewRequest {
+                        fyi: false,
                         allow_path_overlap: false,
                         decision: None,
                         user_authorized: false,

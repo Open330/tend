@@ -295,6 +295,8 @@ async fn route(
         | RequestBody::SystemAskCleanup { .. }
         | RequestBody::DecisionKeep { .. }
         | RequestBody::DecisionCloseUnanswerable { .. }
+        | RequestBody::DecisionSeen { .. }
+        | RequestBody::DecisionSeenOnHost { .. }
         | RequestBody::DecisionKeepOnHost { .. }
         | RequestBody::DecisionCloseOnHost { .. }) => {
             Box::pin(decisions::handle(ctx, conn, turn, body)).await
@@ -304,7 +306,9 @@ async fn route(
         | RequestBody::WorkRecordShow { .. }
         | RequestBody::WorkExternalUpsert { .. }) => {
             let declarer = match &body {
-                RequestBody::WorkEdit { edit, .. } if edit.touches_verification() => {
+                RequestBody::WorkEdit { edit, .. }
+                    if edit.touches_verification() || edit.checkout.is_some() =>
+                {
                     Some(Box::pin(work_ops::declarer(ctx, conn)).await)
                 }
                 _ => None,
@@ -351,6 +355,7 @@ async fn route(
         | RequestBody::WorkCommand { .. }
         | RequestBody::AgentStart { .. }
         | RequestBody::TaskPreview { .. }
+        | RequestBody::TaskStartNeedsDaemon
         | RequestBody::TaskStart { .. }
         | RequestBody::MuxSnapshotList
         | RequestBody::MuxSnapshotSave

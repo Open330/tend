@@ -297,6 +297,9 @@ struct HostQueue: Decodable, Hashable, Sendable, Identifiable {
     var subjectCheck = false
     /// And closed, while the host's `[review] close_unanswerable` is on.
     var closeUnanswerable = false
+    /// The questions its asker declared FYI (`attention: "fyi"`), read
+    /// from the raw entries: absent (an older tendd) is a decision.
+    var fyiRequests: Set<String> = []
 
     var id: String { alias }
 
@@ -320,6 +323,29 @@ struct HostQueue: Decodable, Hashable, Sendable, Identifiable {
         queue = try values.decode(TendPendingQueue.self, forKey: .queue)
         subjectCheck = (try? values.decodeIfPresent(Bool.self, forKey: .subjectCheck)) ?? nil ?? false
         closeUnanswerable = (try? values.decodeIfPresent(Bool.self, forKey: .closeUnanswerable)) ?? nil ?? false
+        let raw = (try? values.decodeIfPresent(AttentionList.self, forKey: .queue)) ?? nil
+        fyiRequests = Set(raw?.items.compactMap { $0.value?.fyiRequest } ?? [])
+    }
+
+    /// Just each entry's kind, request id and `attention`.
+    private struct AttentionList: Decodable {
+        let items: [TendLenient<Attention>]
+        enum CodingKeys: String, CodingKey { case items }
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            items = (try? values.decodeIfPresent([TendLenient<Attention>].self, forKey: .items)) ?? nil ?? []
+        }
+    }
+
+    private struct Attention: Decodable, Sendable {
+        let kind: String?
+        let requestID: String?
+        let attention: String?
+        enum CodingKeys: String, CodingKey { case kind, attention, requestID = "request_id" }
+
+        var fyiRequest: String? {
+            kind == "human_request" && attention == "fyi" ? requestID : nil
+        }
     }
 }
 
@@ -509,6 +535,18 @@ struct DashboardClient: Sendable {
         let (status, data) = try await send("POST", "/api/decisions/close-unanswerable", body: body, authorized: true)
         try check(status, data)
         return try decode(TendCloseOutcome.self, data)
+    }
+
+    /// `POST /api/decisions/seen`: Seen on an FYI (`host` for another
+    /// Fleet host, nil for the dashboard's own). Records who saw it and
+    /// completes it, with no wake. A refusal (409 a decision or already
+    /// answered, 403 a host that cannot take it) comes back with its
+    /// message.
+    func seen(requestID: String, host: String? = nil) async throws {
+        var body: [String: Any] = ["request_id": requestID]
+        if let host { body["host"] = host }
+        let (status, data) = try await send("POST", "/api/decisions/seen", body: body, authorized: true)
+        try check(status, data)
     }
 
     /// Decide a result: accept (optionally with one of its options), send it

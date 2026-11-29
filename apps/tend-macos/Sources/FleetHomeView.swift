@@ -314,9 +314,23 @@ struct FleetHomeView: View {
     // MARK: - Board
 
     /// The decisions Home shows under the same host and project filters as
-    /// the cards.
+    /// the cards: Your turn's, without FYIs and questions nobody can answer.
     private var decisions: [FleetDecision] {
-        filteredDecisions.filter { !$0.isUnanswerable }
+        filteredDecisions.filter(\.isYourTurn)
+    }
+
+    /// Your turn's FYI group, under the same filters; nil when empty.
+    private var fyiGroup: FleetFYIGroup? {
+        let items = FleetFYI.items(filteredDecisions)
+        guard !items.isEmpty else { return nil }
+        let feed = decisionFeed
+        let model = model
+        return FleetFYIGroup(
+            decisions: items,
+            busy: feed.busy,
+            failures: feed.failures,
+            seen: { decision in Task { _ = await feed.seen(decision, model: model) } }
+        )
     }
 
     private var filteredDecisions: [FleetDecision] {
@@ -589,13 +603,14 @@ struct FleetHomeView: View {
             let problem = decisionNote == nil && backlogFeed.problem == nil && queueProblem == nil ? 0 : 1
             let backlog = backlog
             let cantAnswer = cantAnswerGroup
+            let fyi = fyiGroup
             // This Mac's Home (no other host picked) leads with one Start a
             // task box, kept while a task is half-typed; a host filter keeps
             // the plain notice.
             let localScope = hostFilter == nil || hostFilter == homeBoard.localHostAlias
             FleetStartTaskGate(
                 launcher: model.agentLauncher,
-                boardIsEmpty: FleetBoard.showsEmptyBoard(visible: works.count + decisions.count + backlog.count + queued.count + problem + (cantAnswer == nil ? 0 : 1), reviewed: reviewedCount),
+                boardIsEmpty: FleetBoard.showsEmptyBoard(visible: works.count + decisions.count + backlog.count + queued.count + problem + (cantAnswer == nil ? 0 : 1) + (fyi == nil ? 0 : 1), reviewed: reviewedCount),
                 holdsDraft: localScope
             ) {
                 if localScope {
@@ -630,6 +645,7 @@ struct FleetHomeView: View {
                             decisionCard: { decisionCard($0) { revisionTarget = $0 } },
                             decisionProblem: lane == .needsYou ? decisionNote : nil,
                             cantAnswer: lane == .needsYou ? cantAnswer : nil,
+                            fyi: lane == .needsYou ? fyi : nil,
                             selectedID: selectedID,
                             select: { id in selectedID = selectedID == id ? nil : id },
                             open: peek,
@@ -703,6 +719,8 @@ struct FleetLaneColumn: View {
     /// Questions nobody can answer, folded at the end of Your turn and not
     /// in its count.
     var cantAnswer: FleetCantAnswerGroup?
+    /// Declared FYIs, after Your turn's entries and outside its number.
+    var fyi: FleetFYIGroup?
     let selectedID: String?
     let select: (String) -> Void
     let open: (TendHostedAgent) -> Void
@@ -712,17 +730,17 @@ struct FleetLaneColumn: View {
     var cardSpace: Namespace.ID?
     var movedFrom: [String: FleetLane] = [:]
     var layout: FleetCardLayout = .emphasis
-    @State private var showsOlder = false
-    @State private var showsStale = false
+    @State private var showsEarlier = false
     @State private var showsProbable = false
     @State private var showsEmpty = false
     @Environment(\.colorScheme) private var colorScheme
 
     /// Where a card folds outside Your turn, each in exactly one row, so a
     /// row's count is what opening it shows: a possible helper first, then
-    /// an empty session, then (in Finished) by the last turn: older than a
-    /// day, then idle over a week.
-    private enum Fold { case probable, empty, older, stale }
+    /// an empty session, then (in Finished) Earlier: every unit whose last
+    /// turn was over a day ago, idle over a week included (tendd's
+    /// `finished_earlier`). Folded only, never closed.
+    private enum Fold { case probable, empty, earlier }
 
     private func fold(_ work: FleetWork) -> Fold? {
         guard lane != .needsYou else { return nil }
@@ -731,8 +749,7 @@ struct FleetLaneColumn: View {
         if lane == .finished {
             switch FleetBoard.ageGroup(work) {
             case .recent: break
-            case .older: return .older
-            case .stale: return .stale
+            case .older, .stale: return .earlier
             }
         }
         return nil
@@ -743,8 +760,7 @@ struct FleetLaneColumn: View {
             switch fold(work) {
             case .probable: showsProbable
             case .empty: showsEmpty
-            case .older: showsOlder
-            case .stale: showsStale
+            case .earlier: showsEarlier
             case nil: true
             }
         }
@@ -752,8 +768,7 @@ struct FleetLaneColumn: View {
 
     private var emptyCount: Int { works.filter { fold($0) == .empty }.count }
     private var probableCount: Int { works.filter { fold($0) == .probable }.count }
-    private var olderCount: Int { works.filter { fold($0) == .older }.count }
-    private var staleCount: Int { works.filter { fold($0) == .stale }.count }
+    private var earlierCount: Int { works.filter { fold($0) == .earlier }.count }
 
     private var title: String { lane.title }
 
@@ -849,6 +864,7 @@ struct FleetLaneColumn: View {
                                 }
                             }
                         }
+                        if let fyi { fyi }
                         if let cantAnswer { cantAnswer }
                     } else {
                         let groups = FleetBoard.byProject(shown)
@@ -884,24 +900,17 @@ struct FleetLaneColumn: View {
                         .padding(.top, 2)
                         .help("Agents that were opened but never given a task")
                     }
-                    if olderCount > 0 {
-                        Button(showsOlder ? String(localized: "Hide older") : String(localized: "\(olderCount) older")) {
-                            showsOlder.toggle()
+                    if earlierCount > 0 {
+                        Button(showsEarlier
+                            ? String(localized: "Hide earlier")
+                            : String(localized: "Earlier (\(earlierCount))")) {
+                            showsEarlier.toggle()
                         }
                         .buttonStyle(.tendGhost)
                         .controlSize(.small)
+                        .monospacedDigit()
                         .padding(.top, 2)
-                    }
-                    if staleCount > 0 {
-                        Button(showsStale
-                            ? String(localized: "Hide idle over a week")
-                            : String(localized: "\(staleCount) idle over a week")) {
-                            showsStale.toggle()
-                        }
-                        .buttonStyle(.tendGhost)
-                        .controlSize(.small)
-                        .padding(.top, 2)
-                        .help("Agents whose last turn was more than a week ago")
+                        .help("Agents whose last turn was more than a day ago")
                     }
                     if reviewedCount > 0 || (lane == .finished && showsReviewed) {
                         Button(showsReviewed ? String(localized: "Hide reviewed") : String(localized: "Show \(reviewedCount) reviewed")) {

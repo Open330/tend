@@ -13,6 +13,8 @@ struct FleetDecidedRow: Identifiable, Hashable, Sendable {
         case closedAskerGone
         /// tend closed one of its own items.
         case closedByTend
+        /// The person saw an FYI (`collaboration_fyi_v1`): no answer given.
+        case seen
     }
 
     let id: String
@@ -52,6 +54,10 @@ struct FleetDecidedRow: Identifiable, Hashable, Sendable {
             if let closure = answer.closure {
                 verdict = .closedAskerGone
                 said = closure.text
+            } else if answer.seen != nil {
+                // Seen answered it with tendd's words, not the person's.
+                verdict = .seen
+                said = nil
             } else {
                 said = answer.answer
             }
@@ -79,6 +85,7 @@ struct FleetDecidedRow: Identifiable, Hashable, Sendable {
         case .replied(let status): collaborationStatusLabel(status)
         case .closedAskerGone: String(localized: "Closed")
         case .closedByTend: String(localized: "Closed by tend")
+        case .seen: String(localized: "Seen")
         }
     }
 
@@ -90,6 +97,7 @@ struct FleetDecidedRow: Identifiable, Hashable, Sendable {
         case .withdrawn: "minus.circle.fill"
         case .replied, .closedAskerGone: "xmark.circle.fill"
         case .closedByTend: "gearshape.circle.fill"
+        case .seen: "eye.circle.fill"
         }
     }
 
@@ -98,7 +106,7 @@ struct FleetDecidedRow: Identifiable, Hashable, Sendable {
         case .looksGood, .accepted: .green
         case .sentBack, .returned: .orange
         case .answered: .blue
-        case .withdrawn, .replied, .closedAskerGone, .closedByTend: .secondary
+        case .withdrawn, .replied, .closedAskerGone, .closedByTend, .seen: .secondary
         }
     }
 }

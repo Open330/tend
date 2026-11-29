@@ -129,6 +129,10 @@ pub const FLEET_DECISION_UNANSWERABLE_CAPABILITY: &str = "fleet_decision_unanswe
 /// [`RelayRequest::DecisionCloseUnanswerable`], advertised only while its
 /// host's `[review] close_unanswerable` is on (`close_unanswerable_v1`).
 pub const FLEET_CLOSE_UNANSWERABLE_CAPABILITY: &str = "fleet_close_unanswerable_v1";
+/// Relay capability: the relay applies [`RelayRequest::DecisionSeen`] on
+/// its host, whose daemon records Seen on an FYI
+/// ([`crate::collaboration::fyi::FYI_CAPABILITY`]).
+pub const FLEET_DECISION_SEEN_CAPABILITY: &str = "fleet_decision_seen_v1";
 /// The relay (and, in a daemon's own hello, the controller) carries
 /// `SendPrompt.force` end to end and enforces it through the destination
 /// daemon's guarded `send_prompt`. Distinct from the local
@@ -164,6 +168,7 @@ pub const FLEET_CAPABILITIES: &[&str] = &[
     FLEET_DECISION_HISTORY_CLOSURES_CAPABILITY,
     FLEET_DECISION_UNANSWERABLE_CAPABILITY,
     FLEET_CLOSE_UNANSWERABLE_CAPABILITY,
+    FLEET_DECISION_SEEN_CAPABILITY,
 ];
 
 /// Read one UTF-8 line without allowing a peer that withholds `\n` to grow
@@ -651,6 +656,11 @@ pub enum RelayRequest {
         request_id: String,
         close: FleetCloseUnanswerable,
     },
+    /// Record that the person saw one of the relay host's FYIs.
+    DecisionSeen {
+        request_id: String,
+        seen: FleetDecisionSeen,
+    },
     /// The relay host's past decisions as its operator sees them; read-only.
     DecisionHistory {
         request_id: String,
@@ -742,6 +752,7 @@ impl RelayRequest {
             | Self::ReviewDispose { request_id, .. }
             | Self::DecisionKeep { request_id, .. }
             | Self::DecisionCloseUnanswerable { request_id, .. }
+            | Self::DecisionSeen { request_id, .. }
             | Self::DecisionHistory { request_id, .. }
             | Self::CollaborationSend { request_id, .. }
             | Self::CollaborationMailbox { request_id, .. }
@@ -914,6 +925,11 @@ pub enum FleetOperation {
     DecisionCloseUnanswerable {
         close: FleetCloseUnanswerable,
     },
+    /// `fleet_decision_seen_v1`: record that the person saw one of the
+    /// host's FYIs. A control action; the outcome is in `decision_seen`.
+    DecisionSeen {
+        seen: FleetDecisionSeen,
+    },
     /// `fleet_decision_history_v1`: the host's decided review items and
     /// answered questions to its operator, newest first. Read-only.
     DecisionHistory {
@@ -999,6 +1015,20 @@ pub struct FleetDecisionKeep {
     pub controller: String,
 }
 
+/// Seen sent to the host that holds the FYI. The host's daemon records it
+/// exactly as its own Seen does, refusing a decision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FleetDecisionSeen {
+    pub id: String,
+    /// Who saw it, as the controller authenticated them.
+    pub actor: String,
+    /// `mac`, `web`, `ios` or `cli`.
+    pub surface: String,
+    /// The controller's machine name.
+    pub controller: String,
+}
+
 /// Close all sent to the host that holds the questions. The host's daemon
 /// revalidates every pair under its own locks and records the person's
 /// real surface and `actor` on each closure.
@@ -1042,6 +1072,7 @@ impl FleetOperation {
                 | Self::ReviewDispose { .. }
                 | Self::DecisionKeep { .. }
                 | Self::DecisionCloseUnanswerable { .. }
+                | Self::DecisionSeen { .. }
                 | Self::CollaborationSend { .. }
                 | Self::CollaborationGet { .. }
                 | Self::CollaborationClaim { .. }
@@ -1126,6 +1157,9 @@ pub struct FleetCommandResult {
     /// What `decision_close_unanswerable` closed and skipped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_close_unanswerable: Option<Box<crate::collaboration::subject_check::CloseOutcome>>,
+    /// What `decision_seen` recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_seen: Option<Box<crate::collaboration::fyi::SeenOutcome>>,
 }
 
 impl FleetCommandResult {
@@ -1137,6 +1171,7 @@ impl FleetCommandResult {
             review_evidence_diff: None,
             decision_history: None,
             decision_keep: None,
+            decision_seen: None,
             decision_close_unanswerable: None,
             accepted: true,
             message: Some(message.into()),
@@ -1183,6 +1218,14 @@ impl FleetCommandResult {
         Self {
             decision_history: Some(Box::new(history)),
             ..Self::accepted("decision history")
+        }
+    }
+
+    #[must_use]
+    pub fn decision_seen(seen: crate::collaboration::fyi::SeenOutcome) -> Self {
+        Self {
+            decision_seen: Some(Box::new(seen)),
+            ..Self::accepted("decision seen")
         }
     }
 
@@ -1245,6 +1288,7 @@ impl FleetCommandResult {
             review_evidence_diff: None,
             decision_history: None,
             decision_keep: None,
+            decision_seen: None,
             decision_close_unanswerable: None,
             accepted: true,
             message: None,
@@ -1278,6 +1322,7 @@ impl FleetCommandResult {
             review_evidence_diff: None,
             decision_history: None,
             decision_keep: None,
+            decision_seen: None,
             decision_close_unanswerable: None,
             accepted: true,
             message: None,
@@ -1309,6 +1354,7 @@ impl FleetCommandResult {
             review_evidence_diff: None,
             decision_history: None,
             decision_keep: None,
+            decision_seen: None,
             decision_close_unanswerable: None,
             accepted: true,
             message: None,
@@ -1340,6 +1386,7 @@ impl FleetCommandResult {
             review_evidence_diff: None,
             decision_history: None,
             decision_keep: None,
+            decision_seen: None,
             decision_close_unanswerable: None,
             accepted: true,
             message: None,
@@ -1371,6 +1418,7 @@ impl FleetCommandResult {
             review_evidence_diff: None,
             decision_history: None,
             decision_keep: None,
+            decision_seen: None,
             decision_close_unanswerable: None,
             accepted: true,
             message: None,
@@ -1422,6 +1470,7 @@ impl FleetCommandResult {
             review_evidence_diff: None,
             decision_history: None,
             decision_keep: None,
+            decision_seen: None,
             decision_close_unanswerable: None,
             accepted: true,
             message: None,
@@ -1454,6 +1503,7 @@ impl FleetCommandResult {
             review_evidence_diff: None,
             decision_history: None,
             decision_keep: None,
+            decision_seen: None,
             decision_close_unanswerable: None,
             accepted: true,
             message: None,
@@ -2259,6 +2309,7 @@ mod tests {
             request_id: "relay-1".into(),
             pane: pane.clone(),
             request: Box::new(NewRequest {
+                fyi: false,
                 allow_path_overlap: false,
                 decision: None,
                 user_authorized: false,

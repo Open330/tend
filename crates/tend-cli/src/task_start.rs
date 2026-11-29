@@ -2,10 +2,13 @@
 //! docs/proposals/APPROACHABLE.md). Every step is `tend_work::task_start`'s.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::Result;
 use tend::config::Config;
 use tend::ipc::Client;
+use tend::task_control;
+use tend::work::{CheckoutMode, WorkCheckout, WorkIdentity};
 use tend_work::agent_launch::AgentProgram;
 use tend_work::task_start::{self, CheckoutChoice, TaskStartRequest};
 
@@ -46,6 +49,15 @@ pub struct Args {
     json: bool,
 }
 
+#[derive(serde::Deserialize)]
+struct TaskReceipt {
+    identity: WorkIdentity,
+    checkout: WorkCheckout,
+    pane: Option<String>,
+    needs_you: bool,
+    reused: bool,
+}
+
 pub(super) async fn run(args: Args, client: &Client, config: &Config) -> Result<()> {
     let request = TaskStartRequest {
         prompt: args.prompt,
@@ -70,40 +82,86 @@ pub(super) async fn run(args: Args, client: &Client, config: &Config) -> Result<
         }
         return Ok(());
     }
-    match task_start::start(request, client, config).await {
-        Ok(task) => {
-            if args.json {
-                println!("{}", serde_json::to_string_pretty(&task)?);
-            } else {
-                let place = match task.checkout.mode {
-                    tend::work::CheckoutMode::Worktree => {
-                        format!("worktree {}", task.checkout.path)
-                    }
-                    tend::work::CheckoutMode::Checkout => task.checkout.path.clone(),
-                };
-                let pane = task.pane.as_deref().unwrap_or("?");
-                let verb = if task.reused {
-                    "Already running"
-                } else {
-                    "Started"
-                };
-                println!(
-                    "{verb} task {} in {place} (pane {pane})",
-                    task.identity.work_id
-                );
-                if task.needs_you {
-                    println!("The agent is waiting for you in pane {pane}.");
-                }
-            }
-            Ok(())
+    let task = if needs_daemon(client).await? {
+        start_via_daemon(request, client, args.json).await?
+    } else {
+        match task_start::start(request, client, config).await {
+            Ok(task) => serde_json::to_value(task)?,
+            Err(failure) => return print_failure(*failure, args.json),
         }
-        Err(failure) => {
-            if args.json {
-                println!("{}", serde_json::json!({ "error": failure }));
-            }
-            Err(anyhow::Error::new(*failure))
+    };
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&task)?);
+    } else {
+        let task: TaskReceipt = serde_json::from_value(task)?;
+        let place = match task.checkout.mode {
+            CheckoutMode::Worktree => format!("worktree {}", task.checkout.path),
+            CheckoutMode::Checkout => task.checkout.path,
+        };
+        let pane = task.pane.as_deref().unwrap_or("?");
+        let verb = if task.reused {
+            "Already running"
+        } else {
+            "Started"
+        };
+        println!(
+            "{verb} task {} in {place} (pane {pane})",
+            task.identity.work_id
+        );
+        if task.needs_you {
+            println!("The agent is waiting for you in pane {pane}.");
         }
     }
+    Ok(())
+}
+
+async fn needs_daemon(client: &Client) -> Result<bool> {
+    if task_control::is_task_start_child() {
+        return Ok(false);
+    }
+    let hello = client.hello(Duration::from_secs(3)).await?;
+    if !hello
+        .capabilities
+        .iter()
+        .any(|cap| cap == task_control::CHECKOUT_DECLARER_CAPABILITY)
+    {
+        return Ok(false);
+    }
+    Ok(client.task_start_needs_daemon().await?)
+}
+
+async fn start_via_daemon(
+    request: TaskStartRequest,
+    client: &Client,
+    json: bool,
+) -> Result<serde_json::Value> {
+    // The task-control request mirrors the local start request on the wire.
+    let mut request: task_control::TaskStartRequest =
+        serde_json::from_value(serde_json::to_value(request)?)?;
+    let work = request
+        .work_id
+        .get_or_insert_with(|| task_start::mint_id(&request.prompt));
+    let work = work.clone();
+    match client.task_start(&request).await {
+        Ok(Ok(task)) => Ok(task),
+        Ok(Err(failure)) => print_failure(failure, json),
+        Err(error) => print_failure(
+            task_control::TaskStartFailure::message(format!(
+                "{error}; task {work} may have started. Retry with --work-id {work} to resume it."
+            )),
+            json,
+        ),
+    }
+}
+
+fn print_failure<T>(
+    failure: impl std::error::Error + serde::Serialize + Send + Sync + 'static,
+    json: bool,
+) -> Result<T> {
+    if json {
+        println!("{}", serde_json::json!({ "error": failure }));
+    }
+    Err(anyhow::Error::new(failure))
 }
 
 fn print_preview(preview: &task_start::TaskPreview) {
