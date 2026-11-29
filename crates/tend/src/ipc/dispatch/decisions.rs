@@ -100,7 +100,7 @@ pub(super) async fn handle(
     // audit claim): a relay or this tendd's own Fleet runtime is not an
     // agent, an agent's pane or a process under one is.
     if matches!(body, RequestBody::DecisionSeen { .. })
-        && Box::pin(refuse_agent_caller(ctx, conn)).await.is_some()
+        && Box::pin(refuse_agent_caller(ctx, conn, "mark seen")).await.is_some()
     {
         turn.kind = "decision_seen";
         return Ok(Flow::Respond(Response::err(
