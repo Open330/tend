@@ -178,6 +178,7 @@ pub struct AppState {
     pub(in crate::dashboard) devices: Arc<super::devices::Devices>,
     /// The daemon stores Home's board reads besides agents and decisions.
     pub(in crate::dashboard) home_sources: crate::home_board::HomeSources,
+    pub(super) task_launcher: Option<super::TaskLauncher>,
     /// Tests stand in for `work up` here; `None` runs the real one.
     pub(in crate::dashboard) device_work_up: Option<super::devices::WorkUpRunner>,
     /// Push notifications to paired iOS devices (`[dashboard.push]`); off
@@ -203,6 +204,7 @@ pub struct DashboardRuntimeConfig {
     pub decision_audit_path: Option<PathBuf>,
     pub stats_config: StatsConfig,
     pub fleet: Option<FleetRuntime>,
+    pub task_launcher: Option<super::TaskLauncher>,
     /// Pipeline runs, automation rules, swap health and the backlog for
     /// Home's board (`GET /api/home`); absent ones leave their part empty.
     pub home: Option<crate::home_board::HomeSources>,
@@ -240,6 +242,7 @@ impl AppState {
             proof_node: None,
             devices: super::devices::Devices::memory(),
             home_sources: crate::home_board::HomeSources::default(),
+            task_launcher: None,
             device_work_up: None,
             push: super::push::Push::off(None),
             reviews: crate::review::ReviewStore::unavailable("review items are served by tendd"),
@@ -425,6 +428,14 @@ pub fn router(state: AppState) -> Router {
         .route("/api/work-metadata", put(work_metadata_put_handler))
         .route("/api/work-control/prompt", post(work_prompt_handler))
         .route("/api/work-control/up", post(work_up_handler))
+        .route(
+            "/api/work-control/task-start",
+            post(super::task_start::operator_start),
+        )
+        .route(
+            "/api/work-control/task-preview",
+            post(super::task_start::preview),
+        )
         .route("/api/work-control/abort", post(work_abort_handler))
         .route(
             "/api/terminal-sessions/{id}/input",
@@ -442,6 +453,10 @@ pub fn router(state: AppState) -> Router {
     // is a GET: a viewer session gets 403, and in `public_read` an anonymous
     // visitor needs the token (401). Being a GET it needs no CSRF proof.
     let operator_read_api = Router::new()
+        .route(
+            "/api/work-control/task-options",
+            get(super::task_start::options),
+        )
         .route("/api/panes/{pane}/output", get(pane_output_handler))
         // Home's board: what every agent is on and what it asked.
         .route("/api/home", get(super::home::board_handler))
@@ -597,6 +612,7 @@ pub async fn serve(
         .with_stats_config(runtime.stats_config)
         .with_message_skills(runtime.message_skills)
         .with_fleet(runtime.fleet);
+    state.task_launcher = runtime.task_launcher;
     state.home_sources = runtime.home.unwrap_or_default();
     state.sharing = sharing;
     state.operator = operator;

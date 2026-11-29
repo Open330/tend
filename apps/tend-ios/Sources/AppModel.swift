@@ -1051,18 +1051,25 @@ final class AppModel {
         return try await client.workOptions(host: host)
     }
 
+    func taskPreview(_ request: StartWorkRequest) async throws -> TaskPreview {
+        guard let client else { throw DashboardError.signedOut }
+        guard canStartWork else { throw DashboardError.notAllowed }
+        return try await client.taskPreview(request)
+    }
+
     /// Start new work. The caller has already asked for Face ID. The answer
     /// says whether it started, failed, or may have started (unknown).
-    func startWork(_ request: StartWorkRequest) async throws -> StartedWork {
+    func startWork(_ request: StartWorkRequest, retry: Bool = false) async throws -> StartedWork {
         guard let client else { throw DashboardError.signedOut }
         guard canStartWork else { throw DashboardError.notAllowed }
         let mine = session
         do {
-            let started = try await client.startWork(request)
+            let started = try await client.startWork(request, retry: retry)
             guard session == mine else { return started }
             outcome = switch started.state {
-            case "started": String(localized: "Started.")
-            case "unknown": String(localized: "It may have started; check the host.")
+            case "started": started.task?.needsYou == true
+                ? String(localized: "The agent is waiting for you.") : String(localized: "Started.")
+            case "unknown", "reserved": String(localized: "It may have started; check the host.")
             default: String(localized: "Not started.")
             }
             await refresh()

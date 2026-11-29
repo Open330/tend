@@ -144,6 +144,14 @@ pub(in crate::dashboard) fn operate_routes(state: AppState) -> Router<AppState> 
             "/api/device/work",
             post(super::operate::work).layer(DefaultBodyLimit::max(16 * 1024)),
         )
+        .route(
+            "/api/device/task-preview",
+            post(super::super::task_start::preview).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/device/task-start",
+            post(super::super::task_start::device_start).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         // Looks Good on a finished unit, as Home's operator route does it.
         .route(
             "/api/device/home/reviewed",

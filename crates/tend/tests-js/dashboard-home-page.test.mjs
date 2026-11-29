@@ -36,6 +36,8 @@ class Node {
   getAttribute(name) { return this.attributes[name]; }
   contains() { return false; }
   closest() { return null; }
+  showModal() { this.open = true; }
+  close() { if (this.open) { this.open = false; this.fire("close"); } }
   focus() {}
   scrollIntoView() {}
   click() { for (const fn of this.listeners.click || []) fn({ stopPropagation() {}, preventDefault() {} }); }
@@ -108,11 +110,23 @@ const posts = [];
 let postGate = null;
 /// What POST /api/decisions/seen answers: {status, body}.
 let seenReply = null;
+let workStartAvailable = false;
+let taskStarts = 0;
 globalThis.fetch = async (path, init = {}) => {
   if (init.method === "POST") {
     posts.push({ path, init });
     if (postGate) await postGate;
     if (path.includes("/seen") && seenReply) return { ok: seenReply.status === 200, status: seenReply.status, json: async () => seenReply.body };
+    if (path === "/api/work-control/task-preview") {
+      return { ok: true, json: async () => ({ base: "main", busy: true, recommend_worktree: true, head_commit: "head" }) };
+    }
+    if (path === "/api/work-control/task-start") {
+      taskStarts++;
+      const reply = taskStarts === 1
+        ? { state: "launch_failed", work: "TASK-TEST-12345678", detail: "Agent failed to start" }
+        : { state: "started", work: "TASK-TEST-12345678", task: { workspace_id: "project" } };
+      return { ok: true, json: async () => reply };
+    }
     const reply = path.includes("close-unanswerable")
       ? { closed: ["rq_a"], skipped: [{ request_id: "rq_b", reason: "no longer unanswerable" }] }
       : path.includes("/keep")
@@ -124,9 +138,14 @@ globalThis.fetch = async (path, init = {}) => {
     evidenceReads.push(path);
     return { ok: true, status: 200, json: async () => evidenceBody };
   }
+  if (path === "/api/work-control/task-options") {
+    return { ok: true, json: async () => ({
+      host: "mba", projects: ["/w/project"], default_agent: "claude", agents: [{ id: "claude", label: "Claude" }],
+    }) };
+  }
   const name = path.includes("/api/home") ? "home" : path.includes("history") ? "history" : path.includes("decisions") ? "decisions" : path.includes("fleet") ? "fleet" : "access";
   const code = status[name];
-  const body = { home: serverBoard, decisions: queue, fleet, history: historyBody, access: { mode: "token", write_authorized: true, capabilities: { work_start: false }, login: { role: "operator" } } }[name];
+  const body = { home: serverBoard, decisions: queue, fleet, history: historyBody, access: { mode: "token", write_authorized: true, capabilities: { work_start: workStartAvailable }, login: { role: "operator" } } }[name];
   return { ok: code === 200, status: code, json: async () => body };
 };
 
@@ -1065,4 +1084,38 @@ test("another host's diff is read only under control mode, and leaves when contr
   serverBoard = null;
   evidenceBody = null;
   await home.refresh();
+});
+
+test("the task form confirms a busy checkout and retries a saved task with its original key", async () => {
+  workStartAvailable = true;
+  await home.refresh();
+  const get = (id) => document.getElementById(id);
+  get("start-work").click();
+  await settle();
+  assert.equal(get("start-advanced").open, false);
+  assert.equal(get("start-agent").value, "claude");
+  assert.equal(get("start-checkout").value, "checkout");
+  get("start-project").value = "/w/project";
+  get("start-body").value = "Check the greeting";
+  get("start-body").fire("input");
+  await settle();
+  assert.equal(get("start-share-checkout").hidden, false);
+  assert.equal(get("start-submit").disabled, true);
+  assert.match(get("start-placement").textContent, /main/);
+  get("start-share").checked = true;
+  get("start-share").fire("change");
+  assert.equal(get("start-submit").disabled, false);
+  get("start-form").fire("submit");
+  await settle();
+  const first = JSON.parse(posts.at(-1).init.body);
+  assert.equal(first.task.shared_checkout, true);
+  assert.equal(first.task.expect_head, "head");
+  assert.equal(first.retry, false);
+  assert.equal(get("start-submit").textContent, "Retry task");
+  get("start-form").fire("submit");
+  await settle();
+  const second = JSON.parse(posts.at(-1).init.body);
+  assert.deepEqual(second, { ...first, retry: true });
+  assert.equal(get("start-dialog").open, false);
+  workStartAvailable = false;
 });

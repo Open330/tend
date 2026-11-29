@@ -136,6 +136,15 @@ enabled = true
 bind = "$TEND_DEMO_DASHBOARD"
 token = "${TEND_DEMO_DASHBOARD_TOKEN:?TEND_DEMO_DASHBOARD needs TEND_DEMO_DASHBOARD_TOKEN}"
 TOML
+  if [ "${TEND_DEMO_TASK_START:-0}" = 1 ]; then
+    # Parity captures open the task form with the demo agent selected.
+    cat >> "$CONFIG_SRC" <<'TOML'
+allow_work_start = true
+
+[mcp.guide]
+agent = "claude"
+TOML
+  fi
 fi
 
 # `--allow-inside-tmux` because regenerating the GIFs from inside your own
