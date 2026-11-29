@@ -552,6 +552,16 @@ async fn handle_request(
                 result: Box::new(FleetCommandResult::decision_keep(kept)),
             })
         }
+        RelayRequest::DecisionSeen { request_id, seen } => {
+            let outcome = client
+                .decision_seen_from_fleet(&seen)
+                .await
+                .map_err(|error| anyhow::anyhow!("marking the FYI seen: {error}"))?;
+            Ok(RelayFrame::Result {
+                request_id,
+                result: Box::new(FleetCommandResult::decision_seen(outcome)),
+            })
+        }
         RelayRequest::DecisionCloseUnanswerable { request_id, close } => {
             // The daemon revalidates every pair under its own locks and
             // refuses while this host's Close all is off.
@@ -1146,6 +1156,12 @@ fn relays_unanswerable(capability: &str, daemon: &[String]) -> bool {
     let needs = match capability {
         tend::fleet::FLEET_DECISION_UNANSWERABLE_CAPABILITY => SUBJECT_CHECK_CAPABILITY,
         tend::fleet::FLEET_CLOSE_UNANSWERABLE_CAPABILITY => CLOSE_UNANSWERABLE_CAPABILITY,
+        // Seen needs a daemon that records it.
+        tend::fleet::FLEET_DECISION_SEEN_CAPABILITY => {
+            return daemon
+                .iter()
+                .any(|d| d == tend::collaboration::fyi::FYI_CAPABILITY);
+        }
         _ => return true,
     };
     let has = |c: &str| daemon.iter().any(|d| d == c);

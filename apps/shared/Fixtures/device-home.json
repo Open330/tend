@@ -16,6 +16,7 @@
     "cant_answer": 0,
     "coverage": "complete",
     "finished": 2,
+    "fyi": 1,
     "in_progress": 2,
     "reviewed": 0,
     "your_turn": 2
@@ -325,6 +326,31 @@
         }
       ]
     },
+    "fyi": {
+      "count": 1,
+      "groups": [
+        {
+          "items": [
+            {
+              "action": "information",
+              "actionable": true,
+              "attention": "fyi",
+              "body": "Deployed 0.10.43 to staging; nothing to decide.",
+              "created_at": "2026-11-16T09:59:14.715721Z",
+              "from_pane": "%1",
+              "from_session_id": "ios-asker-1794823154",
+              "host": "local",
+              "kind": "human_request",
+              "repo": null,
+              "request_id": "req_18e87e265b79fd28_2",
+              "system": false
+            }
+          ],
+          "project": null,
+          "system": false
+        }
+      ]
+    },
     "needs_you": {
       "count": 2,
       "groups": [
@@ -332,6 +358,7 @@
           "items": [
             {
               "actionable": true,
+              "attention": "decide",
               "decision": {
                 "evidence": [
                   {
@@ -371,6 +398,7 @@
             {
               "action": "choice",
               "actionable": true,
+              "attention": "decide",
               "body": "Ship the storage migration behind a flag? (1794823154)",
               "created_at": "2026-11-16T09:59:14.715721Z",
               "from_pane": "%1",

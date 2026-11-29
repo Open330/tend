@@ -196,6 +196,9 @@ pub(super) fn gone_sender_action(
     action.kind = RequestKind::Question;
     action.work_mode = WorkMode::ReadOnly;
     action.human_action = Some(HumanAction::Information);
+    // A reply nobody got is information for the person, not a decision.
+    action.fyi = true;
+    action.seen = None;
     action.body = gone_sender_body(parent);
     action.subject_check = None;
     action.subject_bindings.clear();

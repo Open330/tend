@@ -40,6 +40,23 @@ fn decision_audit(body: &RequestBody) -> Option<CollaborationAuditContext> {
                 context.via_fleet.clone_from(via_fleet);
                 context
             }),
+        RequestBody::DecisionSeen {
+            origin,
+            request_id,
+            via_fleet,
+            ..
+        } => origin
+            .as_ref()
+            .filter(|origin| origin.console)
+            .map(|origin| {
+                let mut context = CollaborationAuditContext::new(
+                    CollaborationAuditOperation::DecisionSeen,
+                    origin.clone(),
+                );
+                context.request_id = Some(request_id.clone());
+                context.via_fleet.clone_from(via_fleet);
+                context
+            }),
         RequestBody::DecisionCloseUnanswerable {
             origin, via_fleet, ..
         } => origin
@@ -141,6 +158,7 @@ pub(super) async fn handle(
         | RequestBody::DecisionHistory { .. }
         | RequestBody::SystemAskCleanup { .. }
         | RequestBody::DecisionKeep { .. }
+        | RequestBody::DecisionSeen { .. }
         | RequestBody::DecisionCloseUnanswerable { .. }) => {
             let audit = decision_audit(&body);
             let (name, response) = Box::pin(super::review::decision_response(
@@ -161,6 +179,7 @@ pub(super) async fn handle(
             response
         }
         body @ (RequestBody::DecisionKeepOnHost { .. }
+        | RequestBody::DecisionSeenOnHost { .. }
         | RequestBody::DecisionCloseOnHost { .. }) => {
             return Ok(Flow::Respond(
                 Box::pin(on_host(ctx, conn, turn, body)).await,
@@ -187,6 +206,18 @@ async fn on_host(ctx: &ServerCtx, conn: &mut Conn, turn: &mut Turn, body: Reques
         } => (
             CollaborationAuditOperation::DecisionKeep,
             "decision_keep_on_host",
+            host.clone(),
+            origin.clone(),
+            Some(request_id.clone()),
+        ),
+        RequestBody::DecisionSeenOnHost {
+            host,
+            request_id,
+            origin,
+            ..
+        } => (
+            CollaborationAuditOperation::DecisionSeen,
+            "decision_seen_on_host",
             host.clone(),
             origin.clone(),
             Some(request_id.clone()),
@@ -261,6 +292,30 @@ async fn send_on_host(ctx: &ServerCtx, host: &str, body: RequestBody) -> Respons
     } else {
         format!("cli:{user}")
     };
+    if let RequestBody::DecisionSeenOnHost {
+        request_id,
+        by_label,
+        ..
+    } = &body
+    {
+        let surface = match by_label.as_deref() {
+            Some("mac") => "mac",
+            _ => "cli",
+        };
+        let by = crate::fleet_decisions::Decider {
+            actor: &actor,
+            surface,
+        };
+        return match crate::fleet_decisions::seen_remote(fleet, &hosts, alias, request_id, &by)
+            .await
+        {
+            Ok(seen) => Response {
+                decision_seen: Some(Box::new(seen)),
+                ..Response::ok()
+            },
+            Err(refusal) => Response::err(refusal.to_string()),
+        };
+    }
     let by = crate::fleet_decisions::Decider {
         actor: &actor,
         surface: "cli",

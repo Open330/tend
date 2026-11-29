@@ -978,6 +978,7 @@ fn tool_definitions(config: &tend::config::Config) -> Vec<Value> {
                 "properties": {
                     "body": { "type": "string" },
                     "action": { "type": "string", "enum": ["approval", "choice", "information"], "default": "information" },
+                    "fyi": { "type": "boolean", "description": "Information the person should see, not a decision: no answer owed, you are not woken, and it is not counted as their turn; it clears when they mark it seen. Only with action information and no decision_needed or options. Omit when you wait for an answer." },
                     "dispatch_id": { "type": "string", "description": "A UUID. Reuse for retries of the same decision to avoid duplicate requests." },
                     "parent_request_id": { "type": "string" },
                     "thread_id": { "type": "string" },
@@ -4792,6 +4793,11 @@ fn new_request_from_args(
             Some(_) => return Err("allow_path_overlap must be a boolean".into()),
         },
         decision: crate::decision_record::request_decision(args)?,
+        fyi: match args.get("fyi") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(fyi)) => *fyi,
+            Some(_) => return Err("fyi must be a boolean".into()),
+        },
         task_contract,
         supersedes_request_id,
         dispatch_id: optional_string(args, "dispatch_id")?,

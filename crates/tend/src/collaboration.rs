@@ -16,6 +16,7 @@ pub use contract::{
     EvidenceReference, TaskAttempt, TaskContract, TaskReport, TASK_CONTRACT_CAPABILITY,
 };
 mod execute_overlap;
+pub mod fyi;
 mod human_decisions;
 mod mailbox_snapshot;
 mod open_counts;
@@ -222,6 +223,7 @@ fn dispatch_matches(
         && existing.expects_reply == input.expects_reply
         && existing.notify == input.notify
         && existing.human_action == input.human_action
+        && existing.fyi == input.fyi
         && existing.allow_path_overlap == input.allow_path_overlap
         && existing.decision
             == input
@@ -825,6 +827,15 @@ pub struct CollaborationRequest {
     /// Explicit operator decision. Never inferred from prose or the sender.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub human_action: Option<HumanAction>,
+    /// The sender declared this human request FYI (`--fyi`): information
+    /// for the person, no answer owed and no reply wake. Never inferred
+    /// ([`fyi::attention_of`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fyi: bool,
+    /// An FYI the person explicitly opened or acknowledged
+    /// ([`fyi::FYI_CAPABILITY`]). It leaves the queue on every client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<fyi::SeenMark>,
     pub id: String,
     pub from: Participant,
     pub to: Participant,
@@ -1195,6 +1206,11 @@ pub struct NewRequest {
     /// `human_action`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<crate::decision::Decision>,
+    /// Declare this human request FYI: information the person should see,
+    /// not a decision. Requires `human_action` information and no
+    /// `decision.needed` or options ([`fyi::FYI_CAPABILITY`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fyi: bool,
     /// An execute task whose `paths` overlap an open execute task in the
     /// same checkout is refused unless this is set
     /// ([`EXECUTE_OVERLAP_CAPABILITY`]).
@@ -1232,6 +1248,7 @@ impl Default for NewRequest {
             supersedes_request_id: None,
             user_authorized: false,
             decision: None,
+            fyi: false,
             allow_path_overlap: false,
         }
     }
@@ -1677,6 +1694,10 @@ pub enum CollaborationError {
     /// episode that ended, or Close all while it is turned off.
     #[error("{0}")]
     SubjectCheck(String),
+    /// A Seen refused (`fyi.rs`): the request is a decision, or the
+    /// surface is unknown.
+    #[error("{0}")]
+    NotFyi(String),
     #[error("parent collaboration request not found: {0}")]
     ParentNotFound(String),
     #[error("parent collaboration request {0} does not involve this participant pair and room")]
@@ -3255,6 +3276,7 @@ impl CollaborationStore {
         if body.is_empty() {
             return Err(CollaborationError::EmptyMessage);
         }
+        fyi::validate_new(&input)?;
         let decision = input
             .decision
             .clone()
@@ -3407,6 +3429,8 @@ impl CollaborationStore {
             delegation_parent: input.delegation_parent,
             interruption: None,
             retirement: None,
+            fyi: input.fyi,
+            seen: None,
             human_action: input.human_action,
             id,
             from,
@@ -3438,7 +3462,11 @@ impl CollaborationStore {
             wake_prompt_observed_at: None,
             reply_notified_at: None,
             reply_read_at: None,
-            reply_wake: None,
+            // An FYI owes its sender nothing: Seen closes it without a wake.
+            reply_wake: input.fyi.then(|| ReplyWake::Released {
+                reason: ReplyWakeRelease::Withdrawn,
+                at: OffsetDateTime::now_utc(),
+            }),
             reply: None,
         };
         let mut stage_ids = request

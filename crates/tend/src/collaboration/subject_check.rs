@@ -1532,7 +1532,9 @@ impl CollaborationStore {
         let confirmed = self.subject.snapshot();
         let mut open: Vec<(&CollaborationRequest, Option<Unanswerable>)> = requests
             .values()
-            .filter(|request| request.needs_human_response())
+            .filter(|request| {
+                request.needs_human_response() && !crate::decision_queue::is_seen_fyi(request)
+            })
             .map(|request| {
                 let folded = unanswerable(
                     request,

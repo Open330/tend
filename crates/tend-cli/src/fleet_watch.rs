@@ -1378,6 +1378,7 @@ fn handle_key(
                             )
                         };
                         let request = NewRequest {
+                            fyi: false,
                             allow_path_overlap: false,
                             decision: None,
                             user_authorized: false,
@@ -4880,6 +4881,7 @@ mod tests {
 
     fn broadcast_request() -> NewRequest {
         NewRequest {
+            fyi: false,
             allow_path_overlap: false,
             decision: None,
             user_authorized: false,

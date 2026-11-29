@@ -195,6 +195,37 @@ pub(super) enum RequestBody {
         #[serde(default)]
         via_fleet: Option<crate::collaboration_audit::FleetVia>,
     },
+    /// Record that the person saw one open FYI (`collaboration_fyi_v1`):
+    /// it leaves the queue on every client. Refused on a decision. The
+    /// console origin is required, as for `decision_keep`.
+    /// Also `fleet_decision_seen` (`fleet_decision_seen_v1`), sent by a
+    /// Fleet relay.
+    #[serde(alias = "fleet_decision_seen")]
+    DecisionSeen {
+        request_id: String,
+        #[serde(default)]
+        origin: Option<collaboration::CollaborationOrigin>,
+        /// `cli` (the default), `mac`, `web` or `ios`.
+        #[serde(default)]
+        by_label: Option<String>,
+        /// Who saw it, as the surface authenticated them.
+        #[serde(default)]
+        actor: Option<String>,
+        /// As for `decision_keep`.
+        #[serde(default)]
+        via_fleet: Option<crate::collaboration_audit::FleetVia>,
+    },
+    /// Seen for one of another Fleet host's FYIs, sent from here over Fleet
+    /// (`collaboration_fyi_v1`). As for `decision_keep_on_host`.
+    DecisionSeenOnHost {
+        host: String,
+        request_id: String,
+        #[serde(default)]
+        origin: Option<collaboration::CollaborationOrigin>,
+        /// `cli` (the default) or `mac`.
+        #[serde(default)]
+        by_label: Option<String>,
+    },
     /// Keep one of another Fleet host's unanswerable questions, sent from
     /// here over Fleet (`decision_on_host_v1`): what the dashboard's
     /// `POST /api/decisions/keep` with `host` does, for the CLI. The console
@@ -1233,6 +1264,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     collaboration::subject_check::SUBJECT_CHECK_CAPABILITY,
     collaboration::subject_check::DECISION_VIA_FLEET_CAPABILITY,
     collaboration::subject_check::DECISION_ON_HOST_CAPABILITY,
+    collaboration::fyi::FYI_CAPABILITY,
     crate::work::WORK_BACKLOG_CAPABILITY,
     crate::work::WORK_VERIFY_CAPABILITY,
     crate::work_complete::CAPABILITY,
@@ -1518,6 +1550,9 @@ pub struct Response {
     /// and skipped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_close_unanswerable: Option<Box<collaboration::subject_check::CloseOutcome>>,
+    /// `collaboration_fyi_v1`: what `decision_seen` recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_seen: Option<Box<collaboration::fyi::SeenOutcome>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pipeline_claims: Option<Vec<PipelineClaim>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1641,6 +1676,7 @@ impl Response {
             system_ask_cleanup: None,
             decision_keep: None,
             decision_close_unanswerable: None,
+            decision_seen: None,
             work_records: None,
             work_record: None,
             work_queue: None,

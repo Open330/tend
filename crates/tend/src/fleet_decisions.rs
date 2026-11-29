@@ -255,6 +255,64 @@ pub async fn keep_remote(
     Ok(*kept)
 }
 
+/// Whether `alias` takes a Seen from here, and why not: control mode and a
+/// relay that records it (`fleet_decision_seen_v1`).
+pub fn seen_host(hosts: &[FleetHostSnapshot], alias: &str) -> Result<(), Refusal> {
+    let Some(host) = hosts.iter().find(|host| host.alias == alias && !host.local) else {
+        return Err(Refusal::NotFound(format!("no Fleet host {alias}")));
+    };
+    if host.mode != HostAccessMode::Control {
+        return Err(Refusal::Forbidden(format!(
+            "{alias} is observe-only from here: mark it seen on {alias}"
+        )));
+    }
+    if !host
+        .capabilities
+        .iter()
+        .any(|c| c == crate::fleet::FLEET_DECISION_SEEN_CAPABILITY)
+    {
+        return Err(Refusal::Conflict(format!(
+            "{alias}'s tend cannot record Seen yet: update tend there, or mark it seen on {alias}"
+        )));
+    }
+    Ok(())
+}
+
+/// Record Seen for the FYI `id` on `alias`.
+pub async fn seen_remote(
+    fleet: &FleetRuntime,
+    hosts: &[FleetHostSnapshot],
+    alias: &str,
+    id: &str,
+    by: &Decider<'_>,
+) -> Result<crate::collaboration::fyi::SeenOutcome, Refusal> {
+    use crate::fleet::{FleetDecisionSeen, FleetOperation};
+    seen_host(hosts, alias)?;
+    let operation = FleetOperation::DecisionSeen {
+        seen: FleetDecisionSeen {
+            id: id.to_owned(),
+            actor: by.actor.to_owned(),
+            surface: by.surface.to_owned(),
+            controller: controller_name(hosts),
+        },
+    };
+    let result = fleet
+        .execute(alias.to_owned(), operation, FLEET_WRITE_TIMEOUT)
+        .await
+        .map_err(|error| Refusal::BadGateway(format!("{alias}: {error}")))?;
+    let seen = result
+        .decision_seen
+        .filter(|_| result.accepted)
+        .ok_or_else(|| Refusal::BadGateway(format!("{alias} did not say what it marked seen")))?;
+    if seen.request_id != id {
+        return Err(Refusal::BadGateway(format!(
+            "{alias} marked {} seen instead of {id}",
+            seen.request_id
+        )));
+    }
+    Ok(*seen)
+}
+
 /// Close exactly `items` on `alias`.
 pub async fn close_remote(
     fleet: &FleetRuntime,

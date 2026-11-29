@@ -1423,6 +1423,9 @@ struct Decision {
     repo: Option<String>,
     entry: Value,
     actionable: bool,
+    /// Declared FYI (`collaboration/fyi.rs`): information, not a decision.
+    /// Never counted as Your turn; listed in its own lane until seen.
+    fyi: bool,
     /// The asking agent as the board lists it (its pane and socket), when
     /// it is listed.
     asker: Option<Value>,
@@ -1499,6 +1502,11 @@ fn decisions(input: &BoardInput, agents: &[Hosted]) -> Vec<Decision> {
                 .and_then(|h| non_empty(h.agent, "cwd"))
                 .and_then(repo_name);
             let asker = asking.map(Hosted::reference);
+            // Only what the asker declared; an older tendd sends no
+            // `attention`, and has no FYI.
+            let fyi = str_of(&item, "kind") == Some("human_request")
+                && str_of(&item, "attention") == Some("fyi")
+                && item.get("unanswerable").is_none();
             out.push(Decision {
                 id,
                 host: host.clone(),
@@ -1508,6 +1516,7 @@ fn decisions(input: &BoardInput, agents: &[Hosted]) -> Vec<Decision> {
                 repo,
                 entry: item,
                 actionable,
+                fyi,
                 asker,
             });
         }
@@ -1673,6 +1682,7 @@ fn decision_json(decision: &Decision) -> Value {
         "repo": decision.repo,
         "since": format_time(decision.since),
         "actionable": decision.actionable,
+        "attention": if decision.fyi { "fyi" } else { "decide" },
         "asker": decision.asker,
         "entry": decision.entry,
     })
@@ -1803,6 +1813,8 @@ fn counts_json(
         "finished_shown": shown,
         "finished_older": older,
         "finished_stale": stale,
+        // One "Earlier" row: every unit whose last turn was over a day ago.
+        "finished_earlier": older + stale,
         "reviewed": set_aside,
         "coverage": if partial { "partial" } else { "complete" },
     })
@@ -1956,10 +1968,17 @@ pub fn build(input: &BoardInput) -> Value {
     });
     let reviewed = input.reviewed.as_ref();
     let decisions = decisions(input, &agents);
+    // FYIs are not the person's turn: their own lane, oldest first, until
+    // the person marks each seen (C1-A, apps/shared/Design/COUNTS.md).
+    let fyi_items: Vec<(Option<String>, bool, Value)> = decisions
+        .iter()
+        .filter(|d| d.fyi)
+        .map(|d| (d.repo.clone(), d.system, decision_json(d)))
+        .collect();
     // Your turn: decisions and units, the longest wait first; tend's own
     // asks after everything an agent asked; a decision first on a tie.
     let mut turn: Vec<TurnEntry> = Vec::new();
-    for (position, decision) in decisions.iter().enumerate() {
+    for (position, decision) in decisions.iter().enumerate().filter(|(_, d)| !d.fyi) {
         turn.push((
             decision.system,
             decision.since,
@@ -1990,7 +2009,9 @@ pub fn build(input: &BoardInput) -> Value {
         .iter()
         .filter(|entry| entry.4.pointer("/entry/unanswerable").is_none())
         .count();
-    let counts = counts_json(&turn, &units, reviewed, input, now);
+    let mut counts = counts_json(&turn, &units, reviewed, input, now);
+    counts["fyi"] = json!(fyi_items.len());
+    let fyi_lane = json!({"count": fyi_items.len(), "groups": grouped(fyi_items)});
     let needs_you = grouped(
         turn.into_iter()
             .map(|(system, _, _, repo, item)| (repo, system, item))
@@ -2020,6 +2041,8 @@ pub fn build(input: &BoardInput) -> Value {
         })).collect::<Vec<_>>(),
         "lanes": {
             "needs_you": {"count": needs_count, "groups": needs_you},
+            // Declared FYIs, outside Your turn and its number.
+            "fyi": fyi_lane,
             "running": lane_of(Lane::Running),
             "finished": lane_of(Lane::Finished),
         },

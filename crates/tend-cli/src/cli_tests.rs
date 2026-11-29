@@ -889,6 +889,8 @@ fn collaboration_request(
         system_ask: None,
         subject_check: None,
         subject_bindings: std::collections::BTreeMap::default(),
+        fyi: false,
+        seen: None,
         closure: None,
         user_authorized: false,
         task_contract: None,

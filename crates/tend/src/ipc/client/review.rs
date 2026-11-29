@@ -431,3 +431,60 @@ impl Client {
         })
     }
 }
+
+impl Client {
+    /// Record that the person saw the FYI `request_id`, from `surface`
+    /// (`collaboration_fyi_v1`). Refused on a decision.
+    pub async fn decision_seen(
+        &self,
+        request_id: &str,
+        surface: &str,
+    ) -> Result<crate::collaboration::fyi::SeenOutcome, RuntimeError> {
+        let req = serde_json::json!({
+            "protocol": PROTOCOL_VERSION,
+            "kind": "decision_seen",
+            "request_id": request_id,
+            "origin": crate::decision_queue::operator_origin(),
+            "by_label": surface,
+        });
+        field(&self.call_checked(&req).await?, "decision_seen")
+    }
+
+    /// Seen for `request_id` on Fleet host `host`, as the person.
+    pub async fn decision_seen_on_host(
+        &self,
+        host: &str,
+        request_id: &str,
+    ) -> Result<crate::collaboration::fyi::SeenOutcome, RuntimeError> {
+        let req = serde_json::json!({
+            "protocol": PROTOCOL_VERSION,
+            "kind": "decision_seen_on_host",
+            "host": host,
+            "request_id": request_id,
+            "origin": crate::decision_queue::operator_origin(),
+        });
+        field(&self.call_on_host(&req).await?, "decision_seen")
+    }
+
+    /// Apply a Fleet Seen on this host, as the operator, recording where it
+    /// came from in the collaboration audit.
+    pub async fn decision_seen_from_fleet(
+        &self,
+        seen: &crate::fleet::FleetDecisionSeen,
+    ) -> Result<crate::collaboration::fyi::SeenOutcome, RuntimeError> {
+        let req = serde_json::json!({
+            "protocol": PROTOCOL_VERSION,
+            "kind": "fleet_decision_seen",
+            "request_id": seen.id,
+            "origin": crate::decision_queue::operator_origin(),
+            "by_label": seen.surface,
+            "actor": seen.actor,
+            "via_fleet": crate::collaboration_audit::FleetVia {
+                controller: seen.controller.clone(),
+                actor: seen.actor.clone(),
+                surface: seen.surface.clone(),
+            },
+        });
+        field(&self.call_checked(&req).await?, "decision_seen")
+    }
+}
