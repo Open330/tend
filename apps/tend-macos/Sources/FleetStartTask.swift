@@ -64,6 +64,20 @@ enum FleetStartTask {
     static let sessionLimit = 6
 }
 
+/// The folder and draft a task preview was read for.
+struct FleetTaskPreviewKey: Hashable, Sendable {
+    let folder: String
+    let prompt: String
+}
+
+/// When the box reads the preview again: a new folder or draft, a
+/// reconnect, or a refused start.
+struct FleetTaskPreviewTrigger: Hashable {
+    let key: FleetTaskPreviewKey
+    let connected: Bool
+    let refresh: Int
+}
+
 /// Home's switch between the Start a task box and the board: the box while
 /// the board is empty, and also while a task is half-typed in it, so a board
 /// that fills up meanwhile never throws the text away.
@@ -98,9 +112,17 @@ struct FleetStartTaskBox: View {
     @State private var program: TendAgentProgram?
     @State private var tmuxInstalled: Bool?
     @State private var seeded = false
-    /// What a start in `folder` would do (`tend new --dry-run`).
+    /// What a start would do (`tend new --dry-run`), and for which folder
+    /// and draft: the id it mints comes from the draft, so routes match the
+    /// start exactly.
     @State private var preview: TendTaskStart.Preview?
-    @State private var previewedFolder: String?
+    @State private var previewedFor: FleetTaskPreviewKey?
+    @State private var previewFailed = false
+    /// Bumped to look again (a refused start, Check Again).
+    @State private var previewRefresh = 0
+    /// A launch that failed after its task was saved: Start again resumes
+    /// that task for the same folder and draft instead of making another.
+    @State private var resume: (key: FleetTaskPreviewKey, workID: String)?
     /// The person's choice for this project, remembered per checkout root.
     @State private var checkout: TendTaskStart.Checkout = .here
     /// The yes to starting in a checkout another task is working in; asked
@@ -164,9 +186,19 @@ struct FleetStartTaskBox: View {
     /// a plain agent as before (Task contract, "No tmux").
     private var startsTask: Bool { tmuxInstalled == true }
 
-    /// The preview for the folder in the field, not an older one.
+    private var previewKey: FleetTaskPreviewKey {
+        FleetTaskPreviewKey(folder: expandedFolder, prompt: prompt.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    /// The preview for exactly this folder and draft: what Start may use.
     private var taskPreview: TendTaskStart.Preview? {
-        previewedFolder == expandedFolder ? preview : nil
+        previewedFor == previewKey ? preview : nil
+    }
+
+    /// The preview for this folder, possibly for an older draft: what the
+    /// box shows while a fresh one loads, so typing does not flicker it.
+    private var shownPreview: TendTaskStart.Preview? {
+        previewedFor?.folder == expandedFolder ? preview : nil
     }
 
     private var effectiveCheckout: TendTaskStart.Checkout {
@@ -370,7 +402,8 @@ struct FleetStartTaskBox: View {
         VStack(alignment: .leading, spacing: TendSpace.s) {
             Text("Where it runs")
                 .font(TendType.detail.weight(.semibold))
-            if let preview = taskPreview {
+            if let preview = shownPreview {
+                let unavailable = TendTaskStart.worktreeUnavailable(preview)
                 TendSegmented(
                     selection: Binding(
                         get: { effectiveCheckout },
@@ -380,7 +413,8 @@ struct FleetStartTaskBox: View {
                             TendTaskStart.remember(choice, root: preview.source, in: launcher.defaults)
                         }
                     ),
-                    options: TendTaskStart.Checkout.allCases,
+                    // No worktree here: only the choice that can run.
+                    options: unavailable == nil ? TendTaskStart.Checkout.allCases : [.here],
                     label: { choice in
                         switch choice {
                         case .here: Text("Use this checkout")
@@ -393,8 +427,8 @@ struct FleetStartTaskBox: View {
                     .font(TendType.detail)
                     .foregroundStyle(preview.isBusy && effectiveCheckout == .here ? Color.orange : Color.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                if checkout == .worktree, let reason = TendTaskStart.worktreeUnavailable(preview) {
-                    Text(verbatim: reason)
+                if let unavailable {
+                    Text(verbatim: unavailable)
                         .font(TendType.detail)
                         .foregroundStyle(.secondary)
                 }
@@ -414,6 +448,16 @@ struct FleetStartTaskBox: View {
                             .font(TendType.detail)
                     }
                 }
+            } else if previewFailed {
+                HStack(alignment: .firstTextBaseline, spacing: TendSpace.s) {
+                    Text("Tend could not read this folder. Check that tendd is running and the bundled tend is up to date.")
+                        .font(TendType.detail)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("Check Again") { previewRefresh += 1 }
+                        .buttonStyle(.tendSecondary)
+                        .controlSize(.small)
+                }
             } else {
                 HStack(spacing: TendSpace.s) {
                     ProgressView().controlSize(.small)
@@ -423,24 +467,32 @@ struct FleetStartTaskBox: View {
                 }
             }
         }
-        .task(id: expandedFolder) { await loadPreview() }
+        .task(id: FleetTaskPreviewTrigger(key: previewKey, connected: isConnected, refresh: previewRefresh)) {
+            await loadPreview()
+        }
     }
 
-    /// Reads what a start here would do, and the choice remembered for this
-    /// project. A typed path settles for a moment first.
+    /// Reads what a start of this draft here would do, and the choice
+    /// remembered for this project. Typing settles for a moment first.
     private func loadPreview() async {
-        let folder = expandedFolder
+        let key = previewKey
         guard startsTask, folderExists, isConnected else { return }
-        try? await Task.sleep(for: .milliseconds(250))
-        guard !Task.isCancelled, folder == expandedFolder else { return }
-        let found = await model.previewTask(TendTaskStart.Request(prompt: "", folder: folder, agent: selectedProgram))
-        guard !Task.isCancelled, folder == expandedFolder else { return }
+        try? await Task.sleep(for: .milliseconds(400))
+        guard !Task.isCancelled, key == previewKey else { return }
+        let found = await model.previewTask(TendTaskStart.Request(
+            prompt: key.prompt, folder: key.folder, agent: selectedProgram,
+            workID: resume.flatMap { $0.key == key ? $0.workID : nil }
+        ))
+        guard !Task.isCancelled, key == previewKey else { return }
+        let sameFolder = previewedFor?.folder == key.folder
         preview = found
-        previewedFolder = folder
+        previewedFor = found == nil ? nil : key
+        previewFailed = found == nil
+        // A new look asks for the yes again; a new folder brings back its
+        // own remembered choice.
         confirmsSharedCheckout = false
-        checkout = TendTaskStart.rememberedCheckout(root: found?.source, in: launcher.defaults)
-        if found == nil {
-            launcher.error = String(localized: "Tend could not read this folder. Check that tendd is running and the bundled tend is up to date.")
+        if !sameFolder {
+            checkout = TendTaskStart.rememberedCheckout(root: found?.source, in: launcher.defaults)
         }
     }
 
@@ -530,6 +582,8 @@ struct FleetStartTaskBox: View {
             tmuxInstalled: tmuxInstalled ?? false
         )
         if startsTask {
+            let key = previewKey
+            let resuming = resume.flatMap { $0.key == key ? $0.workID : nil }
             let request = TendTaskStart.Request(
                 prompt: text,
                 folder: cwd,
@@ -537,16 +591,22 @@ struct FleetStartTaskBox: View {
                 checkout: effectiveCheckout,
                 sharedCheckout: confirmsSharedCheckout,
                 bypassPermissions: allowsUnattended,
-                expectHead: taskPreview?.headCommit
+                expectHead: resuming == nil ? taskPreview?.headCommit : nil,
+                workID: resuming ?? taskPreview?.workID
             )
+            // The yes was for this one start.
+            confirmsSharedCheckout = false
             Task {
-                let error = await model.startTask(request)
-                if error == nil {
+                guard let failure = await model.startTask(request) else {
+                    resume = nil
                     launcher.homeTaskDraft = FleetStartTask.draftAfterStart(current: launcher.homeTaskDraft, submitted: text)
-                    confirmsSharedCheckout = false
-                } else if error?.contains("changed since you looked") == true {
-                    await loadPreview()
+                    previewRefresh += 1
+                    return
                 }
+                if let saved = failure.savedWorkID {
+                    resume = (key, saved)
+                }
+                if failure.wantsFreshPreview { previewRefresh += 1 }
             }
             return
         }

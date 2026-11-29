@@ -11,7 +11,7 @@ private let busyGit = #"""
  "busy_with":[{"workspace_id":"app","work_id":"TASK-FIX-1A2B3C4D","title":"Fix login"}],
  "recommend_worktree":true,
  "worktree":{"path":"/src/app-worktrees/task-x","branch":"task/task-x","base":"main"},
- "worktree_blocked":null,"blocked":null,"agent":"claude","workspace_id":"app"}
+ "worktree_blocked":null,"blocked":null,"agent":"claude","workspace_id":"app","work_id":"TASK-FIX-1A2B3C4D"}
 """#
 
 private let plainFolder = #"""
@@ -32,14 +32,29 @@ private let plainFolder = #"""
         "new", "--json", "--cwd", "/src/app", "--agent", "codex", "--worktree", "--yes",
         "--expect-head", "abc123", "--", "--help me",
     ])
-    // A preview needs no prompt and no drift check.
+    // The preview mints from the real draft (routes match the id the
+    // start will use) and has no drift check.
     let dry = request.arguments(dryRun: true)
-    #expect(dry.contains("--dry-run") && !dry.contains("--expect-head") && dry.last == "task")
+    #expect(dry.contains("--dry-run") && !dry.contains("--expect-head") && dry.last == "--help me")
+    #expect(TendTaskStart.Request(prompt: " ", folder: "/x").arguments(dryRun: true).last == "task")
+    // The previewed (or saved) id is the one the start uses.
+    request.workID = "TASK-HELP-ME-1A2B3C4D"
+    let start = request.arguments(dryRun: false)
+    #expect(start.firstIndex(of: "--work-id").map { start[$0 + 1] } == "TASK-HELP-ME-1A2B3C4D")
+}
+
+@Test func aLaunchThatFailedAfterSavingIsResumedAndRefusalsLookAgain() {
+    let saved = TendTaskStart.Failure.decode(Data(#"{"error":{"identity":{"workspace_id":"app","work_id":"TASK-X-1"},"message":"launch of saved task app/TASK-X-1 failed"}}"#.utf8))
+    #expect(saved?.savedWorkID == "TASK-X-1" && saved?.wantsFreshPreview == false)
+    let busy = TendTaskStart.Failure.decode(Data(#"{"error":{"message":"another task (Fix) is working in this checkout; use a separate worktree"}}"#.utf8))
+    #expect(busy?.savedWorkID == nil && busy?.wantsFreshPreview == true)
+    #expect(busy?.errorDescription == busy?.message)
 }
 
 @Test func taskPreviewAndResultDecodeTheContract() throws {
     let busy = try preview(busyGit)
     #expect(busy.isBusy && busy.recommendWorktree && busy.worktree?.base == "main")
+    #expect(busy.workID == "TASK-FIX-1A2B3C4D")
     let plain = try preview(plainFolder)
     #expect(!plain.isGit && plain.worktreeBlocked == "not_git")
 

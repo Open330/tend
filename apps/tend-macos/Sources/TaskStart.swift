@@ -21,6 +21,10 @@ enum TendTaskStart {
         var bypassPermissions = false
         /// The preview's `head_commit`: `tend new` refuses when it moved.
         var expectHead: String?
+        /// The id the preview minted, or the saved task a failed launch
+        /// left: starting with it matches the preview's routes exactly and
+        /// resumes that task instead of making another.
+        var workID: String?
 
         /// `tend new … --json [--dry-run] -- <prompt>`. The prompt goes
         /// after `--` so one that looks like a flag stays text.
@@ -32,8 +36,10 @@ enum TendTaskStart {
             if sharedCheckout, checkout == .here { arguments.append("--shared-checkout") }
             if bypassPermissions { arguments.append("--yes") }
             if let expectHead, !dryRun { arguments += ["--expect-head", expectHead] }
-            // A preview needs no real prompt; the id it shows is provisional.
-            arguments += ["--", dryRun ? "task" : prompt]
+            if let workID { arguments += ["--work-id", workID] }
+            // The preview mints its id from the real draft, as the start will.
+            let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            arguments += ["--", text.isEmpty ? "task" : text]
             return arguments
         }
     }
@@ -77,9 +83,12 @@ enum TendTaskStart {
         let worktreeBlocked: String?
         let blocked: Blocked?
         let agent: String?
+        /// The id this preview minted; absent from an older `tend`.
+        let workID: String?
 
         enum CodingKeys: String, CodingKey {
             case selected, source, branch, dirty, worktree, blocked, agent
+            case workID = "work_id"
             case headCommit = "head_commit"
             case busyWith = "busy_with"
             case recommendWorktree = "recommend_worktree"
@@ -133,12 +142,23 @@ enum TendTaskStart {
     }
 
     /// `{"error": {…}}` that `tend new --json` prints when it fails.
-    struct Failure: Decodable, Equatable, Sendable, Error {
+    struct Failure: Decodable, Equatable, Sendable, LocalizedError {
         let identity: Identity?
         let pane: String?
         let message: String
 
         private struct Envelope: Decodable { let error: Failure }
+
+        var errorDescription: String? { message }
+
+        /// A failure after the task was saved: a retry resumes this id.
+        var savedWorkID: String? { identity?.workID }
+
+        /// The start was refused for something the preview shows: look again.
+        var wantsFreshPreview: Bool {
+            message.contains("working in this checkout") || message.contains("changed since you looked")
+                || message.contains("manages this checkout") || message.contains("Fleet placement")
+        }
 
         static func decode(_ data: Data) -> Failure? {
             try? JSONDecoder().decode(Envelope.self, from: data).error
@@ -223,11 +243,15 @@ extension AppModel {
     }
 
     /// Starts the task and, once its pane shows up, opens it, the same way
-    /// a new agent opens. Returns the error to show, or nil on success.
+    /// a new agent opens. Returns nil on success, else the failure (its
+    /// message is shown in the box).
     @discardableResult
-    func startTask(_ request: TendTaskStart.Request) async -> String? {
-        guard isConnected else { return String(localized: "Connect to tendd first.") }
-        guard !agentLauncher.isStarting else { return String(localized: "An agent is starting") }
+    func startTask(_ request: TendTaskStart.Request) async -> TendTaskStart.Failure? {
+        func refused(_ message: String) -> TendTaskStart.Failure {
+            TendTaskStart.Failure(identity: nil, pane: nil, message: message)
+        }
+        guard isConnected else { return refused(String(localized: "Connect to tendd first.")) }
+        guard !agentLauncher.isStarting else { return refused(String(localized: "An agent is starting")) }
         let existingPanes = Set(
             executionSnapshot.watchHosts
                 .flatMap(\.sessions).flatMap(\.windows).flatMap(\.panes)
@@ -256,10 +280,10 @@ extension AppModel {
             }
             return nil
         } catch {
-            let message = error.localizedDescription
-            TendLog.app.error("task start failed: \(message, privacy: .public)")
-            agentLauncher.error = message
-            return message
+            let failure = error as? TendTaskStart.Failure ?? refused(error.localizedDescription)
+            TendLog.app.error("task start failed: \(failure.message, privacy: .public)")
+            agentLauncher.error = failure.message
+            return failure
         }
     }
 
@@ -278,7 +302,7 @@ extension AppModel {
             )
             guard result.terminationStatus == 0 else {
                 if let failure = TendTaskStart.Failure.decode(result.standardOutput) {
-                    throw TendIPCError.server(failure.message)
+                    throw failure
                 }
                 let reason = String(decoding: result.standardError, as: UTF8.self)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
