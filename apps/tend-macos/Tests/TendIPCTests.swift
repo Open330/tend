@@ -2716,7 +2716,7 @@ private let onboardingTestReleases = [
 
     #expect(OnboardingPreferences.launchPresentationOnLaunch(
         defaults: defaults, currentVersion: "0.1.0", environment: environment, releases: onboardingTestReleases
-    ) == .welcomeGuide)
+    ) == nil)
     OnboardingPreferences.markCompleted(version: "0.1.0", defaults: defaults)
     #expect(defaults.string(forKey: OnboardingPreferences.completedVersionKey) == "0.1.0")
     #expect(OnboardingPreferences.launchPresentationOnLaunch(
