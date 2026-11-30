@@ -16,7 +16,7 @@ struct HomeView: View {
     @State private var startedTaskID: String?
     @State private var revealTaskUntil = Date.distantPast
     @State private var selectedTask: BoardUnit?
-    @State private var later: LaterSelection?
+    @State private var later: LaterCard?
 
     var body: some View {
         // The Mac's columns need room: below 900 pt (iPad portrait with the
@@ -49,8 +49,8 @@ struct HomeView: View {
         }
         .environment(\.startWorkAction, { startingWork = true })
         .environment(\.showLater, { later = $0 })
-        .sheet(item: $later) { selection in
-            LaterOptions(selection: selection)
+        .sheet(item: $later) { card in
+            LaterOptions(card: card)
         }
         .sheet(isPresented: $startingWork, onDismiss: revealStartedTask) {
             StartWorkView {

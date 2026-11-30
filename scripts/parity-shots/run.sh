@@ -125,6 +125,7 @@ tend status >/dev/null 2>&1 || { log "the fixture's tendd is not answering at $S
 tend review request --session s-billing --as agent --label billing \
   --summary "Proration now settles a plan that changes twice in one period" \
   --decision-needed "Merge the proration fix?" \
+  --deadline "2020-01-01T00:00:00Z" \
   --option "merge" --option "wait for finance" \
   --recommend "merge: the two-change case has a test now" \
   --evidence "test-pass:cargo test -p billing proration" >/dev/null || fail "review request (billing)"
@@ -310,7 +311,7 @@ ios_run() { # <slug> <device type prefix>
       -derivedDataPath "$DERIVED" -destination "id=$udid" -resultBundlePath "$bundle" \
       -only-testing:TendUITests/ParityShotsUITests \
       CODE_SIGN_IDENTITY=- test-without-building > "$LOGS/ios-$slug.log" 2>&1 \
-    || { log "ios $slug: the UI test reported failures"; grep -E ': error: |failed' "$LOGS/ios-$slug.log" | head -10 >&2; }
+    || { fail "ios $slug: the UI test reported failures"; grep -E ': error: |failed' "$LOGS/ios-$slug.log" | head -10 >&2; }
   kill "$helper" 2>/dev/null; wait "$helper" 2>/dev/null; helper=
   kill "$stall" 2>/dev/null; wait "$stall" 2>/dev/null; stall=
   local idle_stalls

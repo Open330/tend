@@ -38,7 +38,11 @@ struct BoardItemView: View {
             case .unit(let unit):
                 UnitLink(unit: unit)
             }
-            LaterButton(card: item.later, deferred: deferred)
+            if deferred, let card = item.later {
+                ReturnLaterButton(card: card)
+            } else {
+                LaterButton(card: item.later)
+            }
         }
     }
 }
@@ -47,35 +51,48 @@ struct BoardItemView: View {
 /// choices once, outside the scroll view's rows and accessibility tree.
 struct LaterButton: View {
     let card: LaterCard?
-    var deferred = false
     @Environment(\.showLater) private var showLater
 
     var body: some View {
         if let card {
-            Button {
-                showLater(LaterSelection(card: card, deferred: deferred))
-            } label: {
-                Text(deferred ? LocalizedStringKey("Return now") : LocalizedStringKey("Later"))
-            }
-            .font(TendType.meta)
-            .buttonStyle(.borderless)
-            .frame(maxWidth: .infinity, alignment: .trailing)
+            Button("Later") { showLater(card) }
+                .font(TendType.meta)
+                .buttonStyle(.borderless)
+                .frame(maxWidth: .infinity, alignment: .trailing)
         }
     }
 }
 
-struct LaterSelection: Identifiable {
+private struct ReturnLaterButton: View {
     let card: LaterCard
-    let deferred: Bool
-    var id: String { card.id }
+    @Environment(AppModel.self) private var model
+    @State private var submitting = false
+    @State private var failure: String?
+
+    var body: some View {
+        Button("Return now") {
+            guard !submitting else { return }
+            submitting = true
+            failure = nil
+            Task {
+                failure = await model.setLater(card, choice: nil)
+                submitting = false
+            }
+        }
+        .font(TendType.meta)
+        .buttonStyle(.borderless)
+        .frame(maxWidth: .infinity, alignment: .trailing)
+        .disabled(submitting)
+        if let failure { Text(failure).foregroundStyle(TendPalette.red).font(TendType.meta) }
+    }
 }
 
 extension EnvironmentValues {
-    @Entry var showLater: (LaterSelection) -> Void = { _ in }
+    @Entry var showLater: (LaterCard) -> Void = { _ in }
 }
 
 struct LaterOptions: View {
-    let selection: LaterSelection
+    let card: LaterCard
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var submitting = false
@@ -84,13 +101,9 @@ struct LaterOptions: View {
     var body: some View {
         NavigationStack {
             List {
-                if selection.deferred {
-                    Button("Return now") { choose(nil) }
-                } else {
-                    Button("One hour") { choose("hour") }
-                    Button("Tomorrow") { choose("tomorrow") }
-                    Button("Until it changes") { choose("until_change") }
-                }
+                Button("One hour") { choose("hour") }
+                Button("Tomorrow") { choose("tomorrow") }
+                Button("Until it changes") { choose("until_change") }
                 if submitting { ProgressView() }
                 if let failure {
                     Label(failure, systemImage: "exclamationmark.circle")
@@ -98,7 +111,7 @@ struct LaterOptions: View {
                 }
             }
             .disabled(submitting)
-            .navigationTitle(selection.deferred ? LocalizedStringKey("Return now") : LocalizedStringKey("Later"))
+            .navigationTitle("Later")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -110,12 +123,12 @@ struct LaterOptions: View {
         .interactiveDismissDisabled(submitting)
     }
 
-    private func choose(_ choice: String?) {
+    private func choose(_ choice: String) {
         guard !submitting else { return }
         submitting = true
         failure = nil
         Task {
-            failure = await model.setLater(selection.card, choice: choice)
+            failure = await model.setLater(card, choice: choice)
             if failure == nil { dismiss() }
             submitting = false
         }
@@ -271,6 +284,7 @@ struct BoardYourTurn: View {
                                     .multilineTextAlignment(.leading)
                             }
                             .buttonStyle(.plain)
+                            .accessibilityIdentifier("overdueShortcut")
                         }
                     }
                 }
@@ -307,7 +321,8 @@ struct BoardYourTurn: View {
         var id: String {
             switch self {
             case .heading(let group): "heading:" + group.id
-            case .card(let item, _): "card:" + item.id
+            case .card(.decision(let decision), _): decision.id
+            case .card(let item, _): item.id
             }
         }
     }
