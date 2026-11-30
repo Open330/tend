@@ -1063,6 +1063,7 @@ async fn fleet_with_an_agent() -> (
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // one device walked through every refusal
 async fn an_operate_device_reads_one_agents_output_and_nothing_else() {
     let dir = tempfile::tempdir().unwrap();
     let audit = dir.path().join("decisions.jsonl");
@@ -1076,7 +1077,13 @@ async fn an_operate_device_reads_one_agents_output_and_nothing_else() {
     let (_, me) = call(&app, "GET", "/api/device", Some(&token), None).await;
     assert_eq!(
         me["features"],
-        json!(["decision_submission", "home", "task_finish", "capture", "work"])
+        json!([
+            "decision_submission",
+            "home",
+            "task_finish",
+            "capture",
+            "work"
+        ])
     );
     let body = |session: &str| Some(json!({"host": "mini", "session_id": session}));
 
@@ -1333,7 +1340,13 @@ async fn work_options_list_only_what_a_phone_chooses_from() {
     let (_, me) = call(&app, "GET", "/api/device", Some(&token), None).await;
     assert_eq!(
         me["features"],
-        json!(["decision_submission", "home", "task_finish", "capture", "work"])
+        json!([
+            "decision_submission",
+            "home",
+            "task_finish",
+            "capture",
+            "work"
+        ])
     );
 }
 

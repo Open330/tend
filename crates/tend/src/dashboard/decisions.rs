@@ -758,21 +758,7 @@ async fn review_local(
             .dispose_exact(id.to_owned(), decision.disposition, actor, note)
             .await
     };
-    // Accepting a task's newest result closes the task
-    // (`work_accept_done_v1`), and the answer says what it did.
-    let result = match result {
-        Ok((item, replay)) => Ok((
-            crate::work_accept::settled(
-                &state.reviews,
-                &state.work_store,
-                state.home_sources.pipeline_runs.clone(),
-                item,
-            )
-            .await,
-            replay,
-        )),
-        Err(error) => Err(error),
-    };
+    let result = settle_accepted(state, result).await;
     match result {
         Ok((item, replay)) => (
             StatusCode::OK,
@@ -807,6 +793,23 @@ async fn review_local(
         Err(ReviewError::Invalid(message)) => review_failure(StatusCode::BAD_REQUEST, message),
         Err(other) => review_failure(StatusCode::SERVICE_UNAVAILABLE, other.to_string()),
     }
+}
+
+/// Accepting a task's newest result closes the task
+/// (`work_accept_done_v1`): the answer carries what it did.
+async fn settle_accepted(
+    state: &AppState,
+    result: Result<(crate::review::ReviewItem, bool), crate::review::ReviewError>,
+) -> Result<(crate::review::ReviewItem, bool), crate::review::ReviewError> {
+    let (item, replay) = result?;
+    let item = crate::work_accept::settled(
+        &state.reviews,
+        &state.work_store,
+        state.home_sources.pipeline_runs.clone(),
+        item,
+    )
+    .await;
+    Ok((item, replay))
 }
 
 /// Why a keyed decision is not sent to a host too old to check it.
