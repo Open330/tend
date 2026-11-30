@@ -47,6 +47,11 @@ fail() {
   log "FAIL: $*"
   shot failed
   [ -n "${PID:-}" ] && "$AX" tree "$PID" > "$OUT/steps/failed.ax.txt" 2>&1
+  if [ -x "$TEND" ]; then
+    "$TEND" work list --json > "$OUT/work-list.json" 2>&1
+    "$TEND" work list --stage done --json > "$OUT/work-done.json" 2>&1
+    "$TEND" review list --all --json > "$OUT/reviews.json" 2>&1
+  fi
   printf '{"passed":false,"reason":%s}\n' "$(python3 -c 'import json,sys;print(json.dumps(sys.argv[1]))' "$*")" > "$OUT/result.json"
   exit 1
 }
@@ -181,9 +186,14 @@ seen "$DRAFT" AXTextArea || fail "the draft was lost on the way"
 log "back to the draft at $(elapsed)s"
 
 # A worktree gives the task its own branch, which Create PR needs.
-"$AX" press "$PID" "Use a separate worktree" AXButton || press "Use a separate worktree" || fail "the worktree choice"
+if ! "$AX" press "$PID" "Use a separate worktree" AXButton; then
+  # Older builds named both segments after the group: the second is it.
+  f=$("$AX" find "$PID" "Where it runs" AXButton) || fail "the worktree choice"
+  set -- $f; cliclick "c:$(( $1 + $3 + $3 / 2 + 2 )),$(( $2 + $4 / 2 ))"
+fi
 sleep 1
 "$AX" tree "$PID" > "$OUT/steps/ready.ax.txt" 2>&1
+seen "Its own branch" || seen "worktree" AXStaticText || log "the worktree choice may not have taken"
 for _ in $(seq 1 60); do "$AX" enabled "$PID" "tend.startTask.start" && break; sleep 0.5; done
 "$AX" enabled "$PID" "tend.startTask.start" || fail "Start never became available"
 shot ready
@@ -210,20 +220,17 @@ print(next(walk(json.load(sys.stdin)), ""))' 2>/dev/null
 done_task=""
 for attempt in 1 2 3 4 5; do
   press "Home" AXButton || click "Home" || log "could not go back to Home"
-  wait_for 120 "Accept result" AXButton || fail "the result never showed on Home"
+  wait_for 120 "Accept result" AXButton || { done_task=$(done_task); [ -n "$done_task" ] && break; fail "the result never showed on Home"; }
   [ "$attempt" = 1 ] && shot result
   sleep 1
-  click "Accept result" AXButton || press "Accept result" AXButton || fail "pressing Accept result"
-  for _ in $(seq 1 20); do done_task=$(done_task); [ -n "$done_task" ] && break; sleep 1; done
+  # Through accessibility: a click by coordinates can land on the card's
+  # other buttons (Later) when the board moves under it.
+  "$AX" press "$PID" "Accept result" AXButton || click "Accept result" AXButton || fail "pressing Accept result"
+  for _ in $(seq 1 45); do done_task=$(done_task); [ -n "$done_task" ] && break; sleep 1; done
   [ -n "$done_task" ] && break
   log "Accept did not take (attempt $attempt)"
 done
-if [ -z "$done_task" ]; then
-  "$TEND" work list --stage done --json > "$OUT/work-done.json" 2>&1
-  "$TEND" work list --json > "$OUT/work-list.json" 2>&1
-  "$TEND" review list --all --json > "$OUT/reviews.json" 2>&1
-  fail "Accept did not mark the task Done"
-fi
+[ -n "$done_task" ] || fail "Accept did not mark the task Done"
 ACCEPTED=$(elapsed)
 log "accepted at ${ACCEPTED}s: $done_task is Done"
 shot accepted

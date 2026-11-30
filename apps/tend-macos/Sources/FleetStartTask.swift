@@ -543,6 +543,9 @@ struct FleetStartTaskBox: View {
                         }
                     }
                 )
+                // The group is "Where it runs"; each choice keeps its own
+                // name (VoiceOver read both as "Where it runs").
+                .accessibilityElement(children: .contain)
                 .accessibilityLabel(Text("Where it runs"))
                 Text(verbatim: TendTaskStart.note(choice: effectiveCheckout, preview: preview))
                     .font(TendType.detail)
