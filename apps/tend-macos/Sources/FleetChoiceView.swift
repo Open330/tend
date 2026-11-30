@@ -57,6 +57,25 @@ struct FleetChoicePanel<Fallback: View>: View {
     /// flight: swapping bodies mid-read cancelled the read, and the
     /// cancellation showed as an error and started the read over.
     var body: some View {
+        if Self.providerWait(hosted) {
+            FleetProviderPermissionPanel(model: model, hosted: hosted)
+        } else {
+            paneChoice
+        }
+    }
+
+    static func providerWait(_ hosted: TendHostedAgent) -> Bool {
+        if hosted.pane?.workID?.hasPrefix("TASK-") == true, hosted.agent.awaitingReply == nil {
+            return true
+        }
+        guard let message = hosted.agent.lastNotification else { return false }
+        return message.hasPrefix("Open the agent to answer")
+            || message == "Provider permission requested"
+            || message.hasPrefix("Claude approval required:")
+            || message.hasPrefix("codex permission:")
+    }
+
+    private var paneChoice: some View {
         Group {
             if dialog != nil || hosted.agent.state == "waiting_choice" {
                 choiceBody
@@ -348,6 +367,74 @@ struct FleetChoicePanel<Fallback: View>: View {
 /// Another agent in the same unit that waits on the person: who it is, what
 /// it asks, and its own answer, so one unit with several asking agents does
 /// not hide all but the first.
+struct FleetProviderPermissionPanel: View {
+    let model: AppModel
+    let hosted: TendHostedAgent
+    @State private var approvals: [TendProviderApproval] = []
+    @State private var resolved: Set<String> = []
+    @State private var sending: Set<String> = []
+    @State private var problem: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if approvals.isEmpty {
+                Text("Open the agent to answer")
+                    .font(TendType.detail)
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(approvals.filter { !resolved.contains($0.id) }) { approval in
+                Label("Permission requested", systemImage: "hand.raised")
+                    .font(TendType.label.weight(.semibold))
+                DisclosureGroup {
+                    Text(verbatim: approval.detail)
+                        .font(TendType.detail.monospaced())
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                } label: { Text(verbatim: approval.tool) }
+                HStack {
+                    Button("Allow once") { Task { await resolve(approval, choice: .allowOnce) } }
+                        .buttonStyle(.tendPrimary)
+                    Button("Deny") { Task { await resolve(approval, choice: .deny) } }
+                        .buttonStyle(.tendSecondary)
+                }
+                .disabled(sending.contains(approval.id))
+            }
+            if let problem {
+                Text(problem).font(TendType.detail).foregroundStyle(.secondary)
+            } else if approvals.contains(where: { resolved.contains($0.id) }) {
+                Text("Sent to the agent.").font(TendType.detail).foregroundStyle(.secondary)
+            }
+        }
+        .task(id: hosted.id) {
+            guard hosted.host.local else { return }
+            while !Task.isCancelled {
+                if let queue = try? await model.client.decisionQueue() {
+                    approvals = queue.items.flatMap { item -> [TendProviderApproval] in
+                        guard case .agentWaiting(let waiting) = item,
+                              waiting.sessionID == hosted.agent.agentSessionID else { return [] }
+                        return waiting.providerApprovals ?? []
+                    }
+                } else {
+                    approvals = []
+                }
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+    }
+
+    private func resolve(_ approval: TendProviderApproval, choice: TendProviderApproval.Choice) async {
+        guard sending.insert(approval.id).inserted else { return }
+        defer { sending.remove(approval.id) }
+        do {
+            try await model.client.resolvePermission(approval, choice: choice)
+            resolved.insert(approval.id)
+            problem = nil
+        } catch {
+            problem = error.localizedDescription
+        }
+    }
+}
+
 struct FleetWaitingAgent<Answer: View>: View {
     @ObservedObject var model: AppModel
     let hosted: TendHostedAgent
@@ -371,7 +458,8 @@ struct FleetWaitingAgent<Answer: View>: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
             FleetAskedContext(agent: hosted.agent)
-            if hosted.pane != nil, ["waiting_input", "waiting_choice"].contains(hosted.agent.state) {
+            if hosted.pane != nil || FleetChoicePanel<Answer>.providerWait(hosted),
+               ["waiting_input", "waiting_choice"].contains(hosted.agent.state) {
                 FleetChoicePanel(model: model, hosted: hosted, fallback: answer)
                     .id(hosted.id)
             }

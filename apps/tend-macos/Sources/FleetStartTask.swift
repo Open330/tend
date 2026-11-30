@@ -6,23 +6,19 @@ import SwiftUI
 /// The pure pieces of Home's empty state (docs/proposals/APPROACHABLE.md,
 /// P1): one "Start a task" box and the sessions Tend already sees.
 enum FleetStartTask {
-    /// The prompt is the task: without one there is nothing to start. Tend
-    /// starts every agent a person launches with the provider's permission
-    /// prompts off (`bypass_permissions` for primaries), so an agent given a
-    /// task acts on it at once: the box asks for that once, explicitly.
+    /// A task needs a prompt and an available launcher.
     static func canStart(
         prompt: String,
         blocker: OnboardingFirstAgent.Blocker?,
-        isStarting: Bool,
-        allowsUnattended: Bool
+        isStarting: Bool
     ) -> Bool {
-        allowsUnattended && blocker == nil && !isStarting
+        blocker == nil && !isStarting
             && !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    /// The person's standing yes, for every later start from this box,
-    /// until they untick it.
-    static let allowsUnattendedKey = "tend.home.startTask.allowsUnattended"
+    static func unattendedKey(project: String) -> String {
+        "tend.task.runUnattended.\(project)"
+    }
 
     /// The draft is cleared after a start only when it is still the text
     /// that was started; anything typed meanwhile stays.
@@ -118,7 +114,6 @@ struct FleetStartTaskBox: View {
     let isConnected: Bool
     @Environment(\.openWindow) private var openWindow
     @AppStorage(TendPreferences.workDirectoryKey) private var workDirectory = ""
-    @AppStorage(FleetStartTask.allowsUnattendedKey) private var allowsUnattended = false
     @State private var folder = ""
     @State private var program: TendAgentProgram?
     @State private var tmuxInstalled: Bool?
@@ -186,12 +181,24 @@ struct FleetStartTaskBox: View {
 
     private var prompt: String { launcher.homeTaskDraft }
 
+    private var unattendedPreference: Binding<Bool> {
+        let project = expandedFolder
+        let key = FleetStartTask.unattendedKey(project: project)
+        return Binding(
+            get: { launcher.defaults.bool(forKey: key) },
+            set: { value in
+                guard !project.isEmpty else { return }
+                launcher.defaults.set(value, forKey: key)
+                launcher.objectWillChange.send()
+            }
+        )
+    }
+
     private var canStart: Bool {
         selectedProgram != nil && FleetStartTask.canStart(
             prompt: prompt,
             blocker: blocker,
-            isStarting: launcher.isStarting,
-            allowsUnattended: allowsUnattended
+            isStarting: launcher.isStarting
         ) && (!startsTask || (taskPreview != nil && taskPreview?.blocked == nil
             && (!TendTaskStart.needsSharedConfirmation(choice: effectiveCheckout, preview: taskPreview) || confirmsSharedCheckout)))
     }
@@ -368,9 +375,10 @@ struct FleetStartTaskBox: View {
             }
 
             VStack(alignment: .leading, spacing: TendSpace.xs) {
-                Toggle("Start agents from Home without permission prompts", isOn: $allowsUnattended)
+                Toggle("Run unattended", isOn: unattendedPreference)
                     .toggleStyle(.checkbox)
-                Text("Claude Code and Antigravity CLI start with --dangerously-skip-permissions, Codex with --yolo. The agent then edits files and runs commands with your access, not only in the project folder, and does not ask first. Tend remembers this for later starts here; untick it to stop.")
+                    .disabled(!folderExists)
+                Text("Skips permission prompts for this project. The agent can edit files and run commands with your access.")
                     .font(TendType.detail)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -608,6 +616,7 @@ struct FleetStartTaskBox: View {
     private func start() {
         guard canStart, let program = selectedProgram else { return }
         let cwd = expandedFolder
+        let allowsUnattended = unattendedPreference.wrappedValue
         let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         let placement = OnboardingFirstAgent.placement(
             remembered: launcher.rememberedDefaults.placement,
@@ -646,7 +655,7 @@ struct FleetStartTaskBox: View {
             return
         }
         Task {
-            let request = await model.defaultAgentStartRequest(
+            var request = await model.defaultAgentStartRequest(
                 program: program,
                 placement: placement,
                 focus: .directory(cwd),
@@ -654,6 +663,7 @@ struct FleetStartTaskBox: View {
                 cwd: cwd,
                 prompt: text
             )
+            request.providerPermissions = !allowsUnattended
             if await model.startAgent(request) == nil {
                 launcher.homeTaskDraft = FleetStartTask.draftAfterStart(current: launcher.homeTaskDraft, submitted: text)
             }

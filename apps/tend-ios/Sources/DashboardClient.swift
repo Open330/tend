@@ -332,6 +332,7 @@ struct StartWorkRequest: Sendable, Hashable {
     var agent: String? = nil
     var worktree: Bool = false
     var sharedCheckout: Bool = false
+    var bypassPermissions: Bool = false
     var expectHead: String? = nil
     var previewReceipt: String? = nil
 
@@ -348,6 +349,7 @@ struct StartWorkRequest: Sendable, Hashable {
             "host": host, "project": project, "agent": agent, "request": request,
             "worktree": worktree, "shared_checkout": sharedCheckout,
         ]
+        if bypassPermissions { body["bypass_permissions"] = true }
         if let expectHead { body["expect_head"] = expectHead }
         if let previewReceipt { body["preview_receipt"] = previewReceipt }
         return body
@@ -621,6 +623,12 @@ struct DashboardClient: Sendable {
         let (status, data) = try await send("GET", "/api/decisions/history?limit=\(limit)&closures=true", authorized: true)
         try check(status, data)
         return try decode(Hosts<HostHistory>.self, data).hosts
+    }
+
+    func resolvePermission(_ approval: TendProviderApproval, choice: TendProviderApproval.Choice) async throws {
+        let body = ["session_id": approval.sessionID, "choice": choice.rawValue]
+        let (status, data) = try await send("POST", "/api/decisions/provider-permissions/\(Self.segment(approval.id))", body: body, authorized: true)
+        try check(status, data)
     }
 
     /// Answer (or decline) a question addressed to the person. With a

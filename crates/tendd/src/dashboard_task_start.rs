@@ -52,8 +52,7 @@ pub(super) fn launcher(config: Arc<Config>, socket: PathBuf) -> TaskLauncher {
                         CheckoutChoice::Here
                     },
                     shared_checkout: input.shared_checkout,
-                    // The dashboard start forms do not ask for bypass consent.
-                    bypass_permissions: false,
+                    bypass_permissions: input.bypass_permissions,
                     work_id,
                     expect_head: input.expect_head,
                 };

@@ -7,6 +7,43 @@
 import SwiftUI
 import UIKit
 
+struct ProviderApprovalCard: View {
+    let approval: TendProviderApproval
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Permission requested", systemImage: "hand.raised")
+                .font(TendType.meta.weight(.semibold))
+            DisclosureGroup {
+                Text(verbatim: approval.detail)
+                    .font(TendType.meta.monospaced())
+                    .textSelection(.enabled)
+            } label: {
+                Text(verbatim: approval.tool)
+            }
+            HStack {
+                if model.operates {
+                    Button("Allow once") {
+                        Task { await model.resolvePermission(approval, choice: .allowOnce) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                Button("Deny") {
+                    Task { await model.resolvePermission(approval, choice: .deny) }
+                }
+                .buttonStyle(.bordered)
+            }
+            .disabled(model.busy.contains(approval.id))
+            if let problem = model.failures[approval.id] {
+                Text(problem).font(TendType.meta).foregroundStyle(TendPalette.red)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .tendCard(attention: true)
+    }
+}
+
 struct DecisionCard: View {
     let decision: PendingDecision
     /// The project the board grouped it under, for the meta row.
@@ -83,7 +120,12 @@ struct DecisionCard: View {
                 if !decision.evidence.isEmpty {
                     EvidenceList(evidence: decision.evidence, open: { openURL($0) })
                 }
-                if !decision.decidable {
+                if case .waiting(let entry) = decision.kind,
+                   decision.hostIsLocal, let approvals = entry.providerApprovals, !approvals.isEmpty {
+                    ForEach(approvals) { approval in
+                        ProviderApprovalCard(approval: approval)
+                    }
+                } else if !decision.decidable {
                     Label(notHere, systemImage: "desktopcomputer")
                         .font(TendType.meta)
                         .foregroundStyle(TendInk.secondary)
@@ -118,7 +160,7 @@ struct DecisionCard: View {
 
     private var notHere: String {
         switch decision.kind {
-        case .waiting: String(localized: "Waiting in its pane; answer it on a computer.")
+        case .waiting: String(localized: "Open the agent to answer")
         default: String(localized: "Decide this on \(decision.host).")
         }
     }

@@ -63,6 +63,7 @@ impl AgentProgram {
         tend::shell::Dialect::Posix.command_line(&self.launch_argv(options, prompt))
     }
 
+    #[cfg(test)]
     fn native_launch(self, options: &[String], prompt: Option<&str>) -> NativeLaunch {
         self.permission_launch(options, prompt, true)
     }
@@ -137,6 +138,32 @@ impl NativeLaunch {
 
     fn argv(self) -> Vec<String> {
         std::iter::once(self.command).chain(self.args).collect()
+    }
+
+    /// The task owns one app-server connection and an ordinary Codex TUI on
+    /// that connection. Routing applies the same provider account to both.
+    #[cfg(unix)]
+    fn codex_task_bridge(
+        self,
+        routed: Option<&std::result::Result<tend::swap_api::RoutedLaunch, String>>,
+    ) -> Self {
+        let server = Self {
+            command: "codex".into(),
+            args: vec!["app-server".into(), "--stdio".into()],
+        }
+        .on_account(routed);
+        Self {
+            command: "tend".into(),
+            args: vec![
+                "hook".into(),
+                "codex-task".into(),
+                format!("--server={}", serde_json::json!(server.argv())),
+                format!(
+                    "--tui={}",
+                    serde_json::json!(self.on_account(routed).argv())
+                ),
+            ],
+        }
     }
 }
 
@@ -335,6 +362,9 @@ pub struct StartArgs {
     /// tmux" check, so a plain `tend agent start` outside tmux always failed.
     #[arg(long, value_enum)]
     pub direction: Option<SplitDirection>,
+    /// Keep the provider’s configured permission mode.
+    #[arg(long)]
+    pub provider_permissions: bool,
     /// Emit the structured result as JSON.
     #[arg(long)]
     pub json: bool,
@@ -432,8 +462,9 @@ impl StartRequest {
         Self {
             creator: None,
             worker_spawn: None,
-            bypass_permissions: args.purpose != tend::collaboration::LaunchPurpose::Worker
-                || cfg.collaboration.worker_bypass_permissions,
+            bypass_permissions: !args.provider_permissions
+                && (args.purpose != tend::collaboration::LaunchPurpose::Worker
+                    || cfg.collaboration.worker_bypass_permissions),
             purpose: args.purpose,
             agent: args.agent,
             options: cfg.launch_options(args.agent.label(), explicit_options(&args.options)),
@@ -696,10 +727,16 @@ async fn launch_native(
     // which model it should run.
     let options = cfg.launch_options(args.agent.label(), explicit_options(&args.options));
     let routed = route_account(cfg.account_route(args.agent.label()).as_ref(), &[])?;
-    let launch = args
-        .agent
-        .native_launch(&options, prompt)
-        .on_account(routed.as_ref());
+    let bypass = !args.provider_permissions;
+    let options = task_permission_options(args.agent, &options, args.provider_permissions);
+    let launch = permission_task_launch(
+        args.agent,
+        &options,
+        prompt,
+        bypass,
+        args.provider_permissions,
+        routed.as_ref(),
+    );
     let (cols, rows) = crossterm::terminal::size().unwrap_or((120, 40));
     // The one thing a native launch creates; not after an abandoned call.
     crate::subprocess::ensure_time_left()?;
@@ -723,6 +760,7 @@ async fn launch_native(
         args.agent,
         &session,
         prompt.is_some(),
+        bypass,
         starts_fresh(args.agent, &options),
         started + START_BUDGET,
     )
@@ -764,6 +802,7 @@ async fn native_ready(
     agent: AgentProgram,
     session: &tend::session::SessionRef,
     prompted: bool,
+    bypass: bool,
     fresh: bool,
     deadline: std::time::Instant,
 ) -> Result<Option<tend::worker_startup::Report>> {
@@ -843,7 +882,7 @@ async fn native_ready(
             // unknown, never an exit.
             let alive = || snapshot().is_none_or(|shot| live(&shot));
             let send = |key: &str| {
-                if over() || !screen.borrow().trusted {
+                if !bypass || over() || !screen.borrow().trusted {
                     return false;
                 }
                 // The session as it is now, right before the write: alive,
@@ -863,15 +902,18 @@ async fn native_ready(
             let timeout = left().saturating_sub(std::time::Duration::from_secs(4));
             if prompted {
                 tend::worker_startup::watch_prompted(
-                    kind, capture, alive, send, true, fresh, timeout,
+                    kind, capture, alive, send, bypass, fresh, timeout,
                 )
             } else {
-                tend::worker_startup::prepare(kind, capture, alive, send, true, fresh, timeout)
+                tend::worker_startup::prepare(kind, capture, alive, send, bypass, fresh, timeout)
             }
         })
     })
     .await
     .context("watch the native session start")?;
+    if !bypass && report.state == tend::worker_startup::State::Blocked {
+        return Ok(Some(report));
+    }
     native_outcome(report, &session.id)
 }
 
@@ -1576,6 +1618,11 @@ fn start_once(
         request.creator = crate::spawn_provenance::resolve_creator(&request.socket);
     }
     let archive = tend::launch_identity::archive_directory();
+    request.options = task_permission_options(
+        request.agent,
+        &request.options,
+        request.work.is_some() && !request.bypass_permissions,
+    );
     let options_given = request.options.len();
     let expected_session = if request.agent == AgentProgram::Claude {
         claude_session_options(&mut request.options)
@@ -1630,15 +1677,25 @@ fn start_once(
     // Replace tmux's command shell, so the pane's foreground command and PID
     // describe the CLI even before it emits a hook. rmux on Windows hands the
     // line to PowerShell, which has no `exec`; there the program just runs.
+    let provider_task = request.work.is_some()
+        && request.purpose == tend::collaboration::LaunchPurpose::Primary
+        && !request.bypass_permissions;
+    let launch = permission_task_launch(
+        request.agent,
+        &request.options,
+        prompt,
+        request.bypass_permissions,
+        provider_task,
+        routed.as_ref(),
+    );
+    let mut launch_env = vec![("TEND_LAUNCH_ID", launch_id.as_str())];
+    if provider_task {
+        if let Some(socket) = request.socket.to_str() {
+            launch_env.push(("TEND_SOCKET", socket));
+        }
+    }
     let command = tend::shell::Dialect::native()
-        .exec_line_with_env(
-            &request
-                .agent
-                .permission_launch(&request.options, prompt, request.bypass_permissions)
-                .on_account(routed.as_ref())
-                .argv(),
-            &[("TEND_LAUNCH_ID", &launch_id)],
-        )
+        .exec_line_with_env(&launch.argv(), &launch_env)
         .map_err(anyhow::Error::msg)?;
     let args = tmux_args(&request, &cwd, &command)?;
     // Routing (an `aas` query, Codex hook-trust prep) can take seconds:
@@ -1950,8 +2007,53 @@ fn starts_fresh(agent: AgentProgram, options: &[String]) -> bool {
     })
 }
 
+fn permission_task_launch(
+    agent: AgentProgram,
+    options: &[String],
+    prompt: Option<&str>,
+    bypass: bool,
+    provider_task: bool,
+    routed: Option<&std::result::Result<tend::swap_api::RoutedLaunch, String>>,
+) -> NativeLaunch {
+    let launch = agent.permission_launch(options, prompt, bypass);
+    // Account/workspace config still applies. Launch-specific options that
+    // may change Codex permissions stay with the normal local TUI.
+    #[cfg(unix)]
+    if provider_task
+        && agent == AgentProgram::Codex
+        && options.first().is_none_or(|arg| arg == "--")
+    {
+        return launch.codex_task_bridge(routed);
+    }
+    #[cfg(not(unix))]
+    let _ = provider_task;
+    launch.on_account(routed)
+}
+
+/// Give a managed Claude task its hook for this invocation only.
+fn task_permission_options(agent: AgentProgram, options: &[String], enabled: bool) -> Vec<String> {
+    if agent != AgentProgram::Claude || !enabled {
+        return options.to_vec();
+    }
+    let existing_settings = options
+        .iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| arg == "--settings" || arg.starts_with("--settings="));
+    if existing_settings {
+        eprintln!("tend: custom Claude settings are in use; answer in the agent if there is no permission card");
+        return options.to_vec();
+    }
+    let settings = serde_json::json!({"hooks": {"PermissionRequest": [{"hooks": [{
+        "type": "command", "command": "tend hook claude --event permission_request", "timeout": 85,
+    }]}]}});
+    let mut args = vec!["--settings".into(), settings.to_string()];
+    args.extend_from_slice(options);
+    args
+}
+
 /// Wait, within a bound, for the agent just launched in `pane` to be able
 /// to work. `Err` says why it did not start; its pane is kept.
+#[allow(clippy::too_many_lines)] // startup outcomes share the launch and pane fence
 fn await_ready(
     request: &StartRequest,
     pane: &str,
@@ -2032,6 +2134,11 @@ fn await_ready(
         }
         state => {
             let blocked = state == State::Blocked;
+            let label = if blocked && !request.bypass_permissions && prompted {
+                tend::provider_approval::OPEN_AGENT
+            } else {
+                "did not start"
+            };
             note(
                 &facts,
                 if blocked {
@@ -2039,7 +2146,7 @@ fn await_ready(
                 } else {
                     tend::event::NotificationLevel::Error
                 },
-                &format!("did not start: {reason}"),
+                &format!("{label}: {reason}"),
             );
             // An exited agent's pane may be gone, or hold something else:
             // name it only while it is still there.
@@ -2982,6 +3089,7 @@ mod tests {
             alias: Some("reviewer".into()),
             options: Vec::new(),
             direction: Some(SplitDirection::Right),
+            provider_permissions: false,
             json: false,
         };
         let socket = PathBuf::from("/tmp/somewhere-else.sock");
