@@ -112,11 +112,14 @@ final class ParityShotsUITests: XCTestCase {
         card(app, button: "acceptButton", name: "review-card")
         scrollShots(app, "home-yourTurn")
 
-        if app.scrolledText("Overdue/Deferred (1)", timeout: 15).exists {
+        // Your turn is the board's first column on the iPad; swipe that
+        // column, not the middle of the screen.
+        let yourTurnList: XCUIElement = isPad ? app.scrollViews.firstMatch : app
+        if app.scrolledText("Overdue/Deferred (1)", timeout: 30, swiping: yourTurnList).exists {
             let deferred = app.buttons["deferredGroup"].firstMatch
             if deferred.isHittable {
                 deferred.tap()
-                let item = app.scrolledText("Review the cold-start benchmark after the release", timeout: 10)
+                let item = app.scrolledText("Review the cold-start benchmark after the release", timeout: 10, swiping: yourTurnList)
                 XCTAssertTrue(item.exists, "The deferred result should be findable on Home")
                 shot(app, "home-deferred")
             } else {
@@ -125,7 +128,7 @@ final class ParityShotsUITests: XCTestCase {
         } else {
             XCTFail("The Overdue/Deferred group should be visible on Home")
         }
-        for _ in 0..<5 { app.swipeDown(velocity: .fast) }
+        for _ in 0..<5 { yourTurnList.swipeDown(velocity: .fast) }
 
         // An agent asking a choice is a unit here: its card opens the
         // agent, where the question is.
