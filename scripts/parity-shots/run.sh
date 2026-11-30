@@ -226,6 +226,7 @@ fi
 mac_count=$(find "$OUT" -name 'mac-*.png' | wc -l | tr -d ' ')
 log "mac: $mac_count screens"
 [ "$mac_count" -gt 0 ] || fail "no Mac screens"
+compgen -G "$OUT/mac-home-deferred-*.png" >/dev/null || fail "no Mac Later screen"
 
 # --- 2. The web dashboard ---------------------------------------------------
 log "web"
@@ -233,6 +234,7 @@ TEND_PARITY_URL="http://127.0.0.1:$PORT" TEND_PARITY_TOKEN="$TOKEN" TEND_PARITY_
   node "$HERE/web.mjs" > "$LOGS/web.log" 2>&1 || fail "web.mjs exited non-zero"
 tail -5 "$LOGS/web.log" >&2
 log "web: $(find "$OUT" -name 'web-*.png' | wc -l | tr -d ' ') screens"
+compgen -G "$OUT/web-home-deferred-*.png" >/dev/null || fail "no web Later screen"
 
 # --- 3. iPhone and iPad -----------------------------------------------------
 log "ios"
@@ -323,6 +325,7 @@ if [ -d "$DERIVED/Build/Products" ]; then
   ios_run ipad "iPad Pro 13"
 fi
 
+compgen -G "$OUT/ios-home-deferred-*.png" >/dev/null || fail "no iOS Later screen"
 snapshot after
 
 # --- What came back ---------------------------------------------------------

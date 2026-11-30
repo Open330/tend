@@ -109,6 +109,9 @@ impl Store {
             Some(LaterChoice::UntilChange) | None => None,
         };
         let until = until.into_iter().chain(deadline(card)).min();
+        if request.choice.is_some() && until.is_some_and(|end| end <= now) {
+            return Err("the decision deadline has already arrived".into());
+        }
         let store = self.clone();
         let actor = actor.to_owned();
         let authority = authority.to_owned();
@@ -117,7 +120,7 @@ impl Store {
             let mut updated = operators.clone();
             let marks = updated.entry(actor).or_default();
             marks.retain(|_, mark| mark.until.is_none_or(|end| end > now));
-            if request.choice.is_some() && until.is_none_or(|end| end > now) {
+            if request.choice.is_some() {
                 marks.insert(authority, Mark { revision, until });
             } else {
                 marks.remove(&authority);
@@ -376,6 +379,7 @@ mod tests {
         assert_eq!(board["counts"]["your_turn"], 4);
         assert_eq!(board["counts"]["coverage"], "partial");
         assert_eq!(board["counts"]["older"], 1);
+        assert_eq!(board["counts"]["needs_account"], 1);
         assert_eq!(card(&board, "needs_you", "old")["older"], true);
         assert!(card(&board, "needs_you", "deadline")["older"].is_null());
         assert!(card(&board, "needs_you", "edited")["older"].is_null());

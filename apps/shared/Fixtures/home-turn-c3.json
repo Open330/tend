@@ -1,7 +1,9 @@
 {
   "now": "2026-11-30T08:00:00Z",
   "hosts": [
-    {"alias": "controller", "local": true, "node_id": "controller-node", "state": "online"},
+    {"alias": "controller", "local": true, "node_id": "controller-node", "state": "online",
+     "remote": {"agents": [{"agent_session_id": "rate-limited", "kind": "claude_code", "state": "error",
+                             "rate_limit_scope": "five_hour", "rate_limited_until": "2026-11-30T12:00:00Z"}]}},
     {"alias": "relay-one", "node_id": "build-node", "state": "online", "mode": "control"},
     {"alias": "relay-two", "node_id": "build-node", "state": "online", "mode": "observe"},
     {"alias": "offline", "node_id": "offline-node", "state": "offline",

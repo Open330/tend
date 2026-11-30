@@ -622,9 +622,10 @@ struct FleetHomeView: View {
             let queueProblem = queueIsShown ? queueFeed.problem : nil
             // A decision queue not read whole is never an all-clear either:
             // Your turn says so where it would say nothing needs you.
+            let partial = decisionFeed.turn.map { $0.counts.coverage == "partial" }
+                ?? decisionFeed.isPartial(host: hostFilter, localHost: homeBoard.localHostAlias)
             let decisionNote = decisionFeed.laterProblem ?? decisionFeed.problem
-                ?? (decisionFeed.isPartial(host: hostFilter, localHost: homeBoard.localHostAlias)
-                    ? String(localized: "Some decisions could not be read, so there may be more.") : nil)
+                ?? (partial ? String(localized: "Some decisions could not be read, so there may be more.") : nil)
             let problem = decisionNote == nil && backlogFeed.problem == nil && queueProblem == nil ? 0 : 1
             let backlog = backlog
             let cantAnswer = cantAnswerGroup
