@@ -14,7 +14,7 @@ import { legacyLink } from "./legacy-link.mjs";
 import { openAccessManager } from "./operators-admin.mjs";
 import { openShareManager } from "./sharing-admin.mjs";
 import { normalizeLogin, signInHref, signOut, TOKEN_KEY } from "./sign-in.mjs";
-import { checkBody, clearPending, identityOf, loadPending, pendingEntry, reconcile, savePending, withEntry, withoutSubmission } from "./pending-decisions.mjs";
+import { checkBody, clearPending, dropPending, identityOf, loadPending, pendingEntry, putPending, reconcile } from "./pending-decisions.mjs";
 /// The card layout, a per-browser preference like the Mac's
 /// `tend.home.cardLayout`: "emphasis" (the default) or "compact".
 const LAYOUT_KEY = "tend.home.cardLayout";
@@ -76,7 +76,7 @@ const state = {
   /// Keyed decisions kept across a reload until their receipt is read
   /// (pending-decisions.mjs): for whom, and what. `notices` are what the
   /// check on reopen said, shown atop Your turn until dismissed.
-  kept: { identity: null, entries: [] },
+  kept: { identity: null },
   notices: [],
   /// A result's changes by `host\nreview id` (GET …/evidence): {loading},
   /// {data}, or {error}; `open` shows the files and the patch.
@@ -172,16 +172,14 @@ function storage() {
 }
 
 /// Keep a card's decision across a reload, or (with `null`) forget the
-/// one under `submission`. Read from storage each time, so another tab's
-/// records are never overwritten, and a newer decision on the same card
-/// is never forgotten for an older one.
+/// one under `submission`. Each submission is its own storage key: another
+/// tab's records are never read back and rewritten, and a newer decision
+/// on the same card is never forgotten for an older one.
 function keep(card, entry, submission = null) {
   const { identity } = state.kept;
   if (!identity) return;
-  const stored = loadPending(storage(), identity);
-  const entries = entry ? withEntry(stored, entry) : withoutSubmission(stored, card, submission);
-  state.kept.entries = entries;
-  savePending(storage(), identity, entries);
+  if (entry) putPending(storage(), identity, entry);
+  else dropPending(storage(), identity, card, submission);
 }
 
 /// The card's in-memory key, dropped only when it is this submission's.
@@ -201,10 +199,9 @@ function openKept(access) {
   }
   const identity = identityOf(access, token, window.location.origin);
   if (!identity || identity === state.kept.identity) return;
-  state.kept = { identity, entries: loadPending(storage(), identity) };
+  state.kept = { identity };
   state.notices = [];
-  savePending(storage(), identity, state.kept.entries);
-  for (const entry of state.kept.entries) checkKept(entry);
+  for (const entry of loadPending(storage(), identity)) checkKept(entry);
 }
 
 /// Whether `entry` is still what is kept for its card (here or by another
@@ -261,6 +258,14 @@ function settleKept(entry, receipt) {
 async function sendKept(notice) {
   const { card, entry } = notice;
   if (state.busy.has(card)) return;
+  // Another tab may have decided this card since the notice was shown:
+  // then this submission is no longer the one kept, and nothing is sent.
+  if (!stillKept(entry)) {
+    state.notices = state.notices.filter((n) => n !== notice);
+    dropSubmission(card, entry.submission);
+    render();
+    return;
+  }
   state.busy.add(card);
   render();
   const current = () => state.notices.includes(notice);
@@ -3112,7 +3117,7 @@ function dropPrivate() {
   state.results.clear();
   // Signed out, expired or downgraded: what this browser kept goes too.
   clearPending(storage());
-  state.kept = { identity: null, entries: [] };
+  state.kept = { identity: null };
   state.notices = [];
   $("review-dialog").close?.();
   $("review-list").replaceChildren();

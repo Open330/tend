@@ -9,13 +9,18 @@
 // "Recorded earlier" or "Still pending — send again". Sign-out, lost access
 // or another identity on this browser clears what was kept. No DOM here.
 
-export const PENDING_KEY = "tend.pendingDecisions.v1";
+/// Every kept submission is its own key under this prefix:
+/// `<prefix><identity tag>.<card tag>.<submission>`. Writing one never reads
+/// or rewrites another, so two tabs cannot lose each other's decisions,
+/// and forgetting one removes exactly its key.
+export const PENDING_PREFIX = "tend.pendingDecisions.v2.";
+/// The single shared record an earlier build kept; removed on sight.
+const LEGACY_KEY = "tend.pendingDecisions.v1";
 /// Older than this, a kept decision is dropped unread.
 export const PENDING_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
-const MAX_ENTRIES = 50;
 
-/// A short, non-reversible tag for a token, so a stored record names which
-/// credential kept it without holding it (FNV-1a, 32-bit).
+/// A short, non-reversible tag (FNV-1a, 32-bit): a key names which
+/// credential or card it belongs to without holding either.
 function tag(text) {
   let hash = 0x811c9dc5;
   for (let i = 0; i < text.length; i += 1) {
@@ -40,29 +45,62 @@ export function identityOf(access, token, origin) {
   return `${origin || ""}\n${who}`;
 }
 
-/// What is kept for `identity`. A record kept by anyone else, or that no
-/// longer parses, is removed rather than shown.
+function keyOf(identity, card, submission) {
+  return `${PENDING_PREFIX}${tag(identity)}.${tag(card)}.${submission}`;
+}
+
+/// Every kept key in storage, read before any is removed.
+function keptKeys(storage) {
+  const keys = [];
+  try {
+    for (let i = 0; i < (storage?.length || 0); i += 1) {
+      const key = storage.key(i);
+      if (key?.startsWith(PENDING_PREFIX)) keys.push(key);
+    }
+  } catch {
+    // Storage blocked: nothing is kept.
+  }
+  return keys;
+}
+
+function remove(storage, key) {
+  try {
+    storage?.removeItem(key);
+  } catch {
+    // ignore
+  }
+}
+
+/// What is kept for `identity`, one per card (the newest). Anyone else's
+/// records, and stale, malformed or superseded ones, are removed rather
+/// than shown.
 export function loadPending(storage, identity, now = Date.now()) {
   if (!identity) return [];
-  let raw = null;
-  try {
-    raw = storage?.getItem(PENDING_KEY);
-  } catch {
-    return [];
+  remove(storage, LEGACY_KEY);
+  const mine = `${PENDING_PREFIX}${tag(identity)}.`;
+  const newest = new Map();
+  for (const key of keptKeys(storage)) {
+    let kept = null;
+    try {
+      kept = JSON.parse(storage.getItem(key));
+    } catch {
+      kept = null;
+    }
+    const entry = kept?.entry;
+    if (!key.startsWith(mine) || kept?.identity !== identity || !valid(entry)
+        || key !== keyOf(identity, entry.card, entry.submission) || now - entry.at >= PENDING_MAX_AGE_MS) {
+      remove(storage, key);
+      continue;
+    }
+    const held = newest.get(entry.card);
+    if (held && held.entry.at >= entry.at) {
+      remove(storage, key);
+    } else {
+      if (held) remove(storage, held.key);
+      newest.set(entry.card, { key, entry });
+    }
   }
-  if (!raw) return [];
-  let kept;
-  try {
-    kept = JSON.parse(raw);
-  } catch {
-    clearPending(storage);
-    return [];
-  }
-  if (!kept || kept.identity !== identity || !Array.isArray(kept.entries)) {
-    clearPending(storage);
-    return [];
-  }
-  return kept.entries.filter((entry) => valid(entry) && now - entry.at < PENDING_MAX_AGE_MS);
+  return [...newest.values()].map((held) => held.entry);
 }
 
 function valid(entry) {
@@ -75,26 +113,45 @@ function valid(entry) {
   );
 }
 
-/// Replace what is kept for `identity`; an empty list removes the record.
-export function savePending(storage, identity, entries) {
-  if (!identity) return false;
+/// Keep one decision under its own key. Older decisions kept for the same
+/// card are superseded and removed; a newer one (another tab's) stays.
+export function putPending(storage, identity, entry) {
+  if (!identity || !valid(entry)) return false;
   try {
-    if (!entries.length) storage?.removeItem(PENDING_KEY);
-    else storage?.setItem(PENDING_KEY, JSON.stringify({ identity, entries: entries.slice(-MAX_ENTRIES) }));
-    return true;
+    storage?.setItem(keyOf(identity, entry.card, entry.submission), JSON.stringify({ identity, entry }));
   } catch {
     // Storage full or blocked: the decision is still sent; it is only not
     // kept across a reload.
     return false;
   }
+  const own = keyOf(identity, entry.card, entry.submission);
+  const card = `${PENDING_PREFIX}${tag(identity)}.${tag(entry.card)}.`;
+  for (const key of keptKeys(storage)) {
+    if (key === own || !key.startsWith(card)) continue;
+    let at = Infinity;
+    try {
+      at = JSON.parse(storage.getItem(key))?.entry?.at ?? -Infinity;
+    } catch {
+      at = -Infinity;
+    }
+    if (at <= entry.at) remove(storage, key);
+  }
+  return true;
 }
 
+/// Forget exactly `submission` kept for `card` (every one for the card
+/// when null). Nothing else is read or written.
+export function dropPending(storage, identity, card, submission = null) {
+  if (!identity) return;
+  if (submission != null) return remove(storage, keyOf(identity, card, submission));
+  const prefix = `${PENDING_PREFIX}${tag(identity)}.${tag(card)}.`;
+  for (const key of keptKeys(storage)) if (key.startsWith(prefix)) remove(storage, key);
+}
+
+/// Sign-out: everything kept on this browser, by anyone, goes.
 export function clearPending(storage) {
-  try {
-    storage?.removeItem(PENDING_KEY);
-  } catch {
-    // ignore
-  }
+  remove(storage, LEGACY_KEY);
+  for (const key of keptKeys(storage)) remove(storage, key);
 }
 
 /// The kept form of one decision about to be sent. `sent` is the body as
@@ -116,21 +173,6 @@ export function pendingEntry({ card, path, sent, title, draft = null, now = Date
     draft: draft && typeof draft.text === "string" && draft.text ? draft : null,
     at: now,
   };
-}
-
-/// One kept decision per card: a newer one replaces it.
-export function withEntry(entries, entry) {
-  return [...entries.filter((e) => e.card !== entry.card), entry];
-}
-
-export function withoutCard(entries, card) {
-  return entries.filter((e) => e.card !== card);
-}
-
-/// Forget the card's decision only when it is still `submission` (any, when
-/// null): a newer decision kept for the card meanwhile stays.
-export function withoutSubmission(entries, card, submission = null) {
-  return entries.filter((e) => e.card !== card || (submission != null && e.submission !== submission));
 }
 
 /// The body of `POST /api/decisions/submissions` for a kept decision.
