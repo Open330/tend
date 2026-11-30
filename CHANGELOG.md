@@ -7,8 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.47] - 2026-12-01
+
 ### Added
 
+- Start a task shows what would block it before you press Start: no tmux
+  (one-press `brew install tmux` when Homebrew exists, otherwise the exact
+  command), no agent CLI, not signed in, or the folder not trusted yet. Each
+  has its fix, keeps the draft, and returns to the same task; "couldn't
+  tell" never blocks. The plain-agent fallback moved to Explore, and the
+  README quick start matches the default start. A first-run gate (clean
+  macOS runner, tmux absent, the built app, a stub agent; Start to Accept
+  timed, fails past 10 minutes; Create PR checked separately) runs in CI
+  and before each release.
+- Your turn shows only the few: every card has Later (1 hour, tomorrow
+  09:00, or until it changes), kept per operator across their devices and
+  capped at a decision's deadline. Asks idle for 72 hours fold into Older,
+  still counted; decisions past their deadline show under Overdue. One
+  deduplicated Your turn count for the whole fleet appears the same on the
+  CLI, Mac, web and iOS, with "N+" when a host can't be reached; account
+  limit errors move to a separate "Needs account" line.
 - A decision survives a relaunch: Home on the web and the iOS app keep a
   keyed answer or review decision (key, item, generation, draft) before
   sending it, scoped to the signed-in identity and dashboard. Reopened with
@@ -17,6 +35,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "Recorded earlier", or "Still pending — send again" with the draft back
   in its card; a changed item returns the draft for a new decision. Nothing
   is resent on its own. Sign-out or lost access clears what was kept.
+
+### Fixed
+
+- The iOS Home no longer stalls on a long Your turn list on iPad.
 
 ## [0.10.46] - 2026-11-30
 
