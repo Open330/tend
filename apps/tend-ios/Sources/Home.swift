@@ -171,7 +171,7 @@ struct LaneStrip: View {
                         .accessibilityLabel(String(localized: "Not shown on this device"))
                 } else {
                     HStack(alignment: .firstTextBaseline, spacing: 4) {
-                        Text(verbatim: "\(count)")
+                        Text(verbatim: "\(count)\(mayBeMore ? "+" : "")")
                             .font(.title2.weight(.bold))
                             .monospacedDigit()
                             .foregroundStyle(lane == .yourTurn && count > 0 ? lane.tint : Color.primary)
@@ -229,7 +229,7 @@ struct LaneColumn: View {
                     if lane == .inProgress, !model.operates {
                         Image(systemName: "lock").font(TendType.meta).foregroundStyle(TendInk.secondary)
                     } else {
-                        Text(verbatim: "\(count)")
+                        Text(verbatim: "\(count)\(lane == .yourTurn && model.yourTurnMayBeMore ? "+" : "")")
                             .font(TendType.meta.weight(.semibold))
                             .monospacedDigit()
                             .foregroundStyle(TendInk.secondary)
@@ -285,7 +285,7 @@ struct LaneContent: View {
             }
             notices
             if lane == .yourTurn { NotificationOffer() }
-            if let board = model.visibleBoard {
+            if let board = model.visibleBoard, model.readsBoard || lane == .yourTurn {
                 switch lane {
                 case .backlog: backlog(board)
                 case .yourTurn: BoardYourTurn(board: board)

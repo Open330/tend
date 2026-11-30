@@ -794,6 +794,26 @@ struct DashboardClient: Sendable {
         return try decode(FleetSnapshot.self, data)
     }
 
+    func decisionBoard() async throws -> DeviceHome {
+        let (status, data) = try await send("GET", "/api/decisions/turn", authorized: true)
+        try check(status, data)
+        return try decode(DeviceHome.self, data)
+    }
+
+    func setLater(_ card: LaterCard, choice: String?) async throws {
+        let calendar = Calendar.current
+        let tomorrow = calendar.date(byAdding: .day, value: 1, to: Date())
+            .flatMap { calendar.date(bySettingHour: 9, minute: 0, second: 0, of: $0) }
+            .map { ISO8601DateFormatter().string(from: $0) }
+        let body: [String: Any] = [
+            "id": card.id, "revision": card.revision,
+            "choice": choice as Any? ?? NSNull(),
+            "tomorrow": tomorrow as Any? ?? NSNull(),
+        ]
+        let (status, data) = try await send("POST", "/api/decisions/later", body: body, authorized: true)
+        try check(status, data)
+    }
+
     /// `GET /api/device/home`: Home's board as tendd computes it (Work
     /// units, decisions, folds, backlog). 403 means this device may only
     /// decide.

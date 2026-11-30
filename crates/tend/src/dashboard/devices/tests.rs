@@ -1728,6 +1728,50 @@ async fn a_retry_gets_its_outcome_even_after_starting_is_turned_off() {
 }
 
 #[tokio::test]
+async fn later_from_decide_scope_reaches_the_linked_operator_and_other_devices() {
+    let (reviews, _) = review_store().await;
+    let app = router(state(Some(TOKEN)).with_reviews(reviews));
+    let (decide, _) = pair(&app, "phone").await;
+    let (operate, _) = pair_with(&app, "tablet", Some("operate"), Some("operate")).await;
+    let (status, turn) = call(&app, "GET", "/api/decisions/turn", Some(&decide), None).await;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    assert!(turn.get("hosts").is_none() && turn["lanes"].get("running").is_none());
+    assert_eq!(turn["counts"]["your_turn"], 1);
+    let card = &turn["lanes"]["needs_you"]["groups"][0]["items"][0];
+    let request = json!({
+        "id": card["authority"], "revision": card["later_revision"], "choice": "until_change"
+    });
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/api/decisions/later",
+        None,
+        Some(request.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, result) = call(
+        &app,
+        "POST",
+        "/api/decisions/later",
+        Some(&decide),
+        Some(request),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{result}");
+    for (path, token) in [
+        ("/api/home", TOKEN),
+        ("/api/device/home", &operate),
+        ("/api/decisions/turn", &decide),
+    ] {
+        let (status, board) = call(&app, "GET", path, Some(token), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(board["counts"]["your_turn"], 0, "{board}");
+        assert_eq!(board["lanes"]["deferred"]["count"], 1, "{board}");
+    }
+}
+
+#[tokio::test]
 async fn an_operate_device_reads_homes_board_without_panes_and_a_deciding_one_does_not() {
     let (runtime, _asked) = fleet_with_an_agent().await;
     let app = router(state(Some(TOKEN)).with_fleet(Some(runtime)));

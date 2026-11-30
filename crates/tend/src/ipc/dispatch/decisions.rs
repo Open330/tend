@@ -114,6 +114,42 @@ pub(super) async fn handle(
     let kind = &mut turn.kind;
     let pending_audit = &mut turn.pending_audit;
     let response = match body {
+        #[cfg(feature = "dashboard")]
+        RequestBody::HomeTurn { details } => {
+            *kind = "home_turn";
+            if details {
+                if let Some(error) = refuse_agent_caller(ctx, conn, "Home card details").await {
+                    return Ok(Flow::Respond(Response::err(error)));
+                }
+            }
+            match &ctx.home_state {
+                Some(state) => {
+                    let board =
+                        crate::dashboard::home::scoped_board(state, 100, "owner", false).await;
+                    let mut response = Response::ok();
+                    response.home_turn = Some(crate::home_board::turn_summary(&board, details));
+                    response
+                }
+                None => Response::err("Home is not available"),
+            }
+        }
+        #[cfg(feature = "dashboard")]
+        RequestBody::HomeLater { request } => {
+            *kind = "home_later";
+            if let Some(error) = refuse_agent_caller(ctx, conn, "Later").await {
+                return Ok(Flow::Respond(Response::err(error)));
+            }
+            match &ctx.home_state {
+                Some(state) => {
+                    match crate::dashboard::home::set_later(state, "owner", request, false).await {
+                        Ok(()) => Response::ok(),
+                        Err(error) => Response::err(error),
+                    }
+                }
+                None => Response::err("Home is not available"),
+            }
+        }
+
         // Every way a result enters the store: an agent's result on a Work
         // with declared checks is verified by tend first, and a failure
         // keeps it from the person.

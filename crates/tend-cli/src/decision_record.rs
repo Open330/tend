@@ -8,6 +8,7 @@ use tend::decision::{clean_tail, Decision, Evidence};
 /// JSON Schema properties shared by every tool that carries a decision.
 pub(crate) fn decision_schema_properties() -> Value {
     serde_json::json!({
+        "deadline": { "type": "string", "format": "date-time", "description": "The decision deadline as an RFC 3339 timestamp." },
         "decision_needed": { "type": "string", "description": "The decision the person is asked to make, in one or two sentences." },
         "options": { "type": "array", "maxItems": tend::decision::MAX_OPTIONS, "items": { "type": "string" }, "description": "The choices on offer, one line each." },
         "recommendation": { "type": "string", "description": "What you would do, and why." },
@@ -26,6 +27,10 @@ pub(crate) fn take_decision(
     args: &mut Map<String, Value>,
     repo: Option<&str>,
 ) -> Result<Option<Decision>, String> {
+    let deadline = take_string(args, "deadline")?
+        .map(|at| time::OffsetDateTime::parse(&at, &time::format_description::well_known::Rfc3339))
+        .transpose()
+        .map_err(|error| format!("invalid deadline: {error}"))?;
     let needed = take_string(args, "decision_needed")?;
     let recommendation = take_string(args, "recommendation")?;
     let options = match args.remove("options") {
@@ -48,6 +53,7 @@ pub(crate) fn take_decision(
         Some(_) => return Err("evidence must be an array".into()),
     };
     let decision = Decision {
+        deadline,
         needed,
         options,
         recommendation,
@@ -103,6 +109,9 @@ fn evidence_entry(item: Value, repo: Option<&str>) -> Result<Evidence, String> {
 /// person still sees the options and recommendation in the request body.
 pub(crate) fn render_plain(decision: &Decision) -> String {
     let mut out = String::new();
+    if let Some(deadline) = decision.deadline {
+        let _ = write!(out, "\n\nDeadline: {deadline}");
+    }
     if let Some(needed) = &decision.needed {
         let _ = write!(out, "\n\nDecision needed: {needed}");
     }

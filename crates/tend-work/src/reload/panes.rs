@@ -728,12 +728,14 @@ mod tests {
             for_each_bounded(&items, 4, |_| {
                 // Each worker sees the caller's scope.
                 assert!(crate::subprocess::current_scope().is_some());
-                if done.fetch_add(1, Ordering::SeqCst) == 5 {
-                    cancel.store(true, Ordering::SeqCst);
-                }
+                // Every started callback cancels before it can take a
+                // second item. The test's bound no longer depends on the
+                // scheduler resuming one particular callback.
+                done.fetch_add(1, Ordering::SeqCst);
+                cancel.store(true, Ordering::SeqCst);
             });
         });
-        assert!(done.load(Ordering::SeqCst) < 10, "{done:?}");
+        assert!((1..=4).contains(&done.load(Ordering::SeqCst)), "{done:?}");
     }
 
     #[test]

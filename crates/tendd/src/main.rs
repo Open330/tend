@@ -587,6 +587,30 @@ async fn run() -> Result<()> {
         tracing::info!("desktop notifier enabled");
     }
 
+    let home_sources = tend::home_board::HomeSources::new(
+        Some(pipeline_runs.clone()),
+        Some(automation.clone()),
+        Some(swap_jobs.clone()),
+        Some(work_store.clone()),
+    )
+    .with_later_store(if owns_data_dir {
+        paths::data_dir().map(|dir| dir.join("tend").join("later.json"))
+    } else {
+        Some(socket.with_extension("later.json"))
+    })
+    .map_err(anyhow::Error::msg)?;
+    let local_home = tend::dashboard::AppState::new(
+        store.clone(),
+        Arc::new(tend::dashboard::DashboardConfig::loopback_default()),
+        Arc::new(PaneCache::new(dash_cfg.pane_cache_ttl)),
+        sessions.clone(),
+    )
+    .with_collaboration(collaboration.clone())
+    .with_backends(backends.clone())
+    .with_reviews(reviews.clone())
+    .with_fleet(Some(fleet_runtime.clone()))
+    .with_home_sources(home_sources.clone());
+
     // HTTP dashboard. A bind failure is non-fatal to unix-socket IPC.
     if dash_cfg.enabled {
         let dash_cfg = Arc::new(dash_cfg);
@@ -637,12 +661,7 @@ async fn run() -> Result<()> {
                 Arc::new(cfg.clone()),
                 socket.clone(),
             )),
-            home: Some(tend::home_board::HomeSources::new(
-                Some(pipeline_runs.clone()),
-                Some(automation.clone()),
-                Some(swap_jobs.clone()),
-                Some(work_store.clone()),
-            )),
+            home: Some(home_sources),
             bound_link: local_dashboard.then(|| dashboard_url.clone()),
         };
         tokio::spawn(async move {
@@ -684,6 +703,7 @@ async fn run() -> Result<()> {
     let mux_snapshot_handle =
         spawn_mux_snapshot_task(&cfg.snapshot, Arc::clone(&mux_snapshots), &shutdown_tx);
     let server = Server::new(socket.clone(), store)
+        .with_home_state(local_home)
         .with_backend(ipc_backend)
         // The full observed set, so control methods (`send_prompt`,
         // `capture`) resolve the backend per pane-id namespace. `backends`

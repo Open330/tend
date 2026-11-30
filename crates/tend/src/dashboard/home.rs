@@ -59,6 +59,7 @@ async fn board_hosts(state: &AppState) -> Vec<BoardHost> {
     let scan = state.refresh_pane_scan().await;
     vec![BoardHost {
         alias: "this host".into(),
+        node_id: None,
         local: true,
         state: "online".into(),
         error: None,
@@ -89,20 +90,13 @@ pub(in crate::dashboard) async fn board(state: &AppState, limit: usize) -> Value
     home_board::build(&input)
 }
 
-/// Your turn's number per host, as Home counts it (`counts.your_turn`,
-/// apps/shared/Design/COUNTS.md), from decision sections already read (the
-/// push sender's, each cut to Home's page) and the hosts read now. A
-/// decision counts on its host, a Work unit on its first host; a question
-/// nobody can answer never counts. Reviewed marks do not change it, so
-/// none are looked up.
-pub(in crate::dashboard) async fn your_turn_by_host(
-    state: &AppState,
-    sections: &[Value],
-) -> std::collections::BTreeMap<String, usize> {
-    let sections: Vec<Value> = sections
+/// The push sender's broader queue read projected with the same page size
+/// as Home, so its app-icon badges can use the same scoped count.
+pub(in crate::dashboard) async fn board_from_queue(state: &AppState, sections: &[Value]) -> Value {
+    let sections = sections
         .iter()
-        .map(|section| {
-            let mut section = section.clone();
+        .cloned()
+        .map(|mut section| {
             if let Some(items) = section
                 .pointer_mut("/queue/items")
                 .and_then(Value::as_array_mut)
@@ -117,33 +111,13 @@ pub(in crate::dashboard) async fn your_turn_by_host(
         .collect();
     let hosts = board_hosts(state).await;
     let input = state.home_sources.gather(hosts, sections).await;
-    let board = home_board::build(&input);
-    let mut by_host = std::collections::BTreeMap::new();
-    for group in board
-        .pointer("/lanes/needs_you/groups")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        for item in group["items"].as_array().into_iter().flatten() {
-            if item.pointer("/entry/unanswerable").is_some() {
-                continue;
-            }
-            let host = item["host"]
-                .as_str()
-                .or_else(|| item.pointer("/host_aliases/0").and_then(Value::as_str))
-                .unwrap_or("")
-                .to_owned();
-            *by_host.entry(host).or_insert(0) += 1;
-        }
-    }
-    by_host
+    home_board::build(&input)
 }
 
 /// The board for a read: the one built in the last
 /// [`home_board::BOARD_REUSE`] when there is one, so readers polling
 /// together build it once.
-pub(in crate::dashboard) async fn shared_board(state: &AppState, limit: usize) -> Value {
+pub(crate) async fn shared_board(state: &AppState, limit: usize) -> Value {
     let mut last = state.home_sources.last_board.lock().await;
     if let Some((at, board)) = last.as_ref() {
         if limit == DEFAULT_LIMIT && at.elapsed() < home_board::BOARD_REUSE {
@@ -171,8 +145,145 @@ pub(super) fn write_routes() -> axum::Router<AppState> {
 pub(super) async fn board_handler(
     State(state): State<AppState>,
     Query(query): Query<HomeQuery>,
+    headers: HeaderMap,
 ) -> Response {
-    Json(shared_board(&state, query.limit.unwrap_or(DEFAULT_LIMIT)).await).into_response()
+    let Some((actor, _)) = later_scope(&state, &headers, None) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    Json(scoped_board(&state, query.limit.unwrap_or(DEFAULT_LIMIT), &actor, false).await)
+        .into_response()
+}
+
+/// A paired device shares the account that approved it. A local operator
+/// and the dashboard's single operator token share the local owner profile.
+fn later_scope(
+    state: &AppState,
+    headers: &HeaderMap,
+    device: Option<&super::devices::DeviceAuth>,
+) -> Option<(String, bool)> {
+    if let Some(device) = device {
+        return Some((
+            linked_operator(state, &device.approved_by),
+            device.scope == super::devices::Scope::Decide,
+        ));
+    }
+    let actor = match super::operator::authenticate(
+        state.config.token.as_deref(),
+        &state.operator,
+        headers,
+    )? {
+        super::operator::OperatorAuth::Session => {
+            let (issuer, subject, _) = state.operator.account(headers)?;
+            actor_key(state, Some((&issuer, &subject)))
+        }
+        super::operator::OperatorAuth::Bearer => actor_key(state, None),
+    };
+    Some((actor, false))
+}
+
+fn actor_key(state: &AppState, account: Option<(&str, &str)>) -> String {
+    let Some((issuer, subject)) = account else {
+        return "owner".to_owned();
+    };
+    if state.config.login.as_ref().is_some_and(|login| {
+        login.issuer_url == issuer && login.owner_subject.as_deref() == Some(subject)
+    }) {
+        "owner".to_owned()
+    } else {
+        json!([issuer, subject]).to_string()
+    }
+}
+
+pub(super) fn linked_operator(
+    state: &AppState,
+    approved_by: &super::devices::ApprovedBy,
+) -> String {
+    actor_key(
+        state,
+        approved_by
+            .issuer
+            .as_deref()
+            .zip(approved_by.subject.as_deref()),
+    )
+}
+
+pub(crate) async fn scoped_board(
+    state: &AppState,
+    limit: usize,
+    actor: &str,
+    decide_only: bool,
+) -> Value {
+    let board = shared_board(state, limit).await;
+    state
+        .home_sources
+        .operator_board(board, actor, decide_only)
+        .await
+}
+
+pub(crate) async fn set_later(
+    state: &AppState,
+    actor: &str,
+    request: home_board::LaterRequest,
+    decide_only: bool,
+) -> Result<(), String> {
+    let board = board(state, DEFAULT_LIMIT).await;
+    state
+        .home_sources
+        .record_later(&board, actor, request, decide_only)
+        .await
+}
+
+pub(super) async fn later_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    device: Option<axum::Extension<super::devices::DeviceAuth>>,
+    Json(request): Json<home_board::LaterRequest>,
+) -> Response {
+    let Some((actor, decide_only)) = later_scope(&state, &headers, device.as_deref()) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    match set_later(&state, &actor, request, decide_only).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => refusal(StatusCode::CONFLICT, &error),
+    }
+}
+
+/// Only decision cards and queue coverage leave this route, including for
+/// decide-only devices; host inventory and the other Home lanes stay private.
+pub(super) async fn turn_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    device: Option<axum::Extension<super::devices::DeviceAuth>>,
+) -> Response {
+    let Some((actor, _)) = later_scope(&state, &headers, device.as_deref()) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let board = scoped_board(&state, DEFAULT_LIMIT, &actor, true).await;
+    let mut response = super::devices::turn_board(&board);
+    for key in ["hosts", "backlog", "agent_count", "reviewed_marks"] {
+        response.as_object_mut().expect("board object").remove(key);
+    }
+    for key in ["running", "finished"] {
+        response["lanes"]
+            .as_object_mut()
+            .expect("lanes object")
+            .remove(key);
+    }
+    for key in [
+        "in_progress",
+        "finished",
+        "finished_shown",
+        "finished_earlier",
+        "finished_older",
+        "finished_stale",
+        "reviewed",
+    ] {
+        response["counts"]
+            .as_object_mut()
+            .expect("counts object")
+            .remove(key);
+    }
+    Json(response).into_response()
 }
 
 #[derive(Debug, Deserialize)]

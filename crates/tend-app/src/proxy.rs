@@ -38,7 +38,7 @@ pub fn allowed(method: &str, path: &str) -> bool {
             ) || path.strip_prefix("/static/").is_some_and(asset_path)
         }
         "POST" => {
-            path == "/api/home/reviewed"
+            matches!(path, "/api/home/reviewed" | "/api/decisions/later")
                 || ["/api/decisions/requests/", "/api/decisions/reviews/"]
                     .iter()
                     .any(|prefix| path.strip_prefix(prefix).is_some_and(single_segment))
@@ -191,6 +191,7 @@ mod tests {
             ("GET", "/api/home"),
             ("GET", "/api/home?limit=200"),
             ("POST", "/api/home/reviewed"),
+            ("POST", "/api/decisions/later"),
             ("POST", "/api/decisions/requests/req_18e8_1"),
             ("POST", "/api/decisions/reviews/rv_b884376fd0844f2e"),
         ] {
@@ -210,6 +211,7 @@ mod tests {
             ("GET", "/api/device/home"),
             ("POST", "/api/home"),
             ("POST", "/api/home/reviewed/x"),
+            ("POST", "/api/decisions/later/x"),
             ("PUT", "/api/home/reviewed"),
             ("GET", "/static/"),
             ("GET", "/static/../api/agents"),

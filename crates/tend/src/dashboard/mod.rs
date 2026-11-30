@@ -37,7 +37,7 @@ mod decisions;
 #[cfg(feature = "dashboard")]
 mod devices;
 #[cfg(feature = "dashboard")]
-mod home;
+pub(crate) mod home;
 #[cfg(feature = "dashboard")]
 mod oidc;
 #[cfg(feature = "dashboard")]

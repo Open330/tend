@@ -411,6 +411,8 @@ async fn client_disconnect_before_response_is_clean_handler_exit() {
     let store = Store::shared();
     let (_stopping_tx, stopping_rx) = watch::channel(false);
     let ctx = crate::ipc::dispatch::ServerCtx {
+        #[cfg(feature = "dashboard")]
+        home_state: None,
         store,
         backend: default_backend(),
         backends: vec![default_backend()],
@@ -2690,6 +2692,7 @@ async fn review_items_round_trip_over_ipc() {
             label: Some("impl".into()),
         },
         decision: Some(crate::decision::Decision {
+            deadline: None,
             needed: Some("merge or hold?".into()),
             options: vec!["merge".into(), "hold".into()],
             recommendation: Some("merge".into()),

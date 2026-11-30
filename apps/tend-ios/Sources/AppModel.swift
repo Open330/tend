@@ -27,6 +27,9 @@ struct PendingDecision: Identifiable, Hashable, Sendable {
     /// outside Your turn and every badge, cleared with Seen. Only a
     /// question can be one; absent from an older tendd, it is a decision.
     var fyi = false
+    var later: LaterCard?
+    var older = false
+    var overdue = false
 
     var id: String {
         switch kind {
@@ -427,7 +430,11 @@ final class AppModel {
     /// Create PR and Clean up on an accepted task (`/api/device/tasks/…`).
     var canFinishTasks: Bool { operates && features.contains("task_finish") }
     /// The board, only while this device may read it.
-    var visibleBoard: DeviceHome? { readsBoard ? board?.holding(heldMarks).hidingFYI(seenHeld) : nil }
+    var readsDecisionBoard: Bool { !operates && features.contains("home_turn") }
+
+    var visibleBoard: DeviceHome? {
+        readsBoard || readsDecisionBoard ? board?.holding(heldMarks).hidingFYI(seenHeld) : nil
+    }
 
     /// Re-read what the dashboard says this device is and may do. Scope
     /// only ever narrows for one key: an answer can never widen it, and an
@@ -456,11 +463,12 @@ final class AppModel {
             }
             if info.scope == .decide, scope == .operate {
                 narrow()
+                features = info.features.intersection(["home_turn"])
                 await syncPush()
                 await refresh()
                 return
             }
-            let next = scope == .operate ? info.features : []
+            let next = scope == .operate ? info.features : info.features.intersection(["home_turn"])
             let leavesBoard = readsBoard && !next.contains("home")
             features = next
             await syncPush()
@@ -594,6 +602,11 @@ final class AppModel {
 
     /// The Home tab's and the iPad sidebar's badge: Your turn's number.
     var badgeCount: Int { count(.yourTurn) }
+
+    var badgeLabel: String? {
+        if yourTurnMayBeMore { return "\(badgeCount)+" }
+        return badgeCount > 0 ? "\(badgeCount)" : nil
+    }
 
     /// Whether more may need the person than Your turn's number says: a
     /// queue that was not read whole.
@@ -907,6 +920,11 @@ final class AppModel {
                 return session == mine && !Task.isCancelled
             }
         }
+        if readsDecisionBoard {
+            await refreshBoard(client, session: mine, decideOnly: true)
+            await fleetRead
+            return session == mine && !Task.isCancelled
+        }
         do {
             let read = try await client.queue()
             guard session == mine else { await fleetRead; return false }
@@ -952,11 +970,11 @@ final class AppModel {
 
     /// Read Home's board. Your turn comes from it too, so a failure is
     /// shown like a failed queue read; the last good board stays.
-    private func refreshBoard(_ client: DashboardClient, session mine: UUID) async {
+    private func refreshBoard(_ client: DashboardClient, session mine: UUID, decideOnly: Bool = false) async {
         let generation = capability
         do {
-            let read = try await client.home()
-            guard session == mine, capability == generation, readsBoard else { return }
+            let read = try await (decideOnly ? client.decisionBoard() : client.home())
+            guard session == mine, capability == generation, decideOnly ? readsDecisionBoard : readsBoard else { return }
             let held = heldMarks.filter { read.awaitsMark(id: $0.key, key: $0.value) }
             if held != heldMarks { heldMarks = held }
             let listed = Set(read.fyi.map(\.id))
@@ -1154,7 +1172,7 @@ final class AppModel {
 
     /// The current roster lists this host with `control` on.
     private func controls(_ alias: String) -> Bool {
-        if readsBoard, let board {
+        if let board = visibleBoard {
             return board.decisionHosts.contains { $0.alias == alias && $0.control }
         }
         return hosts.contains { $0.alias == alias && $0.control }
@@ -1404,6 +1422,24 @@ final class AppModel {
             }
             return false
         }
+    }
+
+    func setLater(_ card: LaterCard, choice: String?) async {
+        guard let client else { return }
+        let slot = "later:" + card.id
+        guard !busy.contains(slot) else { return }
+        let mine = session
+        busy.insert(slot)
+        failures[slot] = nil
+        defer { if session == mine { busy.remove(slot) } }
+        do {
+            try await client.setLater(card, choice: choice)
+        } catch {
+            guard session == mine else { return }
+            let message = handle(error, session: mine)
+            if session == mine { failures[slot] = message }
+        }
+        if session == mine { await refresh() }
     }
 
     /// Keep: back in Your turn until its asker is seen again and gone again.

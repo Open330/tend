@@ -28,14 +28,52 @@ struct BoardItemView: View {
     let item: BoardItem
     /// The project group it is listed in, for a decision's meta row.
     var project: String?
+    var deferred = false
 
     var body: some View {
-        switch item {
-        case .decision(let decision):
-            DecisionWithChanges(decision: decision, project: project)
-        case .unit(let unit):
-            UnitLink(unit: unit)
+        VStack(alignment: .trailing, spacing: 3) {
+            switch item {
+            case .decision(let decision):
+                DecisionWithChanges(decision: decision, project: project)
+            case .unit(let unit):
+                UnitLink(unit: unit)
+            }
+            LaterMenu(card: item.later, deferred: deferred)
         }
+    }
+}
+
+struct LaterMenu: View {
+    let card: LaterCard?
+    var deferred = false
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        if let card {
+            let slot = "later:" + card.id
+            Group {
+                if deferred {
+                    Button("Return now") { choose(card, nil) }
+                } else {
+                    Menu("Later") {
+                        Button("One hour") { choose(card, "hour") }
+                        Button("Tomorrow") { choose(card, "tomorrow") }
+                        Button("Until it changes") { choose(card, "until_change") }
+                    }
+                }
+            }
+            .font(TendType.meta)
+            .buttonStyle(.borderless)
+            .frame(maxWidth: .infinity, alignment: .trailing)
+            .disabled(model.busy.contains(slot))
+            if let failure = model.failures[slot] {
+                Text(failure).foregroundStyle(TendPalette.red).font(TendType.meta)
+            }
+        }
+    }
+
+    private func choose(_ card: LaterCard, _ choice: String?) {
+        Task { await model.setLater(card, choice: choice) }
     }
 }
 
@@ -158,6 +196,30 @@ struct BoardYourTurn: View {
             VStack(alignment: .leading, spacing: 10) {
                 if groups.count > 1 { BoardGroupHeader(group: group) }
                 ForEach(group.items) { BoardItemView(item: $0, project: group.project) }
+            }
+        }
+        if !board.older.isEmpty {
+            DisclosureGroup("Older (\(board.older.count))") {
+                ForEach(board.older) { BoardItemView(item: $0) }
+            }
+        }
+        let overdue = board.overdue
+        if !board.deferred.isEmpty || !overdue.isEmpty {
+            DisclosureGroup("Overdue/Deferred (\(board.deferred.count + overdue.count))") {
+                if !overdue.isEmpty {
+                    Text("Overdue").font(TendType.meta.weight(.semibold))
+                    ForEach(overdue) { BoardItemView(item: $0) }
+                }
+                if !board.deferred.isEmpty {
+                    Text("Later").font(TendType.meta.weight(.semibold))
+                    ForEach(board.deferred) { BoardItemView(item: $0, deferred: true) }
+                }
+            }
+            .accessibilityIdentifier("deferredGroup")
+        }
+        if !board.needsAccount.isEmpty {
+            DisclosureGroup("Needs account (\(board.needsAccount.count))") {
+                ForEach(board.needsAccount) { BoardItemView(item: $0) }
             }
         }
         FYIGroup()

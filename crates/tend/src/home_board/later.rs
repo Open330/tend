@@ -1,0 +1,536 @@
+//! Operator-scoped triage applied to the fleet board.
+
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use time::{Duration, OffsetDateTime};
+use tokio::sync::Mutex;
+
+use super::{format_time, grouped, parse_time, str_of};
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaterChoice {
+    Hour,
+    Tomorrow,
+    UntilChange,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaterRequest {
+    /// Board card ID, or its authoritative ID.
+    pub id: String,
+    /// Revision from the card as displayed.
+    pub revision: String,
+    /// None clears the deferral.
+    pub choice: Option<LaterChoice>,
+    /// 09:00 tomorrow in the operator's time zone.
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub tomorrow: Option<OffsetDateTime>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Mark {
+    revision: String,
+    #[serde(with = "time::serde::rfc3339::option")]
+    until: Option<OffsetDateTime>,
+}
+
+type Marks = HashMap<String, Mark>;
+type Operators = HashMap<String, Marks>;
+
+#[derive(Clone, Default)]
+pub(super) struct Store {
+    path: Option<PathBuf>,
+    operators: Arc<Mutex<Operators>>,
+}
+
+impl Store {
+    pub(super) fn open(path: Option<PathBuf>) -> Result<Self, String> {
+        let operators = match path.as_deref().map(std::fs::read) {
+            None => Operators::new(),
+            Some(Ok(data)) => serde_json::from_slice(&data).map_err(|error| error.to_string())?,
+            Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => Operators::new(),
+            Some(Err(error)) => return Err(error.to_string()),
+        };
+        Ok(Self {
+            path,
+            operators: Arc::new(Mutex::new(operators)),
+        })
+    }
+
+    pub(super) async fn apply(&self, mut board: Value, actor: &str, decide_only: bool) -> Value {
+        let operators = self.operators.lock().await;
+        apply(
+            &mut board,
+            operators.get(actor),
+            decide_only,
+            OffsetDateTime::now_utc(),
+        );
+        board
+    }
+
+    pub(super) async fn record(
+        &self,
+        board: &Value,
+        actor: &str,
+        request: LaterRequest,
+        decide_only: bool,
+    ) -> Result<(), String> {
+        let now = OffsetDateTime::now_utc();
+        let card = cards(board, "needs_you")
+            .chain(cards(board, "fyi"))
+            .filter(|card| visible(card, decide_only))
+            .find(|card| {
+                str_of(card, "id") == Some(request.id.as_str())
+                    || identity(card).is_some_and(|id| public_id(id) == request.id)
+            })
+            .ok_or("this card is no longer in the queue")?;
+        let revision = revision(card);
+        if request.revision != revision {
+            return Err("this card changed; refresh before choosing Later".into());
+        }
+        let authority = identity(card).ok_or("this card has no identity")?;
+        let until = match request.choice {
+            Some(LaterChoice::Hour) => Some(now + Duration::hours(1)),
+            Some(LaterChoice::Tomorrow) => {
+                let date = now.date().next_day().ok_or("invalid date")?;
+                let until = request
+                    .tomorrow
+                    .unwrap_or_else(|| date.with_time(time::macros::time!(9:00)).assume_utc());
+                if until <= now || until > now + Duration::hours(35) {
+                    return Err("tomorrow must be within the next 35 hours".into());
+                }
+                Some(until)
+            }
+            Some(LaterChoice::UntilChange) | None => None,
+        };
+        let until = until.into_iter().chain(deadline(card)).min();
+        if request.choice.is_some() && until.is_some_and(|end| end <= now) {
+            return Err("the decision deadline has already arrived".into());
+        }
+        let store = self.clone();
+        let actor = actor.to_owned();
+        let authority = authority.to_owned();
+        tokio::spawn(async move {
+            let mut operators = store.operators.lock().await;
+            let mut updated = operators.clone();
+            let marks = updated.entry(actor).or_default();
+            marks.retain(|_, mark| mark.until.is_none_or(|end| end > now));
+            if request.choice.is_some() {
+                marks.insert(authority, Mark { revision, until });
+            } else {
+                marks.remove(&authority);
+            }
+            if let Some(path) = store.path {
+                let data = serde_json::to_string(&updated).map_err(|error| error.to_string())?;
+                tokio::task::spawn_blocking(move || crate::automation::atomic_write(&path, &data))
+                    .await
+                    .map_err(|error| error.to_string())??;
+            }
+            *operators = updated;
+            Ok(())
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+}
+
+pub(super) fn cards<'a>(board: &'a Value, lane: &str) -> impl Iterator<Item = &'a Value> {
+    board["lanes"][lane]["groups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|group| group["items"].as_array().into_iter().flatten())
+}
+
+fn visible(card: &Value, decide_only: bool) -> bool {
+    !decide_only || card["type"] == "decision" || card["scoped_waiting"].is_object()
+}
+
+fn project_for_scope(mut card: Value, decide_only: bool) -> Value {
+    let authority = identity(&card).map(public_id);
+    let waiting = card
+        .as_object_mut()
+        .and_then(|card| card.remove("scoped_waiting"));
+    card["authority"] = json!(authority);
+    if !decide_only {
+        return card;
+    }
+    if let Some(waiting) = waiting {
+        return json!({
+            "type": "decision", "id": authority, "authority": authority,
+            "later_revision": card["later_revision"], "deferred_until": card["deferred_until"],
+            "host": card["focus"]["host"], "local": card["focus"]["local"],
+            "entry": waiting, "actionable": false, "needs_account": card["needs_account"],
+        });
+    }
+    if let Some(fields) = card.as_object_mut() {
+        fields.remove("repo");
+        fields.remove("asker");
+    }
+    card
+}
+
+fn identity(card: &Value) -> Option<&str> {
+    str_of(card, "authority").or_else(|| str_of(card, "id"))
+}
+
+fn public_id(id: &str) -> String {
+    format!("{:x}", Sha256::digest(id))
+}
+
+fn deadline(card: &Value) -> Option<OffsetDateTime> {
+    parse_time(
+        card.pointer("/entry/decision/deadline")
+            .and_then(Value::as_str),
+    )
+}
+
+fn revision(card: &Value) -> String {
+    let entry = &card["entry"];
+    let material = match entry["kind"].as_str() {
+        Some("human_request") => json!([
+            entry["generation"],
+            entry["body"],
+            entry["decision"],
+            entry["unanswerable"].is_object(),
+            entry["attention"],
+        ]),
+        Some("review") => json!([
+            entry["generation"],
+            entry["status"],
+            entry["decision"],
+            entry["summary"]
+        ]),
+        _ => json!([
+            card["focus"]["state"],
+            card["focus"]["state_entered_at"],
+            card["last_turn"],
+            card["headline"],
+            card["provider_approvals"],
+            card["stages"],
+        ]),
+    };
+    format!("{:x}", Sha256::digest(material.to_string()))
+}
+
+fn older(card: &Value, now: OffsetDateTime) -> bool {
+    if card["entry"]["kind"] != "human_request" || deadline(card).is_some() {
+        return false;
+    }
+    let update = card["entry"]["updates"]
+        .as_array()
+        .and_then(|updates| updates.last());
+    parse_time(
+        update
+            .and_then(|u| str_of(u, "at"))
+            .or_else(|| str_of(card, "since")),
+    )
+    .is_some_and(|at| now - at >= Duration::hours(72))
+}
+
+fn active_mark<'a>(
+    marks: Option<&'a Marks>,
+    card: &Value,
+    now: OffsetDateTime,
+) -> Option<&'a Mark> {
+    let mark = marks?.get(identity(card)?)?;
+    (mark
+        .until
+        .into_iter()
+        .chain(deadline(card))
+        .all(|at| at > now)
+        && mark.revision == revision(card))
+    .then_some(mark)
+}
+
+fn lane(items: Vec<Value>, count: usize) -> Value {
+    json!({"count": count, "groups": grouped(items.into_iter().map(|item| (
+        str_of(&item, "repo").map(str::to_owned),
+        item["system"].as_bool().unwrap_or(false),
+        item,
+    )).collect())})
+}
+
+fn apply(board: &mut Value, marks: Option<&Marks>, decide_only: bool, now: OffsetDateTime) {
+    let mut deferred = Vec::new();
+    let mut turn = Vec::new();
+    let mut fyi = Vec::new();
+    let mut account = Vec::new();
+    let mut your_turn = 0;
+    let mut actionable = 0;
+    let mut older_count = 0;
+    let mut overdue_count = 0;
+    let mut cant_answer = 0;
+    for card in cards(board, "needs_you").chain(cards(board, "fyi")) {
+        if !visible(card, decide_only) {
+            continue;
+        }
+        let mut card = card.clone();
+        card["later_revision"] = json!(revision(&card));
+        if let Some(mark) = active_mark(marks, &card, now) {
+            card["deferred_until"] = json!(format_time(
+                mark.until.into_iter().chain(deadline(&card)).min()
+            ));
+            deferred.push(project_for_scope(card, decide_only));
+        } else if card["needs_account"] == true {
+            account.push(project_for_scope(card, decide_only));
+        } else if card["attention"] == "fyi" {
+            fyi.push(project_for_scope(card, decide_only));
+        } else {
+            if card.pointer("/entry/unanswerable").is_none() {
+                your_turn += 1;
+                actionable += usize::from(card["actionable"] == true);
+                if older(&card, now) {
+                    card["older"] = json!(true);
+                    older_count += 1;
+                }
+                if deadline(&card).is_some_and(|at| at <= now) {
+                    card["overdue"] = json!(true);
+                    overdue_count += 1;
+                }
+            } else {
+                cant_answer += 1;
+            }
+            turn.push(project_for_scope(card, decide_only));
+        }
+    }
+    board["counts"]["your_turn"] = json!(your_turn);
+    board["counts"]["actionable"] = json!(actionable);
+    board["counts"]["fyi"] = json!(fyi.len());
+    board["counts"]["older"] = json!(older_count);
+    board["counts"]["overdue"] = json!(overdue_count);
+    board["counts"]["deferred"] = json!(deferred.len());
+    board["counts"]["needs_account"] = json!(account.len());
+    let deferred_unanswerable = deferred
+        .iter()
+        .filter(|card| card.pointer("/entry/unanswerable").is_some())
+        .count();
+    let unanswerable = board["counts"]["cant_answer"]
+        .as_u64()
+        .and_then(|count| usize::try_from(count).ok())
+        .unwrap_or(0);
+    board["counts"]["cant_answer"] =
+        json!(cant_answer.max(unanswerable.saturating_sub(deferred_unanswerable)));
+    board["lanes"]["needs_you"] = lane(turn, your_turn);
+    let fyi_count = fyi.len();
+    let deferred_count = deferred.len();
+    let account_count = account.len();
+    board["lanes"]["fyi"] = lane(fyi, fyi_count);
+    board["lanes"]["deferred"] = lane(deferred, deferred_count);
+    board["lanes"]["needs_account"] = lane(account, account_count);
+}
+
+/// Wire projection for local Home clients, the fleet status table,
+/// and the operator's expanded terminal status.
+pub fn turn_summary(board: &Value, details: bool) -> Value {
+    let local = board["hosts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|host| host["local"] == true)
+        .and_then(|host| str_of(host, "alias"));
+    let cards = ["needs_you", "fyi", "deferred", "needs_account"]
+        .into_iter()
+        .flat_map(|lane| {
+            cards(board, lane).filter_map(move |card| {
+                let id = str_of(card, "id")?;
+                let entry = &card["entry"];
+                let mut summary = json!({
+                    "lane": lane, "revision": card["later_revision"],
+                    "older": card["older"],
+                    "overdue": card["overdue"],
+                    "request_id": entry["request_id"],
+                    "review_id": entry["id"],
+                    "session_id": card["focus"]["session_id"],
+                    "host": str_of(card, "host").or_else(|| str_of(&card["focus"], "host"))
+                        .or_else(|| card.pointer("/host_aliases/0").and_then(Value::as_str)).or(local),
+                    "local": card["local"].as_bool().or_else(|| card["focus"]["local"].as_bool()),
+                    "review": entry["kind"] == "review",
+                    "counted": lane == "needs_you" && entry.get("unanswerable").is_none(),
+                });
+                if details {
+                    summary["title"] = json!(entry.pointer("/decision/needed").and_then(Value::as_str)
+                        .or_else(|| str_of(entry, "body"))
+                        .or_else(|| str_of(entry, "summary"))
+                        .or_else(|| str_of(card, "headline"))
+                        .or_else(|| str_of(card, "title"))
+                        .and_then(super::first_line));
+                    summary["deferred_until"] = card["deferred_until"].clone();
+                }
+                Some((id.to_owned(), summary))
+            })
+        })
+        .collect::<serde_json::Map<_, _>>();
+    let partial_hosts: Vec<_> = board["decision_hosts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|host| {
+            host["truncated"] == true
+                || host["covers"]
+                    .as_array()
+                    .is_none_or(|covers| covers.len() < 3)
+                || host["unavailable"]
+                    .as_array()
+                    .is_some_and(|reasons| !reasons.is_empty())
+        })
+        .filter_map(|host| str_of(host, "alias"))
+        .collect();
+    json!({ "counts": board["counts"], "cards": cards, "partial_hosts": partial_hosts })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::home_board::{build, host_from_snapshot, BoardInput};
+
+    const FIXTURE: &str = include_str!("../../../../apps/shared/Fixtures/home-turn-c3.json");
+
+    fn fixture() -> (Value, OffsetDateTime) {
+        let fixture: Value = serde_json::from_str(FIXTURE).unwrap();
+        let now = parse_time(str_of(&fixture, "now")).unwrap();
+        let board = build(&BoardInput {
+            hosts: fixture["hosts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(host_from_snapshot)
+                .collect(),
+            decisions: fixture["decisions"].as_array().unwrap().clone(),
+            now: Some(now),
+            ..BoardInput::default()
+        });
+        (board, now)
+    }
+
+    fn card<'a>(board: &'a Value, lane: &str, id: &str) -> &'a Value {
+        cards(board, lane)
+            .find(|card| card["entry"]["request_id"] == id)
+            .unwrap()
+    }
+
+    #[test]
+    fn duplicate_relay_offline_host_and_older_folds_keep_one_count() {
+        let (mut board, now) = fixture();
+        apply(&mut board, None, false, now);
+        assert_eq!(board["counts"]["your_turn"], 4);
+        assert_eq!(board["counts"]["coverage"], "partial");
+        assert_eq!(board["counts"]["older"], 1);
+        assert_eq!(board["counts"]["needs_account"], 1);
+        assert_eq!(card(&board, "needs_you", "old")["older"], true);
+        assert!(card(&board, "needs_you", "deadline")["older"].is_null());
+        assert!(card(&board, "needs_you", "edited")["older"].is_null());
+        let duplicate = card(&board, "needs_you", "duplicate");
+        assert_eq!(duplicate["host"], "relay-one");
+        assert_eq!(duplicate["entry"]["generation"], 1);
+    }
+
+    #[test]
+    fn a_deferred_deadline_returns_when_due_or_when_the_ask_changes() {
+        let (board, now) = fixture();
+        let ask = card(&board, "needs_you", "deadline");
+        let authority = identity(ask).unwrap();
+        let mut marks = Marks::from([(
+            authority.to_owned(),
+            Mark {
+                revision: revision(ask),
+                until: Some(now + Duration::hours(1)),
+            },
+        )]);
+        let mut deferred = board.clone();
+        apply(&mut deferred, Some(&marks), false, now);
+        assert_eq!(deferred["counts"]["your_turn"], 3);
+        assert_eq!(
+            card(&deferred, "deferred", "deadline")["deferred_until"],
+            "2026-11-30T08:30:00Z"
+        );
+
+        let mut due = board.clone();
+        apply(&mut due, Some(&marks), false, now + Duration::minutes(30));
+        assert_eq!(due["counts"]["your_turn"], 4);
+        assert_eq!(due["counts"]["deferred"], 0);
+        assert_eq!(due["counts"]["overdue"], 1);
+        assert_eq!(card(&due, "needs_you", "deadline")["overdue"], true);
+
+        marks.get_mut(authority).unwrap().until = None;
+        let mut unchanged = ask.clone();
+        unchanged["heartbeat"] = json!("2026-11-30T08:01:00Z");
+        assert!(active_mark(Some(&marks), &unchanged, now).is_some());
+        unchanged["entry"]["generation"] = json!(1);
+        assert!(active_mark(Some(&marks), &unchanged, now).is_none());
+    }
+
+    #[tokio::test]
+    async fn deferral_persists_and_is_shared_with_the_same_operator_in_decide_scope() {
+        let (board, _) = fixture();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("later.json");
+        let store = Store::open(Some(path.clone())).unwrap();
+        let ask = card(&board, "needs_you", "duplicate");
+        let request = |revision, choice| LaterRequest {
+            id: public_id(identity(ask).unwrap()),
+            revision,
+            choice,
+            tomorrow: None,
+        };
+        assert!(store
+            .record(
+                &board,
+                "alice",
+                request("old revision".to_owned(), Some(LaterChoice::Hour)),
+                true
+            )
+            .await
+            .is_err());
+        store
+            .record(
+                &board,
+                "alice",
+                request(revision(ask), Some(LaterChoice::UntilChange)),
+                true,
+            )
+            .await
+            .unwrap();
+        let reopened = Store::open(Some(path)).unwrap();
+        let operate = reopened.apply(board.clone(), "alice", false).await;
+        let decide = reopened.apply(board.clone(), "alice", true).await;
+        let other = reopened.apply(board.clone(), "bob", false).await;
+        assert_eq!(operate["counts"]["your_turn"], 3);
+        assert_eq!(decide["counts"]["your_turn"], 3);
+        assert_eq!(other["counts"]["your_turn"], 4);
+        assert_eq!(
+            card(&decide, "deferred", "duplicate")["entry"]["body"],
+            "Publish the benchmark?"
+        );
+
+        reopened
+            .record(&board, "alice", request(revision(ask), None), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened.apply(board, "alice", false).await["counts"]["deferred"],
+            0
+        );
+    }
+
+    #[test]
+    fn decide_scope_gets_the_waiting_card_without_its_work_or_pane_inventory() {
+        let mut board = json!({ "counts": {}, "lanes": {"needs_you": {"groups": [{"items": [
+            {"type": "unit", "id": "work:private", "authority": "work:private",
+             "focus": {"host": "build", "local": false}, "agents": [{"pane": "%8"}],
+             "scoped_waiting": {"kind": "agent_waiting", "session_id": "visible", "message": "Ready?"}},
+            {"type": "unit", "id": "work:other", "authority": "work:other"},
+            {"type": "unit", "id": "work:cap", "authority": "work:cap", "needs_account": true},
+        ]}]}}});
+        apply(&mut board, None, true, OffsetDateTime::now_utc());
+        assert_eq!(board["counts"]["your_turn"], 1);
+        let card = cards(&board, "needs_you").next().unwrap();
+        assert!(card.get("agents").is_none());
+        assert_eq!(card["entry"]["session_id"], "visible");
+    }
+}

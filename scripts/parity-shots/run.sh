@@ -137,6 +137,22 @@ until curl -fsS -o /dev/null -H "Authorization: Bearer $TOKEN" "http://127.0.0.1
   waited=$((waited + 1)); [ "$waited" -lt 100 ] || { log "the dashboard never came up"; exit 1; }
   sleep 0.3
 done
+# Leave one additional result in Later for all three captures. The two
+# active review cards above remain available for the decision screenshots.
+later_summary="Review the cold-start benchmark after the release"
+tend review request --session s-cold-benchmark --as agent --label data --summary "$later_summary" >/dev/null || exit 1
+later_body=
+for _ in $(seq 1 20); do
+  later_body=$(curl -fsS -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:$PORT/api/home" \
+    | jq -c --arg summary "$later_summary" \
+      '.lanes.needs_you.groups[].items[] | select(.entry.summary == $summary) | {id: .authority, revision: .later_revision, choice: "until_change"}')
+  [ -n "$later_body" ] && break
+  sleep 0.3
+done
+[ -n "$later_body" ] || { log "no Later fixture card"; exit 1; }
+curl -fsS -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  --data "$later_body" "http://127.0.0.1:$PORT/api/decisions/later" || exit 1
+
 snapshot() { # <name>: what the fixture's board holds, for comparing counts
   curl -fsS -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:$PORT/api/home" > "$OUT/fixture-$1.json" 2>/dev/null \
     || log "no /api/home snapshot ($1)"
@@ -169,6 +185,7 @@ rm -rf "$MAC_RAW"; mkdir -p "$MAC_RAW"
   cd "$REPO/apps/tend-macos" || exit 1
   for lang in en ko; do
     region=US; [ "$lang" = ko ] && region=KR
+    TEST_RUNNER_TEND_PARITY_CI=1 \
     TEST_RUNNER_TEND_CAPTURE_SOCKET="$SOCKET" \
     TEST_RUNNER_TEND_RENDER_DIR="$MAC_RAW" \
     TEST_RUNNER_TEND_RENDER_TEXT=1 \
@@ -209,6 +226,7 @@ fi
 mac_count=$(find "$OUT" -name 'mac-*.png' | wc -l | tr -d ' ')
 log "mac: $mac_count screens"
 [ "$mac_count" -gt 0 ] || fail "no Mac screens"
+compgen -G "$OUT/mac-home-deferred-*.png" >/dev/null || fail "no Mac Later screen"
 
 # --- 2. The web dashboard ---------------------------------------------------
 log "web"
@@ -216,6 +234,7 @@ TEND_PARITY_URL="http://127.0.0.1:$PORT" TEND_PARITY_TOKEN="$TOKEN" TEND_PARITY_
   node "$HERE/web.mjs" > "$LOGS/web.log" 2>&1 || fail "web.mjs exited non-zero"
 tail -5 "$LOGS/web.log" >&2
 log "web: $(find "$OUT" -name 'web-*.png' | wc -l | tr -d ' ') screens"
+compgen -G "$OUT/web-home-deferred-*.png" >/dev/null || fail "no web Later screen"
 
 # --- 3. iPhone and iPad -----------------------------------------------------
 log "ios"
@@ -306,6 +325,7 @@ if [ -d "$DERIVED/Build/Products" ]; then
   ios_run ipad "iPad Pro 13"
 fi
 
+compgen -G "$OUT/ios-home-deferred-*.png" >/dev/null || fail "no iOS Later screen"
 snapshot after
 
 # --- What came back ---------------------------------------------------------

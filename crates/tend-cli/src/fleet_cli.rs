@@ -412,10 +412,35 @@ pub(crate) async fn run_fleet(
                 .fleet_snapshot(selector.as_deref())
                 .await
                 .context("reading fleet state from tendd")?;
+            let board = client.home_turn().await.ok();
             match table.output() {
-                HostOutputArg::Json => println!("{}", serde_json::to_string_pretty(&snapshot)?),
+                HostOutputArg::Json => {
+                    let mut json = serde_json::to_value(&snapshot)?;
+                    if let Some(board) = &board {
+                        json["your_turn"] = board["counts"]["your_turn"].clone();
+                        json["your_turn_coverage"] = board["counts"]["coverage"].clone();
+                    }
+                    println!("{}", serde_json::to_string_pretty(&json)?);
+                }
                 output => {
-                    let attention = decide_counts(client, &snapshot.hosts).await;
+                    let attention = if let Some(board) = &board {
+                        let counts = &board["counts"];
+                        let count = counts["your_turn"].as_u64().unwrap_or_default();
+                        let suffix = if counts["coverage"] == "partial" {
+                            "+"
+                        } else {
+                            ""
+                        };
+                        println!("Your turn ({count}{suffix})");
+                        if let Some(count) =
+                            counts["needs_account"].as_u64().filter(|&count| count > 0)
+                        {
+                            println!("Needs account ({count})");
+                        }
+                        Some(attention_from_board(board, &snapshot.hosts))
+                    } else {
+                        Some(decide_counts(client, &snapshot.hosts).await)
+                    };
                     println!(
                         "{}",
                         render_hosts_with(
@@ -424,7 +449,7 @@ pub(crate) async fn run_fleet(
                             &table.label_columns,
                             table.show_labels,
                             crate::terminal_width(),
-                            Some(&attention),
+                            attention.as_ref(),
                         )
                     );
                 }
@@ -1349,6 +1374,40 @@ async fn decide_counts(
     futures_util::future::join_all(reads)
         .await
         .into_iter()
+        .collect()
+}
+
+fn attention_from_board(
+    board: &serde_json::Value,
+    hosts: &[FleetHostSnapshot],
+) -> std::collections::BTreeMap<String, String> {
+    let mut counts = std::collections::HashMap::new();
+    for card in board["cards"]
+        .as_object()
+        .into_iter()
+        .flat_map(serde_json::Map::values)
+    {
+        if let Some(host) = card["host"].as_str().filter(|_| card["counted"] == true) {
+            *counts.entry(host).or_insert(0usize) += 1;
+        }
+    }
+    let partial: std::collections::HashSet<_> = board["partial_hosts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    hosts
+        .iter()
+        .map(|host| {
+            let count = counts.get(host.alias.as_str()).copied().unwrap_or(0);
+            let suffix = if partial.contains(host.alias.as_str()) {
+                "+"
+            } else {
+                ""
+            };
+            (host.alias.clone(), format!("{count}{suffix}"))
+        })
         .collect()
 }
 

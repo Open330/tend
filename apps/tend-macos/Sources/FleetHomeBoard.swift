@@ -85,7 +85,10 @@ final class FleetHomeBoard: ObservableObject, TendWindowVisibilityTracking {
         decisionPoller = FleetDecisionPoller { [weak self, weak model] read in
             guard let model else { return }
             switch read {
-            case .local: await feed.load(model.client, works: self?.latestWorks ?? [])
+            case .local:
+                async let turn: Void = feed.loadTurn(model.client)
+                await feed.load(model.client, works: self?.latestWorks ?? [])
+                await turn
             case .remote: await feed.loadRemote(model.client, hosts: model.fleetHosts)
             }
         }

@@ -22,6 +22,8 @@ pub struct Server {
     pub(super) fleet: Option<FleetRuntime>,
     pub(super) pipeline_runs: Arc<PipelineRunStore>,
     pub(super) reviews: crate::review::ReviewStore,
+    #[cfg(feature = "dashboard")]
+    pub(super) home_state: Option<crate::dashboard::AppState>,
     /// Durable Work records (the backlog), shared with the dashboard.
     pub(super) work_store: crate::dashboard::work_store::SharedWorkStore,
     pub(super) work_up: Arc<WorkUpManager>,
@@ -59,6 +61,8 @@ impl Server {
             fleet: self.fleet.clone(),
             pipeline_runs: self.pipeline_runs.clone(),
             reviews: self.reviews.clone(),
+            #[cfg(feature = "dashboard")]
+            home_state: self.home_state.clone(),
             work_store: self.work_store.clone(),
             work_up: self.work_up.clone(),
             work_queue: self.work_queue.clone(),
@@ -95,6 +99,8 @@ impl Server {
             fleet: None,
             pipeline_runs: PipelineRunStore::in_memory(),
             reviews: crate::review::ReviewStore::in_memory(),
+            #[cfg(feature = "dashboard")]
+            home_state: None,
             work_store: std::sync::Arc::new(tokio::sync::Mutex::new(
                 crate::dashboard::work_store::WorkStore::memory(),
             )),
@@ -108,6 +114,13 @@ impl Server {
             handler_limit: MAX_INFLIGHT_HANDLERS,
             endpoint_check: ENDPOINT_CHECK_INTERVAL,
         }
+    }
+
+    #[cfg(feature = "dashboard")]
+    #[must_use]
+    pub fn with_home_state(mut self, state: crate::dashboard::AppState) -> Self {
+        self.home_state = Some(state);
+        self
     }
 
     /// Set the pane backend the server forwards `BackendPaneSnapshot`

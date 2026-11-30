@@ -122,7 +122,7 @@ else
     printf 'server_hosts=%s\n' "$(tmux show-environment -g TEND_HOSTS)"
     printf 'socket=%s\n' "$TEND_SOCKET"
     printf 'sessions=%s\n' "$(tmux list-sessions -F '#{session_name}' 2>/dev/null | tr '\n' ',')"
-    printf 'agents=%s\n' "$(tend status 2>&1 | head -1)"
+    printf 'agents=%s\n' "$(tend status --flat 2>&1 | head -1)"
   )
 
   case "$isolation" in

@@ -329,6 +329,12 @@ impl AppState {
     }
 
     #[must_use]
+    pub fn with_home_sources(mut self, sources: crate::home_board::HomeSources) -> Self {
+        self.home_sources = sources;
+        self
+    }
+
+    #[must_use]
     pub fn with_reviews(mut self, reviews: crate::review::ReviewStore) -> Self {
         self.reviews = reviews;
         self
@@ -523,6 +529,8 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/decisions/keep", post(super::decisions::keep_handler))
         .route("/api/decisions/seen", post(super::decisions::seen_handler))
+        .route("/api/decisions/later", post(super::home::later_handler))
+        .route("/api/decisions/turn", get(super::home::turn_handler))
         .route(
             "/api/decisions/close-unanswerable",
             post(super::decisions::close_unanswerable_handler),
@@ -5888,6 +5896,7 @@ mod tests {
             public_url: MATRIX_PUBLIC.into(),
             issuer_url: "https://issuer.example.com".into(),
             client_id: "tend".into(),
+            owner_subject: None,
             client_secret_env: None,
             required_group: Some("operator".into()),
             groups_claim: None,
@@ -5925,6 +5934,15 @@ mod tests {
     /// Pair a device through the real routes; `scope` is asked and granted
     /// (absent: neither is sent, which grants `decide`).
     async fn matrix_device(app: &Router, scope: Option<&str>) -> String {
+        let operator = [(header::AUTHORIZATION, format!("Bearer {MATRIX_TOKEN}"))];
+        matrix_device_approved_by(app, scope, &operator).await
+    }
+
+    async fn matrix_device_approved_by(
+        app: &Router,
+        scope: Option<&str>,
+        operator: &[(header::HeaderName, String)],
+    ) -> String {
         let mut ask = json!({"name": "route-matrix", "platform": "ios"});
         if let Some(scope) = scope {
             ask["scope"] = json!(scope);
@@ -5936,12 +5954,11 @@ mod tests {
         if let Some(scope) = scope {
             approval["scope"] = json!(scope);
         }
-        let operator = [(header::AUTHORIZATION, format!("Bearer {MATRIX_TOKEN}"))];
         let approved = matrix_call(
             app,
             "POST",
             "/api/devices/approve",
-            &operator,
+            operator,
             Some(approval),
         )
         .await;
@@ -6038,6 +6055,80 @@ mod tests {
             state,
             credentials,
         }
+    }
+
+    #[tokio::test]
+    async fn the_oidc_owner_and_their_paired_device_share_local_later() {
+        let mut cfg = DashboardConfig::loopback_default();
+        cfg.token = Some(MATRIX_TOKEN.into());
+        let mut login = matrix_login();
+        login.owner_subject = Some("route-matrix".into());
+        cfg.login = Some(login.clone());
+        let reviews = crate::review::ReviewStore::in_memory();
+        reviews
+            .create(crate::review::NewReview {
+                target: crate::review::ReviewTarget::Session {
+                    provider: None,
+                    session_id: "fixture".into(),
+                },
+                summary: "Review this result".into(),
+                anchor: None,
+                idempotency_key: None,
+                requested_by: crate::review::ReviewActor {
+                    kind: crate::review::ActorKind::Agent,
+                    label: None,
+                },
+                decision: None,
+            })
+            .await
+            .unwrap();
+        let state = state_from(cfg).with_reviews(reviews);
+        let app = router(state.clone());
+        let session = [
+            (
+                header::COOKIE,
+                state
+                    .operator
+                    .test_session_cookie(super::super::operator::Via::Group),
+            ),
+            (header::ORIGIN, MATRIX_PUBLIC.to_owned()),
+            (
+                header::HeaderName::from_static("x-tend-operator"),
+                "1".into(),
+            ),
+        ];
+        let token = matrix_device_approved_by(&app, None, &session).await;
+        let phone = [(header::AUTHORIZATION, format!("Bearer {token}"))];
+        let result = matrix_call(&app, "GET", "/api/decisions/turn", &phone, None).await;
+        assert_eq!(result.status(), StatusCode::OK);
+        let board = body_json(result).await;
+        assert_eq!(board["counts"]["your_turn"], 1);
+        let card = &board["lanes"]["needs_you"]["groups"][0]["items"][0];
+        let request = serde_json::from_value(json!({
+            "id": card["authority"], "revision": card["later_revision"], "choice": "until_change",
+        }))
+        .unwrap();
+        // The local Mac and CLI dispatch the write as this actor.
+        super::super::home::set_later(&state, "owner", request, false)
+            .await
+            .unwrap();
+        for (path, headers) in [
+            ("/api/home", session.as_slice()),
+            ("/api/decisions/turn", phone.as_slice()),
+        ] {
+            let result = matrix_call(&app, "GET", path, headers, None).await;
+            assert_eq!(result.status(), StatusCode::OK);
+            let board = body_json(result).await;
+            assert_eq!(board["counts"]["your_turn"], 0);
+            assert_eq!(board["lanes"]["deferred"]["count"], 1);
+        }
+        let other = super::super::devices::ApprovedBy {
+            credential: "session".into(),
+            issuer: Some(login.issuer_url),
+            subject: Some("different-operator".into()),
+            email: Some("someone@example.com".into()),
+        };
+        assert_ne!(super::super::home::linked_operator(&state, &other), "owner");
     }
 
     fn cache_control(response: &Response) -> Option<&str> {

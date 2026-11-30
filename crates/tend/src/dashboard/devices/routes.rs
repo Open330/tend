@@ -461,6 +461,8 @@ async fn whoami(
         if state.fleet.is_some() {
             features.extend(["capture", "work"]);
         }
+    } else {
+        features.push("home_turn");
     }
     Json(json!({
         "device": { "id": device.id, "name": device.name },

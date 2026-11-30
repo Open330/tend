@@ -121,6 +121,16 @@
         }
       }
     },
+    "Later" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "나중에"
+          }
+        }
+      }
+    },
     "Left %@: %@": {
       "localizations": {
         "ko": {
@@ -131,12 +141,42 @@
         }
       }
     },
+    "Needs account (%lld)" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "계정 확인 필요 (%lld)"
+          }
+        }
+      }
+    },
     "Nothing to clean up.": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
             "value": "정리할 것이 없습니다."
+          }
+        }
+      }
+    },
+    "Older (%lld)" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "오래된 항목 (%lld)"
+          }
+        }
+      }
+    },
+    "One hour" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "한 시간"
           }
         }
       }
@@ -157,6 +197,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "풀 리퀘스트를 열었습니다."
+          }
+        }
+      }
+    },
+    "Overdue" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "기한 경과"
+          }
+        }
+      }
+    },
+    "Overdue/Deferred (%lld)" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "기한 경과/미룬 항목 (%lld)"
           }
         }
       }
@@ -187,6 +247,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "worktree %1$@을(를) 지웁니다. 브랜치 %2$@와 커밋은 남습니다."
+          }
+        }
+      }
+    },
+    "Return now" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "지금 다시 표시"
           }
         }
       }
@@ -3261,6 +3331,16 @@
         }
       }
     },
+    "Tomorrow" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "내일"
+          }
+        }
+      }
+    },
     "Turn on": {
       "localizations": {
         "ko": {
@@ -3317,6 +3397,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "이 기기의 페어링을 해제할까요?"
+          }
+        }
+      }
+    },
+    "Until it changes" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "변경될 때까지"
           }
         }
       }

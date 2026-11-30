@@ -815,7 +815,7 @@ test("questions nobody can answer fold out of Your turn; Keep and Close all send
   await home.refresh();
   let section = yourTurn();
   assert.match(section.text, /Your turn 1\+ Decide or review/, "the count leaves them out, and says the cut queue may hold more");
-  assert.equal(document.getElementById("rail-badge").textContent, "1");
+  assert.equal(document.getElementById("rail-badge").textContent, "1+");
   assert.match(section.text, /Can't be answered \(3\)/, "the exact count, not just the listed two");
   assert.doesNotMatch(section.text, /Deploy rq_a/, "collapsed by default");
   find(section, (n) => n.tag === "button" && n.text.includes("Can't be answered")).click();

@@ -28,6 +28,7 @@ fn pane(id: &str, path: &str) -> Value {
 fn host(alias: &str, local: bool, agents: Vec<Value>, panes: Vec<Value>) -> BoardHost {
     BoardHost {
         alias: alias.into(),
+        node_id: None,
         local,
         state: "online".into(),
         error: None,

@@ -189,6 +189,12 @@ async function run(viewport, scheme, lang) {
     // Home and each lane (the phone shows one lane at a time).
     await save(page, `web-home-${suffix}`);
     await saveElement(`web-home-full-${suffix}`, page.locator("#board"));
+    const deferred = yourTurn.getByRole("button", { name: /(?:Overdue\/Deferred|기한 경과\/미룬 항목) \(1\)/ });
+    await deferred.waitFor({ state: "visible", timeout: 12000 });
+    await press(deferred);
+    await yourTurn.getByText("Review the cold-start benchmark after the release").first().waitFor();
+    await saveElement(`web-home-deferred-${suffix}`, yourTurn);
+    await press(yourTurn.getByRole("button", { name: /(?:Hide deferred|미룬 항목 숨기기)/ }));
     if (phone) {
       for (const [lane, slug] of [["backlog", "backlog"], ["needsYou", "yourturn"], ["running", "inprogress"], ["finished", "finished"]]) {
         await attempt(`web-lane-${slug}-${suffix}`, async () => {

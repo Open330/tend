@@ -1012,6 +1012,30 @@ struct TendFleetCommandResult: Decodable, Sendable {
     }
 }
 
+struct FleetTurnSummary: Decodable, Equatable, Sendable {
+    struct Counts: Decodable, Equatable, Sendable {
+        let yourTurn: Int
+        let coverage: String
+        let cantAnswer: Int
+
+        enum CodingKeys: String, CodingKey {
+            case coverage
+            case yourTurn = "your_turn"
+            case cantAnswer = "cant_answer"
+        }
+    }
+
+    struct Card: Decodable, Equatable, Sendable {
+        let lane: String
+        let revision: String
+        let older: Bool?
+        let overdue: Bool?
+    }
+
+    let counts: Counts
+    let cards: [String: Card]
+}
+
 /// One reply line. Internal, not private, so `TendIPCFixtureTests` can decode
 /// the daemon's golden replies with exactly this type.
 struct TendIPCResponse: Decodable, Sendable {
@@ -1049,6 +1073,7 @@ struct TendIPCResponse: Decodable, Sendable {
     let reviewHasMore: Bool?
     let reviewItem: TendReviewItem?
     let decisionQueue: TendLenient<TendPendingQueue>?
+    var homeTurn: TendLenient<FleetTurnSummary>? = nil
     let decisionHistory: TendLenient<TendDecisionHistory>?
     /// `review_evidence_diff`'s answer (`review_evidence_diff_v1`).
     var reviewEvidenceDiff: TendLenient<TendReviewEvidence>? = nil
@@ -1078,6 +1103,7 @@ struct TendIPCResponse: Decodable, Sendable {
         case reviewHasMore = "review_has_more"
         case reviewItem = "review_item"
         case decisionQueue = "decision_queue"
+        case homeTurn = "home_turn"
         case decisionHistory = "decision_history"
         case reviewEvidenceDiff = "review_evidence_diff"
         case workRecord = "work_record"
@@ -1607,6 +1633,27 @@ actor TendIPCClient {
             "session_id": approval.sessionID,
             "choice": choice.rawValue,
         ])
+    }
+
+    func homeTurn() async throws -> FleetTurnSummary? {
+        guard capabilities.contains("home_turn_v1") else { return nil }
+        return try await call([
+            "protocol": Self.protocolVersion, "kind": "home_turn",
+        ], using: stateTransport, timeout: 9).homeTurn?.value
+    }
+
+    func setLater(id: String, revision: String, choice: String?) async throws {
+        let calendar = Calendar.current
+        let tomorrow = calendar.date(byAdding: .day, value: 1, to: Date())
+            .flatMap { calendar.date(bySettingHour: 9, minute: 0, second: 0, of: $0) }
+            .map { ISO8601DateFormatter().string(from: $0) }
+        let request: [String: Any] = [
+            "id": id, "revision": revision, "choice": choice as Any? ?? NSNull(),
+            "tomorrow": tomorrow as Any? ?? NSNull(),
+        ]
+        _ = try await call([
+            "protocol": Self.protocolVersion, "kind": "home_later", "request": request,
+        ], using: stateTransport, timeout: 9)
     }
 
     /// Everything pending on the person on this Mac's daemon, in its order

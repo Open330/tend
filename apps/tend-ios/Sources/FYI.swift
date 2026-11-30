@@ -31,7 +31,10 @@ struct FYIGroup: View {
                 .accessibilityElement(children: .combine)
                 .accessibilityAddTraits(.isHeader)
                 .accessibilityIdentifier("fyiHeader")
-                ForEach(listed) { FYIRow(decision: $0) }
+                ForEach(listed) { decision in
+                    FYIRow(decision: decision)
+                    LaterMenu(card: decision.later)
+                }
                 if count > listed.count {
                     Text("\(count - listed.count) more not listed")
                         .font(TendType.meta)

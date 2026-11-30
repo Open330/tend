@@ -14,6 +14,29 @@ import SwiftUI
 /// review items from their Fleet queues, decided on the dashboard.
 @MainActor
 final class FleetDecisionFeed: ObservableObject {
+    @Published private(set) var turn: FleetTurnSummary?
+    @Published private(set) var laterProblem: String?
+
+    func loadTurn(_ client: TendIPCClient) async {
+        do {
+            let summary = try await client.homeTurn()
+            if turn != summary { turn = summary }
+        } catch {
+            if turn != nil { turn = nil }
+        }
+    }
+
+    func later(_ client: TendIPCClient, id: String, choice: String?) async {
+        guard let revision = turn?.cards[id]?.revision else { return }
+        do {
+            try await client.setLater(id: id, revision: revision, choice: choice)
+            laterProblem = nil
+        } catch {
+            laterProblem = error.localizedDescription
+        }
+        await loadTurn(client)
+    }
+
     @Published private(set) var queue: TendPendingQueue? { didSet { sourceRevision &+= 1 } }
     @Published private(set) var reviews: [TendReviewItem] = [] { didSet { sourceRevision &+= 1 } }
     /// Other Fleet hosts' queues, for their review items; read on the

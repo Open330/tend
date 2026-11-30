@@ -69,6 +69,9 @@ struct DisposeArgs {
 /// Structured decision context for a review item (`review_decision_v1`).
 #[derive(Debug, Default, clap::Args)]
 pub(crate) struct DecisionArgs {
+    /// Decision deadline as an RFC 3339 timestamp.
+    #[arg(long, value_name = "TIMESTAMP")]
+    pub deadline: Option<String>,
     /// The decision the person is asked to make.
     #[arg(long, value_name = "TEXT")]
     pub decision_needed: Option<String>,
@@ -109,7 +112,15 @@ impl DecisionArgs {
             .iter()
             .map(|spec| Evidence::parse(spec, repo.as_deref()).map_err(anyhow::Error::msg))
             .collect::<Result<Vec<_>>>()?;
+        let deadline = self
+            .deadline
+            .map(|at| {
+                time::OffsetDateTime::parse(&at, &time::format_description::well_known::Rfc3339)
+            })
+            .transpose()
+            .context("invalid decision deadline")?;
         let decision = Decision {
+            deadline,
             needed: self.decision_needed,
             options: self.options,
             recommendation: self.recommend,
@@ -140,6 +151,7 @@ impl ResultRecordArgs {
         let d = &self.decision;
         self.summary.is_none()
             && self.commits.is_empty()
+            && d.deadline.is_none()
             && d.decision_needed.is_none()
             && d.options.is_empty()
             && d.recommend.is_none()
@@ -251,6 +263,15 @@ pub(crate) async fn require_decision_capability(client: &Client) -> Result<()> {
         bail!("this tendd does not store decision fields ({REVIEW_DECISION_CAPABILITY}); restart it with the same tend build");
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum LaterWhen {
+    #[value(name = "1h")]
+    Hour,
+    Tomorrow,
+    Change,
+    Clear,
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -400,6 +421,13 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
+    /// Put a Your turn card aside, or bring it back.
+    Later {
+        /// Request ID, review ID, or the card ID shown in status --all.
+        id: String,
+        /// When the card should return.
+        when: LaterWhen,
+    },
     /// Record that the result was looked at and accepted.
     Accept(DisposeArgs),
     /// Record that the result was sent back for more work.
@@ -408,9 +436,11 @@ enum Action {
     Withdraw(DisposeArgs),
 }
 
+#[allow(clippy::too_many_lines)] // Direct dispatch for the review subcommands.
 pub(crate) async fn run(args: Args, client: &Client) -> Result<()> {
     require_capability(client).await?;
     match args.action {
+        Action::Later { id, when } => later(client, &id, when).await,
         Action::Request {
             summary,
             session,
@@ -901,6 +931,62 @@ async fn seen(client: &Client, host: Option<&str>, id: &str, json: bool) -> Resu
     Ok(())
 }
 
+async fn later(client: &Client, id: &str, when: LaterWhen) -> Result<()> {
+    let board = client
+        .home_turn()
+        .await
+        .context("reading Your turn from tendd")?;
+    let cards = board["cards"]
+        .as_object()
+        .context("tendd sent no Home cards")?;
+    let (id, card) = if let Some(found) = cards.get_key_value(id) {
+        found
+    } else {
+        let mut matches = cards
+            .iter()
+            .filter(|(_, card)| card["request_id"] == id || card["review_id"] == id);
+        let found = matches
+            .next()
+            .context("this card is no longer in the queue")?;
+        if matches.next().is_some() {
+            bail!("more than one host has that ID; use its full card ID from tend status --all");
+        }
+        found
+    };
+    let revision = card["revision"]
+        .as_str()
+        .context("tendd sent no card revision")?;
+    let choice = match when {
+        LaterWhen::Hour => Some("hour"),
+        LaterWhen::Tomorrow => Some("tomorrow"),
+        LaterWhen::Change => Some("until_change"),
+        LaterWhen::Clear => None,
+    };
+    let tomorrow = if matches!(when, LaterWhen::Tomorrow) {
+        let now =
+            time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+        let date = now.date().next_day().context("invalid date")?;
+        let at = date.with_time(time::macros::time!(9:00));
+        let offset = time::UtcOffset::local_offset_at(at.assume_offset(now.offset()))
+            .unwrap_or(now.offset());
+        Some(
+            at.assume_offset(offset)
+                .format(&time::format_description::well_known::Rfc3339)?,
+        )
+    } else {
+        None
+    };
+    client
+        .home_later(id, revision, choice, tomorrow.as_deref())
+        .await?;
+    if choice.is_some() {
+        println!("Put aside {id}");
+    } else {
+        println!("Returned {id}");
+    }
+    Ok(())
+}
+
 async fn keep(client: &Client, id: &str, json: bool) -> Result<()> {
     require_queue_capability(client).await?;
     let hello = client
@@ -1374,6 +1460,9 @@ fn render_verification(
 /// The decision block of `tend review show`: question, options,
 /// recommendation, evidence, in that order.
 pub(crate) fn render_decision(out: &mut String, decision: &Decision) {
+    if let Some(deadline) = decision.deadline {
+        let _ = writeln!(out, "  Deadline: {deadline}");
+    }
     if let Some(needed) = &decision.needed {
         let _ = writeln!(out, "\ndecision needed:\n  {}", indent(needed));
     }
@@ -1457,6 +1546,7 @@ mod tests {
     fn decision_flags_build_a_validated_decision() {
         assert!(DecisionArgs::default().build().unwrap().is_none());
         let decision = DecisionArgs {
+            deadline: None,
             decision_needed: Some("merge?".into()),
             options: vec!["merge".into(), "hold".into()],
             recommend: Some("merge".into()),

@@ -923,3 +923,7 @@ impl Devices {
         }
     }
 }
+
+pub(in crate::dashboard) fn turn_board(board: &serde_json::Value) -> serde_json::Value {
+    operate::device_board(board, None)
+}

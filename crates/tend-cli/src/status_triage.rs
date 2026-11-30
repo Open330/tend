@@ -91,6 +91,7 @@ pub(crate) struct Decisions {
     pub(crate) reviews: u64,
     pub(crate) fyi: usize,
     pub(crate) unavailable: Vec<String>,
+    pub(crate) board: Option<serde_json::Value>,
 }
 
 impl From<crate::attend::PendingDecisions> for Decisions {
@@ -107,6 +108,7 @@ impl From<crate::attend::PendingDecisions> for Decisions {
             reviews: pending.reviews,
             fyi: pending.fyi,
             unavailable: pending.unavailable,
+            board: None,
         }
     }
 }
@@ -170,7 +172,7 @@ fn plural(count: usize) -> &'static str {
 }
 
 /// The default `tend status` screen.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) fn render_triage(
     agents: &[Agent],
     panes: &[tend::tmux::PaneInfo],
@@ -210,17 +212,59 @@ pub(crate) fn render_triage(
         ]
     };
 
-    let reviews = usize::try_from(decisions.reviews).unwrap_or(usize::MAX);
-    let your_turn = triage.your_turn.len() + decisions.asks.len() + reviews;
+    let cards = decisions
+        .board
+        .as_ref()
+        .and_then(|board| board["cards"].as_object());
+    let active = |field: &str, id: &str| {
+        cards.is_none_or(|cards| {
+            cards.values().any(|card| {
+                card["local"] == true
+                    && card["lane"] == "needs_you"
+                    && card["older"] != true
+                    && card[field] == id
+            })
+        })
+    };
+    let counts = decisions.board.as_ref().map(|board| &board["counts"]);
+    let reviews = cards.map_or_else(
+        || usize::try_from(decisions.reviews).unwrap_or(usize::MAX),
+        |cards| {
+            cards
+                .values()
+                .filter(|card| {
+                    card["local"] == true && card["review"] == true && card["lane"] == "needs_you"
+                })
+                .count()
+        },
+    );
+    let your_turn = counts
+        .and_then(|counts| counts["your_turn"].as_u64())
+        .and_then(|count| usize::try_from(count).ok())
+        .unwrap_or(triage.your_turn.len() + decisions.asks.len() + reviews);
     // Something could not be read, so the count is a floor, not a total.
-    let partial = decisions.more || !decisions.unavailable.is_empty();
+    let partial = counts.map_or_else(
+        || decisions.more || !decisions.unavailable.is_empty(),
+        |counts| counts["coverage"] == "partial",
+    );
+    let asks: Vec<_> = decisions
+        .asks
+        .iter()
+        .filter(|entry| active("request_id", &entry.request_id))
+        .collect();
+    let waiting: Vec<_> = triage
+        .your_turn
+        .iter()
+        .filter(|agent| active("session_id", &agent.session_id))
+        .collect();
+    let here = asks.len() + waiting.len() + reviews;
+    let suffix = if partial { "+" } else { "" };
     let mut rows = 0;
-    if your_turn > 0 {
-        table.add_row(header(format!(
-            "Your turn ({your_turn}{})",
-            if partial { "+" } else { "" }
-        )));
-        for entry in &decisions.asks {
+    if here > 0 {
+        if counts.is_none() {
+            table.add_row(header(format!("Your turn ({your_turn}{suffix})")));
+        }
+        for entry in asks {
             table.add_row(vec![
                 Cell::new(truncate_cell(
                     &format!("{} · ask", crate::review_cmd::asker(entry)),
@@ -237,7 +281,7 @@ pub(crate) fn render_triage(
                 )),
             ]);
         }
-        for agent in &triage.your_turn {
+        for agent in waiting {
             table.add_row(agent_row(agent));
         }
         if reviews > 0 {
@@ -265,8 +309,16 @@ pub(crate) fn render_triage(
     }
 
     let mut out = String::new();
+    if counts.is_some() {
+        let _ = writeln!(
+            out,
+            "Your turn ({your_turn}{suffix} across fleet · {here} here)"
+        );
+    }
     if rows > 0 {
         let _ = writeln!(out, "{table}");
+    } else if counts.is_some() {
+        // The fleet heading already conveys whether more may be waiting.
     } else if partial {
         out.push_str(
             "Nothing listed needs you, but not every source could be read (below), so this may \
@@ -275,8 +327,52 @@ pub(crate) fn render_triage(
     } else {
         out.push_str("Nothing needs you and nothing is working.\n");
     }
+    if let Some(counts) = counts {
+        for (key, label) in [
+            ("older", "Older"),
+            ("overdue", "Overdue"),
+            ("deferred", "Later"),
+            ("needs_account", "Needs account"),
+        ] {
+            if let Some(count) = counts[key].as_u64().filter(|&count| count > 0) {
+                let _ = writeln!(out, "{label} ({count})");
+            }
+        }
+    }
     push_footer(&mut out, &triage, decisions, your_turn > 0);
     out.trim_end().to_string()
+}
+
+pub(crate) fn folded_cards(board: &serde_json::Value) -> String {
+    let mut out = String::new();
+    let Some(cards) = board["cards"].as_object() else {
+        return out;
+    };
+    for (title, lane, flag) in [
+        ("Older", "needs_you", Some("older")),
+        ("Overdue", "needs_you", Some("overdue")),
+        ("Later", "deferred", None),
+    ] {
+        let rows: Vec<_> = cards
+            .iter()
+            .filter(|(_, card)| card["lane"] == lane && flag.is_none_or(|name| card[name] == true))
+            .collect();
+        if rows.is_empty() {
+            continue;
+        }
+        let _ = writeln!(out, "{title} ({})", rows.len());
+        for (id, card) in rows {
+            let host = card["host"].as_str().unwrap_or("local");
+            let title = card["title"].as_str().unwrap_or("Waiting on you");
+            let title: String = title.chars().filter(|c| !c.is_control()).collect();
+            let until = card["deferred_until"]
+                .as_str()
+                .map(|at| format!(" · until {at}"))
+                .unwrap_or_default();
+            let _ = writeln!(out, "  {id} · {host} · {title}{until}");
+        }
+    }
+    out
 }
 
 /// The lines under the table: the idle fold, FYIs, how to answer, and any

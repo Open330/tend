@@ -71,6 +71,7 @@ pub const HOME_BOARD_CAPABILITY: &str = "home_board_v1";
 #[derive(Debug, Clone)]
 pub struct BoardHost {
     pub alias: String,
+    pub node_id: Option<String>,
     pub local: bool,
     pub state: String,
     pub error: Option<String>,
@@ -550,7 +551,16 @@ fn hosted_agents<'a>(
     now: OffsetDateTime,
 ) -> Vec<Hosted<'a>> {
     let mut out = Vec::new();
-    for host in &input.hosts {
+    let mut hosts: Vec<_> = input.hosts.iter().collect();
+    hosts.sort_by_key(|h| {
+        (
+            !h.local,
+            h.state != "online",
+            h.mode.as_deref() != Some("control"),
+        )
+    });
+    let mut seen = HashSet::new();
+    for host in hosts {
         // Panes by id, once per host, not one scan per agent.
         let mut by_id: HashMap<&str, Vec<&Value>> = HashMap::new();
         for pane in &host.panes {
@@ -565,6 +575,9 @@ fn hosted_agents<'a>(
             let Some(session) = str_of(agent, "agent_session_id") else {
                 continue;
             };
+            if !seen.insert((host.node_id.as_deref().unwrap_or(&host.alias), session)) {
+                continue;
+            }
             let pane = str_of(agent, "pane").and_then(|pane_id| {
                 let socket = str_of(agent, "tmux_socket");
                 let same: &[&Value] = by_id.get(pane_id).map_or(&[], Vec::as_slice);
@@ -1417,6 +1430,7 @@ const TEND_SERVICES: [&str; 4] = [
 #[allow(clippy::struct_excessive_bools)] // facts read from the queue, each its own
 struct Decision {
     id: String,
+    authority: String,
     host: String,
     local: bool,
     system: bool,
@@ -1432,9 +1446,10 @@ struct Decision {
     asker: Option<Value>,
 }
 
+#[allow(clippy::too_many_lines)] // Two queue entry types share the same relay reconciliation.
 fn decisions(input: &BoardInput, agents: &[Hosted]) -> Vec<Decision> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
+    let mut positions: HashMap<String, usize> = HashMap::new();
+    let mut out: Vec<Decision> = Vec::new();
     for section in &input.decisions {
         let host = str_of(section, "alias").unwrap_or("").to_owned();
         let local = section
@@ -1481,8 +1496,23 @@ fn decisions(input: &BoardInput, agents: &[Hosted]) -> Vec<Decision> {
                 // Waiting agents are units already.
                 _ => continue,
             };
-            if !seen.insert(id.clone()) {
-                continue;
+            let node = input
+                .hosts
+                .iter()
+                .find(|h| h.alias == host)
+                .and_then(|h| h.node_id.as_deref())
+                .unwrap_or(&host);
+            let kind = str_of(&item, "kind").unwrap_or_default();
+            let item_id = str_of(&item, if kind == "review" { "id" } else { "request_id" })
+                .unwrap_or_default();
+            let authority = format!("{kind}:{node}:{item_id}");
+            if let Some(position) = positions.get(&authority) {
+                let prior = &out[*position];
+                if (item["generation"].as_u64(), actionable)
+                    <= (prior.entry["generation"].as_u64(), prior.actionable)
+                {
+                    continue;
+                }
             }
             // The asker's checkout names the project (attachAskers).
             // The asker: who filed the question, or the session a result
@@ -1508,8 +1538,9 @@ fn decisions(input: &BoardInput, agents: &[Hosted]) -> Vec<Decision> {
             let fyi = str_of(&item, "kind") == Some("human_request")
                 && str_of(&item, "attention") == Some("fyi")
                 && item.get("unanswerable").is_none();
-            out.push(Decision {
+            let decision = Decision {
                 id,
+                authority: authority.clone(),
                 host: host.clone(),
                 local,
                 system,
@@ -1519,7 +1550,13 @@ fn decisions(input: &BoardInput, agents: &[Hosted]) -> Vec<Decision> {
                 actionable,
                 fyi,
                 asker,
-            });
+            };
+            if let Some(position) = positions.get(&authority) {
+                out[*position] = decision;
+            } else {
+                positions.insert(authority, out.len());
+                out.push(decision);
+            }
         }
     }
     // Agents' questions and results first, tend's own after.
@@ -1528,6 +1565,49 @@ fn decisions(input: &BoardInput, agents: &[Hosted]) -> Vec<Decision> {
 }
 
 // ---------------------------------------------------------------- board --
+
+fn waiting_entries(input: &BoardInput) -> HashMap<(&str, &str), &Value> {
+    input
+        .decisions
+        .iter()
+        .filter_map(|section| {
+            Some((
+                str_of(section, "alias")?,
+                section.pointer("/queue/items")?.as_array()?,
+            ))
+        })
+        .flat_map(|(host, items)| {
+            items.iter().filter_map(move |item| {
+                let session = str_of(item, "session_id")?;
+                (str_of(item, "kind") == Some("agent_waiting")).then_some(((host, session), item))
+            })
+        })
+        .collect()
+}
+
+fn turn_unit(
+    unit: &Unit,
+    agents: &[Hosted],
+    reviewed: Option<&HashSet<String>>,
+    now: OffsetDateTime,
+    approvals: &HashMap<&str, &Vec<Value>>,
+    waiting: &HashMap<(&str, &str), &Value>,
+) -> Option<Value> {
+    let live = |agent: &Hosted| {
+        agent.host.local || matches!(agent.host.state.as_str(), "online" | "degraded")
+    };
+    let focus = unit.focus.map(|i| &agents[i]);
+    if focus.is_some_and(|agent| !live(agent)) && !unit.agents.iter().any(|&i| live(&agents[i])) {
+        return None;
+    }
+    let mut item = unit_json(unit, agents, reviewed, now, approvals);
+    if let Some(entry) =
+        focus.and_then(|agent| waiting.get(&(agent.host.alias.as_str(), agent.session())))
+    {
+        item["scoped_waiting"] = (*entry).clone();
+    }
+    Some(item)
+}
 
 fn unit_json(
     unit: &Unit,
@@ -1575,8 +1655,23 @@ fn unit_json(
     } else {
         Value::Null
     };
+    let needs_account = unit.lane == Lane::NeedsYou
+        && unit
+            .focus
+            .is_some_and(|i| matches!(agents[i].status, Status::Limited { covered: false }));
+    let authority = unit.focus.map(|i| {
+        let agent = &agents[i];
+        let node = agent.host.node_id.as_deref().unwrap_or(&agent.host.alias);
+        if unit.id.starts_with("work:") {
+            unit.id.clone()
+        } else {
+            format!("agent:{node}:{}", agent.session())
+        }
+    });
     json!({
         "type": "unit",
+        "needs_account": needs_account,
+        "authority": authority,
         "provider_approvals": provider_approvals,
         "id": unit.id,
         "source": unit.source,
@@ -1688,6 +1783,7 @@ fn decision_json(decision: &Decision) -> Value {
     json!({
         "type": "decision",
         "id": decision.id,
+        "authority": decision.authority,
         "host": decision.host,
         "local": decision.local,
         "system": decision.system,
@@ -1992,6 +2088,7 @@ pub fn build(input: &BoardInput) -> Value {
             ))
         })
         .collect();
+    let scoped_waiting = waiting_entries(input);
     let reviewed = input.reviewed.as_ref();
     let decisions = decisions(input, &agents);
     // FYIs are not the person's turn: their own lane, oldest first, until
@@ -2019,12 +2116,16 @@ pub fn build(input: &BoardInput) -> Value {
         .filter(|u| u.lane == Lane::NeedsYou)
         .enumerate()
     {
+        let Some(item) = turn_unit(unit, &agents, reviewed, now, &approvals, &scoped_waiting)
+        else {
+            continue;
+        };
         turn.push((
             false,
             unit.since,
             offset + position,
             unit.repo.clone(),
-            unit_json(unit, &agents, reviewed, now, &approvals),
+            item,
         ));
     }
     turn.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
@@ -2158,6 +2259,7 @@ pub fn host_from_snapshot(snapshot: &Value) -> BoardHost {
     };
     BoardHost {
         alias: str_of(snapshot, "alias").unwrap_or("").to_owned(),
+        node_id: str_of(snapshot, "node_id").map(str::to_owned),
         local: snapshot
             .get("local")
             .and_then(Value::as_bool)
@@ -2171,6 +2273,10 @@ pub fn host_from_snapshot(snapshot: &Value) -> BoardHost {
     }
 }
 
+#[cfg(feature = "dashboard")]
+mod later;
+#[cfg(feature = "dashboard")]
+pub use later::{turn_summary, LaterChoice, LaterRequest};
 mod sources;
 pub use sources::{accepted, HomeSources, BOARD_REUSE};
 

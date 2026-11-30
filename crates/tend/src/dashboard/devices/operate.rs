@@ -847,6 +847,9 @@ async fn run_and_record(
 /// A unit's fields an `operate` device reads: no pane ids or sockets (a
 /// capture names the agent by host and session).
 const UNIT_FIELDS: &[&str] = &[
+    "authority",
+    "later_revision",
+    "deferred_until",
     "id",
     "source",
     "title",
@@ -956,7 +959,18 @@ fn device_decision(item: &Map<String, Value>) -> Value {
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    for field in ["host", "actionable", "attention", "repo", "system"] {
+    for field in [
+        "host",
+        "actionable",
+        "attention",
+        "repo",
+        "system",
+        "authority",
+        "later_revision",
+        "older",
+        "overdue",
+        "deferred_until",
+    ] {
         if let Some(v) = item.get(field) {
             entry.insert(field.to_owned(), bounded_tree(v));
         }
@@ -1048,7 +1062,7 @@ pub(super) fn device_board(board: &Value, history: Option<&Value>) -> Value {
                 .collect()
         })
         .unwrap_or_default();
-    json!({
+    let mut projected = json!({
         "generated_at": board.get("generated_at"),
         "hosts": hosts,
         "backlog": backlog,
@@ -1066,13 +1080,23 @@ pub(super) fn device_board(board: &Value, history: Option<&Value>) -> Value {
         // Whether Looks Good marks were read: without them `finished`
         // counts every finished unit.
         "reviewed_marks": board.get("reviewed_marks"),
-    })
+    });
+    for name in ["deferred", "needs_account"] {
+        if board["lanes"].get(name).is_some() {
+            projected["lanes"][name] = lane(name);
+        }
+    }
+    projected
 }
 
 /// `GET /api/device/home`: Home's board for an `operate` device.
-pub(super) async fn home(State(state): State<AppState>) -> Response {
+pub(super) async fn home(
+    State(state): State<AppState>,
+    device: axum::Extension<super::DeviceAuth>,
+) -> Response {
+    let actor = crate::dashboard::home::linked_operator(&state, &device.approved_by);
     let (board, history) = tokio::join!(
-        crate::dashboard::home::shared_board(&state, 100),
+        crate::dashboard::home::scoped_board(&state, 100, &actor, false),
         crate::dashboard::decisions::history_json(&state, 100, false)
     );
     Json(device_board(&board, Some(&history))).into_response()
