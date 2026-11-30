@@ -34,10 +34,13 @@ brew install --cask open330/tap/tend-app
 
 Open Tend. While Home is empty it shows a Start a task box: say what needs
 to get done, pick a project folder and one of your installed agents, and
-tick **Start agents from Home without permission prompts**. Tend starts
-agents with the provider's permission prompts off, so the agent acts with
-your access without asking first; Tend remembers the tick until you clear
-it. Then press Start.
+press Start. The agent starts with its own permission prompts; each one
+shows on Home as a card you answer with **Allow once** or **Deny**. Tick
+**Run unattended** only for a project where you want the agent to act
+without asking (Tend remembers it per project). Anything Start still needs
+is listed above the button with its fix: tmux (one press when Homebrew is
+installed, `brew install tmux`), an agent CLI, signing in to it, or trusting
+the folder. Your text stays in the box while you fix it.
 When the agent asks something or hits an error, the task moves to
 **Your turn**; when it is done, to **Finished**. Open it to answer, and use
 Changes to see the diff. The app carries its own `tend` and `tendd`; you

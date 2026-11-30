@@ -1,0 +1,11 @@
+#!/bin/sh
+# A `gh` stand-in for the gate's Create PR check: records its arguments and
+# answers `pr create` / `pr list` the way gh does.
+log="${GATE_GH_LOG:?}"
+echo "$*" >> "$log"
+case "$1 $2" in
+  'pr create') touch "$log.made"; echo "https://github.com/tend-gate/greeting/pull/1" ;;
+  'pr list') [ -f "$log.made" ] && echo "https://github.com/tend-gate/greeting/pull/1" ;;
+  'auth status') echo "Logged in to github.com as tend-gate" ;;
+esac
+exit 0

@@ -14,6 +14,9 @@ on:
       - "crates/tend/src/home_board.rs"
       - "crates/tend/src/home_board/**"
       - ".github/workflows/macos-app.yml"
+      - "scripts/first-run-gate/**"
+      - "crates/tend-work/src/task_start.rs"
+      - "crates/tend/src/tmux/mod.rs"
   pull_request:
     branches: [main]
     paths:
@@ -23,6 +26,9 @@ on:
       - "crates/tend/src/home_board.rs"
       - "crates/tend/src/home_board/**"
       - ".github/workflows/macos-app.yml"
+      - "scripts/first-run-gate/**"
+      - "crates/tend-work/src/task_start.rs"
+      - "crates/tend/src/tmux/mod.rs"
   # Run on main by hand to seed the shared libghostty and Rust caches.
   workflow_dispatch:
 
@@ -158,6 +164,25 @@ jobs:
           exit "$status"
       # An Xcode that cannot compile AppIcon.icon still builds, but the app
       # has no icon. The release would ship it that way, so check here.
+      # C3-A: a clean runner, tmux absent, the Release app with its own
+      # tend/tendd, a stand-in Claude. Fails past 10 minutes to Accept or on
+      # any missing step (scripts/first-run-gate/run.sh).
+      - name: First-run gate
+        timeout-minutes: 12
+        run: |
+          brew install cliclick
+          scripts/first-run-gate/run.sh \
+            apps/tend-macos/.build/DerivedDataRelease/Build/Products/Release/Tend.app \
+            "$RUNNER_TEMP/first-run-gate-out"
+
+      - name: Upload the first-run gate
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: first-run-gate
+          path: ${{ runner.temp }}/first-run-gate-out
+          if-no-files-found: ignore
+
       - name: Check the app icon
         working-directory: apps/tend-macos
         run: |
