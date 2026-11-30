@@ -157,6 +157,15 @@ pub(in crate::dashboard) fn operate_routes(state: AppState) -> Router<AppState> 
             "/api/device/home/reviewed",
             post(super::super::home::reviewed_handler).layer(DefaultBodyLimit::max(1024)),
         )
+        // Create PR and Clean up on an accepted task (C2-C).
+        .route(
+            "/api/device/tasks/{workspace}/{work}/pr",
+            post(super::super::task_finish::pr).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/api/device/tasks/{workspace}/{work}/cleanup",
+            post(super::super::task_finish::cleanup).layer(DefaultBodyLimit::max(1024)),
+        )
         .layer(middleware::from_fn_with_state(state.clone(), operate_only))
         .layer(middleware::from_fn_with_state(state, device_only))
         .layer(middleware::map_response(no_store))
@@ -447,6 +456,8 @@ async fn whoami(
     if device.scope == Scope::Operate {
         // Home's board (GET /api/device/home), the Mac's lanes for the app.
         features.push("home");
+        // Create PR and Clean up on this host's accepted tasks (C2-C).
+        features.push("task_finish");
         if state.fleet.is_some() {
             features.extend(["capture", "work"]);
         }

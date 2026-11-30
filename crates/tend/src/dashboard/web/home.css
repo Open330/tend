@@ -274,6 +274,10 @@ a.chip-e { color: var(--accent); background: color-mix(in srgb, var(--accent) 12
 .result.ok { color: var(--green); }
 .decided .outcome { display: flex; gap: 5px; align-items: center; font-size: var(--size-detail); color: var(--text-secondary); }
 .decided .outcome .icon { color: var(--green); }
+.decided .finish { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.decided .finish .task-done, .decided .task-note { font-size: var(--size-detail); color: var(--text-secondary); }
+.decided .finish-preview { display: flex; flex-direction: column; gap: 4px; padding: 8px; border-radius: 6px; background: var(--fill-quaternary, rgba(127, 127, 127, 0.08)); font-size: var(--size-detail); overflow-wrap: anywhere; }
+.decided .finish-result { display: flex; gap: 8px; align-items: center; font-size: var(--size-detail); color: var(--text-secondary); overflow-wrap: anywhere; }
 .decided.returned .outcome .icon, .decided.withdrawn .outcome .icon, .decided.declined .outcome .icon { color: var(--orange); }
 .overflow-menu { position: relative; }
 .overflow-menu .popover { min-width: 160px; padding: 6px; gap: 2px; }

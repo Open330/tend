@@ -369,6 +369,27 @@ pub(super) enum RequestBody {
         identity: crate::work::WorkIdentity,
         item: crate::work::ExternalItemRef,
     },
+    /// Hold a task for Clean up (`work_hold_v1`): granted only while
+    /// `accepted` is its newest result, accepted and closing it, of its
+    /// current run, and the task is done; while held, tendd refuses a stage
+    /// change and a new Run for it. Lapses after `ttl_secs` (at most 120).
+    WorkHold {
+        identity: crate::work::WorkIdentity,
+        accepted: String,
+        ttl_secs: u64,
+    },
+    /// Whether `hold_id` still holds the task (not released, not lapsed),
+    /// renewing it for another full window: sent right before each
+    /// destructive step.
+    WorkHoldCheck {
+        identity: crate::work::WorkIdentity,
+        hold_id: String,
+    },
+    /// Release a hold `work_hold` granted.
+    WorkRelease {
+        identity: crate::work::WorkIdentity,
+        hold_id: String,
+    },
     /// Durable desired graph and per-alias execution state for every Work Run.
     PipelineRuns,
     PipelineSubscribe,
@@ -1327,6 +1348,8 @@ pub(super) const CAPABILITIES: &[&str] = &[
     crate::work::WORK_BACKLOG_CAPABILITY,
     crate::work::WORK_VERIFY_CAPABILITY,
     crate::work_complete::CAPABILITY,
+    crate::work_accept::CAPABILITY,
+    crate::work_hold::CAPABILITY,
     crate::work::WORK_RECENT_RESULTS_CAPABILITY,
     crate::work::WORK_EXTERNAL_CAPABILITY,
     crate::work_queue::WORK_QUEUE_CAPABILITY,
@@ -1641,6 +1664,9 @@ pub struct Response {
     /// is one. Set together with `ok: false` and `error`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_start_error: Option<crate::task_control::TaskStartFailure>,
+    /// `work_hold_v1`: the granted hold's id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work_hold: Option<String>,
     // WS-F: snapshot
     /// `mux_snapshot_v1`: the CLI's own JSON — the listing, a saved
     /// snapshot, or a restore plan — passed through untouched.
@@ -1678,6 +1704,7 @@ pub struct HealthInfo {
 }
 
 impl Response {
+    #[allow(clippy::too_many_lines)] // one line per response field
     pub(super) fn ok() -> Self {
         Self {
             ok: true,
@@ -1768,6 +1795,7 @@ impl Response {
             task_start_needs_daemon: None,
             task_start: None,
             task_start_error: None,
+            work_hold: None,
             mux_snapshot: None,
             mux_snapshot_operation: None,
             work_compose: None,

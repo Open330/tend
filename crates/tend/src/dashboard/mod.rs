@@ -52,6 +52,8 @@ pub mod server;
 #[cfg(feature = "dashboard")]
 pub mod sharing;
 #[cfg(feature = "dashboard")]
+mod task_finish;
+#[cfg(feature = "dashboard")]
 mod task_start;
 /// Durable operator annotations for work items. Public so read-only
 /// consumers (the CLI's `work list`/`work show`) can show the stage the

@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildBoard, cantAnswerGroup, evidenceChip, fromServerBoard, groupByProject, hostHue, isPaneless, lastTurn, needsAttention, productOf, seenPayload, TEND_PROJECT } from "../src/dashboard/web/home-board.mjs";
+import { buildBoard, cantAnswerGroup, evidenceChip, fromServerBoard, groupByProject, hostHue, isPaneless, lastTurn, needsAttention, productOf, seenPayload, taskOf, TEND_PROJECT } from "../src/dashboard/web/home-board.mjs";
 
 const fixtures = join(dirname(fileURLToPath(import.meta.url)), "../../../apps/shared/Fixtures");
 const load = (name) => JSON.parse(readFileSync(join(fixtures, name), "utf8"));
@@ -398,4 +398,15 @@ test("the shared home-board fixture: FYI apart, the badge is Decide only", () =>
   assert.ok(fyiIds.length > 0);
   const turnIds = board.lanes.needsYou.groups.flatMap((g) => g.units).map((u) => u.id);
   assert.ok(fyiIds.every((id) => !turnIds.includes(id)), "an FYI is never also in Your turn");
+});
+
+test("only an accepted result that closed its task offers Create PR and Clean up", () => {
+  const work = { kind: "work", workspace: "app", work: "TASK-1" };
+  const accepted = (state, target = work) => ({ kind: "review", target, disposition: { kind: "accepted" }, ...(state ? { work_close: { state } } : {}) });
+  assert.deepEqual(taskOf(accepted("done")), { workspace: "app", work: "TASK-1" });
+  assert.equal(taskOf(accepted("left_open")), null);
+  assert.equal(taskOf(accepted("pending")), null);
+  assert.equal(taskOf(accepted(null)), null, "an older daemon says nothing");
+  assert.equal(taskOf(accepted("done", { kind: "session", session_id: "s" })), null);
+  assert.equal(taskOf({ kind: "human_answer" }), null);
 });

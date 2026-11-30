@@ -337,6 +337,9 @@ pub enum PipelineRunError {
     Reserved(String),
     #[error("pipeline Run store I/O: {0}")]
     Io(#[from] std::io::Error),
+    /// Clean up holds the Work (`work_hold`); no new Run until it is done.
+    #[error("{}", crate::work_hold::HELD)]
+    Held(String),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -353,6 +356,17 @@ struct Inner {
     /// after a restart the queue item is uncertain and must be settled
     /// before its launch can be taken again.
     pending_leases: BTreeMap<WorkIdentity, QueueLease>,
+}
+
+/// The Run store held ([`PipelineRunStore::hold`]).
+pub struct RunsHeld<'a>(tokio::sync::MutexGuard<'a, Inner>);
+
+impl RunsHeld<'_> {
+    /// The current generation of `identity`'s Run, if it has one.
+    #[must_use]
+    pub fn generation(&self, identity: &WorkIdentity) -> Option<u64> {
+        self.0.runs.get(identity).map(|run| run.generation)
+    }
 }
 
 #[derive(Debug)]
@@ -531,6 +545,13 @@ impl PipelineRunStore {
         self.inner.lock().await.runs.get(identity).cloned()
     }
 
+    /// Hold the store while a caller decides on, and records, something a
+    /// new registration must not race (an accepted result closing its Work,
+    /// `work_accept`): registration waits until the hold is dropped.
+    pub async fn hold(&self) -> RunsHeld<'_> {
+        RunsHeld(self.inner.lock().await)
+    }
+
     /// Register desired state and reconcile live-pane evidence in one durable
     /// transaction. A graph change starts a fresh generation. Explicit
     /// invalidation resets the named aliases and their downstream closure.
@@ -656,6 +677,9 @@ impl PipelineRunStore {
     ) -> Result<PipelineRun, PipelineRunError> {
         validate_registration(&registration)?;
         let mut inner = self.inner.lock().await;
+        if crate::work_hold::is_held(&registration.identity) {
+            return Err(PipelineRunError::Held(registration.identity.key()));
+        }
         let previous = inner.runs.get(&registration.identity).cloned();
         let queue_work = is_queue_work_id(&registration.identity.work_id);
         // The lease a queue launch registers under: pending (first
@@ -959,6 +983,9 @@ impl PipelineRunStore {
         generation: u64,
     ) -> Result<PipelineRun, PipelineRunError> {
         let mut inner = self.inner.lock().await;
+        if crate::work_hold::is_held(identity) {
+            return Err(PipelineRunError::Held(identity.key()));
+        }
         let previous = inner
             .runs
             .get(identity)

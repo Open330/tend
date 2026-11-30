@@ -329,6 +329,10 @@ struct TaskResultSection: View {
     let viewChanges: ((TaskStart?) -> Void)?
     /// Reads each reported result's changes on its host; nil shows none.
     var model: AppModel? = nil
+    /// Create PR and Clean up once the task's result is accepted (C2-C),
+    /// given the task's open results as a refresh key; nil for a task not
+    /// on this Mac.
+    var finish: ((String) -> TaskFinishRow)? = nil
     @StateObject private var summary = TaskChangesSummaryModel()
     @StateObject private var record = TaskRecordModel()
 
@@ -373,6 +377,9 @@ struct TaskResultSection: View {
                         if let model, case .review(let item) = decision.source {
                             ResultChangesView(reviewID: item.id, host: decision.host, model: model)
                         }
+                    }
+                    if let finish {
+                        finish(results.map(\.id).joined(separator: ","))
                     }
                     changesRow
                     let pulls = TaskResult.pullRequests(in: decisions, recorded: record.evidence + record.held)

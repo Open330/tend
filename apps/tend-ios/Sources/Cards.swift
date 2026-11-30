@@ -122,6 +122,7 @@ struct MetaRow: View {
 /// A decision already taken, in Finished.
 struct DecidedCard: View {
     let past: PastDecision
+    @Environment(AppModel.self) private var model
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
@@ -157,6 +158,13 @@ struct DecidedCard: View {
             .font(TendType.meta)
             .foregroundStyle(TendSurface.metaText)
             .accessibilityElement(children: .combine)
+            // Back to Create PR and Clean up, whenever and wherever the
+            // task's result was accepted.
+            if model.canFinishTasks, let task = past.finishedTask {
+                Button(String(localized: "Create PR or Clean up…")) { model.finishedTask = task }
+                    .font(TendType.body)
+                    .accessibilityIdentifier("finishTask")
+            }
         }
         .tendCard()
         .accessibilityElement(children: .contain)

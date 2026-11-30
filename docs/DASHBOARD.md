@@ -630,6 +630,37 @@ set to work is still found; one that left the board (its agent gone, or
 regrouped into another unit) answers 404, and the words stay sent without a
 record. A page never sends again because a record failed.
 
+### A task after Accept result
+
+Accepting a task's **newest** result closes the task (`work_accept_done_v1`):
+the acceptance and the closure are recorded in one transaction, tendd marks
+the Work `done`, and the decided item carries `work_close` (`done`, or
+`left_open` with the reason: a newer result was filed, a newer pipeline run
+started, or this host has no record of the task). An older result is
+accepted without closing anything; a request from an agent's pane never
+closes a task. Finished shows the decided card with **Create PR…** and
+**Clean up…** for this host's task:
+
+- `POST /api/tasks/{workspace}/{work}/pr` with `{"dry_run": true}` answers
+  what `tend work pr --dry-run --json` prints: the task's branch, the base,
+  the remote and its URL, the commit count, whether changes are uncommitted,
+  an already open PR, or why Create PR is not available (no branch of its
+  own: in "Use this checkout" mode on the branch it started from, that branch
+  can be the person's main), and a `token`. `{"token": "…"}` pushes that
+  branch to that remote (never forced) and runs `gh pr create`, then links the
+  PR on the task. A plan that changed since the preview answers 409.
+- `POST /api/tasks/{workspace}/{work}/cleanup`: the same two steps for
+  closing the agent panes tend launched for the task (each pane's ownership is
+  checked again right before it closes; panes a person opened are kept) and
+  removing the task's worktree with `git worktree remove`, only when tend's
+  receipt still marks it, it has no changes, tracked or untracked, and no other
+  pane is in it. The branch and its commits stay.
+
+Both are control writes (the token, or an operator session with the CSRF
+proof), audited when they act. A phone with `operate` reaches the same two
+under `/api/device/tasks/{workspace}/{work}/…` (`task_finish` in
+`features`); a deciding phone gets 403.
+
 ## Paired devices
 
 A phone (the Tend app for iPhone and iPad) does not use the dashboard
@@ -662,8 +693,8 @@ two scopes:
   changed since), the record names the device, and the audit says so. A device only shows the
   backlog: starting a planned Work names an existing Work, which only the
   operator routes do. `GET /api/device` lists what the dashboard serves the
-  device in `features` (`home` always, `capture` and `work` when Fleet
-  runs). It also serves
+  device in `features` (`home` and `task_finish` always, `capture` and
+  `work` when Fleet runs). It also serves
   starting new work, which runs agents with permissions bypassed:
   `GET /api/device/work-options?host=…` (whether `allow_work_start` is on,
   the host's pipelines by name, and the project folders its agents already

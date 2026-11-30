@@ -53,6 +53,10 @@ struct HomeView: View {
                 revealTaskUntil = Date().addingTimeInterval(30)
             }
         }
+        // Accept just closed a task on this host: Create PR and Clean up.
+        .sheet(item: Binding(get: { model.finishedTask }, set: { model.finishedTask = $0 })) { task in
+            TaskFinishSheet(task: task)
+        }
         .navigationDestination(item: $selectedTask) { WorkDetailView(unit: $0) }
         .onChange(of: model.visibleBoard) { _, _ in
             if !startingWork { revealStartedTask() }

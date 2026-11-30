@@ -1,0 +1,101 @@
+// What a person does with a task once its result is accepted (C2-C):
+// `tend work pr|cleanup --json`, as the Mac's bundled CLI prints it and the
+// dashboard's `/api/tasks/…/pr|cleanup` answers it. Shared by Tend for Mac
+// and the iOS app.
+import Foundation
+
+enum TendTaskFinish {
+    struct PRPreview: Decodable, Equatable, Sendable {
+        let enabled: Bool
+        let reason: String?
+        let branch: String?
+        let base: String?
+        let remote: String?
+        let remoteURL: String?
+        /// `[HOST/]OWNER/REPO`: where the pull request opens.
+        let repo: String?
+        let commits: Int
+        let uncommitted: Bool
+        let existingURL: String?
+        let token: String
+
+        enum CodingKeys: String, CodingKey {
+            case enabled, reason, branch, base, remote, repo, commits, uncommitted, token
+            case remoteURL = "remote_url"
+            case existingURL = "existing_url"
+        }
+    }
+
+    struct PRCreated: Decodable, Equatable, Sendable {
+        let url: String
+        let created: Bool
+        let linkWarning: String?
+
+        enum CodingKeys: String, CodingKey {
+            case url, created
+            case linkWarning = "link_warning"
+        }
+    }
+
+    struct Pane: Decodable, Equatable, Sendable {
+        let pane: String
+        let agent: String
+    }
+
+    struct Worktree: Decodable, Equatable, Sendable {
+        let path: String
+        let branch: String?
+        let remove: Bool
+        let reason: String?
+    }
+
+    struct CleanupPreview: Decodable, Equatable, Sendable {
+        /// Why Clean up is not offered now (a reopened task, a newer result).
+        let reason: String?
+        let close: [Pane]
+        let keepPanes: [String]
+        let worktree: Worktree?
+        let nothing: Bool
+        let token: String
+
+        enum CodingKeys: String, CodingKey {
+            case reason, close, worktree, nothing, token
+            case keepPanes = "keep_panes"
+        }
+    }
+
+    struct CleanupDone: Decodable, Equatable, Sendable {
+        let closed: [String]
+        let skipped: [[String]]
+        let removedWorktree: String?
+        let worktreeKept: String?
+
+        enum CodingKeys: String, CodingKey {
+            case closed, skipped
+            case removedWorktree = "removed_worktree"
+            case worktreeKept = "worktree_kept"
+        }
+    }
+
+    /// The preview in words: what Create PR pushes where.
+    static func prLine(_ preview: PRPreview) -> String {
+        if let reason = preview.reason { return reason }
+        if preview.existingURL != nil { return String(localized: "A pull request from this branch is already open.") }
+        return String(localized: "Pushes \(preview.branch ?? "?") to \(preview.remote ?? "?") (\(preview.remoteURL ?? "?")) and opens a pull request on \(preview.repo ?? "?") into \(preview.base ?? "?"): \(preview.commits) commits.")
+    }
+
+    /// The preview in words, one line per thing Clean up does or keeps.
+    static func cleanupLines(_ preview: CleanupPreview) -> [String] {
+        if let reason = preview.reason { return [reason] }
+        var lines = preview.close.map { String(localized: "Closes \($0.pane) (\($0.agent)), which tend started.") }
+        lines += preview.keepPanes.map { String(localized: "Keeps \($0): tend did not start it.") }
+        if let tree = preview.worktree {
+            lines.append(tree.remove
+                ? String(localized: "Removes the worktree \(tree.path). Branch \(tree.branch ?? "?") and its commits stay.")
+                : String(localized: "Keeps the worktree \(tree.path): \(tree.reason ?? "")"))
+        }
+        if preview.nothing { lines.append(String(localized: "Nothing to clean up.")) }
+        return lines
+    }
+}
+

@@ -316,6 +316,15 @@ function waitingUnit(item, host, index) {
   });
 }
 
+/// The task an accepted result closed, as `{workspace, work}`; null for
+/// anything else.
+export function taskOf(item) {
+  if (item?.kind !== "review" || item.work_close?.state !== "done") return null;
+  const target = item.target || {};
+  if (target.kind !== "work" || !target.workspace || !target.work) return null;
+  return { workspace: String(target.workspace), work: String(target.work) };
+}
+
 /// A decision already made, shown in Finished.
 function decidedUnit(item, host, now) {
   const card = decidedCard(item, now);
@@ -355,6 +364,10 @@ function decidedUnit(item, host, now) {
     by: disposition?.by?.label || null,
     since: (item.kind === "review" ? disposition.at : item.answered_at) || null,
     project: "",
+    // An accepted result that closed its task (`work_accept_done_v1`):
+    // the task, for Create PR and Clean up; or why the task stayed open.
+    task: taskOf(item),
+    taskLeftOpen: item.kind === "review" && item.work_close?.state === "left_open" ? String(item.work_close.reason || "") : null,
     // A person closed it from Can't be answered: why (the asker's cause).
     closure: item.kind === "human_answer" && item.closure ? { cause: String(item.closure.cause || ""), surface: item.closure.surface || null, by: item.closure.by || "person" } : null,
   };

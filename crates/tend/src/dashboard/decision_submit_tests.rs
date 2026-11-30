@@ -405,6 +405,7 @@ async fn review_decisions_replay_conflict_and_check_the_generation() {
             None,
             Some(1),
             phone(K3),
+            true,
         )
         .await;
     assert!(matches!(

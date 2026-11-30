@@ -1063,6 +1063,7 @@ async fn fleet_with_an_agent() -> (
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // one device walked through every refusal
 async fn an_operate_device_reads_one_agents_output_and_nothing_else() {
     let dir = tempfile::tempdir().unwrap();
     let audit = dir.path().join("decisions.jsonl");
@@ -1076,7 +1077,13 @@ async fn an_operate_device_reads_one_agents_output_and_nothing_else() {
     let (_, me) = call(&app, "GET", "/api/device", Some(&token), None).await;
     assert_eq!(
         me["features"],
-        json!(["decision_submission", "home", "capture", "work"])
+        json!([
+            "decision_submission",
+            "home",
+            "task_finish",
+            "capture",
+            "work"
+        ])
     );
     let body = |session: &str| Some(json!({"host": "mini", "session_id": session}));
 
@@ -1333,7 +1340,13 @@ async fn work_options_list_only_what_a_phone_chooses_from() {
     let (_, me) = call(&app, "GET", "/api/device", Some(&token), None).await;
     assert_eq!(
         me["features"],
-        json!(["decision_submission", "home", "capture", "work"])
+        json!([
+            "decision_submission",
+            "home",
+            "task_finish",
+            "capture",
+            "work"
+        ])
     );
 }
 
@@ -2164,4 +2177,149 @@ async fn single_agent_task_start_keeps_scope_project_and_retry_boundaries() {
     let stored = devices.find_start(&auth.id, KEY).unwrap();
     assert_eq!(stored.state, "started");
     assert_eq!(stored.task_receipt.unwrap().workspace_id, "tend");
+}
+
+#[tokio::test]
+async fn create_pr_and_clean_up_need_operate_on_a_phone_and_the_token_on_the_web() {
+    use crate::task_control::FinishAction;
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let runner: crate::dashboard::task_finish::FinishRunner =
+        Arc::new(move |action, identity, token| {
+            log.lock().unwrap().push((action, identity, token.clone()));
+            Box::pin(async move {
+                match (action, token.as_deref()) {
+                    (FinishAction::PrPreview, _) => Ok(json!({"enabled": true, "token": "00ff"})),
+                    (FinishAction::Pr, Some("00ff")) => {
+                        Ok(json!({"url": "https://github.com/me/app/pull/1", "created": true}))
+                    }
+                    _ => Err("The task changed since you looked; check again.".to_owned()),
+                }
+            })
+        });
+    let app = router(state(Some(TOKEN)).with_task_finish(runner));
+    let path = "/api/device/tasks/app/TASK-1/pr";
+    let (decide, _) = pair(&app, "watch").await;
+    let (status, _) = call(
+        &app,
+        "POST",
+        path,
+        Some(&decide),
+        Some(json!({"dry_run": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "deciding is not enough");
+    assert!(seen.lock().unwrap().is_empty());
+    let (operate, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
+    let (status, preview) = call(
+        &app,
+        "POST",
+        path,
+        Some(&operate),
+        Some(json!({"dry_run": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["token"], "00ff");
+    let (status, made) = call(
+        &app,
+        "POST",
+        path,
+        Some(&operate),
+        Some(json!({"token": "00ff"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    assert_eq!(made["created"], true);
+    // A stale token is a conflict; the web needs the operator's token.
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/api/tasks/app/TASK-1/cleanup",
+        Some(TOKEN),
+        Some(json!({"token": "beef"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/api/tasks/app/TASK-1/cleanup",
+        None,
+        Some(json!({"dry_run": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let seen = seen.lock().unwrap();
+    assert_eq!(
+        seen.iter().map(|(action, ..)| *action).collect::<Vec<_>>(),
+        [
+            FinishAction::PrPreview,
+            FinishAction::Pr,
+            FinishAction::Cleanup
+        ]
+    );
+    assert_eq!(seen[1].1, crate::work::WorkIdentity::new("app", "TASK-1"));
+}
+
+#[tokio::test]
+async fn accepting_a_tasks_result_on_a_phone_closes_the_task_and_says_so() {
+    use crate::work::{WorkEdit, WorkIdentity, WorkStage};
+    let reviews = ReviewStore::in_memory();
+    let item = reviews
+        .create(NewReview {
+            target: ReviewTarget::Work {
+                workspace: "app".into(),
+                work: "TASK-1".into(),
+                alias: None,
+                pipeline_generation: None,
+            },
+            summary: "fixed the login".into(),
+            anchor: None,
+            idempotency_key: None,
+            requested_by: ReviewActor {
+                kind: ActorKind::Agent,
+                label: None,
+            },
+            decision: None,
+        })
+        .await
+        .unwrap();
+    let works: crate::dashboard::work_store::SharedWorkStore = Arc::new(tokio::sync::Mutex::new(
+        crate::dashboard::work_store::WorkStore::memory(),
+    ));
+    let identity = WorkIdentity::new("app", "TASK-1");
+    works
+        .lock()
+        .await
+        .edit(
+            identity.clone(),
+            WorkEdit {
+                title: Some("Fix the login".into()),
+                stage: Some(WorkStage::Review),
+                ..WorkEdit::default()
+            },
+        )
+        .await
+        .unwrap();
+    let app = router(
+        state(Some(TOKEN))
+            .with_reviews(reviews)
+            .with_work_store_path(None, Some(works.clone())),
+    );
+    let (token, _) = pair(&app, "phone").await;
+    let (status, decided) = call(
+        &app,
+        "POST",
+        &format!("/api/decisions/reviews/{}", item.id),
+        Some(&token),
+        Some(json!({"disposition": "accepted"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{decided}");
+    assert_eq!(decided["review"]["work_close"]["state"], "done");
+    assert_eq!(
+        works.lock().await.get(&identity).unwrap().metadata.stage,
+        WorkStage::Done
+    );
 }

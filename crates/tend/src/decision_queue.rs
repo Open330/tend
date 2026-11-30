@@ -709,6 +709,7 @@ mod tests {
                 note: Some("fine".into()),
                 submission: None,
             }),
+            work_close: None,
         }
     }
 

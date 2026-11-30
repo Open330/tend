@@ -89,6 +89,7 @@ fn decision_audit(body: &RequestBody) -> Option<CollaborationAuditContext> {
     }
 }
 
+#[allow(clippy::too_many_lines)] // one arm per decision request; each delegates
 pub(super) async fn handle(
     ctx: &ServerCtx,
     conn: &mut Conn,
@@ -160,11 +161,38 @@ pub(super) async fn handle(
             *kind = "review_evidence_diff";
             Box::pin(review_evidence_diff(ctx, conn, review_id, host.as_deref())).await
         }
+        RequestBody::ReviewDispose {
+            id,
+            disposition,
+            by,
+            note,
+        } => {
+            *kind = "review_dispose";
+            Box::pin(review_dispose(ctx, conn, id, disposition, by, note, None)).await
+        }
+        RequestBody::ReviewDisposeSubmitted {
+            id,
+            disposition,
+            by,
+            note,
+            generation,
+            submission,
+        } => {
+            *kind = "review_dispose_submitted";
+            Box::pin(review_dispose(
+                ctx,
+                conn,
+                id,
+                disposition,
+                by,
+                note,
+                Some((generation, submission)),
+            ))
+            .await
+        }
         body @ (RequestBody::ReviewGet { .. }
         | RequestBody::ReviewList { .. }
-        | RequestBody::ReviewSummary
-        | RequestBody::ReviewDispose { .. }
-        | RequestBody::ReviewDisposeSubmitted { .. }) => {
+        | RequestBody::ReviewSummary) => {
             // One boxed arm keeps this dispatch frame from growing.
             let (name, response) = Box::pin(review_response(reviews, body)).await;
             *kind = name;
@@ -204,6 +232,55 @@ pub(super) async fn handle(
         other => unreachable!("dispatch routed {other:?} to decisions"),
     };
     Ok(Flow::Respond(response))
+}
+
+/// `review_dispose`. A person accepting a Work's newest result closes the
+/// Work with it (`work_accept_done_v1`). A request from an agent's pane that
+/// declares the person is refused.
+async fn review_dispose(
+    ctx: &ServerCtx,
+    conn: &mut Conn,
+    id: String,
+    disposition: crate::review::DispositionKind,
+    by: crate::review::ReviewActor,
+    note: Option<String>,
+    submitted: Option<(Option<u64>, crate::decision::Submission)>,
+) -> Response {
+    // An agent's pane cannot decide as the person: refused before anything
+    // is stored, so its claim can neither close the task nor stand in for
+    // the person's own Accept later.
+    if by.kind == crate::review::ActorKind::User && caller_is_agent(ctx, conn).await {
+        return Response::err(
+            "invalid review request: an agent cannot record the person's decision",
+        );
+    }
+    let may_close = disposition == crate::review::DispositionKind::Accepted
+        && by.kind == crate::review::ActorKind::User;
+    let decided = match submitted {
+        // The keyed path (`decision_submission_v1`), under the same rules.
+        Some((generation, submission)) => {
+            ctx.reviews
+                .dispose_submitted(id, disposition, by, note, generation, submission, may_close)
+                .await
+        }
+        None => {
+            ctx.reviews
+                .dispose_closing(id, disposition, by, note, false, may_close)
+                .await
+        }
+    };
+    match decided {
+        Ok((item, _)) => Response::with_review_item(
+            crate::work_accept::settled(
+                &ctx.reviews,
+                &ctx.work_store,
+                Some(ctx.pipeline_runs.clone()),
+                item,
+            )
+            .await,
+        ),
+        Err(error) => Response::err(error.to_string()),
+    }
 }
 
 pub(super) async fn resolve_permission(

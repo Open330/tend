@@ -194,6 +194,15 @@ struct PastDecision: Identifiable, Hashable, Sendable {
         }
     }
 
+    /// The task an accepted result closed, on the dashboard's own host:
+    /// the card offers Create PR and Clean up (C2-C).
+    var finishedTask: FinishedTask? {
+        guard hostIsLocal, case .review(let review) = item, review.disposition?.kind == "accepted",
+              review.workClose?.isDone == true, review.target.kind == "work",
+              let workspace = review.target.workspace, let work = review.target.work else { return nil }
+        return FinishedTask(workspace: workspace, work: work, title: review.summary)
+    }
+
     /// The Mac app's words: Accepted, Returned, Withdrawn, Answered, Declined.
     var outcome: String {
         switch item {
@@ -313,6 +322,9 @@ final class AppModel {
     private(set) var pairingProblem: String?
     /// What the last decision did, said once ("Answered.", "Accepted.").
     var outcome: String?
+    /// The task an Accept just closed, while its Create PR / Clean up sheet
+    /// is up.
+    var finishedTask: FinishedTask?
     /// Per card: why its decision failed.
     private(set) var failures: [String: String] = [:]
     private(set) var busy: Set<String> = []
@@ -412,6 +424,8 @@ final class AppModel {
     var canStartWork: Bool { operates && features.contains("work") }
     /// Whether Home reads the daemon's board.
     var readsBoard: Bool { operates && features.contains("home") }
+    /// Create PR and Clean up on an accepted task (`/api/device/tasks/…`).
+    var canFinishTasks: Bool { operates && features.contains("task_finish") }
     /// The board, only while this device may read it.
     var visibleBoard: DeviceHome? { readsBoard ? board?.holding(heldMarks).hidingFYI(seenHeld) : nil }
 
@@ -1451,10 +1465,35 @@ final class AppModel {
         }
         let generation = submitsDecisions ? item.generation : nil
         let sent = "review\u{0}\(disposition.rawValue)\u{0}\(option ?? "")\u{0}\(generation.map(String.init) ?? "")\u{0}\(note ?? "")"
-        return await act(decision, done: done, sent: sent) {
-            _ = try await $0.review(id: item.id, disposition: disposition, note: note, option: option, host: host, submission: $1, generation: generation)
+        var decided: TendReviewItem?
+        let ok = await act(decision, done: done, sent: sent) {
+            decided = try await $0.reviewDecided(id: item.id, disposition: disposition, note: note, option: option, host: host, submission: $1, generation: generation).item
         }
+        // Accepting this host's task result closed the task: offer Create
+        // PR and Clean up (C2-C).
+        if ok, host == nil, canFinishTasks, let decided, decided.workClose?.isDone == true,
+           decided.target.kind == "work", let workspace = decided.target.workspace, let work = decided.target.work {
+            finishedTask = FinishedTask(workspace: workspace, work: work, title: decided.summary)
+        }
+        return ok
     }
+}
+
+extension AppModel {
+    /// Create PR or Clean up on `task`, previewed without a token.
+    func taskFinish<Value: Decodable>(_ command: String, _ task: FinishedTask, token: String?) async throws -> Value {
+        guard let client else { throw DashboardError.signedOut }
+        return try await client.taskFinish(command, workspace: task.workspace, work: task.work, token: token)
+    }
+}
+
+/// A task whose accepted result closed it, offered Create PR and Clean up.
+struct FinishedTask: Identifiable, Equatable, Sendable {
+    let workspace: String
+    let work: String
+    let title: String
+
+    var id: String { "\(workspace)/\(work)" }
 }
 
 // MARK: - Notifications

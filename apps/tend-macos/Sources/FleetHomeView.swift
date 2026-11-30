@@ -1055,6 +1055,7 @@ extension FleetWorkStage.State {
 
 private struct FleetWorkInspector: View {
     @ObservedObject var model: AppModel
+
     let work: FleetWork
     let isReviewed: Bool
     let close: () -> Void
@@ -1072,6 +1073,13 @@ private struct FleetWorkInspector: View {
     let decisions: [FleetDecision]
     let decisionCard: (FleetDecision) -> FleetDecisionCard
     let viewChanges: ((TaskStart?) -> Void)?
+
+    /// Create PR and Clean up, for a task on this Mac (C2-C).
+    private var finishRow: ((String) -> TaskFinishRow)? {
+        guard case .work(let identity) = work.source,
+              work.hosts.isEmpty || work.hosts.contains(where: \.local) else { return nil }
+        return { [model] refresh in TaskFinishRow(identity: identity, model: model, refresh: refresh) }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -1104,7 +1112,8 @@ private struct FleetWorkInspector: View {
                         decisions: decisions,
                         card: decisionCard,
                         viewChanges: viewChanges,
-                        model: model
+                        model: model,
+                        finish: finishRow
                     )
                     section("Stages") {
                         VStack(alignment: .leading, spacing: 0) {

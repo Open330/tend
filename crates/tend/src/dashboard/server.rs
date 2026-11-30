@@ -181,6 +181,10 @@ pub struct AppState {
     pub(super) task_launcher: Option<super::TaskLauncher>,
     /// Tests stand in for `work up` here; `None` runs the real one.
     pub(in crate::dashboard) device_work_up: Option<super::devices::WorkUpRunner>,
+    /// Tests stand in for `tend work pr|cleanup` here; `None` runs it.
+    pub(in crate::dashboard) task_finish: Option<super::task_finish::FinishRunner>,
+    /// tendd's own socket, pinned on the `tend` children it runs.
+    pub(in crate::dashboard) tend_socket: Option<PathBuf>,
     /// Push notifications to paired iOS devices (`[dashboard.push]`); off
     /// unless configured.
     pub(in crate::dashboard) push: Arc<super::push::Push>,
@@ -198,6 +202,9 @@ pub struct DashboardRuntimeConfig {
     /// The daemon's shared Work store; when set, `work_store_path` is not
     /// loaded a second time.
     pub work_store: Option<crate::dashboard::work_store::SharedWorkStore>,
+    /// tendd's IPC socket, pinned on the `tend` children the dashboard runs
+    /// (Create PR, Clean up) so they talk to this daemon.
+    pub socket_path: Option<PathBuf>,
     /// The daemon's review store, shared with IPC.
     pub reviews: Option<crate::review::ReviewStore>,
     /// Audit file for decisions made from the web; `None` logs them only.
@@ -244,6 +251,8 @@ impl AppState {
             home_sources: crate::home_board::HomeSources::default(),
             task_launcher: None,
             device_work_up: None,
+            task_finish: None,
+            tend_socket: None,
             push: super::push::Push::off(None),
             reviews: crate::review::ReviewStore::unavailable("review items are served by tendd"),
             work_store: Arc::new(tokio::sync::Mutex::new(WorkStore::memory())),
@@ -275,6 +284,16 @@ impl AppState {
     #[must_use]
     pub fn with_decision_audit(mut self, path: Option<PathBuf>) -> Self {
         self.decision_audit = path;
+        self
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(in crate::dashboard) fn with_task_finish(
+        mut self,
+        run: super::task_finish::FinishRunner,
+    ) -> Self {
+        self.task_finish = Some(run);
         self
     }
 
@@ -446,6 +465,14 @@ pub fn router(state: AppState) -> Router {
             post(terminal_terminate_handler),
         )
         .merge(super::home::write_routes())
+        .route(
+            "/api/tasks/{workspace}/{work}/pr",
+            post(super::task_finish::pr),
+        )
+        .route(
+            "/api/tasks/{workspace}/{work}/cleanup",
+            post(super::task_finish::cleanup),
+        )
         .layer(DefaultBodyLimit::max(CONTROL_BODY_LIMIT_BYTES))
         .layer(write_auth_layer);
     // Operator-only reads. Pane output can hold secrets the redacted read
@@ -618,6 +645,7 @@ pub async fn serve(
         .with_fleet(runtime.fleet);
     state.task_launcher = runtime.task_launcher;
     state.home_sources = runtime.home.unwrap_or_default();
+    state.tend_socket = runtime.socket_path;
     state.sharing = sharing;
     state.operator = operator;
     state.devices = devices;

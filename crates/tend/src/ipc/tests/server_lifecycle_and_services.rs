@@ -3971,3 +3971,83 @@ async fn seen_is_the_persons_alone_and_clears_only_an_fyi() {
     tx.send(()).unwrap();
     handle.await.unwrap();
 }
+
+#[tokio::test]
+async fn accepting_a_tasks_newest_result_over_ipc_closes_the_task() {
+    use crate::review::WorkCloseState;
+    use crate::review::{ActorKind, DispositionKind, NewReview, ReviewActor, ReviewTarget};
+    use crate::work::{WorkEdit, WorkIdentity, WorkStage};
+    let dir = tempdir().unwrap();
+    let sock = dir.path().join("tend-accept-done.sock");
+    let work_store = Arc::new(tokio::sync::Mutex::new(
+        crate::dashboard::work_store::WorkStore::load(Some(dir.path().join("work.json"))),
+    ));
+    let server = Server::new(sock.clone(), Store::shared()).with_work_store(work_store.clone());
+    let (tx, rx) = broadcast::channel(1);
+    let handle = tokio::spawn(async move { server.run(rx).await.unwrap() });
+    wait_for_socket(&sock).await;
+    let client = Client::new(sock);
+    assert!(client
+        .hello(Duration::from_secs(3))
+        .await
+        .unwrap()
+        .capabilities
+        .iter()
+        .any(|c| c == crate::work_accept::CAPABILITY));
+    let id = WorkIdentity::new("app", "TASK-7");
+    client
+        .work_edit(
+            &id,
+            &WorkEdit {
+                title: Some("Fix the login".into()),
+                stage: Some(WorkStage::Review),
+                ..WorkEdit::default()
+            },
+        )
+        .await
+        .unwrap();
+    let result = |summary: &str| NewReview {
+        target: ReviewTarget::Work {
+            workspace: "app".into(),
+            work: "TASK-7".into(),
+            alias: None,
+            pipeline_generation: None,
+        },
+        summary: summary.into(),
+        anchor: None,
+        idempotency_key: None,
+        requested_by: ReviewActor {
+            kind: ActorKind::Agent,
+            label: Some("claude".into()),
+        },
+        decision: None,
+    };
+    let user = ReviewActor {
+        kind: ActorKind::User,
+        label: Some("mac".into()),
+    };
+    let first = client.review_create(&result("first try")).await.unwrap();
+    let second = client.review_create(&result("second try")).await.unwrap();
+    // The older result: accepted, the task stays open.
+    let old = client
+        .review_dispose(&first.id, DispositionKind::Accepted, &user, None)
+        .await
+        .unwrap();
+    assert_eq!(old.work_close.unwrap().state, WorkCloseState::LeftOpen);
+    assert_eq!(
+        work_store.lock().await.get(&id).unwrap().metadata.stage,
+        WorkStage::Review
+    );
+    // The newest: the answer says the task is done, and it is.
+    let accepted = client
+        .review_dispose(&second.id, DispositionKind::Accepted, &user, None)
+        .await
+        .unwrap();
+    assert_eq!(accepted.work_close.unwrap().state, WorkCloseState::Done);
+    assert_eq!(
+        work_store.lock().await.get(&id).unwrap().metadata.stage,
+        WorkStage::Done
+    );
+    let _ = tx.send(());
+    handle.await.unwrap();
+}

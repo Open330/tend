@@ -1328,6 +1328,19 @@ fn render_item(item: &ReviewItem, now: OffsetDateTime) -> String {
             }
         }
     }
+    if let Some(close) = &item.work_close {
+        let line = match (close.state, &close.reason) {
+            (tend::review::WorkCloseState::Done, _) => {
+                "done (closed by this acceptance)".to_owned()
+            }
+            (tend::review::WorkCloseState::Pending, _) => "closing".to_owned(),
+            (tend::review::WorkCloseState::LeftOpen, Some(reason)) => {
+                format!("left open: {reason}")
+            }
+            (tend::review::WorkCloseState::LeftOpen, None) => "left open".to_owned(),
+        };
+        let _ = writeln!(out, "task:       {line}");
+    }
     if let Some(verification) = &item.verification {
         render_verification(&mut out, verification, now);
         out.push_str("\nthe agent's account:\n");

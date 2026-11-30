@@ -107,6 +107,13 @@ impl WorkStore {
                 .and_then(|record| record.legacy_binding.clone()),
             created_at: previous.as_ref().map_or(now, |record| record.created_at),
         };
+        if previous
+            .as_ref()
+            .is_some_and(|previous| previous.metadata.stage != record.metadata.stage)
+            && crate::work_hold::is_held(&identity)
+        {
+            return Err(std::io::Error::other(crate::work_hold::HELD));
+        }
         self.persist_change(identity, record, previous).await
     }
 
@@ -165,9 +172,33 @@ impl WorkStore {
         if previous.as_ref() == Some(&record) {
             return Ok(record);
         }
+        if previous
+            .as_ref()
+            .is_some_and(|previous| previous.metadata.stage != record.metadata.stage)
+            && crate::work_hold::is_held(&identity)
+        {
+            return Err(crate::work_hold::HELD.into());
+        }
         self.persist_change(identity, record, previous)
             .await
             .map_err(|error| format!("saving the Work record: {error}"))
+    }
+
+    /// Write `record` to the file and memory even when memory already holds
+    /// it: a stage masked in memory after a failed write must still reach
+    /// the file (`work_accept`'s put-back).
+    pub(crate) async fn save_record(&mut self, record: WorkRecord) -> Result<WorkRecord, String> {
+        let previous = self.works.get(&record.identity).cloned();
+        self.persist_change(record.identity.clone(), record, previous)
+            .await
+            .map_err(|error| format!("saving the Work record: {error}"))
+    }
+
+    /// Put `record` back in memory only, when writing it failed: what is read
+    /// stays what was committed, while the file may still say otherwise
+    /// until the next write (`work_accept`'s journal finishes it).
+    pub(crate) fn restore_in_memory(&mut self, record: WorkRecord) {
+        self.works.insert(record.identity.clone(), record);
     }
 
     pub fn get(&self, identity: &WorkIdentity) -> Option<WorkRecord> {
@@ -226,19 +257,17 @@ impl WorkStore {
         &mut self,
         identity: WorkIdentity,
         record: WorkRecord,
-        previous: Option<WorkRecord>,
+        _previous: Option<WorkRecord>,
     ) -> std::io::Result<WorkRecord> {
-        self.works.insert(identity.clone(), record.clone());
+        // Saved first, then taken into memory: a caller cancelled during the
+        // write (or a failed write) leaves memory as it was, never ahead of
+        // the file.
         if let Some(path) = &self.path {
-            if let Err(error) = save(path, self.records()).await {
-                if let Some(previous) = previous {
-                    self.works.insert(identity, previous);
-                } else {
-                    self.works.remove(&identity);
-                }
-                return Err(error);
-            }
+            let mut next = self.works.clone();
+            next.insert(identity.clone(), record.clone());
+            save(path, next.into_values().collect()).await?;
         }
+        self.works.insert(identity, record.clone());
         Ok(record)
     }
 }

@@ -1008,6 +1008,21 @@ pub fn pane_pipeline(
     ))
 }
 
+/// The Work an agent pane tend launched is bound to (`tend new`, Start a
+/// task): the managed mark and the Work binding, with or without a pipeline
+/// alias. None for a pane tend did not launch or one bound to no Work.
+pub fn pane_work(pane: &str) -> Result<Option<tend::work::WorkIdentity>> {
+    validate_pane_id(pane)?;
+    if pane_option(pane, MANAGED_AGENT_OPTION)?.as_deref() != Some("1") {
+        return Ok(None);
+    }
+    let workspace = pane_option(pane, PANE_WORKSPACE_OPTION)?;
+    let work = pane_option(pane, PANE_WORK_OPTION)?;
+    Ok(workspace
+        .zip(work)
+        .map(|(workspace, work)| tend::work::WorkIdentity::new(workspace, work)))
+}
+
 /// Give `pane` a room-local handle if nothing has named it yet. Returns the
 /// alias the pane now answers to, or `None` when it already had one or the
 /// room has no free name left.
@@ -1851,6 +1866,149 @@ pub fn session_name_for_pane(pane: &str) -> Result<String> {
     Ok(session.to_string())
 }
 
+/// Whether `pane` is, right now, an agent pane tend launched for this Work:
+/// the managed mark and the Work binding tend sets when it starts one. A
+/// pane a person opened, or one bound to another Work, is not.
+pub fn owned_agent_pane(pane: &str, workspace: &str, work: &str) -> Result<bool> {
+    validate_pane_id(pane)?;
+    let output = tmux_output(&[
+        "display-message",
+        "-p",
+        "-t",
+        pane,
+        "#{pane_id}\t#{@tend_managed_agent}\t#{@tend_agent}\t#{@tend_agent_workspace_id}\t#{@tend_agent_work_id}",
+    ])?;
+    let fields: Vec<&str> = output.trim_end_matches('\n').split('\t').collect();
+    Ok(fields.len() == 5
+        && fields[0] == pane
+        && fields[1] == "1"
+        && !fields[2].trim().is_empty()
+        && fields[3].eq_ignore_ascii_case(workspace)
+        && fields[4].eq_ignore_ascii_case(work))
+}
+
+/// Which pane this is, beyond its id: the server it lives on and its
+/// process. A pane closed and another opened can reuse `%N`; not both.
+pub fn pane_incarnation(pane: &str) -> Result<String> {
+    validate_pane_id(pane)?;
+    Ok(tmux_output(&[
+        "display-message",
+        "-p",
+        "-t",
+        pane,
+        "#{socket_path}\t#{pane_pid}",
+    ])?
+    .trim()
+    .to_owned())
+}
+
+/// Every pane on every tmux server this user runs (each socket in the
+/// tmux socket directory, and the ambient one), with its current
+/// directory: a folder is free only if no server has a pane in it. `Err`
+/// when a server that is up could not be listed: the inventory would be
+/// incomplete. A socket whose server is gone (nothing listening) has no
+/// panes and is skipped.
+pub fn panes_on_every_server() -> std::result::Result<Vec<(String, PathBuf)>, String> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut sockets: Vec<PathBuf> = Vec::new();
+    // Other tmux servers live in the per-user socket directory; Windows
+    // (rmux) has no such directory, only the ambient server.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        let tmpdir =
+            std::env::var_os("TMUX_TMPDIR").map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
+        let uid = nix::unistd::getuid().as_raw();
+        let dir = tmpdir.join(format!("tmux-{uid}"));
+        match std::fs::read_dir(&dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry.map_err(|error| format!("{}: {error}", dir.display()))?;
+                    let kind = entry
+                        .file_type()
+                        .map_err(|error| format!("{}: {error}", entry.path().display()))?;
+                    if kind.is_socket() {
+                        sockets.push(entry.path());
+                    }
+                }
+            }
+            // No tmux server has run as this user.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("{}: {error}", dir.display())),
+        }
+    }
+    let mut panes = Vec::new();
+    let format = "#{socket_path}:#{pane_id}\t#{pane_current_path}";
+    let mut read = |output: String| {
+        for line in output.lines() {
+            if let Some((pane, path)) = line.split_once('\t') {
+                panes.push((pane.to_owned(), PathBuf::from(path)));
+            }
+        }
+    };
+    match tmux_output_allow_no_server(&["list-panes", "-a", "-F", format]) {
+        Ok(output) => read(output),
+        Err(error) => return Err(format!("the current tmux server: {error:#}")),
+    }
+    for socket in sockets {
+        let output = std::process::Command::new("tmux")
+            .arg("-S")
+            .arg(&socket)
+            .args(["list-panes", "-a", "-F", format])
+            .env_remove("TMUX")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|error| format!("{}: {error}", socket.display()))?;
+        if output.status.success() {
+            read(String::from_utf8_lossy(&output.stdout).into_owned());
+            continue;
+        }
+        if !server_gone(&String::from_utf8_lossy(&output.stderr)) {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("{}: {}", socket.display(), stderr.trim()));
+        }
+    }
+    panes.sort();
+    panes.dedup();
+    Ok(panes)
+}
+
+/// Whether tmux's error says nothing is listening on the socket (a server
+/// that exited), as opposed to one it could not reach (permission denied, a
+/// hung server), whose panes are unknown.
+fn server_gone(stderr: &str) -> bool {
+    stderr.contains("no server running")
+        || (stderr.contains("error connecting to")
+            && (stderr.contains("Connection refused")
+                || stderr.contains("No such file or directory")))
+}
+
+/// Every pane on the server with its window and current directory.
+pub fn all_pane_paths() -> Result<Vec<(String, String, PathBuf)>> {
+    Ok(tmux_output_allow_no_server(&[
+        "list-panes",
+        "-a",
+        "-F",
+        "#{pane_id}\t#{window_id}\t#{pane_current_path}",
+    ])?
+    .lines()
+    .filter_map(|line| {
+        let mut fields = line.splitn(3, '\t');
+        Some((
+            fields.next()?.to_owned(),
+            fields.next()?.to_owned(),
+            PathBuf::from(fields.next()?),
+        ))
+    })
+    .collect())
+}
+
+/// Close one pane. Errors when tmux refuses.
+pub fn kill_pane(pane: &str) -> Result<()> {
+    validate_pane_id(pane)?;
+    tmux_status(&["kill-pane", "-t", pane])
+}
+
 pub fn cleanup_pane(pane: &str) {
     if validate_pane_id(pane).is_ok() {
         let _ = tmux_status(&["kill-pane", "-t", pane]);
@@ -2641,6 +2799,21 @@ mod tests {
             legacy_binding: None,
             created_at: time::OffsetDateTime::UNIX_EPOCH,
         }
+    }
+
+    #[test]
+    fn only_a_server_that_is_gone_counts_as_having_no_panes() {
+        assert!(server_gone("no server running on /tmp/tmux-501/x"));
+        assert!(server_gone(
+            "error connecting to /tmp/tmux-501/x (Connection refused)"
+        ));
+        assert!(server_gone(
+            "error connecting to /tmp/tmux-501/x (No such file or directory)"
+        ));
+        assert!(!server_gone(
+            "error connecting to /tmp/tmux-501/x (Permission denied)"
+        ));
+        assert!(!server_gone("server exited unexpectedly"));
     }
 
     #[test]

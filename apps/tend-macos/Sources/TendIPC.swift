@@ -1693,7 +1693,10 @@ actor TendIPCClient {
         ).decisionQueue?.value
     }
 
-    func decideReview(id: String, disposition: TendReviewDisposition, note: String?) async throws {
+    /// Decides a review item; the answer carries what accepting it did to
+    /// its task (`work_close`, `work_accept_done_v1`).
+    @discardableResult
+    func decideReview(id: String, disposition: TendReviewDisposition, note: String?) async throws -> TendReviewItem? {
         var request: [String: Any] = [
             "protocol": Self.protocolVersion,
             "kind": "review_dispose",
@@ -1702,7 +1705,20 @@ actor TendIPCClient {
             "by": ["kind": "user", "label": "Tend.app"],
         ]
         if let note, !note.isEmpty { request["note"] = note }
-        _ = try await call(request)
+        return try await call(request).reviewItem
+    }
+
+    /// The newest result filed on a task (`work_record_show`, newest one),
+    /// or nil when it has none or the daemon cannot say.
+    func newestTaskResult(_ identity: TendWorkIdentity) async throws -> TendReviewItem? {
+        guard capabilities.contains("work_recent_results_v1") else { return nil }
+        let response = try await call([
+            "protocol": Self.protocolVersion,
+            "kind": "work_record_show",
+            "identity": ["workspace_id": identity.workspaceID, "work_id": identity.workID],
+            "newest": 1,
+        ])
+        return response.reviewItems?.last
     }
 
     /// Records that the person reviewed a result, asked and accepted in one

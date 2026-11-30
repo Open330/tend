@@ -205,6 +205,88 @@ pub fn parse_output(output: &WorkCommandOutput) -> Result<serde_json::Value, Tas
     ))
 }
 
+/// What a person does with a task after accepting its result (C2-C), run
+/// as `tend work pr|cleanup <workspace>/<work> --json` like a start is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinishAction {
+    /// `tend work pr --dry-run`.
+    PrPreview,
+    /// `tend work pr --expect TOKEN`: push and `gh pr create`.
+    Pr,
+    /// `tend work cleanup --dry-run`.
+    CleanupPreview,
+    /// `tend work cleanup --expect TOKEN`.
+    Cleanup,
+}
+
+/// Bounds a push and `gh pr create` too.
+pub const FINISH_LIMITS: WorkCommandLimits = WorkCommandLimits {
+    timeout: std::time::Duration::from_secs(120),
+    max_output_bytes: work_control::MAX_WORK_COMMAND_OUTPUT_BYTES,
+};
+
+impl FinishAction {
+    /// The argv, or why the request is refused before anything runs.
+    pub fn arguments(
+        self,
+        identity: &WorkIdentity,
+        token: Option<&str>,
+    ) -> Result<Vec<String>, String> {
+        crate::work::validate_identity(identity)?;
+        if identity.workspace_id.starts_with('-') {
+            return Err("workspace id cannot start with '-'".into());
+        }
+        let command = match self {
+            Self::PrPreview | Self::Pr => "pr",
+            Self::CleanupPreview | Self::Cleanup => "cleanup",
+        };
+        let mut args = vec![
+            "work".to_owned(),
+            command.to_owned(),
+            format!("{}/{}", identity.workspace_id, identity.work_id),
+            "--json".to_owned(),
+        ];
+        match (self, token) {
+            (Self::PrPreview | Self::CleanupPreview, _) => args.push("--dry-run".into()),
+            (Self::Pr | Self::Cleanup, Some(token))
+                if !token.is_empty()
+                    && token.len() <= 64
+                    && token.chars().all(|ch| ch.is_ascii_hexdigit()) =>
+            {
+                args.extend(["--expect".into(), token.to_owned()]);
+            }
+            (Self::Pr | Self::Cleanup, _) => {
+                return Err("pass the token the preview gave".into());
+            }
+        }
+        Ok(args)
+    }
+}
+
+/// Run one [`FinishAction`] on this host with the `tend` next to tendd.
+///
+/// # Errors
+/// The refusal or failure, in the child's words.
+pub async fn finish(
+    action: FinishAction,
+    identity: &WorkIdentity,
+    token: Option<&str>,
+    socket: Option<&std::path::Path>,
+) -> Result<serde_json::Value, String> {
+    let args = action.arguments(identity, token)?;
+    let output = work_control::execute_work_command(
+        &work_control::resolve_tend_binary(),
+        &args,
+        None,
+        socket,
+        FINISH_LIMITS,
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    parse_output(&output).map_err(|failure| failure.message)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,6 +297,33 @@ mod tests {
             selected: "/src/app".into(),
             ..TaskStartRequest::default()
         }
+    }
+
+    #[test]
+    fn finish_arguments_preview_or_carry_a_checked_token() {
+        let task = WorkIdentity::new("app", "TASK-1");
+        assert_eq!(
+            FinishAction::PrPreview.arguments(&task, None).unwrap(),
+            ["work", "pr", "app/TASK-1", "--json", "--dry-run"]
+        );
+        assert_eq!(
+            FinishAction::Cleanup
+                .arguments(&task, Some("00ff"))
+                .unwrap(),
+            [
+                "work",
+                "cleanup",
+                "app/TASK-1",
+                "--json",
+                "--expect",
+                "00ff"
+            ]
+        );
+        assert!(FinishAction::Pr.arguments(&task, None).is_err());
+        assert!(FinishAction::Pr.arguments(&task, Some("--force")).is_err());
+        assert!(FinishAction::PrPreview
+            .arguments(&WorkIdentity::new("-app", "TASK-1"), None)
+            .is_err());
     }
 
     #[test]

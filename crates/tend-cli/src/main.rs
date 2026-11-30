@@ -48,6 +48,7 @@ mod stale_agents;
 mod start;
 mod stats;
 mod swap;
+mod task_finish;
 mod task_start;
 mod theme;
 mod time_range;
@@ -1067,6 +1068,13 @@ enum WorkCmd {
     Close(tmux_work::WorkCloseArgs),
     /// Counterpart to `up`: close the work window and every agent in it.
     Down(tmux_work::WorkCloseArgs),
+    /// Open a pull request from a task's own branch: `--dry-run` shows
+    /// the remote, branch and base, then `--expect TOKEN` pushes and runs
+    /// `gh pr create`.
+    Pr(task_finish::Args),
+    /// Close the agents tend started for a task and remove its clean
+    /// worktree. Panes a person opened and trees with changes stay.
+    Cleanup(task_finish::Args),
     /// Print the routes, pipelines, message skills, and built-in presets a
     /// Work launcher can offer, so a GUI never has to parse config.toml.
     Options(work_options::OptionsArgs),

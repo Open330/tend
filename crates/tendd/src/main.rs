@@ -361,6 +361,13 @@ async fn run() -> Result<()> {
     let work_store = Arc::new(tokio::sync::Mutex::new(
         tend::dashboard::work_store::WorkStore::load(paths::default_dashboard_work_file()),
     ));
+    // A task whose result was accepted before a crash closed it: close it
+    // now (`work_accept_done_v1`). Same rule as the completions above.
+    if owns_data_dir {
+        for item in tend::work_accept::settle(&reviews, &work_store, Some(&pipeline_runs)).await {
+            tracing::info!(item = %item.id, close = ?item.work_close, "finished closing an accepted task");
+        }
+    }
 
     // The set of backends this daemon observes simultaneously — tmux + herdr
     // during a migration (see `docs/MULTI_HOST.md`). Resolution honors
@@ -620,6 +627,7 @@ async fn run() -> Result<()> {
             session_activity_path: dashboard_session_activity_path,
             work_store_path: paths::default_dashboard_work_file(),
             work_store: Some(work_store.clone()),
+            socket_path: Some(socket.clone()),
             reviews: Some(reviews.clone()),
             decision_audit_path: paths::data_dir()
                 .map(|dir| dir.join("tend").join("dashboard-decisions.jsonl")),
