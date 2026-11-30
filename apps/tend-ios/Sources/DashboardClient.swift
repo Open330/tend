@@ -803,7 +803,8 @@ struct DashboardClient: Sendable {
     func setLater(_ card: LaterCard, choice: String?) async throws {
         let calendar = Calendar.current
         let tomorrow = calendar.date(byAdding: .day, value: 1, to: Date())
-            .map { ISO8601DateFormatter().string(from: calendar.startOfDay(for: $0)) }
+            .flatMap { calendar.date(bySettingHour: 9, minute: 0, second: 0, of: $0) }
+            .map { ISO8601DateFormatter().string(from: $0) }
         let body: [String: Any] = [
             "id": card.id, "revision": card.revision,
             "choice": choice as Any? ?? NSNull(),

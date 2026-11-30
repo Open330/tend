@@ -152,7 +152,10 @@ pub(super) enum RequestBody {
         choice: crate::provider_approval::Choice,
     },
     #[cfg(feature = "dashboard")]
-    HomeTurn,
+    HomeTurn {
+        #[serde(default)]
+        details: bool,
+    },
     #[cfg(feature = "dashboard")]
     HomeLater {
         request: crate::home_board::LaterRequest,

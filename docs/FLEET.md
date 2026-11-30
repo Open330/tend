@@ -200,7 +200,8 @@ for the machine interface.
 `tend fleet status` and `tend status` show the fleet’s **Your turn** count
 from the daemon. It matches Home, deduplicates decisions seen through
 several relays, and adds `+` when coverage is partial. Host selection
-narrows the table. Older daemons report per-host `ATTN` queue counts.
+narrows the table. `ATTN` shows each host's share of the fleet count.
+Older daemons report per-host queue counts.
 
 When the selector contains only the controller's `local` node, Fleet watch
 delegates to the full native `tend watch` surface. There is no redundant host

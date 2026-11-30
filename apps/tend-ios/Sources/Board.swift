@@ -550,17 +550,19 @@ struct DeviceHome: Decodable, Hashable, Sendable {
 
         let later: LaterCard?
         let older: Bool
+        let overdue: Bool
 
         func decision(local: [String: Bool], fyi: Bool? = nil) -> PendingDecision? {
             guard case .decision(let entry, let host, let actionable, let tells) = item else { return nil }
             var decision = PendingDecision(entry, host: host, hostIsLocal: local[host] ?? false, decidable: actionable, fyi: fyi ?? tells)
             decision.later = later
             decision.older = older
+            decision.overdue = overdue
             return decision
         }
 
         private enum Keys: String, CodingKey {
-            case kind, host, actionable, attention, authority, older
+            case kind, host, actionable, attention, authority, older, overdue
             case laterRevision = "later_revision"
         }
 
@@ -570,6 +572,7 @@ struct DeviceHome: Decodable, Hashable, Sendable {
             let revision = (try? values.decodeIfPresent(String.self, forKey: .laterRevision)) ?? nil
             later = authority.flatMap { id in revision.map { LaterCard(id: id, revision: $0) } }
             older = (try? values.decodeIfPresent(Bool.self, forKey: .older)) ?? false
+            overdue = (try? values.decodeIfPresent(Bool.self, forKey: .overdue)) ?? false
             let kind = (try? values.decodeIfPresent(String.self, forKey: .kind)) ?? nil
             if kind == "unit" {
                 item = (try? BoardUnit(from: decoder)).map(Parsed.unit)
@@ -836,6 +839,13 @@ struct DeviceHome: Decodable, Hashable, Sendable {
 
     /// Every item in a lane, in order.
     func items(_ lane: Lane) -> [BoardItem] { (lanes[lane] ?? []).flatMap(\.items) }
+
+    var overdue: [BoardItem] {
+        items(.yourTurn).filter { item in
+            if case .decision(let decision) = item { return decision.overdue }
+            return false
+        }
+    }
 
     var decisions: [PendingDecision] {
         (items(.yourTurn) + older).compactMap { if case .decision(let d) = $0 { d } else { nil } }

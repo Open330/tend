@@ -389,11 +389,14 @@ nobody to answer it, and Seen clears it after its sender is gone.
 Later is an operator's choice, shared across their linked devices, including
 decide-only devices for cards they can see. A device uses the account that
 approved its pairing. Local Mac and CLI access share the dashboard token’s
-owner profile. Each card offers one hour,
-tomorrow, and until it changes. Tomorrow uses the next midnight in the device’s time zone. The deadline caps any deferral. A card
+owner profile. With OIDC, set `owner_subject` under `[dashboard.login]` to
+the owner's subject at the configured issuer to link that sign-in and its
+paired devices to the same profile. Each card offers one hour,
+tomorrow, and until it changes. Tomorrow uses 9 a.m. the next day in the device’s time zone. The deadline caps any deferral. A card
 returns when the chosen time or deadline arrives, or when the asker sends a
 new message or its decision state changes. Heartbeats leave deferrals alone.
-Overdue/Deferred keeps these cards findable.
+Overdue/Deferred shows cards put aside in Later and decisions with an
+elapsed deadline. Overdue decisions also stay in Your turn.
 
 Your turn folds asks after 72 hours without activity into **Older (N)**.
 An ask with a deadline stays out of Older. Older cards still count.
@@ -405,3 +408,7 @@ authoritative item ID, even when several relays report them. It excludes
 account-limit errors, which appear under **Needs account**. An incomplete
 fleet read shows the known count as **N+**. CLI status and fleet status,
 Mac, web and iOS use this same count.
+
+`tend status --all` lists Older and Overdue/Deferred cards with their IDs.
+Use `tend review later <id> 1h|tomorrow|change|clear` to defer a card or
+bring it back from the terminal.

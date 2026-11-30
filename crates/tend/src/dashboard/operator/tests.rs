@@ -24,6 +24,7 @@ fn login_config(issuer: &str) -> LoginConfig {
         public_url: PUBLIC.into(),
         issuer_url: issuer.into(),
         client_id: "tend".into(),
+        owner_subject: None,
         client_secret_env: None,
         required_group: Some("operator".into()),
         groups_claim: None,

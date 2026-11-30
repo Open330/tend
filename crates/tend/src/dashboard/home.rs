@@ -147,51 +147,59 @@ pub(super) async fn board_handler(
     Query(query): Query<HomeQuery>,
     headers: HeaderMap,
 ) -> Response {
-    let (actor, _) = later_scope(&state, &headers, None);
+    let Some((actor, _)) = later_scope(&state, &headers, None) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
     Json(scoped_board(&state, query.limit.unwrap_or(DEFAULT_LIMIT), &actor, false).await)
         .into_response()
 }
 
 /// A paired device shares the account that approved it. A local operator
 /// and the dashboard's single operator token share the local owner profile.
-pub(super) fn later_scope(
+fn later_scope(
     state: &AppState,
     headers: &HeaderMap,
     device: Option<&super::devices::DeviceAuth>,
-) -> (String, bool) {
+) -> Option<(String, bool)> {
     if let Some(device) = device {
-        return (
-            linked_operator(&device.approved_by),
+        return Some((
+            linked_operator(state, &device.approved_by),
             device.scope == super::devices::Scope::Decide,
-        );
+        ));
     }
-    let account = match super::operator::authenticate(
+    let actor = match super::operator::authenticate(
         state.config.token.as_deref(),
         &state.operator,
         headers,
-    ) {
-        Some(super::operator::OperatorAuth::Session) => state
-            .operator
-            .account(headers)
-            .map(|(issuer, subject, _)| (issuer, subject)),
-        _ => None,
+    )? {
+        super::operator::OperatorAuth::Session => {
+            let (issuer, subject, _) = state.operator.account(headers)?;
+            actor_key(state, Some((&issuer, &subject)))
+        }
+        super::operator::OperatorAuth::Bearer => actor_key(state, None),
     };
-    (
-        actor_key(
-            account
-                .as_ref()
-                .map(|(issuer, subject)| (issuer.as_str(), subject.as_str())),
-        ),
-        false,
-    )
+    Some((actor, false))
 }
 
-fn actor_key(account: Option<(&str, &str)>) -> String {
-    account.map_or_else(|| "owner".to_owned(), |account| json!(account).to_string())
+fn actor_key(state: &AppState, account: Option<(&str, &str)>) -> String {
+    let Some((issuer, subject)) = account else {
+        return "owner".to_owned();
+    };
+    if state.config.login.as_ref().is_some_and(|login| {
+        login.issuer_url == issuer && login.owner_subject.as_deref() == Some(subject)
+    }) {
+        "owner".to_owned()
+    } else {
+        json!([issuer, subject]).to_string()
+    }
 }
 
-pub(super) fn linked_operator(approved_by: &super::devices::ApprovedBy) -> String {
+pub(super) fn linked_operator(
+    state: &AppState,
+    approved_by: &super::devices::ApprovedBy,
+) -> String {
     actor_key(
+        state,
         approved_by
             .issuer
             .as_deref()
@@ -231,7 +239,9 @@ pub(super) async fn later_handler(
     device: Option<axum::Extension<super::devices::DeviceAuth>>,
     Json(request): Json<home_board::LaterRequest>,
 ) -> Response {
-    let (actor, decide_only) = later_scope(&state, &headers, device.as_deref());
+    let Some((actor, decide_only)) = later_scope(&state, &headers, device.as_deref()) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
     match set_later(&state, &actor, request, decide_only).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => refusal(StatusCode::CONFLICT, &error),
@@ -245,7 +255,9 @@ pub(super) async fn turn_handler(
     headers: HeaderMap,
     device: Option<axum::Extension<super::devices::DeviceAuth>>,
 ) -> Response {
-    let (actor, _) = later_scope(&state, &headers, device.as_deref());
+    let Some((actor, _)) = later_scope(&state, &headers, device.as_deref()) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
     let board = scoped_board(&state, DEFAULT_LIMIT, &actor, true).await;
     let mut response = super::devices::turn_board(&board);
     for key in ["hosts", "backlog", "agent_count", "reviewed_marks"] {

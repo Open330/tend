@@ -27,7 +27,7 @@ pub struct LaterRequest {
     pub revision: String,
     /// None clears the deferral.
     pub choice: Option<LaterChoice>,
-    /// The next midnight in the operator's time zone.
+    /// 09:00 tomorrow in the operator's time zone.
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub tomorrow: Option<OffsetDateTime>,
 }
@@ -100,9 +100,9 @@ impl Store {
                 let date = now.date().next_day().ok_or("invalid date")?;
                 let until = request
                     .tomorrow
-                    .unwrap_or_else(|| date.midnight().assume_utc());
-                if until <= now || until > now + Duration::hours(26) {
-                    return Err("tomorrow must be the next midnight".into());
+                    .unwrap_or_else(|| date.with_time(time::macros::time!(9:00)).assume_utc());
+                if until <= now || until > now + Duration::hours(35) {
+                    return Err("tomorrow must be within the next 35 hours".into());
                 }
                 Some(until)
             }
@@ -264,6 +264,7 @@ fn apply(board: &mut Value, marks: Option<&Marks>, decide_only: bool, now: Offse
     let mut your_turn = 0;
     let mut actionable = 0;
     let mut older_count = 0;
+    let mut overdue_count = 0;
     let mut cant_answer = 0;
     for card in cards(board, "needs_you").chain(cards(board, "fyi")) {
         if !visible(card, decide_only) {
@@ -288,6 +289,10 @@ fn apply(board: &mut Value, marks: Option<&Marks>, decide_only: bool, now: Offse
                     card["older"] = json!(true);
                     older_count += 1;
                 }
+                if deadline(&card).is_some_and(|at| at <= now) {
+                    card["overdue"] = json!(true);
+                    overdue_count += 1;
+                }
             } else {
                 cant_answer += 1;
             }
@@ -298,6 +303,7 @@ fn apply(board: &mut Value, marks: Option<&Marks>, decide_only: bool, now: Offse
     board["counts"]["actionable"] = json!(actionable);
     board["counts"]["fyi"] = json!(fyi.len());
     board["counts"]["older"] = json!(older_count);
+    board["counts"]["overdue"] = json!(overdue_count);
     board["counts"]["deferred"] = json!(deferred.len());
     board["counts"]["needs_account"] = json!(account.len());
     let deferred_unanswerable = deferred
@@ -319,27 +325,63 @@ fn apply(board: &mut Value, marks: Option<&Marks>, decide_only: bool, now: Offse
     board["lanes"]["needs_account"] = lane(account, account_count);
 }
 
-/// The Mac already projects the cards from IPC. Give it the visible routing
-/// IDs, triage state and the daemon's canonical count without duplicating
-/// the card bodies on the wire.
-pub fn turn_summary(board: &Value) -> Value {
+/// Wire projection for local Home clients, the fleet status table,
+/// and the operator's expanded terminal status.
+pub fn turn_summary(board: &Value, details: bool) -> Value {
+    let local = board["hosts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|host| host["local"] == true)
+        .and_then(|host| str_of(host, "alias"));
     let cards = ["needs_you", "fyi", "deferred", "needs_account"]
         .into_iter()
         .flat_map(|lane| {
-            cards(board, lane).filter_map(move |card| Some((
-            str_of(card, "id")?.to_owned(),
-            json!({
-                "lane": lane, "revision": card["later_revision"],
-                "older": card["older"],
-                "request_id": card["entry"]["request_id"],
-                "session_id": card["focus"]["session_id"],
-                "local": card["local"].as_bool().or_else(|| card["focus"]["local"].as_bool()),
-                "review": card["entry"]["kind"] == "review",
+            cards(board, lane).filter_map(move |card| {
+                let id = str_of(card, "id")?;
+                let entry = &card["entry"];
+                let mut summary = json!({
+                    "lane": lane, "revision": card["later_revision"],
+                    "older": card["older"],
+                    "overdue": card["overdue"],
+                    "request_id": entry["request_id"],
+                    "review_id": entry["id"],
+                    "session_id": card["focus"]["session_id"],
+                    "host": str_of(card, "host").or_else(|| str_of(&card["focus"], "host"))
+                        .or_else(|| card.pointer("/host_aliases/0").and_then(Value::as_str)).or(local),
+                    "local": card["local"].as_bool().or_else(|| card["focus"]["local"].as_bool()),
+                    "review": entry["kind"] == "review",
+                    "counted": lane == "needs_you" && entry.get("unanswerable").is_none(),
+                });
+                if details {
+                    summary["title"] = json!(entry.pointer("/decision/needed").and_then(Value::as_str)
+                        .or_else(|| str_of(entry, "body"))
+                        .or_else(|| str_of(entry, "summary"))
+                        .or_else(|| str_of(card, "headline"))
+                        .or_else(|| str_of(card, "title"))
+                        .and_then(super::first_line));
+                    summary["deferred_until"] = card["deferred_until"].clone();
+                }
+                Some((id.to_owned(), summary))
             })
-        )))
         })
         .collect::<serde_json::Map<_, _>>();
-    json!({ "counts": board["counts"], "cards": cards })
+    let partial_hosts: Vec<_> = board["decision_hosts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|host| {
+            host["truncated"] == true
+                || host["covers"]
+                    .as_array()
+                    .is_none_or(|covers| covers.len() < 3)
+                || host["unavailable"]
+                    .as_array()
+                    .is_some_and(|reasons| !reasons.is_empty())
+        })
+        .filter_map(|host| str_of(host, "alias"))
+        .collect();
+    json!({ "counts": board["counts"], "cards": cards, "partial_hosts": partial_hosts })
 }
 
 #[cfg(test)]
@@ -412,6 +454,8 @@ mod tests {
         apply(&mut due, Some(&marks), false, now + Duration::minutes(30));
         assert_eq!(due["counts"]["your_turn"], 4);
         assert_eq!(due["counts"]["deferred"], 0);
+        assert_eq!(due["counts"]["overdue"], 1);
+        assert_eq!(card(&due, "needs_you", "deadline")["overdue"], true);
 
         marks.get_mut(authority).unwrap().until = None;
         let mut unchanged = ask.clone();

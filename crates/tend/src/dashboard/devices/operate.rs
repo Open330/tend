@@ -968,6 +968,7 @@ fn device_decision(item: &Map<String, Value>) -> Value {
         "authority",
         "later_revision",
         "older",
+        "overdue",
         "deferred_until",
     ] {
         if let Some(v) = item.get(field) {
@@ -1091,10 +1092,9 @@ pub(super) fn device_board(board: &Value, history: Option<&Value>) -> Value {
 /// `GET /api/device/home`: Home's board for an `operate` device.
 pub(super) async fn home(
     State(state): State<AppState>,
-    headers: axum::http::HeaderMap,
     device: axum::Extension<super::DeviceAuth>,
 ) -> Response {
-    let (actor, _) = crate::dashboard::home::later_scope(&state, &headers, Some(&device));
+    let actor = crate::dashboard::home::linked_operator(&state, &device.approved_by);
     let (board, history) = tokio::join!(
         crate::dashboard::home::scoped_board(&state, 100, &actor, false),
         crate::dashboard::decisions::history_json(&state, 100, false)

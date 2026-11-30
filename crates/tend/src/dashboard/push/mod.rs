@@ -352,7 +352,7 @@ impl Push {
             .filter(|device| targets.iter().any(|target| target.device == device.id))
         {
             let operate = device.scope == super::devices::Scope::Operate;
-            let actor = super::home::linked_operator(&device.approved_by);
+            let actor = super::home::linked_operator(state, &device.approved_by);
             let key = (actor.clone(), operate);
             let badge = if let Some(badge) = by_scope.get(&key) {
                 *badge

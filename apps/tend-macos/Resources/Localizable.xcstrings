@@ -181,6 +181,16 @@
         }
       }
     },
+    "Overdue" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "기한 경과"
+          }
+        }
+      }
+    },
     "Overdue/Deferred (%lld)" : {
       "localizations" : {
         "ko" : {

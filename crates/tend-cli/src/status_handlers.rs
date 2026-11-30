@@ -33,6 +33,9 @@ pub(super) async fn cmd_status(
     }
     if agents.is_empty() && (all || flat) {
         println!("no active agents");
+        if all && !flat {
+            print_folded_cards(client).await;
+        }
         return Ok(());
     }
     // Resolve the full pane inventory once so `pane_display` does N lookups
@@ -102,7 +105,14 @@ pub(super) async fn cmd_status(
     if let Some(sources) = sources {
         println!("{sources}");
     }
+    print_folded_cards(client).await;
     Ok(())
+}
+
+async fn print_folded_cards(client: &Client) {
+    if let Ok(board) = client.home_turn_details().await {
+        print!("{}", crate::status_triage::folded_cards(&board));
+    }
 }
 
 /// `tend status -v`: where each row's current state came from. A heuristic

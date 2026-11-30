@@ -29,6 +29,7 @@ struct PendingDecision: Identifiable, Hashable, Sendable {
     var fyi = false
     var later: LaterCard?
     var older = false
+    var overdue = false
 
     var id: String {
         switch kind {

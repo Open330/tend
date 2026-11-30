@@ -437,7 +437,7 @@ pub(crate) async fn run_fleet(
                         {
                             println!("Needs account ({count})");
                         }
-                        Some(std::collections::BTreeMap::new())
+                        Some(attention_from_board(board, &snapshot.hosts))
                     } else {
                         Some(decide_counts(client, &snapshot.hosts).await)
                     };
@@ -1377,6 +1377,40 @@ async fn decide_counts(
         .collect()
 }
 
+fn attention_from_board(
+    board: &serde_json::Value,
+    hosts: &[FleetHostSnapshot],
+) -> std::collections::BTreeMap<String, String> {
+    let mut counts = std::collections::HashMap::new();
+    for card in board["cards"]
+        .as_object()
+        .into_iter()
+        .flat_map(serde_json::Map::values)
+    {
+        if let Some(host) = card["host"].as_str().filter(|_| card["counted"] == true) {
+            *counts.entry(host).or_insert(0usize) += 1;
+        }
+    }
+    let partial: std::collections::HashSet<_> = board["partial_hosts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    hosts
+        .iter()
+        .map(|host| {
+            let count = counts.get(host.alias.as_str()).copied().unwrap_or(0);
+            let suffix = if partial.contains(host.alias.as_str()) {
+                "+"
+            } else {
+                ""
+            };
+            (host.alias.clone(), format!("{count}{suffix}"))
+        })
+        .collect()
+}
+
 fn render_hosts_with(
     hosts: &[FleetHostSnapshot],
     output: HostOutputArg,
@@ -1393,9 +1427,6 @@ fn render_hosts_with(
         _ => host_column_value(host, kind, now),
     };
     let mut columns = host_columns(output, label_columns, show_labels, terminal_width);
-    if attention.is_some_and(std::collections::BTreeMap::is_empty) {
-        columns.retain(|column| !matches!(column.kind, HostColumnKind::Attention));
-    }
     let now = time::OffsetDateTime::now_utc();
     for column in &mut columns {
         let content_width = hosts

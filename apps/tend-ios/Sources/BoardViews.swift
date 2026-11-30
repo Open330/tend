@@ -203,9 +203,17 @@ struct BoardYourTurn: View {
                 ForEach(board.older) { BoardItemView(item: $0) }
             }
         }
-        if !board.deferred.isEmpty {
-            DisclosureGroup("Overdue/Deferred (\(board.deferred.count))") {
-                ForEach(board.deferred) { BoardItemView(item: $0, deferred: true) }
+        let overdue = board.overdue
+        if !board.deferred.isEmpty || !overdue.isEmpty {
+            DisclosureGroup("Overdue/Deferred (\(board.deferred.count + overdue.count))") {
+                if !overdue.isEmpty {
+                    Text("Overdue").font(TendType.meta.weight(.semibold))
+                    ForEach(overdue) { BoardItemView(item: $0) }
+                }
+                if !board.deferred.isEmpty {
+                    Text("Later").font(TendType.meta.weight(.semibold))
+                    ForEach(board.deferred) { BoardItemView(item: $0, deferred: true) }
+                }
             }
             .accessibilityIdentifier("deferredGroup")
         }

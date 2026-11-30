@@ -680,6 +680,7 @@ function serverDecision(item, sections) {
     laterID: item.authority || item.id,
     laterRevision: item.later_revision,
     older: item.older === true,
+    overdue: item.overdue === true,
     project: item.system ? TEND_PROJECT : item.repo || "",
     actionable: item.actionable !== false,
     system: item.system === true,
@@ -775,6 +776,7 @@ export function fromServerBoard(server, { history = null, filter = {}, now = Dat
     };
     if (lane === "needsYou") {
       result[lane].deferred = deferred.filter(keep);
+      result[lane].overdue = visible.filter((unit) => unit.overdue);
       result[lane].account = account.filter(keep);
       result[lane].cantAnswer = cantAnswerGroup(all, sections, filter);
       // tendd's unfiltered number when it gives one.

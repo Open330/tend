@@ -941,7 +941,7 @@ function laterMenu(unit) {
     state.results.delete(key);
     try {
       const now = new Date();
-      const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+      const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 9);
       await write("/api/decisions/later", {
         id: unit.laterID,
         revision: unit.laterRevision,
@@ -1056,7 +1056,22 @@ function renderLane(lane, data) {
   // One "Earlier" row: everything idle over a day, folded, never closed.
   if (lane === "needsYou") {
     fold(data.older, open.older, S.olderCount, S.hideOlder, () => (open.older = !open.older));
-    fold(data.deferred, open.deferred, S.deferredCount, S.hideDeferred, () => (open.deferred = !open.deferred));
+    const deferred = data.deferred || [];
+    const overdue = data.overdue || [];
+    if (deferred.length || overdue.length) {
+      body.append(button(open.deferred ? S.hideDeferred : S.deferredCount(deferred.length + overdue.length), () => {
+        open.deferred = !open.deferred;
+        render();
+      }, "btn ghost small fold"));
+      if (open.deferred) {
+        for (const [word, cards] of [[S.overdue, overdue], [S.later, deferred]]) {
+          if (cards.length) {
+            body.append(el("div", "project", word));
+            for (const card of cards) body.append(unitCard(card));
+          }
+        }
+      }
+    }
     fold(data.account, open.account, S.accountCount, S.hideAccount, () => (open.account = !open.account));
   } else {
     fold(data.older, open.older, S.earlierCount, S.hideEarlier, () => (open.older = !open.older), data.earlier ?? data.older?.length);

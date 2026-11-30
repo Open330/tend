@@ -1029,6 +1029,7 @@ struct FleetTurnSummary: Decodable, Equatable, Sendable {
         let lane: String
         let revision: String
         let older: Bool?
+        let overdue: Bool?
     }
 
     let counts: Counts
@@ -1644,7 +1645,8 @@ actor TendIPCClient {
     func setLater(id: String, revision: String, choice: String?) async throws {
         let calendar = Calendar.current
         let tomorrow = calendar.date(byAdding: .day, value: 1, to: Date())
-            .map { ISO8601DateFormatter().string(from: calendar.startOfDay(for: $0)) }
+            .flatMap { calendar.date(bySettingHour: 9, minute: 0, second: 0, of: $0) }
+            .map { ISO8601DateFormatter().string(from: $0) }
         let request: [String: Any] = [
             "id": id, "revision": revision, "choice": choice as Any? ?? NSNull(),
             "tomorrow": tomorrow as Any? ?? NSNull(),

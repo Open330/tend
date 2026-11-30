@@ -14,7 +14,16 @@ fn field<T: serde::de::DeserializeOwned>(
 impl Client {
     /// Fleet-wide Your turn for the local operator.
     pub async fn home_turn(&self) -> Result<serde_json::Value, RuntimeError> {
-        let request = serde_json::json!({"protocol": PROTOCOL_VERSION, "kind": "home_turn"});
+        self.read_home_turn(false).await
+    }
+
+    /// The expanded operator status includes a one-line title for each card.
+    pub async fn home_turn_details(&self) -> Result<serde_json::Value, RuntimeError> {
+        self.read_home_turn(true).await
+    }
+
+    async fn read_home_turn(&self, details: bool) -> Result<serde_json::Value, RuntimeError> {
+        let request = serde_json::json!({"protocol": PROTOCOL_VERSION, "kind": "home_turn", "details": details});
         let response = self
             .call_with_timeout(&request, Duration::from_secs(9))
             .await?;
@@ -22,6 +31,28 @@ impl Client {
             return Err(super::response_error(&response));
         }
         field(&response, "home_turn")
+    }
+
+    /// Store a deferral for the card revision the local operator read.
+    pub async fn home_later(
+        &self,
+        id: &str,
+        revision: &str,
+        choice: Option<&str>,
+        tomorrow: Option<&str>,
+    ) -> Result<(), RuntimeError> {
+        let request = serde_json::json!({
+            "protocol": PROTOCOL_VERSION, "kind": "home_later",
+            "request": {"id": id, "revision": revision, "choice": choice, "tomorrow": tomorrow},
+        });
+        let response = self
+            .call_with_timeout(&request, Duration::from_secs(9))
+            .await?;
+        if response["ok"].as_bool().unwrap_or(false) {
+            Ok(())
+        } else {
+            Err(super::response_error(&response))
+        }
     }
 
     /// Record a claim that a result needs review. Requires `review_items_v1`.

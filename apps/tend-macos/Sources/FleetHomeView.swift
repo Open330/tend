@@ -636,6 +636,7 @@ struct FleetHomeView: View {
             let localScope = hostFilter == nil || hostFilter == homeBoard.localHostAlias
             let turn = decisionFeed.turn?.cards ?? [:]
             let older = decisions.filter { turn[$0.id]?.older == true }
+            let overdue = decisions.filter { turn[$0.id]?.overdue == true }
             let deferred = filteredDecisions.filter { turn[$0.id]?.lane == "deferred" }.map(FleetTurnItem.decision)
                 + turnWorks.filter { turn[$0.id]?.lane == "deferred" }.map(FleetTurnItem.work)
             let account = turnWorks.filter { turn[$0.id]?.lane == "needs_account" }
@@ -678,6 +679,7 @@ struct FleetHomeView: View {
                             cantAnswer: lane == .needsYou ? cantAnswer : nil,
                             fyi: lane == .needsYou ? fyi : nil,
                             olderAsks: lane == .needsYou ? older : [],
+                            overdue: lane == .needsYou ? overdue : [],
                             deferred: lane == .needsYou ? deferred : [],
                             account: lane == .needsYou ? account : [],
                             later: { laterMenu($0) },
@@ -757,6 +759,7 @@ struct FleetLaneColumn: View {
     /// Declared FYIs, after Your turn's entries and outside its number.
     var fyi: FleetFYIGroup?
     var olderAsks: [FleetDecision] = []
+    var overdue: [FleetDecision] = []
     var deferred: [FleetTurnItem] = []
     var account: [FleetWork] = []
     var later: (String) -> FleetLaterMenu? = { _ in nil }
@@ -900,9 +903,16 @@ struct FleetLaneColumn: View {
                                 ForEach(olderAsks) { turnCard(.decision($0)) }
                             }
                         }
-                        if !deferred.isEmpty {
-                            DisclosureGroup("Overdue/Deferred (\(deferred.count))") {
-                                ForEach(deferred) { turnCard($0) }
+                        if !deferred.isEmpty || !overdue.isEmpty {
+                            DisclosureGroup("Overdue/Deferred (\(deferred.count + overdue.count))") {
+                                if !overdue.isEmpty {
+                                    Text("Overdue").font(TendType.label)
+                                    ForEach(overdue) { turnCard(.decision($0)) }
+                                }
+                                if !deferred.isEmpty {
+                                    Text("Later").font(TendType.label)
+                                    ForEach(deferred) { turnCard($0) }
+                                }
                             }
                         }
                         if !account.isEmpty {

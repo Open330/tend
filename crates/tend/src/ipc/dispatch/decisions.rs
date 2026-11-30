@@ -115,14 +115,19 @@ pub(super) async fn handle(
     let pending_audit = &mut turn.pending_audit;
     let response = match body {
         #[cfg(feature = "dashboard")]
-        RequestBody::HomeTurn => {
+        RequestBody::HomeTurn { details } => {
             *kind = "home_turn";
+            if details {
+                if let Some(error) = refuse_agent_caller(ctx, conn, "Home card details").await {
+                    return Ok(Flow::Respond(Response::err(error)));
+                }
+            }
             match &ctx.home_state {
                 Some(state) => {
                     let board =
                         crate::dashboard::home::scoped_board(state, 100, "owner", false).await;
                     let mut response = Response::ok();
-                    response.home_turn = Some(crate::home_board::turn_summary(&board));
+                    response.home_turn = Some(crate::home_board::turn_summary(&board, details));
                     response
                 }
                 None => Response::err("Home is not available"),

@@ -265,6 +265,15 @@ pub(crate) async fn require_decision_capability(client: &Client) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum LaterWhen {
+    #[value(name = "1h")]
+    Hour,
+    Tomorrow,
+    Change,
+    Clear,
+}
+
 #[derive(Debug, clap::Subcommand)]
 #[allow(clippy::large_enum_variant)] // parsed once per invocation
 enum Action {
@@ -412,6 +421,13 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
+    /// Put a Your turn card aside, or bring it back.
+    Later {
+        /// Request ID, review ID, or the card ID shown in status --all.
+        id: String,
+        /// When the card should return.
+        when: LaterWhen,
+    },
     /// Record that the result was looked at and accepted.
     Accept(DisposeArgs),
     /// Record that the result was sent back for more work.
@@ -420,9 +436,11 @@ enum Action {
     Withdraw(DisposeArgs),
 }
 
+#[allow(clippy::too_many_lines)] // Direct dispatch for the review subcommands.
 pub(crate) async fn run(args: Args, client: &Client) -> Result<()> {
     require_capability(client).await?;
     match args.action {
+        Action::Later { id, when } => later(client, &id, when).await,
         Action::Request {
             summary,
             session,
@@ -909,6 +927,62 @@ async fn seen(client: &Client, host: Option<&str>, id: &str, json: bool) -> Resu
         println!("{id} was already seen ({})", seen.seen.surface);
     } else {
         println!("seen  {id}");
+    }
+    Ok(())
+}
+
+async fn later(client: &Client, id: &str, when: LaterWhen) -> Result<()> {
+    let board = client
+        .home_turn()
+        .await
+        .context("reading Your turn from tendd")?;
+    let cards = board["cards"]
+        .as_object()
+        .context("tendd sent no Home cards")?;
+    let (id, card) = if let Some(found) = cards.get_key_value(id) {
+        found
+    } else {
+        let mut matches = cards
+            .iter()
+            .filter(|(_, card)| card["request_id"] == id || card["review_id"] == id);
+        let found = matches
+            .next()
+            .context("this card is no longer in the queue")?;
+        if matches.next().is_some() {
+            bail!("more than one host has that ID; use its full card ID from tend status --all");
+        }
+        found
+    };
+    let revision = card["revision"]
+        .as_str()
+        .context("tendd sent no card revision")?;
+    let choice = match when {
+        LaterWhen::Hour => Some("hour"),
+        LaterWhen::Tomorrow => Some("tomorrow"),
+        LaterWhen::Change => Some("until_change"),
+        LaterWhen::Clear => None,
+    };
+    let tomorrow = if matches!(when, LaterWhen::Tomorrow) {
+        let now =
+            time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+        let date = now.date().next_day().context("invalid date")?;
+        let at = date.with_time(time::macros::time!(9:00));
+        let offset = time::UtcOffset::local_offset_at(at.assume_offset(now.offset()))
+            .unwrap_or(now.offset());
+        Some(
+            at.assume_offset(offset)
+                .format(&time::format_description::well_known::Rfc3339)?,
+        )
+    } else {
+        None
+    };
+    client
+        .home_later(id, revision, choice, tomorrow.as_deref())
+        .await?;
+    if choice.is_some() {
+        println!("Put aside {id}");
+    } else {
+        println!("Returned {id}");
     }
     Ok(())
 }
