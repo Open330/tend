@@ -1457,22 +1457,21 @@ final class AppModel {
         }
     }
 
-    func setLater(_ card: LaterCard, choice: String?) async {
-        guard let client else { return }
-        let slot = "later:" + card.id
-        guard !busy.contains(slot) else { return }
+    /// Later's presentation owns its progress and error so scrolling Home
+    /// does not subscribe every card to another action's state.
+    func setLater(_ card: LaterCard, choice: String?) async -> String? {
+        guard let client else { return nil }
         let mine = session
-        busy.insert(slot)
-        failures[slot] = nil
-        defer { if session == mine { busy.remove(slot) } }
         do {
             try await client.setLater(card, choice: choice)
+            if session == mine { await refresh() }
+            return nil
         } catch {
-            guard session == mine else { return }
+            guard session == mine else { return nil }
             let message = handle(error, session: mine)
-            if session == mine { failures[slot] = message }
+            if session == mine { await refresh() }
+            return message
         }
-        if session == mine { await refresh() }
     }
 
     /// Keep: back in Your turn until its asker is seen again and gone again.

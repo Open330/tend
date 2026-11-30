@@ -13,6 +13,7 @@
 // the host's helper running (run.sh), the PNG is taken by `simctl io
 // screenshot` instead (XCUITest's own shots of a rotated iPad are clipped)
 // and the text written straight to TEND_PARITY_DIR.
+import CryptoKit
 import XCTest
 
 final class ParityShotsUITests: XCTestCase {
@@ -99,7 +100,7 @@ final class ParityShotsUITests: XCTestCase {
                 tab.tap()
                 pause(1.5)
                 shot(app, "home-\(lane)")
-                if lane != "yourTurn" { scrollShots(app, "home-\(lane)", list: laneList(app, lane)) }
+                if lane != "yourTurn" { scrollShots(app, "home-\(lane)", list: try laneList(app, lane)) }
             }
             app.buttons["lane-yourTurn"].tap()
             pause(1)
@@ -111,25 +112,33 @@ final class ParityShotsUITests: XCTestCase {
         // from here on moves the Your turn list itself: the iPad's board
         // has a list per column, and a swipe on the whole app lands on the
         // middle one.
-        let yourTurnList = laneList(app, "yourTurn")
+        let yourTurnList = try laneList(app, "yourTurn")
         card(app, list: yourTurnList, button: "answerButton", name: "question")
         card(app, list: yourTurnList, button: "acceptButton", name: "review-card")
         scrollShots(app, "home-yourTurn", list: yourTurnList)
 
-        if app.scrolledText("Overdue/Deferred (1)", timeout: 30, swiping: yourTurnList).exists {
-            let deferred = app.buttons["deferredGroup"].firstMatch
-            if deferred.isHittable {
-                deferred.tap()
-                let item = app.scrolledText("Review the cold-start benchmark after the release", timeout: 10, swiping: yourTurnList)
-                XCTAssertTrue(item.exists, "The deferred result should be findable on Home")
-                shot(app, "home-deferred")
-            } else {
-                shot(app, "home-deferred")
-            }
-        } else {
-            XCTFail("The Overdue/Deferred group should be visible on Home")
+        let deferred = yourTurnList.buttons["deferredGroup"].firstMatch
+        for _ in 0..<12 where !deferred.isHittable { yourTurnList.swipeUp(velocity: .slow) }
+        let fold = try XCTUnwrap(deferred.isHittable ? deferred : nil, "The Overdue/Deferred group should be reachable in Your turn")
+        fold.tap()
+        let shortcut = yourTurnList.buttons["overdueShortcut"].firstMatch
+        for _ in 0..<4 where !shortcut.isHittable { yourTurnList.swipeUp(velocity: .slow) }
+        let overdueCard = decisionTitle("Merge the proration fix?", in: yourTurnList)
+        for _ in 0..<4 where onScreen(yourTurnList, overdueCard) && shortcut.isHittable {
+            let start = yourTurnList.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8))
+            start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: -100)))
         }
-        backToTop(app, yourTurnList)
+        XCTAssertFalse(onScreen(yourTurnList, overdueCard), "The overdue card should start outside the viewport")
+        XCTAssertTrue(shortcut.isHittable, "The Overdue shortcut should be reachable")
+        if shortcut.isHittable {
+            shortcut.tap()
+            XCTAssertTrue(waitForHit(overdueCard), "The shortcut should reveal the original overdue card")
+        }
+        let item = decisionTitle("Review the cold-start benchmark after the release", in: yourTurnList)
+        for _ in 0..<12 where !onScreen(yourTurnList, item) { yourTurnList.swipeUp(velocity: .slow) }
+        XCTAssertTrue(onScreen(yourTurnList, item), "The deferred result should be visible on Home")
+        if onScreen(yourTurnList, item) { shot(app, "home-deferred") }
+        backToTop(yourTurnList)
 
         // An agent asking a choice is a unit here: its card opens the
         // agent, where the question is.
@@ -144,7 +153,7 @@ final class ParityShotsUITests: XCTestCase {
         } else {
             missing.append("choice-detail: the JWT agent is not in Your turn")
         }
-        backToTop(app, laneList(app, "yourTurn"))
+        backToTop(try laneList(app, "yourTurn"))
 
         // Start Work, opened and cancelled.
         let start = app.buttons["startWork"].firstMatch
@@ -242,6 +251,8 @@ final class ParityShotsUITests: XCTestCase {
             scrollShots(app, "settings")
         }
 
+        try checkNotificationJump(app)
+
         // The dashboard removes the device: what the app says then.
         try unpair(deviceName)
         let repaired = app.buttons["pairButton"].firstMatch
@@ -288,7 +299,7 @@ final class ParityShotsUITests: XCTestCase {
         while !(action.exists && action.isHittable), tries < 10 { list.swipeUp(velocity: .slow); tries += 1 }
         guard action.exists else {
             missing.append("\(name): no card with \(button) in Your turn")
-            backToTop(app, list)
+            backToTop(list)
             return
         }
         pause(1)
@@ -298,26 +309,62 @@ final class ParityShotsUITests: XCTestCase {
             attach(card.screenshot(), "\(name)-card")
         }
         // Back to the top for what follows.
-        backToTop(app, list)
+        backToTop(list)
     }
 
-    /// A lane's list on Home, by its identifier; the app when this build
-    /// does not name it.
-    private func laneList(_ app: XCUIApplication, _ lane: String) -> XCUIElement {
+    private func laneList(_ app: XCUIApplication, _ lane: String) throws -> XCUIElement {
         let list = app.scrollViews["laneList-\(lane)"].firstMatch
-        return list.waitForExistence(timeout: 3) ? list : app
+        return try XCTUnwrap(list.waitForExistence(timeout: 5) ? list : nil, "Missing Home scroll view for \(lane)")
     }
 
-    /// Back to the top of `list`; a scroll view stops at its top instead
-    /// of pulling to refresh. The app as a whole has no top to read, so it
-    /// gets the old short swipes.
-    private func backToTop(_ app: XCUIApplication, _ list: XCUIElement) {
-        if list.elementType == .scrollView {
-            list.scrollToTop()
-        } else {
-            for _ in 0..<3 { app.swipeDown(velocity: .slow) }
-        }
+    private func backToTop(_ list: XCUIElement) {
+        list.scrollToTop()
         pause(0.5)
+    }
+
+    private func decisionTitle(_ title: String, in view: XCUIElement) -> XCUIElement {
+        view.staticTexts.matching(identifier: "cardTitle").matching(NSPredicate(format: "label == %@", title)).firstMatch
+    }
+
+    private func waitForHit(_ target: XCUIElement) -> Bool {
+        let deadline = Date().addingTimeInterval(8)
+        while !target.isHittable, Date() < deadline { pause(0.25) }
+        return target.isHittable
+    }
+
+    /// Exercise the same debug notification hook as NotificationUITests,
+    /// with a result that starts below the fold on this full board.
+    private func checkNotificationJump(_ app: XCUIApplication) throws {
+        let title = "Publish the backfilled rollups?"
+        let (_, json) = try operatorCall("GET", "/api/home")
+        let board = try XCTUnwrap(json as? [String: Any])
+        let lanes = try XCTUnwrap(board["lanes"] as? [String: [String: Any]])
+        let groups = try XCTUnwrap(lanes["needs_you"]?["groups"] as? [[String: Any]])
+        let cards = groups.flatMap { $0["items"] as? [[String: Any]] ?? [] }
+        let card = try XCTUnwrap(cards.first { card in
+            let entry = card["entry"] as? [String: Any]
+            return (entry?["decision"] as? [String: Any])?["needed"] as? String == title
+        })
+        let host = try XCTUnwrap(card["host"] as? String)
+        let id = try XCTUnwrap((card["entry"] as? [String: Any])?["id"] as? String)
+        let key = SymmetricKey(size: .bits256)
+        let message = Data("\(host)\u{0}review\u{0}\(id)".utf8)
+        let mac = HMAC<SHA256>.authenticationCode(for: message, using: key)
+        let ref = Data(mac).prefix(16).map { String(format: "%02x", $0) }.joined()
+        let payload = try JSONSerialization.data(withJSONObject: ["tend": ["v": 1, "channel": "ch_test", "host": host, "ref": ref]])
+
+        app.terminate()
+        app.launchArguments = ["-TendSkipOwnerCheck", "-AppleLanguages", "(en)"]
+        app.launchEnvironment["TEND_TEST_NOTIFICATION"] = String(decoding: payload, as: UTF8.self)
+        app.launchEnvironment["TEND_TEST_PUSH_KEY"] = key.withUnsafeBytes { Data($0).base64EncodedString() }
+        app.launchEnvironment["TEND_TEST_NOTIFICATION_DELAY"] = "15"
+        app.launch()
+        let list = try laneList(app, "yourTurn")
+        let target = decisionTitle(title, in: list)
+        XCTAssertFalse(onScreen(list, target), "The notification target should start below the fold")
+        let focused = list.descendants(matching: .any)["focusedCard"].firstMatch
+        XCTAssertTrue(focused.waitForExistence(timeout: 35), "The notification should focus its result")
+        XCTAssertTrue(waitForHit(target), "The notification should scroll to the focused result")
     }
 
     /// The iPad's sidebar, brought out until `item` can be tapped (in
@@ -337,11 +384,11 @@ final class ParityShotsUITests: XCTestCase {
 
     /// Drawn inside the window (a list row is not always "hittable" to
     /// XCUITest even when it is plainly on screen).
-    private func onScreen(_ app: XCUIApplication, _ item: XCUIElement) -> Bool {
+    private func onScreen(_ container: XCUIElement, _ item: XCUIElement) -> Bool {
         guard item.exists else { return false }
         let frame = item.frame
         guard !frame.isEmpty else { return false }
-        return app.windows.firstMatch.frame.contains(CGPoint(x: frame.midX, y: frame.midY))
+        return container.frame.contains(CGPoint(x: frame.midX, y: frame.midY))
     }
 
     /// The rest of a long screen, a page at a time (at most three).
@@ -357,7 +404,7 @@ final class ParityShotsUITests: XCTestCase {
             shot(app, "\(name)-\(index)")
             page += 1
         }
-        if let list, list.elementType == .scrollView {
+        if let list {
             list.scrollToTop()
         } else {
             for _ in 0..<page { app.swipeDown(velocity: .slow) }

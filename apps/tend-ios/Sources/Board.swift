@@ -174,7 +174,7 @@ struct BoardSource: Decodable, Hashable, Sendable {
 }
 
 /// A unit of work: one Work with its stages, or one agent on its own.
-struct LaterCard: Hashable, Sendable {
+struct LaterCard: Identifiable, Hashable, Sendable {
     let id: String
     let revision: String
 }

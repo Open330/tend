@@ -125,6 +125,7 @@ tend status >/dev/null 2>&1 || { log "the fixture's tendd is not answering at $S
 tend review request --session s-billing --as agent --label billing \
   --summary "Proration now settles a plan that changes twice in one period" \
   --decision-needed "Merge the proration fix?" \
+  --deadline "2020-01-01T00:00:00Z" \
   --option "merge" --option "wait for finance" \
   --recommend "merge: the two-change case has a test now" \
   --evidence "test-pass:cargo test -p billing proration" >/dev/null || fail "review request (billing)"
@@ -310,9 +311,13 @@ ios_run() { # <slug> <device type prefix>
       -derivedDataPath "$DERIVED" -destination "id=$udid" -resultBundlePath "$bundle" \
       -only-testing:TendUITests/ParityShotsUITests \
       CODE_SIGN_IDENTITY=- test-without-building > "$LOGS/ios-$slug.log" 2>&1 \
-    || { log "ios $slug: the UI test reported failures"; grep -E ': error: |failed' "$LOGS/ios-$slug.log" | head -10 >&2; }
+    || { fail "ios $slug: the UI test reported failures"; grep -E ': error: |failed' "$LOGS/ios-$slug.log" | head -10 >&2; }
   kill "$helper" 2>/dev/null; wait "$helper" 2>/dev/null; helper=
   kill "$stall" 2>/dev/null; wait "$stall" 2>/dev/null; stall=
+  local idle_stalls
+  idle_stalls=$(grep -c 'idle notification not received' "$LOGS/ios-$slug.log" || true)
+  log "ios $slug: $idle_stalls idle stalls"
+  [ "$idle_stalls" = 0 ] || fail "ios $slug: app idle notifications timed out"
   rm -f "$OUT"/request-"$slug" "$OUT"/done-*
   # The attachments, for any screen the helper did not take.
   local exported="$RUNNER_TEMP/ios-$slug-attachments"
@@ -348,7 +353,9 @@ if [ -d "$DERIVED/Build/Products" ]; then
   ios_run ipad "iPad Pro 13"
 fi
 
-compgen -G "$OUT/ios-home-deferred-*.png" >/dev/null || fail "no iOS Later screen"
+for slug in iphone ipad; do
+  [ -f "$OUT/ios-home-deferred-$slug.png" ] || fail "no $slug Later screen"
+done
 snapshot after
 
 # --- What came back ---------------------------------------------------------

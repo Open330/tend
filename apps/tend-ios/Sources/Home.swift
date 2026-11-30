@@ -16,6 +16,7 @@ struct HomeView: View {
     @State private var startedTaskID: String?
     @State private var revealTaskUntil = Date.distantPast
     @State private var selectedTask: BoardUnit?
+    @State private var later: LaterCard?
 
     var body: some View {
         // The Mac's columns need room: below 900 pt (iPad portrait with the
@@ -47,6 +48,10 @@ struct HomeView: View {
             }
         }
         .environment(\.startWorkAction, { startingWork = true })
+        .environment(\.showLater, { later = $0 })
+        .sheet(item: $later) { card in
+            LaterOptions(card: card)
+        }
         .sheet(isPresented: $startingWork, onDismiss: revealStartedTask) {
             StartWorkView {
                 startedTaskID = $0.boardID
@@ -91,8 +96,10 @@ struct HomeView: View {
                 ForEach(model.lanes) { lane in
                     ScrollViewReader { proxy in
                         ScrollView {
-                            LaneContent(lane: lane)
-                                .padding(16)
+                            LaneContent(lane: lane) { id in
+                                withAnimation { proxy.scrollTo(id, anchor: .top) }
+                            }
+                            .padding(16)
                         }
                         .accessibilityIdentifier("laneList-\(lane.rawValue)")
                         .onChange(of: model.focusedDecision) { _, id in
@@ -250,9 +257,11 @@ struct LaneColumn: View {
             .accessibilityIdentifier("laneHeader-\(lane.rawValue)")
             ScrollViewReader { proxy in
                 ScrollView {
-                    LaneContent(lane: lane, showsSubtitle: false)
-                        .padding(.horizontal, 10)
-                        .padding(.bottom, 12)
+                    LaneContent(lane: lane, showsSubtitle: false) { id in
+                        withAnimation { proxy.scrollTo(id, anchor: .top) }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 12)
                 }
                 .accessibilityIdentifier("laneList-\(lane.rawValue)")
                 .onChange(of: model.focusedDecision) { _, id in
@@ -270,43 +279,55 @@ struct LaneColumn: View {
 struct LaneContent: View {
     let lane: Lane
     var showsSubtitle = true
+    var revealDecision: (String) -> Void = { _ in }
     @Environment(AppModel.self) private var model
     @State private var showsOlder = false
     @State private var showsEarlierAgents = false
 
     var body: some View {
-        LazyVStack(alignment: .leading, spacing: 10) {
-            if showsSubtitle {
-                HStack {
-                    Text(lane.subtitle)
-                        .font(TendType.meta)
-                        .foregroundStyle(TendInk.secondary)
-                    Spacer()
-                    HostsSummary().foregroundStyle(TendInk.secondary)
-                }
-            }
-            notices
-            if lane == .yourTurn { NotificationOffer() }
-            if let board = model.visibleBoard, model.readsBoard || lane == .yourTurn {
-                switch lane {
-                case .backlog: backlog(board)
-                case .yourTurn: BoardYourTurn(board: board)
-                case .inProgress: BoardLaneItems(board: board, lane: .inProgress)
-                case .finished:
-                    BoardLaneItems(board: board, lane: .finished)
-                    decidedItems(showsEmpty: FoldedLane(board, lane: .finished).count == 0)
-                }
+        Group {
+            if lane == .yourTurn && !showsSubtitle {
+                // Measuring lazy row heights in the narrow board column can
+                // keep the SwiftUI layout transaction running during a swipe.
+                VStack(alignment: .leading, spacing: 10) { rows }
             } else {
-                switch lane {
-                case .backlog: EmptyView()
-                case .yourTurn: yourTurn
-                case .inProgress: inProgress
-                case .finished: finished
-                }
+                LazyVStack(alignment: .leading, spacing: 10) { rows }
             }
         }
         .frame(maxWidth: 760, alignment: .leading)
         .frame(maxWidth: .infinity)
+    }
+
+    @ViewBuilder
+    private var rows: some View {
+        if showsSubtitle {
+            HStack {
+                Text(lane.subtitle)
+                    .font(TendType.meta)
+                    .foregroundStyle(TendInk.secondary)
+                Spacer()
+                HostsSummary().foregroundStyle(TendInk.secondary)
+            }
+        }
+        notices
+        if lane == .yourTurn { NotificationOffer() }
+        if let board = model.visibleBoard, model.readsBoard || lane == .yourTurn {
+            switch lane {
+            case .backlog: backlog(board)
+            case .yourTurn: BoardYourTurn(board: board, revealDecision: revealDecision)
+            case .inProgress: BoardLaneItems(board: board, lane: .inProgress)
+            case .finished:
+                BoardLaneItems(board: board, lane: .finished)
+                decidedItems(showsEmpty: FoldedLane(board, lane: .finished).count == 0)
+            }
+        } else {
+            switch lane {
+            case .backlog: EmptyView()
+            case .yourTurn: yourTurn
+            case .inProgress: inProgress
+            case .finished: finished
+            }
+        }
     }
 
     @ViewBuilder

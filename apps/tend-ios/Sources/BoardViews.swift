@@ -38,42 +38,100 @@ struct BoardItemView: View {
             case .unit(let unit):
                 UnitLink(unit: unit)
             }
-            LaterMenu(card: item.later, deferred: deferred)
+            if deferred, let card = item.later {
+                ReturnLaterButton(card: card)
+            } else {
+                LaterButton(card: item.later)
+            }
         }
     }
 }
 
-struct LaterMenu: View {
+/// The row carries only the identifier and revision. The lane presents the
+/// choices once, outside the scroll view's rows and accessibility tree.
+struct LaterButton: View {
     let card: LaterCard?
-    var deferred = false
-    @Environment(AppModel.self) private var model
+    @Environment(\.showLater) private var showLater
 
     var body: some View {
         if let card {
-            let slot = "later:" + card.id
-            Group {
-                if deferred {
-                    Button("Return now") { choose(card, nil) }
-                } else {
-                    Menu("Later") {
-                        Button("One hour") { choose(card, "hour") }
-                        Button("Tomorrow") { choose(card, "tomorrow") }
-                        Button("Until it changes") { choose(card, "until_change") }
-                    }
-                }
-            }
-            .font(TendType.meta)
-            .buttonStyle(.borderless)
-            .frame(maxWidth: .infinity, alignment: .trailing)
-            .disabled(model.busy.contains(slot))
-            if let failure = model.failures[slot] {
-                Text(failure).foregroundStyle(TendPalette.red).font(TendType.meta)
-            }
+            Button("Later") { showLater(card) }
+                .font(TendType.meta)
+                .buttonStyle(.borderless)
+                .frame(maxWidth: .infinity, alignment: .trailing)
         }
     }
+}
 
-    private func choose(_ card: LaterCard, _ choice: String?) {
-        Task { await model.setLater(card, choice: choice) }
+private struct ReturnLaterButton: View {
+    let card: LaterCard
+    @Environment(AppModel.self) private var model
+    @State private var submitting = false
+    @State private var failure: String?
+
+    var body: some View {
+        Button("Return now") {
+            guard !submitting else { return }
+            submitting = true
+            failure = nil
+            Task {
+                failure = await model.setLater(card, choice: nil)
+                submitting = false
+            }
+        }
+        .font(TendType.meta)
+        .buttonStyle(.borderless)
+        .frame(maxWidth: .infinity, alignment: .trailing)
+        .disabled(submitting)
+        if let failure { Text(failure).foregroundStyle(TendPalette.red).font(TendType.meta) }
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var showLater: (LaterCard) -> Void = { _ in }
+}
+
+struct LaterOptions: View {
+    let card: LaterCard
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    @State private var submitting = false
+    @State private var failure: String?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Button("One hour") { choose("hour") }
+                Button("Tomorrow") { choose("tomorrow") }
+                Button("Until it changes") { choose("until_change") }
+                if submitting { ProgressView() }
+                if let failure {
+                    Label(failure, systemImage: "exclamationmark.circle")
+                        .foregroundStyle(TendPalette.red)
+                }
+            }
+            .disabled(submitting)
+            .navigationTitle("Later")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }.disabled(submitting)
+                }
+            }
+        }
+        .presentationDetents([.medium])
+        .interactiveDismissDisabled(submitting)
+    }
+
+    private func choose(_ choice: String) {
+        guard !submitting else { return }
+        submitting = true
+        failure = nil
+        Task {
+            failure = await model.setLater(card, choice: choice)
+            if failure == nil { dismiss() }
+            submitting = false
+        }
     }
 }
 
@@ -155,7 +213,11 @@ struct LooksGoodButton: View {
 /// decisions and units, the longest wait first, by project.
 struct BoardYourTurn: View {
     let board: DeviceHome
+    let revealDecision: (String) -> Void
     @Environment(AppModel.self) private var model
+    @State private var showsOlder = false
+    @State private var showsDeferred = false
+    @State private var showsAccount = false
 
     var body: some View {
         if board.allClear {
@@ -191,40 +253,97 @@ struct BoardYourTurn: View {
                 .foregroundStyle(TendPalette.orange)
                 .accessibilityIdentifier("undecoded")
         }
-        let groups = board.lanes[.yourTurn] ?? []
-        ForEach(groups) { group in
-            VStack(alignment: .leading, spacing: 10) {
-                if groups.count > 1 { BoardGroupHeader(group: group) }
-                ForEach(group.items) { BoardItemView(item: $0, project: group.project) }
+        ForEach(rows) { row in
+            switch row {
+            case .heading(let group):
+                BoardGroupHeader(group: group)
+            case .card(let item, let project):
+                BoardItemView(item: item, project: project)
             }
         }
         if !board.older.isEmpty {
-            DisclosureGroup("Older (\(board.older.count))") {
+            fold("Older (\(board.older.count))", isExpanded: $showsOlder)
+            if showsOlder {
                 ForEach(board.older) { BoardItemView(item: $0) }
             }
         }
         let overdue = board.overdue
         if !board.deferred.isEmpty || !overdue.isEmpty {
-            DisclosureGroup("Overdue/Deferred (\(board.deferred.count + overdue.count))") {
+            fold("Overdue/Deferred (\(board.deferred.count + overdue.count))", isExpanded: $showsDeferred)
+                .accessibilityIdentifier("deferredGroup")
+            if showsDeferred {
                 if !overdue.isEmpty {
                     Text("Overdue").font(TendType.meta.weight(.semibold))
-                    ForEach(overdue) { BoardItemView(item: $0) }
+                    ForEach(overdue) { item in
+                        if case .decision(let decision) = item {
+                            Button {
+                                revealDecision(decision.id)
+                            } label: {
+                                Label(decision.title, systemImage: "arrow.up")
+                                    .font(TendType.meta)
+                                    .multilineTextAlignment(.leading)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("overdueShortcut")
+                        }
+                    }
                 }
                 if !board.deferred.isEmpty {
                     Text("Later").font(TendType.meta.weight(.semibold))
                     ForEach(board.deferred) { BoardItemView(item: $0, deferred: true) }
                 }
             }
-            .accessibilityIdentifier("deferredGroup")
         }
         if !board.needsAccount.isEmpty {
-            DisclosureGroup("Needs account (\(board.needsAccount.count))") {
+            fold("Needs account (\(board.needsAccount.count))", isExpanded: $showsAccount)
+            if showsAccount {
                 ForEach(board.needsAccount) { BoardItemView(item: $0) }
             }
         }
         FYIGroup()
         CantAnswerGroup()
     }
+
+    /// Give the lane's LazyVStack a stable, single child for each row so
+    /// one large project does not materialize every card at once.
+    private var rows: [Row] {
+        let groups = board.lanes[.yourTurn] ?? []
+        return groups.flatMap { group in
+            let cards = group.items.map { Row.card($0, project: group.project) }
+            return groups.count > 1 ? [.heading(group)] + cards : cards
+        }
+    }
+
+    private enum Row: Identifiable {
+        case heading(BoardGroup)
+        case card(BoardItem, project: String?)
+
+        var id: String {
+            switch self {
+            case .heading(let group): "heading:" + group.id
+            case .card(.decision(let decision), _): decision.id
+            case .card(let item, _): item.id
+            }
+        }
+    }
+
+    private func fold(_ title: LocalizedStringKey, isExpanded: Binding<Bool>) -> some View {
+        Button {
+            isExpanded.wrappedValue.toggle()
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: isExpanded.wrappedValue ? "chevron.down" : "chevron.right")
+                    .font(.footnote.weight(.semibold))
+                Text(title).font(TendType.meta.weight(.semibold))
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(TendInk.secondary)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityValue(isExpanded.wrappedValue ? String(localized: "Expanded") : String(localized: "Collapsed"))
+    }
+
 }
 
 /// In progress or Finished from the board, with the Mac's folds: possible
