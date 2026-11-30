@@ -181,7 +181,9 @@ seen "$DRAFT" AXTextArea || fail "the draft was lost on the way"
 log "back to the draft at $(elapsed)s"
 
 # A worktree gives the task its own branch, which Create PR needs.
-press "Use a separate worktree" || fail "the worktree choice"
+"$AX" press "$PID" "Use a separate worktree" AXButton || press "Use a separate worktree" || fail "the worktree choice"
+sleep 1
+"$AX" tree "$PID" > "$OUT/steps/ready.ax.txt" 2>&1
 for _ in $(seq 1 60); do "$AX" enabled "$PID" "tend.startTask.start" && break; sleep 0.5; done
 "$AX" enabled "$PID" "tend.startTask.start" || fail "Start never became available"
 shot ready
