@@ -1275,14 +1275,19 @@ final class AppModel {
     /// retried a few times under the same key; the host reads what is
     /// recorded before writing, so the asker never gets it twice.
     private func act(_ decision: PendingDecision, done: String, sent: String?, keeping: ((String) -> KeptDecision)? = nil, _ call: @escaping (DashboardClient, String?) async throws -> Void) async -> Bool {
-        guard let client else { return false }
+        // One decision in flight per card, a recovered Send again included.
+        guard let client, !busy.contains(decision.id) else { return false }
         let mine = session
         busy.insert(decision.id)
         defer { busy.remove(decision.id) }
+        // A decision made on the card supersedes what a relaunch recovered.
+        keptNotices.removeAll { $0.id == decision.id }
         let key = sent.flatMap { submissionKey(decision, $0) }
         // Saved before it is sent: a relaunch reads it back by its key.
         if let key, let keeping { keep(decision.id, keeping(key)) }
-        defer { if session == mine, submissions[decision.id] == nil { keep(decision.id, nil) } }
+        defer {
+            if session == mine, let key, submissions[decision.id]?.key != key { keep(decision.id, nil, submission: key) }
+        }
         do {
             var attempt = 0
             while true {
@@ -1525,11 +1530,17 @@ extension AppModel {
     }
 
     /// Keep (or, with nil, forget) a card's decision across a relaunch.
-    fileprivate func keep(_ card: String, _ entry: KeptDecision?) {
+    /// Forgetting names the submission: a newer decision kept for the card
+    /// is never forgotten for an older one.
+    fileprivate func keep(_ card: String, _ entry: KeptDecision?, submission: String? = nil) {
         guard let scope = loadKept() else { return }
         let before = kept
-        kept.removeAll { $0.card == card }
-        if let entry { kept.append(entry) }
+        if let entry {
+            kept.removeAll { $0.card == card }
+            kept.append(entry)
+        } else {
+            kept.removeAll { $0.card == card && (submission == nil || $0.submission == submission) }
+        }
         if kept != before { KeptDecisionStore.save(scope: scope, entries: kept) }
     }
 
@@ -1551,18 +1562,25 @@ extension AppModel {
                     receipt = nil
                 }
             }
-            guard session == mine, kept.contains(where: { $0.card == entry.card && $0.submission == entry.submission }) else { continue }
+            guard session == mine, !busy.contains(entry.card),
+                  kept.contains(where: { $0.card == entry.card && $0.submission == entry.submission }) else { continue }
             settleKept(entry, receipt)
         }
     }
 
     private func settleKept(_ entry: KeptDecision, _ receipt: DecisionReceipt?) {
         let plan = KeptPlan(receipt)
-        if !plan.keep { keep(entry.card, nil) }
+        if !plan.keep { keep(entry.card, nil, submission: entry.submission) }
         if plan.draft, entry.draft != nil || entry.option != nil { restoredDrafts[entry.card] = entry }
         // The card's own button sends this same submission again; after a
-        // change it is a new decision under a new key.
-        submissions[entry.card] = plan.resend ? (entry.sent, entry.submission) : nil
+        // change it is a new decision under a new key. A newer key on the
+        // card is left alone.
+        let held = submissions[entry.card]
+        if plan.resend, held == nil || held?.key == entry.submission {
+            submissions[entry.card] = (entry.sent, entry.submission)
+        } else if !plan.resend {
+            dropSubmission(entry.card, entry.submission)
+        }
         let notice = KeptNotice(kept: entry, text: plan.text(receipt), ok: plan.notice == .recorded, resend: plan.resend)
         keptNotices.removeAll { $0.id == entry.card }
         keptNotices.append(notice)
@@ -1573,16 +1591,25 @@ extension AppModel {
         restoredDrafts.removeValue(forKey: card)
     }
 
-    /// Send again, pressed on a kept decision: the same submission, as
-    /// it was kept.
+    private func dropSubmission(_ card: String, _ submission: String) {
+        if submissions[card]?.key == submission { submissions[card] = nil }
+    }
+
+    /// Whether `notice` is still the one shown for its card: a decision
+    /// made on the card meanwhile retires it.
+    private func current(_ notice: KeptNotice) -> Bool {
+        keptNotices.contains { $0.id == notice.id && $0.kept.submission == notice.kept.submission }
+    }
+
+    /// Send again, pressed on a kept decision: the same submission, as it
+    /// was kept. It shares the card's busy state; whatever it finds touches
+    /// only this submission's own record.
     func sendKept(_ notice: KeptNotice) async {
-        guard let client, let index = keptNotices.firstIndex(where: { $0.id == notice.id }), !keptNotices[index].busy else { return }
-        let mine = session
         let entry = notice.kept
-        keptNotices[index].busy = true
-        defer {
-            if let index = keptNotices.firstIndex(where: { $0.id == notice.id }) { keptNotices[index].busy = false }
-        }
+        guard let client, current(notice), !busy.contains(entry.card) else { return }
+        let mine = session
+        busy.insert(entry.card)
+        defer { busy.remove(entry.card) }
         do {
             switch entry.kind {
             case .request:
@@ -1592,35 +1619,40 @@ extension AppModel {
                 try await client.review(id: entry.item, disposition: disposition, note: entry.note, option: entry.option, host: entry.host, submission: entry.submission, generation: entry.generation)
             }
             guard session == mine else { return }
-            keep(entry.card, nil)
-            submissions[entry.card] = nil
-            restoredDrafts[entry.card] = nil
-            failures[entry.card] = nil
-            if let index = keptNotices.firstIndex(where: { $0.id == notice.id }) {
+            keep(entry.card, nil, submission: entry.submission)
+            dropSubmission(entry.card, entry.submission)
+            if restoredDrafts[entry.card]?.submission == entry.submission { restoredDrafts[entry.card] = nil }
+            if current(notice), let index = keptNotices.firstIndex(where: { $0.id == notice.id }) {
                 keptNotices[index].text = String(localized: "Recorded.")
                 keptNotices[index].ok = true
                 keptNotices[index].resend = false
+                failures[entry.card] = nil
             }
             await refresh()
             await refreshHistory()
         } catch DashboardError.decided(let receipt) {
             guard session == mine else { return }
-            settleKept(entry, receipt)
+            if current(notice) {
+                settleKept(entry, receipt)
+            } else if !KeptPlan(receipt).keep {
+                keep(entry.card, nil, submission: entry.submission)
+            }
         } catch {
             guard session == mine else { return }
             let text = Self.unconfirmed(error) ? DecisionReceipt.stillPending : handle(error, session: mine)
-            if let index = keptNotices.firstIndex(where: { $0.id == notice.id }) { keptNotices[index].text = text }
+            if current(notice), let index = keptNotices.firstIndex(where: { $0.id == notice.id }) { keptNotices[index].text = text }
         }
     }
 
     /// Dismiss a notice; on one not yet settled, the kept decision is
     /// discarded unsent.
     func dismissKept(_ notice: KeptNotice) {
+        guard !busy.contains(notice.id) else { return }
         keptNotices.removeAll { $0.id == notice.id }
         guard notice.resend else { return }
-        keep(notice.kept.card, nil)
-        submissions[notice.kept.card] = nil
-        restoredDrafts[notice.kept.card] = nil
+        keep(notice.kept.card, nil, submission: notice.kept.submission)
+        dropSubmission(notice.kept.card, notice.kept.submission)
+        if restoredDrafts[notice.kept.card]?.submission == notice.kept.submission { restoredDrafts[notice.kept.card] = nil }
     }
 }
 
@@ -1911,7 +1943,7 @@ extension AppModel {
             keep(decision.id, KeptDecision(card: decision.id, kind: kind, item: item, host: host, submission: submission, generation: generation, sent: sent, title: decision.title, answer: answer, declined: answer == nil ? nil : false, disposition: disposition?.rawValue, note: note, at: Date()))
         }
         let outcome = await notificationDecide(action: action, text: text, decision: decision, host: host, client: client, submission: submission, keyed: keyed, remember: remember)
-        if case .unknown = outcome {} else if session == mine, submission != nil { keep(decision.id, nil) }
+        if case .unknown = outcome {} else if session == mine, let submission { keep(decision.id, nil, submission: submission) }
         return outcome
     }
 

@@ -192,6 +192,47 @@ final class KeptDecisionTests: XCTestCase {
         XCTAssertEqual(model.keptNotices.first?.resend, true)
     }
 
+    func testARecoveredNoticeIsRetiredByAnEditedCardSubmissionAndCannotClearIt() async throws {
+        let oldKey = try await killedMidSubmit()
+        pair()
+        StubProtocol.on(Self.check, .init(status: 200, body: #"{"receipt":{"state":"pending","generation":3}}"#))
+        let model = await launch()
+        let stale = try XCTUnwrap(model.keptNotices.first)
+        // Edited on the card, and lost again.
+        StubProtocol.on(Self.path, Self.drop, Self.drop, Self.drop)
+        let ok = await model.answer(try XCTUnwrap(model.pending.first), text: "eu-west, edited")
+        XCTAssertFalse(ok)
+        let newKey = try XCTUnwrap(bodies(Self.path).last?["submission"] as? String)
+        XCTAssertNotEqual(newKey, oldKey, "an edit is a new submission")
+        XCTAssertTrue(model.keptNotices.isEmpty, "the superseded notice is retired")
+        // The old notice, pressed anyway (a stale view), sends nothing and
+        // never clears the newer draft.
+        let sent = bodies(Self.path).count
+        await model.sendKept(stale)
+        model.dismissKept(stale)
+        XCTAssertEqual(bodies(Self.path).count, sent)
+        let kept = KeptDecisionStore.load(scope: storedScope)
+        XCTAssertEqual(kept.map(\.submission), [newKey])
+        XCTAssertEqual(kept.first?.draft, "eu-west, edited")
+    }
+
+    func testSendAgainAndTheCardShareOneBusyState() async throws {
+        _ = try await killedMidSubmit()
+        pair()
+        StubProtocol.on(Self.check, .init(status: 200, body: #"{"receipt":{"state":"pending","generation":3}}"#))
+        let model = await launch()
+        let notice = try XCTUnwrap(model.keptNotices.first)
+        StubProtocol.on(Self.path, .init(status: 200, body: Self.recorded, delay: 0.5))
+        let again = Task { await model.sendKept(notice) }
+        while !model.busy.contains(Self.card) { await Task.yield() }
+        let fromCard = await model.answer(try XCTUnwrap(model.pending.first), text: "eu-west")
+        XCTAssertFalse(fromCard, "the card waits for Send again")
+        await again.value
+        XCTAssertEqual(bodies(Self.path).count, 1, "one send in flight per card")
+        XCTAssertEqual(model.keptNotices.first?.text, "Recorded.")
+        XCTAssertTrue(KeptDecisionStore.load(scope: storedScope).isEmpty)
+    }
+
     func testAKeptRecordUnderAnotherScopeOrTooOldIsDropped() {
         let entry = KeptDecision(card: "c", kind: .review, item: "rv1", host: nil, submission: "k", generation: 1, sent: "s", title: "t", disposition: "accepted", at: Date(timeIntervalSinceNow: -KeptDecisionStore.maxAge - 1))
         XCTAssertTrue(KeptDecisionStore.save(scope: "a", entries: [entry]))

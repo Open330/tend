@@ -96,7 +96,6 @@ struct KeptNotice: Identifiable, Equatable, Sendable {
     var text: String
     var ok: Bool
     var resend: Bool
-    var busy = false
 }
 
 enum KeptDecisionStore {
@@ -194,18 +193,19 @@ struct KeptNoticesView: View {
                         .accessibilityIdentifier("keptNotice")
                         HStack(spacing: 8) {
                             if notice.resend {
-                                Button(notice.busy ? String(localized: "Sending…") : String(localized: "Send again")) {
+                                let busy = model.busy.contains(notice.id)
+                                Button(busy ? String(localized: "Sending…") : String(localized: "Send again")) {
                                     Task { await model.sendKept(notice) }
                                 }
                                 .buttonStyle(.borderedProminent)
-                                .disabled(notice.busy)
+                                .disabled(busy)
                                 .accessibilityIdentifier("keptSendAgain")
                             }
                             Button(notice.resend ? String(localized: "Discard") : String(localized: "Dismiss")) {
                                 model.dismissKept(notice)
                             }
                             .buttonStyle(.bordered)
-                            .disabled(notice.busy)
+                            .disabled(model.busy.contains(notice.id))
                             .accessibilityIdentifier("keptDismiss")
                         }
                         .font(TendType.meta)

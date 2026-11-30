@@ -1437,3 +1437,104 @@ test("another identity never sees what was kept; lost access clears it (C3-C)", 
     await reopened.refresh();
   }
 });
+
+function twoQuestionBoard() {
+  const item = (id, body) => ({ type: "decision", id: `human:mba:${id}`, host: "mba", local: true, actionable: true, since: recent,
+    entry: { kind: "human_request", request_id: id, body, created_at: recent, generation: 0 } });
+  const board = questionBoard(0);
+  board.lanes.needs_you = { count: 2, groups: [{ project: null, system: false, items: [item("req_7", "Which region?"), item("req_8", "Which size?")] }] };
+  return board;
+}
+
+async function answerCard(id, text) {
+  const card = () => find(lanes(), (n) => n.dataset?.id === id);
+  const open = find(card(), (n) => n.tag === "button" && n.text.includes("Answer…"));
+  if (open) open.click();
+  const area = find(card(), (n) => n.tag === "textarea");
+  area.value = text;
+  area.fire("input");
+  find(card(), (n) => n.tag === "button" && n.text.trim() === "Send").click();
+}
+
+test("two tabs keep their own decisions: neither overwrites the other's record (C3-C)", async () => {
+  stored.delete(KEPT);
+  serverBoard = twoQuestionBoard();
+  status.home = 200;
+  postPlan.length = 0;
+  // Both tabs open before either decides: each read an empty record.
+  const tabA = await import("../src/dashboard/web/home.mjs?tab=a");
+  const tabB = await import("../src/dashboard/web/home.mjs?tab=b");
+  await settle();
+  await tabA.refresh();
+  postPlan.push("drop", "drop", "drop");
+  await answerCard("req_7", "eu-west");
+  await longSettle();
+  await tabB.refresh();
+  postPlan.push("drop", "drop", "drop");
+  await answerCard("req_8", "large");
+  await longSettle();
+  const kept = JSON.parse(stored.get(KEPT)).entries.map((e) => e.id).sort();
+  assert.deepEqual(kept, ["req_7", "req_8"], "both tabs' decisions are kept");
+  // Reopened, both are recovered.
+  posts.length = 0;
+  postPlan.push({ status: 200, body: { receipt: { state: "pending", generation: 0 } } }, { status: 200, body: { receipt: { state: "pending", generation: 0 } } });
+  await import("../src/dashboard/web/home.mjs?tab=c");
+  await settle();
+  assert.equal(posts.filter((p) => p.path === "/api/decisions/submissions").length, 2);
+  assert.equal((yourTurnNow().text.match(/Still pending — send again/g) || []).length, 2);
+  postPlan.length = 0;
+});
+
+test("a recovered notice and its card never act apart: an edit retires the notice, busy is shared (C3-C)", async () => {
+  stored.delete(KEPT);
+  serverBoard = questionBoard(0);
+  status.home = 200;
+  postPlan.length = 0;
+  const tab = await import("../src/dashboard/web/home.mjs?edit=1");
+  await settle();
+  await tab.refresh();
+  postPlan.push("drop", "drop", "drop");
+  await answerReq7("eu-west");
+  await longSettle();
+  const oldKey = JSON.parse(stored.get(KEPT)).entries[0].submission;
+  posts.length = 0;
+  postPlan.push({ status: 200, body: { receipt: { state: "pending", generation: 0 } } });
+  await import("../src/dashboard/web/home.mjs?edit=2");
+  await settle();
+  const card = () => find(lanes(), (n) => n.dataset?.id === "req_7");
+  const sendAgain = () => find(yourTurnNow(), (n) => n.tag === "button" && n.text.includes("Send again"));
+  assert.ok(sendAgain());
+
+  // While Send again is in flight the card cannot send too.
+  let release;
+  postGate = new Promise((resolve) => { release = resolve; });
+  postPlan.push({ status: 200, body: { request_id: "req_7", status: "completed", receipt: { state: "pending" } } });
+  sendAgain().click();
+  await settle();
+  const inFlight = posts.length;
+  find(card(), (n) => n.tag === "button" && n.text.trim() === "Send").click();
+  await settle();
+  assert.equal(posts.length, inFlight, "the card shares the notice's busy state");
+  postGate = null;
+  release();
+  await longSettle();
+  postPlan.length = 0;
+
+  // Edited on the card and lost: a new submission is kept, the old
+  // notice is retired, and nothing of the old one can clear it.
+  posts.length = 0;
+  postPlan.push("drop", "drop", "drop");
+  const area = find(card(), (n) => n.tag === "textarea");
+  area.value = "eu-west, edited";
+  area.fire("input");
+  find(card(), (n) => n.tag === "button" && n.text.trim() === "Send").click();
+  await longSettle();
+  const newKey = bodies().at(-1).submission;
+  assert.notEqual(newKey, oldKey, "an edit is a new submission");
+  assert.equal(sendAgain(), null, "the superseded notice is retired");
+  const kept = JSON.parse(stored.get(KEPT)).entries;
+  assert.deepEqual(kept.map((e) => e.submission), [newKey], "the newer draft stays kept");
+  assert.equal(kept[0].draft.text, "eu-west, edited");
+  postPlan.length = 0;
+  stored.delete(KEPT);
+});

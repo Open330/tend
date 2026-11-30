@@ -127,6 +127,12 @@ export function withoutCard(entries, card) {
   return entries.filter((e) => e.card !== card);
 }
 
+/// Forget the card's decision only when it is still `submission` (any, when
+/// null): a newer decision kept for the card meanwhile stays.
+export function withoutSubmission(entries, card, submission = null) {
+  return entries.filter((e) => e.card !== card || (submission != null && e.submission !== submission));
+}
+
 /// The body of `POST /api/decisions/submissions` for a kept decision.
 export function checkBody(entry) {
   const body = { kind: entry.kind, id: entry.id, submission: entry.submission };
