@@ -1061,14 +1061,14 @@ pub(super) fn device_board(board: &Value, history: Option<&Value>) -> Value {
                 .collect()
         })
         .unwrap_or_default();
-    json!({
+    let mut projected = json!({
         "generated_at": board.get("generated_at"),
         "hosts": hosts,
         "backlog": backlog,
         "lanes": {
             "needs_you": lane("needs_you"), "running": lane("running"), "finished": lane("finished"),
             // Declared FYIs, outside Your turn (C1-A).
-            "fyi": lane("fyi"), "deferred": lane("deferred"), "needs_account": lane("needs_account"),
+            "fyi": lane("fyi"),
         },
         "decided": decided,
         "decision_hosts": board.get("decision_hosts").map(bounded_tree),
@@ -1079,7 +1079,13 @@ pub(super) fn device_board(board: &Value, history: Option<&Value>) -> Value {
         // Whether Looks Good marks were read: without them `finished`
         // counts every finished unit.
         "reviewed_marks": board.get("reviewed_marks"),
-    })
+    });
+    for name in ["deferred", "needs_account"] {
+        if board["lanes"].get(name).is_some() {
+            projected["lanes"][name] = lane(name);
+        }
+    }
+    projected
 }
 
 /// `GET /api/device/home`: Home's board for an `operate` device.

@@ -976,17 +976,19 @@ struct FleetLaneColumn: View {
 
     @ViewBuilder
     private func turnCard(_ item: FleetTurnItem) -> some View {
-        switch item {
-        case .decision(let decision):
-            if layout == .compact {
-                FleetCompactRow(decision: decision, isSelected: item.id == selectedID) { select(item.id) }
-            } else {
-                decisionCard?(decision)
+        VStack(alignment: .trailing, spacing: 3) {
+            switch item {
+            case .decision(let decision):
+                if layout == .compact {
+                    FleetCompactRow(decision: decision, isSelected: item.id == selectedID) { select(item.id) }
+                } else {
+                    decisionCard?(decision)
+                }
+                later(decision.id)
+            case .work(let work):
+                workCard(work)
+                later(work.id)
             }
-            later(decision.id)
-        case .work(let work):
-            workCard(work)
-            later(work.id)
         }
     }
 

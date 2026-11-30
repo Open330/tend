@@ -31,13 +31,15 @@ struct BoardItemView: View {
     var deferred = false
 
     var body: some View {
-        switch item {
-        case .decision(let decision):
-            DecisionWithChanges(decision: decision, project: project)
-        case .unit(let unit):
-            UnitLink(unit: unit)
+        VStack(alignment: .trailing, spacing: 3) {
+            switch item {
+            case .decision(let decision):
+                DecisionWithChanges(decision: decision, project: project)
+            case .unit(let unit):
+                UnitLink(unit: unit)
+            }
+            LaterMenu(card: item.later, deferred: deferred)
         }
-        LaterMenu(card: item.later, deferred: deferred)
     }
 }
 

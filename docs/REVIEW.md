@@ -387,7 +387,9 @@ nobody to answer it, and Seen clears it after its sender is gone.
 ### Later, Older, and the fleet count
 
 Later is an operator's choice, shared across their linked devices, including
-decide-only devices for cards they can see. Each card offers one hour,
+decide-only devices for cards they can see. A device uses the account that
+approved its pairing. Local Mac and CLI access share the dashboard token’s
+owner profile. Each card offers one hour,
 tomorrow, and until it changes. Tomorrow uses the next midnight in the device’s time zone. The deadline caps any deferral. A card
 returns when the chosen time or deadline arrives, or when the asker sends a
 new message or its decision state changes. Heartbeats leave deferrals alone.
