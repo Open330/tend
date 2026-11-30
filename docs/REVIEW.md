@@ -383,3 +383,21 @@ not offered over IPC or Fleet; use that host's own dashboard.
 FYIs come after every decision in the queue, so a page cut by its limit
 drops FYIs first. An FYI is never folded as "can't be answered": it needs
 nobody to answer it, and Seen clears it after its sender is gone.
+
+### Later, Older, and the fleet count
+
+Later is an operator's choice, shared across their linked devices, including
+decide-only devices for cards they can see. Each card offers one hour,
+tomorrow, and until it changes. The deadline caps any deferral. A card
+returns when the chosen time or deadline arrives, or when the asker sends a
+new message or its decision state changes. Heartbeats leave deferrals alone.
+Overdue/Deferred keeps these cards findable.
+
+Your turn folds asks after 72 hours without activity into **Older (N)**.
+An ask with a deadline stays out of Older. Older cards still count.
+
+The fleet Your turn count includes visible, currently due decisions once per
+authoritative item ID, even when several relays report them. It excludes
+account-limit errors, which appear under **Needs account**. An incomplete
+fleet read shows the known count as **N+**. CLI status and fleet status,
+Mac, web and iOS use this same count.
