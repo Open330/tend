@@ -188,7 +188,10 @@ shot ready
 press "tend.startTask.start" || fail "pressing Start"
 log "Start pressed at $(elapsed)s"
 
-# 4. The result on Home, then Accept.
+# 4. The result on Home, then Accept. Start opens the agent's tab; the
+# person goes back to Home.
+sleep 3
+press "Home" AXTab || press "Home" AXRadioButton || click "Home" || log "could not go back to Home"
 wait_for 180 "Accept result" AXButton || fail "the result never showed on Home"
 shot result
 press "Accept result" AXButton || fail "pressing Accept result"

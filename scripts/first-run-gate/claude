@@ -7,6 +7,7 @@ which lands on Home as the result to Accept. The gate installs it with the
 path of the app's own `tend` filled in (@TEND@).
 """
 import json
+import os
 import signal
 import subprocess
 import sys
@@ -52,8 +53,24 @@ git = ["git", "-c", "user.name=First-run gate", "-c", "user.email=gate@example.i
 subprocess.run(git + ["add", "greeting.txt"], check=False)
 subprocess.run(git + ["commit", "-q", "-m", "Add a greeting"], check=False)
 record("stop", last_assistant_message=RESULT)
+
+
+def pane_option(name):
+    pane = os.environ.get("TMUX_PANE", "")
+    if not pane:
+        return ""
+    out = subprocess.run(["tmux", "show-options", "-pqv", "-t", pane, name],
+                         capture_output=True, text=True, check=False)
+    return out.stdout.strip()
+
+
+# File the result the way a real agent's `tend_file_result` does: a task's
+# own agent targets its Work, so accepting it closes the task.
+workspace = pane_option("@tend_agent_workspace_id")
+work = pane_option("@tend_agent_work_id")
+target = ["--work", f"{workspace}/{work}"] if workspace and work else ["--session", session]
 subprocess.run(
-    [TEND, "review", "request", "--session", session, "--as", "agent",
+    [TEND, "review", "request", *target, "--as", "agent",
      "--label", "first-run gate", "--summary", RESULT],
     check=False,
 )
