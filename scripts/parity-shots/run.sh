@@ -54,6 +54,7 @@ echo "::add-mask::$TOKEN"
 export TEND_PARITY_CI=1
 created=()
 helper=
+stall=
 
 # Copies RAW and LOGS to what is uploaded: a file carrying the token is
 # withheld (named in withheld.txt), logs are redacted on the way.
@@ -84,6 +85,7 @@ cleanup() {
   local code=$?
   trap - EXIT INT TERM
   [ -n "$helper" ] && kill "$helper" 2>/dev/null
+  [ -n "$stall" ] && kill "$stall" 2>/dev/null
   for udid in "${created[@]}"; do
     xcrun simctl shutdown "$udid" >/dev/null 2>&1 || true
     xcrun simctl delete "$udid" >/dev/null 2>&1 || true
@@ -265,6 +267,24 @@ shoot_helper() { # <slug> <udid>
   done
 }
 
+# When XCUITest stops hearing that the app is idle, a few stacks of the
+# app's main thread say what it is busy with (kept with the logs).
+stall_sampler() { # <slug> <udid>
+  local slug=$1 udid=$2 log="$LOGS/ios-$1.log" taken=0 seen=0 now pid
+  while [ "$taken" -lt 3 ]; do
+    now=$(grep -c 'idle notification not received' "$log" 2>/dev/null || true)
+    if [ "${now:-0}" -gt "$seen" ]; then
+      seen=$now
+      pid=$(pgrep -f "Devices/$udid/.*/Tend.app/Tend" | head -1)
+      if [ -n "$pid" ]; then
+        sample "$pid" 3 -file "$LOGS/ios-$slug-stall-$taken.txt" >/dev/null 2>&1 || true
+        taken=$((taken + 1))
+      fi
+    fi
+    sleep 5
+  done
+}
+
 ios_run() { # <slug> <device type prefix>
   local slug=$1 type udid bundle="$RUNNER_TEMP/ios-$1.xcresult"
   type=$(pick "$2") || { fail "no $2 device type"; return; }
@@ -276,6 +296,8 @@ ios_run() { # <slug> <device type prefix>
     --cellularMode active --cellularBars 4 --batteryState charged --batteryLevel 100 || true
   shoot_helper "$slug" "$udid" &
   helper=$!
+  stall_sampler "$slug" "$udid" &
+  stall=$!
   rm -rf "$bundle"
   TEST_RUNNER_TEND_PARITY=1 \
   TEST_RUNNER_TEND_PARITY_CI="$TEND_PARITY_CI" \
@@ -290,6 +312,11 @@ ios_run() { # <slug> <device type prefix>
       CODE_SIGN_IDENTITY=- test-without-building > "$LOGS/ios-$slug.log" 2>&1 \
     || { log "ios $slug: the UI test reported failures"; grep -E ': error: |failed' "$LOGS/ios-$slug.log" | head -10 >&2; }
   kill "$helper" 2>/dev/null; wait "$helper" 2>/dev/null; helper=
+  kill "$stall" 2>/dev/null; wait "$stall" 2>/dev/null; stall=
+  local idle_stalls
+  idle_stalls=$(grep -c 'idle notification not received' "$LOGS/ios-$slug.log" || true)
+  log "ios $slug: $idle_stalls idle stalls"
+  [ "$idle_stalls" = 0 ] || fail "ios $slug: app idle notifications timed out"
   rm -f "$OUT"/request-"$slug" "$OUT"/done-*
   # The attachments, for any screen the helper did not take.
   local exported="$RUNNER_TEMP/ios-$slug-attachments"
@@ -325,7 +352,9 @@ if [ -d "$DERIVED/Build/Products" ]; then
   ios_run ipad "iPad Pro 13"
 fi
 
-compgen -G "$OUT/ios-home-deferred-*.png" >/dev/null || fail "no iOS Later screen"
+for slug in iphone ipad; do
+  [ -f "$OUT/ios-home-deferred-$slug.png" ] || fail "no $slug Later screen"
+done
 snapshot after
 
 # --- What came back ---------------------------------------------------------
