@@ -112,8 +112,9 @@ struct TendSidebarInputs: Equatable {
         isListCollapsed = model.isSidebarListCollapsed
         mode = model.sidebarMode
         let feed = model.homeBoard.decisionFeed
-        homeNeedsYou = FleetBoard.counts(works: model.homeWorks, decisions: feed.decisions(model), marks: FleetReviewMarks()).yourTurn
-        homePartial = feed.isPartial(host: nil, localHost: model.homeBoard.localHostAlias)
+        homeNeedsYou = feed.turn?.counts.yourTurn ?? FleetBoard.counts(works: model.homeWorks, decisions: feed.decisions(model), marks: FleetReviewMarks()).yourTurn
+        homePartial = feed.turn.map { $0.counts.coverage == "partial" }
+            ?? feed.isPartial(host: nil, localHost: model.homeBoard.localHostAlias)
         workAttention = model.workGroups.lazy.filter { $0.attentionCount > 0 }.count
         askRunning = model.askEntries.lazy.filter { $0.status == "running" }.count
         attention = model.attention.summary

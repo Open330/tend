@@ -625,6 +625,8 @@ function serverUnit(item) {
     lane,
     id: item.id,
     source: item.source || null,
+    laterID: item.authority || item.id,
+    laterRevision: item.later_revision,
     focus: focus ? serverAgent(focus) : null,
     host: focus?.host || item.host_aliases?.[0] || item.agents?.[0]?.host || "",
     hosts: item.host_aliases || [],
@@ -675,6 +677,9 @@ function serverDecision(item, sections) {
   const asker = item.asker && item.asker.local ? { pane: item.asker.pane || unit.pane, socket: item.asker.socket || null } : null;
   return {
     ...unit,
+    laterID: item.authority || item.id,
+    laterRevision: item.later_revision,
+    older: item.older === true,
     project: item.system ? TEND_PROJECT : item.repo || "",
     actionable: item.actionable !== false,
     system: item.system === true,
@@ -699,6 +704,10 @@ export function fromServerBoard(server, { history = null, filter = {}, now = Dat
   // Declared FYIs (`lanes.fyi`, C1-A): apart from Your turn. An older
   // tendd sends none; one that lists an FYI in needs_you still has it
   // moved here by its `attention`.
+  const extra = (lane) => (server?.lanes?.[lane]?.groups || []).flatMap((group) =>
+    (group.items || []).map((item) => item.type === "decision" ? serverDecision(item, sections) : serverUnit(item)).filter(Boolean));
+  const deferred = extra("deferred").map((unit) => ({ ...unit, deferred: true }));
+  const account = extra("needs_account");
   const fyi = [];
   for (const group of server?.lanes?.fyi?.groups || []) {
     for (const item of group.items || []) {
@@ -739,7 +748,7 @@ export function fromServerBoard(server, { history = null, filter = {}, now = Dat
     const folds = { helpers: [], empty: [], older: [], olderDecided: [], reviewed: [] };
     const shown = [];
     for (const unit of visible) {
-      if (lane === "needsYou") shown.push(unit);
+      if (lane === "needsYou") (unit.older ? folds.older : shown).push(unit);
       else if (unit.reviewed && !showReviewed) folds.reviewed.push(unit);
       else if (unit.probableHelper) folds.helpers.push(unit);
       else if (unit.emptySession) folds.empty.push(unit);
@@ -765,6 +774,8 @@ export function fromServerBoard(server, { history = null, filter = {}, now = Dat
       notes: notes[lane],
     };
     if (lane === "needsYou") {
+      result[lane].deferred = deferred.filter(keep);
+      result[lane].account = account.filter(keep);
       result[lane].cantAnswer = cantAnswerGroup(all, sections, filter);
       // tendd's unfiltered number when it gives one.
       const given = server?.counts?.cant_answer;
@@ -796,7 +807,7 @@ export function fromServerBoard(server, { history = null, filter = {}, now = Dat
     observeHosts: sections.filter((s) => !s.local && s.control === false).map((s) => s.alias),
     backlog: (Array.isArray(server?.backlog) ? server.backlog : []).filter((b) => !filter.project || b.project === filter.project),
     reviewedCount,
-    empty: LANES.every((lane) => lanes[lane].length === 0) && !fyi.length && !(server?.backlog || []).length,
+    empty: LANES.every((lane) => lanes[lane].length === 0) && !fyi.length && !deferred.length && !account.length && !(server?.backlog || []).length,
   };
 }
 

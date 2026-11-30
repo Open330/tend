@@ -107,7 +107,10 @@ struct CantAnswerGroup: View {
         }
         CloseAllReport()
         let listed = model.cantAnswer
-        ForEach(listed) { CantAnswerRow(decision: $0) }
+        ForEach(listed) { decision in
+            CantAnswerRow(decision: decision)
+            LaterMenu(card: decision.later)
+        }
         if count > listed.count {
             Text("\(count - listed.count) more not listed")
                 .font(TendType.meta)

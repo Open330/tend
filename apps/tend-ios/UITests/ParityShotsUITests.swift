@@ -112,6 +112,21 @@ final class ParityShotsUITests: XCTestCase {
         card(app, button: "acceptButton", name: "review-card")
         scrollShots(app, "home-yourTurn")
 
+        if app.scrolledText("Overdue/Deferred (1)", timeout: 15).exists {
+            let deferred = app.buttons["deferredGroup"].firstMatch
+            if deferred.isHittable {
+                deferred.tap()
+                let item = app.scrolledText("Review the cold-start benchmark after the release", timeout: 10)
+                XCTAssertTrue(item.exists, "The deferred result should be findable on Home")
+                shot(app, "home-deferred")
+            } else {
+                shot(app, "home-deferred")
+            }
+        } else {
+            XCTFail("The Overdue/Deferred group should be visible on Home")
+        }
+        for _ in 0..<5 { app.swipeDown(velocity: .fast) }
+
         // An agent asking a choice is a unit here: its card opens the
         // agent, where the question is.
         let choice = app.scrolledText("rotate the JWT signing keys across environments", timeout: 20)

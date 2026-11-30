@@ -934,17 +934,54 @@ function permissionCards(unit) {
   });
 }
 
+function laterMenu(unit) {
+  if (!unit.laterRevision || !canDecide()) return null;
+  const key = `later:${cardKey(unit)}`;
+  const put = async (choice) => {
+    state.results.delete(key);
+    try {
+      const now = new Date();
+      const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+      await write("/api/decisions/later", {
+        id: unit.laterID,
+        revision: unit.laterRevision,
+        choice,
+        tomorrow: tomorrow.toISOString(),
+      });
+      await refresh();
+    } catch (error) {
+      if (error.auth) return lostAccess(error);
+      state.results.set(key, { text: error.message });
+      render();
+    }
+  };
+  const menu = el("div", "row");
+  if (unit.deferred) {
+    menu.append(button(S.returnNow, () => put(null), "btn ghost small"));
+  } else {
+    const options = el("details");
+    options.append(el("summary", "btn ghost small", S.later));
+    for (const [choice, label] of [["hour", S.oneHour], ["tomorrow", S.tomorrow], ["until_change", S.untilChange]]) {
+      options.append(button(label, () => put(choice), "btn ghost small"));
+    }
+    menu.append(options);
+  }
+  if (state.results.has(key)) menu.append(el("span", "flag", state.results.get(key).text));
+  return menu;
+}
+
 function unitCard(unit) {
   const permissions = permissionCards(unit);
-  if (permissions.length) {
-    const group = el("div", "permission-cards");
-    group.append(state.layout === "compact" ? compactRow(unit) : workCard(unit), ...permissions);
-    return group;
-  }
-  if (state.layout === "compact") return compactRow(unit);
-  if (unit.type === "decision") return decisionCard(unit);
-  if (unit.type === "decided") return decidedCard(unit);
-  return workCard(unit);
+  const card = state.layout === "compact" ? compactRow(unit)
+    : unit.type === "decision" ? decisionCard(unit)
+    : unit.type === "decided" ? decidedCard(unit)
+    : workCard(unit);
+  const later = laterMenu(unit);
+  if (!later && !permissions.length) return card;
+  const group = el("div", "permission-cards");
+  group.append(card, ...permissions);
+  if (later) group.append(later);
+  return group;
 }
 
 // ---- Lanes -------------------------------------------------------------
@@ -968,7 +1005,7 @@ function renderLane(lane, data) {
   // Anything to show, folded or not: Finished's count is its main list
   // only, so a lane of folded units is not empty.
   const folded = [data.older, data.olderDecided, ...Object.values(data.folds || {})].some((list) => list?.length);
-  const any = Boolean(data.count || data.groups.length || folded);
+  const any = Boolean(data.count || data.groups.length || folded || data.deferred?.length || data.account?.length);
   const section = el("section", `lane ${lane}${any ? " has-items" : ""} ${state.layout}`);
   section.setAttribute("aria-label", S[title]);
   const head = el("header", "lane-head");
@@ -1017,7 +1054,13 @@ function renderLane(lane, data) {
   fold(data.folds?.helpers, open.helpers, S.foldHelpers, S.hideHelpers, () => (open.helpers = !open.helpers));
   fold(data.folds?.empty, open.empty, S.foldEmpty, S.hideEmpty, () => (open.empty = !open.empty));
   // One "Earlier" row: everything idle over a day, folded, never closed.
-  fold(data.older, open.older, S.earlierCount, S.hideEarlier, () => (open.older = !open.older), data.earlier ?? data.older?.length);
+  if (lane === "needsYou") {
+    fold(data.older, open.older, S.olderCount, S.hideOlder, () => (open.older = !open.older));
+    fold(data.deferred, open.deferred, S.deferredCount, S.hideDeferred, () => (open.deferred = !open.deferred));
+    fold(data.account, open.account, S.accountCount, S.hideAccount, () => (open.account = !open.account));
+  } else {
+    fold(data.older, open.older, S.earlierCount, S.hideEarlier, () => (open.older = !open.older), data.earlier ?? data.older?.length);
+  }
   // Decided history, apart from the work units' rows.
   fold(data.folds?.olderDecided || data.olderDecided, open.olderDecided, S.olderDecidedCount, S.hideOlderDecided, () => (open.olderDecided = !open.olderDecided));
   if (lane === "finished" && data.folds?.reviewed?.length) {
@@ -1790,6 +1833,7 @@ function findWhere(board, match) {
     for (const list of Object.values(data.folds || {})) for (const unit of list) if (match(unit)) return unit;
     for (const unit of data.cantAnswer?.units || []) if (match(unit)) return unit;
     for (const unit of data.fyi?.units || []) if (match(unit)) return unit;
+    for (const unit of [...(data.deferred || []), ...(data.account || [])]) if (match(unit)) return unit;
   }
   return null;
 }
@@ -2419,8 +2463,9 @@ function renderStatus(board) {
   const badge = $("rail-badge");
   // The badge and the tab title: Your turn, unfiltered (COUNTS.md).
   const waiting = board?.yourTurn ?? counts?.needsYou.count ?? 0;
-  badge.hidden = !waiting;
-  badge.textContent = waiting > 99 ? "99+" : String(waiting);
+  const badgeCount = `${waiting}${board?.partial ? "+" : ""}`;
+  badge.hidden = !waiting && !board?.partial;
+  badge.textContent = badgeCount;
   for (const lane of LANES) $(`seg-${lane}`).textContent = counts ? laneCountText(lane, counts[lane], board) : "";
   // The four-room mark, rule A: a room lights when anything is in it.
   // The agents on the board (the daemon's or the Fleet snapshot's).
@@ -2439,7 +2484,7 @@ function renderStatus(board) {
   for (const [room, on] of Object.entries(lit)) {
     document.querySelector(`#mark .room-${room}`)?.classList.toggle("lit", on && !disconnected);
   }
-  document.title = waiting ? `(${waiting}) ${S.home} · tend` : `${S.home} · tend`;
+  document.title = waiting || board?.partial ? `(${badgeCount}) ${S.home} · tend` : `${S.home} · tend`;
 }
 
 // ---- Render ------------------------------------------------------------

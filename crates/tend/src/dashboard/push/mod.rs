@@ -28,7 +28,7 @@ use crate::dashboard::devices::PushRow;
 use crate::dashboard::server::AppState;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -342,13 +342,36 @@ impl Push {
                 content: row.content,
             })
             .collect();
-        // Home's Your turn per host, from this same queue read: the badge
-        // of a device that may operate (apps/shared/Design/COUNTS.md).
-        let home_turn = super::home::your_turn_by_host(state, &sections).await;
+        let board = super::home::board_from_queue(state, &sections).await;
+        let mut by_scope = HashMap::new();
+        let mut badges = BTreeMap::new();
+        for device in state
+            .devices
+            .list()
+            .into_iter()
+            .filter(|device| targets.iter().any(|target| target.device == device.id))
+        {
+            let operate = device.scope == super::devices::Scope::Operate;
+            let actor = super::home::linked_operator(&device.approved_by);
+            let key = (actor.clone(), operate);
+            let badge = if let Some(badge) = by_scope.get(&key) {
+                *badge
+            } else {
+                let scoped = state
+                    .home_sources
+                    .operator_board(board.clone(), &actor, !operate)
+                    .await;
+                let count = scoped["counts"]["your_turn"].as_u64().unwrap_or_default();
+                let badge = usize::try_from(count).unwrap_or(usize::MAX);
+                by_scope.insert(key, badge);
+                badge
+            };
+            badges.insert(device.id, (operate, badge));
+        }
         let sends = {
             let mut tracker = self.tracker();
             tracker.observe(now, &reads, &targets);
-            tracker.observe_home(&home_turn, &reads);
+            tracker.observe_badges(badges);
             tracker.plan(now, &targets, self.allow_content)
         };
         for send in sends {
@@ -394,7 +417,7 @@ impl Push {
                 *content = (self.allow_content && row.content)
                     .then(|| tracker.content(host, newest))
                     .flatten();
-                *badge = tracker.badge_for(operates(state, &row.device));
+                *badge = tracker.scoped_badge(&row.device, operates(state, &row.device))?;
                 let item = payload::item_ref(&row.ref_key, host, newest.kind, &newest.id);
                 (
                     payload::alert(host, *count, *badge, &row.channel, &item, content.as_ref()),
@@ -405,7 +428,7 @@ impl Push {
             tracker::Send::Badge { badge, .. } => {
                 // The scope as it is now: a device narrowed to deciding
                 // keeps its registration, and its tab counts queue rows.
-                *badge = tracker.badge_for(operates(state, &row.device));
+                *badge = tracker.scoped_badge(&row.device, operates(state, &row.device))?;
                 (payload::badge(*badge), None, false)
             }
         };

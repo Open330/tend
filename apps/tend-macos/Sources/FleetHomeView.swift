@@ -318,12 +318,12 @@ struct FleetHomeView: View {
     /// The decisions Home shows under the same host and project filters as
     /// the cards: Your turn's, without FYIs and questions nobody can answer.
     private var decisions: [FleetDecision] {
-        filteredDecisions.filter(\.isYourTurn)
+        filteredDecisions.filter { $0.isYourTurn && shownIn($0.id, lane: "needs_you") }
     }
 
     /// Your turn's FYI group, under the same filters; nil when empty.
     private var fyiGroup: FleetFYIGroup? {
-        let items = FleetFYI.items(filteredDecisions)
+        let items = FleetFYI.items(filteredDecisions).filter { shownIn($0.id, lane: "fyi") }
         guard !items.isEmpty else { return nil }
         let feed = decisionFeed
         let model = model
@@ -331,7 +331,8 @@ struct FleetHomeView: View {
             decisions: items,
             busy: feed.busy,
             failures: feed.failures,
-            seen: { decision in Task { _ = await feed.seen(decision, model: model) } }
+            seen: { decision in Task { _ = await feed.seen(decision, model: model) } },
+            later: { laterMenu($0.id) }
         )
     }
 
@@ -347,10 +348,12 @@ struct FleetHomeView: View {
     /// Your turn's Can't be answered group, under the same filters; nil
     /// when there is nothing in it (always from an older tendd).
     private var cantAnswerGroup: FleetCantAnswerGroup? {
-        let folded = filteredDecisions.filter(\.isUnanswerable)
-        let count = FleetCantAnswer.count(
+        let folded = filteredDecisions.filter { $0.isUnanswerable && shownIn($0.id, lane: "needs_you") }
+        let count = (hostFilter == nil && projectFilter == nil ? decisionFeed.turn?.counts.cantAnswer : nil)
+            ?? FleetCantAnswer.count(
             listed: folded,
-            exact: decisionFeed.unanswerableCounts(localHost: homeBoard.localHostAlias),
+            exact: decisionFeed.turn == nil
+                ? decisionFeed.unanswerableCounts(localHost: homeBoard.localHostAlias) : [:],
             host: hostFilter,
             filtered: projectFilter != nil
         )
@@ -369,7 +372,8 @@ struct FleetHomeView: View {
             keep: { decision in Task { _ = await feed.keep(decision, model: model) } },
             closeAll: { decisions in Task { await feed.closeAll(decisions, model: model) } },
             dashboard: feed.dashboard,
-            dismissResult: { feed.closeAllResult = nil }
+            dismissResult: { feed.closeAllResult = nil },
+            later: { laterMenu($0.id) }
         )
     }
 
@@ -389,26 +393,41 @@ struct FleetHomeView: View {
         return decisionFeed.card(decision, model: model, openRevision: openRevision, openAsker: asker.map { hosted in { open(hosted) } })
     }
 
+    private func shownIn(_ id: String, lane: String) -> Bool {
+        guard let turn = decisionFeed.turn else { return true }
+        return turn.cards[id]?.lane == lane
+    }
+
+    private func laterMenu(_ id: String) -> FleetLaterMenu? {
+        guard let card = decisionFeed.turn?.cards[id] else { return nil }
+        return FleetLaterMenu(deferred: card.lane == "deferred") { choice in
+            Task { await decisionFeed.later(model.client, id: id, choice: choice) }
+        }
+    }
+
     private var board: some View {
         let _ = TendPerf.count("home.board")
         let all = FleetBoard.filter(allWorks, host: hostFilter, project: projectFilter)
         let decisions = decisions
         let marks = marks
         let hidden = Set(all.lazy.filter { marks.hides($0) }.map(\.id))
-        let works = showsReviewed ? all : all.filter { !hidden.contains($0.id) }
+        let activeWorks = all.filter { $0.lane != .needsYou || shownIn($0.id, lane: "needs_you") }
+        let works = showsReviewed ? activeWorks : activeWorks.filter { !hidden.contains($0.id) }
         // The headers' numbers (COUNTS.md): what the filter leaves, and,
         // while one is set, the whole board's beside it. A reviewed unit
         // shown again never counts in Finished.
-        let shownCounts = FleetBoard.counts(works: all, decisions: decisions, marks: marks)
+        let shownCounts = FleetBoard.counts(works: activeWorks, decisions: decisions, marks: marks)
         let filtered = hostFilter != nil || projectFilter != nil
         let totals = filtered
             ? FleetBoard.counts(works: allWorks, decisions: decisionFeed.decisions(model), marks: marks)
             : shownCounts
-        let partial = decisionFeed.isPartial(host: hostFilter, localHost: homeBoard.localHostAlias)
+        let partial = decisionFeed.turn.map { $0.counts.coverage == "partial" }
+            ?? decisionFeed.isPartial(host: hostFilter, localHost: homeBoard.localHostAlias)
+        let turnCount = decisionFeed.turn?.counts.yourTurn
         let numbers = Dictionary(uniqueKeysWithValues: FleetLane.allCases.map { lane in
             (lane, FleetLaneNumber(
-                shown: shownCounts.count(lane),
-                total: filtered ? totals.count(lane) : nil,
+                shown: lane == .needsYou && !filtered ? turnCount ?? shownCounts.count(lane) : shownCounts.count(lane),
+                total: filtered ? (lane == .needsYou ? turnCount ?? totals.count(lane) : totals.count(lane)) : nil,
                 partial: lane == .needsYou && partial
             ))
         })
@@ -416,7 +435,7 @@ struct FleetHomeView: View {
         // A unit, or (picked from the compact list) a decision.
         let selected = all.first { $0.id == selectedID }
         let selectedDecision = selected == nil
-            ? decisions.first { FleetTurnItem.decision($0).id == selectedID }
+            ? filteredDecisions.first { FleetTurnItem.decision($0).id == selectedID }
             : nil
         let shownID = selected?.id ?? selectedDecision.map { FleetTurnItem.decision($0).id }
         return GeometryReader { geometry in
@@ -425,7 +444,7 @@ struct FleetHomeView: View {
             let floats = geometry.size.width < 1040
             ZStack(alignment: .trailing) {
                 HStack(spacing: 0) {
-                    lanes(works, decisions: decisions, numbers: numbers, reviewedCount: hiddenCount)
+                    lanes(works, turnWorks: all.filter { $0.lane == .needsYou }, decisions: decisions, numbers: numbers, reviewedCount: hiddenCount)
                     if shownID != nil, !floats {
                         Divider()
                         detailPanel(work: selected, decision: selectedDecision)
@@ -593,7 +612,7 @@ struct FleetHomeView: View {
     }
 
     @ViewBuilder
-    private func lanes(_ works: [FleetWork], decisions: [FleetDecision], numbers: [FleetLane: FleetLaneNumber], reviewedCount: Int) -> some View {
+    private func lanes(_ works: [FleetWork], turnWorks: [FleetWork], decisions: [FleetDecision], numbers: [FleetLane: FleetLaneNumber], reviewedCount: Int) -> some View {
         Group {
             // A decision read that failed keeps the lanes, so its warning
             // shows instead of an ordinary empty Home.
@@ -603,7 +622,7 @@ struct FleetHomeView: View {
             let queueProblem = queueIsShown ? queueFeed.problem : nil
             // A decision queue not read whole is never an all-clear either:
             // Your turn says so where it would say nothing needs you.
-            let decisionNote = decisionFeed.problem
+            let decisionNote = decisionFeed.laterProblem ?? decisionFeed.problem
                 ?? (decisionFeed.isPartial(host: hostFilter, localHost: homeBoard.localHostAlias)
                     ? String(localized: "Some decisions could not be read, so there may be more.") : nil)
             let problem = decisionNote == nil && backlogFeed.problem == nil && queueProblem == nil ? 0 : 1
@@ -614,9 +633,14 @@ struct FleetHomeView: View {
             // task box, kept while a task is half-typed; a host filter keeps
             // the plain notice.
             let localScope = hostFilter == nil || hostFilter == homeBoard.localHostAlias
+            let turn = decisionFeed.turn?.cards ?? [:]
+            let older = decisions.filter { turn[$0.id]?.older == true }
+            let deferred = filteredDecisions.filter { turn[$0.id]?.lane == "deferred" }.map(FleetTurnItem.decision)
+                + turnWorks.filter { turn[$0.id]?.lane == "deferred" }.map(FleetTurnItem.work)
+            let account = turnWorks.filter { turn[$0.id]?.lane == "needs_account" }
             FleetStartTaskGate(
                 launcher: model.agentLauncher,
-                boardIsEmpty: FleetBoard.showsEmptyBoard(visible: works.count + decisions.count + backlog.count + queued.count + problem + (cantAnswer == nil ? 0 : 1) + (fyi == nil ? 0 : 1), reviewed: reviewedCount),
+                boardIsEmpty: FleetBoard.showsEmptyBoard(visible: works.count + decisions.count + deferred.count + account.count + backlog.count + queued.count + problem + (cantAnswer == nil ? 0 : 1) + (fyi == nil ? 0 : 1), reviewed: reviewedCount),
                 holdsDraft: localScope
             ) {
                 if localScope {
@@ -652,6 +676,10 @@ struct FleetHomeView: View {
                             decisionProblem: lane == .needsYou ? decisionNote : nil,
                             cantAnswer: lane == .needsYou ? cantAnswer : nil,
                             fyi: lane == .needsYou ? fyi : nil,
+                            olderAsks: lane == .needsYou ? older : [],
+                            deferred: lane == .needsYou ? deferred : [],
+                            account: lane == .needsYou ? account : [],
+                            later: { laterMenu($0) },
                             selectedID: selectedID,
                             select: { id in selectedID = selectedID == id ? nil : id },
                             open: peek,
@@ -727,6 +755,10 @@ struct FleetLaneColumn: View {
     var cantAnswer: FleetCantAnswerGroup?
     /// Declared FYIs, after Your turn's entries and outside its number.
     var fyi: FleetFYIGroup?
+    var olderAsks: [FleetDecision] = []
+    var deferred: [FleetTurnItem] = []
+    var account: [FleetWork] = []
+    var later: (String) -> FleetLaterMenu? = { _ in nil }
     let selectedID: String?
     let select: (String) -> Void
     let open: (TendHostedAgent) -> Void
@@ -840,7 +872,7 @@ struct FleetLaneColumn: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.horizontal, 4)
                     }
-                    if works.isEmpty && decisions.isEmpty {
+                    if works.isEmpty && decisions.isEmpty && deferred.isEmpty && account.isEmpty {
                         Text(empty)
                             .font(TendType.detail)
                             .foregroundStyle(TendInk.secondary(colorScheme))
@@ -850,24 +882,31 @@ struct FleetLaneColumn: View {
                     if lane == .needsYou {
                         // Decisions and waiting units in one list, the
                         // longest wait first.
-                        let groups = FleetBoard.byProject(FleetBoard.yourTurn(works: shown, decisions: decisionCard == nil ? [] : decisions))
+                        let olderIDs = Set(olderAsks.map(\.id))
+                        let groups = FleetBoard.byProject(FleetBoard.yourTurn(
+                            works: shown, decisions: decisionCard == nil ? [] : decisions.filter { !olderIDs.contains($0.id) }
+                        ))
                         ForEach(groups) { group in
                             if groups.count > 1 {
                                 FleetProjectHeader(project: group.project, count: group.items.count, isSystem: group.isSystem)
                             }
                             ForEach(group.items) { item in
-                                switch item {
-                                case .decision(let decision):
-                                    if layout == .compact {
-                                        FleetCompactRow(decision: decision, isSelected: item.id == selectedID) {
-                                            select(item.id)
-                                        }
-                                    } else {
-                                        decisionCard?(decision)
-                                    }
-                                case .work(let work):
-                                    workCard(work)
-                                }
+                                turnCard(item)
+                            }
+                        }
+                        if !olderAsks.isEmpty {
+                            DisclosureGroup("Older (\(olderAsks.count))") {
+                                ForEach(olderAsks) { turnCard(.decision($0)) }
+                            }
+                        }
+                        if !deferred.isEmpty {
+                            DisclosureGroup("Overdue/Deferred (\(deferred.count))") {
+                                ForEach(deferred) { turnCard($0) }
+                            }
+                        }
+                        if !account.isEmpty {
+                            DisclosureGroup("Needs account (\(account.count))") {
+                                ForEach(account) { turnCard(.work($0)) }
                             }
                         }
                         if let fyi { fyi }
@@ -933,6 +972,22 @@ struct FleetLaneColumn: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(TendSurface.lane(colorScheme), in: RoundedRectangle(cornerRadius: TendRadius.lane, style: .continuous))
+    }
+
+    @ViewBuilder
+    private func turnCard(_ item: FleetTurnItem) -> some View {
+        switch item {
+        case .decision(let decision):
+            if layout == .compact {
+                FleetCompactRow(decision: decision, isSelected: item.id == selectedID) { select(item.id) }
+            } else {
+                decisionCard?(decision)
+            }
+            later(decision.id)
+        case .work(let work):
+            workCard(work)
+            later(work.id)
+        }
     }
 
     @ViewBuilder
@@ -1534,5 +1589,26 @@ struct FleetCardGeometryGroup: ViewModifier {
         } else {
             content
         }
+    }
+}
+
+struct FleetLaterMenu: View {
+    let deferred: Bool
+    let choose: (String?) -> Void
+
+    var body: some View {
+        Group {
+            if deferred {
+                Button("Return now") { choose(nil) }
+            } else {
+                Menu("Later") {
+                    Button("One hour") { choose("hour") }
+                    Button("Tomorrow") { choose("tomorrow") }
+                    Button("Until it changes") { choose("until_change") }
+                }
+            }
+        }
+        .controlSize(.small)
+        .frame(maxWidth: .infinity, alignment: .trailing)
     }
 }

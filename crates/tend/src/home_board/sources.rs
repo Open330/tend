@@ -32,6 +32,8 @@ pub struct HomeSources {
     swap_ready: Cached<Option<bool>>,
     /// The last board built and when.
     pub last_board: Cached<Value>,
+    #[cfg(feature = "dashboard")]
+    later: super::later::Store,
 }
 
 impl HomeSources {
@@ -49,6 +51,34 @@ impl HomeSources {
             work_store,
             ..Self::default()
         }
+    }
+}
+
+#[cfg(feature = "dashboard")]
+impl HomeSources {
+    /// Configure operator triage persistence in the daemon's own data directory.
+    pub fn with_later_store(mut self, path: Option<std::path::PathBuf>) -> Result<Self, String> {
+        self.later = super::later::Store::open(path)?;
+        Ok(self)
+    }
+
+    pub(crate) async fn operator_board(
+        &self,
+        board: Value,
+        actor: &str,
+        decide_only: bool,
+    ) -> Value {
+        self.later.apply(board, actor, decide_only).await
+    }
+
+    pub(crate) async fn record_later(
+        &self,
+        board: &Value,
+        actor: &str,
+        request: super::LaterRequest,
+        decide_only: bool,
+    ) -> Result<(), String> {
+        self.later.record(board, actor, request, decide_only).await
     }
 }
 

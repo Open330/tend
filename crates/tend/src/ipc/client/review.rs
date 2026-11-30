@@ -12,6 +12,18 @@ fn field<T: serde::de::DeserializeOwned>(
 }
 
 impl Client {
+    /// Fleet-wide Your turn for the local operator.
+    pub async fn home_turn(&self) -> Result<serde_json::Value, RuntimeError> {
+        let request = serde_json::json!({"protocol": PROTOCOL_VERSION, "kind": "home_turn"});
+        let response = self
+            .call_with_timeout(&request, Duration::from_secs(9))
+            .await?;
+        if !response["ok"].as_bool().unwrap_or(false) {
+            return Err(super::response_error(&response));
+        }
+        field(&response, "home_turn")
+    }
+
     /// Record a claim that a result needs review. Requires `review_items_v1`.
     pub async fn review_create(&self, review: &NewReview) -> Result<ReviewItem, RuntimeError> {
         let req = serde_json::json!({

@@ -22,9 +22,16 @@ pub(super) async fn cmd_status(
             .into_iter()
             .map(|backend| tend::TopologyInput::new(backend.kind(), backend.list_panes()))
             .collect();
-        return print_status_json(&agents, inputs, OffsetDateTime::now_utc());
+        let mut snapshot =
+            serde_json::to_value(status_json(&agents, inputs, OffsetDateTime::now_utc()))?;
+        if let Ok(board) = client.home_turn().await {
+            snapshot["your_turn"] = board["counts"]["your_turn"].clone();
+            snapshot["your_turn_coverage"] = board["counts"]["coverage"].clone();
+        }
+        println!("{}", serde_json::to_string(&snapshot)?);
+        return Ok(());
     }
-    if agents.is_empty() {
+    if agents.is_empty() && (all || flat) {
         println!("no active agents");
         return Ok(());
     }
@@ -40,8 +47,10 @@ pub(super) async fn cmd_status(
     let sources =
         verbose.then(|| render_state_sources(&agents, &tend::tmux::canonical_panes(&panes), now));
     if !all && !flat {
-        let decisions: crate::status_triage::Decisions =
-            crate::attend::pending_decisions(client).await.into();
+        let (pending, turn) =
+            tokio::join!(crate::attend::pending_decisions(client), client.home_turn());
+        let mut decisions: crate::status_triage::Decisions = pending.into();
+        decisions.board = turn.ok();
         println!(
             "{}",
             crate::status_triage::render_triage(
@@ -367,19 +376,6 @@ pub(super) fn status_json(
     generated_at: OffsetDateTime,
 ) -> tend::TopologySnapshot {
     tend::TopologySnapshot::build(generated_at, inputs, agents.to_vec())
-}
-
-pub(super) fn print_status_json(
-    agents: &[Agent],
-    inputs: Vec<tend::TopologyInput>,
-    generated_at: OffsetDateTime,
-) -> Result<()> {
-    let stdout = std::io::stdout();
-    let mut out = stdout.lock();
-    serde_json::to_writer(&mut out, &status_json(agents, inputs, generated_at))
-        .context("serializing status JSON")?;
-    writeln!(out)?;
-    Ok(())
 }
 
 /// Format the global attention segment for tmux `status-right`. Empty when

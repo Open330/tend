@@ -412,10 +412,35 @@ pub(crate) async fn run_fleet(
                 .fleet_snapshot(selector.as_deref())
                 .await
                 .context("reading fleet state from tendd")?;
+            let board = client.home_turn().await.ok();
             match table.output() {
-                HostOutputArg::Json => println!("{}", serde_json::to_string_pretty(&snapshot)?),
+                HostOutputArg::Json => {
+                    let mut json = serde_json::to_value(&snapshot)?;
+                    if let Some(board) = &board {
+                        json["your_turn"] = board["counts"]["your_turn"].clone();
+                        json["your_turn_coverage"] = board["counts"]["coverage"].clone();
+                    }
+                    println!("{}", serde_json::to_string_pretty(&json)?);
+                }
                 output => {
-                    let attention = decide_counts(client, &snapshot.hosts).await;
+                    let attention = if let Some(board) = &board {
+                        let counts = &board["counts"];
+                        let count = counts["your_turn"].as_u64().unwrap_or_default();
+                        let suffix = if counts["coverage"] == "partial" {
+                            "+"
+                        } else {
+                            ""
+                        };
+                        println!("Your turn ({count}{suffix})");
+                        if let Some(count) =
+                            counts["needs_account"].as_u64().filter(|&count| count > 0)
+                        {
+                            println!("Needs account ({count})");
+                        }
+                        Some(std::collections::BTreeMap::new())
+                    } else {
+                        Some(decide_counts(client, &snapshot.hosts).await)
+                    };
                     println!(
                         "{}",
                         render_hosts_with(
@@ -424,7 +449,7 @@ pub(crate) async fn run_fleet(
                             &table.label_columns,
                             table.show_labels,
                             crate::terminal_width(),
-                            Some(&attention),
+                            attention.as_ref(),
                         )
                     );
                 }
@@ -1368,6 +1393,9 @@ fn render_hosts_with(
         _ => host_column_value(host, kind, now),
     };
     let mut columns = host_columns(output, label_columns, show_labels, terminal_width);
+    if attention.is_some_and(std::collections::BTreeMap::is_empty) {
+        columns.retain(|column| !matches!(column.kind, HostColumnKind::Attention));
+    }
     let now = time::OffsetDateTime::now_utc();
     for column in &mut columns {
         let content_width = hosts

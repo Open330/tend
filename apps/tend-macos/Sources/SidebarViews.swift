@@ -1065,8 +1065,8 @@ private struct ActivityRailItem: View {
                     }
                 }
                 .overlay(alignment: .topTrailing) {
-                    if badge > 0 {
-                        Text(verbatim: badge > 99 ? "99+" : badgePartial ? "\(badge)+" : "\(badge)")
+                    if badge > 0 || badgePartial {
+                        Text(verbatim: badgePartial ? "\(badge)+" : "\(badge)")
                             .font(TendType.glyph.monospacedDigit())
                             .foregroundStyle(.white)
                             .padding(.horizontal, badge > 9 || badgePartial ? 4 : 0)

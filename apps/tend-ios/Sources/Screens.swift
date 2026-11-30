@@ -153,7 +153,7 @@ struct RootView: View {
                 HomeView().withAgentDestinations()
             }
             .tabItem { Label(String(localized: "Home"), systemImage: "house") }
-            .badge(model.badgeCount)
+            .badge(model.badgeLabel.map { Text(verbatim: $0) })
             .tag(0)
             NavigationStack {
                 HostsView().withAgentDestinations()
@@ -170,7 +170,7 @@ struct RootView: View {
         NavigationSplitView {
             List(selection: $selection) {
                 Label(String(localized: "Home"), systemImage: "house")
-                    .badge(model.badgeCount)
+                    .badge(model.badgeLabel.map { Text(verbatim: $0) })
                     .tag(SidebarItem.home)
                     .accessibilityIdentifier("sidebarHome")
                 Section(String(localized: "Hosts")) {

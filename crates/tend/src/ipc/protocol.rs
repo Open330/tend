@@ -151,6 +151,12 @@ pub(super) enum RequestBody {
         session_id: String,
         choice: crate::provider_approval::Choice,
     },
+    #[cfg(feature = "dashboard")]
+    HomeTurn,
+    #[cfg(feature = "dashboard")]
+    HomeLater {
+        request: crate::home_board::LaterRequest,
+    },
     DecisionQueue {
         #[serde(default = "default_review_list_limit")]
         limit: usize,
@@ -1339,6 +1345,8 @@ pub(super) const CAPABILITIES: &[&str] = &[
     crate::decision::REVIEW_DECISION_CAPABILITY,
     crate::decision::HUMAN_DECISION_CAPABILITY,
     crate::decision_queue::DECISION_QUEUE_CAPABILITY,
+    #[cfg(feature = "dashboard")]
+    "home_turn_v1",
     crate::decision_queue::DECISION_HISTORY_CLOSURES_CAPABILITY,
     collaboration::system_asks::SYSTEM_ASK_CLEANUP_CAPABILITY,
     collaboration::subject_check::SUBJECT_CHECK_CAPABILITY,
@@ -1624,6 +1632,9 @@ pub struct Response {
     /// `decision_queue_v1`: everything pending on the person.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_queue: Option<Box<crate::decision_queue::PendingQueue>>,
+    #[cfg(feature = "dashboard")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub home_turn: Option<serde_json::Value>,
     /// `decision_queue_v1`: past decisions, newest first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_history: Option<Box<crate::decision_queue::DecisionHistory>>,
@@ -1776,6 +1787,8 @@ impl Response {
             review_has_more: None,
             review_summary: None,
             decision_queue: None,
+            #[cfg(feature = "dashboard")]
+            home_turn: None,
             decision_history: None,
             system_ask_cleanup: None,
             decision_keep: None,

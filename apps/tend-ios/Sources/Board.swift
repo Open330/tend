@@ -174,8 +174,14 @@ struct BoardSource: Decodable, Hashable, Sendable {
 }
 
 /// A unit of work: one Work with its stages, or one agent on its own.
+struct LaterCard: Hashable, Sendable {
+    let id: String
+    let revision: String
+}
+
 struct BoardUnit: Decodable, Hashable, Sendable, Identifiable {
     let id: String
+    let later: LaterCard?
     let lane: Lane
     let title: BoardText
     let headline: BoardText?
@@ -210,7 +216,8 @@ struct BoardUnit: Decodable, Hashable, Sendable, Identifiable {
     let source: BoardSource?
 
     enum CodingKeys: String, CodingKey {
-        case id, lane, title, headline, stages, repo, agents, helpers, focus, since, recent, reviewed, source
+        case id, lane, title, headline, stages, repo, agents, helpers, focus, since, recent, reviewed, source, authority
+        case laterRevision = "later_revision"
         case providerApprovals = "provider_approvals"
         case reviewKey = "review_key"
         case hostAliases = "host_aliases"
@@ -235,7 +242,11 @@ struct BoardUnit: Decodable, Hashable, Sendable, Identifiable {
         func refs(_ key: CodingKeys) -> [BoardAgent] {
             ((try? values.decodeIfPresent([TendLenient<BoardAgent>].self, forKey: key)) ?? nil)?.compactMap(\.value) ?? []
         }
-        id = try values.decode(String.self, forKey: .id)
+        let decodedID = try values.decode(String.self, forKey: .id)
+        id = decodedID
+        let authority = (try? values.decodeIfPresent(String.self, forKey: .authority)) ?? nil
+        let laterRevision = (try? values.decodeIfPresent(String.self, forKey: .laterRevision)) ?? nil
+        later = laterRevision.map { LaterCard(id: authority ?? decodedID, revision: $0) }
         lane = switch (try? values.decodeIfPresent(String.self, forKey: .lane)) ?? nil {
         case "needs_you": .yourTurn
         case "finished": .finished
@@ -416,6 +427,13 @@ enum BoardItem: Hashable, Sendable, Identifiable {
     case unit(BoardUnit)
     case decision(PendingDecision)
 
+    var later: LaterCard? {
+        switch self {
+        case .unit(let unit): unit.later
+        case .decision(let decision): decision.later
+        }
+    }
+
     var id: String {
         switch self {
         case .unit(let unit): "u:" + unit.id
@@ -503,6 +521,9 @@ struct DeviceHome: Decodable, Hashable, Sendable {
     private(set) var counts: BoardCounts?
     /// Whether Looks Good marks were read: only then is `reviewed` told.
     let reviewedMarks: Bool
+    let older: [BoardItem]
+    let deferred: [BoardItem]
+    let needsAccount: [BoardItem]
 
     enum CodingKeys: String, CodingKey {
         case hosts, lanes, backlog, counts
@@ -527,10 +548,28 @@ struct DeviceHome: Decodable, Hashable, Sendable {
             case decision(TendPendingItem, host: String, actionable: Bool, fyi: Bool)
         }
 
-        private enum Keys: String, CodingKey { case kind, host, actionable, attention }
+        let later: LaterCard?
+        let older: Bool
+
+        func decision(local: [String: Bool], fyi: Bool? = nil) -> PendingDecision? {
+            guard case .decision(let entry, let host, let actionable, let tells) = item else { return nil }
+            var decision = PendingDecision(entry, host: host, hostIsLocal: local[host] ?? false, decidable: actionable, fyi: fyi ?? tells)
+            decision.later = later
+            decision.older = older
+            return decision
+        }
+
+        private enum Keys: String, CodingKey {
+            case kind, host, actionable, attention, authority, older
+            case laterRevision = "later_revision"
+        }
 
         init(from decoder: Decoder) throws {
             let values = try decoder.container(keyedBy: Keys.self)
+            let authority = (try? values.decodeIfPresent(String.self, forKey: .authority)) ?? nil
+            let revision = (try? values.decodeIfPresent(String.self, forKey: .laterRevision)) ?? nil
+            later = authority.flatMap { id in revision.map { LaterCard(id: id, revision: $0) } }
+            older = (try? values.decodeIfPresent(Bool.self, forKey: .older)) ?? false
             let kind = (try? values.decodeIfPresent(String.self, forKey: .kind)) ?? nil
             if kind == "unit" {
                 item = (try? BoardUnit(from: decoder)).map(Parsed.unit)
@@ -554,7 +593,13 @@ struct DeviceHome: Decodable, Hashable, Sendable {
         let finished: RawLane?
         /// What only tells; absent from an older tendd.
         let fyi: RawLane?
-        enum CodingKeys: String, CodingKey { case running, finished, fyi, needsYou = "needs_you" }
+        let deferred: RawLane?
+        let needsAccount: RawLane?
+        enum CodingKeys: String, CodingKey {
+            case running, finished, fyi, deferred
+            case needsYou = "needs_you"
+            case needsAccount = "needs_account"
+        }
     }
 
     init(from decoder: Decoder) throws {
@@ -577,16 +622,26 @@ struct DeviceHome: Decodable, Hashable, Sendable {
         var cantAnswer: [PendingDecision] = []
         var fyi: [PendingDecision] = []
         var fyiUndecoded = 0
+        var older: [BoardItem] = []
+        func items(_ lane: RawLane?) -> [BoardItem] {
+            (lane?.groups ?? []).flatMap { group in
+                (group.items ?? []).compactMap { entry in
+                    if case .unit(let unit) = entry.item { return .unit(unit) }
+                    return entry.decision(local: local).map(BoardItem.decision)
+                }
+            }
+        }
+        deferred = items(raw.deferred)
+        needsAccount = items(raw.needsAccount)
         // FYI first: a question in Your turn that says it only tells (an
         // in-between tendd) joins these, after them.
         for group in raw.fyi?.groups ?? [] {
             for entry in group.items ?? [] {
-                guard case .decision(let pending, let host, let actionable, _) = entry.item else {
+                guard let decision = entry.decision(local: local, fyi: true) else {
                     fyiUndecoded += 1
                     continue
                 }
                 // Listed under FYI: it only tells, whatever it says.
-                let decision = PendingDecision(pending, host: host, hostIsLocal: local[host] ?? false, decidable: actionable, fyi: true)
                 if decision.fyi { fyi.append(decision) } else { fyiUndecoded += 1 }
             }
         }
@@ -598,14 +653,16 @@ struct DeviceHome: Decodable, Hashable, Sendable {
                     switch entry.item {
                     case .unit(let unit):
                         items.append(.unit(unit))
-                    case .decision(let pending, let host, let actionable, let tells):
-                        let decision = PendingDecision(pending, host: host, hostIsLocal: local[host] ?? false, decidable: actionable, fyi: lane == .yourTurn && tells)
+                    case .decision:
+                        guard let decision = entry.decision(local: local, fyi: lane == .yourTurn ? nil : false) else { continue }
                         // Questions nobody can answer leave Your turn for
                         // their own group; so does what only tells.
                         if lane == .yourTurn, decision.unanswerable != nil {
                             cantAnswer.append(decision)
                         } else if decision.fyi {
                             fyi.append(decision)
+                        } else if lane == .yourTurn, decision.older {
+                            older.append(.decision(decision))
                         } else {
                             items.append(.decision(decision))
                         }
@@ -619,6 +676,7 @@ struct DeviceHome: Decodable, Hashable, Sendable {
             }
             lanes[lane] = groups
         }
+        self.older = older
         self.lanes = lanes
         self.undecoded = undecoded
         self.cantAnswer = cantAnswer
@@ -685,7 +743,7 @@ struct DeviceHome: Decodable, Hashable, Sendable {
     func count(_ lane: Lane) -> Int {
         switch lane {
         case .backlog: backlog.count
-        case .yourTurn: counts?.yourTurn ?? listedCount(.yourTurn)
+        case .yourTurn: counts?.yourTurn ?? (listedCount(.yourTurn) + older.count)
         case .inProgress: counts?.inProgress ?? listedCount(.inProgress)
         // Finished's header counts only its main list (COUNTS.md).
         case .finished: counts?.finishedShown ?? mainCount(.finished)
@@ -780,12 +838,12 @@ struct DeviceHome: Decodable, Hashable, Sendable {
     func items(_ lane: Lane) -> [BoardItem] { (lanes[lane] ?? []).flatMap(\.items) }
 
     var decisions: [PendingDecision] {
-        items(.yourTurn).compactMap { if case .decision(let d) = $0 { d } else { nil } }
+        (items(.yourTurn) + older).compactMap { if case .decision(let d) = $0 { d } else { nil } }
     }
 
     /// Every decision the board lists, in any lane.
     var allDecisions: [PendingDecision] {
-        Lane.board.flatMap(items).compactMap { if case .decision(let d) = $0 { d } else { nil } }
+        (Lane.board.flatMap(items) + older + deferred).compactMap { if case .decision(let d) = $0 { d } else { nil } }
     }
 
     /// "Nothing needs you" only when nothing is listed, Your turn's
@@ -793,7 +851,8 @@ struct DeviceHome: Decodable, Hashable, Sendable {
     /// app's own reading: every host's queue read in full, every entry
     /// decoded.
     var allClear: Bool {
-        items(.yourTurn).isEmpty && count(.yourTurn) == 0 && !yourTurnMayBeMore
+        items(.yourTurn).isEmpty && older.isEmpty && deferred.isEmpty && needsAccount.isEmpty
+            && count(.yourTurn) == 0 && !yourTurnMayBeMore
     }
 }
 

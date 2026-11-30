@@ -69,6 +69,9 @@ struct DisposeArgs {
 /// Structured decision context for a review item (`review_decision_v1`).
 #[derive(Debug, Default, clap::Args)]
 pub(crate) struct DecisionArgs {
+    /// Decision deadline as an RFC 3339 timestamp.
+    #[arg(long, value_name = "TIMESTAMP")]
+    pub deadline: Option<String>,
     /// The decision the person is asked to make.
     #[arg(long, value_name = "TEXT")]
     pub decision_needed: Option<String>,
@@ -109,7 +112,15 @@ impl DecisionArgs {
             .iter()
             .map(|spec| Evidence::parse(spec, repo.as_deref()).map_err(anyhow::Error::msg))
             .collect::<Result<Vec<_>>>()?;
+        let deadline = self
+            .deadline
+            .map(|at| {
+                time::OffsetDateTime::parse(&at, &time::format_description::well_known::Rfc3339)
+            })
+            .transpose()
+            .context("invalid decision deadline")?;
         let decision = Decision {
+            deadline,
             needed: self.decision_needed,
             options: self.options,
             recommendation: self.recommend,
@@ -140,6 +151,7 @@ impl ResultRecordArgs {
         let d = &self.decision;
         self.summary.is_none()
             && self.commits.is_empty()
+            && d.deadline.is_none()
             && d.decision_needed.is_none()
             && d.options.is_empty()
             && d.recommend.is_none()
@@ -1374,6 +1386,9 @@ fn render_verification(
 /// The decision block of `tend review show`: question, options,
 /// recommendation, evidence, in that order.
 pub(crate) fn render_decision(out: &mut String, decision: &Decision) {
+    if let Some(deadline) = decision.deadline {
+        let _ = writeln!(out, "  Deadline: {deadline}");
+    }
     if let Some(needed) = &decision.needed {
         let _ = writeln!(out, "\ndecision needed:\n  {}", indent(needed));
     }
@@ -1457,6 +1472,7 @@ mod tests {
     fn decision_flags_build_a_validated_decision() {
         assert!(DecisionArgs::default().build().unwrap().is_none());
         let decision = DecisionArgs {
+            deadline: None,
             decision_needed: Some("merge?".into()),
             options: vec!["merge".into(), "hold".into()],
             recommend: Some("merge".into()),

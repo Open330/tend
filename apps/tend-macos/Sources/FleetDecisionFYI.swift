@@ -37,6 +37,7 @@ struct FleetFYIGroup: View {
     var busy: Set<String> = []
     var failures: [String: String] = [:]
     var seen: (FleetDecision) -> Void = { _ in }
+    var later: (FleetDecision) -> FleetLaterMenu? = { _ in nil }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -65,6 +66,7 @@ struct FleetFYIGroup: View {
                     failure: failures[decision.id],
                     seen: { seen(decision) }
                 )
+                later(decision)
             }
         }
     }

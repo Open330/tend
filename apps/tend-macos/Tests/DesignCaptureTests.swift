@@ -99,6 +99,25 @@ struct DesignCaptureTests {
         UserDefaults.standard.set(FleetCardLayout.emphasis.rawValue, forKey: TendPreferences.homeCardLayoutKey)
         try await window.settle(seconds: 1)
 
+        if environment["TEND_PARITY_CI"] != nil {
+            let feed = model.homeBoard.decisionFeed
+            await feed.loadTurn(model.client)
+            let turn = try #require(feed.turn)
+            let deferred = feed.decisions(model).filter { turn.cards[$0.id]?.lane == "deferred" }
+            #expect(deferred.contains { $0.summary == "Review the cold-start benchmark after the release" })
+            try await capture(
+                FleetLaneColumn(
+                    lane: .needsYou, works: [], number: FleetLaneNumber(
+                        shown: turn.counts.yourTurn, partial: turn.counts.coverage == "partial"
+                    ),
+                    deferred: deferred.map(FleetTurnItem.decision),
+                    later: { _ in FleetLaterMenu(deferred: true) { _ in } },
+                    selectedID: nil, select: { _ in }, open: { _ in }, showsReviewed: .constant(false)
+                ),
+                name: "home-deferred", scheme: scheme, size: CGSize(width: 420, height: 380)
+            )
+        }
+
         // Home at the window's minimum size, both layouts.
         let narrow = OffscreenWindow(ContentView(model: model).environmentObject(model), scheme: scheme, size: Self.minimumWindow)
         defer { narrow.close() }

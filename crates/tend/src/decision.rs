@@ -62,6 +62,13 @@ pub const MAX_TAIL_BYTES: usize = 2048;
 /// wire, so a record without a decision looks exactly as it did before.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Decision {
+    /// The last time the asker can use this decision.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub deadline: Option<time::OffsetDateTime>,
     /// The question, in one or two sentences ("Merge #12 or hold for the
     /// perf run?").
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -116,7 +123,8 @@ pub enum Evidence {
 impl Decision {
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.needed.is_none()
+        self.deadline.is_none()
+            && self.needed.is_none()
             && self.options.is_empty()
             && self.recommendation.is_none()
             && self.evidence.is_empty()

@@ -81,6 +81,7 @@ struct FleetCantAnswerGroup: View {
     var dashboard: URL?
     /// Clears the Close all report.
     var dismissResult: () -> Void = {}
+    var later: (FleetDecision) -> FleetLaterMenu? = { _ in nil }
     /// Opens unfolded, for previews and screenshots.
     var initiallyExpanded = false
     @State private var expanded: Bool?
@@ -190,6 +191,7 @@ struct FleetCantAnswerGroup: View {
                 keep: canKeep && decision.host.local ? { keep(decision) } : nil,
                 dashboardLink: FleetCantAnswer.dashboardLink(decision, on: dashboard)
             )
+            later(decision)
         }
         if count > decisions.count {
             Text("\(count - decisions.count) more not listed")

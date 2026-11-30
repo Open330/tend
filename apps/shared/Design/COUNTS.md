@@ -3,12 +3,15 @@
 Tend for Mac, the iPhone/iPad app and the web dashboard show the same
 numbers for the same board. tendd computes them once, as `counts` in
 `GET /api/home` and `GET /api/device/home` (`crates/tend/src/home_board.rs`,
-`counts_json`). A client shows them as given. The Mac computes its own board
-and holds to the same rules. Plan: `docs/proposals/PARITY.md` P3 and P4.
+`counts_json`). The clients and CLI show the daemon's Your turn count for their scope.
+The Mac projects the cards from IPC and reads this same count separately. Plan: `docs/proposals/PARITY.md` P3 and P4.
 
 | Field | What it counts | Shown as |
 |---|---|---|
-| `your_turn` | Your turn's cards, decisions and work units together: decisions only. A question nobody can answer is not one of them, and neither is an FYI. Your turn never folds, so this is every card the lane shows. | Your turn's header, **and the badge**: the Mac rail's Home badge, the web's rail badge and `(N)` tab title, the iPhone tab, the iPad sidebar, and the iOS app icon (tendd's pushes carry it; silent badge updates when it changes). |
+| `your_turn` | Visible, due decisions and waiting Work units, deduplicated by authoritative item ID across relays. Older decisions are included. Later, FYI, Can't be answered, and Needs account are excluded. | Your turn's header and badges. |
+| `older` | Open asks without a deadline, idle for at least 72 hours since asking or the last asker update. Included in Your turn. | Older (N). |
+| `deferred` | Cards the operator put aside through Later. | Overdue/Deferred (N). |
+| `needs_account` | Waiting Work units blocked on a current account limit. | Needs account (N). |
 | `fyi` | Open FYIs: questions their asker declared FYI (`attention: "fyi"`, docs/REVIEW.md "Decide or FYI"). Listed in `lanes.fyi`, each with Seen, until the person marks it seen. Not attention. | The "FYI (N)" group under Your turn. Never a badge. |
 | `actionable` | Of `your_turn`, the decisions the viewer can decide from here. A review on a host that does not take review decisions from here is not one. A work unit waiting in its pane is never one: it is answered in the pane. | Optional. A surface may say "N to decide here", but the badge stays `your_turn`. |
 | `cant_answer` | Questions nobody can answer. This is at least the number listed: a host's exact count when it reports one. | The "Can't be answered (N)" group, outside Your turn's number. |
@@ -19,7 +22,7 @@ and holds to the same rules. Plan: `docs/proposals/PARITY.md` P3 and P4.
 | `finished_stale` | Of `finished`, units idle more than seven days. | Inside "Earlier". |
 | `finished_earlier` | `finished_older` + `finished_stale`: every unit whose last turn was over a day ago. Folded, never closed. | "Earlier (N)", Finished's one fold row by age. |
 | `reviewed` | Finished's units set aside with Looks Good. | "Show N reviewed". |
-| `coverage` | About the decision queues only. `complete` when every host has a queue read whole for every kind (questions, waiting agents, review items). `partial` when a host has no section, no queue, does not cover a kind, was cut, or could not be read. | When `partial`, a surface says so next to the number ("1 need you, maybe more") and never presents it as everything. |
+| `coverage` | About the decision queues only. `complete` when every host has a queue read whole for every kind (questions, waiting agents, review items). `partial` when a host has no section, no queue, does not cover a kind, was cut, or could not be read. | When `partial`, a surface displays the known Your turn count as N+. |
 
 A Finished unit's age is its **last turn**: the later of its agents' last
 prompt and last response, else when the agent started (`age_group` on each

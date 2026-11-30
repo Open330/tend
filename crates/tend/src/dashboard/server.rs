@@ -329,6 +329,12 @@ impl AppState {
     }
 
     #[must_use]
+    pub fn with_home_sources(mut self, sources: crate::home_board::HomeSources) -> Self {
+        self.home_sources = sources;
+        self
+    }
+
+    #[must_use]
     pub fn with_reviews(mut self, reviews: crate::review::ReviewStore) -> Self {
         self.reviews = reviews;
         self
@@ -523,6 +529,8 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/decisions/keep", post(super::decisions::keep_handler))
         .route("/api/decisions/seen", post(super::decisions::seen_handler))
+        .route("/api/decisions/later", post(super::home::later_handler))
+        .route("/api/decisions/turn", get(super::home::turn_handler))
         .route(
             "/api/decisions/close-unanswerable",
             post(super::decisions::close_unanswerable_handler),

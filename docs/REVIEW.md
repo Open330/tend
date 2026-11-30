@@ -388,13 +388,15 @@ nobody to answer it, and Seen clears it after its sender is gone.
 
 Later is an operator's choice, shared across their linked devices, including
 decide-only devices for cards they can see. Each card offers one hour,
-tomorrow, and until it changes. The deadline caps any deferral. A card
+tomorrow, and until it changes. Tomorrow uses the next midnight in the device’s time zone. The deadline caps any deferral. A card
 returns when the chosen time or deadline arrives, or when the asker sends a
 new message or its decision state changes. Heartbeats leave deferrals alone.
 Overdue/Deferred keeps these cards findable.
 
 Your turn folds asks after 72 hours without activity into **Older (N)**.
 An ask with a deadline stays out of Older. Older cards still count.
+Supply an RFC 3339 `deadline` when asking with MCP, or `--deadline` when
+filing a review with the CLI.
 
 The fleet Your turn count includes visible, currently due decisions once per
 authoritative item ID, even when several relays report them. It excludes

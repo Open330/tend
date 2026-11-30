@@ -847,6 +847,9 @@ async fn run_and_record(
 /// A unit's fields an `operate` device reads: no pane ids or sockets (a
 /// capture names the agent by host and session).
 const UNIT_FIELDS: &[&str] = &[
+    "authority",
+    "later_revision",
+    "deferred_until",
     "id",
     "source",
     "title",
@@ -956,7 +959,17 @@ fn device_decision(item: &Map<String, Value>) -> Value {
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    for field in ["host", "actionable", "attention", "repo", "system"] {
+    for field in [
+        "host",
+        "actionable",
+        "attention",
+        "repo",
+        "system",
+        "authority",
+        "later_revision",
+        "older",
+        "deferred_until",
+    ] {
         if let Some(v) = item.get(field) {
             entry.insert(field.to_owned(), bounded_tree(v));
         }
@@ -1055,7 +1068,7 @@ pub(super) fn device_board(board: &Value, history: Option<&Value>) -> Value {
         "lanes": {
             "needs_you": lane("needs_you"), "running": lane("running"), "finished": lane("finished"),
             // Declared FYIs, outside Your turn (C1-A).
-            "fyi": lane("fyi"),
+            "fyi": lane("fyi"), "deferred": lane("deferred"), "needs_account": lane("needs_account"),
         },
         "decided": decided,
         "decision_hosts": board.get("decision_hosts").map(bounded_tree),
@@ -1070,9 +1083,14 @@ pub(super) fn device_board(board: &Value, history: Option<&Value>) -> Value {
 }
 
 /// `GET /api/device/home`: Home's board for an `operate` device.
-pub(super) async fn home(State(state): State<AppState>) -> Response {
+pub(super) async fn home(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    device: axum::Extension<super::DeviceAuth>,
+) -> Response {
+    let (actor, _) = crate::dashboard::home::later_scope(&state, &headers, Some(&device));
     let (board, history) = tokio::join!(
-        crate::dashboard::home::shared_board(&state, 100),
+        crate::dashboard::home::scoped_board(&state, 100, &actor, false),
         crate::dashboard::decisions::history_json(&state, 100, false)
     );
     Json(device_board(&board, Some(&history))).into_response()

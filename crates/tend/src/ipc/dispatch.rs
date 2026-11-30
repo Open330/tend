@@ -35,6 +35,8 @@ pub(super) struct ServerCtx {
     pub(super) fleet: Option<FleetRuntime>,
     pub(super) pipeline_runs: Arc<PipelineRunStore>,
     pub(super) reviews: crate::review::ReviewStore,
+    #[cfg(feature = "dashboard")]
+    pub(super) home_state: Option<crate::dashboard::AppState>,
     pub(super) work_store: crate::dashboard::work_store::SharedWorkStore,
     pub(super) work_up: Arc<WorkUpManager>,
     pub(super) work_queue: Arc<super::work_queue::QueueRuntime>,
@@ -302,6 +304,10 @@ async fn route(
                 ))
                 .await,
             ))
+        }
+        #[cfg(feature = "dashboard")]
+        body @ (RequestBody::HomeTurn | RequestBody::HomeLater { .. }) => {
+            Box::pin(decisions::handle(ctx, conn, turn, body)).await
         }
         body @ (RequestBody::ReviewCreate { .. }
         | RequestBody::ReviewGet { .. }
