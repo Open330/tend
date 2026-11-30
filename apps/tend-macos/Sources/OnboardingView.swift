@@ -727,7 +727,7 @@ private struct OnboardingAgentToolLine: View {
 /// A shell command with Copy and Run in Shell. Run in Shell opens a new
 /// Tend shell tab with the command typed but not run, so the operator sees
 /// exactly what will execute and presses Return themselves.
-private struct OnboardingCommandLine: View {
+struct OnboardingCommandLine: View {
     @ObservedObject var model: AppModel
     let command: String
     @Environment(\.colorScheme) private var colorScheme
