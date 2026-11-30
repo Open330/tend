@@ -85,7 +85,7 @@ let replaced = null;
 globalThis.window = { location: { hash: "#token=t0ken&item=req_9", pathname: "/home", search: "" } };
 globalThis.history = { replaceState: (_s, _t, url) => { replaced = url; window.location.hash = url.includes("#") ? url.slice(url.indexOf("#")) : ""; } };
 const stored = new Map();
-globalThis.localStorage = { getItem: (k) => stored.get(k) ?? null, setItem: (k, v) => stored.set(k, v) };
+globalThis.localStorage = { getItem: (k) => stored.get(k) ?? null, setItem: (k, v) => stored.set(k, v), removeItem: (k) => stored.delete(k) };
 globalThis.setInterval = () => 0;
 globalThis.CSS = { escape: (s) => s };
 Object.defineProperty(globalThis, "navigator", { value: { languages: ["en-US"] }, configurable: true });
@@ -1309,5 +1309,131 @@ test("provider decisions keep the request and session together, and decide-only 
     status.fleet = 200;
     queue.hosts[0].queue.items.pop();
     await home.refresh();
+  }
+});
+
+// ---- Receipt across relaunch (C3-C) ------------------------------------
+
+const KEPT = "tend.pendingDecisions.v1";
+let keptIdentity = null;
+const yourTurnNow = () => lanes().children.find((n) => n.className.includes("needsYou"));
+
+test("killed mid-submit: the kept decision is checked by its key on reopen, never resent on its own (C3-C)", async () => {
+  serverBoard = questionBoard(0);
+  status.home = 200;
+  await home.refresh();
+  posts.length = 0;
+  postPlan.length = 0;
+  postPlan.push("drop", "drop", "drop");
+  await answerReq7("eu-west");
+  await longSettle();
+  const key = bodies()[0].submission;
+  const kept = JSON.parse(stored.get(KEPT));
+  keptIdentity = kept.identity;
+  assert.equal(kept.entries.length, 1, "saved before it was sent, kept while unconfirmed");
+  const [entry] = kept.entries;
+  assert.equal(entry.submission, key);
+  assert.equal(entry.id, "req_7");
+  assert.equal(entry.generation, 0);
+  assert.equal(entry.draft.text, "eu-west");
+  assert.ok(!stored.get(KEPT).includes("t0ken"), "the token is not copied into the record");
+
+  // The tab is killed and the page opens again.
+  posts.length = 0;
+  postPlan.push({ status: 200, body: { receipt: { state: "pending", generation: 0 } } });
+  await import("../src/dashboard/web/home.mjs?reopen=pending");
+  await settle();
+  assert.deepEqual(posts.map((p) => p.path), ["/api/decisions/submissions"], "checked, not resent");
+  assert.deepEqual(bodies()[0], { kind: "request", id: "req_7", submission: key, generation: 0 });
+  assert.match(yourTurnNow().text, /Still pending — send again/);
+  const card = () => find(lanes(), (n) => n.dataset?.id === "req_7");
+  assert.equal(find(card(), (n) => n.tag === "textarea").value, "eu-west", "the draft is back");
+
+  // Only the person's press sends it, as the same submission.
+  postPlan.push({ status: 200, body: { request_id: "req_7", status: "completed", receipt: { state: "recorded", submission: ECHO } } });
+  find(yourTurnNow(), (n) => n.tag === "button" && n.text.includes("Send again")).click();
+  await settle();
+  assert.equal(posts.at(-1).path, "/api/decisions/requests/req_7");
+  assert.equal(bodies().at(-1).submission, key, "the same submission");
+  assert.match(yourTurnNow().text, /Recorded/);
+  assert.equal(stored.has(KEPT), false, "settled: nothing kept");
+  postPlan.length = 0;
+});
+
+function keepRecord(entries) {
+  stored.set(KEPT, JSON.stringify({ identity: keptIdentity, entries }));
+}
+
+function keptAnswer(key, generation, text, at = Date.now()) {
+  return {
+    card: JSON.stringify(["mba", "decision", "question", "req_7"]),
+    path: "/api/decisions/requests/req_7",
+    sent: { answer: text, generation, submission: key },
+    submission: key, kind: "request", id: "req_7", host: null, generation,
+    title: "Which region?", draft: { key: `${JSON.stringify(["mba", "decision", "question", "req_7"])}#answer`, mode: "answer", option: null, text }, at,
+  };
+}
+
+test("reopened after the answer landed: Recorded earlier, even off Your turn; a changed item returns the draft (C3-C)", async () => {
+  assert.ok(keptIdentity);
+  const recordedKey = "7a1c2b3a-0000-4000-8000-0000000000a1";
+  keepRecord([keptAnswer(recordedKey, 0, "eu-west")]);
+  // The question already left Your turn.
+  serverBoard = { ...questionBoard(0), lanes: { ...questionBoard(0).lanes, needs_you: { count: 0, groups: [] } } };
+  posts.length = 0;
+  postPlan.push({ status: 200, body: { receipt: { state: "recorded", submission: recordedKey } } });
+  await import("../src/dashboard/web/home.mjs?reopen=recorded");
+  await settle();
+  assert.deepEqual(posts.map((p) => p.path), ["/api/decisions/submissions"]);
+  assert.match(yourTurnNow().text, /Recorded earlier Which region\?/);
+  assert.equal(find(yourTurnNow(), (n) => n.tag === "button" && n.text.includes("Send again")), null);
+  assert.equal(stored.has(KEPT), false);
+
+  // Generation conflict: the draft comes back to be read and sent anew,
+  // with no Send again of the old submission.
+  const changedKey = "7a1c2b3a-0000-4000-8000-0000000000a2";
+  keepRecord([keptAnswer(changedKey, 0, "us-east")]);
+  serverBoard = questionBoard(1);
+  posts.length = 0;
+  postPlan.push({ status: 200, body: { receipt: { state: "changed", generation: 1 } } });
+  await import("../src/dashboard/web/home.mjs?reopen=changed");
+  await settle();
+  assert.deepEqual(posts.map((p) => p.path), ["/api/decisions/submissions"]);
+  assert.match(yourTurnNow().text, /Changed since you wrote this/);
+  assert.equal(find(yourTurnNow(), (n) => n.tag === "button" && n.text.includes("Send again")), null);
+  const card = () => find(lanes(), (n) => n.dataset?.id === "req_7");
+  assert.equal(find(card(), (n) => n.tag === "textarea").value, "us-east");
+  assert.equal(stored.has(KEPT), false);
+  postPlan.push({ status: 200, body: { request_id: "req_7", status: "completed", receipt: { state: "recorded", submission: ECHO } } });
+  find(card(), (n) => n.tag === "button" && n.text.trim() === "Send").click();
+  await settle();
+  assert.equal(bodies().at(-1).generation, 1, "sent at the generation now read");
+  assert.notEqual(bodies().at(-1).submission, changedKey, "a new submission");
+  postPlan.length = 0;
+});
+
+test("another identity never sees what was kept; lost access clears it (C3-C)", async () => {
+  // Kept by someone else on this browser: dropped unread, nothing checked.
+  stored.set(KEPT, JSON.stringify({ identity: "https://elsewhere\naccount:other@example.com", entries: [keptAnswer("7a1c2b3a-0000-4000-8000-0000000000b1", 0, "theirs")] }));
+  serverBoard = questionBoard(0);
+  posts.length = 0;
+  const reopened = await import("../src/dashboard/web/home.mjs?reopen=other");
+  await settle();
+  assert.equal(posts.filter((p) => p.path === "/api/decisions/submissions").length, 0);
+  assert.equal(stored.has(KEPT), false);
+  assert.doesNotMatch(yourTurnNow().text, /theirs/);
+
+  // Signed out or downgraded: what was kept goes with the page's private state.
+  keepRecord([keptAnswer("7a1c2b3a-0000-4000-8000-0000000000b2", 0, "mine")]);
+  status.home = 401;
+  status.decisions = 401;
+  try {
+    await reopened.refresh();
+    assert.equal(stored.has(KEPT), false, "cleared on lost access");
+  } finally {
+    status.home = 404;
+    status.decisions = 200;
+    serverBoard = null;
+    await reopened.refresh();
   }
 });

@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A decision survives a relaunch: Home on the web and the iOS app keep a
+  keyed answer or review decision (key, item, generation, draft) before
+  sending it, scoped to the signed-in identity and dashboard. Reopened with
+  one unconfirmed, they ask the new read-only
+  `POST /api/decisions/submissions` what became of that key and say
+  "Recorded earlier", or "Still pending — send again" with the draft back
+  in its card; a changed item returns the draft for a new decision. Nothing
+  is resent on its own. Sign-out or lost access clears what was kept.
+
 ## [0.10.46] - 2026-11-30
 
 ### Added

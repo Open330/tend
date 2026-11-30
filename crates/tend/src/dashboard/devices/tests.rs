@@ -1079,6 +1079,7 @@ async fn an_operate_device_reads_one_agents_output_and_nothing_else() {
         me["features"],
         json!([
             "decision_submission",
+            "decision_submission_check",
             "home",
             "task_finish",
             "capture",
@@ -1342,6 +1343,7 @@ async fn work_options_list_only_what_a_phone_chooses_from() {
         me["features"],
         json!([
             "decision_submission",
+            "decision_submission_check",
             "home",
             "task_finish",
             "capture",

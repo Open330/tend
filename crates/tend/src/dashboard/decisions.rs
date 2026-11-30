@@ -83,8 +83,12 @@ use std::time::Duration;
 
 use super::decision_submit;
 use super::server::AppState;
+
+#[path = "decision_check.rs"]
+mod check;
 use crate::collaboration::CollaborationError as E;
 use crate::decision::Submission;
+pub(super) use check::check_handler;
 
 /// Tend for Mac reads other hosts' queues with the same limit
 /// (`FleetDecisions.dashboardQueueLimit`), so it never links to an item
