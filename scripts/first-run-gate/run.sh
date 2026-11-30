@@ -108,22 +108,27 @@ cleanup() {
 trap cleanup EXIT
 
 centre() { local f; f=$("$AX" find "$PID" "$@") || return 1; set -- $f; echo "$(( $1 + $3 / 2 )) $(( $2 + $4 / 2 ))"; }
-press() { local c; c=$(centre "$@") || return 1; set -- $c; cliclick "c:$1,$2"; sleep 0.4; }
+# Click where it is on screen; a button scrolled out of view is pressed
+# through accessibility instead.
+click() { local c; c=$(centre "$@") || return 1; set -- $c; cliclick "c:$1,$2"; sleep 0.4; }
+press() { "$AX" press "$PID" "$@" || click "$@"; sleep 0.4; }
 seen() { "$AX" find "$PID" "$@" >/dev/null 2>&1; }
 # wait_for SECONDS TEXT [ROLE]
 wait_for() { local limit=$1; shift; local i; for ((i = 0; i < limit * 2; i++)); do seen "$@" && return 0; sleep 0.5; done; return 1; }
 wait_gone() { local limit=$1; shift; local i; for ((i = 0; i < limit * 2; i++)); do seen "$@" || return 0; sleep 0.5; done; return 1; }
 
 wait_for 90 "tend.startTask.draft" || fail "Home never showed the Start a task box"
-"$AX" raise "$PID" 40 40 1200 900 || true
+read -r screen_w screen_h < <(system_profiler SPDisplaysDataType 2>/dev/null \
+  | sed -n "s/.*Resolution: \([0-9]*\) x \([0-9]*\).*/\1 \2/p" | head -1)
+"$AX" raise "$PID" 0 30 "${screen_w:-1024}" "$(( ${screen_h:-768} - 110 ))" || true
 osascript -e "tell application \"System Events\" to set frontmost of (first process whose unix id is $PID) to true" >/dev/null 2>&1 || true
 log "Home is up at $(elapsed)s"
 shot home
 
 # The task and the folder, typed as a person would.
-press "tend.startTask.draft" || fail "the task field"
+click "tend.startTask.draft" || fail "the task field"
 cliclick -w 20 "t:$DRAFT"
-press "tend.startTask.folder" || fail "the folder field"
+click "tend.startTask.folder" || fail "the folder field"
 cliclick kd:cmd t:a ku:cmd
 cliclick -w 10 "t:$PROJECT"
 cliclick kp:tab
@@ -136,7 +141,14 @@ seen "Run a plain agent from Explore" || fail "the blocker does not point at Exp
 shot no-tmux
 detour "Install tmux (one press, brew install tmux)"
 press "Install tmux" AXButton || fail "pressing Install tmux"
-wait_gone 300 "Install tmux" AXButton || fail "tmux never installed"
+# The button reads "Installing tmux…" while brew runs, then the box moves on.
+sleep 2
+for _ in $(seq 1 600); do
+  seen "Installing tmux" || seen "Install tmux" AXButton || break
+  sleep 0.5
+done
+seen "Install tmux" AXButton && fail "the Install tmux blocker stayed (see the box for brew's output)"
+seen "Installing tmux" && fail "brew install tmux did not finish in 5 minutes"
 command -v tmux >/dev/null 2>&1 || [ -x /opt/homebrew/bin/tmux ] || [ -x /usr/local/bin/tmux ] \
   || fail "the box moved on but tmux is not installed"
 log "tmux installed at $(elapsed)s"
