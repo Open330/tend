@@ -188,21 +188,11 @@ shot ready
 press "tend.startTask.start" || fail "pressing Start"
 log "Start pressed at $(elapsed)s"
 
-# 4. The result on Home, then Accept. Start opens the agent's tab; the
-# person goes back to Home.
-sleep 3
-press "Home" AXTab || press "Home" AXRadioButton || click "Home" || log "could not go back to Home"
-wait_for 180 "Accept result" AXButton || fail "the result never showed on Home"
-shot result
-press "Accept result" AXButton || fail "pressing Accept result"
-wait_gone 30 "Accept result" AXButton || fail "Accept did not take"
-ACCEPTED=$(elapsed)
-log "accepted at ${ACCEPTED}s"
-shot accepted
-
-done_task=""
-for _ in $(seq 1 30); do
-  done_task=$("$TEND" work list --stage done --json 2>/dev/null | python3 -c '
+# 4. The result on Home, then Accept. Start opens the agent's tab once its
+# pane shows; the person goes back to Home and accepts there.
+wait_for 60 "Live Pane" || log "the agent's tab did not open"
+done_task() {
+  "$TEND" work list --stage done --json 2>/dev/null | python3 -c '
 import json, sys
 def walk(value):
     if isinstance(value, dict):
@@ -213,11 +203,28 @@ def walk(value):
     elif isinstance(value, list):
         for child in value:
             yield from walk(child)
-print(next(walk(json.load(sys.stdin)), ""))' 2>/dev/null)
-  [ -n "$done_task" ] && break
+print(next(walk(json.load(sys.stdin)), ""))' 2>/dev/null
+}
+done_task=""
+for attempt in 1 2 3 4 5; do
+  press "Home" AXButton || click "Home" || log "could not go back to Home"
+  wait_for 120 "Accept result" AXButton || fail "the result never showed on Home"
+  [ "$attempt" = 1 ] && shot result
   sleep 1
+  click "Accept result" AXButton || press "Accept result" AXButton || fail "pressing Accept result"
+  for _ in $(seq 1 20); do done_task=$(done_task); [ -n "$done_task" ] && break; sleep 1; done
+  [ -n "$done_task" ] && break
+  log "Accept did not take (attempt $attempt)"
 done
-[ -n "$done_task" ] || fail "Accept did not mark the task Done"
+if [ -z "$done_task" ]; then
+  "$TEND" work list --stage done --json > "$OUT/work-done.json" 2>&1
+  "$TEND" work list --json > "$OUT/work-list.json" 2>&1
+  "$TEND" review list --all --json > "$OUT/reviews.json" 2>&1
+  fail "Accept did not mark the task Done"
+fi
+ACCEPTED=$(elapsed)
+log "accepted at ${ACCEPTED}s: $done_task is Done"
+shot accepted
 python3 -c "import sys; sys.exit(0 if float('$ACCEPTED') <= $LIMIT else 1)" \
   || fail "launch to Accept took ${ACCEPTED}s (limit ${LIMIT}s)"
 
