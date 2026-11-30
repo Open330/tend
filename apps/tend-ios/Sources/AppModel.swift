@@ -1450,7 +1450,7 @@ final class AppModel {
         let sent = "review\u{0}\(disposition.rawValue)\u{0}\(option ?? "")\u{0}\(generation.map(String.init) ?? "")\u{0}\(note ?? "")"
         var decided: TendReviewItem?
         let ok = await act(decision, done: done, sent: sent) {
-            _ = try await $0.review(id: item.id, disposition: disposition, note: note, option: option, host: host, submission: $1, generation: generation, decided: { decided = $0 })
+            decided = try await $0.reviewDecided(id: item.id, disposition: disposition, note: note, option: option, host: host, submission: $1, generation: generation).item
         }
         // Accepting this host's task result closed the task: offer Create
         // PR and Clean up (C2-C).

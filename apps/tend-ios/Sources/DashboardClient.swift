@@ -689,10 +689,15 @@ struct DashboardClient: Sendable {
 
     /// Decide a result: accept (optionally with one of its options), send it
     /// back with a note, or withdraw it. `submission` and `generation` as
-    /// for an answer. `decided` gets the item as decided, with what
-    /// accepting it did to its task (`work_close`).
+    /// for an answer.
     @discardableResult
-    func review(id: String, disposition: TendReviewDisposition, note: String?, option: String?, host: String?, via: String? = nil, submission: String? = nil, generation: UInt64? = nil, decided reviewed: ((TendReviewItem) -> Void)? = nil) async throws -> DecisionReceipt? {
+    func review(id: String, disposition: TendReviewDisposition, note: String?, option: String?, host: String?, via: String? = nil, submission: String? = nil, generation: UInt64? = nil) async throws -> DecisionReceipt? {
+        try await reviewDecided(id: id, disposition: disposition, note: note, option: option, host: host, via: via, submission: submission, generation: generation).receipt
+    }
+
+    /// [`review`], also with the item as decided: what accepting it did to
+    /// its task (`work_close`).
+    func reviewDecided(id: String, disposition: TendReviewDisposition, note: String?, option: String?, host: String?, via: String? = nil, submission: String? = nil, generation: UInt64? = nil) async throws -> (receipt: DecisionReceipt?, item: TendReviewItem?) {
         var body: [String: Any] = ["disposition": disposition.rawValue]
         if let note, !note.isEmpty { body["note"] = note }
         if let option { body["option"] = option }
@@ -702,10 +707,7 @@ struct DashboardClient: Sendable {
         let (status, data) = try await send("POST", "/api/decisions/reviews/\(Self.segment(id))", body: body, authorized: true, via: via)
         let receipt = try decided(status, data, submission: submission)
         struct Answer: Decodable { let review: TendReviewItem? }
-        if let reviewed, let item = (try? JSONDecoder().decode(Answer.self, from: data))?.review {
-            reviewed(item)
-        }
-        return receipt
+        return (receipt, (try? JSONDecoder().decode(Answer.self, from: data))?.review)
     }
 
     /// `POST /api/device/tasks/{workspace}/{work}/pr|cleanup`: Create PR or
