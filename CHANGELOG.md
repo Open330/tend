@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.45] - 2026-11-30
+
+### Added
+
+- Start a task from Home on Mac, the web and iPhone/iPad: one task, one
+  agent, this checkout or its own worktree, with the checkout previewed.
+- Tasks start with the provider's own permissions. A permission ask becomes
+  an Allow once / Deny card on the task, bound to that exact request;
+  Allow once needs operate scope. Running unattended is an opt-in per project.
+- A decision is never lost on a bad connection: each submission carries a
+  key reused on retry, and the card shows Recorded, Still pending or
+  Answered elsewhere.
+- `tend doctor --observe` shows which panes each provider's hooks observe;
+  `tend status` and `watch` show decisions and working agents first and
+  fold the rest into one Earlier line.
+
+### Fixed
+
+- `tend swap` and automatic resume no longer add a stray `--intent` flag
+  to the relaunch command, which made the relaunched agent exit.
+- The Mac Inbox labels an FYI "not your turn".
+
 ## [0.10.44] - 2026-11-30
 
 ### Added
