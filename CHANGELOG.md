@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.46] - 2026-11-30
+
+### Added
+
+- Accept closes the task: accepting the task's latest result records Accept
+  and Done together (an older review never closes newer work). The card
+  offers Create PR, which previews the destination and is enabled only when
+  the task has its own branch, and Clean up, which closes the task's own
+  agents and removes a clean task worktree, rechecking both at execution;
+  panes Tend did not start and dirty worktrees are never touched. On Mac,
+  web and iOS (operate scope).
+
 ## [0.10.45] - 2026-11-30
 
 ### Added
