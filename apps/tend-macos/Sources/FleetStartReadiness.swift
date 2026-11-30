@@ -94,6 +94,7 @@ enum FleetStartReadiness {
         gitRoot: String?,
         home: String,
         environment: [String: String]?,
+        codexLoginStatus: Bool? = nil,
         read: (String) -> Data?,
         exists: (String) -> Bool
     ) -> FleetProviderReadiness {
@@ -102,7 +103,10 @@ enum FleetStartReadiness {
         case .claude:
             return claude(folder: folder, home: home, environment: environment, read: read, exists: exists)
         case .codex:
-            return codex(folder: folder, gitRoot: gitRoot, home: home, environment: environment, read: read, exists: exists)
+            return codex(
+                folder: folder, gitRoot: gitRoot, home: home, environment: environment,
+                loginStatus: codexLoginStatus, read: read, exists: exists
+            )
         case .agy, .opencode:
             return .unknown
         }
@@ -130,7 +134,8 @@ enum FleetStartReadiness {
         guard let data = read(file) else {
             // A custom config dir that is missing, or an unreadable file
             // that exists, cannot be told apart from a setup elsewhere.
-            guard configDir == nil, !exists(file) else { return .unknown }
+            // An exported key (or Bedrock/Vertex) may be the whole setup.
+            guard configDir == nil, !exists(file), environment[claudeKeySet] == nil else { return .unknown }
             return FleetProviderReadiness(signedIn: false, trusted: nil)
         }
         guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
@@ -145,9 +150,11 @@ enum FleetStartReadiness {
         return FleetProviderReadiness(signedIn: signedIn, trusted: trusted)
     }
 
-    /// Codex signs in to `$CODEX_HOME/auth.json` (default `~/.codex`), for
-    /// ChatGPT and API keys alike; a non-OpenAI `model_provider` needs no
-    /// sign-in, so then it is unknown. Trust is a `[projects."<path>"]`
+    /// Codex signed in: `$CODEX_HOME/auth.json` (default `~/.codex`) proves
+    /// it. Without the file only Codex's own `codex login status` decides
+    /// (`loginStatus`): credentials may live in the keychain, and a
+    /// non-OpenAI `model_provider` or an exported key needs none, so a
+    /// missing file alone never blocks. Trust is a `[projects."<path>"]`
     /// table with a `trust_level` (trusted or not, Codex asks no more) for
     /// the folder or its Git root.
     static func codex(
@@ -155,6 +162,7 @@ enum FleetStartReadiness {
         gitRoot: String?,
         home: String,
         environment: [String: String],
+        loginStatus: Bool? = nil,
         read: (String) -> Data?,
         exists: (String) -> Bool
     ) -> FleetProviderReadiness {
@@ -168,7 +176,7 @@ enum FleetStartReadiness {
             return !line.contains("\"openai\"") && !line.contains("'openai'")
         }
         let signedIn: Bool? = exists((codexHome as NSString).appendingPathComponent("auth.json"))
-            ? true : (otherProvider || environment[openAIKeySet] != nil ? nil : false)
+            ? true : (otherProvider || environment[openAIKeySet] != nil ? nil : loginStatus)
         let candidates = [folder, gitRoot].compactMap { $0 }
         guard !candidates.isEmpty else { return FleetProviderReadiness(signedIn: signedIn, trusted: nil) }
         var trusted: Bool? = false
@@ -218,6 +226,8 @@ enum FleetStartReadiness {
     static let shellMarker = "__TEND_START_ENV__"
     /// Set in the agent environment when the shell exports an OpenAI key.
     static let openAIKeySet = "TEND_OPENAI_API_KEY_SET"
+    /// Set when the shell exports an Anthropic key, token, or Bedrock/Vertex.
+    static let claudeKeySet = "TEND_CLAUDE_KEY_SET"
 
     /// Reads `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and whether an
     /// `OPENAI_API_KEY` is set (never its value) from the probe's output;
@@ -227,11 +237,12 @@ enum FleetStartReadiness {
             return nil
         }
         let fields = line.dropFirst(shellMarker.count).split(separator: "\u{1F}", omittingEmptySubsequences: false)
-        guard fields.count == 3 else { return nil }
+        guard fields.count == 4 else { return nil }
         var environment: [String: String] = [:]
         if !fields[0].isEmpty { environment["CLAUDE_CONFIG_DIR"] = String(fields[0]) }
         if !fields[1].isEmpty { environment["CODEX_HOME"] = String(fields[1]) }
         if fields[2] == "1" { environment[openAIKeySet] = "1" }
+        if !fields[3].isEmpty { environment[claudeKeySet] = "1" }
         return environment
     }
 
@@ -240,16 +251,54 @@ enum FleetStartReadiness {
     /// did not answer in time.
     static func agentEnvironment() async -> [String: String]? {
         let shell = ProcessInfo.processInfo.environment["SHELL"].flatMap { $0.isEmpty ? nil : $0 } ?? "/bin/zsh"
-        let script = "printf '\\n\(shellMarker)%s\\037%s\\037%s\\n' \"$CLAUDE_CONFIG_DIR\" \"$CODEX_HOME\" \"${OPENAI_API_KEY:+1}\""
+        let script = "printf '\\n\(shellMarker)%s\\037%s\\037%s\\037%s\\n' \"$CLAUDE_CONFIG_DIR\" \"$CODEX_HOME\" "
+            + "\"${OPENAI_API_KEY:+1}\" \"${ANTHROPIC_API_KEY:+1}${ANTHROPIC_AUTH_TOKEN:+1}${CLAUDE_CODE_USE_BEDROCK:+1}${CLAUDE_CODE_USE_VERTEX:+1}\""
         guard let output = await InstalledTools.runCapturing(shell, ["-ilc", script], timeout: 5),
               let fromShell = shellEnvironment(from: output)
         else { return nil }
         var environment = ProcessInfo.processInfo.environment
         environment.removeValue(forKey: "CLAUDE_CONFIG_DIR")
         environment.removeValue(forKey: "CODEX_HOME")
-        environment[openAIKeySet] = ProcessInfo.processInfo.environment["OPENAI_API_KEY"]?.isEmpty == false ? "1" : nil
+        let own = ProcessInfo.processInfo.environment
+        environment[openAIKeySet] = own["OPENAI_API_KEY"]?.isEmpty == false ? "1" : nil
+        let claudeKeys = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"]
+        environment[claudeKeySet] = claudeKeys.contains { own[$0]?.isEmpty == false } ? "1" : nil
         environment.merge(fromShell) { _, shell in shell }
         return environment
+    }
+
+    /// `codex login status`, Codex's own answer: true when it exits 0,
+    /// false when it says it is not logged in, nil otherwise (timeout, an
+    /// older Codex without the command).
+    static func codexLoginStatus(launcher: String, environment: [String: String]) async -> Bool? {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: launcher)
+                process.arguments = ["login", "status"]
+                process.environment = environment
+                let pipe = Pipe()
+                process.standardOutput = pipe
+                process.standardError = pipe
+                process.standardInput = FileHandle.nullDevice
+                do { try process.run() } catch {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let deadline = DispatchWorkItem { if process.isRunning { process.terminate() } }
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5, execute: deadline)
+                let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                process.waitUntilExit()
+                deadline.cancel()
+                continuation.resume(returning: codexLoginStatus(exitCode: process.terminationStatus, output: output))
+            }
+        }
+    }
+
+    /// Pure part of [`codexLoginStatus`].
+    static func codexLoginStatus(exitCode: Int32, output: String) -> Bool? {
+        if exitCode == 0 { return output.localizedCaseInsensitiveContains("not logged in") ? false : true }
+        return output.localizedCaseInsensitiveContains("not logged in") ? false : nil
     }
 
     /// The one-press tmux install: `brew install tmux`, without Homebrew's

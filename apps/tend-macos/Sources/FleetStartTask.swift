@@ -340,6 +340,11 @@ struct FleetStartTaskBox: View {
         let launcher = InstalledTools.resolve(program.rawValue, in: directories)
         let environment = await FleetStartReadiness.agentEnvironment()
         while !Task.isCancelled {
+            var loginStatus: Bool?
+            if program == .codex, let launcher, let environment,
+               !FleetStartReadiness.isAccountShim(launcher) {
+                loginStatus = await FleetStartReadiness.codexLoginStatus(launcher: launcher, environment: environment)
+            }
             let read = FleetStartReadiness.readiness(
                 program: program,
                 launcher: launcher,
@@ -347,6 +352,7 @@ struct FleetStartTaskBox: View {
                 gitRoot: key.gitRoot,
                 home: FileManager.default.homeDirectoryForCurrentUser.path,
                 environment: environment,
+                codexLoginStatus: loginStatus,
                 read: { FileManager.default.contents(atPath: $0) },
                 exists: { FileManager.default.fileExists(atPath: $0) }
             )

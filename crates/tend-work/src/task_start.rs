@@ -182,7 +182,10 @@ pub async fn preview(
         Err(blocked) => (String::new(), Some(blocked)),
     };
     // Said before Start, with the exact fix, rather than as a failed launch.
-    let blocked = blocked.or_else(|| no_tmux_blocked(tend::tmux::tmux_installed()));
+    // Windows starts in rmux, which the native-tmux lookup rejects by
+    // design; only a native-tmux host is checked.
+    let blocked =
+        blocked.or_else(|| no_tmux_blocked(NATIVE_TMUX_HOST && !tend::tmux::tmux_installed()));
     let busy = busy_with(&found, &records, None)?;
     let worktree_blocked = worktree_blocked(&found);
     let worktree = match (&found.source, &found.head, worktree_blocked) {
@@ -853,9 +856,12 @@ fn resolve_workspace(
 
 /// A Fleet orchestration policy for any of `workspaces` (by name, or by
 /// the `repo` it places).
-/// What the Start box shows on a host without tmux.
-fn no_tmux_blocked(installed: bool) -> Option<Blocked> {
-    (!installed).then(|| Blocked {
+/// Hosts whose task agents run in native tmux (Windows uses rmux).
+const NATIVE_TMUX_HOST: bool = !cfg!(windows);
+
+/// What the Start box shows on a native-tmux host without tmux.
+fn no_tmux_blocked(missing: bool) -> Option<Blocked> {
+    missing.then(|| Blocked {
         reason: BlockReason::NoTmux,
         message: if cfg!(target_os = "macos") {
             "tmux is not installed on this host. Install it with `brew install tmux`, then look again."
@@ -1123,13 +1129,23 @@ mod tests {
 
     #[test]
     fn a_host_without_tmux_is_blocked_before_start_with_the_fix() {
-        assert_eq!(no_tmux_blocked(true), None);
-        let blocked = no_tmux_blocked(false).unwrap();
+        assert_eq!(no_tmux_blocked(false), None);
+        let blocked = no_tmux_blocked(true).unwrap();
         assert_eq!(blocked.reason, BlockReason::NoTmux);
         assert!(
             blocked.message.contains("install tmux")
                 || blocked.message.contains("brew install tmux")
         );
         assert_eq!(serde_json::to_value(&blocked).unwrap()["reason"], "no_tmux");
+    }
+
+    /// Windows starts tasks in rmux, which the native-tmux lookup rejects:
+    /// its preview never says tmux is missing.
+    #[test]
+    fn only_native_tmux_hosts_are_checked_for_tmux() {
+        assert_eq!(NATIVE_TMUX_HOST, !cfg!(windows));
+        if cfg!(windows) {
+            assert_eq!(no_tmux_blocked(NATIVE_TMUX_HOST), None);
+        }
     }
 }

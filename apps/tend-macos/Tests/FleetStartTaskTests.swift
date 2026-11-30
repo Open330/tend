@@ -103,6 +103,9 @@ private func files(_ entries: [String: String]) -> ((String) -> Data?, (String) 
     // A custom config dir that is missing could be anywhere: unknown.
     #expect(Ready.claude(folder: nil, home: home, environment: ["CLAUDE_CONFIG_DIR": "/x"], read: read, exists: exists)
         == .unknown)
+    // An exported key, token or Bedrock/Vertex setup may need no sign-in.
+    #expect(Ready.claude(folder: nil, home: home, environment: [Ready.claudeKeySet: "1"], read: read, exists: exists)
+        == .unknown)
     (read, exists) = files(["/Users/me/.claude.json": #"{"oauthAccount":{"emailAddress":"a"},"projects":{"/Users/me":{"hasTrustDialogAccepted":true}}}"#])
     #expect(Ready.claude(folder: "/Users/me/src/app", home: home, environment: [:], read: read, exists: exists)
         == .init(signedIn: true, trusted: true))
@@ -119,8 +122,20 @@ private func files(_ entries: [String: String]) -> ((String) -> Data?, (String) 
 @Test func codexSignInAndTrustAreReadFromItsHome() {
     let home = "/Users/me"
     var (read, exists) = files([:])
+    // No auth.json alone tells nothing (keychain credentials): only
+    // `codex login status` decides.
     #expect(Ready.codex(folder: "/r", gitRoot: nil, home: home, environment: [:], read: read, exists: exists)
-        == .init(signedIn: false, trusted: false))
+        == .init(signedIn: nil, trusted: false))
+    #expect(Ready.codex(folder: nil, gitRoot: nil, home: home, environment: [:], loginStatus: false, read: read, exists: exists)
+        .signedIn == false)
+    // A keychain store: no file, and Codex says it is signed in.
+    (read, exists) = files(["/Users/me/.codex/config.toml": "cli_auth_credentials_store = \"keyring\"\n"])
+    #expect(Ready.codex(folder: nil, gitRoot: nil, home: home, environment: [:], loginStatus: true, read: read, exists: exists)
+        .signedIn == true)
+    #expect(Ready.codexLoginStatus(exitCode: 0, output: "Logged in using ChatGPT") == true)
+    #expect(Ready.codexLoginStatus(exitCode: 1, output: "Not logged in") == false)
+    #expect(Ready.codexLoginStatus(exitCode: 2, output: "error: unrecognized subcommand") == nil)
+    (read, exists) = files([:])
     // An exported OpenAI key may be all it needs.
     #expect(Ready.codex(folder: nil, gitRoot: nil, home: home, environment: [Ready.openAIKeySet: "1"], read: read, exists: exists).signedIn == nil)
     (read, exists) = files([
@@ -155,9 +170,11 @@ private func files(_ entries: [String: String]) -> ((String) -> Data?, (String) 
 }
 
 @Test func theShellProbeReadsOnlyItsMarkerLine() {
-    let output = "Last login: today\nwelcome\n\n\(Ready.shellMarker)/cfg\u{1F}\u{1F}1\n"
-    #expect(Ready.shellEnvironment(from: output) == ["CLAUDE_CONFIG_DIR": "/cfg", Ready.openAIKeySet: "1"])
-    #expect(Ready.shellEnvironment(from: "\(Ready.shellMarker)\u{1F}\u{1F}\n") == [:])
+    let output = "Last login: today\nwelcome\n\n\(Ready.shellMarker)/cfg\u{1F}\u{1F}1\u{1F}11\n"
+    #expect(Ready.shellEnvironment(from: output)
+        == ["CLAUDE_CONFIG_DIR": "/cfg", Ready.openAIKeySet: "1", Ready.claudeKeySet: "1"])
+    #expect(Ready.shellEnvironment(from: "\(Ready.shellMarker)\u{1F}\u{1F}\u{1F}\n") == [:])
+    #expect(Ready.shellEnvironment(from: "\(Ready.shellMarker)\u{1F}\u{1F}\n") == nil)
     #expect(Ready.shellEnvironment(from: "zsh: command not found") == nil)
 }
 
