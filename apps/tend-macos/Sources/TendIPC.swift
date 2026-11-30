@@ -1599,6 +1599,16 @@ actor TendIPCClient {
         return (response.reviewItems ?? [], response.reviewHasMore ?? false)
     }
 
+    func resolvePermission(_ approval: TendProviderApproval, choice: TendProviderApproval.Choice) async throws {
+        _ = try await call([
+            "protocol": Self.protocolVersion,
+            "kind": "provider_permission_decide",
+            "id": approval.id,
+            "session_id": approval.sessionID,
+            "choice": choice.rawValue,
+        ])
+    }
+
     /// Everything pending on the person on this Mac's daemon, in its order
     /// (`decision_queue_v1`), read as the operator console so human
     /// requests are included. nil from a daemon without the queue: the

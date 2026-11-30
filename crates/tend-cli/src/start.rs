@@ -71,6 +71,7 @@ pub(crate) async fn run(
         .await?;
         crate::agent_launch::run(
             StartArgs {
+                provider_permissions: false,
                 purpose: tend::collaboration::LaunchPurpose::Primary,
                 agent: program,
                 host: LaunchHost::Tmux,

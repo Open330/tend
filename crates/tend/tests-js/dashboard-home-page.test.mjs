@@ -1270,6 +1270,7 @@ test("the task form confirms a busy checkout and retries a saved task with its o
   await settle();
   const first = JSON.parse(posts.at(-1).init.body);
   assert.equal(first.task.shared_checkout, true);
+  assert.equal(first.task.bypass_permissions, undefined);
   assert.equal(first.task.expect_head, "head");
   assert.equal(first.retry, false);
   assert.equal(get("start-submit").textContent, "Retry task");
@@ -1279,4 +1280,34 @@ test("the task form confirms a busy checkout and retries a saved task with its o
   assert.deepEqual(second, { ...first, retry: true });
   assert.equal(get("start-dialog").open, false);
   workStartAvailable = false;
+});
+
+
+test("provider decisions keep the request and session together, and decide-only can deny", async () => {
+  const waiting = {
+    kind: "agent_waiting", agent_kind: "claude_code", session_id: "s-approval", pane: "%33",
+    state: "waiting_choice", since: recent, message: "Provider permission requested",
+    provider_approvals: [{ id: "exact-request", session_id: "s-approval", tool: "Bash", detail: "echo fixture" }],
+  };
+  status.home = 404;
+  queue.hosts[0].queue.items.push(waiting);
+  const action = (text) => find(lanes(), (node) => node.tag === "button" && node.text.includes(text));
+  try {
+    await home.refresh();
+    assert.ok(action("Allow once"));
+    assert.ok(action("Deny"));
+    status.access = 401;
+    status.fleet = 401;
+    await home.refresh();
+    assert.equal(action("Allow once"), null);
+    action("Deny").click();
+    await settle();
+    assert.equal(posts.at(-1).path, "/api/decisions/provider-permissions/exact-request");
+    assert.deepEqual(JSON.parse(posts.at(-1).init.body), { session_id: "s-approval", choice: "deny" });
+  } finally {
+    status.access = 200;
+    status.fleet = 200;
+    queue.hosts[0].queue.items.pop();
+    await home.refresh();
+  }
 });

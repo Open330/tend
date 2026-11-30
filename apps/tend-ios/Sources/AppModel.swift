@@ -1297,6 +1297,23 @@ final class AppModel {
         }
     }
 
+    func resolvePermission(_ approval: TendProviderApproval, choice: TendProviderApproval.Choice) async {
+        guard let client, choice == .deny || operates, !busy.contains(approval.id) else { return }
+        let mine = session
+        busy.insert(approval.id)
+        defer { busy.remove(approval.id) }
+        do {
+            try await client.resolvePermission(approval, choice: choice)
+            guard session == mine else { return }
+            failures[approval.id] = nil
+            outcome = String(localized: "Sent to the agent.")
+            await refresh()
+        } catch {
+            guard session == mine else { return }
+            failures[approval.id] = handle(error, session: mine)
+        }
+    }
+
     func answer(_ decision: PendingDecision, text: String, declined: Bool = false) async -> Bool {
         guard case .question(let entry) = decision.kind else { return false }
         let host = decision.hostIsLocal ? nil : decision.host

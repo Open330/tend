@@ -310,6 +310,7 @@ function waitingUnit(item, host, index) {
     since: item.since || agent.state_entered_at || null,
     pane: host.local ? item.pane || agent.pane || null : null,
     socket: host.local ? item.tmux_socket || agent.tmux_socket || null : null,
+    providerApprovals: host.local ? item.provider_approvals || [] : [],
     waiting: item.state || null,
     remote: !host.local,
   });
@@ -630,6 +631,7 @@ function serverUnit(item) {
     remote: focus ? !focus.local : !(item.agents || []).some((a) => a.local),
     title: item.title,
     headline: item.headline,
+    providerApprovals: item.provider_approvals || [],
     stages: (item.stages || []).map((stage) => ({ name: stage.name, owner: stage.owner, state: STAGE[stage.state] || "waiting", kind: stage.kind })),
     agentKind: focus?.kind || null,
     product: productOf(item.agent_kinds?.[0] || focus?.kind),

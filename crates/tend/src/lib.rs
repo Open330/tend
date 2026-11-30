@@ -89,6 +89,7 @@ pub mod process_snapshot;
 pub mod process_tree;
 mod prompt_headline;
 pub mod provenance;
+pub mod provider_approval;
 pub mod task_control;
 #[cfg(test)]
 pub(crate) mod test_paths;

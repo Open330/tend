@@ -207,6 +207,8 @@ pub struct AgentWaitingEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tmux_socket: Option<String>,
     pub state: AgentState,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_approvals: Vec<crate::provider_approval::Card>,
     /// The question the turn ended on, the notification, or the last prompt,
     /// first line, shortened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -368,6 +370,7 @@ fn agent_entry(agent: &Agent) -> AgentWaitingEntry {
         pane: agent.pane.clone(),
         tmux_socket: agent.tmux_socket.clone(),
         state: agent.state,
+        provider_approvals: Vec::new(),
         message,
         since,
     }
@@ -443,6 +446,18 @@ pub async fn read_pending(
         &human.folded,
         human.unanswerable_count,
     );
+    if operator {
+        for item in &mut queue.items {
+            if let PendingItem::AgentWaiting(entry) = item {
+                if let Some(agent) = agents
+                    .iter()
+                    .find(|agent| agent.session_id == entry.session_id)
+                {
+                    entry.provider_approvals = crate::provider_approval::for_agent(agent);
+                }
+            }
+        }
+    }
     queue.truncated |= truncated;
     queue.unavailable = unavailable;
     queue

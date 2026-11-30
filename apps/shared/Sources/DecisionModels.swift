@@ -421,6 +421,23 @@ struct TendCloseOutcome: Decodable, Hashable, Sendable {
 
 /// An agent blocked in its pane. Home already shows these as Work cards in
 /// Your turn, so the queue's copy is decoded but not drawn twice.
+struct TendProviderApproval: Decodable, Hashable, Sendable, Identifiable {
+    let id: String
+    let sessionID: String
+    let tool: String
+    let detail: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, tool, detail
+        case sessionID = "session_id"
+    }
+
+    enum Choice: String, Sendable {
+        case allowOnce = "allow_once"
+        case deny
+    }
+}
+
 struct TendAgentWaitingEntry: Decodable, Hashable, Sendable {
     let sessionID: String
     let agentKind: String
@@ -428,9 +445,11 @@ struct TendAgentWaitingEntry: Decodable, Hashable, Sendable {
     let state: String
     let message: String?
     let since: String
+    let providerApprovals: [TendProviderApproval]?
 
     enum CodingKeys: String, CodingKey {
         case pane, state, message, since
+        case providerApprovals = "provider_approvals"
         case sessionID = "session_id"
         case agentKind = "agent_kind"
     }

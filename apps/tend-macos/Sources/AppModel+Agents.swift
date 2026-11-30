@@ -247,7 +247,10 @@ extension AppModel {
         }
         do {
             let result: TendAgentStartResult
-            if await client.supports(TendIPCClient.agentStartCapability) {
+            let capability = request.providerPermissions
+                ? "agent_start_provider_permissions_v1"
+                : TendIPCClient.agentStartCapability
+            if await client.supports(capability) {
                 result = try await client.makeAgentStartClient().start(request)
             } else if request.hostAlias == nil {
                 result = try await Self.startAgentWithBundledCLI(

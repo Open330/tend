@@ -894,7 +894,53 @@ function decidedCard(unit) {
   return card;
 }
 
+function permissionCards(unit) {
+  return (unit.providerApprovals || []).map((permission) => {
+    const key = `provider-permission:${permission.id}`;
+    const card = el("section", "card decision");
+    card.append(el("div", "e-title", `${S.permissionRequest} · ${permission.tool}`));
+    const details = el("details", "inset");
+    details.append(el("summary", null, S.permissionDetails), el("pre", "permission-detail", permission.detail));
+    card.append(details);
+    const actions = el("div", "row");
+    const submit = async (choice) => {
+      if (state.busy.has(key)) return;
+      state.busy.add(key);
+      render();
+      try {
+        await write(`/api/decisions/provider-permissions/${encodeURIComponent(permission.id)}`, {
+          session_id: permission.session_id, choice,
+        });
+        state.results.set(key, { ok: true, text: S.sentToAgent });
+      } catch (error) {
+        if (error.auth && error.status === 401) return lostAccess(error);
+        state.results.set(key, { ok: false, text: error.status === 409 ? S.openAgentToAnswer : error.message });
+      } finally {
+        state.busy.delete(key);
+        void refresh();
+      }
+    };
+    if (!state.results.get(key)?.ok && canDecide()) {
+      if (canWrite() || state.data.decisions?.can_allow_provider_permissions === true) {
+        actions.append(button(S.allowOnce, () => submit("allow_once"), "btn primary"));
+      }
+      actions.append(button(S.denyPermission, () => submit("deny"), "btn"));
+      for (const control of actions.children) control.disabled = state.busy.has(key);
+      card.append(actions);
+    }
+    const result = resultLine(key);
+    if (result) card.append(result);
+    return card;
+  });
+}
+
 function unitCard(unit) {
+  const permissions = permissionCards(unit);
+  if (permissions.length) {
+    const group = el("div", "permission-cards");
+    group.append(state.layout === "compact" ? compactRow(unit) : workCard(unit), ...permissions);
+    return group;
+  }
   if (state.layout === "compact") return compactRow(unit);
   if (unit.type === "decision") return decisionCard(unit);
   if (unit.type === "decided") return decidedCard(unit);
@@ -2143,7 +2189,11 @@ function renderInspector() {
   const text = headlineText(unit);
   if (text) now.append(el("div", "text", text));
   const key = `reply:${unit.id}`;
-  const target = canWrite() ? replyTarget(unit) : null;
+  const providerWait = unit.providerApprovals?.length || [
+    "Open the agent to answer", "Claude approval required:", "codex permission:",
+  ].some((prefix) => text?.startsWith(prefix));
+  const target = canWrite() && !providerWait ? replyTarget(unit) : null;
+  now.append(...permissionCards(unit));
   const replyable = Boolean(target);
   const paneLinks = Boolean(state.data.access);
   const reply = replyComposer(unit, key, target);
@@ -2152,7 +2202,8 @@ function renderInspector() {
   if (result) now.append(result);
   if (unit.pane && !unit.remote && paneLinks) {
     const row = el("div", "row");
-    const open = el("a", replyable ? "btn" : "btn primary", unit.lane === "needsYou" && !replyable ? S.answerInPane : S.openPane);
+    const label = providerWait ? S.openAgentToAnswer : unit.lane === "needsYou" && !replyable ? S.answerInPane : S.openPane;
+    const open = el("a", replyable ? "btn" : "btn primary", label);
     open.href = paneLink(unit);
     row.append(open);
     now.append(row);
@@ -3070,6 +3121,7 @@ function wireStartWork() {
   const checkout = $("start-checkout");
   const team = $("start-team");
   const shared = $("start-share");
+  const unattended = $("start-unattended");
   const workId = $("start-work-id");
   const prompt = $("start-body");
   const submit = $("start-submit");
@@ -3105,10 +3157,20 @@ function wireStartWork() {
     catch { return "checkout"; }
   }
 
+  function unattendedKey() {
+    return `tend.task.runUnattended.${JSON.stringify([options?.host, project.value])}`;
+  }
+
+  function restoreUnattended() {
+    try { unattended.checked = localStorage.getItem(unattendedKey()) === "true"; }
+    catch { unattended.checked = false; }
+  }
+
   function quickRequest() {
     return {
       project: project.value, agent: agent.value, request: prompt.value.trim(),
       worktree: checkout.value === "worktree", shared_checkout: shared.checked,
+      bypass_permissions: unattended.checked || undefined,
       expect_head: checkoutInfo?.head_commit, preview_receipt: checkoutInfo?.preview_receipt,
     };
   }
@@ -3116,6 +3178,7 @@ function wireStartWork() {
   function update() {
     $("start-quick").hidden = team.checked;
     $("start-team-id").hidden = !team.checked;
+    unattended.disabled = !project.value || pending;
     workId.required = team.checked;
     prompt.required = !team.checked;
     const shareRequired = !team.checked && checkout.value === "checkout" && checkoutInfo?.busy;
@@ -3188,6 +3251,7 @@ function wireStartWork() {
     restorePreference = true;
     shared.checked = false;
     team.checked = false;
+    unattended.checked = false;
     $("start-advanced").open = false;
     fillSelect(project, []);
     fillSelect(agent, []);
@@ -3207,6 +3271,7 @@ function wireStartWork() {
       fillSelect(agent, agents);
       if (options.default_agent) agent.value = options.default_agent;
       checkout.value = readPreference(storageKey());
+      restoreUnattended();
       placement.textContent = !options.projects.length ? S.startNoProjects : !agents.length ? S.startNoAgents : "";
       update();
       preview();
@@ -3235,11 +3300,18 @@ function wireStartWork() {
   $("start-cancel").addEventListener("click", () => dialog.close?.());
   workId.addEventListener("input", update);
   shared.addEventListener("change", update);
+  unattended.addEventListener("change", () => {
+    if (!project.value) return;
+    try { localStorage.setItem(unattendedKey(), String(unattended.checked)); }
+    catch { /* The current choice is still usable. */ }
+    update();
+  });
   for (const element of [team, checkout, project, agent, prompt]) {
     element.addEventListener(element === prompt ? "input" : "change", () => {
       if (element === project) {
         restorePreference = true;
         checkout.value = readPreference(storageKey());
+        restoreUnattended();
       }
       if (element === checkout) restorePreference = false;
       preview(element === prompt);

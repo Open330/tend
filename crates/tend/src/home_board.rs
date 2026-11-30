@@ -1534,7 +1534,17 @@ fn unit_json(
     agents: &[Hosted],
     reviewed: Option<&HashSet<String>>,
     now: OffsetDateTime,
+    approvals: &HashMap<&str, &Vec<Value>>,
 ) -> Value {
+    let provider_approvals: Vec<&Value> = unit
+        .agents
+        .iter()
+        .chain(&unit.helpers)
+        .map(|i| &agents[*i])
+        .filter(|agent| agent.host.local)
+        .filter_map(|agent| approvals.get(agent.session()))
+        .flat_map(|cards| cards.iter())
+        .collect();
     let shown = if unit.lane == Lane::NeedsYou {
         unit.since
     } else {
@@ -1567,6 +1577,7 @@ fn unit_json(
     };
     json!({
         "type": "unit",
+        "provider_approvals": provider_approvals,
         "id": unit.id,
         "source": unit.source,
         "title": unit.title,
@@ -1967,6 +1978,20 @@ pub fn build(input: &BoardInput) -> Value {
             by_time.then(a.id.cmp(&b.id))
         })
     });
+    let approvals: HashMap<&str, &Vec<Value>> = input
+        .decisions
+        .iter()
+        .filter(|section| section.get("local").and_then(Value::as_bool) == Some(true))
+        .filter_map(|section| section.pointer("/queue/items").and_then(Value::as_array))
+        .flatten()
+        .filter(|item| str_of(item, "kind") == Some("agent_waiting"))
+        .filter_map(|item| {
+            Some((
+                str_of(item, "session_id")?,
+                item.get("provider_approvals")?.as_array()?,
+            ))
+        })
+        .collect();
     let reviewed = input.reviewed.as_ref();
     let decisions = decisions(input, &agents);
     // FYIs are not the person's turn: their own lane, oldest first, until
@@ -1999,7 +2024,7 @@ pub fn build(input: &BoardInput) -> Value {
             unit.since,
             offset + position,
             unit.repo.clone(),
-            unit_json(unit, &agents, reviewed, now),
+            unit_json(unit, &agents, reviewed, now, &approvals),
         ));
     }
     turn.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
@@ -2022,7 +2047,13 @@ pub fn build(input: &BoardInput) -> Value {
         let items: Vec<(Option<String>, bool, Value)> = units
             .iter()
             .filter(|u| u.lane == lane)
-            .map(|u| (u.repo.clone(), false, unit_json(u, &agents, reviewed, now)))
+            .map(|u| {
+                (
+                    u.repo.clone(),
+                    false,
+                    unit_json(u, &agents, reviewed, now, &approvals),
+                )
+            })
             .collect();
         let count = items.len();
         json!({"count": count, "groups": grouped(items)})

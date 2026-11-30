@@ -1167,7 +1167,8 @@ private struct FleetWorkInspector: View {
                     .font(TendType.meta)
                     .foregroundStyle(.secondary)
             }
-            if work.lane == .needsYou, let focus = work.focus, focus.pane != nil,
+            if work.lane == .needsYou, let focus = work.focus,
+               focus.pane != nil || FleetChoicePanel<EmptyView>.providerWait(focus),
                ["waiting_input", "waiting_choice"].contains(focus.agent.state) {
                 // The screen decides: option buttons for a choice, the answer
                 // field for a question that takes words.
@@ -1209,7 +1210,10 @@ private struct FleetWorkInspector: View {
                     Button("Work Details") { openWork(identity) }
                         .buttonStyle(.tendSecondary)
                 }
-                if FleetBoard.choosesInPane(work), work.focus.map({ FleetApprovalRules.supportedKinds.contains($0.agent.kind) }) == true {
+                if FleetBoard.choosesInPane(work), work.focus.map({
+                    FleetApprovalRules.supportedKinds.contains($0.agent.kind)
+                        && !FleetChoicePanel<EmptyView>.providerWait($0)
+                }) == true {
                     Button("Always Approve This Command…", action: approveLikeThis)
                         .buttonStyle(.tendGhost)
                         .help("Write a rule so Tend approves this command on its own")

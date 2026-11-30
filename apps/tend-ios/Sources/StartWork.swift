@@ -22,6 +22,7 @@ struct StartWorkView: View {
     @State private var previewProblem: String?
     @State private var previewFor: StartWorkRequest?
     @State private var sharedCheckout = false
+    @State private var unattendedChoices: [String: Bool] = [:]
     @State private var savedResult: StartedWork?
     @State private var restoreSourcePreference = false
     @State private var options: WorkOptions?
@@ -119,6 +120,10 @@ struct StartWorkView: View {
                                         Text("Use a separate worktree").tag(true)
                                     }
                                     .accessibilityIdentifier("workCheckout")
+                                    Toggle("Run unattended", isOn: unattendedPreference)
+                                        .accessibilityIdentifier("workUnattended")
+                                    Text("Skips permission prompts for this project. The agent can edit files and run commands with your access.")
+                                        .font(TendType.meta).foregroundStyle(TendInk.secondary)
                                     if let previewProblem {
                                         Text(verbatim: previewProblem).font(TendType.meta).foregroundStyle(TendInk.secondary)
                                     } else if let reason = preview?.blocked?.message {
@@ -241,6 +246,19 @@ struct StartWorkView: View {
         return "tend.task.checkoutMode.\(dashboard).\(host).\(source ?? folder)"
     }
 
+    private var unattendedPreference: Binding<Bool> {
+        let origin = model.pairing?.origin.display ?? ""
+        let parts = [origin, host, folder].map { "\($0.utf8.count):\($0)" }
+        let key = "tend.task.runUnattended." + parts.joined()
+        return Binding(
+            get: { unattendedChoices[key] ?? UserDefaults.standard.bool(forKey: key) },
+            set: { value in
+                unattendedChoices[key] = value
+                UserDefaults.standard.set(value, forKey: key)
+            }
+        )
+    }
+
     private func restoreCheckoutChoice() {
         useWorktree = UserDefaults.standard.bool(forKey: checkoutPreference(source: nil))
         restoreSourcePreference = true
@@ -306,6 +324,7 @@ struct StartWorkView: View {
             pipeline: usesPipeline ? pipeline : nil, request: prompt,
             agent: usesPipeline ? nil : agent, worktree: !usesPipeline && useWorktree,
             sharedCheckout: !reviewing && !usesPipeline && !useWorktree && sharedCheckout,
+            bypassPermissions: !reviewing && !usesPipeline && unattendedPreference.wrappedValue,
             expectHead: reviewing || usesPipeline ? nil : preview?.headCommit,
             previewReceipt: reviewing || usesPipeline ? nil : preview?.previewReceipt
         )

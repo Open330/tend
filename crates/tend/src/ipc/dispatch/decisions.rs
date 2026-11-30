@@ -283,6 +283,29 @@ async fn review_dispose(
     }
 }
 
+pub(super) async fn resolve_permission(
+    ctx: &ServerCtx,
+    conn: &mut Conn,
+    id: uuid::Uuid,
+    session_id: &str,
+    choice: crate::provider_approval::Choice,
+) -> Response {
+    use crate::provider_approval as approval;
+    if let Some(error) = Box::pin(refuse_agent_caller(
+        ctx,
+        conn,
+        "only the person can resolve provider permissions",
+    ))
+    .await
+    {
+        Response::err(error)
+    } else if approval::decide(id, session_id, choice) {
+        Response::ok()
+    } else {
+        Response::err(approval::OPEN_AGENT)
+    }
+}
+
 async fn review_evidence_diff(
     ctx: &ServerCtx,
     conn: &mut Conn,

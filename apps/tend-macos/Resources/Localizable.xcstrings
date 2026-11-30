@@ -1,6 +1,206 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "A pull request from this branch is already open." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 브랜치의 풀 리퀘스트가 이미 열려 있습니다."
+          }
+        }
+      }
+    },
+    "Accepted. This task is done." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "수락했습니다. 이 작업은 완료되었습니다."
+          }
+        }
+      }
+    },
+    "Clean up" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "정리"
+          }
+        }
+      }
+    },
+    "Clean up…" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "정리…"
+          }
+        }
+      }
+    },
+    "Closed %@." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@을(를) 닫았습니다."
+          }
+        }
+      }
+    },
+    "Closes %@ (%@), which tend started." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "tend가 시작한 %1$@(%2$@)을(를) 닫습니다."
+          }
+        }
+      }
+    },
+    "Create PR" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PR 만들기"
+          }
+        }
+      }
+    },
+    "Create PR…" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PR 만들기…"
+          }
+        }
+      }
+    },
+    "Keeps %@: tend did not start it." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@은(는) 그대로 둡니다. tend가 시작하지 않았습니다."
+          }
+        }
+      }
+    },
+    "Keeps the worktree %@: %@" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "worktree %1$@은(는) 그대로 둡니다: %2$@"
+          }
+        }
+      }
+    },
+    "Kept the worktree: %@" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "worktree를 그대로 두었습니다: %@"
+          }
+        }
+      }
+    },
+    "Left %@: %@" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@을(를) 그대로 두었습니다: %2$@"
+          }
+        }
+      }
+    },
+    "Nothing to clean up." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "정리할 것이 없습니다."
+          }
+        }
+      }
+    },
+    "Open Pull Request" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "풀 리퀘스트 열기"
+          }
+        }
+      }
+    },
+    "Opened a pull request." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "풀 리퀘스트를 열었습니다."
+          }
+        }
+      }
+    },
+    "Pushes %@ to %@ (%@) and opens a pull request on %@ into %@: %lld commits." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@ 브랜치를 %2$@(%3$@)에 푸시하고 %4$@에서 %5$@ 브랜치로 풀 리퀘스트를 엽니다. 커밋 %6$lld개."
+          }
+        }
+      }
+    },
+    "Removes the worktree %@. Branch %@ and its commits stay." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "worktree %1$@을(를) 지웁니다. 브랜치 %2$@와 커밋은 남습니다."
+          }
+        }
+      }
+    },
+    "See what would close and what stays, then close the agents tend started and remove the clean worktree" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "무엇이 닫히고 무엇이 남는지 확인한 뒤, tend가 시작한 에이전트를 닫고 깨끗한 worktree를 지웁니다"
+          }
+        }
+      }
+    },
+    "See where the task's branch would be pushed, then open a pull request" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "작업 브랜치를 어디에 푸시할지 확인한 뒤 풀 리퀘스트를 엽니다"
+          }
+        }
+      }
+    },
+    "Sent to the agent." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "에이전트에 보냈습니다."
+          }
+        }
+      }
+    },
     "%@ has used %lld%% of its %@" : {
       "localizations" : {
         "ko" : {
@@ -309,16 +509,6 @@
         }
       }
     },
-    "A pull request from this branch is already open." : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "이 브랜치의 풀 리퀘스트가 이미 열려 있습니다."
-          }
-        }
-      }
-    },
     "A separate worktree needs a first commit." : {
       "localizations" : {
         "ko" : {
@@ -345,16 +535,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "결과 수락"
-          }
-        }
-      }
-    },
-    "Accepted. This task is done." : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "수락했습니다. 이 작업은 완료되었습니다."
           }
         }
       }
@@ -515,6 +695,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "모든 규칙…"
+          }
+        }
+      }
+    },
+    "Allow once" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이번만 허용"
           }
         }
       }
@@ -2777,26 +2967,6 @@
         }
       }
     },
-    "Clean up" : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "정리"
-          }
-        }
-      }
-    },
-    "Clean up…" : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "정리…"
-          }
-        }
-      }
-    },
     "Close %lld" : {
       "localizations" : {
         "ko" : {
@@ -2853,16 +3023,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "닫음"
-          }
-        }
-      }
-    },
-    "Closed %@." : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@을(를) 닫았습니다."
           }
         }
       }
@@ -2977,16 +3137,6 @@
         }
       }
     },
-    "Closes %@ (%@), which tend started." : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "tend가 시작한 %1$@(%2$@)을(를) 닫습니다."
-          }
-        }
-      }
-    },
     "Closing these questions is turned off on this Mac's tendd" : {
       "localizations" : {
         "ko" : {
@@ -3057,26 +3207,6 @@
         }
       }
     },
-    "Create PR" : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "PR 만들기"
-          }
-        }
-      }
-    },
-    "Create PR…" : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "PR 만들기…"
-          }
-        }
-      }
-    },
     "Delete for Good" : {
       "localizations" : {
         "ko" : {
@@ -3123,6 +3253,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "git으로 폴더를 삭제합니다. 로컬 파일과 이 worktree만의 git 데이터는 되살릴 수 없고, 마지막 커밋만 저장소의 refs/tend/set-aside/ 아래에 남습니다."
+          }
+        }
+      }
+    },
+    "Deny" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "거부"
           }
         }
       }
@@ -3307,52 +3447,12 @@
         }
       }
     },
-    "Keeps %@: tend did not start it." : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@은(는) 그대로 둡니다. tend가 시작하지 않았습니다."
-          }
-        }
-      }
-    },
-    "Keeps the worktree %@: %@" : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "worktree %1$@은(는) 그대로 둡니다: %2$@"
-          }
-        }
-      }
-    },
     "Kept" : {
       "localizations" : {
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "남겨 둠"
-          }
-        }
-      }
-    },
-    "Kept the worktree: %@" : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "worktree를 그대로 두었습니다: %@"
-          }
-        }
-      }
-    },
-    "Left %@: %@" : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%1$@을(를) 그대로 두었습니다: %2$@"
           }
         }
       }
@@ -3567,16 +3667,6 @@
         }
       }
     },
-    "Nothing to clean up." : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "정리할 것이 없습니다."
-          }
-        }
-      }
-    },
     "Observe-only host: changes are made on that host or with control access." : {
       "localizations" : {
         "ko" : {
@@ -3597,22 +3687,12 @@
         }
       }
     },
-    "Open Pull Request" : {
+    "Open the agent to answer" : {
       "localizations" : {
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "풀 리퀘스트 열기"
-          }
-        }
-      }
-    },
-    "Opened a pull request." : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "풀 리퀘스트를 열었습니다."
+            "value" : "에이전트를 열어 응답하세요"
           }
         }
       }
@@ -3637,6 +3717,16 @@
         }
       }
     },
+    "Permission requested" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "권한 요청"
+          }
+        }
+      }
+    },
     "Pick a project, say what needs to get done, and an agent starts on it. When it needs you, the task shows up in Your turn." : {
       "localizations" : {
         "ko" : {
@@ -3653,16 +3743,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "호출과 결과 전체를 출력합니다"
-          }
-        }
-      }
-    },
-    "Pushes %@ to %@ (%@) and opens a pull request on %@ into %@: %lld commits." : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%1$@ 브랜치를 %2$@(%3$@)에 푸시하고 %4$@에서 %5$@ 브랜치로 풀 리퀘스트를 엽니다. 커밋 %6$lld개."
           }
         }
       }
@@ -3717,16 +3797,6 @@
         }
       }
     },
-    "Removes the worktree %@. Branch %@ and its commits stay." : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "worktree %1$@을(를) 지웁니다. 브랜치 %2$@와 커밋은 남습니다."
-          }
-        }
-      }
-    },
     "Replaced by another agent" : {
       "localizations" : {
         "ko" : {
@@ -3777,32 +3847,22 @@
         }
       }
     },
+    "Run unattended" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "확인 없이 실행"
+          }
+        }
+      }
+    },
     "Runs on %@; changes are read from this Mac's checkouts" : {
       "localizations" : {
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "%@에서 실행 중입니다. 변경 사항은 이 Mac의 체크아웃에서만 읽습니다"
-          }
-        }
-      }
-    },
-    "See what would close and what stays, then close the agents tend started and remove the clean worktree" : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "무엇이 닫히고 무엇이 남는지 확인한 뒤, tend가 시작한 에이전트를 닫고 깨끗한 worktree를 지웁니다"
-          }
-        }
-      }
-    },
-    "See where the task's branch would be pushed, then open a pull request" : {
-      "localizations" : {
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "작업 브랜치를 어디에 푸시할지 확인한 뒤 풀 리퀘스트를 엽니다"
           }
         }
       }
@@ -3943,6 +4003,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "%lld개는 건너뛰었습니다: %@"
+          }
+        }
+      }
+    },
+    "Skips permission prompts for this project. The agent can edit files and run commands with your access." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 프로젝트의 권한 확인을 건너뜁니다. 에이전트가 사용자 권한으로 파일을 수정하고 명령을 실행할 수 있습니다."
           }
         }
       }
