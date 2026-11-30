@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""A Claude Code stand-in for the first-run gate: no account, no network.
+
+It reports through Tend's hooks like the real CLI, writes greeting.txt in
+the task's checkout, commits it on the task's branch, and asks for a review,
+which lands on Home as the result to Accept. The gate installs it with the
+path of the app's own `tend` filled in (@TEND@).
+"""
+import json
+import signal
+import subprocess
+import sys
+import uuid
+from pathlib import Path
+
+PROMPT = "Write a greeting in greeting.txt"
+RESULT = "greeting.txt says hello"
+TEND = "@TEND@"
+
+args = sys.argv[1:]
+if args[:1] in (["--version"], ["-v"]):
+    print("2.0.0 (Claude Code stand-in)")
+    sys.exit(0)
+session = args[args.index("--session-id") + 1] if "--session-id" in args else str(uuid.uuid4())
+project = Path.cwd()
+
+
+def record(event, **fields):
+    subprocess.run(
+        [TEND, "hook", "claude", "--event", event],
+        input=json.dumps(dict(session_id=session, cwd=str(project), **fields)),
+        text=True,
+        check=False,
+    )
+
+
+def show_composer():
+    print("Claude Code\n─────────────────\n❯ \n─────────────────\n? for shortcuts", flush=True)
+
+
+record("session_start")
+if not any(PROMPT in arg for arg in args):
+    show_composer()
+    for line in sys.stdin:
+        if PROMPT in line:
+            break
+    else:
+        sys.exit("stand-in input closed")
+record("user_prompt_submit", prompt=PROMPT)
+(project / "greeting.txt").write_text("Hello from Tend.\n")
+git = ["git", "-c", "user.name=First-run gate", "-c", "user.email=gate@example.invalid"]
+subprocess.run(git + ["add", "greeting.txt"], check=False)
+subprocess.run(git + ["commit", "-q", "-m", "Add a greeting"], check=False)
+record("stop", last_assistant_message=RESULT)
+subprocess.run(
+    [TEND, "review", "request", "--session", session, "--as", "agent",
+     "--label", "first-run gate", "--summary", RESULT],
+    check=False,
+)
+show_composer()
+while True:
+    signal.pause()

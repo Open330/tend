@@ -8,6 +8,8 @@
 //   ax find-extra PID TEXT [ROLE] the same, in the menu bar extras only
 //   ax extras PID                    frames of the app's menu bar extras
 //   ax raise PID X Y W H             move/resize the app's first window
+//   ax enabled PID TEXT [ROLE]       exit 0 when that element is enabled
+//                                    (also the first-run gate's driver)
 import AppKit
 import ApplicationServices
 
@@ -44,18 +46,20 @@ guard args.count >= 2 else { exit(2) }
 switch args[1] {
 case "trusted":
     exit(AXIsProcessTrusted() ? 0 : 1)
-case "find", "find-extra":
+case "find", "find-extra", "enabled":
     let app = AXUIElementCreateApplication(pid_t(args[2])!)
     let text = args[3].lowercased()
     let role = args.count > 4 ? args[4] : nil
     let extras = (attr(app, "AXExtrasMenuBar")).map { [$0 as! AXUIElement] } ?? []
     var queue = args[1] == "find-extra" ? extras : windows(app) + extras
+    let wantsEnabled = args[1] == "enabled"
     var seen = 0
     while !queue.isEmpty, seen < 20000 {
         let e = queue.removeFirst(); seen += 1
         if label(e).lowercased().contains(text),
            role == nil || string(e, kAXRoleAttribute) == role,
            let f = frame(e), f.width > 0, f.height > 0 {
+            if wantsEnabled { exit((attr(e, kAXEnabledAttribute) as? Bool) == true ? 0 : 1) }
             print("\(Int(f.minX)) \(Int(f.minY)) \(Int(f.width)) \(Int(f.height))")
             exit(0)
         }

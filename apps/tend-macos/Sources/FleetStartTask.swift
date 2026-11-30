@@ -9,7 +9,7 @@ enum FleetStartTask {
     /// A task needs a prompt and an available launcher.
     static func canStart(
         prompt: String,
-        blocker: OnboardingFirstAgent.Blocker?,
+        blocker: FleetStartBlocker?,
         isStarting: Bool
     ) -> Bool {
         blocker == nil && !isStarting
@@ -117,6 +117,18 @@ struct FleetStartTaskBox: View {
     @State private var folder = ""
     @State private var program: TendAgentProgram?
     @State private var tmuxInstalled: Bool?
+    /// Homebrew, when the tmux fix can be one press.
+    @State private var brew: String?
+    @State private var installingTmux = false
+    @State private var tmuxInstallError: String?
+    /// Sign-in and folder trust for the selected agent, from its own files.
+    @State private var provider = FleetProviderReadiness.unknown
+    /// Bumped to read sign-in and trust again (Check Again, coming back).
+    @State private var readinessRefresh = 0
+    @State private var readinessTarget: FleetStartReadinessKey?
+    /// Folders where the person chose to answer the trust prompt in the
+    /// agent's own tab instead.
+    @State private var trustAnsweredInAgent: Set<String> = []
     @State private var seeded = false
     /// What a start would do (`tend new --dry-run`), and for which folder
     /// and draft: the id it mints comes from the draft, so routes match the
@@ -159,14 +171,32 @@ struct FleetStartTaskBox: View {
             && isDirectory.boolValue
     }
 
-    private var blocker: OnboardingFirstAgent.Blocker? {
-        // tendd without `agent_start_v1` still starts a local agent through
-        // the bundled CLI (`startAgent`), so only "not read yet" holds it.
-        OnboardingFirstAgent.blocker(
-            isConnected: isConnected,
-            supportsAgentStart: tmuxInstalled == nil ? nil : true,
-            installed: installed,
-            folderExists: folderExists
+    private var blocker: FleetStartBlocker? {
+        // tendd without `agent_start_v1` still starts through the bundled
+        // CLI, so only "not read yet" holds it.
+        FleetStartReadiness.blocker(
+            base: OnboardingFirstAgent.blocker(
+                isConnected: isConnected,
+                supportsAgentStart: tmuxInstalled == nil ? nil : true,
+                installed: installed,
+                folderExists: folderExists
+            ),
+            tmuxInstalled: tmuxInstalled,
+            brew: brew,
+            program: selectedProgram,
+            provider: provider,
+            trustAcknowledged: trustAnsweredInAgent.contains(expandedFolder)
+        )
+    }
+
+    /// Trust is read for "Use this checkout" only: a new worktree's folder
+    /// does not exist yet, and the agent asks in its own tab there.
+    private var readinessKey: FleetStartReadinessKey {
+        FleetStartReadinessKey(
+            program: selectedProgram,
+            folder: folderExists && checkout == .here ? expandedFolder : nil,
+            gitRoot: checkout == .here ? shownPreview?.source : nil,
+            refresh: readinessRefresh
         )
     }
 
@@ -203,8 +233,9 @@ struct FleetStartTaskBox: View {
             && (!TendTaskStart.needsSharedConfirmation(choice: effectiveCheckout, preview: taskPreview) || confirmsSharedCheckout)))
     }
 
-    /// With tmux the box starts a task (one Work, one agent); without it,
-    /// a plain agent as before (Task contract, "No tmux").
+    /// The box starts a task (one Work, one agent in tmux). Without tmux
+    /// it says so and how to install it; a plain agent without tmux is
+    /// Explore's Start Agent, never a silent switch here.
     private var startsTask: Bool { tmuxInstalled == true }
 
     private var previewKey: FleetTaskPreviewKey {
@@ -283,8 +314,46 @@ struct FleetStartTaskBox: View {
         // An agent CLI or tmux installed while Tend was in the background
         // counts as soon as Tend is back in front.
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            if provider.signedIn == false || provider.trusted == false { readinessRefresh += 1 }
             guard installed?.isEmpty == true || tmuxInstalled == false else { return }
             Task { await detectTools(force: true) }
+        }
+        .task(id: readinessKey) { await readReadiness(readinessKey) }
+    }
+
+    /// Reads the selected agent's sign-in and trust, and keeps reading
+    /// every few seconds while one of them holds Start, so finishing it in
+    /// a shell tab brings the box back to Start by itself.
+    private func readReadiness(_ key: FleetStartReadinessKey) async {
+        // What was read for another agent or folder says nothing here; a
+        // refresh of the same keeps it until the new read lands.
+        let target = FleetStartReadinessKey(program: key.program, folder: key.folder, gitRoot: key.gitRoot, refresh: 0)
+        if readinessTarget != target {
+            readinessTarget = target
+            provider = .unknown
+        }
+        guard let program = key.program else { return }
+        // Typing a folder settles first, like the preview.
+        try? await Task.sleep(for: .milliseconds(400))
+        guard !Task.isCancelled else { return }
+        let directories = await InstalledTools.searchDirectories()
+        let launcher = InstalledTools.resolve(program.rawValue, in: directories)
+        let environment = await FleetStartReadiness.agentEnvironment()
+        while !Task.isCancelled {
+            let read = FleetStartReadiness.readiness(
+                program: program,
+                launcher: launcher,
+                folder: key.folder,
+                gitRoot: key.gitRoot,
+                home: FileManager.default.homeDirectoryForCurrentUser.path,
+                environment: environment,
+                read: { FileManager.default.contents(atPath: $0) },
+                exists: { FileManager.default.fileExists(atPath: $0) }
+            )
+            guard !Task.isCancelled else { return }
+            provider = read
+            guard read.signedIn == false || read.trusted == false else { return }
+            try? await Task.sleep(for: .seconds(3))
         }
     }
 
@@ -297,6 +366,20 @@ struct FleetStartTaskBox: View {
         }
         if force || tmuxInstalled == nil {
             tmuxInstalled = !(await InstalledTools.detect(["tmux"])).isEmpty
+            brew = FleetStartReadiness.brewPath { FileManager.default.isExecutableFile(atPath: $0) }
+        }
+    }
+
+    /// `brew install tmux`, then looks again; the draft stays.
+    private func installTmux(brew: String) {
+        guard !installingTmux else { return }
+        installingTmux = true
+        tmuxInstallError = nil
+        Task {
+            let failure = await FleetStartReadiness.installTmux(brew: brew)
+            tmuxInstallError = failure
+            await detectTools(force: true)
+            installingTmux = false
         }
     }
 
@@ -316,6 +399,7 @@ struct FleetStartTaskBox: View {
                     }
                 }
                 .accessibilityLabel(Text("Task"))
+                .accessibilityIdentifier("tend.startTask.draft")
 
             Divider()
 
@@ -325,6 +409,7 @@ struct FleetStartTaskBox: View {
                 HStack(spacing: TendSpace.s) {
                     TextField("Project folder", text: $folder)
                         .tendFieldChrome()
+                        .accessibilityIdentifier("tend.startTask.folder")
                     Button("Choose…", action: chooseFolder)
                         .buttonStyle(.tendSecondary)
                 }
@@ -337,11 +422,6 @@ struct FleetStartTaskBox: View {
 
             if startsTask, folderExists {
                 checkoutChoice
-            } else if tmuxInstalled == false {
-                Text("tmux is not installed, so this starts a plain agent in its own window. With tmux, Start makes a task you can follow and answer on Home.")
-                    .font(TendType.detail)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
             }
 
             VStack(alignment: .leading, spacing: TendSpace.s) {
@@ -363,7 +443,7 @@ struct FleetStartTaskBox: View {
                     }
                 } else {
                     HStack(alignment: .firstTextBaseline, spacing: TendSpace.s) {
-                        Text("No agent CLI was found on this Mac. Install Claude Code, Codex, Antigravity CLI or opencode; the tour shows how.")
+                        Text("No agent CLI was found on this Mac.")
                             .font(TendType.detail)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -385,6 +465,10 @@ struct FleetStartTaskBox: View {
                     .padding(.leading, 20)
             }
 
+            if let blocker, let fix = blockerFix(blocker) {
+                fix
+            }
+
             HStack(spacing: TendSpace.m) {
                 Button {
                     start()
@@ -394,6 +478,7 @@ struct FleetStartTaskBox: View {
                 .buttonStyle(.tendPrimary)
                 .keyboardShortcut(.return, modifiers: .command)
                 .disabled(!canStart)
+                .accessibilityIdentifier("tend.startTask.start")
                 if launcher.isStarting {
                     ProgressView().controlSize(.small)
                     if let status = launcher.status {
@@ -401,7 +486,7 @@ struct FleetStartTaskBox: View {
                             .font(TendType.detail)
                             .foregroundStyle(.secondary)
                     }
-                } else if let blocker, blocker != .checking {
+                } else if let blocker, blocker != .base(.checking) {
                     Label { blockerMessage(blocker) } icon: { Image(systemName: "info.circle") }
                         .font(TendType.detail)
                         .foregroundStyle(.secondary)
@@ -476,9 +561,11 @@ struct FleetStartTaskBox: View {
                             .font(TendType.detail)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
-                        Button("Start Work with a team…") { model.presentWorkStart() }
-                            .buttonStyle(.link)
-                            .font(TendType.detail)
+                        if blocked.reason == "route" || blocked.reason == "fleet" {
+                            Button("Start Work with a team…") { model.presentWorkStart() }
+                                .buttonStyle(.link)
+                                .font(TendType.detail)
+                        }
                     }
                 }
             } else if previewFailed {
@@ -575,13 +662,73 @@ struct FleetStartTaskBox: View {
         }
     }
 
-    private func blockerMessage(_ blocker: OnboardingFirstAgent.Blocker) -> Text {
+    private func blockerMessage(_ blocker: FleetStartBlocker) -> Text {
         switch blocker {
-        case .notConnected: Text("Available once tendd is connected.")
-        case .checking: Text("Checking tendd and your agent CLIs…")
-        case .noAgentCLI: Text("Install an agent CLI first.")
-        case .daemonTooOld: Text("The running tendd cannot start agents. Update Tend and restart tendd.")
-        case .missingFolder: Text("Choose a folder that exists on this Mac.")
+        case .base(.notConnected): Text("Available once tendd is connected.")
+        case .base(.checking): Text("Checking tendd and your agent CLIs…")
+        case .base(.noAgentCLI): Text("Install an agent CLI first.")
+        case .base(.daemonTooOld): Text("The running tendd cannot start agents. Update Tend and restart tendd.")
+        case .base(.missingFolder): Text("Choose a folder that exists on this Mac.")
+        case .noTmux: Text("Install tmux first.")
+        case .notSignedIn(let program): Text("Sign in to \(program.displayName) first.")
+        case .trustPending(let program): Text("\(program.displayName) has not been allowed in this folder yet.")
+        }
+    }
+
+    /// The fix for a blocker that needs one, shown above Start. Every fix
+    /// keeps the draft; the box looks again by itself when Tend is back in
+    /// front, and Check Again looks now.
+    private func blockerFix(_ blocker: FleetStartBlocker) -> FleetStartBlockerFix? {
+        switch blocker {
+        case .base(.noAgentCLI):
+            FleetStartBlockerFix(
+                model: model,
+                title: "Install an agent CLI",
+                detail: "Run one of these in a terminal, then come back. Tend finds it on its own.",
+                commands: OnboardingChecklist.agentInstalls.map(\.command),
+                checkAgain: { Task { await detectTools(force: true) } }
+            )
+        case .noTmux(let brew):
+            FleetStartBlockerFix(
+                model: model,
+                title: "Install tmux",
+                detail: brew == nil
+                    ? "A task runs its agent in tmux. Install Homebrew from brew.sh, then run this in a terminal and come back:"
+                    : "A task runs its agent in tmux. Tend can install it with Homebrew now.",
+                commands: brew == nil ? [OnboardingChecklist.tmuxInstall.command] : [],
+                primary: brew.map { brew in
+                    FleetStartBlockerFix.Action(
+                        title: installingTmux ? "Installing tmux…" : "Install tmux",
+                        busy: installingTmux
+                    ) { installTmux(brew: brew) }
+                },
+                error: tmuxInstallError,
+                explore: { model.select(.watch) },
+                checkAgain: { Task { await detectTools(force: true) } }
+            )
+        case .notSignedIn(let program):
+            FleetStartBlockerFix(
+                model: model,
+                title: "Sign in to \(program.displayName)",
+                detail: program == .codex
+                    ? "Run this in a shell tab and finish signing in. Start becomes available as soon as it is done."
+                    : "Run Claude once in a shell tab and sign in when it asks. Start becomes available as soon as it is done.",
+                commands: FleetStartReadiness.signInCommand(program).map { [$0] } ?? [],
+                checkAgain: { readinessRefresh += 1 }
+            )
+        case .trustPending(let program):
+            FleetStartBlockerFix(
+                model: model,
+                title: "Allow \(program.displayName) in this folder",
+                detail: "\(program.displayName) asks once whether it may work in this folder. Run it here in a shell tab and answer yes, or answer it in the agent's tab after Start.",
+                commands: FleetStartReadiness.trustCommand(program, folder: expandedFolder).map { [$0] } ?? [],
+                secondary: FleetStartBlockerFix.Action(title: "Answer it in the agent's tab", busy: false) {
+                    trustAnsweredInAgent.insert(expandedFolder)
+                },
+                checkAgain: { readinessRefresh += 1 }
+            )
+        case .base:
+            nil
         }
     }
 
@@ -612,61 +759,119 @@ struct FleetStartTaskBox: View {
     /// Starts the task: one Work with one agent (`tend new`), in this
     /// checkout or its own worktree. Its row then shows on Home, which
     /// replaces this box, and the agent's tab opens once its pane shows up.
-    /// Without tmux it is the Welcome Guide's plain first agent instead.
     private func start() {
-        guard canStart, let program = selectedProgram else { return }
-        let cwd = expandedFolder
-        let allowsUnattended = unattendedPreference.wrappedValue
+        guard canStart, startsTask, let program = selectedProgram else { return }
         let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        let placement = OnboardingFirstAgent.placement(
-            remembered: launcher.rememberedDefaults.placement,
-            tmuxInstalled: tmuxInstalled ?? false
+        let key = previewKey
+        let choice = effectiveCheckout
+        let resuming = resumingWorkID
+        let request = TendTaskStart.Request(
+            prompt: text,
+            folder: expandedFolder,
+            agent: program,
+            checkout: choice,
+            sharedCheckout: confirmsSharedCheckout,
+            bypassPermissions: unattendedPreference.wrappedValue,
+            expectHead: resuming == nil ? taskPreview?.headCommit : nil,
+            workID: resuming ?? taskPreview?.workID
         )
-        if startsTask {
-            let key = previewKey
-            let choice = effectiveCheckout
-            let resuming = resumingWorkID
-            let request = TendTaskStart.Request(
-                prompt: text,
-                folder: cwd,
-                agent: program,
-                checkout: choice,
-                sharedCheckout: confirmsSharedCheckout,
-                bypassPermissions: allowsUnattended,
-                expectHead: resuming == nil ? taskPreview?.headCommit : nil,
-                workID: resuming ?? taskPreview?.workID
-            )
-            // The yes was for this one start, and this look is used up.
-            confirmsSharedCheckout = false
-            previewIsFresh = false
-            Task {
-                guard let failure = await model.startTask(request) else {
-                    resume = nil
-                    launcher.homeTaskDraft = FleetStartTask.draftAfterStart(current: launcher.homeTaskDraft, submitted: text)
-                    previewRefresh += 1
-                    return
-                }
-                if let saved = failure.savedWorkID {
-                    resume = FleetTaskResume(key: key, checkout: choice, workID: saved)
-                }
-                // Look again either way: Start needs a fresh preview.
-                previewRefresh += 1
-            }
-            return
-        }
+        // The yes was for this one start, and this look is used up.
+        confirmsSharedCheckout = false
+        previewIsFresh = false
         Task {
-            var request = await model.defaultAgentStartRequest(
-                program: program,
-                placement: placement,
-                focus: .directory(cwd),
-                windowSession: nil,
-                cwd: cwd,
-                prompt: text
-            )
-            request.providerPermissions = !allowsUnattended
-            if await model.startAgent(request) == nil {
+            guard let failure = await model.startTask(request) else {
+                resume = nil
                 launcher.homeTaskDraft = FleetStartTask.draftAfterStart(current: launcher.homeTaskDraft, submitted: text)
+                previewRefresh += 1
+                return
             }
+            if let saved = failure.savedWorkID {
+                resume = FleetTaskResume(key: key, checkout: choice, workID: saved)
+            }
+            // Look again either way: Start needs a fresh preview.
+            previewRefresh += 1
         }
+    }
+}
+
+/// What the box reads sign-in and trust for.
+struct FleetStartReadinessKey: Hashable {
+    let program: TendAgentProgram?
+    let folder: String?
+    let gitRoot: String?
+    let refresh: Int
+}
+
+/// One blocker's fix above Start: what is missing, the one press or the
+/// exact commands (Copy, Run in Shell), and Check Again.
+struct FleetStartBlockerFix: View {
+    struct Action {
+        let title: LocalizedStringKey
+        let busy: Bool
+        let perform: () -> Void
+    }
+
+    @ObservedObject var model: AppModel
+    let title: LocalizedStringKey
+    let detail: LocalizedStringKey
+    var commands: [String] = []
+    var primary: Action?
+    var secondary: Action?
+    var error: String?
+    /// "Run a plain agent from Explore", for the tmux blocker.
+    var explore: (() -> Void)?
+    let checkAgain: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: TendSpace.s) {
+            Label(title, systemImage: "exclamationmark.circle")
+                .font(TendType.detail.weight(.semibold))
+                .foregroundStyle(.orange)
+            Text(detail)
+                .font(TendType.detail)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            ForEach(commands, id: \.self) { command in
+                OnboardingCommandLine(model: model, command: command)
+            }
+            if let error {
+                Text(verbatim: error)
+                    .font(TendType.mono)
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: TendSpace.s) {
+                if let primary {
+                    Button(action: primary.perform) {
+                        HStack(spacing: TendSpace.xs) {
+                            if primary.busy { ProgressView().controlSize(.small) }
+                            Text(primary.title)
+                        }
+                    }
+                    .buttonStyle(.tendPrimary)
+                    .disabled(primary.busy)
+                }
+                if let secondary {
+                    Button(secondary.title, action: secondary.perform)
+                        .buttonStyle(.tendSecondary)
+                        .disabled(secondary.busy)
+                }
+                Button("Check Again", action: checkAgain)
+                    .buttonStyle(.tendSecondary)
+                    .disabled(primary?.busy == true)
+                if let explore {
+                    Button("Run a plain agent from Explore", action: explore)
+                        .buttonStyle(.link)
+                        .font(TendType.detail)
+                }
+            }
+            .controlSize(.small)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Color.orange.opacity(0.08)))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(Text(title))
     }
 }

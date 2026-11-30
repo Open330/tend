@@ -84,6 +84,8 @@ pub enum WorktreeBlocked {
 pub enum BlockReason {
     Route,
     Fleet,
+    /// No tmux on the host: a task's agent runs in a tmux pane.
+    NoTmux,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -179,6 +181,8 @@ pub async fn preview(
         Ok(workspace) => (workspace, None),
         Err(blocked) => (String::new(), Some(blocked)),
     };
+    // Said before Start, with the exact fix, rather than as a failed launch.
+    let blocked = blocked.or_else(|| no_tmux_blocked(tend::tmux::tmux_installed()));
     let busy = busy_with(&found, &records, None)?;
     let worktree_blocked = worktree_blocked(&found);
     let worktree = match (&found.source, &found.head, worktree_blocked) {
@@ -849,6 +853,19 @@ fn resolve_workspace(
 
 /// A Fleet orchestration policy for any of `workspaces` (by name, or by
 /// the `repo` it places).
+/// What the Start box shows on a host without tmux.
+fn no_tmux_blocked(installed: bool) -> Option<Blocked> {
+    (!installed).then(|| Blocked {
+        reason: BlockReason::NoTmux,
+        message: if cfg!(target_os = "macos") {
+            "tmux is not installed on this host. Install it with `brew install tmux`, then look again."
+        } else {
+            "tmux is not installed on this host. Install tmux 3.x with the system package manager (for example `sudo apt install tmux`), then look again."
+        }
+        .to_owned(),
+    })
+}
+
 fn fleet_blocked(config: &Config, workspaces: &[&str]) -> Option<Blocked> {
     let placed = config.orchestration.enabled
         && config
@@ -1102,5 +1119,17 @@ mod tests {
             serde_json::from_str(r#"{"prompt":"p","selected":"/x"}"#).unwrap();
         assert_eq!(minimal.checkout, CheckoutChoice::Here);
         assert!(!minimal.bypass_permissions && !minimal.shared_checkout);
+    }
+
+    #[test]
+    fn a_host_without_tmux_is_blocked_before_start_with_the_fix() {
+        assert_eq!(no_tmux_blocked(true), None);
+        let blocked = no_tmux_blocked(false).unwrap();
+        assert_eq!(blocked.reason, BlockReason::NoTmux);
+        assert!(
+            blocked.message.contains("install tmux")
+                || blocked.message.contains("brew install tmux")
+        );
+        assert_eq!(serde_json::to_value(&blocked).unwrap()["reason"], "no_tmux");
     }
 }

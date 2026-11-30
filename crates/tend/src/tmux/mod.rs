@@ -107,21 +107,51 @@ fn unreachable_tmpdir(own_dir_only: bool, has_tmux_tmpdir: bool) -> Option<&'sta
     (own_dir_only && !has_tmux_tmpdir).then_some("/nonexistent/tend-not-the-users-daemon")
 }
 
+/// The native tmux executable. A found one is kept for the process; a miss
+/// is looked up again (at most every few seconds), so tmux installed while
+/// tendd runs (the Start box's one-press `brew install tmux`) counts without
+/// a restart.
 pub fn tmux_binary() -> &'static Path {
-    static RESOLVED: OnceLock<PathBuf> = OnceLock::new();
-    RESOLVED.get_or_init(|| {
-        let candidates = std::env::var_os("PATH")
-            .map(|paths| {
-                std::env::split_paths(&paths)
-                    .map(|p| p.join("tmux"))
-                    .collect()
-            })
-            .unwrap_or_default();
-        resolve_tmux_binary(candidates)
-    })
+    static FOUND: OnceLock<PathBuf> = OnceLock::new();
+    static LAST_MISS: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    if let Some(found) = FOUND.get() {
+        return found;
+    }
+    let mut last_miss = LAST_MISS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(found) = FOUND.get() {
+        return found;
+    }
+    if last_miss.is_some_and(|at| at.elapsed() < TMUX_MISS_RETRY) {
+        return Path::new(MISSING_TMUX);
+    }
+    let candidates = std::env::var_os("PATH")
+        .map(|paths| {
+            std::env::split_paths(&paths)
+                .map(|p| p.join("tmux"))
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(found) = resolve_tmux_binary(candidates) {
+        FOUND.get_or_init(|| found)
+    } else {
+        *last_miss = Some(Instant::now());
+        Path::new(MISSING_TMUX)
+    }
 }
 
-fn resolve_tmux_binary(candidates: Vec<PathBuf>) -> PathBuf {
+/// Where tend points tmux calls when there is none: fails closed.
+const MISSING_TMUX: &str = "/nonexistent/tend-native-tmux";
+const TMUX_MISS_RETRY: Duration = Duration::from_secs(3);
+
+/// Whether a native tmux is installed (what [`tmux_binary`] would run).
+#[must_use]
+pub fn tmux_installed() -> bool {
+    tmux_binary() != Path::new(MISSING_TMUX)
+}
+
+fn resolve_tmux_binary(candidates: Vec<PathBuf>) -> Option<PathBuf> {
     candidates
         .into_iter()
         .chain(
@@ -144,8 +174,7 @@ fn resolve_tmux_binary(candidates: Vec<PathBuf>) -> PathBuf {
                     .is_ok_and(|o| o.status.success() && o.stdout.starts_with(b"tmux ")))
             .then_some(native)
         })
-        // Fail closed instead of executing an rmux compatibility shim.
-        .unwrap_or_else(|| PathBuf::from("/nonexistent/tend-native-tmux"))
+    // None fails closed instead of executing an rmux compatibility shim.
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1517,7 +1546,7 @@ mod tests {
             .starts_with(b"tmux "));
         assert_eq!(
             resolve_tmux_binary(vec![shim, native.clone()]),
-            native.canonicalize().unwrap()
+            Some(native.canonicalize().unwrap())
         );
     }
 
