@@ -99,7 +99,7 @@ final class ParityShotsUITests: XCTestCase {
                 tab.tap()
                 pause(1.5)
                 shot(app, "home-\(lane)")
-                if lane != "yourTurn" { scrollShots(app, "home-\(lane)") }
+                if lane != "yourTurn" { scrollShots(app, "home-\(lane)", list: laneList(app, lane)) }
             }
             app.buttons["lane-yourTurn"].tap()
             pause(1)
@@ -107,14 +107,15 @@ final class ParityShotsUITests: XCTestCase {
             missing.append("home lanes: no lane strip on this layout")
         }
 
-        // A question and a result, as Your turn draws them.
-        card(app, button: "answerButton", name: "question")
-        card(app, button: "acceptButton", name: "review-card")
-        scrollShots(app, "home-yourTurn")
+        // A question and a result, as Your turn draws them. Every scroll
+        // from here on moves the Your turn list itself: the iPad's board
+        // has a list per column, and a swipe on the whole app lands on the
+        // middle one.
+        let yourTurnList = laneList(app, "yourTurn")
+        card(app, list: yourTurnList, button: "answerButton", name: "question")
+        card(app, list: yourTurnList, button: "acceptButton", name: "review-card")
+        scrollShots(app, "home-yourTurn", list: yourTurnList)
 
-        // Your turn is the board's first column on the iPad; swipe that
-        // column, not the middle of the screen.
-        let yourTurnList: XCUIElement = isPad ? app.scrollViews.firstMatch : app
         if app.scrolledText("Overdue/Deferred (1)", timeout: 30, swiping: yourTurnList).exists {
             let deferred = app.buttons["deferredGroup"].firstMatch
             if deferred.isHittable {
@@ -128,13 +129,13 @@ final class ParityShotsUITests: XCTestCase {
         } else {
             XCTFail("The Overdue/Deferred group should be visible on Home")
         }
-        for _ in 0..<5 { yourTurnList.swipeDown(velocity: .fast) }
+        backToTop(app, yourTurnList)
 
         // An agent asking a choice is a unit here: its card opens the
         // agent, where the question is.
-        let choice = app.scrolledText("rotate the JWT signing keys across environments", timeout: 20)
+        let choice = app.scrolledText("rotate the JWT signing keys across environments", timeout: 20, swiping: yourTurnList)
         if choice.exists {
-            if !choice.isHittable { app.swipeUp(velocity: .slow); pause(0.5) }
+            if !choice.isHittable { yourTurnList.swipeUp(velocity: .slow); pause(0.5) }
             choice.tap()
             pause(3)
             shot(app, "choice-detail")
@@ -143,7 +144,7 @@ final class ParityShotsUITests: XCTestCase {
         } else {
             missing.append("choice-detail: the JWT agent is not in Your turn")
         }
-        for _ in 0..<6 { app.swipeDown(velocity: .fast) }
+        backToTop(app, laneList(app, "yourTurn"))
 
         // Start Work, opened and cancelled.
         let start = app.buttons["startWork"].firstMatch
@@ -278,16 +279,16 @@ final class ParityShotsUITests: XCTestCase {
 
     /// A decision card by its action button, scrolled into view: the
     /// screen around it, and the card alone.
-    private func card(_ app: XCUIApplication, button: String, name: String) {
+    private func card(_ app: XCUIApplication, list: XCUIElement, button: String, name: String) {
         let action = app.buttons[button].firstMatch
         // A lane is a lazy stack: a card below the fold may not exist
         // until it is scrolled to.
         var tries = 0
         _ = action.waitForExistence(timeout: 3)
-        while !(action.exists && action.isHittable), tries < 10 { app.swipeUp(velocity: .slow); tries += 1 }
+        while !(action.exists && action.isHittable), tries < 10 { list.swipeUp(velocity: .slow); tries += 1 }
         guard action.exists else {
             missing.append("\(name): no card with \(button) in Your turn")
-            for _ in 0..<tries { app.swipeDown(velocity: .slow) }
+            backToTop(app, list)
             return
         }
         pause(1)
@@ -297,7 +298,26 @@ final class ParityShotsUITests: XCTestCase {
             attach(card.screenshot(), "\(name)-card")
         }
         // Back to the top for what follows.
-        for _ in 0..<tries { app.swipeDown(velocity: .slow) }
+        backToTop(app, list)
+    }
+
+    /// A lane's list on Home, by its identifier; the app when this build
+    /// does not name it.
+    private func laneList(_ app: XCUIApplication, _ lane: String) -> XCUIElement {
+        let list = app.scrollViews["laneList-\(lane)"].firstMatch
+        return list.waitForExistence(timeout: 3) ? list : app
+    }
+
+    /// Back to the top of `list`; a scroll view stops at its top instead
+    /// of pulling to refresh. The app as a whole has no top to read, so it
+    /// gets the old short swipes.
+    private func backToTop(_ app: XCUIApplication, _ list: XCUIElement) {
+        if list.elementType == .scrollView {
+            list.scrollToTop()
+        } else {
+            for _ in 0..<3 { app.swipeDown(velocity: .slow) }
+        }
+        pause(0.5)
     }
 
     /// The iPad's sidebar, brought out until `item` can be tapped (in
@@ -325,11 +345,11 @@ final class ParityShotsUITests: XCTestCase {
     }
 
     /// The rest of a long screen, a page at a time (at most three).
-    private func scrollShots(_ app: XCUIApplication, _ name: String) {
+    private func scrollShots(_ app: XCUIApplication, _ name: String, list: XCUIElement? = nil) {
         var last = app.debugDescription
         var page = 0
         for index in 2...4 {
-            app.swipeUp(velocity: .slow)
+            (list ?? app).swipeUp(velocity: .slow)
             pause(1)
             let now = app.debugDescription
             if now == last { break }
@@ -337,7 +357,11 @@ final class ParityShotsUITests: XCTestCase {
             shot(app, "\(name)-\(index)")
             page += 1
         }
-        for _ in 0..<page { app.swipeDown(velocity: .slow) }
+        if let list, list.elementType == .scrollView {
+            list.scrollToTop()
+        } else {
+            for _ in 0..<page { app.swipeDown(velocity: .slow) }
+        }
         pause(0.5)
     }
 

@@ -94,6 +94,7 @@ struct HomeView: View {
                             LaneContent(lane: lane)
                                 .padding(16)
                         }
+                        .accessibilityIdentifier("laneList-\(lane.rawValue)")
                         .onChange(of: model.focusedDecision) { _, id in
                             if let id { withAnimation { proxy.scrollTo(id, anchor: .top) } }
                         }
@@ -253,6 +254,7 @@ struct LaneColumn: View {
                         .padding(.horizontal, 10)
                         .padding(.bottom, 12)
                 }
+                .accessibilityIdentifier("laneList-\(lane.rawValue)")
                 .onChange(of: model.focusedDecision) { _, id in
                     if let id, lane == .yourTurn { withAnimation { proxy.scrollTo(id, anchor: .top) } }
                 }
