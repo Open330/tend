@@ -527,6 +527,10 @@ pub fn router(state: AppState) -> Router {
             "/api/decisions/provider-permissions/{id}",
             post(super::decisions::provider_permission_handler),
         )
+        .route(
+            "/api/decisions/submissions",
+            post(super::decisions::check_handler),
+        )
         .route("/api/decisions/keep", post(super::decisions::keep_handler))
         .route("/api/decisions/seen", post(super::decisions::seen_handler))
         .route("/api/decisions/later", post(super::home::later_handler))

@@ -492,6 +492,25 @@ offers to send again. The same key and sender with another decision is a
 notification's Answer button decides only a question nobody added to
 since it was asked; otherwise it opens the app. A paired device sees
 `decision_submission` in `GET /api/device`'s `features`.
+
+A keyed decision also survives a relaunch, `decision_submission_check_v1`.
+Before sending, Home (in `localStorage`) and the iOS app (in a file in
+Application Support) keep `{key, decision id, generation, draft}`, scoped to
+the signed-in identity (an account, a token by a hash, or a paired device)
+and the dashboard; a receipt removes it. Reopened with one still kept, the
+client asks `POST /api/decisions/submissions` with
+`{"kind": "request"|"review", "id", "host"?, "submission", "generation"?}`,
+which reads the item's own record and writes nothing: `recorded` (shown as
+"Recorded earlier"), `recorded_earlier` / `answered_elsewhere` as above,
+`pending` (nothing recorded at that generation: "Still pending — send
+again", the draft back in its card), `changed` (the item changed: the draft
+comes back, and sending it is a new decision under a new key), `gone`, or
+`unknown` (a Fleet host's lists did not say). It answers even after the item
+left Your turn; a review item on a Fleet host is found in its queue, then
+its history. Nothing is ever sent again on its own: only the person's Send
+again sends the same submission. Sign-out, lost access or another identity
+on that browser or device clears what was kept. A paired device sees
+`decision_submission_check` in `features`.
 The review disposition records
 `web:<email>` (or `web:token`) as its actor, and every web decision is
 written as one JSON line, with the signed-in account's issuer and subject,

@@ -106,7 +106,8 @@ enum DashboardError: Error, Equatable, LocalizedError {
 /// crates/tend/src/dashboard/decision_submit.rs).
 struct DecisionReceipt: Decodable, Equatable, Sendable {
     /// `recorded`, `recorded_earlier`, `answered_elsewhere`, `changed`
-    /// or `pending`.
+    /// or `pending`; a check (`decision_submission_check_v1`) also says
+    /// `gone` or `unknown`.
     let state: String
     /// The key this receipt is for.
     let submission: String?
@@ -658,6 +659,19 @@ struct DashboardClient: Sendable {
             throw DashboardError.server(503, DecisionReceipt.stillPending)
         }
         return receipt
+    }
+
+    /// `POST /api/decisions/submissions`: what became of a decision kept
+    /// across a relaunch, read by its key without sending it again
+    /// (`decision_submission_check_v1`).
+    func checkSubmission(_ kept: KeptDecision) async throws -> DecisionReceipt? {
+        var body: [String: Any] = ["kind": kept.kind.rawValue, "id": kept.item, "submission": kept.submission]
+        if let host = kept.host { body["host"] = host }
+        if let generation = kept.generation { body["generation"] = generation }
+        let (status, data) = try await send("POST", "/api/decisions/submissions", body: body, authorized: true)
+        try check(status, data)
+        struct Answer: Decodable { let receipt: DecisionReceipt? }
+        return (try? JSONDecoder().decode(Answer.self, from: data))?.receipt
     }
 
     /// `POST /api/decisions/keep`: keep a question nobody can answer in

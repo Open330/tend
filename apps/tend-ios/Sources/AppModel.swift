@@ -338,6 +338,16 @@ final class AppModel {
     /// Per card: the decision sent and its submission key, kept while it
     /// is not confirmed so every retry of it is the same submission.
     private var submissions: [String: (sent: String, key: String)] = [:]
+    /// Keyed decisions kept across a relaunch until their receipt is read
+    /// (KeptDecisions.swift), for the pairing in `keptScope`.
+    @ObservationIgnored private var kept: [KeptDecision] = []
+    @ObservationIgnored private var keptScope: String?
+    /// The session whose kept decisions were already checked.
+    @ObservationIgnored private var keptChecked: UUID?
+    /// What the check on reopen said, atop Your turn.
+    private(set) var keptNotices: [KeptNotice] = []
+    /// Drafts given back to their cards by that check, by card.
+    private(set) var restoredDrafts: [String: KeptDecision] = [:]
     /// Waits between automatic retries of a decision whose answer was lost.
     static var decisionRetryDelays: [UInt64] = [400_000_000, 1_500_000_000]
     /// What each reported result changed, one entry per host and review,
@@ -450,6 +460,11 @@ final class AppModel {
             guard session == mine, capability == generation else { return }
             pushSupport = info.push
             submitsDecisions = info.features.contains("decision_submission")
+            let checksKept = info.features.contains("decision_submission_check")
+            // Once per session, and only with something kept: no extra
+            // round trip otherwise.
+            await checkKept(supported: checksKept, session: mine)
+            guard session == mine, capability == generation else { return }
             // A read that started before a write says nothing about now. An
             // older tend does not say at all: then the last write's answer
             // stands for a few minutes (one launch's burst), and a later
@@ -835,6 +850,13 @@ final class AppModel {
         features = []
         submitsDecisions = false
         submissions = [:]
+        // What this device kept goes with the pairing.
+        KeptDecisionStore.clear()
+        kept = []
+        keptScope = nil
+        keptChecked = nil
+        keptNotices = []
+        restoredDrafts = [:]
         scope = .decide
         loaded = false
         historyLoaded = false
@@ -1270,12 +1292,20 @@ final class AppModel {
     /// Send one decision. With a submission key, an unconfirmed failure is
     /// retried a few times under the same key; the host reads what is
     /// recorded before writing, so the asker never gets it twice.
-    private func act(_ decision: PendingDecision, done: String, sent: String?, _ call: @escaping (DashboardClient, String?) async throws -> Void) async -> Bool {
-        guard let client else { return false }
+    private func act(_ decision: PendingDecision, done: String, sent: String?, keeping: ((String) -> KeptDecision)? = nil, _ call: @escaping (DashboardClient, String?) async throws -> Void) async -> Bool {
+        // One decision in flight per card, a recovered Send again included.
+        guard let client, !busy.contains(decision.id) else { return false }
         let mine = session
         busy.insert(decision.id)
         defer { busy.remove(decision.id) }
+        // A decision made on the card supersedes what a relaunch recovered.
+        keptNotices.removeAll { $0.id == decision.id }
         let key = sent.flatMap { submissionKey(decision, $0) }
+        // Saved before it is sent: a relaunch reads it back by its key.
+        if let key, let keeping { keep(decision.id, keeping(key)) }
+        defer {
+            if session == mine, let key, submissions[decision.id]?.key != key { keep(decision.id, nil, submission: key) }
+        }
         do {
             var attempt = 0
             while true {
@@ -1337,7 +1367,10 @@ final class AppModel {
         let host = decision.hostIsLocal ? nil : decision.host
         let generation = submitsDecisions ? entry.generation : nil
         let sent = "answer\u{0}\(declined)\u{0}\(generation.map(String.init) ?? "")\u{0}\(text)"
-        return await act(decision, done: declined ? String(localized: "Declined.") : String(localized: "Answered."), sent: sent) {
+        let keeping = { (key: String) in
+            KeptDecision(card: decision.id, kind: .request, item: entry.requestID, host: host, submission: key, generation: generation, sent: sent, title: decision.title, answer: text, declined: declined, at: Date())
+        }
+        return await act(decision, done: declined ? String(localized: "Declined.") : String(localized: "Answered."), sent: sent, keeping: keeping) {
             _ = try await $0.answer(requestID: entry.requestID, answer: text, declined: declined, host: host, submission: $1, generation: generation)
         }
     }
@@ -1502,7 +1535,10 @@ final class AppModel {
         let generation = submitsDecisions ? item.generation : nil
         let sent = "review\u{0}\(disposition.rawValue)\u{0}\(option ?? "")\u{0}\(generation.map(String.init) ?? "")\u{0}\(note ?? "")"
         var decided: TendReviewItem?
-        let ok = await act(decision, done: done, sent: sent) {
+        let keeping = { (key: String) in
+            KeptDecision(card: decision.id, kind: .review, item: item.id, host: host, submission: key, generation: generation, sent: sent, title: decision.title, disposition: disposition.rawValue, note: note, option: option, at: Date())
+        }
+        let ok = await act(decision, done: done, sent: sent, keeping: keeping) {
             decided = try await $0.reviewDecided(id: item.id, disposition: disposition, note: note, option: option, host: host, submission: $1, generation: generation).item
         }
         // Accepting this host's task result closed the task: offer Create
@@ -1512,6 +1548,147 @@ final class AppModel {
             finishedTask = FinishedTask(workspace: workspace, work: work, title: decided.summary)
         }
         return ok
+    }
+}
+
+// MARK: - Kept across a relaunch (C3-C)
+
+extension AppModel {
+    /// This pairing's kept decisions, read once.
+    private func loadKept() -> String? {
+        guard let pairing else { return nil }
+        let scope = KeptDecisionStore.scope(pairing)
+        if keptScope != scope {
+            keptScope = scope
+            kept = KeptDecisionStore.load(scope: scope)
+        }
+        return scope
+    }
+
+    /// Keep (or, with nil, forget) a card's decision across a relaunch.
+    /// Forgetting names the submission: a newer decision kept for the card
+    /// is never forgotten for an older one.
+    fileprivate func keep(_ card: String, _ entry: KeptDecision?, submission: String? = nil) {
+        guard let scope = loadKept() else { return }
+        let before = kept
+        if let entry {
+            kept.removeAll { $0.card == card }
+            kept.append(entry)
+        } else {
+            kept.removeAll { $0.card == card && (submission == nil || $0.submission == submission) }
+        }
+        if kept != before { KeptDecisionStore.save(scope: scope, entries: kept) }
+    }
+
+    /// Once per session, after the device read: ask what became of each
+    /// kept decision. Asking never sends one again. A dashboard too old to
+    /// answer leaves each one "Couldn't confirm", with Send again.
+    fileprivate func checkKept(supported: Bool, session mine: UUID) async {
+        guard let client, session == mine, keptChecked != mine, loadKept() != nil else { return }
+        keptChecked = mine
+        for entry in kept {
+            var receipt: DecisionReceipt?
+            if supported {
+                do {
+                    receipt = try await client.checkSubmission(entry)
+                } catch DashboardError.signedOut {
+                    _ = handle(DashboardError.signedOut, session: mine)
+                    return
+                } catch {
+                    receipt = nil
+                }
+            }
+            guard session == mine, !busy.contains(entry.card),
+                  kept.contains(where: { $0.card == entry.card && $0.submission == entry.submission }) else { continue }
+            settleKept(entry, receipt)
+        }
+    }
+
+    private func settleKept(_ entry: KeptDecision, _ receipt: DecisionReceipt?) {
+        let plan = KeptPlan(receipt)
+        if !plan.keep { keep(entry.card, nil, submission: entry.submission) }
+        if plan.draft, entry.draft != nil || entry.option != nil { restoredDrafts[entry.card] = entry }
+        // The card's own button sends this same submission again; after a
+        // change it is a new decision under a new key. A newer key on the
+        // card is left alone.
+        let held = submissions[entry.card]
+        if plan.resend, held == nil || held?.key == entry.submission {
+            submissions[entry.card] = (entry.sent, entry.submission)
+        } else if !plan.resend {
+            dropSubmission(entry.card, entry.submission)
+        }
+        let notice = KeptNotice(kept: entry, text: plan.text(receipt), ok: plan.notice == .recorded, resend: plan.resend)
+        keptNotices.removeAll { $0.id == entry.card }
+        keptNotices.append(notice)
+    }
+
+    /// The card takes back its draft once.
+    func takeRestoredDraft(_ card: String) -> KeptDecision? {
+        restoredDrafts.removeValue(forKey: card)
+    }
+
+    private func dropSubmission(_ card: String, _ submission: String) {
+        if submissions[card]?.key == submission { submissions[card] = nil }
+    }
+
+    /// Whether `notice` is still the one shown for its card: a decision
+    /// made on the card meanwhile retires it.
+    private func current(_ notice: KeptNotice) -> Bool {
+        keptNotices.contains { $0.id == notice.id && $0.kept.submission == notice.kept.submission }
+    }
+
+    /// Send again, pressed on a kept decision: the same submission, as it
+    /// was kept. It shares the card's busy state; whatever it finds touches
+    /// only this submission's own record.
+    func sendKept(_ notice: KeptNotice) async {
+        let entry = notice.kept
+        guard let client, current(notice), !busy.contains(entry.card) else { return }
+        let mine = session
+        busy.insert(entry.card)
+        defer { busy.remove(entry.card) }
+        do {
+            switch entry.kind {
+            case .request:
+                try await client.answer(requestID: entry.item, answer: entry.answer ?? "", declined: entry.declined ?? false, host: entry.host, submission: entry.submission, generation: entry.generation)
+            case .review:
+                guard let disposition = entry.disposition.flatMap(TendReviewDisposition.init(rawValue:)) else { return }
+                try await client.review(id: entry.item, disposition: disposition, note: entry.note, option: entry.option, host: entry.host, submission: entry.submission, generation: entry.generation)
+            }
+            guard session == mine else { return }
+            keep(entry.card, nil, submission: entry.submission)
+            dropSubmission(entry.card, entry.submission)
+            if restoredDrafts[entry.card]?.submission == entry.submission { restoredDrafts[entry.card] = nil }
+            if current(notice), let index = keptNotices.firstIndex(where: { $0.id == notice.id }) {
+                keptNotices[index].text = String(localized: "Recorded.")
+                keptNotices[index].ok = true
+                keptNotices[index].resend = false
+                failures[entry.card] = nil
+            }
+            await refresh()
+            await refreshHistory()
+        } catch DashboardError.decided(let receipt) {
+            guard session == mine else { return }
+            if current(notice) {
+                settleKept(entry, receipt)
+            } else if !KeptPlan(receipt).keep {
+                keep(entry.card, nil, submission: entry.submission)
+            }
+        } catch {
+            guard session == mine else { return }
+            let text = Self.unconfirmed(error) ? DecisionReceipt.stillPending : handle(error, session: mine)
+            if current(notice), let index = keptNotices.firstIndex(where: { $0.id == notice.id }) { keptNotices[index].text = text }
+        }
+    }
+
+    /// Dismiss a notice; on one not yet settled, the kept decision is
+    /// discarded unsent.
+    func dismissKept(_ notice: KeptNotice) {
+        guard !busy.contains(notice.id) else { return }
+        keptNotices.removeAll { $0.id == notice.id }
+        guard notice.resend else { return }
+        keep(notice.kept.card, nil, submission: notice.kept.submission)
+        dropSubmission(notice.kept.card, notice.kept.submission)
+        if restoredDrafts[notice.kept.card]?.submission == notice.kept.submission { restoredDrafts[notice.kept.card] = nil }
     }
 }
 
@@ -1795,6 +1972,18 @@ extension AppModel {
         // (`decision_submission_v1`).
         let keyed = info.features.contains("decision_submission")
         let submission = keyed ? UUID().uuidString.lowercased() : nil
+        // Kept across a relaunch like a decision made at Home (C3-C):
+        // saved before it is sent, forgotten once settled either way.
+        func remember(_ kind: KeptDecision.Kind, _ item: String, _ generation: UInt64?, _ sent: String, _ answer: String?, _ disposition: TendReviewDisposition?, _ note: String?) {
+            guard let submission else { return }
+            keep(decision.id, KeptDecision(card: decision.id, kind: kind, item: item, host: host, submission: submission, generation: generation, sent: sent, title: decision.title, answer: answer, declined: answer == nil ? nil : false, disposition: disposition?.rawValue, note: note, at: Date()))
+        }
+        let outcome = await notificationDecide(action: action, text: text, decision: decision, host: host, client: client, submission: submission, keyed: keyed, remember: remember)
+        if case .unknown = outcome {} else if session == mine, let submission { keep(decision.id, nil, submission: submission) }
+        return outcome
+    }
+
+    private func notificationDecide(action: String, text: String?, decision: PendingDecision, host: String?, client: DashboardClient, submission: String?, keyed: Bool, remember: (KeptDecision.Kind, String, UInt64?, String, String?, TendReviewDisposition?, String?) -> Void) async -> PushActOutcome {
         func twice(_ send: () async throws -> Void) async throws {
             do {
                 try await send()
@@ -1806,12 +1995,14 @@ extension AppModel {
             switch (action, decision.kind) {
             case (PushCategory.accept, .result(let item)):
                 let generation = keyed ? item.generation : nil
+                remember(.review, item.id, generation, "review\u{0}accepted\u{0}\u{0}\(generation.map(String.init) ?? "")\u{0}", nil, .accepted, nil)
                 try await twice { _ = try await client.review(id: item.id, disposition: .accepted, note: nil, option: nil, host: host, via: "notification", submission: submission, generation: generation) }
                 return .done(String(localized: "Accepted."))
             case (PushCategory.sendBack, .result(let item)):
                 // The note is optional: an empty one returns it without.
                 let note = text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? text : nil
                 let generation = keyed ? item.generation : nil
+                remember(.review, item.id, generation, "review\u{0}returned\u{0}\u{0}\(generation.map(String.init) ?? "")\u{0}\(note ?? "")", nil, .returned, note)
                 try await twice { _ = try await client.review(id: item.id, disposition: .returned, note: note, option: nil, host: host, via: "notification", submission: submission, generation: generation) }
                 return .done(String(localized: "Returned."))
             case (PushCategory.answer, .question(let entry)):
@@ -1820,6 +2011,7 @@ extension AppModel {
                 // asked. One the host cannot say is decided at Home.
                 if keyed, entry.generation != 0 { return .refused(.changed) }
                 let generation: UInt64? = keyed ? 0 : nil
+                remember(.request, entry.requestID, generation, "answer\u{0}false\u{0}\(generation.map(String.init) ?? "")\u{0}\(text)", text, nil, nil)
                 try await twice { _ = try await client.answer(requestID: entry.requestID, answer: text, declined: false, host: host, via: "notification", submission: submission, generation: generation) }
                 return .done(String(localized: "Answered."))
             default:

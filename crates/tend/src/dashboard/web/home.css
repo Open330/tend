@@ -272,6 +272,15 @@ a.chip-e { color: var(--accent); background: color-mix(in srgb, var(--accent) 12
 .result { margin: 0; font-size: var(--size-meta); display: flex; gap: 5px; align-items: center; }
 .result.error { color: var(--red); }
 .result.ok { color: var(--green); }
+/* Decisions kept across a reload, as the check on reopen read them (C3-C). */
+.kept-notices { display: grid; gap: 6px; }
+.kept-notice { display: flex; gap: 8px; align-items: flex-start; padding: 8px 10px; border-radius: var(--inset-radius); background: var(--inset); border: 1px solid var(--inset-border); font-size: var(--size-meta); }
+.kept-notice.ok > .icon { color: var(--green); }
+.kept-notice.pending > .icon { color: var(--orange); }
+.kept-notice.settled > .icon { color: var(--text-secondary); }
+.kept-words { flex: 1; min-width: 0; display: grid; gap: 2px; }
+.kept-title { color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kept-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 .decided .outcome { display: flex; gap: 5px; align-items: center; font-size: var(--size-detail); color: var(--text-secondary); }
 .decided .outcome .icon { color: var(--green); }
 .decided .finish { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }

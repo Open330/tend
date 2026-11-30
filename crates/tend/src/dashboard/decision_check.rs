@@ -1,0 +1,293 @@
+//! `decision_submission_check_v1`: what became of a decision a client
+//! saved before sending it, read without writing anything.
+//!
+//! A phone or a browser keeps `{key, decision id, generation, draft}` for a
+//! keyed decision (`decision_submission_v1`, [`super::decision_submit`])
+//! until it reads a receipt. When it is reopened with one still kept, it
+//! asks `POST /api/decisions/submissions` with
+//! `{kind: "request"|"review", id, host?, submission, generation?}`; the
+//! answer is `{receipt}` read from the item's own record, never a resend:
+//!
+//! - `recorded`: this key, from this sender, is the decision recorded.
+//! - `recorded_earlier` / `answered_elsewhere`: another decision is
+//!   recorded (this sender's under another key, or anyone else's), as the
+//!   submit receipts say it.
+//! - `pending`: nothing is recorded yet and the item is still the
+//!   `generation` the client read: the person may send it again.
+//! - `changed`: nothing is recorded yet, but the item changed since
+//!   (`generation` is the current one): read it before sending.
+//! - `gone`: the item is no longer there, or closed without an answer.
+//! - `unknown`: a Fleet host's lists did not say (cut, or an older relay).
+//!
+//! The item may have left Your turn long before: a question is read from
+//! its store (on a Fleet host, `CollaborationGet`), a review item from its
+//! store, or on a Fleet host from its queue and then its history.
+use axum::{
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Json, Response},
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use super::{console, console_route, fleet_hosts, local_alias, FLEET_READ_TIMEOUT};
+use crate::dashboard::decision_submit;
+use crate::dashboard::server::AppState;
+use crate::decision::Submission;
+
+/// How far back a Fleet host's history is read for a review item.
+const HISTORY_LIMIT: usize = 500;
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::dashboard) enum CheckKind {
+    Request,
+    Review,
+}
+
+#[derive(Debug, Deserialize)]
+pub(in crate::dashboard) struct SubmissionCheck {
+    kind: CheckKind,
+    id: String,
+    #[serde(default)]
+    host: Option<String>,
+    submission: String,
+    #[serde(default)]
+    generation: Option<u64>,
+}
+
+type Checked = (StatusCode, Value);
+
+fn ok(receipt: Value) -> Checked {
+    (StatusCode::OK, json!({ "receipt": receipt }))
+}
+
+fn refused(status: StatusCode, message: impl Into<String>) -> Checked {
+    (status, json!({ "error": message.into() }))
+}
+
+fn gone() -> Checked {
+    ok(json!({ "state": "gone" }))
+}
+
+/// Undecided: pending at the generation the client read, else changed.
+fn undecided(seen: Option<u64>, now: u64) -> Checked {
+    if seen.is_some_and(|seen| seen != now) {
+        ok(decision_submit::changed(now))
+    } else {
+        ok(json!({ "state": "pending", "generation": now }))
+    }
+}
+
+fn is_mine(recorded: Option<&Submission>, mine: &Submission) -> bool {
+    recorded.is_some_and(|recorded| recorded.key == mine.key && recorded.actor == mine.actor)
+}
+
+/// A settled refusal's receipt, as a check answers it.
+fn settled((_, body): (StatusCode, Value)) -> Checked {
+    match body.get("receipt") {
+        Some(receipt) => ok(receipt.clone()),
+        None => (StatusCode::BAD_GATEWAY, body),
+    }
+}
+
+fn request_state(
+    request: &crate::collaboration::CollaborationRequest,
+    mine: &Submission,
+    seen: Option<u64>,
+) -> Checked {
+    match &request.reply {
+        Some(reply) if is_mine(reply.submission.as_deref(), mine) => {
+            ok(decision_submit::recorded(Some(mine)))
+        }
+        Some(reply) => settled(decision_submit::answered(
+            reply,
+            Some(mine),
+            format!("request {} is already answered", request.id),
+        )),
+        None if request.status.is_terminal() => gone(),
+        None => undecided(seen, request.generation()),
+    }
+}
+
+fn review_state(item: &crate::review::ReviewItem, mine: &Submission, seen: Option<u64>) -> Checked {
+    match &item.disposition {
+        Some(recorded) if is_mine(recorded.submission.as_ref(), mine) => {
+            ok(decision_submit::recorded(Some(mine)))
+        }
+        Some(recorded) => settled(decision_submit::disposed(
+            recorded,
+            Some(mine),
+            format!("review {} is already decided", item.id),
+        )),
+        None => undecided(seen, item.generation),
+    }
+}
+
+/// `POST /api/decisions/submissions`: read-only, so any paired device and
+/// any operator may ask; the sender is the one keys are recorded under.
+pub(in crate::dashboard) async fn check_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    device: Option<axum::Extension<crate::dashboard::devices::DeviceAuth>>,
+    Json(check): Json<SubmissionCheck>,
+) -> Response {
+    let (by, account) = super::operator_identity(&state, &headers, device.as_deref());
+    let actor = decision_submit::actor(device.as_deref(), &by, &account);
+    let mine = match decision_submit::submission(Some(&check.submission), actor, &by) {
+        Ok(Some(mine)) => mine,
+        Ok(None) => {
+            return decision_submit::refuse(StatusCode::BAD_REQUEST, "submission is required")
+        }
+        Err(response) => return *response,
+    };
+    let (code, body) = check_submission(&state, &check, &mine).await;
+    (code, Json(body)).into_response()
+}
+
+pub(in crate::dashboard) async fn check_submission(
+    state: &AppState,
+    check: &SubmissionCheck,
+    mine: &Submission,
+) -> Checked {
+    let hosts = fleet_hosts(state).await;
+    let remote = check
+        .host
+        .as_deref()
+        .filter(|alias| *alias != local_alias(&hosts) && *alias != "this host");
+    match (check.kind, remote) {
+        (CheckKind::Request, None) => request_local(state, check, mine).await,
+        (CheckKind::Review, None) => review_local(state, check, mine).await,
+        (kind, Some(alias)) => {
+            let Some(fleet) = &state.fleet else {
+                return refused(StatusCode::NOT_FOUND, "Fleet is not enabled here");
+            };
+            if !hosts.iter().any(|host| host.alias == alias && !host.local) {
+                return refused(StatusCode::NOT_FOUND, format!("no Fleet host {alias}"));
+            }
+            match kind {
+                CheckKind::Request => request_remote(fleet, alias, check, mine).await,
+                CheckKind::Review => review_remote(fleet, alias, check, mine).await,
+            }
+        }
+    }
+}
+
+async fn request_local(state: &AppState, check: &SubmissionCheck, mine: &Submission) -> Checked {
+    use crate::collaboration::CollaborationError as E;
+    match state.collaboration.peek_for(&console(), &check.id).await {
+        Ok(request) => request_state(&request, mine, check.generation),
+        Err(E::NotFound(_)) => gone(),
+        Err(e @ E::NotParticipant(_)) => refused(StatusCode::FORBIDDEN, e.to_string()),
+        Err(other) => refused(StatusCode::SERVICE_UNAVAILABLE, other.to_string()),
+    }
+}
+
+async fn review_local(state: &AppState, check: &SubmissionCheck, mine: &Submission) -> Checked {
+    use crate::review::ReviewError;
+    match state.reviews.get(check.id.clone()).await {
+        Ok(item) => review_state(&item, mine, check.generation),
+        Err(ReviewError::NotFound(_)) => gone(),
+        Err(other) => refused(StatusCode::SERVICE_UNAVAILABLE, other.to_string()),
+    }
+}
+
+async fn request_remote(
+    fleet: &crate::fleet::FleetRuntime,
+    alias: &str,
+    check: &SubmissionCheck,
+    mine: &Submission,
+) -> Checked {
+    use crate::fleet::FleetOperation;
+    let read = fleet
+        .execute(
+            alias.to_owned(),
+            FleetOperation::CollaborationGet {
+                pane: console_route(),
+                request_id: check.id.clone(),
+            },
+            FLEET_READ_TIMEOUT,
+        )
+        .await;
+    match read {
+        Ok(result) => match result.collaboration_request {
+            Some(request) if request.id == check.id => {
+                if request.to.console {
+                    request_state(&request, mine, check.generation)
+                } else {
+                    refused(
+                        StatusCode::FORBIDDEN,
+                        "that request is not addressed to you",
+                    )
+                }
+            }
+            Some(_) => refused(
+                StatusCode::BAD_GATEWAY,
+                format!("{alias} answered for another request"),
+            ),
+            None => gone(),
+        },
+        Err(error) if error.contains("not found") => gone(),
+        Err(error) => refused(StatusCode::BAD_GATEWAY, format!("{alias}: {error}")),
+    }
+}
+
+async fn review_remote(
+    fleet: &crate::fleet::FleetRuntime,
+    alias: &str,
+    check: &SubmissionCheck,
+    mine: &Submission,
+) -> Checked {
+    use crate::decision_queue::{DecidedItem, PendingItem};
+    use crate::fleet::FleetOperation;
+    let queue = match fleet
+        .execute(
+            alias.to_owned(),
+            FleetOperation::DecisionQueue {
+                limit: HISTORY_LIMIT,
+            },
+            FLEET_READ_TIMEOUT,
+        )
+        .await
+    {
+        Ok(result) => result.decision_queue,
+        Err(error) => return refused(StatusCode::BAD_GATEWAY, format!("{alias}: {error}")),
+    };
+    let pending = queue.as_ref().and_then(|queue| {
+        queue.items.iter().find_map(|item| match item {
+            PendingItem::Review(item) if item.id == check.id => Some(item),
+            _ => None,
+        })
+    });
+    if let Some(item) = pending {
+        return review_state(item, mine, check.generation);
+    }
+    let history = match fleet
+        .execute(
+            alias.to_owned(),
+            FleetOperation::DecisionHistory {
+                limit: HISTORY_LIMIT,
+                include_closures: false,
+            },
+            FLEET_READ_TIMEOUT,
+        )
+        .await
+    {
+        Ok(result) => result.decision_history,
+        Err(error) => return refused(StatusCode::BAD_GATEWAY, format!("{alias}: {error}")),
+    };
+    let decided = history.as_ref().and_then(|history| {
+        history.items.iter().find_map(|item| match item {
+            DecidedItem::Review(item) if item.id == check.id => Some(item),
+            _ => None,
+        })
+    });
+    match decided {
+        Some(item) => review_state(item, mine, check.generation),
+        None => ok(json!({ "state": "unknown" })),
+    }
+}
+
+#[cfg(test)]
+#[path = "decision_check_tests.rs"]
+mod tests;

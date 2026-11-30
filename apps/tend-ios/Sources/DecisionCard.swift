@@ -153,6 +153,17 @@ struct DecisionCard: View {
             }
         }
         .id(decision.id)
+        // A draft kept across a relaunch comes back into its composer
+        // (C3-C): pending under the same key, or changed for a new read.
+        .onChange(of: model.restoredDrafts[decision.id] != nil, initial: true) { _, restored in
+            guard restored, let kept = model.takeRestoredDraft(decision.id) else { return }
+            text = kept.draft ?? ""
+            chosenOption = kept.option
+            composer = switch kept.kind {
+            case .request: kept.declined == true ? .decline : .answer
+            case .review: kept.option != nil ? .accept : .returnNote
+            }
+        }
         .disabled(busy)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(focused ? "focusedCard" : "card")

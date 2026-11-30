@@ -3950,6 +3950,76 @@
           }
         }
       }
+    },
+    "Recorded earlier" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "앞서 기록됨"
+          }
+        }
+      }
+    },
+    "Still pending — send again" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "아직 안 갔습니다 — 다시 보내기"
+          }
+        }
+      }
+    },
+    "Changed since you wrote this — read it, then send again" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "작성한 뒤 내용이 바뀌었습니다 — 읽어 보고 다시 보내 주세요"
+          }
+        }
+      }
+    },
+    "No longer waiting" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이제 기다리지 않습니다"
+          }
+        }
+      }
+    },
+    "Couldn't confirm — send again if it's still needed" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "확인하지 못했습니다 — 아직 필요하면 다시 보내 주세요"
+          }
+        }
+      }
+    },
+    "Send again" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "다시 보내기"
+          }
+        }
+      }
+    },
+    "Discard" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "버리기"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

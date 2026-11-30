@@ -85,7 +85,10 @@ let replaced = null;
 globalThis.window = { location: { hash: "#token=t0ken&item=req_9", pathname: "/home", search: "" } };
 globalThis.history = { replaceState: (_s, _t, url) => { replaced = url; window.location.hash = url.includes("#") ? url.slice(url.indexOf("#")) : ""; } };
 const stored = new Map();
-globalThis.localStorage = { getItem: (k) => stored.get(k) ?? null, setItem: (k, v) => stored.set(k, v) };
+globalThis.localStorage = {
+  getItem: (k) => stored.get(k) ?? null, setItem: (k, v) => stored.set(k, v), removeItem: (k) => stored.delete(k),
+  key: (i) => [...stored.keys()][i] ?? null, get length() { return stored.size; },
+};
 globalThis.setInterval = () => 0;
 globalThis.CSS = { escape: (s) => s };
 Object.defineProperty(globalThis, "navigator", { value: { languages: ["en-US"] }, configurable: true });
@@ -1310,4 +1313,263 @@ test("provider decisions keep the request and session together, and decide-only 
     queue.hosts[0].queue.items.pop();
     await home.refresh();
   }
+});
+
+// ---- Receipt across relaunch (C3-C) ------------------------------------
+
+const { PENDING_PREFIX, putPending } = await import("../src/dashboard/web/pending-decisions.mjs");
+let keptIdentity = null;
+/// What is kept, each submission under its own key.
+const keptRaw = () => [...stored.keys()].filter((k) => k.startsWith(PENDING_PREFIX)).map((k) => JSON.parse(stored.get(k)));
+const keptEntries = () => keptRaw().map((r) => r.entry);
+const noneKept = () => keptEntries().length === 0;
+const clearKept = () => { for (const k of [...stored.keys()]) if (k.startsWith(PENDING_PREFIX)) stored.delete(k); };
+const yourTurnNow = () => lanes().children.find((n) => n.className.includes("needsYou"));
+
+test("killed mid-submit: the kept decision is checked by its key on reopen, never resent on its own (C3-C)", async () => {
+  serverBoard = questionBoard(0);
+  status.home = 200;
+  await home.refresh();
+  posts.length = 0;
+  postPlan.length = 0;
+  postPlan.push("drop", "drop", "drop");
+  await answerReq7("eu-west");
+  await longSettle();
+  const key = bodies()[0].submission;
+  const kept = { entries: keptEntries() };
+  keptIdentity = keptRaw()[0].identity;
+  assert.equal(kept.entries.length, 1, "saved before it was sent, kept while unconfirmed");
+  const [entry] = kept.entries;
+  assert.equal(entry.submission, key);
+  assert.equal(entry.id, "req_7");
+  assert.equal(entry.generation, 0);
+  assert.equal(entry.draft.text, "eu-west");
+  assert.ok(![...stored.keys()].filter((k) => k.startsWith(PENDING_PREFIX)).some((k) => k.includes("t0ken") || stored.get(k).includes("t0ken")), "the token is not copied into the record");
+
+  // The tab is killed and the page opens again.
+  posts.length = 0;
+  postPlan.push({ status: 200, body: { receipt: { state: "pending", generation: 0 } } });
+  await import("../src/dashboard/web/home.mjs?reopen=pending");
+  await settle();
+  assert.deepEqual(posts.map((p) => p.path), ["/api/decisions/submissions"], "checked, not resent");
+  assert.deepEqual(bodies()[0], { kind: "request", id: "req_7", submission: key, generation: 0 });
+  assert.match(yourTurnNow().text, /Still pending — send again/);
+  const card = () => find(lanes(), (n) => n.dataset?.id === "req_7");
+  assert.equal(find(card(), (n) => n.tag === "textarea").value, "eu-west", "the draft is back");
+
+  // Only the person's press sends it, as the same submission.
+  postPlan.push({ status: 200, body: { request_id: "req_7", status: "completed", receipt: { state: "recorded", submission: ECHO } } });
+  find(yourTurnNow(), (n) => n.tag === "button" && n.text.includes("Send again")).click();
+  await settle();
+  assert.equal(posts.at(-1).path, "/api/decisions/requests/req_7");
+  assert.equal(bodies().at(-1).submission, key, "the same submission");
+  assert.match(yourTurnNow().text, /Recorded/);
+  assert.ok(noneKept(), "settled: nothing kept");
+  postPlan.length = 0;
+});
+
+function keepRecord(entries) {
+  clearKept();
+  for (const entry of entries) putPending(localStorage, keptIdentity, entry);
+}
+
+function keptAnswer(key, generation, text, at = Date.now()) {
+  return {
+    card: JSON.stringify(["mba", "decision", "question", "req_7"]),
+    path: "/api/decisions/requests/req_7",
+    sent: { answer: text, generation, submission: key },
+    submission: key, kind: "request", id: "req_7", host: null, generation,
+    title: "Which region?", draft: { key: `${JSON.stringify(["mba", "decision", "question", "req_7"])}#answer`, mode: "answer", option: null, text }, at,
+  };
+}
+
+test("reopened after the answer landed: Recorded earlier, even off Your turn; a changed item returns the draft (C3-C)", async () => {
+  assert.ok(keptIdentity);
+  const recordedKey = "7a1c2b3a-0000-4000-8000-0000000000a1";
+  keepRecord([keptAnswer(recordedKey, 0, "eu-west")]);
+  // The question already left Your turn.
+  serverBoard = { ...questionBoard(0), lanes: { ...questionBoard(0).lanes, needs_you: { count: 0, groups: [] } } };
+  posts.length = 0;
+  postPlan.push({ status: 200, body: { receipt: { state: "recorded", submission: recordedKey } } });
+  await import("../src/dashboard/web/home.mjs?reopen=recorded");
+  await settle();
+  assert.deepEqual(posts.map((p) => p.path), ["/api/decisions/submissions"]);
+  assert.match(yourTurnNow().text, /Recorded earlier Which region\?/);
+  assert.equal(find(yourTurnNow(), (n) => n.tag === "button" && n.text.includes("Send again")), null);
+  assert.ok(noneKept());
+
+  // Generation conflict: the draft comes back to be read and sent anew,
+  // with no Send again of the old submission.
+  const changedKey = "7a1c2b3a-0000-4000-8000-0000000000a2";
+  keepRecord([keptAnswer(changedKey, 0, "us-east")]);
+  serverBoard = questionBoard(1);
+  posts.length = 0;
+  postPlan.push({ status: 200, body: { receipt: { state: "changed", generation: 1 } } });
+  await import("../src/dashboard/web/home.mjs?reopen=changed");
+  await settle();
+  assert.deepEqual(posts.map((p) => p.path), ["/api/decisions/submissions"]);
+  assert.match(yourTurnNow().text, /Changed since you wrote this/);
+  assert.equal(find(yourTurnNow(), (n) => n.tag === "button" && n.text.includes("Send again")), null);
+  const card = () => find(lanes(), (n) => n.dataset?.id === "req_7");
+  assert.equal(find(card(), (n) => n.tag === "textarea").value, "us-east");
+  assert.ok(noneKept());
+  postPlan.push({ status: 200, body: { request_id: "req_7", status: "completed", receipt: { state: "recorded", submission: ECHO } } });
+  find(card(), (n) => n.tag === "button" && n.text.trim() === "Send").click();
+  await settle();
+  assert.equal(bodies().at(-1).generation, 1, "sent at the generation now read");
+  assert.notEqual(bodies().at(-1).submission, changedKey, "a new submission");
+  postPlan.length = 0;
+});
+
+test("another identity never sees what was kept; lost access clears it (C3-C)", async () => {
+  // Kept by someone else on this browser: dropped unread, nothing checked.
+  clearKept();
+  putPending(localStorage, "https://elsewhere\naccount:other@example.com", keptAnswer("7a1c2b3a-0000-4000-8000-0000000000b1", 0, "theirs"));
+  serverBoard = questionBoard(0);
+  posts.length = 0;
+  const reopened = await import("../src/dashboard/web/home.mjs?reopen=other");
+  await settle();
+  assert.equal(posts.filter((p) => p.path === "/api/decisions/submissions").length, 0);
+  assert.ok(noneKept());
+  assert.doesNotMatch(yourTurnNow().text, /theirs/);
+
+  // Signed out or downgraded: what was kept goes with the page's private state.
+  keepRecord([keptAnswer("7a1c2b3a-0000-4000-8000-0000000000b2", 0, "mine")]);
+  status.home = 401;
+  status.decisions = 401;
+  try {
+    await reopened.refresh();
+    assert.ok(noneKept(), "cleared on lost access");
+  } finally {
+    status.home = 404;
+    status.decisions = 200;
+    serverBoard = null;
+    await reopened.refresh();
+  }
+});
+
+function twoQuestionBoard() {
+  const item = (id, body) => ({ type: "decision", id: `human:mba:${id}`, host: "mba", local: true, actionable: true, since: recent,
+    entry: { kind: "human_request", request_id: id, body, created_at: recent, generation: 0 } });
+  const board = questionBoard(0);
+  board.lanes.needs_you = { count: 2, groups: [{ project: null, system: false, items: [item("req_7", "Which region?"), item("req_8", "Which size?")] }] };
+  return board;
+}
+
+async function answerCard(id, text) {
+  const card = () => find(lanes(), (n) => n.dataset?.id === id);
+  const open = find(card(), (n) => n.tag === "button" && n.text.includes("Answer…"));
+  if (open) open.click();
+  const area = find(card(), (n) => n.tag === "textarea");
+  area.value = text;
+  area.fire("input");
+  find(card(), (n) => n.tag === "button" && n.text.trim() === "Send").click();
+}
+
+test("two tabs keep their own decisions: neither overwrites the other's record (C3-C)", async () => {
+  clearKept();
+  serverBoard = twoQuestionBoard();
+  status.home = 200;
+  postPlan.length = 0;
+  // Both tabs open before either decides: each read an empty record.
+  const tabA = await import("../src/dashboard/web/home.mjs?tab=a");
+  const tabB = await import("../src/dashboard/web/home.mjs?tab=b");
+  await settle();
+  await tabA.refresh();
+  postPlan.push("drop", "drop", "drop");
+  await answerCard("req_7", "eu-west");
+  await longSettle();
+  await tabB.refresh();
+  postPlan.push("drop", "drop", "drop");
+  await answerCard("req_8", "large");
+  await longSettle();
+  const kept = keptEntries().map((e) => e.id).sort();
+  assert.deepEqual(kept, ["req_7", "req_8"], "both tabs' decisions are kept");
+  // Reopened, both are recovered.
+  posts.length = 0;
+  postPlan.push({ status: 200, body: { receipt: { state: "pending", generation: 0 } } }, { status: 200, body: { receipt: { state: "pending", generation: 0 } } });
+  await import("../src/dashboard/web/home.mjs?tab=c");
+  await settle();
+  assert.equal(posts.filter((p) => p.path === "/api/decisions/submissions").length, 2);
+  assert.equal((yourTurnNow().text.match(/Still pending — send again/g) || []).length, 2);
+  postPlan.length = 0;
+});
+
+test("a recovered notice and its card never act apart: an edit retires the notice, busy is shared (C3-C)", async () => {
+  clearKept();
+  serverBoard = questionBoard(0);
+  status.home = 200;
+  postPlan.length = 0;
+  const tab = await import("../src/dashboard/web/home.mjs?edit=1");
+  await settle();
+  await tab.refresh();
+  postPlan.push("drop", "drop", "drop");
+  await answerReq7("eu-west");
+  await longSettle();
+  const oldKey = keptEntries()[0].submission;
+  posts.length = 0;
+  postPlan.push({ status: 200, body: { receipt: { state: "pending", generation: 0 } } });
+  await import("../src/dashboard/web/home.mjs?edit=2");
+  await settle();
+  const card = () => find(lanes(), (n) => n.dataset?.id === "req_7");
+  const sendAgain = () => find(yourTurnNow(), (n) => n.tag === "button" && n.text.includes("Send again"));
+  assert.ok(sendAgain());
+
+  // While Send again is in flight the card cannot send too.
+  let release;
+  postGate = new Promise((resolve) => { release = resolve; });
+  postPlan.push({ status: 200, body: { request_id: "req_7", status: "completed", receipt: { state: "pending" } } });
+  sendAgain().click();
+  await settle();
+  const inFlight = posts.length;
+  find(card(), (n) => n.tag === "button" && n.text.trim() === "Send").click();
+  await settle();
+  assert.equal(posts.length, inFlight, "the card shares the notice's busy state");
+  postGate = null;
+  release();
+  await longSettle();
+  postPlan.length = 0;
+
+  // Edited on the card and lost: a new submission is kept, the old
+  // notice is retired, and nothing of the old one can clear it.
+  posts.length = 0;
+  postPlan.push("drop", "drop", "drop");
+  const area = find(card(), (n) => n.tag === "textarea");
+  area.value = "eu-west, edited";
+  area.fire("input");
+  find(card(), (n) => n.tag === "button" && n.text.trim() === "Send").click();
+  await longSettle();
+  const newKey = bodies().at(-1).submission;
+  assert.notEqual(newKey, oldKey, "an edit is a new submission");
+  assert.equal(sendAgain(), null, "the superseded notice is retired");
+  const kept = keptEntries();
+  assert.deepEqual(kept.map((e) => e.submission), [newKey], "the newer draft stays kept");
+  assert.equal(kept[0].draft.text, "eu-west, edited");
+  postPlan.length = 0;
+  clearKept();
+});
+
+test("Send again re-reads what is kept: another tab's newer decision on the card is never overridden (C3-C)", async () => {
+  clearKept();
+  serverBoard = questionBoard(0);
+  status.home = 200;
+  postPlan.length = 0;
+  putPending(localStorage, keptIdentity, keptAnswer("7a1c2b3a-0000-4000-8000-0000000000c1", 0, "eu-west", Date.now() - 1000));
+  posts.length = 0;
+  postPlan.push({ status: 200, body: { receipt: { state: "pending", generation: 0 } } });
+  await import("../src/dashboard/web/home.mjs?revalidate=1");
+  await settle();
+  const sendAgain = () => find(yourTurnNow(), (n) => n.tag === "button" && n.text.includes("Send again"));
+  assert.ok(sendAgain());
+  // Meanwhile another tab decides the card again, under a new key.
+  const newer = keptAnswer("7a1c2b3a-0000-4000-8000-0000000000c2", 0, "eu-west, from the other tab");
+  putPending(localStorage, keptIdentity, newer);
+  posts.length = 0;
+  sendAgain().click();
+  await settle();
+  assert.equal(posts.filter((p) => p.path === "/api/decisions/requests/req_7").length, 0, "the superseded submission is not sent");
+  assert.equal(sendAgain(), null, "its notice is retired");
+  assert.deepEqual(keptEntries().map((e) => e.submission), [newer.submission], "the other tab's decision stays kept");
+  postPlan.length = 0;
+  clearKept();
 });

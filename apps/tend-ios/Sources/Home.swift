@@ -315,6 +315,7 @@ struct LaneContent: View {
                 .foregroundStyle(TendPalette.green)
                 .accessibilityIdentifier("outcome")
         }
+        if lane == .yourTurn { KeptNoticesView() }
         if let problem = model.problem {
             Label(problem, systemImage: "exclamationmark.triangle")
                 .font(TendType.meta)
