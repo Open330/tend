@@ -151,12 +151,12 @@ mod tests {
             cwd: None,
         };
         let (old, answer) = register(agent.clone(), "Bash".into(), "{}".into()).unwrap();
-        assert!(!decide(old.0, "another session", Choice::AllowOnce));
-        assert!(decide(old.0, &agent.session_id, Choice::Deny));
+        assert!(!decide(old.id(), "another session", Choice::AllowOnce));
+        assert!(decide(old.id(), &agent.session_id, Choice::Deny));
         assert_eq!(answer.await.unwrap(), Choice::Deny);
         let (next, unanswerable) = register(agent.clone(), "Bash".into(), "{}".into()).unwrap();
-        assert!(!decide(old.0, &agent.session_id, Choice::AllowOnce));
-        let next_id = next.0;
+        assert!(!decide(old.id(), &agent.session_id, Choice::AllowOnce));
+        let next_id = next.id();
         drop(next);
         assert!(!decide(next_id, &agent.session_id, Choice::AllowOnce));
         assert!(unanswerable.await.is_err());
