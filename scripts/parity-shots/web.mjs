@@ -189,7 +189,7 @@ async function run(viewport, scheme, lang) {
     // Home and each lane (the phone shows one lane at a time).
     await save(page, `web-home-${suffix}`);
     await saveElement(`web-home-full-${suffix}`, page.locator("#board"));
-    const deferred = yourTurn.getByRole("button", { name: /(?:Overdue\/Deferred|기한 경과\/미룬 항목) \(1\)/ });
+    const deferred = yourTurn.getByRole("button", { name: /^(?:Overdue\/Deferred|기한 경과\/미룬 항목) \(\d+\)$/ });
     await deferred.waitFor({ state: "visible", timeout: 12000 });
     await press(deferred);
     await yourTurn.getByText("Review the cold-start benchmark after the release").first().waitFor();

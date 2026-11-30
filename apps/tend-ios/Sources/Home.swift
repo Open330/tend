@@ -285,38 +285,49 @@ struct LaneContent: View {
     @State private var showsEarlierAgents = false
 
     var body: some View {
-        LazyVStack(alignment: .leading, spacing: 10) {
-            if showsSubtitle {
-                HStack {
-                    Text(lane.subtitle)
-                        .font(TendType.meta)
-                        .foregroundStyle(TendInk.secondary)
-                    Spacer()
-                    HostsSummary().foregroundStyle(TendInk.secondary)
-                }
-            }
-            notices
-            if lane == .yourTurn { NotificationOffer() }
-            if let board = model.visibleBoard, model.readsBoard || lane == .yourTurn {
-                switch lane {
-                case .backlog: backlog(board)
-                case .yourTurn: BoardYourTurn(board: board, revealDecision: revealDecision)
-                case .inProgress: BoardLaneItems(board: board, lane: .inProgress)
-                case .finished:
-                    BoardLaneItems(board: board, lane: .finished)
-                    decidedItems(showsEmpty: FoldedLane(board, lane: .finished).count == 0)
-                }
+        Group {
+            if lane == .yourTurn && !showsSubtitle {
+                // Measuring lazy row heights in the narrow board column can
+                // keep the SwiftUI layout transaction running during a swipe.
+                VStack(alignment: .leading, spacing: 10) { rows }
             } else {
-                switch lane {
-                case .backlog: EmptyView()
-                case .yourTurn: yourTurn
-                case .inProgress: inProgress
-                case .finished: finished
-                }
+                LazyVStack(alignment: .leading, spacing: 10) { rows }
             }
         }
         .frame(maxWidth: 760, alignment: .leading)
         .frame(maxWidth: .infinity)
+    }
+
+    @ViewBuilder
+    private var rows: some View {
+        if showsSubtitle {
+            HStack {
+                Text(lane.subtitle)
+                    .font(TendType.meta)
+                    .foregroundStyle(TendInk.secondary)
+                Spacer()
+                HostsSummary().foregroundStyle(TendInk.secondary)
+            }
+        }
+        notices
+        if lane == .yourTurn { NotificationOffer() }
+        if let board = model.visibleBoard, model.readsBoard || lane == .yourTurn {
+            switch lane {
+            case .backlog: backlog(board)
+            case .yourTurn: BoardYourTurn(board: board, revealDecision: revealDecision)
+            case .inProgress: BoardLaneItems(board: board, lane: .inProgress)
+            case .finished:
+                BoardLaneItems(board: board, lane: .finished)
+                decidedItems(showsEmpty: FoldedLane(board, lane: .finished).count == 0)
+            }
+        } else {
+            switch lane {
+            case .backlog: EmptyView()
+            case .yourTurn: yourTurn
+            case .inProgress: inProgress
+            case .finished: finished
+            }
+        }
     }
 
     @ViewBuilder
