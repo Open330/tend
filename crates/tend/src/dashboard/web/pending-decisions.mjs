@@ -45,6 +45,13 @@ export function identityOf(access, token, origin) {
   return `${origin || ""}\n${who}`;
 }
 
+/// One strict total order on kept decisions for a card: later `at`, then
+/// the greater key. Two tabs writing in the same millisecond agree which
+/// one stays, so neither removes the other's survivor.
+export function newer(a, b) {
+  return a.at > b.at || (a.at === b.at && a.submission > b.submission);
+}
+
 function keyOf(identity, card, submission) {
   return `${PENDING_PREFIX}${tag(identity)}.${tag(card)}.${submission}`;
 }
@@ -93,7 +100,7 @@ export function loadPending(storage, identity, now = Date.now()) {
       continue;
     }
     const held = newest.get(entry.card);
-    if (held && held.entry.at >= entry.at) {
+    if (held && !newer(entry, held.entry)) {
       remove(storage, key);
     } else {
       if (held) remove(storage, held.key);
@@ -128,13 +135,14 @@ export function putPending(storage, identity, entry) {
   const card = `${PENDING_PREFIX}${tag(identity)}.${tag(entry.card)}.`;
   for (const key of keptKeys(storage)) {
     if (key === own || !key.startsWith(card)) continue;
-    let at = Infinity;
+    let other = null;
     try {
-      at = JSON.parse(storage.getItem(key))?.entry?.at ?? -Infinity;
+      other = JSON.parse(storage.getItem(key))?.entry;
     } catch {
-      at = -Infinity;
+      other = null;
     }
-    if (at <= entry.at) remove(storage, key);
+    // Only one strictly older (or unreadable) goes; a newer one stays.
+    if (!valid(other) || newer(entry, other)) remove(storage, key);
   }
   return true;
 }

@@ -12,6 +12,7 @@ import {
   dropPending,
   identityOf,
   loadPending,
+  newer,
   pendingEntry,
   putPending,
   reconcile,
@@ -109,6 +110,36 @@ test("one per card: a newer submission supersedes an older one, never the revers
   assert.equal(kept(storage).length, 1, "the superseded key is removed");
   dropPending(storage, ME, answer().card, K2);
   assert.deepEqual(kept(storage), []);
+});
+
+test("same card, same millisecond, interleaved: one strict order keeps exactly one", () => {
+  const at = Date.now();
+  const a = answer({ key: K1, text: "from A", now: at });
+  const b = answer({ key: K2, text: "from B", now: at });
+  assert.ok(newer(b, a) !== newer(a, b), "a strict total order");
+  // A writes its key, B writes and sweeps, then A resumes its sweep: the
+  // storage double interleaves A's write and sweep around all of B's.
+  const storage = memory();
+  const setItem = storage.setItem;
+  let pendingSweep = null;
+  storage.setItem = (k, v) => {
+    setItem(k, v);
+    if (pendingSweep === null && JSON.parse(v).entry.submission === K1) {
+      pendingSweep = true;
+      storage.setItem = setItem;
+      putPending(storage, ME, b);
+    }
+  };
+  putPending(storage, ME, a);
+  const left = loadPending(storage, ME);
+  assert.equal(left.length, 1, "never both lost");
+  assert.equal(left[0].submission, newer(a, b) ? K1 : K2);
+  // Either order of the two whole writes leaves the same one.
+  for (const order of [[a, b], [b, a]]) {
+    const s2 = memory();
+    for (const entry of order) putPending(s2, ME, entry);
+    assert.deepEqual(loadPending(s2, ME).map((e) => e.submission), [newer(a, b) ? K1 : K2]);
+  }
 });
 
 test("another identity or origin on this browser never sees what was kept, and it is cleared", () => {
