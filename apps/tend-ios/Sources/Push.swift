@@ -164,6 +164,12 @@ enum PushActionCheck {
             return .failure(.changed)
         }
         if case .question = decision.kind, decision.decision != nil { return .failure(.hasOptions) }
+        // A notification shows the question as asked: once its asker added
+        // to it, the button would answer what the person did not read.
+        if case .question(let entry) = decision.kind,
+           entry.updates?.isEmpty == false || (entry.generation ?? 0) != 0 {
+            return .failure(.changed)
+        }
         return .success(decision)
     }
 

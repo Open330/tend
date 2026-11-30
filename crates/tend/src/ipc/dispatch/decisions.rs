@@ -168,7 +168,27 @@ pub(super) async fn handle(
             note,
         } => {
             *kind = "review_dispose";
-            Box::pin(review_dispose(ctx, conn, id, disposition, by, note)).await
+            Box::pin(review_dispose(ctx, conn, id, disposition, by, note, None)).await
+        }
+        RequestBody::ReviewDisposeSubmitted {
+            id,
+            disposition,
+            by,
+            note,
+            generation,
+            submission,
+        } => {
+            *kind = "review_dispose_submitted";
+            Box::pin(review_dispose(
+                ctx,
+                conn,
+                id,
+                disposition,
+                by,
+                note,
+                Some((generation, submission)),
+            ))
+            .await
         }
         body @ (RequestBody::ReviewGet { .. }
         | RequestBody::ReviewList { .. }
@@ -224,6 +244,7 @@ async fn review_dispose(
     disposition: crate::review::DispositionKind,
     by: crate::review::ReviewActor,
     note: Option<String>,
+    submitted: Option<(Option<u64>, crate::decision::Submission)>,
 ) -> Response {
     // An agent's pane cannot decide as the person: refused before anything
     // is stored, so its claim can neither close the task nor stand in for
@@ -235,11 +256,20 @@ async fn review_dispose(
     }
     let may_close = disposition == crate::review::DispositionKind::Accepted
         && by.kind == crate::review::ActorKind::User;
-    match ctx
-        .reviews
-        .dispose_closing(id, disposition, by, note, false, may_close)
-        .await
-    {
+    let decided = match submitted {
+        // The keyed path (`decision_submission_v1`), under the same rules.
+        Some((generation, submission)) => {
+            ctx.reviews
+                .dispose_submitted(id, disposition, by, note, generation, submission, may_close)
+                .await
+        }
+        None => {
+            ctx.reviews
+                .dispose_closing(id, disposition, by, note, false, may_close)
+                .await
+        }
+    };
+    match decided {
         Ok((item, _)) => Response::with_review_item(
             crate::work_accept::settled(
                 &ctx.reviews,

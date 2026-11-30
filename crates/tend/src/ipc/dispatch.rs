@@ -289,6 +289,7 @@ async fn route(
         | RequestBody::ReviewList { .. }
         | RequestBody::ReviewSummary
         | RequestBody::ReviewDispose { .. }
+        | RequestBody::ReviewDisposeSubmitted { .. }
         | RequestBody::ReviewRecord { .. }
         | RequestBody::DecisionQueue { .. }
         | RequestBody::DecisionHistory { .. }
@@ -413,6 +414,7 @@ async fn route(
         | RequestBody::CollaborationList { .. }
         | RequestBody::CollaborationUpdate { .. }
         | RequestBody::CollaborationReply { .. }
+        | RequestBody::CollaborationReplySubmitted { .. }
         | RequestBody::CollaborationGet { .. }
         | RequestBody::CollaborationPeek { .. }
         | RequestBody::CollaborationWait { .. }

@@ -465,7 +465,34 @@ the Mac app:
 Both are control routes: the token, or an operator session with the CSRF
 proof (`Origin` = the public URL and `X-Tend-Operator: 1`); a viewer gets
 403. A repeated identical request changes nothing; a different decision on
-something already decided (another disposition, option or note) is a 409. The review disposition records
+something already decided (another disposition, option or note) is a 409.
+
+Both also take `"submission"` (a UUID) and `"generation"` (the item's
+`generation` from the queue), `decision_submission_v1`, which Home and the
+iOS app send so a decision survives a bad connection. The client makes one
+key per decision and sends it unchanged with every retry of that decision;
+an edited answer gets a new key. The key and the authenticated sender (a
+device id, an OIDC issuer and subject, or the token) are recorded with the
+decision itself, in the same store transaction that checks the generation,
+on the host that holds the item: a retry is the same key, sender and
+content, and is answered `recorded` without a second reply to the asker;
+anything else already recorded is someone's decision. Every keyed answer
+carries a `receipt`: `recorded`; `answered_elsewhere` (409: someone decided
+first, with what they recorded and who, nothing of this one kept, even when
+the words are the same); `recorded_earlier` (409: the same sender's earlier
+submission under another key); `changed` (409: the asker added to the
+question since, listed in the queue entry's `updates`, or the review
+generation differs; nothing recorded). With no receipt for its key (no
+answer, a 5xx, an empty 2xx) the client keeps the draft and the key and
+offers to send again. The same key and sender with another decision is a
+422. Over Fleet the host checks the key itself when its relay advertises
+`fleet_decision_submission_v1` (only over a daemon with
+`decision_submission_v1`); a keyed decision for an older host is refused
+(409, nothing sent), and an unkeyed one is decided as before. A
+notification's Answer button decides only a question nobody added to
+since it was asked; otherwise it opens the app. A paired device sees
+`decision_submission` in `GET /api/device`'s `features`.
+The review disposition records
 `web:<email>` (or `web:token`) as its actor, and every web decision is
 written as one JSON line, with the signed-in account's issuer and subject,
 to `$XDG_DATA_HOME/tend/dashboard-decisions.jsonl`

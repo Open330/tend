@@ -1223,6 +1223,7 @@ async fn close_all_is_refused_while_turned_off() {
 }
 
 #[tokio::test]
+#[allow(clippy::large_stack_arrays)] // a few whole requests, once
 async fn close_all_closes_exactly_the_list_and_loses_every_race() {
     let store = CollaborationStore::in_memory(CollaborationOptions::default());
     store.set_close_unanswerable(true);

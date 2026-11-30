@@ -767,6 +767,32 @@ impl Client {
         Ok(request)
     }
 
+    /// A person's answer through the operator console, checked against
+    /// `generation` and recorded under `submission` in the reply's own
+    /// transaction (`decision_submission_v1`).
+    pub async fn collaboration_reply_as_operator(
+        &self,
+        origin: &CollaborationOrigin,
+        request_id: &str,
+        status: RequestStatus,
+        body: &str,
+        generation: Option<u64>,
+        submission: &crate::decision::Submission,
+    ) -> Result<CollaborationRequest, RuntimeError> {
+        let req = serde_json::json!({
+            "protocol": PROTOCOL_VERSION,
+            "kind": "collaboration_reply_submitted",
+            "origin": origin,
+            "request_id": request_id,
+            "status": status,
+            "body": body,
+            "generation": generation,
+            "submission": submission,
+        });
+        let resp = self.call_checked(&req).await?;
+        serde_json::from_value(resp["collaboration_request"].clone()).map_err(RuntimeError::Json)
+    }
+
     pub async fn collaboration_get(
         &self,
         origin: &CollaborationOrigin,

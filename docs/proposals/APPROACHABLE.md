@@ -245,11 +245,15 @@ no Git side effect (no merge, no push, no branch delete).
     "worktree": {"path": "/abs/…", "branch": "task/…", "base": "main"} | null,
     "worktree_blocked": null | "not_git" | "unborn" | "exists",
     "blocked": null | {"reason": "route" | "fleet", "message": "…"},
-    "agent": "claude" | null
+    "agent": "claude" | null,
+    "workspace_id": "app",
+    "work_id": "TASK-FIX-THE-LOGIN-1A2B3C4D"
   }
   ```
 
-  The worktree `path` and `branch` are provisional: the id is minted at start.
+  `work_id` is the id the preview minted from the draft (or was given).
+  A client starts with it, so routes match exactly what was previewed;
+  the worktree `path` and `branch` follow from it.
 
 ### Surfaces
 
@@ -257,7 +261,8 @@ no Git side effect (no merge, no push, no branch delete).
   [--shared-checkout] [--yes] [--dry-run] [--json]`: `--dry-run --json`
   prints the preview, `--json` the result.
 - **tendd IPC** `task_preview` and `task_start` (capability `task_start_v1`),
-  the same function as the CLI. The Mac uses it and falls back to the bundled
+  the same function as the CLI. `task_start` requires `work_id`, so a
+  timeout or a lost answer is always resumed by that id, never doubled. The Mac uses it and falls back to the bundled
   `tend new --json` on an older daemon.
 - **Web and iOS (P4)** version their own HTTP preview/start next to the IPC,
   behind the existing `allow_work_start` and operate scopes, with the folder

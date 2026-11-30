@@ -942,6 +942,11 @@ struct TendCollaborationRequest: Decodable, Identifiable, Hashable, Sendable {
 
     /// A human request its asker declared FYI.
     var isFYI: Bool { fyi == true }
+    /// An open question only the person can answer; an FYI is not one
+    /// (C1-A, apps/shared/Design/COUNTS.md).
+    var asksPersonToDecide: Bool { needsHumanResponse && !isFYI }
+    /// An open FYI: listed, labelled FYI, never counted as needing you.
+    var isOpenFYI: Bool { needsHumanResponse && isFYI }
 
     enum CodingKeys: String, CodingKey {
         case id, from, to, kind, body, status, reply

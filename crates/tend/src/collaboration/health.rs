@@ -431,6 +431,7 @@ mod tests {
         request.notified_at = Some(after(11));
         request.wake_prompt_observed_at = Some(after(11));
         request.reply = Some(super::super::CollaborationReply {
+            submission: None,
             status: RequestStatus::Completed,
             body: String::new(),
             report: None,
@@ -725,6 +726,7 @@ mod tests {
             };
             requests.get_mut(&ids[0]).unwrap().reply =
                 Some(crate::collaboration::CollaborationReply {
+                    submission: None,
                     operator_approval: None,
                     status: RequestStatus::Completed,
                     body: "ok".into(),

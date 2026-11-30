@@ -68,6 +68,10 @@ const state = {
   /// confirms it (card keys).
   seen: new Set(),
   results: new Map(),
+  // A card's decision in flight or unconfirmed: the body sent and its
+  // submission key, reused for every retry of that same body
+  // (`decision_submission_v1`, docs in decision_submit.rs).
+  submissions: new Map(),
   /// A result's changes by `host\nreview id` (GET …/evidence): {loading},
   /// {data}, or {error}; `open` shows the files and the patch.
   evidence: new Map(),
@@ -109,10 +113,11 @@ function authHeaders() {
 }
 
 class ApiError extends Error {
-  constructor(message, status, auth = false) {
+  constructor(message, status, auth = false, payload = null) {
     super(message);
     this.status = status;
     this.auth = auth;
+    this.payload = payload;
   }
 }
 
@@ -132,18 +137,73 @@ async function read(path) {
 /// A state change: the credential plus the header the server requires
 /// before a session cookie may change anything.
 async function write(path, body) {
-  const resp = await fetch(path, {
-    method: "POST",
-    credentials: "same-origin",
-    headers: { "Content-Type": "application/json", "X-Tend-Operator": "1", ...authHeaders() },
-    body: JSON.stringify(body),
-  });
+  let resp;
+  try {
+    resp = await fetch(path, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", "X-Tend-Operator": "1", ...authHeaders() },
+      body: JSON.stringify(body),
+    });
+  } catch (error) {
+    // No answer at all: the write may or may not have happened.
+    throw new ApiError(error.message || "network", 0);
+  }
   const payload = await resp.json().catch(() => null);
   // The auth gate answers with a bare status; a handler's own refusal
   // ("not addressed to you") carries a JSON error and keeps the page.
   if (resp.status === 401 || (resp.status === 403 && !payload?.error)) throw new ApiError("signed in without operator access", resp.status, true);
-  if (!resp.ok) throw new ApiError(payload?.error || `${resp.status}`, resp.status);
+  if (!resp.ok) throw new ApiError(payload?.error || `${resp.status}`, resp.status, false, payload);
   return payload;
+}
+
+/// A v4 UUID. `crypto.randomUUID` needs a secure context, which a
+/// dashboard on a LAN address over plain HTTP is not.
+function uuid() {
+  if (globalThis.crypto?.randomUUID) {
+    try { return globalThis.crypto.randomUUID(); } catch { /* insecure context */ }
+  }
+  const bytes = new Uint8Array(16);
+  globalThis.crypto.getRandomValues(bytes);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+/// The key for this card's decision: the one already used for exactly
+/// this body, else a new one. An edited answer is a new submission.
+function submissionKey(card, path, body) {
+  const sent = `${path}\u0000${JSON.stringify(body)}`;
+  const held = state.submissions.get(card);
+  if (held?.sent === sent) return held.key;
+  const key = uuid();
+  state.submissions.set(card, { sent, key });
+  return key;
+}
+
+const RETRY_DELAYS_MS = [400, 1500];
+
+/// Send a decision; on no answer, a 5xx, or a 2xx that does not say this
+/// submission is recorded (a keyed decision needs that receipt), send the
+/// same submission again a few times. A settled refusal ends it. Throws
+/// the last failure; status 0 means not confirmed.
+async function submit(path, body) {
+  let failure;
+  for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
+    if (attempt) await new Promise((resolve) => setTimeout(resolve, RETRY_DELAYS_MS[attempt - 1]));
+    try {
+      const payload = await write(path, body);
+      if (!body.submission) return payload;
+      const receipt = payload?.receipt;
+      if (receipt?.state === "recorded" && receipt.submission === body.submission) return payload;
+      failure = new ApiError(S.stillPending, 0);
+    } catch (error) {
+      if (error.auth || (error.status >= 400 && error.status < 500)) throw error;
+      failure = error;
+    }
+  }
+  throw failure;
 }
 
 // ---- DOM helpers -------------------------------------------------------
@@ -260,16 +320,36 @@ async function decide(unit, path, body, done) {
   state.busy.add(key);
   state.results.delete(key);
   render();
+  const sent = unit.remote ? { ...body, host: unit.host } : { ...body };
+  // Answers and review decisions only (`decision_submission_v1`); Keep
+  // takes neither field.
+  const keyed = /^\/api\/decisions\/(requests|reviews)\//.test(path);
+  if (keyed && Number.isInteger(unit.generation)) sent.generation = unit.generation;
+  if (keyed) sent.submission = submissionKey(key, path, sent);
   try {
-    await write(path, unit.remote ? { ...body, host: unit.host } : body);
+    await submit(path, sent);
     // Every composer's draft for this card: the decision is made.
     for (const draft of [...state.drafts.keys()]) if (draft === key || draft.startsWith(`${key}#`)) state.drafts.delete(draft);
     if (state.composer?.key === key) state.composer = null;
-    state.results.set(key, { ok: true, text: done });
+    state.submissions.delete(key);
+    state.results.set(key, { ok: true, text: `${done} · ${S.recorded}` });
     setTimeout(refresh, 400);
   } catch (error) {
     if (error.auth) return lostAccess(error);
-    state.results.set(key, { ok: false, text: error.message });
+    const receipt = error.payload?.receipt;
+    if (receipt && receipt.state !== "pending") {
+      // Settled without this decision: a new one gets a new key.
+      state.submissions.delete(key);
+      state.results.set(key, { ok: false, text: receiptText(receipt, error.message) });
+      setTimeout(refresh, 400);
+    } else if (receipt || error.status === 0 || error.status >= 500) {
+      // Not known to be recorded: the draft and the key stay, and the same
+      // button sends this submission again.
+      state.results.set(key, { ok: false, text: S.stillPending });
+    } else {
+      state.submissions.delete(key);
+      state.results.set(key, { ok: false, text: error.message });
+    }
   } finally {
     state.busy.delete(key);
     render();
@@ -383,6 +463,16 @@ function finishActions(unit) {
   if (entry.result) box.append(finishResult(entry.kind, entry.result));
   if (entry.error) box.append(el("p", "result error", entry.error));
   return box;
+}
+
+/// What a refused decision's receipt says, in the person's words.
+function receiptText(receipt, fallback) {
+  const said = receipt.answer || receipt.note || receipt.detail || "";
+  const by = receipt.by ? ` (${receipt.by})` : "";
+  if (receipt.state === "changed") return S.changedSince;
+  if (receipt.state === "recorded_earlier") return S.recordedEarlier(said);
+  if (receipt.state === "answered_elsewhere") return S.answeredElsewhere(`${said}${by}`.trim());
+  return fallback;
 }
 
 /// A composer's draft is its own: an answer never becomes a decline's
@@ -531,6 +621,13 @@ function checksBox(checks) {
 function account(unit) {
   const nodes = [];
   if (unit.detail) nodes.push(el("div", "d-detail", unit.detail));
+  // What the asker added since asking: an answer is checked against it.
+  if (unit.updates?.length) {
+    const list = el("div", "d-updates");
+    list.append(el("div", "d-updates-head", S.addedSince));
+    for (const update of unit.updates) list.append(el("div", "d-update", String(update.body || "")));
+    nodes.push(list);
+  }
   if (unit.recommendation) {
     const rec = el("div", "d-rec");
     rec.append(icon("bulb"), el("span", null, unit.recommendation));

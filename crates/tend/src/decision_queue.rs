@@ -68,6 +68,7 @@ pub fn operator_origin() -> crate::collaboration::CollaborationOrigin {
 /// One thing waiting on the person.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)] // a question is the common item; boxing it moves every read
 pub enum PendingItem {
     /// An agent asked the person through `tend_request_attention`.
     HumanRequest(HumanRequestEntry),
@@ -109,6 +110,17 @@ pub struct HumanRequestEntry {
     pub work_id: Option<String>,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
+    /// [`CollaborationRequest::generation`] when read: a client sends it
+    /// back with its answer, which is refused if the asker added to the
+    /// question since (`decision_submission_v1`). Absent from older hosts,
+    /// whose answers are then not checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    /// What the asker added to the question since asking, newest last
+    /// (the last [`MAX_LISTED_UPDATES`], each cut to
+    /// [`MAX_UPDATE_CHARS`]): what an answer at `generation` has read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub updates: Vec<QuestionUpdate>,
     /// tendd opened this item itself (peer recovery, a reply for a gone
     /// sender), not an agent. Listed after agents' questions and results.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -127,6 +139,34 @@ pub struct HumanRequestEntry {
     pub seen: Option<Box<crate::collaboration::fyi::SeenMark>>,
 }
 
+/// The most updates a queue entry lists.
+pub const MAX_LISTED_UPDATES: usize = 5;
+/// Each listed update is cut to this many characters.
+pub const MAX_UPDATE_CHARS: usize = 600;
+
+/// One addition to an open question (`decision_submission_v1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionUpdate {
+    pub sequence: u64,
+    pub body: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
+}
+
+impl QuestionUpdate {
+    fn listed(update: &crate::collaboration::CollaborationUpdate) -> Self {
+        let body = match update.body.char_indices().nth(MAX_UPDATE_CHARS) {
+            None => update.body.clone(),
+            Some((end, _)) => format!("{}\u{2026}", update.body[..end].trim_end()),
+        };
+        Self {
+            sequence: update.sequence,
+            body,
+            at: update.at,
+        }
+    }
+}
+
 impl HumanRequestEntry {
     #[must_use]
     pub fn from_request(request: &CollaborationRequest) -> Self {
@@ -141,6 +181,15 @@ impl HumanRequestEntry {
             workspace_id: request.workspace_id.clone(),
             work_id: request.work_id.clone(),
             created_at: request.created_at,
+            generation: Some(request.generation()),
+            updates: request
+                .updates
+                .iter()
+                .rev()
+                .take(MAX_LISTED_UPDATES)
+                .rev()
+                .map(QuestionUpdate::listed)
+                .collect(),
             system: crate::collaboration::system_asks::system_ask_kind(request).is_some(),
             unanswerable: None,
             attention: Some(crate::collaboration::fyi::attention_of(request)),
@@ -643,6 +692,7 @@ mod tests {
                 },
                 at,
                 note: Some("fine".into()),
+                submission: None,
             }),
             work_close: None,
         }

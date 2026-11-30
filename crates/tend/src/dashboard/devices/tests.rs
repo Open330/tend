@@ -1076,7 +1076,7 @@ async fn an_operate_device_reads_one_agents_output_and_nothing_else() {
     let (_, me) = call(&app, "GET", "/api/device", Some(&token), None).await;
     assert_eq!(
         me["features"],
-        json!(["home", "task_finish", "capture", "work"])
+        json!(["decision_submission", "home", "task_finish", "capture", "work"])
     );
     let body = |session: &str| Some(json!({"host": "mini", "session_id": session}));
 
@@ -1333,7 +1333,7 @@ async fn work_options_list_only_what_a_phone_chooses_from() {
     let (_, me) = call(&app, "GET", "/api/device", Some(&token), None).await;
     assert_eq!(
         me["features"],
-        json!(["home", "task_finish", "capture", "work"])
+        json!(["decision_submission", "home", "task_finish", "capture", "work"])
     );
 }
 

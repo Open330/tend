@@ -450,7 +450,9 @@ async fn whoami(
     Extension(device): Extension<DeviceAuth>,
 ) -> Response {
     // What an `operate` device can use here beyond the hosts.
-    let mut features: Vec<&str> = Vec::new();
+    // Answers and review decisions take a submission key and the item's
+    // generation, with a receipt back (`decision_submission_v1`).
+    let mut features: Vec<&str> = vec!["decision_submission"];
     if device.scope == Scope::Operate {
         // Home's board (GET /api/device/home), the Mac's lanes for the app.
         features.push("home");

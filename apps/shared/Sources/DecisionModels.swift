@@ -271,6 +271,12 @@ struct TendHumanRequestEntry: Decodable, Hashable, Sendable {
     /// Nobody can answer it: tendd established its asker gone
     /// (`subject_check_v1`). Folded out of the person's turn.
     var unanswerable: TendUnanswerable?
+    /// What the asker had added when it was read, sent back with an
+    /// answer (`decision_submission_v1`); nil from an older tend.
+    var generation: UInt64?
+    /// What the asker added since asking, newest last; an answer at
+    /// `generation` has read them.
+    var updates: [TendQuestionUpdate]?
     /// Decide or FYI (`collaboration_fyi_v1`); nil from an older tendd,
     /// which means decide (see `isFYI`).
     var attention: TendRequestAttention?
@@ -282,7 +288,7 @@ struct TendHumanRequestEntry: Decodable, Hashable, Sendable {
     var isFYI: Bool { attention == .fyi }
 
     enum CodingKeys: String, CodingKey {
-        case action, body, decision, system, unanswerable, attention, seen
+        case action, body, decision, system, unanswerable, generation, updates, attention, seen
         case requestID = "request_id"
         case fromSessionID = "from_session_id"
         case fromPane = "from_pane"
@@ -309,11 +315,19 @@ extension TendHumanRequestEntry {
         system = try values.decodeIfPresent(Bool.self, forKey: .system)
         // A shape this app cannot read leaves the item where it was.
         unanswerable = (try? values.decodeIfPresent(TendLenient<TendUnanswerable>.self, forKey: .unanswerable))??.value
+        generation = try? values.decodeIfPresent(UInt64.self, forKey: .generation)
+        updates = try? values.decodeIfPresent([TendQuestionUpdate].self, forKey: .updates)
         // Absent (an older tendd) is a decision; an unknown word too.
         attention = (try? values.decodeIfPresent(String.self, forKey: .attention))
             .flatMap { $0 }.map { TendRequestAttention(wire: $0) }
         seen = (try? values.decodeIfPresent(TendSeenMark.self, forKey: .seen)) ?? nil
     }
+}
+
+/// One addition to an open question (`decision_submission_v1`).
+struct TendQuestionUpdate: Decodable, Hashable, Sendable {
+    let sequence: UInt64
+    let body: String
 }
 
 /// Why a question can no longer be answered and since when

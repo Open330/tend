@@ -114,6 +114,19 @@ pub(super) enum RequestBody {
         #[serde(default)]
         note: Option<String>,
     },
+    /// `decision_submission_v1`: a disposition checked and recorded in the
+    /// store's transaction ([`crate::review::ReviewStore::dispose_submitted`]);
+    /// its own kind, so an older daemon refuses it outright.
+    ReviewDisposeSubmitted {
+        id: String,
+        disposition: crate::review::DispositionKind,
+        by: crate::review::ReviewActor,
+        #[serde(default)]
+        note: Option<String>,
+        #[serde(default)]
+        generation: Option<u64>,
+        submission: crate::decision::Submission,
+    },
     /// Record a claim and its disposition together (`review_record_v1`):
     /// `review.requested_by` both asks and decides. Needs an idempotency key.
     ReviewRecord {
@@ -1040,6 +1053,19 @@ pub(super) enum RequestBody {
         #[serde(default)]
         view: collaboration::CollaborationReadView,
     },
+    /// `decision_submission_v1`, operator console only: a person's answer,
+    /// checked against `generation` and recorded under `submission` in the
+    /// reply's transaction. Its own kind, so a daemon without it refuses the
+    /// request outright instead of replying without the checks.
+    CollaborationReplySubmitted {
+        origin: CollaborationOrigin,
+        request_id: String,
+        status: RequestStatus,
+        body: String,
+        #[serde(default)]
+        generation: Option<u64>,
+        submission: crate::decision::Submission,
+    },
     CollaborationGet {
         origin: CollaborationOrigin,
         request_id: String,
@@ -1299,6 +1325,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     crate::review_evidence::CAPABILITY,
     "turn_evidence_v1",
     crate::review::REVIEW_RECORD_CAPABILITY,
+    crate::decision::SUBMISSION_CAPABILITY,
     crate::decision::REVIEW_DECISION_CAPABILITY,
     crate::decision::HUMAN_DECISION_CAPABILITY,
     crate::decision_queue::DECISION_QUEUE_CAPABILITY,

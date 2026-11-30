@@ -637,6 +637,16 @@ private func fyiMessage(host: TendFleetHostIdentity, id: String, fyi: Bool) thro
         #expect(summary.needsYouLine == "1 decision")
     }
 
+    /// The operator Inbox lists an FYI labelled FYI, never under Needs
+    /// Action, Need you or Waiting, and offers no answer box for it.
+    @Test func theInboxNeverListsAnFYIAsNeedingYou() throws {
+        let fyi = try fyiMessage(host: remote, id: "rq_r", fyi: true)
+        let decide = try fyiMessage(host: remote, id: "rq_q", fyi: false)
+        #expect(fyi.request.isOpenFYI && !fyi.request.asksPersonToDecide)
+        #expect(!fyi.needsHumanDecision && !fyi.needsReply && !fyi.isAwaitingAgentReply)
+        #expect(decide.request.asksPersonToDecide && decide.needsHumanDecision && decide.needsReply)
+    }
+
     /// Seen goes to this Mac's tendd as `decision_seen`, to another host
     /// as `decision_seen_on_host`, both as the console from the Mac; a
     /// refusal is tendd's words; a daemon without the capability is never
