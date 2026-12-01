@@ -75,18 +75,16 @@ pub(super) fn page_for(headers: &HeaderMap, path: &str) -> Response {
 }
 
 async fn static_handler(Path(path): Path<String>, headers: HeaderMap) -> Response {
-    match current_build_file(&path) {
-        // This build's path names exactly these bytes: cache it for good.
-        Some(file) => conditional(&headers, file, IMMUTABLE_CACHE_CONTROL, || {
+    // This build's path names exactly these bytes: cache it for good.
+    if let Some(file) = current_build_file(&path) {
+        return conditional(&headers, file, IMMUTABLE_CACHE_CONTROL, || {
             immutable(serve_asset(file))
-        }),
-        // An unversioned or older build's path: the bytes behind it change
-        // with an upgrade, so caches revalidate it against this build.
-        None => {
-            let file = unversioned(&path);
-            conditional(&headers, file, ASSET_CACHE_CONTROL, || serve_asset(file))
-        }
+        });
     }
+    // An unversioned or older build's path: the bytes behind it change
+    // with an upgrade, so caches revalidate it against this build.
+    let file = unversioned(&path);
+    conditional(&headers, file, ASSET_CACHE_CONTROL, || serve_asset(file))
 }
 
 /// `no-cache` asks every cache to revalidate with the daemon. It is not
