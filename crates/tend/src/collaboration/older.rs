@@ -87,6 +87,7 @@ pub enum Request {
     },
     Confirm {
         items: Vec<Target>,
+        confirmation: String,
     },
 }
 
@@ -102,6 +103,8 @@ pub struct Outcome {
     pub removed: usize,
     pub kept: usize,
     pub unconfirmed: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<String>,
 }
 
 impl Outcome {
@@ -111,6 +114,7 @@ impl Outcome {
             removed: 0,
             kept: 0,
             unconfirmed: 0,
+            confirmation: None,
         };
         for item in out.hosts.iter().flat_map(|host| &host.items) {
             match item.status {
@@ -121,6 +125,21 @@ impl Outcome {
             }
         }
         out
+    }
+
+    pub fn eligible(&self) -> Vec<Target> {
+        self.hosts
+            .iter()
+            .flat_map(|host| {
+                host.items
+                    .iter()
+                    .filter(|receipt| receipt.status == Status::Eligible)
+                    .map(|receipt| Target {
+                        host: host.host.clone(),
+                        item: receipt.item.clone(),
+                    })
+            })
+            .collect()
     }
 }
 

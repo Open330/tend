@@ -3808,7 +3808,7 @@ mod tests {
     /// is refused before anything is sent.
     #[tokio::test]
     async fn bulk_older_reports_the_owner_and_keeps_unreachable_items() {
-        use crate::collaboration::older::{Outcome, Receipt, Status};
+        use crate::collaboration::older::{Outcome, Receipt, Status, Target};
         use crate::fleet::{
             FleetCommandResult, FleetHostState, HostAccessMode, FLEET_DECISION_OLDER_CAPABILITY,
         };
@@ -3845,14 +3845,22 @@ mod tests {
                 .unwrap();
         });
         let app = router(state_with_token("older-test").with_fleet(Some(fleet)));
-        let body = json!({
-            "action": "confirm", "items": [
-                {"host": "owner", "item": {"id": "question-a", "kind": "question", "generation": 8}},
-                {"host": "offline", "item": {"id": "question-b", "kind": "question", "generation": 2}},
-                {"host": "observe", "item": {"id": "question-c", "kind": "question", "generation": 0}}
-            ]
-        });
-        let request = |authenticated| {
+        let items: Vec<Target> = serde_json::from_value(json!([
+            {"host": "owner", "item": {"id": "question-a", "kind": "question", "generation": 8}},
+            {"host": "offline", "item": {"id": "question-b", "kind": "question", "generation": 2}},
+            {"host": "observe", "item": {"id": "question-c", "kind": "question", "generation": 0}}
+        ]))
+        .unwrap();
+        let operator = super::super::older::Operator {
+            profile: "owner",
+            decide_only: false,
+            actor: "web:token",
+            credential: r#"{"credential":"token"}"#,
+            surface: "web",
+        };
+        let confirmation = super::super::older::sign(&operator, &items);
+        let body = json!({ "action": "confirm", "items": items, "confirmation": confirmation });
+        let request = |authenticated, body: Value| {
             let request = Request::post("/api/decisions/older")
                 .header(header::CONTENT_TYPE, "application/json");
             let request = if authenticated {
@@ -3862,9 +3870,17 @@ mod tests {
             };
             request.body(Body::from(body.to_string())).unwrap()
         };
-        let anonymous = app.clone().oneshot(request(false)).await.unwrap();
+        let anonymous = app
+            .clone()
+            .oneshot(request(false, body.clone()))
+            .await
+            .unwrap();
         assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
-        let response = app.oneshot(request(true)).await.unwrap();
+        let mut tampered = body.clone();
+        tampered["items"][0]["item"]["generation"] = json!(9);
+        let refused = app.clone().oneshot(request(true, tampered)).await.unwrap();
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        let response = app.oneshot(request(true, body)).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let outcome: Outcome = serde_json::from_value(body_json(response).await).unwrap();
         assert_eq!(

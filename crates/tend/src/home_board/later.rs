@@ -288,14 +288,15 @@ fn apply(
         let mut card = card.clone();
         card["later_revision"] = json!(revision(&card));
         if targeted {
-            // A console decision that this operator/device can act on.
-            // No ownership is inferred from a pane, its title, or project.
-            card["mine"] = json!(
-                card["actionable"] == true
-                    && !(decide_only
-                        && card["entry"]["from_session_id"]
-                            == crate::collaboration::start_failed::START_FAILED_SESSION)
-            );
+            // The owner profile owns this daemon's console. A device
+            // expressly scoped to decide sees cards it can decide here.
+            let targeted_here = if decide_only {
+                card["entry"]["from_session_id"]
+                    != crate::collaboration::start_failed::START_FAILED_SESSION
+            } else {
+                card["local"] == true
+            };
+            card["mine"] = json!(targeted_here && card["actionable"] == true);
         }
         if let Some(mark) = active_mark(marks, &card, now) {
             card["deferred_until"] = json!(format_time(
@@ -477,6 +478,27 @@ mod tests {
         let duplicate = card(&board, "needs_you", "duplicate");
         assert_eq!(duplicate["host"], "relay-one");
         assert_eq!(duplicate["entry"]["generation"], 1);
+    }
+
+    #[test]
+    fn mine_uses_local_console_ownership_or_decide_scope() {
+        let (board, now) = fixture();
+        let duplicate = |board: &Value| card(board, "needs_you", "duplicate")["mine"].clone();
+        let mut owner = board.clone();
+        apply(&mut owner, None, false, true, now);
+        assert_eq!(owner["turn_targeting"], true);
+        assert_eq!(card(&owner, "needs_you", "old")["mine"], true);
+        assert_eq!(duplicate(&owner), false);
+
+        let mut device = board.clone();
+        apply(&mut device, None, true, true, now);
+        assert_eq!(device["turn_targeting"], true);
+        assert_eq!(duplicate(&device), true);
+
+        let mut member = board;
+        apply(&mut member, None, false, false, now);
+        assert_eq!(member["turn_targeting"], false);
+        assert!(duplicate(&member).is_null());
     }
 
     #[test]

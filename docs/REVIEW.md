@@ -406,7 +406,8 @@ the headline.
 In Older, preview a bulk dismissal to see the exact items grouped by host.
 A question or approval is eligible when the owning daemon establishes that
 its asker is gone. Older FYIs and standalone results without a decision
-can be marked reviewed. System recovery and items explicitly kept for a
+can be marked reviewed. The review log records this as a withdrawal of the
+request to review, with a "Marked reviewed in Older" note. System recovery and items explicitly kept for a
 decision stay open. Confirm sends the previewed generations back to their
 owning hosts. The receipt reports removals and items kept separately from
 the Your turn headline. A lost host reply stays unconfirmed until a receipt
@@ -414,9 +415,10 @@ can be read by retrying the same batch.
 
 The terminal offers the same preview with `tend review close-older`. Use
 `--preview --json` to save a preview and `--confirm PREVIEW_FILE` to confirm
-the eligible items from it. Web and iOS start in **Mine** when they have a
-targeted view of decisions this operator or device can take. **All** is one
-tap away and shows the full count. Clients without targeting start in All.
+the eligible items from it within an hour. Web and iOS start in **Mine** for
+the controller owner’s local queue, or for decisions the device can take
+with a decide-only pairing. **All** is one tap away and shows the full
+count. Other profiles start in All when there is no targeting.
 Supply an RFC 3339 `deadline` when asking with MCP, or `--deadline` when
 filing a review with the CLI.
 

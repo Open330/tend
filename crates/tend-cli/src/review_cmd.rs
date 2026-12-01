@@ -547,7 +547,7 @@ async fn close_older(
     json: bool,
 ) -> Result<()> {
     use std::io::{IsTerminal as _, Write as _};
-    use tend::collaboration::older::{Outcome, Request, Status, Target};
+    use tend::collaboration::older::{Outcome, Request, Status};
 
     let from_file = confirm.is_some();
     let preview: Outcome = match confirm {
@@ -561,19 +561,7 @@ async fn close_older(
     if !from_file {
         emit_older(&preview, json)?;
     }
-    let items: Vec<_> = preview
-        .hosts
-        .iter()
-        .flat_map(|host| {
-            host.items
-                .iter()
-                .filter(|entry| entry.status == Status::Eligible)
-                .map(move |entry| Target {
-                    host: host.host.clone(),
-                    item: entry.item.clone(),
-                })
-        })
-        .collect();
+    let items = preview.eligible();
     if preview_only || items.is_empty() {
         return if from_file {
             emit_older(&preview, json)
@@ -593,7 +581,15 @@ async fn close_older(
             return Ok(());
         }
     }
-    let confirmed = client.home_older(&Request::Confirm { items }).await?;
+    let confirmation = preview
+        .confirmation
+        .context("Older preview is missing its confirmation. Preview the items again.")?;
+    let confirmed = client
+        .home_older(&Request::Confirm {
+            items,
+            confirmation,
+        })
+        .await?;
     let mut hosts: std::collections::BTreeMap<_, Vec<_>> = confirmed
         .hosts
         .into_iter()

@@ -2532,6 +2532,7 @@ async fn tend_closes_a_question_whose_asker_is_gone_past_the_setting() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // A mixed batch exercises the same preview, confirmation and replay.
 async fn older_preview_keeps_live_deadline_and_changed_questions_and_acknowledges_fyi() {
     use crate::collaboration::{
         fyi,

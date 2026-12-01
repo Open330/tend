@@ -125,7 +125,15 @@ pub(super) async fn handle(
             }
             match &ctx.home_state {
                 Some(state) => match Box::pin(crate::dashboard::older::run(
-                    state, "owner", false, "owner", &surface, request,
+                    state,
+                    &crate::dashboard::older::Operator {
+                        profile: "owner",
+                        decide_only: false,
+                        actor: "owner",
+                        credential: "local_socket",
+                        surface: &surface,
+                    },
+                    request,
                 ))
                 .await
                 {

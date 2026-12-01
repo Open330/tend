@@ -1589,8 +1589,10 @@ function olderBatch(older) {
     const summary = isPreview ? S.olderExcluded(outcome.kept) : S.olderReport(outcome.removed, outcome.kept + batch.excluded, outcome.unconfirmed);
     box.append(el("p", "lane-note", summary));
   }
-  if (isPreview && items.length && canDecide()) {
-    box.append(button(S.olderApply(items.length), () => loadOlder({ action: "confirm", items }, outcome.kept), "btn small"));
+  if (isPreview && items.length && outcome?.confirmation && canDecide()) {
+    box.append(button(S.olderApply(items.length), () => loadOlder({
+      action: "confirm", items, confirmation: outcome.confirmation,
+    }, outcome.kept), "btn small"));
   }
   if (!isPreview && (batch.error || outcome?.unconfirmed > 0) && canDecide()) {
     box.append(button(S.retry, () => loadOlder(batch.request, batch.excluded), "btn small"));
@@ -1615,7 +1617,7 @@ async function loadOlder(request, excluded = 0) {
   } catch (error) {
     if (state.olderBatch !== batch) return;
     if (error.auth) return lostAccess(error);
-    batch.error = request.action === "confirm" ? S.olderLost : error.message;
+    batch.error = request.action === "confirm" && !error.status ? S.olderLost : error.message;
   } finally {
     batch.busy = false;
     render();

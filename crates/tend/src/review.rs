@@ -1824,7 +1824,7 @@ mod tests {
     async fn older_marks_only_standalone_non_blocking_results_reviewed() {
         use crate::collaboration::{
             older::{self, Fence, Kind, OnHost, Status},
-            CollaborationStore,
+            CollaborationOptions, CollaborationStore,
         };
         let reviews = ReviewStore::in_memory();
         let items = reviews
@@ -1847,7 +1847,7 @@ mod tests {
             })
             .await
             .unwrap();
-        let collaboration = CollaborationStore::in_memory(Default::default());
+        let collaboration = CollaborationStore::in_memory(CollaborationOptions::default());
         let registry = crate::state::Store::default();
         let request = OnHost {
             items: items

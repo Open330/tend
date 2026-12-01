@@ -1851,7 +1851,7 @@ test("Bulk Older confirms only eligible generations and reports kept items separ
   press("All (2)");
   press("Older (2)");
   const eligible = { id: "older-gone", generation: 7, kind: "question", title: "Old eligible question" };
-  postPlan.push({ status: 200, body: { kept: 1, hosts: [{ host: "mba", items: [
+  postPlan.push({ status: 200, body: { kept: 1, confirmation: "fixture-preview", hosts: [{ host: "mba", items: [
     { ...eligible, status: "eligible" },
     { id: "older-live", generation: 7, kind: "question", status: "kept", reason: "asker is still live" },
   ] }] } });
@@ -1867,7 +1867,7 @@ test("Bulk Older confirms only eligible generations and reports kept items separ
   press("Close or mark reviewed (1)");
   await settle();
   assert.deepEqual(JSON.parse(posts.at(-1).init.body), {
-    action: "confirm", items: [{ host: "mba", item: { id: "older-gone", kind: "question", generation: 7 } }],
+    action: "confirm", confirmation: "fixture-preview", items: [{ host: "mba", item: { id: "older-gone", kind: "question", generation: 7 } }],
   });
   assert.match(lanes.text, /1 removed · 1 kept/);
   status.home = 404;

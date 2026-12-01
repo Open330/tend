@@ -1,6 +1,13 @@
 //! Operator-authenticated Bulk Older across the controller's Fleet.
 
-use std::collections::{BTreeMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::LazyLock,
+};
+
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use hmac::{Hmac, Mac as _};
+use time::OffsetDateTime;
 
 use axum::{
     extract::State,
@@ -10,7 +17,7 @@ use axum::{
 use serde_json::{json, Value};
 
 use crate::collaboration::older::{
-    Fence, HostReceipt, Kind, OnHost, Outcome, Receipt, Request, Selection, Status,
+    Fence, HostReceipt, Kind, OnHost, Outcome, Receipt, Request, Selection, Status, Target,
 };
 use crate::fleet::{
     FleetHostSnapshot, FleetHostState, FleetOperation, HostAccessMode,
@@ -19,6 +26,64 @@ use crate::fleet::{
 use crate::fleet_decisions::{local_alias, FLEET_WRITE_TIMEOUT};
 
 use super::{decisions, home, server::AppState};
+
+/// A preview receipt authorizes only this profile, credential, scope and
+/// exact list. It can be retried for the same items while it is valid.
+#[derive(Clone, Copy)]
+pub(crate) struct Operator<'a> {
+    pub profile: &'a str,
+    pub decide_only: bool,
+    pub actor: &'a str,
+    pub credential: &'a str,
+    pub surface: &'a str,
+}
+
+static PREVIEW_KEY: LazyLock<[u8; 32]> = LazyLock::new(|| {
+    let mut key = [0; 32];
+    key[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    key[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    key
+});
+
+const PREVIEW_LIFETIME: i64 = 3600;
+
+fn preview_mac(operator: &Operator<'_>, expires: i64, items: &[Target]) -> Hmac<sha2::Sha256> {
+    let mut mac = Hmac::new_from_slice(&*PREVIEW_KEY).expect("valid HMAC key length");
+    let material = (
+        operator.profile,
+        operator.decide_only,
+        operator.credential,
+        operator.surface,
+        expires,
+        items,
+    );
+    mac.update(&serde_json::to_vec(&material).expect("Older targets serialize"));
+    mac
+}
+
+pub(super) fn sign(operator: &Operator<'_>, items: &[Target]) -> String {
+    let expires = OffsetDateTime::now_utc().unix_timestamp() + PREVIEW_LIFETIME;
+    let signature = URL_SAFE_NO_PAD.encode(
+        preview_mac(operator, expires, items)
+            .finalize()
+            .into_bytes(),
+    );
+    format!("{expires}.{signature}")
+}
+
+fn validates(operator: &Operator<'_>, items: &[Target], confirmation: &str) -> bool {
+    let Some((expires, signature)) = confirmation.split_once('.') else {
+        return false;
+    };
+    let (Ok(expires), Ok(signature)) = (expires.parse::<i64>(), URL_SAFE_NO_PAD.decode(signature))
+    else {
+        return false;
+    };
+    expires > OffsetDateTime::now_utc().unix_timestamp()
+        && preview_mac(operator, expires, items)
+            .verify_slice(&signature)
+            .is_ok()
+}
 
 pub(super) async fn handler(
     State(state): State<AppState>,
@@ -30,9 +95,15 @@ pub(super) async fn handler(
     else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    let (actor, _) = decisions::operator_identity(&state, &headers, device.as_deref());
-    let surface = if device.is_some() { "ios" } else { "web" };
-    match run(&state, &profile, decide_only, &actor, surface, request).await {
+    let (actor, credential) = decisions::operator_identity(&state, &headers, device.as_deref());
+    let operator = Operator {
+        profile: &profile,
+        decide_only,
+        actor: &actor,
+        credential: &credential.to_string(),
+        surface: if device.is_some() { "ios" } else { "web" },
+    };
+    match run(&state, &operator, request).await {
         Ok(outcome) => Json(outcome).into_response(),
         Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response(),
     }
@@ -40,10 +111,7 @@ pub(super) async fn handler(
 
 pub(crate) async fn run(
     state: &AppState,
-    profile: &str,
-    decide_only: bool,
-    actor: &str,
-    surface: &str,
+    operator: &Operator<'_>,
     request: Request,
 ) -> Result<Outcome, String> {
     let hosts = match &state.fleet {
@@ -53,10 +121,19 @@ pub(crate) async fn run(
     let local = local_alias(&hosts);
     let (confirm, groups) = match request {
         Request::Preview { selection } => {
-            let board = home::scoped_board(state, 100, profile, decide_only).await;
+            let board =
+                home::scoped_board(state, 100, operator.profile, operator.decide_only).await;
             (false, preview_groups(&board, selection, &local))
         }
-        Request::Confirm { items } => {
+        Request::Confirm {
+            items,
+            confirmation,
+        } => {
+            if !validates(operator, &items, &confirmation) {
+                return Err(
+                    "This Older preview is invalid or expired. Preview the items again.".into(),
+                );
+            }
             let mut groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
             let mut seen = HashSet::new();
             for target in items {
@@ -80,20 +157,22 @@ pub(crate) async fn run(
             let action = OnHost {
                 items,
                 confirm,
-                actor: actor.into(),
-                surface: surface.into(),
+                actor: operator.actor.into(),
+                surface: operator.surface.into(),
             };
             let items = on_host(state, is_local, host, action).await;
             HostReceipt { host: alias, items }
         }
     }))
     .await;
-    let outcome = Outcome::new(replies);
+    let mut outcome = Outcome::new(replies);
     if confirm {
         decisions::audit(state.decision_audit.as_ref(), json!({
             "at": time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).ok(),
-            "by": actor, "action": "close_older", "surface": surface, "outcome": outcome,
+            "by": operator.actor, "action": "close_older", "surface": operator.surface, "outcome": outcome,
         })).await;
+    } else {
+        outcome.confirmation = Some(sign(operator, &outcome.eligible()));
     }
     Ok(outcome)
 }
@@ -241,4 +320,51 @@ fn exact_receipts(action: &OnHost, receipts: &[Receipt]) -> bool {
                 Status::Unconfirmed => false,
             }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_older_preview_is_bound_to_its_exact_operator_and_scope() {
+        let operator = Operator {
+            profile: "owner",
+            decide_only: false,
+            actor: "web:owner",
+            credential: "signed-in-account",
+            surface: "web",
+        };
+        let items = vec![Target {
+            host: "local".into(),
+            item: Fence {
+                id: "rv_result".into(),
+                kind: Kind::Result,
+                generation: 4,
+            },
+        }];
+        let confirmation = sign(&operator, &items);
+        assert!(validates(&operator, &items, &confirmation));
+        assert!(!validates(&operator, &[], &confirmation));
+        for other in [
+            Operator {
+                profile: "other",
+                ..operator
+            },
+            Operator {
+                decide_only: true,
+                ..operator
+            },
+            Operator {
+                credential: "paired-device",
+                ..operator
+            },
+            Operator {
+                surface: "mac",
+                ..operator
+            },
+        ] {
+            assert!(!validates(&other, &items, &confirmation));
+        }
+    }
 }

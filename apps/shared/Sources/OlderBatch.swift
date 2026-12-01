@@ -7,14 +7,14 @@ struct TendOlderSelection: Hashable, Sendable {
 
 enum TendOlderRequest: Sendable {
     case preview([TendOlderSelection])
-    case confirm([TendOlderOutcome.Target])
+    case confirm([TendOlderOutcome.Target], confirmation: String)
 
     var wire: [String: Any] {
         switch self {
         case .preview(let selection):
             return ["action": "preview", "selection": selection.map { ["host": $0.host, "id": $0.id] }]
-        case .confirm(let targets):
-            return ["action": "confirm", "items": targets.map(\.wire)]
+        case .confirm(let targets, let confirmation):
+            return ["action": "confirm", "items": targets.map(\.wire), "confirmation": confirmation]
         }
     }
 }
@@ -75,6 +75,7 @@ struct TendOlderOutcome: Decodable, Sendable {
     let removed: Int
     let kept: Int
     let unconfirmed: Int
+    let confirmation: String?
 
     var eligible: [Target] {
         hosts.flatMap { host in
@@ -127,9 +128,10 @@ struct TendOlderSheet: View {
                 Button(result == nil ? String(localized: "Cancel") : String(localized: "Done")) { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Spacer()
-                if result == nil || (result?.unconfirmed ?? 0) > 0, let items = preview?.eligible, !items.isEmpty {
+                if result == nil || (result?.unconfirmed ?? 0) > 0, let items = preview?.eligible,
+                   let confirmation = preview?.confirmation, !items.isEmpty {
                     Button(error == nil && result == nil ? String(localized: "Close or mark reviewed (\(items.count))") : String(localized: "Retry")) {
-                        Task { await submit(items) }
+                        Task { await submit(items, confirmation: confirmation) }
                     }
                     .disabled(busy)
                 }
@@ -170,14 +172,14 @@ struct TendOlderSheet: View {
         }
     }
 
-    private func submit(_ items: [TendOlderOutcome.Target]) async {
+    private func submit(_ items: [TendOlderOutcome.Target], confirmation: String) async {
         busy = true
         error = nil
         defer { busy = false }
         do {
-            result = try await perform(.confirm(items))
+            result = try await perform(.confirm(items, confirmation: confirmation))
         } catch {
-            self.error = String(localized: "Tend could not confirm the outcome. Retry to check the same items.")
+            self.error = error.localizedDescription
         }
     }
 }
