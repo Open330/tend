@@ -2649,7 +2649,7 @@ private let onboardingTestReleases = [
 ]
 
 @Test func onboardingOpensNothingOnFirstLaunch() {
-    // Home's Start a task box is the first screen; the guide waits in Help.
+    // The first run opens Home. The guide is available from Help.
     #expect(OnboardingPreferences.launchPresentation(
         currentVersion: "0.2.0", completedVersion: nil, releases: onboardingTestReleases
     ) == nil)

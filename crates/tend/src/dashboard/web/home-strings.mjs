@@ -66,7 +66,7 @@ const EN = {
   finishedEmpty: "No recent activity.",
   noWork: "No tasks yet",
   noWorkBody: "Start a task in Tend for Mac, or with the tend command in a terminal. It shows up here, and in Your turn when the agent needs you.",
-  startWork: "Start a task",
+  startWork: "Start task",
   startProject: "Project",
   startAgent: "Agent",
   startCheckout: "Where to edit",

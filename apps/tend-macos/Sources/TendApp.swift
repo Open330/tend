@@ -279,7 +279,7 @@ struct TendApp: App {
             TendEditorMenuCommands()
             OnboardingMenuCommands()
             CommandGroup(after: .newItem) {
-                Button("Start Tend Work…") { model.presentWorkStart() }
+                Button("Start task") { model.presentStartTask() }
                     .keyboardShortcut("n", modifiers: [.command, .option])
                     .disabled(!commandState.isConnected || commandState.isStartingWork)
                 Button("Open Live Watch") { model.select(.watch) }
@@ -294,7 +294,7 @@ struct TendApp: App {
                 Button("New Default Agent") { Task { await model.quickStartAgent() } }
                     .keyboardShortcut("t", modifiers: [.command, .option])
                     .disabled(!commandState.isConnected || commandState.isStartingAgent)
-                Button("New Agent…") { model.presentNewAgent() }
+                Button("Add agent…") { model.presentNewAgent() }
                     .keyboardShortcut("t", modifiers: [.command, .option, .shift])
                     .disabled(!commandState.isConnected || commandState.isStartingAgent)
             }

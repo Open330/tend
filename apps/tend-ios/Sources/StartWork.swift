@@ -174,7 +174,7 @@ struct StartWorkView: View {
                             }
                             .accessibilityIdentifier("workHost")
                             if options?.task != nil {
-                                Toggle(String(localized: "Use a team"), isOn: $useTeam)
+                                Toggle(String(localized: "Use a team or route"), isOn: $useTeam)
                             }
                             if let options, options.allowed, usesPipeline {
                                 if options.pipelines.isEmpty {
@@ -209,7 +209,7 @@ struct StartWorkView: View {
             }
             .scrollContentBackground(.hidden)
             .background(TendSurface.panel)
-            .navigationTitle(String(localized: "Start a task"))
+            .navigationTitle(String(localized: "Start task"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

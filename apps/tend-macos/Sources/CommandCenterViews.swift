@@ -108,7 +108,7 @@ struct WorkCommandCenterView: View {
                                     .foregroundStyle(.secondary)
                             }
                             Spacer(minLength: 8)
-                            Button("Start your first Work") { model.presentWorkStart() }
+                            Button("Start task") { model.presentStartTask() }
                                 .buttonStyle(.tendSecondary)
                         }
                         .padding(14)
@@ -480,9 +480,9 @@ struct WorkCommandCenterView: View {
             }
             .buttonStyle(.tendSecondary)
             Button {
-                model.presentWorkStart()
+                model.presentStartTask()
             } label: {
-                Label("Start Work", systemImage: "play.fill")
+                Label("Start task", systemImage: "play.fill")
             }
             .buttonStyle(.tendPrimary)
             .disabled(!model.isConnected || model.isStartingWork)

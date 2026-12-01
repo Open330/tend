@@ -122,13 +122,16 @@ seen() { "$AX" find "$PID" "$@" >/dev/null 2>&1; }
 wait_for() { local limit=$1; shift; local i; for ((i = 0; i < limit * 2; i++)); do seen "$@" && return 0; sleep 0.5; done; return 1; }
 wait_gone() { local limit=$1; shift; local i; for ((i = 0; i < limit * 2; i++)); do seen "$@" || return 0; sleep 0.5; done; return 1; }
 
-wait_for 90 "tend.startTask.draft" || fail "Home never showed the Start a task box"
+wait_for 90 "tend.startTask.open" || fail "Home never showed Start task"
 read -r screen_w screen_h < <(system_profiler SPDisplaysDataType 2>/dev/null \
   | sed -n "s/.*Resolution: \([0-9]*\) x \([0-9]*\).*/\1 \2/p" | head -1)
 "$AX" raise "$PID" 0 30 "${screen_w:-1024}" "$(( ${screen_h:-768} - 110 ))" || true
 osascript -e "tell application \"System Events\" to set frontmost of (first process whose unix id is $PID) to true" >/dev/null 2>&1 || true
 log "Home is up at $(elapsed)s"
 shot home
+for _ in $(seq 1 60); do "$AX" enabled "$PID" "tend.startTask.open" && break; sleep 0.5; done
+press "tend.startTask.open" || fail "opening Start task"
+wait_for 10 "tend.startTask.draft" || fail "the task composer did not open"
 
 # The task and the folder, typed as a person would.
 click "tend.startTask.draft" || fail "the task field"
@@ -188,7 +191,7 @@ log "back to the draft at $(elapsed)s"
 # A worktree gives the task its own branch, which Create PR needs.
 if ! "$AX" press "$PID" "Use a separate worktree" AXButton; then
   # Older builds named both segments after the group: the second is it.
-  f=$("$AX" find "$PID" "Where it runs" AXButton) || fail "the worktree choice"
+  f=$("$AX" find "$PID" "Where to edit" AXButton) || fail "the worktree choice"
   set -- $f; cliclick "c:$(( $1 + $3 + $3 / 2 + 2 )),$(( $2 + $4 / 2 ))"
 fi
 sleep 1

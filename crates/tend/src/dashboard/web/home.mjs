@@ -2715,8 +2715,6 @@ function renderHeader(board) {
   // Shown to whoever may write, like the Mac's; where this host turned
   // dashboard starts off, the sheet says so instead of starting.
   $("start-work").hidden = !canWrite();
-  // The empty Home offers the same start where it is allowed at all.
-  $("empty-start-work").hidden = !canWrite();
 }
 
 function fillSelect(select, all, values, current) {
@@ -2814,6 +2812,7 @@ function render() {
   // queue-only read keeps the plain lanes).
   const nothing = board.empty && quiet && !board.partial && Boolean(state.data.decisions || state.data.server) && Boolean(state.data.server || state.data.fleet) && historyComplete(state.data.history, (state.data.server?.hosts || state.data.fleet?.hosts || []).map((host) => host.alias)) && !board.reviewedCount;
   $("empty-board").hidden = !nothing;
+  $("empty-start-hint").hidden = canWrite() && Boolean(state.data.access?.capabilities?.work_start);
   lanes.hidden = nothing;
   const columns = LANES.map((lane) => renderLane(lane, board.lanes[lane]));
   if (board.backlog?.length) columns.unshift(renderBacklog(board.backlog));
@@ -3306,7 +3305,6 @@ function dropPrivate() {
   $("filter-label").textContent = S.filter;
   for (const menu of document.querySelectorAll("details.menu[open]")) menu.open = false;
   $("start-work").hidden = true;
-  $("empty-start-work").hidden = true;
   $("start-work-id").value = "";
   $("start-body").value = "";
   $("start-project").replaceChildren();
@@ -3470,7 +3468,6 @@ function currentBoard({ filtered = true } = {}) {
 
 function wireStartWork() {
   const dialog = $("start-dialog");
-  $("empty-start-work").addEventListener("click", () => $("start-work").click());
   const project = $("start-project");
   const agent = $("start-agent");
   const checkout = $("start-checkout");

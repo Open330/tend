@@ -61,6 +61,16 @@
         }
       }
     },
+    "Add agent…" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "에이전트 추가…"
+          }
+        }
+      }
+    },
     "Agent results and decisions" : {
       "localizations" : {
         "ko" : {
@@ -97,6 +107,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "체크아웃 · %@"
+          }
+        }
+      }
+    },
+    "Choose Start task or press ⌥⌘N." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "작업 시작을 선택하거나 ⌥⌘N을 누르세요."
           }
         }
       }
@@ -167,6 +187,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "PR 만들기…"
+          }
+        }
+      }
+    },
+    "Describe the task. Use Task options to choose a team or route." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "작업을 설명하세요. 작업 옵션에서 팀 또는 라우트를 선택할 수 있습니다."
           }
         }
       }
@@ -341,6 +371,16 @@
         }
       }
     },
+    "No tasks yet" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "아직 작업이 없습니다"
+          }
+        }
+      }
+    },
     "Nothing to clean up." : {
       "localizations" : {
         "ko" : {
@@ -387,6 +427,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "풀 리퀘스트를 열었습니다."
+          }
+        }
+      }
+    },
+    "Optional. Choose a default project folder for new tasks and agents." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "선택 사항입니다. 새 작업과 에이전트에 사용할 기본 프로젝트 폴더를 선택하세요."
           }
         }
       }
@@ -4437,6 +4487,16 @@
         }
       }
     },
+    "Start task" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "작업 시작"
+          }
+        }
+      }
+    },
     "Start Work with a team…" : {
       "localizations" : {
         "ko" : {
@@ -4473,6 +4533,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "둘러보기"
+          }
+        }
+      }
+    },
+    "Task options" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "작업 옵션"
           }
         }
       }
@@ -4832,7 +4902,17 @@
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "별도 worktree 사용"
+            "value" : "별도 워크트리 사용"
+          }
+        }
+      }
+    },
+    "Use a team or route" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "팀 또는 라우트 사용"
           }
         }
       }
@@ -4847,12 +4927,32 @@
         }
       }
     },
+    "Use the window actions to go to anything, start a task, or open a new shell. Add an agent from the More menu." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "윈도우의 버튼으로 항목을 검색하거나 작업을 시작하거나 새 셸을 여세요. 더 보기 메뉴에서 에이전트를 추가하세요."
+          }
+        }
+      }
+    },
     "Use this checkout" : {
       "localizations" : {
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "이 체크아웃 사용"
+            "value" : "현재 체크아웃 사용"
+          }
+        }
+      }
+    },
+    "Use this checkout for both tasks" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "두 작업에 현재 체크아웃 사용"
           }
         }
       }
@@ -4883,6 +4983,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "작업할 곳"
+          }
+        }
+      }
+    },
+    "Where to edit" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "수정할 위치"
           }
         }
       }

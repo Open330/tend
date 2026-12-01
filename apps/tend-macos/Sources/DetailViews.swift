@@ -1418,9 +1418,6 @@ struct TendEmptyDetail: View {
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
             HStack {
-                Button("Start Work") { model.presentWorkStart() }
-                    .buttonStyle(.tendPrimary)
-                    .disabled(!model.isConnected || model.isStartingWork)
                 Button("Open Live Watch") { model.select(.watch) }
                     .buttonStyle(.tendSecondary)
                 Button("New Shell") { model.createShell() }
