@@ -318,16 +318,12 @@ struct FleetHomeView: View {
 
     // MARK: - Board
 
-    private var approvalSessions: [String: Set<String>] {
-        var sessions: [String: Set<String>] = [:]
-        let local = decisionFeed.queue.map { [(alias: homeBoard.localHostAlias, queue: $0)] } ?? []
-        let remote = decisionFeed.remoteQueues.map { (alias: $0.host.alias, queue: $0.queue) }
-        for (alias, queue) in local + remote {
-            for case .agentWaiting(let waiting) in queue.items where waiting.providerApprovals?.isEmpty == false {
-                sessions[alias, default: []].insert(waiting.sessionID)
-            }
-        }
-        return sessions
+    private var approvalSessions: Set<String> {
+        Set(decisionFeed.queue?.items.compactMap { item -> String? in
+            guard case .agentWaiting(let waiting) = item,
+                  waiting.providerApprovals?.isEmpty == false else { return nil }
+            return waiting.sessionID
+        } ?? [])
     }
 
     /// The decisions Home shows under the same host and project filters as
@@ -784,7 +780,7 @@ struct FleetLaneColumn: View {
     var cardSpace: Namespace.ID?
     var movedFrom: [String: FleetLane] = [:]
     var layout: FleetCardLayout = .emphasis
-    var approvalSessions: [String: Set<String>] = [:]
+    var approvalSessions: Set<String> = []
     @State private var turnFilter: TurnFilter = .all
     @State private var showsEarlier = false
     @State private var showsProbable = false
@@ -853,9 +849,9 @@ struct FleetLaneColumn: View {
         case .work(let work):
             turnFilter.includes(.waiting(
                 state: work.focus?.agent.state,
-                hasApproval: work.focus.map {
-                    approvalSessions[$0.host.alias]?.contains($0.agent.agentSessionID) == true
-                } ?? false
+                hasApproval: (work.agents + work.helpers).contains {
+                    $0.host.local && approvalSessions.contains($0.agent.agentSessionID)
+                }
             ))
         }
     }

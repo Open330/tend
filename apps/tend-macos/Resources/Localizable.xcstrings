@@ -171,6 +171,16 @@
         }
       }
     },
+    "Commands you sent to agents and their replies." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "에이전트에 보낸 명령과 에이전트의 답장을 볼 수 있습니다."
+          }
+        }
+      }
+    },
     "Could not mark as reviewed: %@" : {
       "localizations" : {
         "ko" : {
@@ -4557,6 +4567,16 @@
         }
       }
     },
+    "Start an agent with ⌥⌘T or Work with ⌥⌘N, jump to whichever agent needs you with ⌘J, and check Your turn on Home." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "⌥⌘T로 에이전트를, ⌥⌘N으로 작업을 시작하세요. ⌘J로 응답을 기다리는 에이전트로 이동할 수 있습니다. 홈에서 내 차례를 확인하세요."
+          }
+        }
+      }
+    },
     "Start in this checkout anyway" : {
       "localizations" : {
         "ko" : {
@@ -4623,6 +4643,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "작업 옵션"
+          }
+        }
+      }
+    },
+    "The strip on the left edge switches between Home, Explore, Messages, Ask, Shells, and Files." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "왼쪽 막대에서 홈, 탐색, 메시지, 질문, 셸, 파일 사이를 전환할 수 있습니다."
           }
         }
       }

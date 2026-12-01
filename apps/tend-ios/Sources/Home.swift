@@ -108,9 +108,6 @@ struct HomeView: View {
                             .padding(16)
                         }
                         .accessibilityIdentifier("laneList-\(lane.rawValue)")
-                        .onChange(of: model.focusedDecision) { _, id in
-                            if let id { withAnimation { proxy.scrollTo(id, anchor: .top) } }
-                        }
                     }
                     .refreshable { await model.refresh(); await model.refreshHistory() }
                     .tag(lane)
@@ -270,9 +267,6 @@ struct LaneColumn: View {
                     .padding(.bottom, 12)
                 }
                 .accessibilityIdentifier("laneList-\(lane.rawValue)")
-                .onChange(of: model.focusedDecision) { _, id in
-                    if let id, lane == .yourTurn { withAnimation { proxy.scrollTo(id, anchor: .top) } }
-                }
             }
             .refreshable { await model.refresh(); await model.refreshHistory() }
         }
@@ -304,7 +298,12 @@ struct LaneContent: View {
         .frame(maxWidth: 760, alignment: .leading)
         .frame(maxWidth: .infinity)
         .onChange(of: model.focusedDecision) { _, id in
-            if lane == .yourTurn, id != nil { turnFilter = .all }
+            guard lane == .yourTurn, let id else { return }
+            turnFilter = .all
+            Task { @MainActor in
+                await Task.yield()
+                revealDecision(id)
+            }
         }
     }
 

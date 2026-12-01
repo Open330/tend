@@ -358,9 +358,9 @@ private struct OnboardingWelcomePage: View {
                     Text("Every tmux pane on every host, live, whether or not Tend started it.")
                 }
                 OnboardingSurfaceCard(systemImage: TendSidebarMode.inbox.systemImage) {
-                    Text("Inbox")
+                    Text("Messages")
                 } detail: {
-                    Text("Agents waiting on you: a question, a choice, or an error.")
+                    Text("Commands you sent to agents and their replies.")
                 }
                 OnboardingSurfaceCard(systemImage: TendSidebarMode.ask.systemImage) {
                     Text("Ask")
@@ -1130,7 +1130,7 @@ private struct OnboardingWorkbenchPage: View {
                 OnboardingAnatomyRow(systemImage: "sidebar.squares.left") {
                     Text("Activity bar")
                 } detail: {
-                    Text("The strip on the left edge switches between Work, Explore, Inbox, Ask, Shells, and Files.")
+                    Text("The strip on the left edge switches between Home, Explore, Messages, Ask, Shells, and Files.")
                 }
                 OnboardingAnatomyRow(systemImage: "sidebar.left") {
                     Text("Side bar")
@@ -1223,8 +1223,8 @@ private struct OnboardingFlowPage: View {
                     Text("Agents run in stages and hand their results to the next stage.")
                 }
                 OnboardingFlowArrow()
-                OnboardingFlowNode(systemImage: TendSidebarMode.inbox.systemImage) {
-                    Text("Inbox")
+                OnboardingFlowNode(systemImage: "house") {
+                    Text("Your turn")
                 } detail: {
                     Text("An agent that needs a decision or an answer shows up here.")
                 }
@@ -1309,7 +1309,7 @@ private struct OnboardingDonePage: View {
                 .foregroundStyle(Color.accentColor)
             Text("You're ready")
                 .font(TendType.page)
-            Text("Start an agent with ⌥⌘T or Work with ⌥⌘N, jump to whichever agent needs you with ⌘J, and keep an eye on the Inbox.")
+            Text("Start an agent with ⌥⌘T or Work with ⌥⌘N, jump to whichever agent needs you with ⌘J, and check Your turn on Home.")
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
