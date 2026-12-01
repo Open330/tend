@@ -471,6 +471,11 @@ fn no_commits(branch: &str, path: &str, uncommitted: bool, offered: bool) -> Str
     )
 }
 
+/// How long "Commit them" may run, from its start, before it stops itself:
+/// short of the finish limit, so Git's index lock is never left behind by
+/// the kill at that limit.
+const COMMIT_BUDGET: std::time::Duration = std::time::Duration::from_secs(80);
+
 /// Commit the task's uncommitted changes the preview listed
 /// ([`CommitOffer`]), exactly as listed, on the task's branch.
 ///
@@ -491,6 +496,9 @@ async fn pr_commit_with(
     token: &str,
     tools: &Tools,
 ) -> Result<CommitDone> {
+    // The locked commit must end well before the finish command's limit
+    // (`tend::task_control::FINISH_LIMITS`, which kills this process).
+    let deadline = std::time::Instant::now() + COMMIT_BUDGET;
     let preview = pr_preview_with(client, identity, tools).await?;
     let Some(offer) = preview
         .commit
@@ -516,7 +524,7 @@ async fn pr_commit_with(
         renew(client, identity, &hold)
             .await
             .map_err(anyhow::Error::msg)?;
-        let made = task_commit::commit(&checkout, &branch, &offer.plan)?;
+        let made = task_commit::commit(&checkout, &branch, &offer.plan, deadline)?;
         Ok(CommitDone {
             commit: made.commit,
             branch: branch.clone(),
@@ -1430,6 +1438,15 @@ fn run(program: &str, args: &[&str], dir: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The commit stops itself well before the finish limit kills it.
+    #[test]
+    fn the_commit_budget_ends_before_the_finish_limit() {
+        assert!(
+            COMMIT_BUDGET + std::time::Duration::from_secs(30)
+                <= tend::task_control::FINISH_LIMITS.timeout
+        );
+    }
 
     #[test]
     fn uncommitted_changes_say_how_to_commit_them() {

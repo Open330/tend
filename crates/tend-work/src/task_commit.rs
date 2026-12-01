@@ -13,6 +13,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
@@ -376,23 +377,67 @@ pub struct Committed {
 /// Git is busy in the checkout, the checkout moved or was staged since the
 /// preview, Git has no author identity, or Git fails before the branch
 /// moved.
-pub fn commit(checkout: &WorkCheckout, branch: &str, plan: &CommitPlan) -> Result<Committed> {
-    commit_with(checkout, branch, plan, |_| {})
+pub fn commit(
+    checkout: &WorkCheckout,
+    branch: &str,
+    plan: &CommitPlan,
+    deadline: Instant,
+) -> Result<Committed> {
+    // Whoever runs this may kill it at its own limit; the lock must be gone
+    // well before then, so the locked step needs real time left to start.
+    if deadline.saturating_duration_since(Instant::now()) < MIN_LOCKED {
+        bail!("Not enough time left to commit safely; try again.");
+    }
+    commit_with(checkout, branch, plan, deadline, |_, _| {})
 }
 
-#[allow(clippy::too_many_lines)] // one locked step: check, commit, refresh
+/// The least time the locked step starts with.
+const MIN_LOCKED: Duration = Duration::from_secs(10);
+
+/// Where [`commit_with`]'s test hook runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// The index lock was just taken.
+    Locked,
+    /// The commit is on the branch; the index refresh is next.
+    BeforeRefresh,
+}
+
 fn commit_with(
     checkout: &WorkCheckout,
     branch: &str,
     plan: &CommitPlan,
-    before_refresh: impl FnOnce(&Path),
+    deadline: Instant,
+    mut hook: impl FnMut(Stage, &Path),
 ) -> Result<Committed> {
     if plan.files.is_empty() || plan.tree.is_empty() {
         bail!("Nothing of the task's is left to commit.");
     }
     let root = git::toplevel(Path::new(&checkout.path))
         .context("the task's folder is not a Git checkout")?;
+    // Every Git command from here on runs under `deadline` (killed at it,
+    // refused after it), so the lock is released on this side of any outer
+    // limit rather than orphaned by a kill.
+    let socket =
+        std::env::var_os("TEND_SOCKET").map_or_else(tend::paths::default_socket, PathBuf::from);
+    let scope = crate::subprocess::Scope {
+        socket,
+        deadline,
+        cancel: None,
+    };
+    crate::subprocess::with_scope(scope, || locked(&root, branch, plan, &mut hook))
+}
+
+#[allow(clippy::too_many_lines)] // one locked step: check, commit, refresh
+fn locked(
+    root: &Path,
+    branch: &str,
+    plan: &CommitPlan,
+    hook: &mut impl FnMut(Stage, &Path),
+) -> Result<Committed> {
+    let root = root.to_path_buf();
     let lock = IndexLock::take(&root)?;
+    hook(Stage::Locked, &root);
     let changed = || anyhow::anyhow!("The task's checkout changed since you looked; check again.");
     let on = git::git(&root, ["symbolic-ref", "--quiet", "HEAD"]).map_err(|_| changed())?;
     let head =
@@ -448,7 +493,7 @@ fn commit_with(
         ],
     )
     .map_err(|_| anyhow::anyhow!("The task's branch moved since you looked; check again."))?;
-    before_refresh(&root);
+    hook(Stage::BeforeRefresh, &root);
     // The committed paths take the new commit's entries in a copy of the
     // index, which then replaces it, still under the lock; whatever else
     // the person staged stays staged. The commit stands either way.
@@ -508,6 +553,40 @@ mod tests {
             .unwrap();
         assert!(out.status.success(), "git {args:?}: {out:?}");
         String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    fn soon() -> Instant {
+        Instant::now() + Duration::from_secs(60)
+    }
+
+    /// Out of time once the lock is held: the Git command is cut off, the
+    /// lock goes with the error, nothing moved, and Git works again. With
+    /// too little time left the lock is never taken.
+    #[test]
+    fn running_out_of_time_under_the_lock_leaves_no_lock_behind() {
+        let (_dir, repo, checkout) = started();
+        std::fs::write(repo.join("a.txt"), "two\n").unwrap();
+        let head = run(&repo, &["rev-parse", "HEAD"]);
+        let planned = plan(&checkout, &head, "t").unwrap().unwrap();
+        let lock =
+            PathBuf::from(run(&repo, &["rev-parse", "--absolute-git-dir"])).join("index.lock");
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let mut was_locked = false;
+        let result = commit_with(&checkout, "main", &planned, deadline, |stage, _| {
+            if stage == Stage::Locked {
+                was_locked = lock.exists();
+                std::thread::sleep(Duration::from_millis(400));
+            }
+        });
+        assert!(was_locked, "the lock was taken");
+        assert!(result.is_err());
+        assert!(!lock.exists(), "no orphaned index.lock");
+        assert_eq!(run(&repo, &["rev-parse", "HEAD"]), head);
+        run(&repo, &["add", "a.txt"]);
+        // Too little time left to start: refused before locking.
+        let close = Instant::now() + Duration::from_secs(1);
+        assert!(commit(&checkout, "main", &planned, close).is_err());
+        assert!(!lock.exists());
     }
 
     /// A checkout task on `main` whose person had `mine.txt` edited at start.
@@ -580,7 +659,7 @@ mod tests {
         // A change after the preview is not in the commit: the tree is the
         // one shown.
         std::fs::write(repo.join("a.txt"), "three\n").unwrap();
-        let made = commit(&checkout, "main", &plan).unwrap();
+        let made = commit(&checkout, "main", &plan, soon()).unwrap();
         assert!(made.index_warning.is_none(), "{made:?}");
         let made = made.commit;
         assert_eq!(run(&repo, &["rev-parse", "HEAD"]), made);
@@ -607,7 +686,7 @@ mod tests {
         let again = plan_again(&checkout, &repo);
         run(&repo, &["commit", "-qam", "someone else"]);
         let moved = run(&repo, &["rev-parse", "HEAD"]);
-        assert!(commit(&checkout, "main", &again).is_err());
+        assert!(commit(&checkout, "main", &again, soon()).is_err());
         assert_eq!(run(&repo, &["rev-parse", "HEAD"]), moved);
     }
 
@@ -639,28 +718,32 @@ mod tests {
         std::fs::write(repo.join("keep.txt"), "three\n").unwrap();
         run(&repo, &["add", "keep.txt"]);
         std::fs::write(repo.join("keep.txt"), "two\n").unwrap();
-        assert!(commit(&checkout, "main", &planned).is_err());
+        assert!(commit(&checkout, "main", &planned, soon()).is_err());
         assert_eq!(run(&repo, &["rev-parse", "HEAD"]), head);
         assert_eq!(run(&repo, &["show", ":keep.txt"]), "three");
         run(&repo, &["reset", "-q", "--", "keep.txt"]);
         // The checkout moved to another branch: refused.
         let planned = plan(&checkout, &head, "t").unwrap().unwrap();
         run(&repo, &["checkout", "-q", "-b", "other"]);
-        assert!(commit(&checkout, "main", &planned).is_err());
+        assert!(commit(&checkout, "main", &planned, soon()).is_err());
         assert_eq!(run(&repo, &["rev-parse", "main"]), head);
         run(&repo, &["checkout", "-q", "main"]);
         // Git is busy (its index locked): refused before anything moves.
         let lock =
             PathBuf::from(run(&repo, &["rev-parse", "--absolute-git-dir"])).join("index.lock");
         std::fs::write(&lock, "").unwrap();
-        assert!(commit(&checkout, "main", &planned).is_err());
+        assert!(commit(&checkout, "main", &planned, soon()).is_err());
         std::fs::remove_file(&lock).unwrap();
         assert_eq!(run(&repo, &["rev-parse", "main"]), head);
         // Between the checks and the refresh, a person stages another
         // version and switches branches: Git refuses both while the lock
         // stands, so the refresh never drops what they did.
         let tried = std::cell::RefCell::new(Vec::new());
-        let made = commit_with(&checkout, "main", &planned, |root| {
+        let later = Instant::now() + Duration::from_secs(60);
+        let made = commit_with(&checkout, "main", &planned, later, |stage, root| {
+            if stage != Stage::BeforeRefresh {
+                return;
+            }
             std::fs::write(root.join("keep.txt"), "staged in between\n").unwrap();
             for args in [
                 &["add", "keep.txt"][..],
@@ -696,7 +779,7 @@ mod tests {
         let plan = plan(&checkout, &head, "t").unwrap().unwrap();
         assert!(plan.files.is_empty());
         assert_eq!(plan.left_out.len(), 1);
-        assert!(commit(&checkout, "main", &plan).is_err());
+        assert!(commit(&checkout, "main", &plan, soon()).is_err());
         // Without a start snapshot there is no plan.
         let bare = WorkCheckout {
             start_snapshot: None,
