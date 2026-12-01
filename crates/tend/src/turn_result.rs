@@ -53,6 +53,28 @@ pub fn ended_turn(transition: &Transition) -> Option<&Agent> {
     .then_some(agent)
 }
 
+// The local Codex wrapper first has to see the rollout held open by the
+// launched process. A quick turn can finish before that proof is published.
+async fn turn_binding(
+    store: &SharedStore,
+    agent: &Agent,
+) -> Option<crate::launch_identity::LaunchBinding> {
+    let delays: &[u64] = if agent.kind == crate::AgentKind::Codex {
+        &[0, 150, 400, 900, 1_500]
+    } else {
+        &[0]
+    };
+    for &delay in delays {
+        if delay != 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
+        if let Some(binding) = store.launch_bound_work(&agent.session_id).await {
+            return Some(binding);
+        }
+    }
+    None
+}
+
 /// File `agent`'s ended turn as its task's result. `None` when the turn is
 /// not a task agent's, is no longer its current turn, or something newer
 /// already stands on the Work (see [`ReviewStore::create_turn_result`]).
@@ -63,7 +85,7 @@ pub async fn file(
     agent: &Agent,
 ) -> Option<ReviewItem> {
     let response = agent.last_response.as_deref()?;
-    let binding = store.launch_bound_work(&agent.session_id).await?;
+    let binding = turn_binding(store, agent).await?;
     if binding.alias.is_some() {
         return None;
     }
@@ -99,6 +121,12 @@ pub async fn file(
             return None;
         }
     };
+    // Checks can take minutes. Reconfirm the Codex launch before filing.
+    if agent.kind == crate::AgentKind::Codex
+        && store.launch_bound_work(&agent.session_id).await.as_ref() != Some(&binding)
+    {
+        return None;
+    }
     // Held across the final checks and the filing, so the Work is not
     // closed in between; the review transaction refuses a turn an
     // acceptance, the agent's own result or a later turn has overtaken.

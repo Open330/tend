@@ -62,24 +62,16 @@ pub fn probe(pane: &str, cwd: &Path, launch_id: &str) -> Result<Report> {
 }
 
 /// Watch an agent tend just launched in `pane` until it can work, for at
-/// most `timeout`: [`prepare`] for one with no prompt, or, for one given
-/// its first prompt on the command line, until it works on it (answering
-/// the same startup dialogs). Only a `fresh` launch (a new conversation)
-/// is read for the usage-limit and sign-in screens.
+/// most `timeout`. A fresh launch can be read for limits and sign-in.
 pub fn watch_launch(
     pane: &str,
     cwd: &Path,
     launch_id: &str,
     bypass: bool,
-    prompted: bool,
+    mode: Mode,
     fresh: bool,
     timeout: Duration,
 ) -> Result<Report> {
-    let mode = if prompted {
-        Mode::Prompted
-    } else {
-        Mode::Prepare
-    };
     prepare_inner(pane, cwd, launch_id, bypass, mode, fresh, timeout)
 }
 
@@ -90,10 +82,26 @@ fn within_deadline(limit: Duration) -> Duration {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Mode {
+pub enum Mode {
     Prepare,
     Probe,
     Prompted,
+}
+
+impl Mode {
+    pub(crate) fn for_launch(prompted: bool, worker: bool, bypass: bool) -> Self {
+        if prompted {
+            Self::Prompted
+        } else if worker || bypass {
+            Self::Prepare
+        } else {
+            Self::Probe
+        }
+    }
+
+    fn passive(self, bypass: bool) -> bool {
+        self == Self::Probe || (self == Self::Prompted && !bypass)
+    }
 }
 
 fn prepare_inner(
@@ -105,7 +113,7 @@ fn prepare_inner(
     fresh: bool,
     timeout: Duration,
 ) -> Result<Report> {
-    let passive = mode == Mode::Probe || (mode == Mode::Prompted && !bypass);
+    let passive = mode.passive(bypass);
     let control = Control::Ambient;
     let fence = observe(&control, pane).context("cannot fence worker startup")?;
     anyhow::ensure!(
@@ -143,7 +151,7 @@ fn prepare_inner(
         };
         control.run(&["send-keys", "-t", pane, key]).is_ok()
     };
-    let report = match mode {
+    let mut report = match mode {
         Mode::Prompted => worker_startup::watch_prompted(
             fence.kind,
             capture,
@@ -163,6 +171,14 @@ fn prepare_inner(
             within_deadline(timeout),
         ),
     };
+    if passive && report.state == worker_startup::State::Blocked {
+        if let Some(message) = capture()
+            .as_deref()
+            .and_then(|screen| worker_startup::operator_startup_prompt(fence.kind, screen))
+        {
+            report.reason = Some(message.to_owned());
+        }
+    }
     if !matches() {
         // The process this launch started is gone (or its pane now holds
         // another): a terminal observation, never stamped on what is
@@ -238,6 +254,13 @@ pub fn run(args: Args) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_provider_permission_primary_start_is_passive() {
+        assert_eq!(Mode::for_launch(false, false, false), Mode::Probe);
+        assert!(Mode::for_launch(true, false, false).passive(false));
+        assert_eq!(Mode::for_launch(false, true, false), Mode::Prepare);
+    }
+
     use super::*;
     struct Cleanup(Control);
     impl Drop for Cleanup {

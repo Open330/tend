@@ -2517,19 +2517,21 @@ impl Store {
         &self,
         session: &str,
     ) -> Option<crate::launch_identity::LaunchBinding> {
-        let live = self
+        let agent = self
             .agents
             .read()
             .await
             .get(session)
-            .is_some_and(|agent| agent.state != AgentState::Stopped);
-        if !live {
-            return None;
-        }
+            .filter(|agent| agent.state != AgentState::Stopped)
+            .cloned()?;
         let identities = self.launch_identities.lock().unwrap().clone();
-        let session = session.to_owned();
         tokio::task::spawn_blocking(move || {
-            identities.bound_work(&session, &crate::launch_identity::archive_directory()?)
+            let directory = crate::launch_identity::archive_directory()?;
+            if agent.kind == AgentKind::Codex {
+                crate::launch_identity::codex_bound_work(&agent, &directory)
+            } else {
+                identities.bound_work(&agent.session_id, &directory)
+            }
         })
         .await
         .ok()

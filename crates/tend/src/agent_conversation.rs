@@ -313,26 +313,84 @@ pub fn codex_conversation_from(open: Option<&[PathBuf]>) -> Conversation {
 /// after, so a pid reused in between is not taken for this one.
 #[must_use]
 pub fn codex_conversation(pid: u32) -> Conversation {
+    inspect_codex_rollout(pid).0
+}
+
+/// The verified thread and its open rollout, including for a non-default
+/// `CODEX_HOME`. An ambiguous or changing descriptor set provides no path.
+#[must_use]
+pub fn codex_open_rollout(pid: u32) -> Option<(String, PathBuf)> {
+    match inspect_codex_rollout(pid) {
+        (Conversation::Verified(id), Some(path)) => Some((id, path)),
+        _ => None,
+    }
+}
+
+/// Inspect only the launched process and its own Codex descendants. A
+/// profile shim or npm's Node launcher can be the direct child.
+pub fn codex_thread_for_launch(root: u32, since: time::OffsetDateTime) -> Option<String> {
+    let start = process_start(root)?;
+    let is_codex = |command: &str| {
+        crate::discovery::classify_command(command) == Some(crate::AgentKind::Codex)
+    };
+    let argv = crate::process_snapshot::process_argv(root)?;
+    let pid = if argv.first().is_some_and(|command| is_codex(command)) {
+        root
+    } else {
+        let mut candidates: Vec<_> = crate::process_tree::read_descendants(root)
+            .into_iter()
+            .filter(|process| is_codex(&process.comm))
+            .collect();
+        candidates.sort_unstable_by_key(|process| process.depth);
+        match candidates.as_slice() {
+            [first, second, ..] if first.depth == second.depth => return None,
+            [first, ..] => first.pid,
+            [] => return None,
+        }
+    };
+    let (id, path) = codex_open_rollout(pid)?;
+    let record = rollout_meta(&path)?;
+    let created = time::OffsetDateTime::parse(
+        record.pointer("/payload/timestamp")?.as_str()?,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .ok()?;
+    (created >= since && process_start(root).as_ref() == Some(&start)).then_some(id)
+}
+
+fn inspect_codex_rollout(pid: u32) -> (Conversation, Option<PathBuf>) {
     let before = process_start(pid);
     if before.is_none() {
-        return Conversation::Unknown("the process start time cannot be read here".into());
+        return (
+            Conversation::Unknown("the process start time cannot be read here".into()),
+            None,
+        );
     }
     let open = open_files(pid);
     let answer = match codex_conversation_from(open.as_deref()) {
         // The file name is the claim; the rollout's own first record has
         // to agree before it is taken as the thread.
         Conversation::Verified(id) => {
-            let mut named = open
+            let paths = open_rollouts(open.as_deref()).unwrap_or_default();
+            if paths
                 .iter()
-                .flatten()
-                .filter(|path| rollout_thread_id(path).as_deref() == Some(id.as_str()));
-            if named.all(|path| rollout_meta_id(path).as_deref() == Some(id.as_str())) {
-                Conversation::Verified(id)
+                .all(|path| rollout_meta_id(path).as_deref() == Some(id.as_str()))
+            {
+                let path = match paths.as_slice() {
+                    [path] => Some((*path).clone()),
+                    _ => None,
+                };
+                (Conversation::Verified(id), path)
             } else {
-                Conversation::Unknown("the open rollout's session record does not name it".into())
+                (
+                    Conversation::Unknown(
+                        "the open rollout's session record does not name it".into(),
+                    ),
+                    None,
+                )
             }
         }
-        other => other,
+        other => (other, None),
     };
     // A `/new` or `/resume` in this same process swaps its rollout without
     // changing its start: listed again after the record was read, the
@@ -341,7 +399,10 @@ pub fn codex_conversation(pid: u32) -> Conversation {
     if process_start(pid) != before
         || open_rollouts(open.as_deref()) != open_rollouts(again.as_deref())
     {
-        return Conversation::Unstable("the process changed while it was being read".into());
+        return (
+            Conversation::Unstable("the process changed while it was being read".into()),
+            None,
+        );
     }
     answer
 }
@@ -360,6 +421,13 @@ fn open_rollouts(open: Option<&[PathBuf]>) -> Option<Vec<&PathBuf>> {
 /// The thread id a rollout's first record (`session_meta`) names. That
 /// record carries the base instructions, so it is read up to 1 MiB.
 fn rollout_meta_id(path: &Path) -> Option<String> {
+    let record = rollout_meta(path)?;
+    let id = record.pointer("/payload/id")?.as_str()?;
+    uuid::Uuid::parse_str(id).ok()?;
+    Some(id.to_owned())
+}
+
+fn rollout_meta(path: &Path) -> Option<serde_json::Value> {
     use std::io::{BufRead, Read};
     const MAX_META: u64 = 1024 * 1024;
     let file = open_regular(path)?;
@@ -371,12 +439,7 @@ fn rollout_meta_id(path: &Path) -> Option<String> {
         return None;
     }
     let record: serde_json::Value = serde_json::from_str(&line).ok()?;
-    if record.get("type")?.as_str()? != "session_meta" {
-        return None;
-    }
-    let id = record.get("payload")?.get("id")?.as_str()?;
-    uuid::Uuid::parse_str(id).ok()?;
-    Some(id.to_owned())
+    (record.get("type")?.as_str()? == "session_meta").then_some(record)
 }
 
 /// `path` opened for reading only if it is a regular file. Opened without
@@ -971,9 +1034,14 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
             seen = codex_conversation(child.id());
         }
+        let open = codex_open_rollout(child.id());
         let _ = child.kill();
         let _ = child.wait();
         assert_eq!(seen, Conversation::Verified(B.into()));
+        assert_eq!(
+            open.map(|(id, opened)| (id, opened.canonicalize().unwrap())),
+            Some((B.into(), path.canonicalize().unwrap()))
+        );
     }
 
     #[test]

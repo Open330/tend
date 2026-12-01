@@ -30,8 +30,71 @@ fn command(words: &[String]) -> Result<Command> {
     Ok(cmd)
 }
 
-async fn fallback(argv: &[String]) -> Result<i32> {
-    Ok(command(argv)?.status().await?.code().unwrap_or(1))
+async fn record_thread(client: &Client, launch_id: &str, session: &str) -> std::io::Result<()> {
+    let id = agent_id(session);
+    let launch = launch_id.to_owned();
+    tokio::task::spawn_blocking({
+        let id = id.clone();
+        move || tend::launch_identity::record_codex_thread(&id, &launch)
+    })
+    .await??;
+    // The private server's hooks can arrive without a pane. Attach the
+    // exact thread without changing the hook-reported turn state.
+    let event = AgentEvent::Heartbeat {
+        id,
+        model: None,
+        context_used_pct: None,
+        cost_usd: None,
+        rate_limit_5h_pct: None,
+        rate_limit_7d_pct: None,
+        rate_limit_5h_resets_at: None,
+        rate_limit_7d_resets_at: None,
+        at: time::OffsetDateTime::now_utc(),
+    };
+    let _ = client.ingest(&event).await;
+    Ok(())
+}
+
+async fn observe_local(client: &Client, pid: u32, started: time::OffsetDateTime) {
+    let Ok(launch) = std::env::var("TEND_LAUNCH_ID") else {
+        return;
+    };
+    loop {
+        let session = tokio::task::spawn_blocking(move || {
+            tend::agent_conversation::codex_thread_for_launch(pid, started)
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(session) = session {
+            if let Err(error) = record_thread(client, &launch, &session).await {
+                tracing::debug!(%error, "could not record the local Codex task thread");
+            }
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+async fn fallback(
+    client: &Client,
+    mut argv: Vec<String>,
+    prefix_len: usize,
+    help: &str,
+) -> Result<i32> {
+    // Preserve local onboarding and ask Codex to keep the app server in
+    // this invocation, so its open rollout can prove the thread. Old
+    // versions without this option retain their original command line.
+    if help.lines().any(|line| line.trim() == "--no-daemon") {
+        argv.insert(prefix_len, "--no-daemon".into());
+    }
+    let started = time::OffsetDateTime::now_utc();
+    let mut child = command(&argv)?.spawn()?;
+    let pid = child.id().context("local Codex has no process ID")?;
+    tokio::select! {
+        status = child.wait() => Ok(status?.code().unwrap_or(1)),
+        () = observe_local(client, pid, started) => Ok(child.wait().await?.code().unwrap_or(1)),
+    }
 }
 
 /// A remote TUI skips Codex's local trust dialog. Only use it when the
@@ -77,9 +140,9 @@ fn profile(argv: &[String]) -> Option<std::path::PathBuf> {
     }
 }
 
-async fn supports_remote(argv: &[String]) -> bool {
+async fn cli_help(argv: &[String]) -> String {
     let Ok(mut check) = command(argv) else {
-        return false;
+        return String::new();
     };
     check
         .stdin(Stdio::null())
@@ -89,9 +152,9 @@ async fn supports_remote(argv: &[String]) -> bool {
         .await
         .ok()
         .and_then(Result::ok)
-        .is_some_and(|output| {
-            output.status.success()
-                && String::from_utf8_lossy(&output.stdout).contains("--remote <")
+        .filter(|output| output.status.success())
+        .map_or_else(String::new, |output| {
+            String::from_utf8_lossy(&output.stdout).into_owned()
         })
 }
 
@@ -114,8 +177,9 @@ pub(super) async fn run(client: &Client, server: &str, tui: &str) -> Result<i32>
             .and_then(|cwd| cwd.canonicalize().ok())
             .is_some_and(|cwd| explicitly_trusted(&profile, &cwd))
     });
-    if !trusted || !supports_remote(launcher).await {
-        return fallback(&tui).await;
+    let help = cli_help(launcher).await;
+    if !trusted || !help.contains("--remote <") {
+        return fallback(client, tui, prefix_len, &help).await;
     }
 
     // A short private path also fits macOS's Unix-domain sockaddr limit.
@@ -204,14 +268,13 @@ fn fallback_thread(message: &Value) -> Option<&str> {
     }
 }
 
-fn wait_event(session: &str) -> AgentEvent {
+fn agent_id(session: &str) -> AgentId {
     let place = HookPlace::resolve(AgentKind::Codex);
-    let pane = place.pane.clone();
-    place.bind(AgentEvent::NotificationFired {
+    let placeholder = AgentEvent::Started {
         id: AgentId {
             session_id: session.into(),
             kind: AgentKind::Codex,
-            pane,
+            pane: place.pane.clone(),
             tmux_socket: None,
             surface: None,
             cwd: std::env::current_dir()
@@ -220,10 +283,45 @@ fn wait_event(session: &str) -> AgentEvent {
                 .and_then(Path::to_str)
                 .map(str::to_owned),
         },
+        at: time::OffsetDateTime::now_utc(),
+    };
+    place.bind(placeholder).id().clone()
+}
+
+fn wait_event(session: &str) -> AgentEvent {
+    AgentEvent::NotificationFired {
+        id: agent_id(session),
         level: tend::event::NotificationLevel::NeedsChoice,
         message: OPEN_AGENT.into(),
         at: time::OffsetDateTime::now_utc(),
-    })
+    }
+}
+
+/// Match a fresh thread to the TUI's own request. A subagent notification
+/// or a thread resumed from the picker cannot become this Work's result.
+#[derive(Default)]
+struct FirstThread {
+    request: Option<Value>,
+    recorded: bool,
+}
+
+impl FirstThread {
+    fn request(&mut self, message: &Value) {
+        if !self.recorded && self.request.is_none() && message["method"] == "thread/start" {
+            self.request = message.get("id").cloned();
+        }
+    }
+
+    fn response<'a>(&mut self, message: &'a Value) -> Option<&'a str> {
+        if message.get("method").is_some() || message.get("id")? != self.request.as_ref()? {
+            return None;
+        }
+        self.request.take();
+        let session = message.pointer("/result/thread/id")?.as_str()?;
+        uuid::Uuid::parse_str(session).ok()?;
+        self.recorded = true;
+        Some(session)
+    }
 }
 
 async fn relay(
@@ -239,6 +337,8 @@ async fn relay(
     .await??;
     let mut input = app.stdin.take().context("app server stdin")?;
     let mut output = BufReader::new(app.stdout.take().context("app server stdout")?).lines();
+    let launch = std::env::var("TEND_LAUNCH_ID").ok();
+    let mut thread = FirstThread::default();
     let mut pending = HashMap::new();
     let mut decided_by_tend = HashSet::new();
     let mut choices = FuturesUnordered::new();
@@ -251,6 +351,7 @@ async fn relay(
                 match message {
                     Message::Text(text) => {
                         if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                            thread.request(&value);
                             if value.get("method").is_none() {
                                 if let Some(id) = value.get("id") {
                                     if decided_by_tend.contains(id) {
@@ -270,6 +371,11 @@ async fn relay(
             outgoing = output.next_line() => {
                 let Some(line) = outgoing? else { bail!("Codex app server disconnected") };
                 if let Ok(value) = serde_json::from_str::<Value>(&line) {
+                    if let Some((launch, session)) = launch.as_deref().zip(thread.response(&value)) {
+                        if let Err(error) = record_thread(client, launch, session).await {
+                            tracing::debug!(%error, "could not record the bridged Codex task thread");
+                        }
+                    }
                     if let Some(request) = approval(&value).filter(|request| !decided_by_tend.contains(request.id)) {
                         let id = request.id.clone();
                         let token = uuid::Uuid::new_v4();
@@ -320,6 +426,26 @@ async fn relay(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_first_fresh_tui_thread_is_recorded() {
+        const THREAD: &str = "c2d8ad39-2210-40c0-b748-37d23103c115";
+        let mut thread = FirstThread::default();
+        let reply = |id| json!({"id": id, "result": {"thread": {"id": THREAD}}});
+        thread.request(&json!({"id": 1, "method": "thread/resume"}));
+        assert_eq!(thread.response(&reply(1)), None);
+        thread.request(&json!({"id": 2, "method": "thread/start"}));
+        assert_eq!(
+            thread.response(
+                &json!({"method": "thread/started", "params": {"thread": {"id": THREAD}}})
+            ),
+            None
+        );
+        assert_eq!(thread.response(&reply(1)), None);
+        assert_eq!(thread.response(&reply(2)), Some(THREAD));
+        thread.request(&json!({"id": 3, "method": "thread/start"}));
+        assert_eq!(thread.response(&reply(3)), None);
+    }
 
     #[test]
     fn command_approval_uses_the_exact_denial_the_provider_offers() {

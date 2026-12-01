@@ -2162,12 +2162,14 @@ fn await_ready(
     // A worker launched without a prompt gets its task typed in later, and
     // only once its pane is proven ready: it stays strict.
     let worker = request.purpose == tend::collaboration::LaunchPurpose::Worker && !prompted;
+    let mode =
+        crate::worker_startup::Mode::for_launch(prompted, worker, request.bypass_permissions);
     let watched = crate::worker_startup::watch_launch(
         pane,
         cwd,
         launch_id,
         request.bypass_permissions,
-        prompted,
+        mode,
         starts_fresh(request.agent, &request.options),
         watch_budget(facts.deadline),
     );
@@ -2230,6 +2232,13 @@ fn await_ready(
             } else {
                 "did not start"
             };
+            let message = if tend::discovery::classify_command(request.agent.label())
+                .is_some_and(|kind| tend::worker_startup::is_operator_startup_prompt(kind, &reason))
+            {
+                reason.clone()
+            } else {
+                format!("{label}: {reason}")
+            };
             note(
                 &facts,
                 if blocked {
@@ -2237,7 +2246,7 @@ fn await_ready(
                 } else {
                     tend::event::NotificationLevel::Error
                 },
-                &format!("{label}: {reason}"),
+                &message,
             );
             // An exited agent's pane may be gone, or hold something else:
             // name it only while it is still there.
