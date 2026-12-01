@@ -131,7 +131,7 @@ private final class QueueDaemon: @unchecked Sendable {
 
         #expect(TendQueueItem.Wait.agentBusy.text == "Waiting for the agent to finish its turn")
         #expect(TendQueueItem.Wait.storeUnsaved.text == "Paused: tendd could not save the queue")
-        #expect(TendQueueItem.FailReason.identityInUse.text == "That Work ID is already in use")
+        #expect(TendQueueItem.FailReason.identityInUse.text == "That task ID is already in use")
 
         let starting = TendQueueItem(id: "x", prompt: "p", target: .newWork(work: nil, workspace: nil, cwd: nil, pipeline: nil), state: .dispatching)
         #expect(starting.statusText == "Starting")
