@@ -5917,6 +5917,16 @@
         }
       }
     },
+    "Turning this off bypasses approval prompts where supported. Configured provider options still apply." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 설정을 끄면 지원되는 에이전트에서 승인 요청을 건너뜁니다. 기존 프로바이더 옵션은 그대로 적용됩니다."
+          }
+        }
+      }
+    },
     "Use a team or route" : {
       "localizations" : {
         "ko" : {
@@ -11613,6 +11623,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "편집기 계속 열어두기"
+          }
+        }
+      }
+    },
+    "Keep provider approval settings" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "프로바이더 승인 설정 유지"
+          }
+        }
+      }
+    },
+    "Jump to section" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 주제의 목차"
           }
         }
       }
@@ -17537,6 +17567,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "페인 화면 보기"
+          }
+        }
+      }
+    },
+    "Show evidence details" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "근거 세부 정보 보기"
           }
         }
       }

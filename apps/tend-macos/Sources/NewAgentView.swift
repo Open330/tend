@@ -19,6 +19,7 @@ struct NewAgentView: View {
     @State private var prompt = ""
     @State private var name = ""
     @State private var role = ""
+    @State private var nativeProviderPermissions = true
     @State private var overridesOptions = false
     @State private var optionsText = ""
     @State private var makeDefault = false
@@ -90,6 +91,12 @@ struct NewAgentView: View {
                         logo: { $0.logo }
                     )
                     programCaption
+                    if placement == .native {
+                        Toggle("Keep provider approval settings", isOn: $nativeProviderPermissions)
+                        Text("Turning this off bypasses approval prompts where supported. Configured provider options still apply.")
+                            .font(TendType.meta)
+                            .foregroundStyle(.secondary)
+                    }
                     Toggle("Override provider options for this launch", isOn: $overridesOptions)
                     if overridesOptions {
                         TextField("For example --model opus", text: $optionsText)
@@ -422,6 +429,7 @@ struct NewAgentView: View {
         let name = name
         let role = role
         let direction = guide?.direction
+        let providerPermissions = placement == .native && nativeProviderPermissions
         Task {
             let environment = placement == .native ? await model.nativeAgentEnvironment() : [:]
             let request = TendAgentStartRequest.make(
@@ -436,7 +444,8 @@ struct NewAgentView: View {
                 role: role,
                 options: options,
                 guideDirection: direction,
-                environment: environment
+                environment: environment,
+                providerPermissions: providerPermissions
             )
             if await model.startAgent(request) == nil {
                 launcher.isPresenting = false

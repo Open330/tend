@@ -177,6 +177,13 @@ private func release(_ version: String, highlights count: Int = 1) -> TendWhatsN
     #expect(korean.matching("결과가 안 보여요?").contains { $0.id == "troubleshoot" })
     #expect(korean.matching("Build Plan", alternate: english).contains { $0.id == "team" })
     #expect(korean.matching("플랜 Build", alternate: english).contains { $0.id == "team" })
+    let koreanFiles = try #require(korean.lessons.first { $0.id == "shell-files" })
+    let section = try #require(korean.matchingSection(in: koreanFiles, query: "Preview unavailable", alternate: english))
+    #expect(koreanFiles.sections[section].title == "정확한 산출물 확인")
+    #expect(korean.matchingSection(in: koreanFiles, query: "  ", alternate: english) == nil)
+    #expect(korean.matchingSection(in: koreanFiles, query: "셸이 사라졌어요", alternate: english) == 1)
+    let recovery = try #require(english.lessons.first { $0.id == "troubleshoot" })
+    #expect(english.matchingSection(in: recovery, query: "retry failed start") == 1)
 }
 
 

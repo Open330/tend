@@ -286,7 +286,8 @@ struct TendAgentStartRequest: Equatable, Sendable {
         role: String? = nil,
         options: [String]? = nil,
         guideDirection: String? = nil,
-        environment: [String: String] = [:]
+        environment: [String: String] = [:],
+        providerPermissions: Bool = false
     ) -> TendAgentStartRequest {
         var request = TendAgentStartRequest(
             program: program,
@@ -296,7 +297,8 @@ struct TendAgentStartRequest: Equatable, Sendable {
             prompt: prompt.nonBlank,
             name: name.nonBlank,
             role: placement == .native ? nil : role.nonBlank,
-            options: options
+            options: options,
+            providerPermissions: providerPermissions
         )
         let local = hostAlias == nil
         switch placement {
