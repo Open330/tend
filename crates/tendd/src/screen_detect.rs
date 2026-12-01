@@ -45,7 +45,8 @@ use tend::screen::{AgentManifest, ManifestSet, ScreenState};
 use tend::state::SYNTHETIC_SESSION_PREFIX;
 use tend::tmux::PaneInfo;
 use tend::{
-    AgentId, AgentKind, AgentState, Config, HostKind, PaneBackend, SharedBackend, SharedStore,
+    AgentEvent, AgentId, AgentKind, AgentState, Config, HostKind, PaneBackend, SharedBackend,
+    SharedStore,
 };
 use time::OffsetDateTime;
 use tokio::sync::broadcast;
