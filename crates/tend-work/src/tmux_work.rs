@@ -2013,30 +2013,68 @@ pub fn all_pane_paths() -> Result<Vec<(String, String, PathBuf)>> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingPane {
     pub pane: String,
-    /// Still exactly the placeholder it was created with: no provider ran.
-    pub placeholder: bool,
+    pub state: PendingState,
+}
+
+/// What a pending pane is, on positive evidence only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingState {
+    /// Alive, still exactly the placeholder it was created with: no
+    /// provider ran. Safe to close.
+    Placeholder,
+    /// Alive, running the launch line of the very launch it is pending
+    /// for (its command carries that launch id): that is the agent.
+    Provider,
+    /// Its process has exited: nothing runs there to reuse or to double.
+    Dead,
+    /// Anything else (no start command, or one that names neither): left
+    /// exactly as it is, and the start neither reuses it nor starts another.
+    Unknown,
+}
+
+/// Classify one pending pane from its marks and tmux's own facts.
+#[must_use]
+pub fn pending_state(launch_id: &str, start_command: &str, dead: bool) -> PendingState {
+    let command = start_command.trim().trim_matches('"').trim();
+    if dead {
+        return PendingState::Dead;
+    }
+    if command == crate::agent_launch::hold_command() {
+        return PendingState::Placeholder;
+    }
+    if !launch_id.trim().is_empty()
+        && uuid::Uuid::parse_str(launch_id.trim()).is_ok()
+        && command.contains(launch_id.trim())
+        && command.contains("TEND_LAUNCH_ID")
+    {
+        return PendingState::Provider;
+    }
+    PendingState::Unknown
 }
 
 /// This Work's panes still marked pending ([`PendingPane`]).
 pub fn pending_panes(workspace: &str, work: &str) -> Result<Vec<PendingPane>> {
-    let hold = crate::agent_launch::hold_command();
     let panes = tmux_output_allow_no_server(&[
         "list-panes",
         "-a",
         "-F",
-        "#{pane_id}\t#{@tend_launch_pending}\t#{@tend_agent_workspace_id}\t#{@tend_agent_work_id}\t#{pane_start_command}",
+        "#{pane_id}\t#{@tend_launch_pending}\t#{@tend_agent_workspace_id}\t#{@tend_agent_work_id}\t#{pane_dead}\t#{pane_start_command}",
     ])?;
     Ok(panes
         .lines()
         .filter_map(|line| {
-            let fields: Vec<&str> = line.split('\t').collect();
-            (fields.len() == 5
+            let fields: Vec<&str> = line.splitn(6, '\t').collect();
+            (fields.len() >= 5
                 && !fields[1].trim().is_empty()
                 && fields[2].eq_ignore_ascii_case(workspace)
                 && fields[3].eq_ignore_ascii_case(work))
             .then(|| PendingPane {
                 pane: fields[0].to_owned(),
-                placeholder: fields[4].trim().trim_matches('"') == hold,
+                state: pending_state(
+                    fields[1],
+                    fields.get(5).copied().unwrap_or_default(),
+                    fields[4] != "0",
+                ),
             })
         })
         .collect())
@@ -2957,5 +2995,33 @@ mod tests {
         // A tmux that predates the field still reads as before.
         let old = "web\t@3\t%7\tclaude\t\t\tclaude\t/tmp\t1\tweb\tTASK-1\t";
         assert!(parse_agent_pane(old, "@3", "web", "TASK-1").is_some());
+    }
+
+    #[test]
+    fn a_pending_pane_is_only_ever_reused_on_its_own_launch_line() {
+        let id = "ca58dbee-96bd-46e0-9090-fc1ede12e009";
+        let hold = crate::agent_launch::hold_command();
+        let line = format!("export TEND_LAUNCH_ID='{id}'; exec claude --session-id x");
+        let ps = format!("$env:TEND_LAUNCH_ID='{id}'; claude --session-id x");
+        assert_eq!(
+            pending_state(id, &format!("\"{hold}\""), false),
+            PendingState::Placeholder
+        );
+        assert_eq!(pending_state(id, &line, false), PendingState::Provider);
+        // rmux on Windows runs the PowerShell form of the same line.
+        assert_eq!(pending_state(id, &ps, false), PendingState::Provider);
+        // Exited, whatever it ran: nothing to reuse, nothing to double.
+        assert_eq!(pending_state(id, &line, true), PendingState::Dead);
+        assert_eq!(pending_state(id, hold, true), PendingState::Dead);
+        // No command (an rmux without the format), another launch's line, or
+        // a shell: proven to be nothing, so left alone.
+        assert_eq!(pending_state(id, "", false), PendingState::Unknown);
+        let other = line.replace(id, "9b2f4c1e-6a7d-4b8e-9f00-112233445566");
+        assert_eq!(pending_state(id, &other, false), PendingState::Unknown);
+        assert_eq!(pending_state(id, "zsh", false), PendingState::Unknown);
+        assert_eq!(
+            pending_state("not-a-uuid", "TEND_LAUNCH_ID=not-a-uuid", false),
+            PendingState::Unknown
+        );
     }
 }

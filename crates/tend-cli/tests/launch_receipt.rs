@@ -801,14 +801,16 @@ fn a_start_interrupted_after_its_provider_ran_is_reused_not_doubled() {
     ]);
     let work = first["identity"]["work_id"].as_str().unwrap().to_owned();
     let agent = first["pane"].as_str().unwrap().to_owned();
-    // The provider runs; only the pending mark is left.
+    // The provider runs its own launch's line; only the pending mark is left.
+    let launch = scratch.tmux(&["display-message", "-p", "-t", &agent, "#{@tend_launch_id}"]);
+    assert!(!launch.is_empty());
     scratch.tmux(&[
         "set-option",
         "-p",
         "-t",
         &agent,
         "@tend_launch_pending",
-        "ca58dbee-96bd-46e0-9090-fc1ede12e009",
+        &launch,
     ]);
     let again = scratch.cli(&[
         "new",
@@ -837,4 +839,112 @@ fn a_start_interrupted_after_its_provider_ran_is_reused_not_doubled() {
         "#{@tend_launch_pending}",
     ]);
     assert!(pending.is_empty(), "recorded as the agent now");
+}
+
+/// A pending pane tend cannot prove anything about (a live process that is
+/// neither its placeholder nor its launch's line) is left exactly as it is,
+/// and starting the task again starts no second agent; a pending pane whose
+/// process exited runs nothing, so the task starts again beside it.
+#[test]
+fn an_unverifiable_pending_pane_is_kept_and_a_dead_one_is_left_alone() {
+    let scratch = Scratch::new();
+    let project = scratch.root.path().join("unverifiable-project");
+    std::fs::create_dir(&project).unwrap();
+    let dir = project.to_str().unwrap();
+    let first = scratch.cli(&[
+        "new",
+        "--agent",
+        "claude",
+        "--cwd",
+        dir,
+        "--json",
+        "unverifiable",
+    ]);
+    let work = first["identity"]["work_id"].as_str().unwrap().to_owned();
+    let workspace = first["identity"]["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let window = first["execution"]["window"].as_str().unwrap().to_owned();
+    let agent = first["pane"].as_str().unwrap().to_owned();
+    let pending_pane = |command: &str| {
+        let pane = scratch.tmux(&[
+            "split-window",
+            "-d",
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "-t",
+            &window,
+            command,
+        ]);
+        for (key, value) in [
+            ("@tend_managed_agent", "1"),
+            ("@tend_agent", "claude"),
+            ("@tend_agent_workspace_id", workspace.as_str()),
+            ("@tend_agent_work_id", work.as_str()),
+            (
+                "@tend_launch_pending",
+                "ca58dbee-96bd-46e0-9090-fc1ede12e009",
+            ),
+        ] {
+            scratch.tmux(&["set-option", "-p", "-t", &pane, key, value]);
+        }
+        pane
+    };
+    let unknown = pending_pane("exec sleep 3599");
+    // Exited at once (the fixture keeps exited panes): it runs nothing.
+    let dead = pending_pane("exit 0");
+    scratch.tmux(&["kill-pane", "-t", &agent]);
+    let out = scratch
+        .command(env!("CARGO_BIN_EXE_tend"))
+        .args([
+            "new",
+            "--agent",
+            "claude",
+            "--cwd",
+            dir,
+            "--work-id",
+            &work,
+            "--json",
+            "unverifiable",
+        ])
+        .output()
+        .unwrap();
+    let text =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    assert!(text.contains(&unknown), "names the pane to look at: {text}");
+    let agents = scratch.tmux(&[
+        "list-panes",
+        "-a",
+        "-F",
+        "#{pane_id}\t#{@tend_agent_work_id}",
+    ]);
+    let ours: Vec<_> = agents
+        .lines()
+        .filter(|line| line.ends_with(&work))
+        .collect();
+    assert_eq!(
+        ours,
+        vec![format!("{unknown}\t{work}")],
+        "kept, and nothing started: {agents}"
+    );
+
+    // With the unverifiable pane gone, only the exited one is left.
+    scratch.tmux(&["kill-pane", "-t", &unknown]);
+    let again = scratch.cli(&[
+        "new",
+        "--agent",
+        "claude",
+        "--cwd",
+        dir,
+        "--work-id",
+        &work,
+        "--json",
+        "unverifiable",
+    ]);
+    assert_eq!(again["reused"], false, "{again}");
+    assert_ne!(again["pane"].as_str().unwrap(), dead);
+    let panes = scratch.tmux(&["list-panes", "-a", "-F", "#{pane_id}"]);
+    assert!(panes.lines().any(|id| id == dead), "left as it is: {panes}");
 }
