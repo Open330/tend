@@ -84,10 +84,10 @@ pub(in crate::dashboard) async fn board(state: &AppState, limit: usize) -> Value
         board_hosts(state),
         super::decisions::queue_sections(state, limit)
     );
-    let mut input = state.home_sources.gather(hosts, decisions).await;
-    let keys = home_board::finished_keys(&home_board::build(&input));
-    input.reviewed = home_board::accepted(&state.reviews, keys).await;
-    home_board::build(&input)
+    let input = state.home_sources.gather(hosts, decisions).await;
+    let draft = home_board::draft(&input);
+    let reviewed = home_board::accepted(&state.reviews, draft.finished_keys()).await;
+    draft.finish(reviewed.as_ref())
 }
 
 /// The push sender's broader queue read projected with the same page size

@@ -27,7 +27,7 @@
 
 use axum::{
     extract::Path,
-    http::{header, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
     Router,
@@ -61,16 +61,27 @@ pub fn router<S: Clone + Send + Sync + 'static>() -> Router<S> {
         .route("/static/{*path}", get(static_handler))
 }
 
-async fn home_handler() -> Response {
-    serve_page("home.html")
+async fn home_handler(headers: HeaderMap) -> Response {
+    page_for(&headers, "home.html")
 }
 
-async fn welcome_handler() -> Response {
-    serve_page("welcome.html")
+async fn welcome_handler(headers: HeaderMap) -> Response {
+    page_for(&headers, "welcome.html")
 }
 
-async fn static_handler(Path(path): Path<String>) -> Response {
-    serve_asset(unversioned(&path))
+/// A page, or `304` when the browser already holds this build's copy.
+pub(super) fn page_for(headers: &HeaderMap, path: &str) -> Response {
+    revalidated(headers).unwrap_or_else(|| serve_page(path))
+}
+
+async fn static_handler(Path(path): Path<String>, headers: HeaderMap) -> Response {
+    match current_build_file(&path) {
+        // This build's path names exactly these bytes: cache it for good.
+        Some(file) => immutable(serve_asset(file)),
+        // An unversioned or older build's path: the bytes behind it change
+        // with an upgrade, so caches revalidate it against this build.
+        None => revalidated(&headers).unwrap_or_else(|| serve_asset(unversioned(&path))),
+    }
 }
 
 /// `no-cache` asks every cache to revalidate with the daemon. It is not
@@ -80,6 +91,60 @@ async fn static_handler(Path(path): Path<String>) -> Response {
 /// an upgrade. Pages therefore also link assets under a build-specific
 /// path (`serve_page`).
 const ASSET_CACHE_CONTROL: &str = "no-cache";
+
+/// `/static/v/<this build>/…` never changes under its URL: a new build
+/// links a new path. Browsers and a CDN keep it for a year and do not
+/// revalidate, so a warm page view sends no request for its modules.
+const IMMUTABLE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
+
+/// The validator every revalidated response carries: the build id, since
+/// the pages and unversioned assets change exactly when it does.
+fn build_etag() -> &'static str {
+    static ETAG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ETAG.get_or_init(|| format!("\"{}\"", asset_build_id()))
+}
+
+/// `304 Not Modified` when the request's `If-None-Match` names this build.
+fn revalidated(headers: &HeaderMap) -> Option<Response> {
+    let matches = headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(|tag| tag.trim().trim_start_matches("W/"))
+        .any(|tag| tag == "*" || tag == build_etag());
+    matches.then(|| {
+        (
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, build_etag()),
+                (header::CACHE_CONTROL, ASSET_CACHE_CONTROL),
+            ],
+        )
+            .into_response()
+    })
+}
+
+/// The file under `/static/v/<this build>/<file>`; `None` for an
+/// unversioned path or another build's.
+fn current_build_file(path: &str) -> Option<&str> {
+    path.strip_prefix("v/")?
+        .strip_prefix(asset_build_id())?
+        .strip_prefix('/')
+}
+
+/// A successful response for this build's path, marked immutable.
+fn immutable(mut response: Response) -> Response {
+    if response.status() == StatusCode::OK {
+        let headers = response.headers_mut();
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(IMMUTABLE_CACHE_CONTROL),
+        );
+        headers.remove(header::ETAG);
+    }
+    response
+}
 
 /// Identifies this build's embedded web assets: a digest of every file's
 /// content hash, so it changes exactly when any asset does.
@@ -139,6 +204,7 @@ pub(super) fn serve_page(path: &str) -> Response {
         [
             (header::CONTENT_TYPE, mime_for(path)),
             (header::CACHE_CONTROL, ASSET_CACHE_CONTROL),
+            (header::ETAG, build_etag()),
             (header::CONTENT_SECURITY_POLICY, policy_for(path)),
             (header::X_FRAME_OPTIONS, "DENY"),
         ],
@@ -157,6 +223,7 @@ pub(super) fn serve_asset(path: &str) -> Response {
                 [
                     (header::CONTENT_TYPE, mime),
                     (header::CACHE_CONTROL, ASSET_CACHE_CONTROL),
+                    (header::ETAG, build_etag()),
                     (header::CONTENT_SECURITY_POLICY, policy_for(path)),
                     (header::X_FRAME_OPTIONS, "DENY"),
                 ],
@@ -325,6 +392,72 @@ mod tests {
         assert!(html.contains(&format!("{prefix}home.mjs")));
         assert!(html.contains(&format!("{prefix}home.css")));
         assert!(!html.replace(&prefix, "").contains("/static/"));
+    }
+
+    async fn get(uri: &str, if_none_match: Option<&str>) -> Response {
+        use tower::ServiceExt as _;
+        let mut request = axum::http::Request::builder().uri(uri);
+        if let Some(tag) = if_none_match {
+            request = request.header(header::IF_NONE_MATCH, tag);
+        }
+        router::<()>()
+            .oneshot(request.body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn this_builds_paths_are_immutable_and_everything_else_revalidates() {
+        let id = asset_build_id();
+        // A page view's modules: cached for a year, never revalidated.
+        for file in ["home.mjs", "home.css", "landing/board-dark.webp"] {
+            let response = get(&format!("/static/v/{id}/{file}"), None).await;
+            assert_eq!(response.status(), StatusCode::OK, "{file}");
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "public, max-age=31536000, immutable",
+                "{file}"
+            );
+            assert!(response.headers().get(header::ETAG).is_none(), "{file}");
+            assert_eq!(response.headers()[header::X_FRAME_OPTIONS], "DENY");
+        }
+        assert_eq!(
+            get(&format!("/static/v/{id}/missing.mjs"), None)
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        // Pages, unversioned paths and an older build's path change with an
+        // upgrade: `no-cache` plus the build's ETag, and 304 for a match.
+        let etag = format!("\"{id}\"");
+        for uri in [
+            "/",
+            "/explore",
+            "/settings",
+            "/welcome",
+            "/static/home.mjs",
+            "/static/v/0123456789ab/home.mjs",
+        ] {
+            let response = get(uri, None).await;
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-cache");
+            assert_eq!(response.headers()[header::ETAG], etag.as_str(), "{uri}");
+            let response = get(uri, Some(&etag)).await;
+            assert_eq!(response.status(), StatusCode::NOT_MODIFIED, "{uri}");
+            assert_eq!(response.headers()[header::ETAG], etag.as_str());
+            let weak = format!("\"other\", W/{etag}");
+            assert_eq!(
+                get(uri, Some(&weak)).await.status(),
+                StatusCode::NOT_MODIFIED,
+                "{uri}"
+            );
+            // Another build's copy is sent again, in full.
+            assert_eq!(
+                get(uri, Some("\"0123456789ab\"")).await.status(),
+                StatusCode::OK,
+                "{uri}"
+            );
+        }
     }
 
     #[test]
