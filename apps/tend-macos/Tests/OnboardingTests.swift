@@ -49,7 +49,10 @@ private func release(_ version: String, highlights count: Int = 1) -> TendWhatsN
 
     let nothing = OnboardingChecklist.installCommands(for: [])
     #expect(nothing.tmux?.command == "brew install tmux")
-    #expect(nothing.agents.map(\.program) == ["claude", "codex", "opencode"])
+    #expect(nothing.agents.map(\.program) == ["claude", "codex", "agy", "opencode"])
+    #expect(nothing.agents.first { $0.program == "agy" }?.command
+        == "curl -fsSL https://antigravity.google/cli/install.sh | bash")
+    #expect(nothing.agents.first { $0.program == "agy" }?.displayName == "Antigravity CLI (agy)")
 
     let ready = OnboardingChecklist.installCommands(for: [
         InstalledTool(name: "tmux", path: "/opt/homebrew/bin/tmux", version: nil),

@@ -62,6 +62,20 @@ error.
 > does not take effect in an agy session that is already running — restart it.
 > The same cache means a stale hook can outlive the file that declared it.
 
+## Global Ask
+
+Open `agy` on the daemon host and sign in once. With Ask enabled, select
+**Antigravity CLI (agy)** in Tend for Mac or ask from the terminal:
+
+```sh
+tend ask --agent agy "Outline how the test suite is organized"
+```
+
+Tend runs Antigravity in headless plan mode with the terminal sandbox
+requested. Follow-up questions reuse the exact Antigravity conversation
+linked to that Ask conversation. See
+[Antigravity headless mode](https://antigravity.google/docs/cli/headless).
+
 ## Event mapping
 
 | agy event | tend event | Row effect |

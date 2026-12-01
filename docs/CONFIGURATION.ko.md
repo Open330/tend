@@ -276,13 +276,19 @@ sandbox/자동 검토를 유지한 채 workspace 편집을 허용하고, `defaul
 ### Provider
 
 **engine**은 provider를 구동하는 코드입니다. CLI가 받는 argv, API가 돌려주는
-JSON, 키가 담긴 환경 변수가 여기에 있습니다. 다섯 개로 고정되어 있습니다.
-`claude`, `codex`는 agent CLI를 print 모드(`claude -p`, `codex exec --json`)로
-실행하고 질문 사이에 자체 세션을 resume합니다. `anthropic`과 `openai`는 Messages API와 Chat Completions API를
+JSON, 키가 담긴 환경 변수가 여기에 있습니다. 내장 engine은 여섯 개입니다.
+`claude`, `codex`, `agy`는 각자 CLI를 비대화형으로 실행하고 질문 사이에
+같은 대화를 이어갑니다. `anthropic`과 `openai`는 Messages API와 Chat Completions API를
 HTTPS로 직접 호출합니다. `apple`은 Mac 자체의 Foundation Models를 실행합니다.
 API engine은 resume할 세션이 없으므로 tendd가 자기 이력에서 그 대화의 이전
 턴(최근 40턴 또는 60k자)을 질문 앞에 다시 넣어 보내며,
 `cwd`·`additional_dirs`·`permission_mode`는 적용되지 않습니다.
+
+`agy`를 사용하려면 데몬이 실행되는 호스트에 Antigravity CLI를 설치하고
+한 번 로그인하세요. Mac 앱의 Ask에서 **Antigravity CLI (agy)**를 선택할 수
+있습니다. Tend는 공유 `permission_mode` 설정과 관계없이 계획 모드로
+실행하고 터미널 샌드박스 사용을 요청합니다.
+[Antigravity 비대화형 모드](https://antigravity.google/docs/cli/headless) 참고.
 
 `apple`(macOS 26 이상, Apple Intelligence가 켜져 있어야 함)은 키가 필요 없고
 외부 계정으로 아무것도 보내지 않습니다. `model`로 두 시스템 모델 중 하나를
@@ -318,8 +324,7 @@ host가 함께 쓸 수 있고, 실행할 수 없는 host에서 턴을 보내면 
 실행됩니다"라는 명확한 오류로 실패합니다.
 
 **provider**는 직접 구성하는 `[ask.providers.<id>]` 테이블입니다. id는 원하는
-대로 정하고(TOML bare key: 영숫자, `-`, `_`), `engine`이 다섯 중 무엇으로
-구동할지 정합니다. 여러 provider가 같은 engine을 공유할 수 있어 업무용과 개인용
+대로 정하고(TOML bare key: 영숫자, `-`, `_`), `engine`으로 구동할 엔진을 정합니다. 여러 provider가 같은 engine을 공유할 수 있어 업무용과 개인용
 OpenAI 계정, Anthropic 키 두 개, 두 번째 `claude` 바이너리를 나란히 둘 수
 있습니다. 각각 자기 대화를 따로 유지하므로 provider를 바꿔도 새로 시작하지 않고
 이어집니다. `[ask] agent`와 `tend ask --agent`는 engine이 아니라 provider id를
@@ -350,6 +355,7 @@ TUI를 열지 않아도 동일한 daemon 소유 이력을 사용할 수 있습�
 
 ```bash
 tend ask --agent codex "현재 구현을 요약해줘"
+tend ask --agent agy "이 프로젝트에 필요한 테스트를 정리해줘"
 tend ask --agent claude --detach --json "배포 계획을 검토해줘"
 tend ask --agent anthropic "reaper가 건드리는 파일은?"
 security find-generic-password -w -s my-codex-key \

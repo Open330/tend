@@ -427,12 +427,14 @@ which release a user is running.
 
 ## Headless providers and API keys
 
-Global Ask uses the installed `claude` and `codex` CLIs in their
+Global Ask uses the installed `claude`, `codex`, and `agy` CLIs in their
 structured non-interactive modes, the Anthropic and OpenAI APIs with a key, or
 Apple Intelligence through the bundled `tend-afm` helper on macOS 26 or later
 (see [Configuration](CONFIGURATION.md)). The app augments a GUI-launched tendd PATH with
 `~/.local/bin`, `~/.cargo/bin`, and Homebrew locations, while preserving
-normal Claude Code/Codex CLI sign-in.
+normal CLI sign-in. Antigravity CLI (agy) uses the account signed in on
+the daemon host and always runs Ask turns in plan mode with the terminal
+sandbox requested.
 
 When `[ask].enabled` is absent or false, the Ask view shows an explicit
 **Enable & Reload** action instead of allowing the first question to fail.

@@ -718,6 +718,20 @@ fn ask_accepts_every_provider_id_and_its_admin_subcommands() {
         "--clear-model"
     ])
     .is_err());
+    for engine in tend::ask::supported_agents() {
+        let args =
+            Args::try_parse_from(["tend", "ask", "provider", "add", "work", "--engine", engine])
+                .unwrap();
+        assert!(matches!(
+            args.cmd,
+            Some(Cmd::Ask {
+                action: Some(AskCmd::Provider {
+                    action: AskProviderCmd::Add { engine: parsed, .. },
+                }),
+                ..
+            }) if parsed.label() == *engine
+        ));
+    }
     // Composing a provider: the id is free text, the engine is not.
     let args = Args::try_parse_from([
         "tend",

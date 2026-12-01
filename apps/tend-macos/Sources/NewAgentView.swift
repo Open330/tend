@@ -86,7 +86,7 @@ struct NewAgentView: View {
                             set: { program = $0; programTouched = true }
                         ),
                         options: TendAgentProgram.allCases,
-                        label: { Text(verbatim: $0.displayName) },
+                        label: { Text(verbatim: $0.pickerTitle) },
                         logo: { $0.logo }
                     )
                     programCaption

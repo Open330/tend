@@ -261,6 +261,16 @@
         }
       }
     },
+    "Install agy and sign in through the CLI first. Global Ask uses Plan mode. Leave the executable empty to use agy on tendd's PATH." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "agy를 설치하고 CLI에서 로그인하세요. Global Ask는 계획 모드를 사용합니다. 실행 파일을 비워 두면 tendd의 PATH에서 agy를 찾습니다."
+          }
+        }
+      }
+    },
     "Install an agent CLI" : {
       "localizations" : {
         "ko" : {
@@ -10056,6 +10066,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Global Ask는 설치된 에이전트 CLI를 헤드리스로 실행하거나 호스팅 API를 호출합니다. 키는 macOS 로그인 키체인에 보관됩니다."
+          }
+        }
+      }
+    },
+    "Global Ask uses the Antigravity CLI account and runs in Plan mode. Use Log In before your first Ask." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Global Ask는 Antigravity CLI 계정을 사용하며 계획 모드로 실행됩니다. 첫 질문을 보내기 전에 로그인 버튼을 누르세요."
           }
         }
       }

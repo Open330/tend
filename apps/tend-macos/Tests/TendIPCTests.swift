@@ -4543,6 +4543,43 @@ func askProviderExecutablePathDetectionSkipsThePathProbe() throws {
 }
 
 @Test
+func askAGYUsesCLILoginAndRequiresDaemonSupport() throws {
+    let engine = AskProviderEngine.agy
+    #expect(engine.kind == .cli)
+    #expect(engine.defaultExecutable == "agy")
+    #expect(engine.defaultCredentialEnv.isEmpty)
+    #expect(engine.defaultModel == nil)
+    #expect(!engine.takesCredential)
+    #expect(!engine.credentialRequired)
+    #expect(engine.logo == .antigravity)
+
+    let row = try JSONDecoder().decode(TendAskProvider.self, from: Data(#"""
+    {"id":"agy","title":"Antigravity CLI (agy)","engine":"agy","kind":"cli",
+     "executable":"agy","credential_env":"","builtin":true}
+    """#.utf8))
+    #expect(row.id == "agy")
+    #expect(!row.takesCredential)
+    #expect(row.offersCLILogin)
+    #expect(!row.isConfigured)
+    #expect(!TendAskProvider.apple.offersCLILogin)
+    #expect(TendAskProvider.claude.offersCLILogin)
+    #expect(TendAskProvider(rawValue: "agy")?.environmentKey == "")
+    #expect(TendAskProvider(rawValue: "agy")?.title == "Antigravity CLI (agy)")
+    #expect(!AskProviderStore.availableEngines(listed: TendAskProvider.builtIn, supportsAGY: false).contains(.agy))
+    #expect(!AskProviderStore.availableEngines(listed: [.agy], supportsAGY: false).contains(.agy))
+    #expect(AskProviderStore.availableEngines(listed: [row], supportsAGY: false).contains(.agy))
+
+    let legacy = try JSONDecoder().decode(TendAskProvider.self, from: Data(#"""
+    {"id":"agy","engine":"anthropic","kind":"api","credential_env":"ANTHROPIC_API_KEY"}
+    """#.utf8))
+    #expect(legacy.takesCredential)
+    #expect(legacy.keychainAccount == row.keychainAccount)
+    #expect(!AskProviderStore.availableEngines(listed: [legacy], supportsAGY: false).contains(.agy))
+    #expect(AskProviderStore.availableEngines(listed: [legacy], supportsAGY: true).contains(.agy))
+    #expect(AskProviderDraft.suggestedIdentifier(for: .agy, taken: [legacy.id]) == "agy-2")
+}
+
+@Test
 func askAppleEngineIsAKeylessCLIShippedInTheBundle() throws {
     let engine = AskProviderEngine.apple
     #expect(engine.kind == .cli)
@@ -4694,7 +4731,7 @@ func askProviderDraftValidatesIdsTheWayTheDaemonDoes() {
     #expect(draft.validationMessage(taken: none)?.isEmpty == false)
 
     // The engine supplies every default the sheet only hints at.
-    #expect(AskProviderEngine.allCases.map(\.rawValue) == ["claude", "codex", "anthropic", "openai", "apple"])
+    #expect(AskProviderEngine.allCases.map(\.rawValue) == ["claude", "codex", "agy", "anthropic", "openai", "apple"])
     // The Gemini CLI engine was removed from tendd; a stored id no longer decodes.
     #expect(AskProviderEngine(rawValue: "gemini") == nil)
     #expect(AskProviderEngine.codex.defaultExecutable == "codex")
