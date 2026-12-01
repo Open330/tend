@@ -3,11 +3,11 @@ use super::{
     cmd_dashboard, cmd_detach, cmd_fleet_watch, cmd_forget_agent, cmd_identity, cmd_msg, cmd_panes,
     cmd_peers, cmd_prune, cmd_recap, cmd_register, cmd_run, cmd_status, cmd_status_line, cmd_sync,
     cmd_watch, cmd_zellij_plugin_snapshot, collaboration_client_kind, config_cmd, daemon, doctor,
-    fleet_cli, handle_hook, init, logs, mcp, message_skill, mux_control, onboarding,
-    paths, peek, relay, reload, run_agent_cmd, run_window_cmd, run_work_cmd, run_workspace_cmd,
-    servers_cmd, set_icon_set, sidebar, start, stats, swap, timeline, upgrade, worker_cmd,
-    worktrees_cmd, AgentCmd, AgentViewCmd, Args, AskOptions, Client, Cmd, Config, Context, ProcCmd,
-    RegistryCmd, Result, WatchInvocation, WindowCmd, WorkCmd, WorkspaceCmd, CALLER_CLIENT,
+    fleet_cli, handle_hook, init, logs, mcp, message_skill, mux_control, onboarding, paths, peek,
+    relay, reload, run_agent_cmd, run_window_cmd, run_work_cmd, run_workspace_cmd, servers_cmd,
+    set_icon_set, sidebar, start, stats, swap, timeline, upgrade, worker_cmd, worktrees_cmd,
+    AgentCmd, AgentViewCmd, Args, AskOptions, Client, Cmd, Config, Context, ProcCmd, RegistryCmd,
+    Result, WatchInvocation, WindowCmd, WorkCmd, WorkspaceCmd, CALLER_CLIENT,
 };
 
 #[allow(clippy::too_many_lines)] // top-level CLI subcommand wiring

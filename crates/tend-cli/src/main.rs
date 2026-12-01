@@ -1325,7 +1325,10 @@ fn main() -> Result<()> {
         // malloc arena).
         runtime.worker_threads(2);
     }
-    let runtime = runtime.enable_all().build().context("starting the async runtime")?;
+    let runtime = runtime
+        .enable_all()
+        .build()
+        .context("starting the async runtime")?;
     runtime.block_on(Box::pin(command_dispatch::main(args)))
 }
 
