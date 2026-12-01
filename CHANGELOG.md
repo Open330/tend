@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A real first task reaches Accept. `tend new` and Start a task with Claude
+  Code: when the agent's turn ends, its response is filed as the task's
+  result in Your turn (from the hook and the launch record, never the
+  screen), so Accept closes the task. Before, a provider started without
+  Tend's MCP never reported one and the task stayed In progress.
+- `tend`'s "start here" starts the agent with its own permission prompts,
+  as the README and Start a task do; it used to pass
+  `--dangerously-skip-permissions`.
+- From a plain terminal, `tend` and `tend new` open the agent's pane when a
+  first-run or trust dialog is waiting, instead of printing a pane id with
+  no way to reach it (a script gets the `tmux attach` command).
+- `tend new` sets up the agent's hooks first (the same preview and
+  confirmation as `tend`) when they are missing; without them Tend could
+  not see a Codex task at all. Scripts get a warning with the command.
+- Create PR on a task whose changes are not committed says where they are
+  and the command that commits them. `tend init` no longer marks a missing
+  `cargo` red for a release install.
+
+### Added
+
+- `scripts/first-run-real/`: a timed first task with real Claude Code and
+  Codex from a fresh, isolated profile (your own aas accounts, a bare
+  remote, a stand-in gh), from install to Accept, Create PR and Clean up.
+
 ## [0.10.47] - 2026-12-01
 
 ### Added
