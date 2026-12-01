@@ -124,28 +124,65 @@ pub async fn file(
             return None;
         }
     };
-    for older in recent
-        .iter()
-        .filter(|old| old.id != item.id && old.is_open() && is_turn_result(old))
-    {
-        if let Err(error) = reviews
-            .dispose(
-                older.id.clone(),
-                DispositionKind::Withdrawn,
-                actor(),
-                Some("replaced by the agent's next turn".into()),
-            )
-            .await
-        {
-            tracing::warn!(%error, item = older.id, "could not withdraw an older turn result");
-        }
-    }
+    withdraw(
+        reviews,
+        &recent,
+        &item.id,
+        "replaced by the agent's next turn",
+    )
+    .await;
     tracing::info!(
         item = item.id,
         work = work.key(),
         "filed the task agent's turn result"
     );
     Some(item)
+}
+
+/// An agent's own result filed on a Work replaces the turn results still
+/// open there: the person accepts the one the agent reported.
+pub async fn superseded_by(reviews: &ReviewStore, item: &ReviewItem) {
+    if is_turn_result(item) || item.requested_by.kind != ActorKind::Agent {
+        return;
+    }
+    let ReviewTarget::Work {
+        workspace, work, ..
+    } = &item.target
+    else {
+        return;
+    };
+    let Ok(page) = reviews
+        .for_work(workspace.clone(), work.clone(), RECENT_ITEMS, true)
+        .await
+    else {
+        return;
+    };
+    withdraw(
+        reviews,
+        &page.items,
+        &item.id,
+        "replaced by the agent's own result",
+    )
+    .await;
+}
+
+async fn withdraw(reviews: &ReviewStore, items: &[ReviewItem], keep: &str, why: &str) {
+    for older in items
+        .iter()
+        .filter(|old| old.id != keep && old.is_open() && is_turn_result(old))
+    {
+        if let Err(error) = reviews
+            .dispose(
+                older.id.clone(),
+                DispositionKind::Withdrawn,
+                actor(),
+                Some(why.into()),
+            )
+            .await
+        {
+            tracing::warn!(%error, item = older.id, "could not withdraw a turn result");
+        }
+    }
 }
 
 fn actor() -> ReviewActor {
@@ -286,6 +323,46 @@ mod tests {
         let short = summary(&long);
         assert!(short.len() <= MAX_SUMMARY_BYTES);
         assert!(short.ends_with('…'));
+    }
+
+    #[tokio::test]
+    async fn an_agents_own_result_withdraws_the_open_turn_result() {
+        let reviews = ReviewStore::in_memory();
+        let on_work = |key: Option<&str>, kind| NewReview {
+            target: ReviewTarget::Work {
+                workspace: "greet".into(),
+                work: "TASK-1".into(),
+                alias: None,
+                pipeline_generation: None,
+            },
+            summary: "greeting.txt says hello".into(),
+            anchor: None,
+            idempotency_key: key.map(Into::into),
+            requested_by: ReviewActor { kind, label: None },
+            decision: None,
+        };
+        let turn = reviews
+            .create(on_work(Some("turn-result:s:1"), ActorKind::Agent))
+            .await
+            .unwrap();
+        // A person's own record replaces nothing.
+        let person = reviews
+            .create(on_work(None, ActorKind::User))
+            .await
+            .unwrap();
+        superseded_by(&reviews, &person).await;
+        assert!(reviews.get(turn.id.clone()).await.unwrap().is_open());
+        let own = reviews
+            .create(on_work(None, ActorKind::Agent))
+            .await
+            .unwrap();
+        superseded_by(&reviews, &own).await;
+        let turn = reviews.get(turn.id).await.unwrap();
+        assert_eq!(
+            turn.disposition.map(|d| d.kind),
+            Some(DispositionKind::Withdrawn)
+        );
+        assert!(reviews.get(own.id).await.unwrap().is_open());
     }
 
     #[test]

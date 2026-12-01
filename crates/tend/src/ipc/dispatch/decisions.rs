@@ -179,7 +179,10 @@ pub(super) async fn handle(
             match Box::pin(verify_result(ctx, &mut review, caller_is_agent)).await {
                 Ok(verification) => {
                     match reviews.create_bound(*review, verification, binding).await {
-                        Ok(item) => Response::with_review_item(item),
+                        Ok(item) => {
+                            crate::turn_result::superseded_by(reviews, &item).await;
+                            Response::with_review_item(item)
+                        }
                         Err(error) => Response::err(error.to_string()),
                     }
                 }

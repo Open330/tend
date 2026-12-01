@@ -128,7 +128,8 @@ tendd files the turn's response on the Work as the agent's result
 Declared checks gate it like any agent result. It is not filed when the
 Work is done, when the agent filed its own result during that turn, or for
 a pipeline alias (those report with `tend work done`); a newer turn
-withdraws the older turn result that is still open. A Codex task is not
+withdraws the older turn result that is still open, and so does a result
+the agent files itself. A Codex task is not
 covered yet: Tend cannot name a Codex session, so its launch proves none.
 
 The filed record keeps tend's results apart from the agent's account
