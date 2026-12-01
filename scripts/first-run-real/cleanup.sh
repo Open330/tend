@@ -11,13 +11,13 @@ case "$FRR" in /private/tmp/frr.*|/tmp/frr.*) ;; *) echo "refusing: $FRR is not 
 [ -s "$FRR/.frr-owner" ] || { echo "refusing: $FRR has no owner marker" >&2; exit 1; }
 export FRR
 . "$HERE/env.sh"
+owned() { ps eww -o command= -p "$1" 2>/dev/null | grep -q " HOME=$FRR/home "; }
 tendd_pid=$(lsof -t "$FRR/run/tend.sock" 2>/dev/null | head -1)
 for sock in "$FRR"/t/tmux-*/* "$FRR/term.sock"; do
   [ -S "$sock" ] && tmux -S "$sock" kill-server 2>/dev/null
 done
-[ -n "$tendd_pid" ] && kill "$tendd_pid" 2>/dev/null
+[ -n "$tendd_pid" ] && owned "$tendd_pid" && kill "$tendd_pid" 2>/dev/null
 sleep 1
-owned() { ps eww -o command= -p "$1" 2>/dev/null | grep -q " HOME=$FRR/home "; }
 for pid in $(pgrep -f "$FRR/" 2>/dev/null); do
   owned "$pid" && kill "$pid" 2>/dev/null
 done

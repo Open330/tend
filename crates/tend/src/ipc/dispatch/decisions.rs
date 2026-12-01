@@ -178,11 +178,17 @@ pub(super) async fn handle(
             let binding = Box::pin(bind_to_launch_work(ctx, &mut review)).await;
             match Box::pin(verify_result(ctx, &mut review, caller_is_agent)).await {
                 Ok(verification) => {
-                    match reviews.create_bound(*review, verification, binding).await {
-                        Ok(item) => {
-                            crate::turn_result::superseded_by(reviews, &item).await;
-                            Response::with_review_item(item)
-                        }
+                    match reviews
+                        .create_superseding(
+                            *review,
+                            verification,
+                            binding,
+                            crate::turn_result::KEY_PREFIX,
+                            crate::turn_result::OWN_RESULT_NOTE.into(),
+                        )
+                        .await
+                    {
+                        Ok(item) => Response::with_review_item(item),
                         Err(error) => Response::err(error.to_string()),
                     }
                 }

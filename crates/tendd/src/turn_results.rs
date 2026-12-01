@@ -28,6 +28,12 @@ pub(super) fn spawn_turn_result_task(
                     Err(broadcast::error::RecvError::Closed) => break,
                 },
             };
+            if let Some(agent) = tend::turn_result::started_turn(&transition).cloned() {
+                // In order with the stream: a new turn withdraws the open
+                // result before any later turn's result can be filed.
+                tend::turn_result::new_turn(&store, &reviews, &agent).await;
+                continue;
+            }
             let Some(agent) = tend::turn_result::ended_turn(&transition).cloned() else {
                 continue;
             };
