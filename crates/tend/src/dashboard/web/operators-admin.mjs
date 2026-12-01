@@ -72,11 +72,11 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
   const words = stringsFor(languageOf(navigator.languages || [navigator.language]));
   const dialog = document.createElement("dialog");
   dialog.className = "share-dialog";
-  dialog.innerHTML = `<h2>${showConnection ? words.pairPhone : "Access"}</h2>
+  dialog.innerHTML = `<h2>${showConnection ? words.pairPhone : words.pairAccess}</h2>
     <p class="access-current"></p>
     <p class="share-message" role="status"></p>
     <section class="access-devices-section" hidden>
-    <h3>Devices</h3>
+    <h3>${words.pairDevices}</h3>
     <button type="button" class="access-show-qr">${words.pairQr}</button>
     <div class="access-connect" hidden>
       <p class="access-connect-message" role="status"></p>
@@ -92,6 +92,7 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
       <p class="access-approve-launch" hidden>${workStart ? `${words.pairStartGrant} ${words.pairStartWarning}` : words.pairStartOff}</p>
       <div class="access-approve-buttons"><button type="submit">${words.pairApprove}</button> <button type="button" class="access-approve-cancel">${words.pairCancel}</button></div>
     </form>
+    <p>${words.pairDeviceLifetime}</p>
     <div class="access-devices"></div>
     </section>
     <section class="access-login-section">
@@ -103,7 +104,7 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
     <form class="access-add-viewer"><label>Add viewer<input name="rule" autocomplete="off" maxlength="300" placeholder="ann@example.com or *@example.com" required></label><button type="submit">Add viewer</button></form>
     <div class="access-viewers"></div>
     </section>
-    <button type="button" class="share-close">Close</button>`;
+    <button type="button" class="share-close">${words.pairClose}</button>`;
   const current = dialog.querySelector(".access-current");
   const message = dialog.querySelector(".share-message");
   const operators = dialog.querySelector(".access-operators");
@@ -169,7 +170,7 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
     if (onRemove) {
       const remove = document.createElement("button");
       remove.type = "button";
-      remove.textContent = "Remove";
+      remove.textContent = words.pairRemove;
       remove.addEventListener("click", async () => {
         remove.disabled = true;
         try {
@@ -187,7 +188,7 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
   function renderOperators(data) {
     const account = data.account || { role: "operator", via: "token" };
     current.textContent = account.via === "token"
-      ? "You are using the access token (no account) · operator"
+      ? words.pairTokenOperator
       : `Signed in as ${account.email || `subject ${account.subject}`} · ${account.role} · ${VIA[account.via] || account.via}`;
     operators.replaceChildren();
     if (!data.enrollment) {
@@ -244,37 +245,40 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
     deviceList.replaceChildren();
     const push = data.push;
     if (push?.enabled) {
-      const refused = push.refused_environments?.length ? ` · Apple refused the key for ${push.refused_environments.join(", ")} until tendd restarts` : "";
-      deviceList.append(note(`Notifications: on (${push.environments.join(", ")})${push.content_allowed ? ", with the item's text when the phone asks" : ""}${refused}.`));
+      deviceList.append(note(words.pairNotificationsOn(push.environments.join(", "))));
+      if (push.content_allowed) deviceList.append(note(words.pairNotificationsContent));
+      if (push.refused_environments?.length) {
+        deviceList.append(note(words.pairNotificationsRefused(push.refused_environments.join(", "))));
+      }
     } else if (push?.reason) {
-      deviceList.append(note(`Notifications are off: ${push.reason}`));
+      deviceList.append(note(`${words.pairNotificationsOff} · ${push.reason}`));
     }
     if (!data.devices.length) {
-      deviceList.append(note("No paired devices."));
+      deviceList.append(note(words.pairNoDevices));
       return;
     }
     for (const device of data.devices) {
-      const by = device.approved_by?.email || (device.approved_by?.credential === "token" ? "the access token" : "an operator");
+      const by = device.approved_by?.email || (device.approved_by?.credential === "token" ? words.pairAccessToken : words.pairOperator);
       const operates = device.scope === "operate";
       const item = row(
-        `${device.name} (${device.platform}) · ${operates ? words.pairOperate : words.pairDecide} · approved by ${by} · paired ${when(device.created_at)} · last used ${when(device.last_seen_at)}`,
+        `${device.name} (${device.platform}) · ${operates ? words.pairOperate : words.pairDecide} · ${words.pairDeviceDetails(by, when(device.created_at), when(device.last_seen_at))}`,
         device.id,
         async () => {
           await request(`/api/devices/${encodeURIComponent(device.id)}/remove`, { method: "POST" });
           await refresh();
-          message.textContent = "Device removed; it can no longer decide.";
+          message.textContent = words.pairRemoved;
         },
       );
       if (operates) {
         const limit = document.createElement("button");
         limit.type = "button";
-        limit.textContent = "Limit to deciding";
+        limit.textContent = words.pairLimit;
         limit.addEventListener("click", async () => {
           limit.disabled = true;
           try {
             await request(`/api/devices/${encodeURIComponent(device.id)}/limit`, { method: "POST" });
             await refresh();
-            message.textContent = "Device limited to deciding; it can no longer see hosts or start work.";
+            message.textContent = words.pairLimited;
           } catch (error) {
             message.textContent = error.message;
             limit.disabled = false;
@@ -286,13 +290,13 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
     }
     const all = document.createElement("button");
     all.type = "button";
-    all.textContent = "Remove all devices";
+    all.textContent = words.pairRemoveAll;
     all.addEventListener("click", async () => {
       all.disabled = true;
       try {
         await request("/api/devices/remove-all", { method: "POST" });
         await refresh();
-        message.textContent = "Every device removed.";
+        message.textContent = words.pairRemovedAll;
       } catch (error) {
         message.textContent = error.message;
         all.disabled = false;
@@ -308,7 +312,7 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
       pairing ? request("/api/devices", { method: "GET" }) : null,
     ]);
     if (operatorData) renderOperators(operatorData);
-    else current.textContent = "You are using the access token (no account) · operator";
+    else current.textContent = words.pairTokenOperator;
     if (viewerData) renderViewers(viewerData);
     if (deviceData) renderDevices(deviceData);
   }

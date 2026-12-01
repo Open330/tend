@@ -1,5 +1,6 @@
 // Pairing: the phone asks the dashboard, an operator approves the code it
 // shows. The key the dashboard then issues never leaves this phone.
+import AVFoundation
 import SwiftUI
 import UIKit
 import Vision
@@ -65,17 +66,13 @@ struct PairingView: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Pair with your dashboard")
                 .font(.title3.bold())
-            Text("On your computer, open Settings, then Pair a phone. You can also enter the dashboard address manually.")
+            Text("In the dashboard in your browser, open **Settings ▸ Pair a phone**. You can also enter the dashboard address manually.")
                 .font(TendType.body)
                 .foregroundStyle(TendInk.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             if DataScannerViewController.isSupported {
                 Button("Scan connection QR code", systemImage: "qrcode.viewfinder") {
-                    if DataScannerViewController.isAvailable {
-                        scanning = true
-                    } else {
-                        scanProblem = String(localized: "Camera access is unavailable. Enter the dashboard address manually.")
-                    }
+                    Task { await openScanner() }
                 }
                 .disabled(model.checkingPairing)
             }
@@ -137,7 +134,7 @@ struct PairingView: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Approve this phone")
                 .font(.title3.bold())
-            Text("On a computer where you are signed in to \(origin.display), open **Settings ▸ Pair a phone** and enter this code.")
+            Text("In your browser, sign in to \(origin.display), open **Settings ▸ Pair a phone**, and enter this code.")
                 .font(TendType.body)
                 .fixedSize(horizontal: false, vertical: true)
             Text(model.pairingRequestedScope == .operate ? String(localized: "Decide and see hosts") : String(localized: "Decide only"))
@@ -167,6 +164,19 @@ struct PairingView: View {
                 .foregroundStyle(TendInk.secondary)
             Button("Cancel", role: .cancel) { model.cancelPairing() }
                 .accessibilityIdentifier("cancelPairing")
+        }
+    }
+
+    private func openScanner() async {
+        if AVCaptureDevice.authorizationStatus(for: .video) == .notDetermined {
+            _ = await AVCaptureDevice.requestAccess(for: .video)
+        }
+        guard !model.checkingPairing, model.phase == .unpaired else { return }
+        if DataScannerViewController.isAvailable {
+            scanProblem = nil
+            scanning = true
+        } else {
+            scanProblem = String(localized: "Camera access is unavailable. Enter the dashboard address manually.")
         }
     }
 

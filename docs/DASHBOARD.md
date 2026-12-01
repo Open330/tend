@@ -751,8 +751,9 @@ with tend's own endpoints: no secret passes through a link, the clipboard
 or another app.
 
 1. On a dashboard you operate, open **Settings → Pair a phone**. On the
-   phone, open Tend and select **Scan connection QR code**. The QR code
-   contains just the dashboard address. You can also enter it manually.
+   phone, open Tend and select **Scan connection QR code** to scan it in
+   the app. The QR code contains just the dashboard address. You can also
+   enter it manually.
    Use the dashboard's HTTPS address on a network your phone can reach.
    The default local address is reachable only on the host. See
    [Public bind with token-protected reads](#public-bind-with-fully-token-protected-reads-lan--vpn)
@@ -838,8 +839,8 @@ host's `tend work options --json`. The dashboard host's
 `allow_work_start` setting controls whether phones can launch. Phone team
 launches also need a configured pipeline on the selected host.
 Registered folders appear first in the project picker, followed by
-folders discovered from existing agents. The phone can refresh its
-project list from the task composer.
+folders discovered from existing agents. If the list is empty, use
+**Refresh projects** in the phone's task composer after registering a folder.
 
 ### Push notifications (iOS)
 

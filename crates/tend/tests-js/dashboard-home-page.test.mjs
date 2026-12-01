@@ -780,6 +780,9 @@ test("a planned-task link reveals that exact workspace and task", async () => {
     assert.equal(document.getElementById("board").dataset.lane, "backlog");
     const linked = find(lanes(), (node) => node.classList?.contains("linked"));
     assert.equal(linked?.dataset.id, "backlog:second/task+1");
+    serverBoard.backlog.pop();
+    await home.refresh();
+    assert.match(document.getElementById("status").textContent, /planned task is no longer listed/);
   } finally {
     document.querySelectorAll = query;
     window.location.hash = hash;

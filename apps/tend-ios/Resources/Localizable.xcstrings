@@ -301,12 +301,12 @@
         }
       }
     },
-    "On a computer where you are signed in to %@, open **Settings ▸ Pair a phone** and enter this code." : {
+    "In your browser, sign in to %@, open **Settings ▸ Pair a phone**, and enter this code." : {
       "localizations" : {
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%@에 로그인한 컴퓨터에서 **설정 ▸ 휴대폰 페어링**을 열고 이 코드를 입력하세요."
+            "value" : "브라우저에서 %@에 로그인한 후 **설정 ▸ 휴대폰 페어링**을 열고 이 코드를 입력하세요."
           }
         }
       }
@@ -321,12 +321,12 @@
         }
       }
     },
-    "On your computer, open Settings, then Pair a phone. You can also enter the dashboard address manually." : {
+    "In the dashboard in your browser, open **Settings ▸ Pair a phone**. You can also enter the dashboard address manually." : {
       "localizations" : {
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "컴퓨터에서 설정을 열고 ‘휴대폰 페어링’을 선택하세요. 대시보드 주소를 직접 입력할 수도 있습니다."
+            "value" : "브라우저에서 대시보드를 열고 **설정 ▸ 휴대폰 페어링**을 선택하세요. 대시보드 주소를 직접 입력할 수도 있습니다."
           }
         }
       }

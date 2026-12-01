@@ -3099,9 +3099,14 @@ function revealLinkedItem() {
   const id = linkedItemOf(window.location.hash);
   const host = linkedHostOf(window.location.hash);
   const link = itemHash(id || "", host);
+  const status = $("status");
   if (id?.startsWith("backlog:")) {
     const card = [...document.querySelectorAll(".backlog-card[data-id]")].find((node) => node.dataset.id === id);
-    if (!card) return;
+    if (!card) {
+      if (Array.isArray(state.data.server?.backlog) && !status.textContent) status.textContent = S.plannedLinkUnavailable;
+      return;
+    }
+    if (status.textContent === S.plannedLinkUnavailable) status.textContent = "";
     card.classList.add("linked");
     if (state.revealed !== link) {
       state.revealed = link;
@@ -3112,6 +3117,7 @@ function revealLinkedItem() {
     }
     return;
   }
+  if (status.textContent === S.plannedLinkUnavailable) status.textContent = "";
   if (!id || state.revealed === link || !state.board) return;
   const unit = findUnit(id, host);
   if (!unit || unit.lane !== "needsYou") return;
