@@ -176,7 +176,7 @@ private struct WorkResultSection: View {
             ),
             card: { decision in
                 let asker = decision.askerAgentID.flatMap(model.hostedAgent(id:))
-                return feed.card(decision, model: model, openRevision: openRevision, openAsker: asker.map { hosted in { model.select(.agent(hosted.id)) } })
+                return feed.card(decision, model: model, openRevision: openRevision, openAsker: asker.map { hosted in { model.select(.agent(hosted.id)) } }, autoLoadChanges: true)
             },
             viewChanges: viewChanges,
             model: model,

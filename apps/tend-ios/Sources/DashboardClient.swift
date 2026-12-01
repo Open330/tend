@@ -960,6 +960,7 @@ struct ReviewEvidence: Decodable, Hashable, Sendable {
     let message: String?
     let baseRevision: String?
     let revision: String?
+    let checkoutName: String?
     let summary: Summary
     let files: [File]
     let filesOmitted: Int
@@ -971,6 +972,7 @@ struct ReviewEvidence: Decodable, Hashable, Sendable {
         case host, status, reason, message, revision, summary, files, diff, truncated
         case reviewID = "review_id"
         case baseRevision = "base_revision"
+        case checkoutName = "checkout_name"
         case filesOmitted = "files_omitted"
         case privatePathsOmitted = "private_paths_omitted"
     }
@@ -988,6 +990,7 @@ struct ReviewEvidence: Decodable, Hashable, Sendable {
         message = text(.message)
         baseRevision = text(.baseRevision)
         revision = text(.revision)
+        checkoutName = text(.checkoutName)
         var summary = Summary()
         if let counts = try? values.nestedContainer(keyedBy: SummaryKeys.self, forKey: .summary) {
             func count(_ key: SummaryKeys) -> Int { max(0, ((try? counts.decodeIfPresent(Int.self, forKey: key)) ?? nil) ?? 0) }

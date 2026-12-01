@@ -4430,6 +4430,7 @@ mod tests {
                 evidence: DiffStatus::Available {
                     base_revision: "a".repeat(40),
                     revision: "b".repeat(40),
+                    checkout_name: Some("result-checkout".into()),
                     summary: DiffSummary {
                         files: 1,
                         added: 1,

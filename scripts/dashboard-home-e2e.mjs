@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Browser end-to-end test of the dashboard's Home (/home) against a scratch
-// tendd: answer a question, decide a result, and see both land in Finished;
+// tendd: answer a question, decide a result, and see both land in Recent activity;
 // then the same on a phone-sized viewport. On the desktop it also types to a
 // pane in Explore and reads the answered question in Explore → Messages,
 // including the retired workbench's `#message=` link that now opens there.
@@ -97,15 +97,15 @@ async function run(name, contextOptions) {
   }
   await gone(reviewId);
 
-  // Both show up in Finished with what was decided.
-  if (phone) await page.getByRole("tab", { name: /Finished/ }).click();
+  // Both show up in Recent activity with what was decided.
+  if (phone) await page.getByRole("tab", { name: /Recent activity/ }).click();
   const answered = finished.locator(`[data-id="human_answer:${questionId}"]`);
   await answered.waitFor({ timeout: 15000 });
-  if (!compact) check((await answered.textContent()).includes(answer), "Finished does not show the answer that was sent");
+  if (!compact) check((await answered.textContent()).includes(answer), "Recent activity does not show the answer that was sent");
   await finished.locator(`[data-id="review:${reviewId}"]`).waitFor({ timeout: 15000 });
   if (phone) check(!(await yourTurn.isVisible()), "the phone shows one lane at a time");
 
-  // Review and Looks Good, where the daemon serves its board (GET /api/home).
+  // Review and Mark reviewed, where the daemon serves its board (GET /api/home).
   const reviewButton = page.locator("#review-button");
   if (!compact && (await reviewButton.isVisible())) {
     await reviewButton.click();
@@ -113,7 +113,7 @@ async function run(name, contextOptions) {
     const before = await rows.count();
     if (before) {
       const title = (await rows.first().locator(".e-title").textContent()).trim();
-      await rows.first().getByRole("button", { name: "Looks Good" }).click();
+      await rows.first().getByRole("button", { name: "Mark reviewed" }).click();
       // Home's CSP refuses page-side evaluation, so poll from here.
       for (let tries = 0; (await rows.count()) >= before; tries += 1) {
         check(tries < 60, "the reviewed unit stayed in Review");

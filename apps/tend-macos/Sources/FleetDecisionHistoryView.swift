@@ -1,5 +1,5 @@
 // What the person already decided, newest first, from tendd's record
-// (`decision_history`): review dispositions, Home's Looks Good, Send Back
+// (`decision_history`): review dispositions, Home's Mark reviewed, Send feedback
 // and answers, and answered human requests.
 import SwiftUI
 
@@ -32,7 +32,7 @@ struct FleetDecidedRow: Identifiable, Hashable, Sendable {
         case .review(let review):
             id = "review:\(review.id)"
             let disposition = review.disposition
-            switch (FleetDecisionRecord.kind(ofKey: review.idempotencyKey), disposition?.kind) {
+            switch (review.homeAction, disposition?.kind) {
             case (.looksGood?, _): verdict = .looksGood
             case (.sentBack?, _): verdict = .sentBack
             case (.answered?, _): verdict = .answered
@@ -42,7 +42,7 @@ struct FleetDecidedRow: Identifiable, Hashable, Sendable {
             }
             title = review.decision?.needed ?? review.summary
             said = disposition?.note
-            context = FleetDecisionRecord.kind(ofKey: review.idempotencyKey) == nil
+            context = review.homeAction == nil
                 ? review.askedBy + " · " + review.target.text
                 : review.target.text
             at = (disposition?.at).flatMap(TendUsageTimestamp.parse)
@@ -76,8 +76,8 @@ struct FleetDecidedRow: Identifiable, Hashable, Sendable {
 
     var label: String {
         switch verdict {
-        case .looksGood: String(localized: "Looks Good")
-        case .sentBack: String(localized: "Sent back")
+        case .looksGood: String(localized: "Reviewed")
+        case .sentBack: String(localized: "Feedback sent")
         case .answered: String(localized: "Answered")
         case .accepted: String(localized: "Accepted")
         case .returned: String(localized: "Returned")

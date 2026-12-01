@@ -156,7 +156,7 @@ struct UnitLink: View {
             ForEach(unit.providerApprovals) { approval in
                 ProviderApprovalCard(approval: approval)
             }
-            LooksGoodButton(unit: unit)
+            MarkReviewedButton(unit: unit)
         }
     }
 }
@@ -165,7 +165,7 @@ struct UnitLink: View {
 /// result aside until it changes again. Shown only where it can be
 /// recorded: a device that reads the board, a finished unit not yet set
 /// aside, with the key of the result shown.
-struct LooksGoodButton: View {
+struct MarkReviewedButton: View {
     let unit: BoardUnit
     var prominent = false
     @Environment(AppModel.self) private var model
@@ -202,7 +202,7 @@ struct LooksGoodButton: View {
         } label: {
             HStack(spacing: 6) {
                 if busy { ProgressView().controlSize(.small) }
-                Label(String(localized: "Looks Good"), systemImage: "checkmark")
+                Label(String(localized: "Mark reviewed"), systemImage: "checkmark")
             }
         }
         .help(String(localized: "Set this aside until it changes again"))
@@ -449,6 +449,11 @@ struct WorkDetailView: View {
                         Label(u.lane.statusLabel, systemImage: u.lane.statusImage)
                             .font(TendType.meta.weight(.semibold))
                             .foregroundStyle(u.lane.tint)
+                        if u.reviewed {
+                            Label("Reviewed", systemImage: "checkmark.seal")
+                                .font(TendType.meta)
+                                .foregroundStyle(TendInk.secondary)
+                        }
                         if let repo = u.repo {
                             Text(verbatim: repo).font(TendType.meta).foregroundStyle(TendInk.secondary)
                         }
@@ -462,7 +467,7 @@ struct WorkDetailView: View {
                 // Only on the unit the board lists now, finished with the
                 // key of what is shown: never on the old snapshot.
                 if let live = model.liveReviewable(u) {
-                    LooksGoodButton(unit: live, prominent: true)
+                    MarkReviewedButton(unit: live, prominent: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 if let headline = u.headlineText {

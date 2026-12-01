@@ -9,23 +9,13 @@ import Foundation
 enum FleetDecisionRecord {
     /// Idempotency-key prefixes, one per kind of Home decision. The history
     /// view tells the kinds apart by them.
-    static let looksGoodPrefix = "home:"
-    static let sendBackPrefix = "home-sendback:"
-    static let answerPrefix = "home-answer:"
+    static let looksGoodPrefix = TendReviewItem.HomeAction.reviewedPrefix
+    static let sendBackPrefix = TendReviewItem.HomeAction.feedbackPrefix
+    static let answerPrefix = TendReviewItem.HomeAction.answerPrefix
 
-    enum Kind: Equatable, Sendable {
-        case looksGood
-        case sentBack
-        case answered
-    }
+    typealias Kind = TendReviewItem.HomeAction
 
-    static func kind(ofKey key: String?) -> Kind? {
-        guard let key else { return nil }
-        if key.hasPrefix(sendBackPrefix) { return .sentBack }
-        if key.hasPrefix(answerPrefix) { return .answered }
-        if key.hasPrefix(looksGoodPrefix) { return .looksGood }
-        return nil
-    }
+    static func kind(ofKey key: String?) -> Kind? { Kind.of(key: key) }
 
     /// The keys of results accepted from Home, which Home hides.
     static func reviewedKeys(in reviews: [TendReviewItem]) -> Set<String> {

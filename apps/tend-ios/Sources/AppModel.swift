@@ -222,10 +222,13 @@ struct PastDecision: Identifiable, Hashable, Sendable {
     var outcome: String {
         switch item {
         case .review(let review):
-            switch review.disposition?.kind {
-            case "accepted": String(localized: "Accepted")
-            case "returned": String(localized: "Returned")
-            case "withdrawn": String(localized: "Withdrawn")
+            switch (review.homeAction, review.disposition?.kind) {
+            case (.looksGood?, _): String(localized: "Reviewed")
+            case (.sentBack?, _): String(localized: "Feedback sent")
+            case (.answered?, _): String(localized: "Answered")
+            case (nil, "accepted"): String(localized: "Accepted")
+            case (nil, "returned"): String(localized: "Returned")
+            case (nil, "withdrawn"): String(localized: "Withdrawn")
             default: review.disposition?.kind ?? String(localized: "Decided")
             }
         case .humanAnswer(let answer):

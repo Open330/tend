@@ -354,7 +354,11 @@ function decidedUnit(item, host, now) {
     };
   }
   const disposition = item.kind === "review" ? item.disposition || {} : null;
-  const outcome = item.kind === "review" ? disposition.kind || "decided" : item.status === "completed" ? "answered" : item.status || "answered";
+  const homeKey = typeof item.idempotency_key === "string" ? item.idempotency_key : "";
+  const homeOutcome = homeKey.startsWith("home:") ? "reviewed"
+    : homeKey.startsWith("home-sendback:") ? "feedbackSent"
+    : homeKey.startsWith("home-answer:") ? "answered" : null;
+  const outcome = item.kind === "review" ? homeOutcome || disposition.kind || "decided" : item.status === "completed" ? "answered" : item.status || "answered";
   return {
     type: "decided",
     lane: "finished",

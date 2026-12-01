@@ -54,6 +54,7 @@ struct TendReviewEvidence: Decodable, Equatable, Sendable {
     var status: String
     var baseRevision: String?
     var revision: String?
+    var checkoutName: String?
     var summary = Summary()
     var files: [File] = []
     var filesOmitted = 0
@@ -69,6 +70,7 @@ struct TendReviewEvidence: Decodable, Equatable, Sendable {
         case host, status, revision, summary, files, diff, truncated, reason, message
         case reviewID = "review_id"
         case baseRevision = "base_revision"
+        case checkoutName = "checkout_name"
         case filesOmitted = "files_omitted"
         case privatePathsOmitted = "private_paths_omitted"
     }
@@ -100,6 +102,7 @@ struct TendReviewEvidence: Decodable, Equatable, Sendable {
         status = try values.decode(String.self, forKey: .status)
         baseRevision = try? values.decodeIfPresent(String.self, forKey: .baseRevision)
         revision = try? values.decodeIfPresent(String.self, forKey: .revision)
+        checkoutName = try? values.decodeIfPresent(String.self, forKey: .checkoutName)
         summary = (try? values.decodeIfPresent(Summary.self, forKey: .summary)) ?? Summary()
         // One row this app cannot read never hides the rest.
         files = ((try? values.decodeIfPresent([TendLenient<File>].self, forKey: .files)) ?? []).compactMap(\.value)
@@ -226,19 +229,21 @@ final class ReviewEvidenceStore {
 // MARK: - View
 
 /// A reported result's changes under its card: a summary line, where and at
-/// which revision they were read, then on View Changes the files and the
+/// which revision they were read, then on Review changes the files and the
 /// patch.
 struct ResultChangesView: View {
     let reviewID: String
     let host: TendFleetHostIdentity
     let model: AppModel
+    let autoLoad: Bool
     @ObservedObject private var entry: ReviewEvidenceEntry
     @State private var open = false
 
-    init(reviewID: String, host: TendFleetHostIdentity, model: AppModel) {
+    init(reviewID: String, host: TendFleetHostIdentity, model: AppModel, autoLoad: Bool) {
         self.reviewID = reviewID
         self.host = host
         self.model = model
+        self.autoLoad = autoLoad
         _entry = ObservedObject(wrappedValue: ReviewEvidenceStore.shared.entry(reviewID: reviewID, host: host.alias))
     }
 
@@ -248,6 +253,13 @@ struct ResultChangesView: View {
                 line(String(localized: "\(host.alias) is registered in observe mode; its changes are read only under control."))
             } else {
                 switch entry.phase {
+                case nil where !autoLoad:
+                    Button("Review changes") {
+                        open = true
+                        ReviewEvidenceStore.shared.load(reviewID: reviewID, host: host, client: model.client)
+                    }
+                    .buttonStyle(.tendSecondary)
+                    .controlSize(.small)
                 case nil, .loading?:
                     line(String(localized: "Reading the changes…"))
                 case .unsupported?:
@@ -271,7 +283,7 @@ struct ResultChangesView: View {
         // The host's mode is part of the key: a change to it reads again or
         // drops what was read.
         .task(id: "\(ReviewEvidenceStore.key(reviewID: reviewID, host: host.alias))|\(host.mode)") {
-            ReviewEvidenceStore.shared.load(reviewID: reviewID, host: host, client: model.client)
+            if autoLoad { ReviewEvidenceStore.shared.load(reviewID: reviewID, host: host, client: model.client) }
         }
     }
 
@@ -309,10 +321,11 @@ struct ResultChangesView: View {
                     .foregroundStyle(.secondary)
             }
             Spacer(minLength: 4)
-            Button(open ? String(localized: "Hide Changes") : String(localized: "View Changes")) { open.toggle() }
+            Button(open ? String(localized: "Hide changes") : String(localized: "Review changes")) { open.toggle() }
                 .buttonStyle(.tendSecondary)
                 .controlSize(.small)
         }
+        if let name = evidence.checkoutName { line(String(localized: "Checkout · \(name)")) }
         line(String(localized: "On \(evidence.host.isEmpty ? host.alias : evidence.host) at \(String((evidence.revision ?? "").prefix(12)))"))
         if evidence.privatePathsOmitted > 0 {
             line(String(localized: "\(evidence.privatePathsOmitted) paths changed before the task started are left out"))

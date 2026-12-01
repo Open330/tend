@@ -106,13 +106,20 @@ test("remote cards: observe-only hosts cannot act; results only where the host d
   assert.ok(units.every((u) => u !== null));
 });
 
-test("history lands in Finished with what was decided", () => {
+test("Recent activity distinguishes decisions from acknowledgements and feedback", () => {
   const history = load("decisions-history.json");
+  const accepted = history.history.items.find((item) => item.kind === "review" && item.disposition?.kind === "accepted");
+  history.history.items.push(
+    { ...accepted, id: "rv_ack", idempotency_key: "home:mark" },
+    { ...accepted, id: "rv_feedback", idempotency_key: "home-sendback:reply", disposition: { ...accepted.disposition, kind: "returned" } },
+  );
   const board = buildBoard({ history: { hosts: [{ alias: "local", local: true, history: history.history }] }, now: Date.parse("2026-11-15T09:00:00Z"), window: 365 * 86400_000 });
   const decided = board.lanes.finished.groups.flatMap((g) => g.units).filter((u) => u.type === "decided");
   assert.ok(decided.length >= 2);
   assert.ok(decided.some((u) => u.outcome === "accepted"));
   assert.ok(decided.some((u) => u.outcome === "answered"));
+  assert.ok(decided.some((u) => u.outcome === "reviewed"));
+  assert.ok(decided.some((u) => u.outcome === "feedbackSent"));
 });
 
 test("filters narrow every lane to one host or project", () => {

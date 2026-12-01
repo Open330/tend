@@ -60,7 +60,7 @@ struct FleetHomeView: View {
         homeBoard.works
     }
 
-    /// What hides a finished result: tendd's record of Looks Good when the
+    /// What hides a finished result: tendd's record of Mark reviewed when the
     /// daemon keeps one, else this Mac's own marks (an older tendd).
     private var marks: FleetReviewMarks {
         var marks = reviewed
@@ -68,7 +68,7 @@ struct FleetHomeView: View {
         return marks
     }
 
-    /// Looks Good: recorded by tendd, which then hides the result. Against
+    /// Mark reviewed: recorded by tendd, which then hides the result. Against
     /// a tendd that cannot record, a local mark hides it as before.
     private func markReviewed(_ work: FleetWork) {
         if decisionFeed.reviewedKeys != nil {
@@ -388,9 +388,9 @@ struct FleetHomeView: View {
 
     /// A decision card wired to the feed. `openRevision` is the sheet the
     /// card's host view presents Changes in.
-    func decisionCard(_ decision: FleetDecision, openRevision: @escaping (FleetRevisionTarget) -> Void) -> FleetDecisionCard {
+    func decisionCard(_ decision: FleetDecision, autoLoadChanges: Bool = false, openRevision: @escaping (FleetRevisionTarget) -> Void) -> FleetDecisionCard {
         let asker = decision.askerAgentID.flatMap(model.hostedAgent(id:))
-        return decisionFeed.card(decision, model: model, openRevision: openRevision, openAsker: asker.map { hosted in { open(hosted) } })
+        return decisionFeed.card(decision, model: model, openRevision: openRevision, openAsker: asker.map { hosted in { open(hosted) } }, autoLoadChanges: autoLoadChanges)
     }
 
     private func shownIn(_ id: String, lane: String) -> Bool {
@@ -514,10 +514,9 @@ struct FleetHomeView: View {
             let asker = decision.askerAgentID.flatMap(model.hostedAgent(id:))
             FleetDecisionDetail(
                 decision: decision,
-                card: decisionCard(decision) { revisionTarget = $0 },
+                card: decisionCard(decision, autoLoadChanges: true) { revisionTarget = $0 },
                 openAsker: asker.map { hosted in { open(hosted) } },
-                close: { selectedID = nil },
-                model: model
+                close: { selectedID = nil }
             )
             .id(decision.id)
         }
@@ -545,7 +544,7 @@ struct FleetHomeView: View {
             agentDraft: { draftBinding(Self.agentDraftKey(work, $0)) },
             submitAgent: { submit(for: Self.agentDraftKey(work, $0)) },
             decisions: TaskResult.decisions(for: work, in: decisionFeed.decisions(model)),
-            decisionCard: { decisionCard($0) { revisionTarget = $0 } },
+            decisionCard: { decisionCard($0, autoLoadChanges: true) { revisionTarget = $0 } },
             // Resolved when the sheet opens: Home's body reads no model state.
             viewChanges: { start in
                 changesStart = start
@@ -829,7 +828,7 @@ struct FleetLaneColumn: View {
         switch lane {
         case .needsYou: String(localized: "Decide or review")
         case .running: String(localized: "Agents are on it")
-        case .finished: String(localized: "Ready for the next instruction")
+        case .finished: String(localized: "Agent results and decisions")
         }
     }
 
@@ -837,7 +836,7 @@ struct FleetLaneColumn: View {
         switch lane {
         case .needsYou: String(localized: "Nothing needs you right now.")
         case .running: String(localized: "No agent is working.")
-        case .finished: String(localized: "Nothing finished yet.")
+        case .finished: String(localized: "No recent activity.")
         }
     }
 
@@ -1175,6 +1174,14 @@ private struct FleetWorkInspector: View {
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
+                    if work.lane == .finished {
+                        HStack(spacing: 8) {
+                            Label("Finished", systemImage: "checkmark.circle")
+                            if isReviewed { Label("Reviewed", systemImage: "checkmark.seal") }
+                        }
+                        .font(TendType.meta)
+                        .foregroundStyle(.secondary)
+                    }
                     now
                     TaskResultSection(
                         source: TaskResult.changesSource(for: work),
@@ -1292,7 +1299,7 @@ private struct FleetWorkInspector: View {
                 if work.lane == .finished && !isReviewed {
                     Spacer(minLength: 0)
                     Button(action: markReviewed) {
-                        Label("Looks Good", systemImage: "checkmark")
+                        Label("Mark reviewed", systemImage: "checkmark")
                     }
                     .buttonStyle(.tendGhost)
                     .help("Set this aside until it changes again")
@@ -1412,7 +1419,7 @@ struct FleetReplyField: View {
                 .lineLimit(1...6)
                 .disabled(draft.isSending)
                 .onSubmit(send)
-                Button(kind == .answer ? String(localized: "Answer") : String(localized: "Send Back"), action: send)
+                Button(kind == .answer ? String(localized: "Answer") : String(localized: "Send feedback"), action: send)
                     .buttonStyle(.tendPrimary)
                     .disabled(draft.isSending || isStale || draft.target == nil || !draft.hasText)
             }
