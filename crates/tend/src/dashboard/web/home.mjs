@@ -248,8 +248,11 @@ function settleKept(entry, receipt) {
     gone: S.keptGone,
     unknown: S.keptUnknown,
   };
-  const text = plan.notice === "elsewhere" ? receiptText(receipt, S.answeredElsewhere("")) : words[plan.notice];
-  const notice = { card: entry.card, entry, text, ok: plan.notice === "recorded", resend: plan.resend };
+  const recheck = entry.startRecovery === true && plan.notice === "unknown";
+  const text = recheck ? S.startUnconfirmed(entry.host)
+    : entry.startRecovery && receipt?.host && plan.notice === "recorded" ? S.startRecorded(receipt.host)
+    : plan.notice === "elsewhere" ? receiptText(receipt, S.answeredElsewhere("")) : words[plan.notice];
+  const notice = { card: entry.card, entry, text, ok: plan.notice === "recorded", resend: plan.resend && !recheck, recheck };
   state.notices = [...state.notices.filter((n) => n.card !== entry.card), notice];
 }
 
@@ -271,20 +274,24 @@ async function sendKept(notice) {
   render();
   const current = () => state.notices.includes(notice);
   try {
-    await submit(entry.path, entry.sent);
+    const response = await submit(entry.path, entry.sent, !entry.startRecovery);
     keep(card, null, entry.submission);
     dropSubmission(card, entry.submission);
-    if (current()) Object.assign(notice, { text: S.recorded, ok: true, resend: false });
+    if (current()) Object.assign(notice, { text: entry.startRecovery ? S.startRecorded(response.receipt.host || entry.host) : S.recorded, ok: true, resend: false });
     setTimeout(refresh, 400);
   } catch (error) {
     if (error.auth) return lostAccess(error);
     const receipt = error.payload?.receipt;
-    if (receipt && current()) {
+    if (receipt && current() && !(entry.startRecovery && error.status >= 500)) {
       settleKept(entry, receipt);
-    } else if (receipt) {
+    } else if (receipt && !current()) {
       if (!reconcile(receipt).keep) keep(card, null, entry.submission);
     } else if (current()) {
-      notice.text = error.status === 0 || error.status >= 500 ? S.stillPending : error.message;
+      if (entry.startRecovery && (error.status === 0 || error.status >= 500)) {
+        settleKept(entry, null);
+      } else {
+        notice.text = error.status === 0 || error.status >= 500 ? S.stillPending : error.message;
+      }
     }
   } finally {
     state.busy.delete(card);
@@ -304,6 +311,12 @@ function keptNotices() {
     if (notice.entry.title) words.append(el("span", "kept-title", notice.entry.title));
     row.append(icon(notice.ok ? "check" : "exclaim"), words);
     const actions = el("span", "kept-actions");
+    if (notice.recheck) {
+      actions.append(button(S.checkStatus, () => checkKept(notice.entry), "btn small"));
+      row.append(actions);
+      box.append(row);
+      continue;
+    }
     if (notice.resend) {
       const busy = state.busy.has(notice.card);
       const again = button(busy ? S.sending : S.sendAgain, () => sendKept(notice), "btn small");
@@ -357,9 +370,9 @@ const RETRY_DELAYS_MS = [400, 1500];
 /// submission is recorded (a keyed decision needs that receipt), send the
 /// same submission again a few times. A settled refusal ends it. Throws
 /// the last failure; status 0 means not confirmed.
-async function submit(path, body) {
+async function submit(path, body, retry = true) {
   let failure;
-  for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
+  for (let attempt = 0; attempt <= (retry ? RETRY_DELAYS_MS.length : 0); attempt += 1) {
     if (attempt) await new Promise((resolve) => setTimeout(resolve, RETRY_DELAYS_MS[attempt - 1]));
     try {
       const payload = await write(path, body);
@@ -500,25 +513,31 @@ async function decide(unit, path, body, done) {
   // A decision made on the card supersedes what a reopen recovered for it.
   state.notices = state.notices.filter((n) => n.card !== key);
   // Saved before it is sent: a reload or a killed tab reads it back.
+  const startRecovery = unit.remote && unit.startRecovery && keyed;
+  let entry = null;
   if (keyed) {
     const text = typeof body.answer === "string" ? body.answer : typeof body.note === "string" ? body.note : "";
     const open = state.composer?.key === key ? state.composer : null;
     const draft = open && text ? { key: draftKey(key, open.mode, open.option), mode: open.mode, option: open.option || null, text } : null;
-    keep(key, pendingEntry({ card: key, path, sent, title: unit.title, draft }));
+    entry = pendingEntry({ card: key, path, sent, title: unit.title, draft, startRecovery });
+    keep(key, entry);
   }
   try {
-    await submit(path, sent);
+    const response = await submit(path, sent, !startRecovery);
     // Every composer's draft for this card: the decision is made.
     for (const draft of [...state.drafts.keys()]) if (draft === key || draft.startsWith(`${key}#`)) state.drafts.delete(draft);
     if (state.composer?.key === key) state.composer = null;
     state.submissions.delete(key);
     if (keyed) keep(key, null, sent.submission);
-    state.results.set(key, { ok: true, text: `${done} · ${S.recorded}` });
+    if (startRecovery && entry) settleKept(entry, response.receipt);
+    else state.results.set(key, { ok: true, text: `${done} · ${S.recorded}` });
     setTimeout(refresh, 400);
   } catch (error) {
     if (error.auth) return lostAccess(error);
     const receipt = error.payload?.receipt;
-    if (receipt && receipt.state !== "pending") {
+    if (startRecovery && (error.status === 0 || error.status >= 500)) {
+      if (entry) settleKept(entry, null);
+    } else if (receipt && receipt.state !== "pending") {
       // Settled without this decision: a new one gets a new key.
       state.submissions.delete(key);
       if (keyed) keep(key, null, sent.submission);
@@ -926,6 +945,17 @@ function answering(unit, surface = "board") {
     seen.title = S.seenHelp;
     seen.disabled = state.busy.has(key);
     row.append(seen);
+    return [row];
+  }
+  if (unit.remote && unit.startRecovery) {
+    if (!canAllowProviderPermission()) return [el("div", "flag", S.needsOperator)];
+    if (state.notices.some((notice) => notice.card === key && (notice.recheck || notice.ok))) return nodes;
+    const path = `/api/decisions/requests/${encodeURIComponent(unit.id)}`;
+    const row = el("div", "row");
+    row.append(
+      button(S.retryRecovery, () => decide(unit, path, { answer: "Retry" }, S.recorded), "btn"),
+      button(S.discardRecovery, () => decide(unit, path, { answer: "Discard" }, S.recorded), "btn ghost"),
+    );
     return [row];
   }
   const sharedApproval = unit.action === "approval" && !unit.remote;

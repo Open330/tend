@@ -733,6 +733,7 @@ struct TendFleetHostIdentity: Hashable, Sendable {
     let local: Bool
     let state: String
     let mode: String
+    var recoversStarts = false
 }
 
 struct TendHostedAgent: Identifiable, Equatable, Sendable {
@@ -783,7 +784,10 @@ struct TendFleetHost: Decodable, Hashable, Identifiable, Sendable {
 
     var id: String { alias }
     var identity: TendFleetHostIdentity {
-        TendFleetHostIdentity(alias: alias, local: local, state: state, mode: mode)
+        TendFleetHostIdentity(
+            alias: alias, local: local, state: state, mode: mode,
+            recoversStarts: nodeID != nil && mode == "control" && capabilities?.contains("fleet_start_recovery_v1") == true
+        )
     }
 
     enum CodingKeys: String, CodingKey {

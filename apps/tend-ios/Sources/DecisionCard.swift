@@ -151,6 +151,15 @@ struct DecisionCard: View {
                         .font(TendType.meta)
                         .foregroundStyle(TendInk.secondary)
                         .accessibilityIdentifier("notDecidable")
+                } else if decision.isRemoteStart {
+                    if !model.recoveryNeedsCheck(decision.id) {
+                        FlowLayout(spacing: 8) {
+                            Button("Retry") { Task { _ = await model.answer(decision, text: "Retry") } }
+                                .buttonStyle(.cardPrimary)
+                            Button("Discard") { Task { _ = await model.answer(decision, text: "Discard") } }
+                                .buttonStyle(.card)
+                        }
+                    }
                 } else if let composer {
                     composerView(composer)
                 } else {

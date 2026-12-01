@@ -116,6 +116,7 @@ struct DecisionReceipt: Decodable, Equatable, Sendable {
     let note: String?
     let detail: String?
     let by: String?
+    var host: String?
 
     /// The words for the card.
     var text: String {
@@ -420,6 +421,7 @@ struct HostQueue: Decodable, Hashable, Sendable, Identifiable {
     let queue: TendPendingQueue
     /// Questions nobody can answer can be kept here (`subject_check_v1`).
     var subjectCheck = false
+    let recoversStarts: Bool
     /// And closed, while the host's `[review] close_unanswerable` is on.
     var closeUnanswerable = false
     /// The questions its asker declared FYI (`attention: "fyi"`), read
@@ -431,6 +433,7 @@ struct HostQueue: Decodable, Hashable, Sendable, Identifiable {
     enum CodingKeys: String, CodingKey {
         case alias, local, control, covers, unavailable, queue
         case decidesReviews = "decides_reviews"
+        case recoversStarts = "recovers_starts"
         case subjectCheck = "subject_check"
         case closeUnanswerable = "close_unanswerable"
     }
@@ -441,6 +444,7 @@ struct HostQueue: Decodable, Hashable, Sendable, Identifiable {
         local = (try? values.decodeIfPresent(Bool.self, forKey: .local)) ?? false
         control = (try? values.decodeIfPresent(Bool.self, forKey: .control)) ?? false
         decidesReviews = (try? values.decodeIfPresent(Bool.self, forKey: .decidesReviews)) ?? local
+        recoversStarts = (try? values.decodeIfPresent(Bool.self, forKey: .recoversStarts)) ?? false
         covers = (try? values.decodeIfPresent([String].self, forKey: .covers)) ?? []
         unavailable = (try? values.decodeIfPresent([String].self, forKey: .unavailable)) ?? []
         // A section whose queue cannot be read is an error, never an empty

@@ -178,6 +178,13 @@ pub(super) enum RequestBody {
         #[serde(default)]
         include_closures: bool,
     },
+    ReviewSubmissionCheck {
+        check: crate::decision::ReviewSubmissionCheck,
+    },
+    StartRecovery {
+        recovery: crate::collaboration::start_failed::StartRecovery,
+        target: crate::NodeId,
+    },
     /// A task that did not start before its agent had a pane
     /// (`start_failed_card_v1`): open, or refresh, its Your turn item
     /// (Retry, Edit draft, Discard). Refused from an agent's pane.
@@ -1394,6 +1401,9 @@ pub(super) const CAPABILITIES: &[&str] = &[
     crate::decision_queue::DECISION_HISTORY_CLOSURES_CAPABILITY,
     collaboration::system_asks::SYSTEM_ASK_CLEANUP_CAPABILITY,
     collaboration::start_failed::START_FAILED_CAPABILITY,
+    crate::decision::SUBMISSION_CHECK_CAPABILITY,
+    #[cfg(unix)]
+    collaboration::start_failed::START_RECOVERY_CAPABILITY,
     collaboration::subject_check::SUBJECT_CHECK_CAPABILITY,
     collaboration::subject_check::DECISION_VIA_FLEET_CAPABILITY,
     collaboration::subject_check::DECISION_ON_HOST_CAPABILITY,
@@ -1736,6 +1746,8 @@ pub struct Response {
     pub task_start_error: Option<crate::task_control::TaskStartFailure>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_finish: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_submission_check: Option<serde_json::Value>,
     /// `work_hold_v1`: the granted hold's id.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub work_hold: Option<String>,
@@ -1873,6 +1885,7 @@ impl Response {
             task_start_needs_daemon: None,
             task_start: None,
             task_finish: None,
+            review_submission_check: None,
             task_start_error: None,
             work_hold: None,
             mux_snapshot: None,

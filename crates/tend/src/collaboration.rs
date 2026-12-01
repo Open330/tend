@@ -801,6 +801,7 @@ pub struct CollaborationReply {
 #[derive(Debug, Default)]
 struct OperatorGuard {
     generation: Option<u64>,
+    start_attempt: Option<u64>,
     submission: Option<crate::decision::Submission>,
     /// Seen's mark (`fyi.rs`), written with its reply.
     seen: Option<fyi::SeenMark>,
@@ -4039,7 +4040,38 @@ impl CollaborationStore {
             OperatorGuard {
                 generation,
                 submission,
-                seen: None,
+                ..OperatorGuard::default()
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn recover_start(
+        &self,
+        recovery: start_failed::StartRecovery,
+    ) -> Result<CollaborationRequest, CollaborationError> {
+        let answer = recovery
+            .answer()
+            .filter(|_| recovery.submission.valid())
+            .ok_or_else(|| CollaborationError::InvalidDecision("invalid start recovery".into()))?;
+        let console = Participant::console(RoomId {
+            host: CONSOLE_PANE.into(),
+            socket: None,
+            window_id: CONSOLE_PANE.into(),
+        });
+        self.reply_with_provenance(
+            &console,
+            &recovery.id,
+            RequestStatus::Completed,
+            answer.into(),
+            Vec::new(),
+            None,
+            None,
+            OperatorGuard {
+                generation: Some(recovery.generation),
+                start_attempt: Some(recovery.attempt),
+                submission: Some(recovery.submission),
+                ..OperatorGuard::default()
             },
         )
         .await
@@ -4059,6 +4091,7 @@ impl CollaborationStore {
     ) -> Result<CollaborationRequest, CollaborationError> {
         let OperatorGuard {
             generation: expected_generation,
+            start_attempt,
             submission,
             seen,
         } = guard;
@@ -4125,6 +4158,26 @@ impl CollaborationStore {
                 return Err(CollaborationError::InvalidOperatorApproval(
                     request_id.to_string(),
                 ));
+            }
+            if let Some(expected) = start_attempt {
+                let Some(attempt) =
+                    start_failed::attempt_of(request).filter(|a| a.generation == expected)
+                else {
+                    return Err(CollaborationError::InvalidDecision(
+                        "start attempt changed".into(),
+                    ));
+                };
+                if request.reply.is_none()
+                    && self.requests.read().await.values().any(|other| {
+                        start_failed::same_work(other, &attempt.identity)
+                            && start_failed::attempt_generation(other)
+                                .is_some_and(|generation| generation > expected)
+                    })
+                {
+                    return Err(CollaborationError::InvalidDecision(
+                        "start attempt changed".into(),
+                    ));
+                }
             }
             // With a submission key, only a reply recorded under that same
             // key and sender is this decision again.

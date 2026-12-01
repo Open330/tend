@@ -60,6 +60,8 @@ struct PendingDecision: Identifiable, Hashable, Sendable {
         return false
     }
 
+    var isRemoteStart: Bool { isStartItem && !hostIsLocal }
+
     /// Nobody can answer it: its asker is gone (`subject_check_v1`).
     var unanswerable: TendUnanswerable? {
         if case .question(let entry) = kind { return entry.unanswerable }
@@ -184,7 +186,7 @@ struct PendingDecision: Identifiable, Hashable, Sendable {
             switch item {
             case .humanRequest(let entry):
                 PendingDecision(kind: .question(entry), host: section.alias, hostIsLocal: section.local,
-                                decidable: section.local || (section.control && entry.fromSessionID != Self.startFailedSession),
+                                decidable: section.local || (section.control && (entry.fromSessionID != Self.startFailedSession || section.recoversStarts)),
                                 fyi: section.fyiRequests.contains(entry.requestID))
             case .review(let review):
                 PendingDecision(kind: .result(review), host: section.alias, hostIsLocal: section.local, decidable: section.local || section.decidesReviews)
@@ -1388,7 +1390,7 @@ final class AppModel {
                 do {
                     try await call(client, key)
                     break
-                } catch where key != nil && Self.unconfirmed(error) && attempt < Self.decisionRetryDelays.count {
+                } catch where !decision.isRemoteStart && key != nil && Self.unconfirmed(error) && attempt < Self.decisionRetryDelays.count {
                     try? await Task.sleep(nanoseconds: Self.decisionRetryDelays[attempt])
                     attempt += 1
                     guard session == mine else { return false }
@@ -1411,6 +1413,10 @@ final class AppModel {
         } catch {
             guard session == mine else { return false }
             if key != nil, Self.unconfirmed(error) {
+                if decision.isRemoteStart, let key, let keeping {
+                    settleKept(keeping(key), nil)
+                    return false
+                }
                 // Not known to be recorded: the draft and the key stay.
                 failures[decision.id] = DecisionReceipt.stillPending
                 return false
@@ -1440,13 +1446,22 @@ final class AppModel {
 
     func answer(_ decision: PendingDecision, text: String, declined: Bool = false) async -> Bool {
         guard case .question(let entry) = decision.kind else { return false }
+        if decision.isRemoteStart {
+            guard operates, decision.decidable, submitsDecisions, entry.generation != nil,
+                  !recoveryNeedsCheck(decision.id), !declined, text == "Retry" || text == "Discard" else { return false }
+        }
         let host = decision.hostIsLocal ? nil : decision.host
         let generation = submitsDecisions ? entry.generation : nil
         let sent = "answer\u{0}\(declined)\u{0}\(generation.map(String.init) ?? "")\u{0}\(text)"
         let keeping = { (key: String) in
-            KeptDecision(card: decision.id, kind: .request, item: entry.requestID, host: host, submission: key, generation: generation, sent: sent, title: decision.title, answer: text, declined: declined, at: Date())
+            KeptDecision(card: decision.id, kind: .request, item: entry.requestID, host: host, submission: key, generation: generation, sent: sent, title: decision.title, answer: text, declined: declined, startRecovery: decision.isRemoteStart ? true : nil, at: Date())
         }
-        return await act(decision, done: declined ? String(localized: "Declined.") : String(localized: "Answered."), sent: sent, keeping: keeping) {
+        let done = if decision.isRemoteStart {
+            String(localized: "Recovery requested on \(decision.host).")
+        } else {
+            declined ? String(localized: "Declined.") : String(localized: "Answered.")
+        }
+        return await act(decision, done: done, sent: sent, keeping: keeping) {
             _ = try await $0.answer(requestID: entry.requestID, answer: text, declined: declined, host: host, submission: $1, generation: generation)
         }
     }
@@ -1682,7 +1697,7 @@ extension AppModel {
     private func settleKept(_ entry: KeptDecision, _ receipt: DecisionReceipt?) {
         let plan = KeptPlan(receipt)
         if !plan.keep { keep(entry.card, nil, submission: entry.submission) }
-        if plan.draft, entry.draft != nil || entry.option != nil { restoredDrafts[entry.card] = entry }
+        if entry.startRecovery != true, plan.draft, entry.draft != nil || entry.option != nil { restoredDrafts[entry.card] = entry }
         // The card's own button sends this same submission again; after a
         // change it is a new decision under a new key. A newer key on the
         // card is left alone.
@@ -1692,9 +1707,37 @@ extension AppModel {
         } else if !plan.resend {
             dropSubmission(entry.card, entry.submission)
         }
-        let notice = KeptNotice(kept: entry, text: plan.text(receipt), ok: plan.notice == .recorded, resend: plan.resend)
+        let recheck = entry.startRecovery == true && plan.notice == .unknown
+        let text = if recheck, let host = entry.host {
+            String(localized: "Recovery on \(host) is unconfirmed. Check its status before trying again.")
+        } else if entry.startRecovery == true, plan.notice == .recorded, let host = receipt?.host {
+            String(localized: "Recovery request recorded on \(host).")
+        } else {
+            plan.text(receipt)
+        }
+        let notice = KeptNotice(kept: entry, text: text, ok: plan.notice == .recorded, resend: plan.resend && !recheck, recheck: recheck)
         keptNotices.removeAll { $0.id == entry.card }
         keptNotices.append(notice)
+    }
+
+    func recoveryNeedsCheck(_ card: String) -> Bool {
+        keptNotices.contains { $0.id == card && $0.kept.startRecovery == true && ($0.recheck || $0.ok) }
+    }
+
+    func recheckRecovery(_ notice: KeptNotice) async {
+        guard let client, current(notice), notice.recheck, !busy.contains(notice.id) else { return }
+        let mine = session
+        busy.insert(notice.id)
+        defer { busy.remove(notice.id) }
+        do {
+            let receipt = try await client.checkSubmission(notice.kept)
+            guard session == mine, current(notice) else { return }
+            settleKept(notice.kept, receipt)
+            await refresh()
+        } catch {
+            guard session == mine else { return }
+            if case DashboardError.signedOut = error { _ = handle(error, session: mine) }
+        }
     }
 
     /// The card takes back its draft once.
@@ -1717,24 +1760,29 @@ extension AppModel {
     /// only this submission's own record.
     func sendKept(_ notice: KeptNotice) async {
         let entry = notice.kept
-        guard let client, current(notice), !busy.contains(entry.card) else { return }
+        guard let client, current(notice), notice.resend, (entry.startRecovery != true || operates), !busy.contains(entry.card) else { return }
         let mine = session
         busy.insert(entry.card)
         defer { busy.remove(entry.card) }
         do {
+            var receipt: DecisionReceipt?
             switch entry.kind {
             case .request:
-                try await client.answer(requestID: entry.item, answer: entry.answer ?? "", declined: entry.declined ?? false, host: entry.host, submission: entry.submission, generation: entry.generation)
+                receipt = try await client.answer(requestID: entry.item, answer: entry.answer ?? "", declined: entry.declined ?? false, host: entry.host, submission: entry.submission, generation: entry.generation)
             case .review:
                 guard let disposition = entry.disposition.flatMap(TendReviewDisposition.init(rawValue:)) else { return }
-                try await client.review(id: entry.item, disposition: disposition, note: entry.note, option: entry.option, host: entry.host, submission: entry.submission, generation: entry.generation)
+                receipt = try await client.review(id: entry.item, disposition: disposition, note: entry.note, option: entry.option, host: entry.host, submission: entry.submission, generation: entry.generation)
             }
             guard session == mine else { return }
             keep(entry.card, nil, submission: entry.submission)
             dropSubmission(entry.card, entry.submission)
             if restoredDrafts[entry.card]?.submission == entry.submission { restoredDrafts[entry.card] = nil }
             if current(notice), let index = keptNotices.firstIndex(where: { $0.id == notice.id }) {
-                keptNotices[index].text = String(localized: "Recorded.")
+                if entry.startRecovery == true, let host = receipt?.host {
+                    keptNotices[index].text = String(localized: "Recovery request recorded on \(host).")
+                } else {
+                    keptNotices[index].text = String(localized: "Recorded.")
+                }
                 keptNotices[index].ok = true
                 keptNotices[index].resend = false
                 failures[entry.card] = nil
@@ -1750,6 +1798,10 @@ extension AppModel {
             }
         } catch {
             guard session == mine else { return }
+            if entry.startRecovery == true, Self.unconfirmed(error), current(notice) {
+                settleKept(entry, nil)
+                return
+            }
             let text = Self.unconfirmed(error) ? DecisionReceipt.stillPending : handle(error, session: mine)
             if current(notice), let index = keptNotices.firstIndex(where: { $0.id == notice.id }) { keptNotices[index].text = text }
         }
@@ -2087,7 +2139,7 @@ extension AppModel {
                 try await twice { _ = try await client.review(id: item.id, disposition: .returned, note: note, option: nil, host: host, via: "notification", submission: submission, generation: generation) }
                 return .done(String(localized: "Returned."))
             case (PushCategory.answer, .question(let entry)):
-                guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .refused(.changed) }
+                guard !decision.isRemoteStart, let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .refused(.changed) }
                 // The generation the notification showed: the question as
                 // asked. One the host cannot say is decided at Home.
                 if keyed, entry.generation != 0 { return .refused(.changed) }

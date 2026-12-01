@@ -51,9 +51,6 @@ use std::future::Future;
 
 use crate::decision::Submission;
 
-/// How much of a recorded answer or note a receipt repeats.
-const EXCERPT_CHARS: usize = 280;
-
 /// The authenticated sender, for keys: a device by id, a signed-in
 /// operator by issuer and subject, else the token. `account` is the audit
 /// identity [`super::decisions::operator_identity`] returns.
@@ -123,13 +120,6 @@ pub(super) fn changed(generation: u64) -> Value {
     json!({ "state": "changed", "generation": generation })
 }
 
-fn excerpt(text: &str) -> String {
-    match text.char_indices().nth(EXCERPT_CHARS) {
-        None => text.to_owned(),
-        Some((end, _)) => format!("{}\u{2026}", text[..end].trim_end()),
-    }
-}
-
 fn rfc3339(at: time::OffsetDateTime) -> Option<String> {
     at.format(&time::format_description::well_known::Rfc3339)
         .ok()
@@ -193,7 +183,7 @@ pub(super) fn answered(
             "receipt": {
                 "state": state(&whose),
                 "outcome": reply.status,
-                "answer": excerpt(&reply.body),
+                "answer": crate::decision::receipt_excerpt(&reply.body),
                 "at": rfc3339(reply.at),
                 "by": by,
             },
@@ -219,7 +209,7 @@ pub(super) fn disposed(
             "receipt": {
                 "state": state(&whose),
                 "outcome": recorded.kind,
-                "note": recorded.note.as_deref().map(excerpt),
+                "note": recorded.note.as_deref().map(crate::decision::receipt_excerpt),
                 "at": rfc3339(recorded.at),
                 "by": recorded.by.label,
             },
@@ -236,7 +226,7 @@ fn reused() -> (StatusCode, Value) {
 
 /// Decided first on another host, which said so only in words.
 pub(super) fn elsewhere_said(message: String) -> (StatusCode, Value) {
-    let detail = excerpt(&message);
+    let detail = crate::decision::receipt_excerpt(&message);
     (
         StatusCode::CONFLICT,
         json!({ "error": message, "receipt": { "state": "answered_elsewhere", "detail": detail } }),

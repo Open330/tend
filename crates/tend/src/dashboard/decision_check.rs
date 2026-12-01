@@ -17,11 +17,11 @@
 //! - `changed`: nothing is recorded yet, but the item changed since
 //!   (`generation` is the current one): read it before sending.
 //! - `gone`: the item is no longer there, or closed without an answer.
-//! - `unknown`: a Fleet host's lists did not say (cut, or an older relay).
+//! - `unknown`: the owning Fleet daemon could not confirm the decision.
 //!
 //! The item may have left Your turn long before: a question is read from
-//! its store (on a Fleet host, `CollaborationGet`), a review item from its
-//! store, or on a Fleet host from its queue and then its history.
+//! its store (on a Fleet host, `CollaborationGet`), and a review item by
+//! exact id in the owning daemon's review store.
 use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
@@ -33,10 +33,7 @@ use serde_json::{json, Value};
 use super::{console, console_route, fleet_hosts, local_alias, FLEET_READ_TIMEOUT};
 use crate::dashboard::decision_submit;
 use crate::dashboard::server::AppState;
-use crate::decision::Submission;
-
-/// How far back a Fleet host's history is read for a review item.
-const HISTORY_LIMIT: usize = 500;
+use crate::decision::{ReviewSubmissionCheck, Submission};
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -110,20 +107,6 @@ fn request_state(
     }
 }
 
-fn review_state(item: &crate::review::ReviewItem, mine: &Submission, seen: Option<u64>) -> Checked {
-    match &item.disposition {
-        Some(recorded) if is_mine(recorded.submission.as_ref(), mine) => {
-            ok(decision_submit::recorded(Some(mine)))
-        }
-        Some(recorded) => settled(decision_submit::disposed(
-            recorded,
-            Some(mine),
-            format!("review {} is already decided", item.id),
-        )),
-        None => undecided(seen, item.generation),
-    }
-}
-
 /// `POST /api/decisions/submissions`: read-only, so any paired device and
 /// any operator may ask; the sender is the one keys are recorded under.
 pub(in crate::dashboard) async fn check_handler(
@@ -184,11 +167,17 @@ async fn request_local(state: &AppState, check: &SubmissionCheck, mine: &Submiss
 }
 
 async fn review_local(state: &AppState, check: &SubmissionCheck, mine: &Submission) -> Checked {
-    use crate::review::ReviewError;
-    match state.reviews.get(check.id.clone()).await {
-        Ok(item) => review_state(&item, mine, check.generation),
-        Err(ReviewError::NotFound(_)) => gone(),
-        Err(other) => refused(StatusCode::SERVICE_UNAVAILABLE, other.to_string()),
+    match review_check(check, mine).read(&state.reviews).await {
+        Ok(receipt) => ok(receipt),
+        Err(error) => refused(StatusCode::SERVICE_UNAVAILABLE, error),
+    }
+}
+
+fn review_check(check: &SubmissionCheck, mine: &Submission) -> ReviewSubmissionCheck {
+    ReviewSubmissionCheck {
+        id: check.id.clone(),
+        submission: mine.clone(),
+        generation: check.generation,
     }
 }
 
@@ -213,7 +202,13 @@ async fn request_remote(
         Ok(result) => match result.collaboration_request {
             Some(request) if request.id == check.id => {
                 if request.to.console {
-                    request_state(&request, mine, check.generation)
+                    let (code, mut body) = request_state(&request, mine, check.generation);
+                    if crate::collaboration::start_failed::is_start_item(&request) {
+                        if let Some(receipt) = body.get_mut("receipt") {
+                            receipt["host"] = json!(alias);
+                        }
+                    }
+                    (code, body)
                 } else {
                     refused(
                         StatusCode::FORBIDDEN,
@@ -238,54 +233,19 @@ async fn review_remote(
     check: &SubmissionCheck,
     mine: &Submission,
 ) -> Checked {
-    use crate::decision_queue::{DecidedItem, PendingItem};
-    use crate::fleet::FleetOperation;
-    let queue = match fleet
+    let result = fleet
         .execute(
-            alias.to_owned(),
-            FleetOperation::DecisionQueue {
-                limit: HISTORY_LIMIT,
+            alias,
+            crate::fleet::FleetOperation::ReviewSubmissionCheck {
+                check: review_check(check, mine),
             },
             FLEET_READ_TIMEOUT,
         )
-        .await
-    {
-        Ok(result) => result.decision_queue,
-        Err(error) => return refused(StatusCode::BAD_GATEWAY, format!("{alias}: {error}")),
-    };
-    let pending = queue.as_ref().and_then(|queue| {
-        queue.items.iter().find_map(|item| match item {
-            PendingItem::Review(item) if item.id == check.id => Some(item),
-            _ => None,
-        })
-    });
-    if let Some(item) = pending {
-        return review_state(item, mine, check.generation);
-    }
-    let history = match fleet
-        .execute(
-            alias.to_owned(),
-            FleetOperation::DecisionHistory {
-                limit: HISTORY_LIMIT,
-                include_closures: false,
-            },
-            FLEET_READ_TIMEOUT,
-        )
-        .await
-    {
-        Ok(result) => result.decision_history,
-        Err(error) => return refused(StatusCode::BAD_GATEWAY, format!("{alias}: {error}")),
-    };
-    let decided = history.as_ref().and_then(|history| {
-        history.items.iter().find_map(|item| match item {
-            DecidedItem::Review(item) if item.id == check.id => Some(item),
-            _ => None,
-        })
-    });
-    match decided {
-        Some(item) => review_state(item, mine, check.generation),
-        None => ok(json!({ "state": "unknown" })),
-    }
+        .await;
+    ok(result
+        .ok()
+        .and_then(|result| result.review_submission_check)
+        .unwrap_or_else(|| json!({ "state": "unknown" })))
 }
 
 #[cfg(test)]

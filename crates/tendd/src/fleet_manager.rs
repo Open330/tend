@@ -510,6 +510,15 @@ impl LocalTask {
                     .map(FleetCommandResult::review_evidence_diff)
                     .map_err(|error| error.to_string())
             }
+            FleetOperation::ReviewSubmissionCheck { check } => self
+                .client
+                .review_submission_check(&check)
+                .await
+                .map(FleetCommandResult::review_submission_check)
+                .map_err(|error| error.to_string()),
+            FleetOperation::StartRecovery { .. } => {
+                Err("start recovery needs a remote owner".into())
+            }
             FleetOperation::TaskFinish { request, target } => {
                 audit_operation(LOCAL_HOST_ALIAS, "task_finish", 0);
                 self.client
@@ -806,6 +815,14 @@ fn decision_queue_refusal(
 ) -> Option<String> {
     let (capability, what) = match operation {
         FleetOperation::TaskFinish { .. } => (tend::task_control::FINISH_CAPABILITY, "task finish"),
+        FleetOperation::ReviewSubmissionCheck { .. } => (
+            tend::decision::SUBMISSION_CHECK_CAPABILITY,
+            "submission receipt",
+        ),
+        FleetOperation::StartRecovery { .. } => (
+            tend::collaboration::start_failed::START_RECOVERY_CAPABILITY,
+            "start recovery",
+        ),
         FleetOperation::DecisionQueue { .. } => (FLEET_DECISION_QUEUE_CAPABILITY, "queue"),
         FleetOperation::ReviewEvidenceDiff { .. } => {
             (tend::review_evidence::CAPABILITY, "review evidence diff")
@@ -2006,6 +2023,20 @@ impl HostTask {
                                 PendingRequest::new(PendingReply::Command(command.reply), command_timeout),
                             );
                             RelayRequest::ReviewEvidenceDiff { request_id: id, review_id }
+                        }
+                        FleetOperation::ReviewSubmissionCheck { check } => {
+                            audit_operation(&self.alias, "review_submission_check", 0);
+                            pending.insert(id.clone(), PendingRequest::new(PendingReply::Command(command.reply), command_timeout));
+                            RelayRequest::ReviewSubmissionCheck { request_id: id, check }
+                        }
+                        FleetOperation::StartRecovery { recovery, target } => {
+                            if target != connected.hello.node_id {
+                                let _ = command.reply.send(Err("start recovery target is not this daemon".into()));
+                                continue;
+                            }
+                            audit_operation(&self.alias, "start_recovery", 0);
+                            pending.insert(id.clone(), PendingRequest::new(PendingReply::Command(command.reply), command_timeout));
+                            RelayRequest::StartRecovery { request_id: id, recovery, target }
                         }
                         FleetOperation::TaskFinish { request, target } => {
                             if target != connected.hello.node_id {

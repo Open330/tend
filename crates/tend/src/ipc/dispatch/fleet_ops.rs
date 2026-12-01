@@ -34,12 +34,13 @@ pub(super) async fn handle(
                 FleetOperation::TaskFinish { .. } => {
                     Some("finish tasks through the dedicated task_finish request".into())
                 }
-                FleetOperation::ReviewDispose { .. } | FleetOperation::DecisionAnswer { .. } => {
-                    Some(
-                        "review decisions over Fleet are taken from the dashboard's Needs you page"
-                            .into(),
-                    )
-                }
+                FleetOperation::ReviewDispose { .. }
+                | FleetOperation::ReviewSubmissionCheck { .. }
+                | FleetOperation::StartRecovery { .. }
+                | FleetOperation::DecisionAnswer { .. } => Some(
+                    "review decisions over Fleet are taken from the dashboard's Needs you page"
+                        .into(),
+                ),
                 // Likewise a person's Keep or Close all on another host's
                 // questions: over this socket an agent could close them.
                 FleetOperation::DecisionKeep { .. }

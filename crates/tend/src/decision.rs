@@ -22,6 +22,62 @@ pub const MAX_OPTIONS: usize = 8;
 /// store's own transaction. A Fleet relay advertises
 /// `fleet_decision_submission_v1` only over a daemon with this.
 pub const SUBMISSION_CAPABILITY: &str = "decision_submission_v1";
+/// The owning daemon can read a review receipt by exact item id.
+pub const SUBMISSION_CHECK_CAPABILITY: &str = "decision_submission_check_v1";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewSubmissionCheck {
+    pub id: String,
+    pub submission: Submission,
+    pub generation: Option<u64>,
+}
+
+impl ReviewSubmissionCheck {
+    /// Read the disposition directly, including reviews that left Home.
+    pub async fn read(
+        &self,
+        reviews: &crate::review::ReviewStore,
+    ) -> Result<serde_json::Value, String> {
+        use serde_json::json;
+        if !self.submission.valid() {
+            return Err("invalid submission".into());
+        }
+        let item = match reviews.get(self.id.clone()).await {
+            Ok(item) => item,
+            Err(crate::review::ReviewError::NotFound(_)) => return Ok(json!({"state": "gone"})),
+            Err(error) => return Err(error.to_string()),
+        };
+        if self.generation.is_some_and(|seen| seen != item.generation) {
+            return Ok(json!({"state": "changed", "generation": item.generation}));
+        }
+        let Some(disposition) = item.disposition else {
+            return Ok(json!({"state": "pending", "generation": item.generation}));
+        };
+        let state = match disposition.submission.as_ref() {
+            Some(recorded) if recorded.actor == self.submission.actor => {
+                if recorded.key == self.submission.key {
+                    return Ok(json!({"state": "recorded", "submission": recorded.key}));
+                }
+                "recorded_earlier"
+            }
+            _ => "answered_elsewhere",
+        };
+        Ok(json!({
+            "state": state,
+            "outcome": disposition.kind,
+            "note": disposition.note.as_deref().map(receipt_excerpt),
+            "at": disposition.at.format(&time::format_description::well_known::Rfc3339).ok(),
+            "by": disposition.by.label,
+        }))
+    }
+}
+
+pub(crate) fn receipt_excerpt(text: &str) -> String {
+    match text.char_indices().nth(280) {
+        None => text.to_owned(),
+        Some((end, _)) => format!("{}…", text[..end].trim_end()),
+    }
+}
 
 /// `decision_submission_v1`: the client key a person's decision was sent
 /// under, and who sent it, recorded with the decision itself (a question's
