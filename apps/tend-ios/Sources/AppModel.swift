@@ -338,6 +338,9 @@ final class AppModel {
     /// Why the last read failed; the last good queue stays on screen.
     private(set) var problem: String?
     private(set) var pairingProblem: String?
+    private(set) var checkingPairing = false
+    private(set) var pairingWorkStart: Bool?
+    private(set) var pairingRequestedScope: DeviceScope = .decide
     /// What the last decision did, said once ("Answered.", "Accepted.").
     var outcome: String?
     /// The task an Accept just closed, while its Create PR / Clean up sheet
@@ -656,6 +659,7 @@ final class AppModel {
 
     func startPairing(address: String, name: String, scope wanted: DeviceScope = .decide) {
         pairingProblem = nil
+        pairingWorkStart = nil
         let origin: ServerOrigin
         do {
             origin = try ServerOrigin(parsing: address)
@@ -666,6 +670,7 @@ final class AppModel {
         let deviceName = name.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty ?? UIDevice.current.name
         let platform = UIDevice.current.userInterfaceIdiom == .pad ? "ipados" : "ios"
         pairingTask?.cancel()
+        checkingPairing = true
         let mine = UUID()
         attempt = mine
         pairingTask = Task { [weak self] in
@@ -679,6 +684,9 @@ final class AppModel {
                 let request = try await client.requestPairing(name: deviceName, platform: platform, scope: wanted)
                 guard let model = current() else { return }
                 let expires = Date().addingTimeInterval(TimeInterval(request.expiresIn))
+                model.checkingPairing = false
+                model.pairingRequestedScope = wanted
+                model.pairingWorkStart = request.workStart
                 model.phase = .waitingForApproval(origin: origin, userCode: request.userCode, expires: expires)
                 let interval = UInt64(max(request.interval, 1))
                 while Date() < expires {
@@ -697,7 +705,11 @@ final class AppModel {
             } catch is CancellationError {
                 return
             } catch {
-                current()?.fail(error.localizedDescription)
+                if case DashboardError.transport(let detail) = error {
+                    current()?.fail(String(localized: "Could not reach the dashboard at \(origin.display). Check that your phone can reach this HTTPS address. \(detail)"))
+                } else {
+                    current()?.fail(error.localizedDescription)
+                }
             }
         }
     }
@@ -726,6 +738,7 @@ final class AppModel {
 
     private func fail(_ message: String) {
         attempt = UUID()
+        checkingPairing = false
         pairingProblem = message
         phase = .unpaired
     }
@@ -734,6 +747,7 @@ final class AppModel {
         attempt = UUID()
         pairingTask?.cancel()
         pairingTask = nil
+        checkingPairing = false
         phase = .unpaired
     }
 

@@ -1262,11 +1262,30 @@ pub struct DashboardTomlConfig {
     /// bypassed. That is a different kind of authority and deserves a
     /// different grant, the same way `[ask]` and `[collaboration]` do.
     pub allow_work_start: Option<bool>,
+    /// Absolute folders approved on this host for dashboard and phone starts.
+    pub work_projects: Vec<PathBuf>,
     /// `[dashboard.push]`: notifications to paired iOS devices through
     /// APNs. Kept as raw TOML here and parsed when the dashboard starts, so
     /// a bad push section never fails the config load: push stays off and
     /// says why (`dashboard::push`).
     pub push: Option<toml::Value>,
+}
+
+impl DashboardTomlConfig {
+    /// Only existing, absolute directories become launch choices. Resolve them
+    /// on the host whose operator registered them.
+    pub fn approved_work_projects(paths: &[PathBuf]) -> impl Iterator<Item = String> + '_ {
+        paths.iter().filter_map(|path| {
+            if !path.is_absolute() {
+                return None;
+            }
+            let path = path.canonicalize().ok()?;
+            if !path.is_dir() {
+                return None;
+            }
+            path.into_os_string().into_string().ok()
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

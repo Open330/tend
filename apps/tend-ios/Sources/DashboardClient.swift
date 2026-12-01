@@ -142,8 +142,10 @@ struct PairingRequest: Decodable, Sendable {
     let userCode: String
     let expiresIn: Int
     let interval: Int
+    let workStart: Bool?
 
     enum CodingKeys: String, CodingKey {
+        case workStart = "work_start"
         case deviceCode = "device_code", userCode = "user_code", expiresIn = "expires_in", interval
     }
 }
@@ -589,7 +591,7 @@ struct DashboardClient: Sendable {
     // MARK: Pairing
 
     func requestPairing(name: String, platform: String, scope: DeviceScope) async throws -> PairingRequest {
-        let (status, data) = try await send("POST", "/auth/devices/request", body: ["name": name, "platform": platform, "scope": scope.rawValue], authorized: false)
+        let (status, data) = try await send("POST", "/auth/devices/request", body: ["name": name, "platform": platform, "scope": scope.rawValue], authorized: false, timeout: 8)
         switch status {
         case 201: return try decode(PairingRequest.self, data)
         case 404, 405: throw DashboardError.pairingUnavailable

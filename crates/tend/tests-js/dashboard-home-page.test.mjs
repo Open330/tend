@@ -758,6 +758,40 @@ test("sign-in returns to Home, and to the linked card", () => {
   assert.equal(home.homeReturnPath("#message=req_1&host=mba&token=t", "/explore/messages"), "/explore/messages#message=req_1&host=mba");
 });
 
+test("a planned-task link reveals that exact workspace and task", async () => {
+  const query = document.querySelectorAll;
+  const hash = window.location.hash;
+  const path = "#item=backlog%3Asecond%2Ftask%2B1";
+  window.location.hash = path;
+  document.querySelectorAll = (selector) => selector === ".backlog-card[data-id]"
+    ? lanes().children.find((lane) => lane.classList.contains("backlog"))?.children[1].children || []
+    : query(selector);
+  serverBoard = {
+    ...questionBoard(),
+    backlog: [
+      { workspace: "first", work: "task+1", title: "Unrelated workspace" },
+      { workspace: "second", work: "task+1", title: "The phone's planned task" },
+    ],
+  };
+  status.home = 200;
+  try {
+    await home.refresh();
+    assert.equal(home.homeReturnPath(path), "/home" + path);
+    assert.equal(document.getElementById("board").dataset.lane, "backlog");
+    const linked = find(lanes(), (node) => node.classList?.contains("linked"));
+    assert.equal(linked?.dataset.id, "backlog:second/task+1");
+    serverBoard.backlog.pop();
+    await home.refresh();
+    assert.match(document.getElementById("status").textContent, /planned task is no longer listed/);
+  } finally {
+    document.querySelectorAll = query;
+    window.location.hash = hash;
+    status.home = 404;
+    serverBoard = null;
+    await home.refresh();
+  }
+});
+
 test("the report's Markdown becomes nodes, never markup", () => {
   const blocks = home.markdown("# Done\n\nRan **all** tests with `cargo test`.\n- one\n- two <b>x</b>\n```\nlet a = 1;\n```");
   assert.deepEqual(blocks.map((b) => b.tag), ["h2", "p", "ul", "pre"]);

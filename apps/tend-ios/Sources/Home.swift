@@ -353,12 +353,6 @@ struct LaneContent: View {
     private func backlog(_ board: DeviceHome) -> some View {
         if board.backlog.isEmpty { Empty(text: lane.empty) }
         ForEach(board.backlog) { BacklogCard(record: $0) }
-        if !board.backlog.isEmpty {
-            Text("Planned Work starts from Tend for Mac or the dashboard; here you can start new work.")
-                .font(TendType.meta)
-                .foregroundStyle(TendInk.tertiary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
     }
 
     /// Finished's decided items (from the history), after the board's units.
