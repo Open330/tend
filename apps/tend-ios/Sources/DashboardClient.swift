@@ -373,9 +373,12 @@ struct TaskPreview: Decodable, Sendable, Equatable {
     let busy: Bool
     let busyTitles: [String]
     let worktreeBlocked: String?
+    /// "What you'll see next"; absent from an older dashboard.
+    var firstRun: [TendFirstRun.Step]? = nil
 
     enum CodingKeys: String, CodingKey {
         case base, source, blocked, dirty, busy
+        case firstRun = "first_run"
         case busyTitles = "busy_titles"
         case recommendWorktree = "recommend_worktree"
         case headCommit = "head_commit"

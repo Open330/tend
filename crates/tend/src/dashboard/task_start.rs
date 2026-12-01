@@ -236,6 +236,7 @@ pub(super) async fn preview(
             "busy_titles": info["busy_with"].as_array().into_iter().flatten()
                 .filter_map(|task| task["title"].as_str()).take(3).collect::<Vec<_>>(),
             "worktree_blocked": info["worktree_blocked"],
+            "first_run": info["first_run"],
         }))
         .into_response(),
         Err(failure) => error(StatusCode::BAD_REQUEST, failure.message),

@@ -53,6 +53,28 @@ final class TaskFinishModel: ObservableObject {
         }
     }
 
+    /// "Commit them as <title>": exactly the files the preview listed, on
+    /// the task's branch; then Create PR is previewed again.
+    func commit(_ offer: TendTaskFinish.CommitOffer, _ identity: TendWorkIdentity, host: String?, model: AppModel) async {
+        loading = true
+        failure = nil
+        do {
+            let done: TendTaskFinish.CommitDone = try await model.client.taskFinish("commit", identity: identity, host: host, token: offer.token)
+            loading = false
+            await preview("pr", identity, host: host, model: model)
+            outcome = String(localized: "Committed \(done.files) files on \(done.branch).")
+        } catch let refusal as TendTaskFinish.Failure {
+            loading = false
+            failure = refusal.localizedDescription
+            if refusal.receipt?.state != "pending" { panel = nil }
+        } catch {
+            loading = false
+            let destination = host ?? String(localized: "this Mac")
+            failure = String(localized: "Check the task on \(destination) before trying again. Tend could not confirm the outcome.")
+            panel = nil
+        }
+    }
+
     func confirm(_ identity: TendWorkIdentity, host: String?, model: AppModel) async {
         guard let panel else { return }
         loading = true
@@ -160,6 +182,30 @@ struct TaskFinishRow: View {
         }
     }
 
+    /// What "Commit them" would commit, and what it leaves alone.
+    @ViewBuilder
+    private func commitOffer(_ offer: TendTaskFinish.CommitOffer) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            if !offer.files.isEmpty {
+                Text("Commit them as “\(offer.message)”:")
+                    .font(TendType.detail.weight(.medium))
+                ForEach(offer.files, id: \.self) { file in
+                    Text(verbatim: TendTaskFinish.commitLine(file))
+                        .font(TendType.meta.monospaced())
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+            ForEach(offer.leftOut, id: \.self) { left in
+                Text(verbatim: TendTaskFinish.leftOutLine(left))
+                    .font(TendType.meta)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     @ViewBuilder
     private func panelView(_ panel: TaskFinishModel.Panel) -> some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -174,10 +220,24 @@ struct TaskFinishRow: View {
                         .font(TendType.meta)
                         .foregroundStyle(.orange)
                 }
+                if let offer = preview.commit {
+                    commitOffer(offer)
+                }
                 HStack(spacing: 6) {
                     Spacer(minLength: 0)
                     Button("Cancel") { finish.panel = nil }
                         .buttonStyle(.tendGhost)
+                    if let offer = preview.commit, offer.canCommit, preview.existingURL == nil {
+                        if preview.enabled {
+                            Button("Commit Them") { Task { await finish.commit(offer, identity, host: remote, model: model) } }
+                                .buttonStyle(.tendSecondary)
+                                .disabled(finish.loading)
+                        } else {
+                            Button("Commit Them") { Task { await finish.commit(offer, identity, host: remote, model: model) } }
+                                .buttonStyle(.tendPrimary)
+                                .disabled(finish.loading)
+                        }
+                    }
                     if let existing = preview.existingURL.flatMap(URL.init(string:)) {
                         Button("Open Pull Request") { NSWorkspace.shared.open(existing) }
                             .buttonStyle(.tendPrimary)

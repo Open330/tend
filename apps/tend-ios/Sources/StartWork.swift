@@ -154,6 +154,18 @@ struct StartWorkView: View {
                                     if !useWorktree, preview?.busy == true {
                                         Toggle(String(localized: "Use this checkout for both tasks"), isOn: $sharedCheckout)
                                     }
+                                    if let steps = preview?.firstRun, !steps.isEmpty, preview?.blocked == nil {
+                                        DisclosureGroup(String(localized: "What you'll see next")) {
+                                            Text("The first time the agent starts in a folder, its provider may ask these. Tend never answers them for you.")
+                                                .font(TendType.meta).foregroundStyle(TendInk.secondary)
+                                            ForEach(Array(steps.enumerated()), id: \.offset) { index, step in
+                                                Text(verbatim: "\(index + 1). \(TendFirstRun.line(step))")
+                                                    .font(TendType.meta)
+                                            }
+                                        }
+                                        .font(TendType.meta)
+                                        .accessibilityIdentifier("workFirstRun")
+                                    }
                                 }
                             }
                         }

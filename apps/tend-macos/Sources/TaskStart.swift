@@ -85,10 +85,14 @@ enum TendTaskStart {
         let agent: String?
         /// The id this preview minted; absent from an older `tend`.
         let workID: String?
+        /// What the provider may ask on a first start ("what you'll see
+        /// next"); absent from an older `tend`.
+        let firstRun: [TendFirstRun.Step]?
 
         enum CodingKeys: String, CodingKey {
             case selected, source, branch, dirty, worktree, blocked, agent
             case workID = "work_id"
+            case firstRun = "first_run"
             case headCommit = "head_commit"
             case busyWith = "busy_with"
             case recommendWorktree = "recommend_worktree"

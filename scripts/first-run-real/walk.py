@@ -86,7 +86,7 @@ def finish(passed, reason=""):
 
 project = HOME / f"greet-{AGENT}"
 keys("clear", "Enter")
-keys(f"cd {project} && tend new {'' if CHECKOUT else '--worktree '}\"{PROMPT}\" --agent {AGENT}", "Enter")
+keys(f"cd {project} && tend new {'--here ' if CHECKOUT else '--worktree '}\"{PROMPT}\" --agent {AGENT}", "Enter")
 mark("typed")
 
 # Each dialog: (pattern on screen, keys a person presses, what it is).

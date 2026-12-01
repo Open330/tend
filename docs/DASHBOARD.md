@@ -669,6 +669,14 @@ closes a task. Finished shows the decided card with **Create PR…** and
   can be the person's main), and a `token`. `{"token": "…"}` pushes that
   branch to that remote (never forced) and runs `gh pr create`, then links the
   PR on the task. A plan that changed since the preview answers 409.
+- When the task's changes are uncommitted, the PR preview carries `commit`:
+  the task's title as the message, the `files` it would commit (only paths
+  that changed since the task's `start_snapshot` and had no changes when the
+  task started), what it leaves out and why (`left_out`), and its own
+  `token`. `POST /api/tasks/{workspace}/{work}/commit` with `{"token": "…"}`
+  commits exactly the tree that preview showed on the task's branch, only
+  while the branch is still where it was, and leaves the working tree alone.
+  Git hooks do not run for it. Preview Create PR again afterwards.
 - `POST /api/tasks/{workspace}/{work}/cleanup`: the same two steps for
   closing the agent panes tend launched for the task (each pane's ownership is
   checked again right before it closes; panes a person opened are kept) and
@@ -677,7 +685,7 @@ closes a task. Finished shows the decided card with **Create PR…** and
   pane is in it. The branch and its commits stay.
 
 Both are control writes (the token, or an operator session with the CSRF
-proof), audited when they act. A phone with `operate` reaches the same two
+proof), audited when they act. A phone with `operate` reaches the same
 under `/api/device/tasks/{workspace}/{work}/…` (`task_finish` in
 `features`); a deciding phone gets 403.
 

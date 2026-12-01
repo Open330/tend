@@ -1,7 +1,9 @@
-//! `POST /api/tasks/{workspace}/{work}/pr|cleanup` (the operator) and the
-//! same under `/api/device/` (a phone paired with `operate`): Create PR and
-//! Clean up on an accepted task (C2-C). `{"dry_run": true}` answers the
-//! preview with its `token`; `{"token": "…"}` does what that preview said,
+//! `POST /api/tasks/{workspace}/{work}/pr|commit|cleanup` (the operator) and
+//! the same under `/api/device/` (a phone paired with `operate`): Create PR,
+//! its "Commit them as <title>" step, and Clean up on an accepted task
+//! (C2-C, C5-D). `{"dry_run": true}` answers the preview with its `token`
+//! (the PR preview's `commit.token` is the commit's; `commit` has no preview
+//! of its own); `{"token": "…"}` does what that preview said,
 //! re-checked when it runs (`tend_work::task_finish`). Fleet tasks are relayed to the owning daemon.
 
 use axum::extract::{Path, State};
@@ -41,6 +43,7 @@ pub(in crate::dashboard) struct FinishBody {
 #[derive(Clone, Copy)]
 pub(in crate::dashboard) enum Kind {
     Pr,
+    Commit,
     Cleanup,
 }
 
@@ -52,6 +55,16 @@ pub(in crate::dashboard) async fn pr(
     Json(body): Json<FinishBody>,
 ) -> Response {
     handle(state, path, &headers, device, body, Kind::Pr).await
+}
+
+pub(in crate::dashboard) async fn commit(
+    state: State<AppState>,
+    path: Path<(String, String)>,
+    headers: HeaderMap,
+    device: Option<Extension<super::devices::DeviceAuth>>,
+    Json(body): Json<FinishBody>,
+) -> Response {
+    handle(state, path, &headers, device, body, Kind::Commit).await
 }
 
 pub(in crate::dashboard) async fn cleanup(
@@ -74,8 +87,9 @@ async fn handle(
 ) -> Response {
     let (by, account) = super::decisions::operator_identity(&state, headers, device.as_deref());
     let action = match (kind, body.dry_run) {
-        (Kind::Pr, true) => FinishAction::PrPreview,
+        (Kind::Pr | Kind::Commit, true) => FinishAction::PrPreview,
         (Kind::Pr, false) => FinishAction::Pr,
+        (Kind::Commit, false) => FinishAction::Commit,
         (Kind::Cleanup, true) => FinishAction::CleanupPreview,
         (Kind::Cleanup, false) => FinishAction::Cleanup,
     };
@@ -119,7 +133,7 @@ async fn handle(
             state.decision_audit.as_ref(),
             json!({
                 "at": time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).ok(),
-                "by": by, "account": account, "action": match kind { Kind::Pr => "task_pr", Kind::Cleanup => "task_cleanup" },
+                "by": by, "account": account, "action": match kind { Kind::Pr => "task_pr", Kind::Commit => "task_commit", Kind::Cleanup => "task_cleanup" },
                 "workspace": request.identity.workspace_id, "work": request.identity.work_id, "host": host,
                 "outcome": result["receipt"]["state"].as_str().unwrap_or("done"),
                 "error": result.get("error"),

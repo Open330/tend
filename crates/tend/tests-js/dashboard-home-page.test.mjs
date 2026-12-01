@@ -126,7 +126,13 @@ globalThis.fetch = async (path, init = {}) => {
     if (postGate) await postGate;
     if (path.includes("/seen") && seenReply) return { ok: seenReply.status === 200, status: seenReply.status, json: async () => seenReply.body };
     if (path === "/api/work-control/task-preview") {
-      return { ok: true, json: async () => ({ base: "main", busy: true, recommend_worktree: true, head_commit: "head" }) };
+      return { ok: true, json: async () => ({
+        base: "main", busy: true, recommend_worktree: true, head_commit: "head",
+        first_run: [
+          { id: "claude_trust", dialog: "server words", answer: "server answer", blocker: "b" },
+          { id: "a_new_dialog", dialog: "A new dialog", answer: "Pick the safe one.", blocker: "b" },
+        ],
+      }) };
     }
     if (path === "/api/work-control/task-start") {
       taskStarts++;
@@ -1395,6 +1401,14 @@ test("the task form confirms a busy checkout and retries a saved task with its o
   assert.equal(get("start-share-checkout").hidden, false);
   assert.equal(get("start-submit").disabled, true);
   assert.match(get("start-placement").textContent, /main/);
+  // What you'll see next: this page's words for a known dialog, the
+  // daemon's for one it does not know yet.
+  assert.equal(get("start-first-run").hidden, false);
+  const steps = get("start-first-run-steps").children.map((step) => step.textContent);
+  assert.deepEqual(steps, [
+    "Do you trust the files in this folder?: Yes, I trust this folder: it is the project you picked.",
+    "A new dialog: Pick the safe one.",
+  ]);
   get("start-share").checked = true;
   get("start-share").fire("change");
   assert.equal(get("start-submit").disabled, false);

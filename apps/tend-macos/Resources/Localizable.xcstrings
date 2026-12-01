@@ -91,6 +91,16 @@
         }
       }
     },
+    "Added %@" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 추가"
+          }
+        }
+      }
+    },
     "Agent results and decisions" : {
       "localizations" : {
         "ko" : {
@@ -131,6 +141,16 @@
         }
       }
     },
+    "Changed %@" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 변경"
+          }
+        }
+      }
+    },
     "Checkout · %@" : {
       "localizations" : {
         "ko" : {
@@ -157,6 +177,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "체크아웃"
+          }
+        }
+      }
+    },
+    "Choose the text style (theme): any theme works; press Enter." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "텍스트 스타일(테마) 선택: 어떤 테마든 괜찮습니다. Enter를 누르세요."
           }
         }
       }
@@ -211,6 +241,36 @@
         }
       }
     },
+    "Commit Them" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "커밋하기"
+          }
+        }
+      }
+    },
+    "Commit them as “%@”:" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "“%@”(으)로 커밋:"
+          }
+        }
+      }
+    },
+    "Committed %lld files on %@." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%2$@에 파일 %1$lld개를 커밋했습니다."
+          }
+        }
+      }
+    },
     "Could not mark as reviewed: %@" : {
       "localizations" : {
         "ko" : {
@@ -261,12 +321,42 @@
         }
       }
     },
+    "Deleted %@" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 삭제"
+          }
+        }
+      }
+    },
     "Describe the task. Use Task options to choose a team or route." : {
       "localizations" : {
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "작업을 설명하세요. 작업 옵션에서 팀 또는 라우트를 선택할 수 있습니다."
+          }
+        }
+      }
+    },
+    "Do you trust the files in this folder? Yes, I trust this folder: it is the project you picked." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 폴더의 파일을 신뢰하나요? Yes, I trust this folder를 선택하세요. 직접 고른 프로젝트입니다."
+          }
+        }
+      }
+    },
+    "Do you trust this folder? Yes, continue (or Trust and continue): it is the project you picked." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 폴더를 신뢰하나요? Yes, continue(또는 Trust and continue)를 선택하세요. 직접 고른 프로젝트입니다."
           }
         }
       }
@@ -311,6 +401,16 @@
         }
       }
     },
+    "Hooks need review: choose Review hooks. When each one runs `tend hook`, Trust all and continue: Tend needs them to see the agent's questions and result." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hooks need review: Review hooks를 선택하세요. 모든 훅이 `tend hook`을 실행한다면 Trust all and continue를 고르세요. Tend가 에이전트의 질문과 결과를 보려면 필요합니다."
+          }
+        }
+      }
+    },
     "Install agy and sign in through the CLI first. Global Ask uses Plan mode. Leave the executable empty to use agy on tendd's PATH." : {
       "localizations" : {
         "ko" : {
@@ -337,6 +437,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "모니터링에서 이 에이전트의 페인을 따라갑니다"
+          }
+        }
+      }
+    },
+    "Not committed: %@. %@" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "커밋하지 않음: %1$@. %2$@"
+          }
+        }
+      }
+    },
+    "Security notes: read them and press Enter to continue." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "보안 안내(Security notes): 읽은 뒤 Enter를 눌러 계속하세요."
           }
         }
       }
@@ -5057,6 +5177,16 @@
         }
       }
     },
+    "The first time the agent starts in a folder, its provider may ask these. Tend never answers them for you." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "에이전트가 폴더에서 처음 시작할 때 제공자가 아래 내용을 물을 수 있습니다. Tend는 대신 답하지 않습니다."
+          }
+        }
+      }
+    },
     "The strip on the left edge switches between Home, Explore, Messages, Ask, Shells, and Files." : {
       "localizations" : {
         "ko" : {
@@ -5603,6 +5733,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "무엇이 빠졌는지"
+          }
+        }
+      }
+    },
+    "What you'll see next" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "다음에 보게 될 화면"
           }
         }
       }

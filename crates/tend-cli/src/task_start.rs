@@ -26,9 +26,13 @@ pub struct Args {
     #[arg(long)]
     cwd: Option<PathBuf>,
     /// Run in a new worktree (branch `task/<id>`) from this checkout's HEAD,
-    /// instead of in this checkout. Uncommitted edits stay behind.
+    /// instead of in this checkout. Uncommitted edits stay behind. The
+    /// default on a clean checkout of the default branch.
     #[arg(long)]
     worktree: bool,
+    /// Run in this checkout, even on the default branch.
+    #[arg(long, conflicts_with = "worktree")]
+    here: bool,
     /// Start in this checkout even though another task is working in it.
     #[arg(long, conflicts_with = "worktree")]
     shared_checkout: bool,
@@ -56,6 +60,7 @@ impl Args {
             agent: Some(agent),
             cwd: Some(cwd),
             worktree: false,
+            here: false,
             shared_checkout: false,
             yes: false,
             work_id: None,
@@ -98,15 +103,13 @@ pub(super) async fn run(
             .await?;
         }
     }
+    let selected = args.cwd.clone().map_or_else(std::env::current_dir, Ok)?;
+    let checkout = checkout_choice(&args, &selected);
     let request = TaskStartRequest {
         prompt: args.prompt,
-        selected: args.cwd.map_or_else(std::env::current_dir, Ok)?,
+        selected,
         agent: args.agent,
-        checkout: if args.worktree {
-            CheckoutChoice::Worktree
-        } else {
-            CheckoutChoice::Here
-        },
+        checkout,
         shared_checkout: args.shared_checkout,
         bypass_permissions: args.yes,
         work_id: args.work_id,
@@ -156,6 +159,36 @@ pub(super) async fn run(
         }
     }
     Ok(())
+}
+
+/// The checkout the person asked for. Without a choice, a person at a
+/// terminal on a clean default branch gets a worktree, so the agent's edits
+/// land on a branch of their own ([`task_start::default_checkout`]). A
+/// program (`--json`) or a retry of a minted task states its own choice:
+/// no flag means this checkout, as it always did.
+fn checkout_choice(args: &Args, selected: &std::path::Path) -> CheckoutChoice {
+    if args.worktree {
+        return CheckoutChoice::Worktree;
+    }
+    if args.here || args.shared_checkout || args.json || args.work_id.is_some() {
+        return CheckoutChoice::Here;
+    }
+    match task_start::default_checkout(selected) {
+        Ok(task_start::DefaultCheckout::Worktree { base }) => {
+            eprintln!(
+                "tend: {base} is the default branch, so the task runs in a separate worktree on a branch of its own. \
+                 Pass --here to run in this checkout."
+            );
+            CheckoutChoice::Worktree
+        }
+        Ok(task_start::DefaultCheckout::Here { why }) => {
+            if let Some(why) = why {
+                eprintln!("tend: {why}");
+            }
+            CheckoutChoice::Here
+        }
+        Err(_) => CheckoutChoice::Here,
+    }
 }
 
 /// The agent's hooks are how its questions and its result reach Your turn.
@@ -274,6 +307,12 @@ fn print_preview(preview: &task_start::TaskPreview) {
         Some(agent) => println!("Agent: {}", agent.label()),
         None => println!("Agent: choose one with --agent"),
     }
+    if !preview.first_run.is_empty() {
+        println!("What you'll see next (the first start in a folder; Tend never answers these):");
+        for step in preview.first_run {
+            println!("  {}: {}", step.dialog, step.answer);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -292,5 +331,39 @@ mod tests {
         assert_eq!(args.cwd, Some(project));
         assert_eq!(args.agent, Some(AgentProgram::Codex));
         assert!(!args.worktree && !args.shared_checkout && !args.yes);
+    }
+
+    #[test]
+    fn a_stated_checkout_is_kept_and_programs_never_get_the_default() {
+        use clap::Parser;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: Args,
+        }
+        let parse = |argv: &[&str]| Cli::try_parse_from(argv).map(|cli| cli.args);
+        assert!(parse(&["tend", "--here", "--worktree", "p"]).is_err());
+        let anywhere = std::path::Path::new("/nonexistent");
+        for (argv, choice) in [
+            (&["tend", "--worktree", "p"][..], CheckoutChoice::Worktree),
+            (&["tend", "--here", "p"][..], CheckoutChoice::Here),
+            (
+                &["tend", "--shared-checkout", "p"][..],
+                CheckoutChoice::Here,
+            ),
+            (&["tend", "--json", "p"][..], CheckoutChoice::Here),
+            (
+                &["tend", "--work-id", "TASK-1", "p"][..],
+                CheckoutChoice::Here,
+            ),
+            // An unreadable folder: this checkout, and the start says why.
+            (&["tend", "p"][..], CheckoutChoice::Here),
+        ] {
+            assert_eq!(
+                checkout_choice(&parse(argv).unwrap(), anywhere),
+                choice,
+                "{argv:?}"
+            );
+        }
     }
 }

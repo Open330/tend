@@ -3418,6 +3418,7 @@ function dropPrivate() {
   $("start-project").replaceChildren();
   $("start-agent").replaceChildren();
   $("start-placement").textContent = "";
+  $("start-first-run").hidden = true;
   $("start-error").textContent = "";
   $("start-dialog").close?.();
   $("rail-explore").hidden = true;
@@ -3652,6 +3653,19 @@ function wireStartWork() {
       || (team.checked ? !workId.value.trim() : !quickReady);
   }
 
+  // "What you'll see next": the provider dialogs a first start may show,
+  // each with its safe answer, in this page's words when the id is known.
+  function showFirstRun(steps) {
+    const box = $("start-first-run");
+    const list = $("start-first-run-steps");
+    const known = Array.isArray(steps) ? steps.filter((step) => step && typeof step.id === "string") : [];
+    list.replaceChildren(...known.map((step) => {
+      const [dialog, answer] = S.firstRunSteps?.[step.id] || [step.dialog, step.answer];
+      return el("li", null, `${dialog}: ${answer}`);
+    }));
+    box.hidden = known.length === 0;
+  }
+
   function fillSelect(select, entries) {
     select.replaceChildren(...entries.map(([value, label]) => {
       const item = el("option", null, label);
@@ -3665,6 +3679,7 @@ function wireStartWork() {
     clearTimeout(previewTimer);
     checkoutInfo = null;
     shared.checked = false;
+    showFirstRun([]);
     update();
     if (!project.value || !agent.value || !prompt.value.trim() || team.checked) return;
     placement.textContent = "";
@@ -3675,6 +3690,7 @@ function wireStartWork() {
         });
         if (ticket !== previewRevision || !dialog.open) return;
         checkoutInfo = info;
+        showFirstRun(info.first_run);
         choiceKey = storageKey(info.source);
         if (restorePreference) {
           restorePreference = false;

@@ -109,6 +109,11 @@
       <label class="start-toggle"><input id="start-unattended" type="checkbox"><span data-t="startUnattended">Run unattended</span></label>
       <p class="meta" data-t="startUnattendedDescription">Skips permission prompts for this project. The agent can edit files and run commands with your access.</p>
       <p id="start-placement" class="meta" role="status"></p>
+      <details id="start-first-run" hidden>
+        <summary data-t="startFirstRun">What you'll see next</summary>
+        <p class="meta" data-t="startFirstRunNote">The first time the agent starts in a folder, its provider may ask these. Tend never answers them for you.</p>
+        <ol id="start-first-run-steps" class="meta"></ol>
+      </details>
       <label class="start-toggle" id="start-share-checkout" hidden><input id="start-share" type="checkbox"><span data-t="startShareCheckout">Use this checkout for both tasks</span></label>
     </div>
     <details id="start-advanced">
