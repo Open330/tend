@@ -12,6 +12,11 @@
   ],
   "terms": [
     { "id": "lane.yourTurn", "en": "Your turn", "ko": "내 차례", "mac": "Your turn", "ios": "Your turn", "web": "yourTurn" },
+    { "id": "yourTurn.all", "en": "All", "ko": "전체", "mac": "All", "ios": "All", "web": "scopeAll" },
+    { "id": "yourTurn.questions", "en": "Questions", "ko": "질문", "mac": "Questions", "ios": "Questions", "web": "questions" },
+    { "id": "yourTurn.approvals", "en": "Approvals", "ko": "승인", "mac": "Approvals", "ios": "Approvals", "web": "approvals" },
+    { "id": "yourTurn.results", "en": "Results", "ko": "결과", "mac": "Results", "ios": "Results", "web": "results" },
+    { "id": "navigation.messages", "en": "Messages", "ko": "메시지", "mac": "Messages", "ios": "Messages", "web": "messages" },
     { "id": "lane.inProgress", "en": "In progress", "ko": "진행 중", "mac": "In progress", "ios": "In progress", "web": "inProgress" },
     { "id": "lane.recentActivity", "en": "Recent activity", "ko": "최근 활동", "mac": "Recent activity", "ios": "Recent activity", "web": "finished" },
     { "id": "lane.backlog", "en": "Backlog", "ko": "백로그", "mac": "Backlog", "ios": "Backlog" },

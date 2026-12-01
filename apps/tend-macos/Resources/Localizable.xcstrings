@@ -101,6 +101,16 @@
         }
       }
     },
+    "Approvals" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "승인"
+          }
+        }
+      }
+    },
     "Checkout · %@" : {
       "localizations" : {
         "ko" : {
@@ -161,6 +171,16 @@
         }
       }
     },
+    "Commands you sent to agents and their replies." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "에이전트에 보낸 명령과 에이전트의 답장을 볼 수 있습니다."
+          }
+        }
+      }
+    },
     "Could not mark as reviewed: %@" : {
       "localizations" : {
         "ko" : {
@@ -217,6 +237,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "피드백 전송됨"
+          }
+        }
+      }
+    },
+    "Filter messages" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "메시지 필터"
           }
         }
       }
@@ -311,6 +341,16 @@
         }
       }
     },
+    "List" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "목록"
+          }
+        }
+      }
+    },
     "Mark all" : {
       "localizations" : {
         "ko" : {
@@ -351,12 +391,32 @@
         }
       }
     },
+    "Messages" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "메시지"
+          }
+        }
+      }
+    },
     "Needs account (%lld)" : {
       "localizations" : {
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "계정 확인 필요 (%lld)"
+          }
+        }
+      }
+    },
+    "No matching decisions" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "일치하는 결정 없음"
           }
         }
       }
@@ -407,6 +467,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "한 시간"
+          }
+        }
+      }
+    },
+    "Open Messages" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "메시지 열기"
           }
         }
       }
@@ -471,6 +541,16 @@
         }
       }
     },
+    "Questions" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "질문"
+          }
+        }
+      }
+    },
     "Recent activity" : {
       "localizations" : {
         "ko" : {
@@ -487,6 +567,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "worktree %1$@을(를) 지웁니다. 브랜치 %2$@와 커밋은 남습니다."
+          }
+        }
+      }
+    },
+    "Results" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "결과"
           }
         }
       }
@@ -4627,6 +4717,16 @@
         }
       }
     },
+    "Start an agent with ⌥⌘T or Work with ⌥⌘N, jump to whichever agent needs you with ⌘J, and check Your turn on Home." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "⌥⌘T로 에이전트를, ⌥⌘N으로 작업을 시작하세요. ⌘J로 응답을 기다리는 에이전트로 이동할 수 있습니다. 홈에서 내 차례를 확인하세요."
+          }
+        }
+      }
+    },
     "Start in this checkout anyway" : {
       "localizations" : {
         "ko" : {
@@ -4693,6 +4793,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "작업 옵션"
+          }
+        }
+      }
+    },
+    "The strip on the left edge switches between Home, Explore, Messages, Ask, Shells, and Files." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "왼쪽 막대에서 홈, 탐색, 메시지, 질문, 셸, 파일 사이를 전환할 수 있습니다."
           }
         }
       }

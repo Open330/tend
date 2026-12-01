@@ -56,6 +56,31 @@ fn items(board: &Value, lane: &str) -> Vec<Value> {
 }
 
 #[test]
+fn remote_provider_approval_is_classified_without_a_local_action_card() {
+    let b = board(BoardInput {
+        hosts: vec![host(
+            "mini",
+            false,
+            vec![agent("a", "%1", "waiting_choice", "check status", 10)],
+            vec![pane("%1", "/w/tend")],
+        )],
+        decisions: vec![json!({
+            "alias": "mini",
+            "local": false,
+            "queue": {"items": [{
+                "kind": "agent_waiting", "session_id": "a", "state": "waiting_choice",
+                "provider_approvals": [{"id": "approval"}]
+            }]}
+        })],
+        ..Default::default()
+    });
+    let turn = items(&b, "needs_you");
+    assert_eq!(turn[0]["id"], "agent:mini:a");
+    assert_eq!(turn[0]["has_provider_approval"], true);
+    assert_eq!(turn[0]["provider_approvals"], json!([]));
+}
+
+#[test]
 fn solo_agents_take_the_lane_of_their_state() {
     let b = board(BoardInput {
         hosts: vec![host(

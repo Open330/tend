@@ -41,12 +41,32 @@
         }
       }
     },
+    "All": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "전체"
+          }
+        }
+      }
+    },
     "Answer what needs you and see hosts, agents, and recent output. Starting tasks requires dashboard permission and Face ID or the passcode." : {
       "localizations" : {
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "내 결정이 필요한 항목에 응답하고 호스트, 에이전트 및 최근 출력을 볼 수 있습니다. 작업을 시작하려면 대시보드 권한과 Face ID 또는 암호가 필요합니다."
+          }
+        }
+      }
+    },
+    "Approvals": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "승인"
           }
         }
       }
@@ -261,12 +281,32 @@
         }
       }
     },
+    "Messages": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "메시지"
+          }
+        }
+      }
+    },
     "Needs account (%lld)" : {
       "localizations" : {
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "계정 확인 필요 (%lld)"
+          }
+        }
+      }
+    },
+    "No matching decisions": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "일치하는 결정 없음"
           }
         }
       }
@@ -411,6 +451,16 @@
         }
       }
     },
+    "Questions": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "질문"
+          }
+        }
+      }
+    },
     "Recent activity": {
       "localizations": {
         "ko": {
@@ -447,6 +497,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "worktree %1$@을(를) 지웁니다. 브랜치 %2$@와 커밋은 남습니다."
+          }
+        }
+      }
+    },
+    "Results": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "결과"
           }
         }
       }

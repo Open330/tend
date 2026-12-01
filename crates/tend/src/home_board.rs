@@ -1606,6 +1606,18 @@ fn turn_unit(
         return None;
     }
     let mut item = unit_json(unit, agents, reviewed, now, approvals);
+    // A remote approval still categorizes the unit. Actionable card
+    // details stay in the existing local-only provider_approvals field.
+    let has_approval = unit.agents.iter().chain(&unit.helpers).any(|&i| {
+        let agent = &agents[i];
+        waiting
+            .get(&(agent.host.alias.as_str(), agent.session()))
+            .and_then(|entry| entry["provider_approvals"].as_array())
+            .is_some_and(|cards| !cards.is_empty())
+    });
+    if has_approval {
+        item["has_provider_approval"] = json!(true);
+    }
     if let Some(entry) =
         focus.and_then(|agent| waiting.get(&(agent.host.alias.as_str(), agent.session())))
     {

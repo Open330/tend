@@ -312,6 +312,7 @@ pub(crate) struct PendingDecisions {
     pub(crate) human: Vec<tend::decision_queue::HumanRequestEntry>,
     /// More human requests than were read.
     pub(crate) more_human: bool,
+    pub(crate) approval_sessions: std::collections::HashSet<String>,
     /// Open review items, from the store's own count rather than a page of
     /// the queue, where higher-priority entries can push every review out.
     pub(crate) reviews: u64,
@@ -349,13 +350,13 @@ impl PendingDecisions {
                 );
             }
             if self.more_human {
-                out.push_str("  … more: tend review queue\n");
+                out.push_str("  … more: tend your-turn\n");
             }
         }
         if self.fyi > 0 {
             let _ = writeln!(
                 out,
-                "{} FYI{} (not your turn): tend review queue",
+                "{} FYI{} (not your turn): tend your-turn",
                 self.fyi,
                 if self.fyi == 1 { "" } else { "s" }
             );
@@ -363,7 +364,7 @@ impl PendingDecisions {
         if self.reviews > 0 {
             let _ = writeln!(
                 out,
-                "{} result{} to review: tend review queue",
+                "{} result{} to review: tend your-turn --filter results",
                 self.reviews,
                 if self.reviews == 1 { "" } else { "s" }
             );
@@ -391,7 +392,13 @@ pub(crate) async fn pending_decisions(client: &Client) -> PendingDecisions {
         Ok(queue) => {
             let read = queue.items.len();
             for item in queue.items {
-                if let tend::decision_queue::PendingItem::HumanRequest(entry) = item {
+                use tend::decision_queue::PendingItem;
+                if let PendingItem::AgentWaiting(ref agent) = item {
+                    if !agent.provider_approvals.is_empty() {
+                        pending.approval_sessions.insert(agent.session_id.clone());
+                    }
+                }
+                if let PendingItem::HumanRequest(entry) = item {
                     // An FYI is not a question for you.
                     if entry
                         .attention
@@ -741,7 +748,7 @@ mod tests {
         };
         assert_eq!(
             pending.render(true, now),
-            "\n1 result to review: tend review queue\n"
+            "\n1 result to review: tend your-turn --filter results\n"
         );
         let broken = PendingDecisions {
             unavailable: vec!["review items: closed".into()],

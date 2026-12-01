@@ -37,6 +37,13 @@ struct HomeView: View {
                 ToolbarItem(placement: .topBarLeading) { HostsSummary() }
             }
             ToolbarItem(placement: .topBarTrailing) {
+                if let pairing = model.pairing {
+                    Link(destination: pairing.origin.endpoint("/explore/messages")) {
+                        Label("Messages", systemImage: "tray.full")
+                    }
+                }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
                 if model.canStartWork {
                     Button {
                         startingWork = true
@@ -101,9 +108,6 @@ struct HomeView: View {
                             .padding(16)
                         }
                         .accessibilityIdentifier("laneList-\(lane.rawValue)")
-                        .onChange(of: model.focusedDecision) { _, id in
-                            if let id { withAnimation { proxy.scrollTo(id, anchor: .top) } }
-                        }
                     }
                     .refreshable { await model.refresh(); await model.refreshHistory() }
                     .tag(lane)
@@ -263,9 +267,6 @@ struct LaneColumn: View {
                     .padding(.bottom, 12)
                 }
                 .accessibilityIdentifier("laneList-\(lane.rawValue)")
-                .onChange(of: model.focusedDecision) { _, id in
-                    if let id, lane == .yourTurn { withAnimation { proxy.scrollTo(id, anchor: .top) } }
-                }
             }
             .refreshable { await model.refresh(); await model.refreshHistory() }
         }
@@ -282,6 +283,7 @@ struct LaneContent: View {
     @Environment(AppModel.self) private var model
     @State private var showsOlder = false
     @State private var showsEarlierAgents = false
+    @State private var turnFilter: TurnFilter = .all
 
     var body: some View {
         Group {
@@ -295,6 +297,14 @@ struct LaneContent: View {
         }
         .frame(maxWidth: 760, alignment: .leading)
         .frame(maxWidth: .infinity)
+        .onChange(of: model.focusedDecision) { _, id in
+            guard lane == .yourTurn, let id else { return }
+            turnFilter = .all
+            Task { @MainActor in
+                await Task.yield()
+                revealDecision(id)
+            }
+        }
     }
 
     @ViewBuilder
@@ -309,11 +319,17 @@ struct LaneContent: View {
             }
         }
         notices
-        if lane == .yourTurn { NotificationOffer() }
+        if lane == .yourTurn {
+            NotificationOffer()
+            Picker("Your turn", selection: $turnFilter) {
+                ForEach(TurnFilter.allCases) { filter in Text(filter.title).tag(filter) }
+            }
+            .pickerStyle(.segmented)
+        }
         if let board = model.visibleBoard, model.readsBoard || lane == .yourTurn {
             switch lane {
             case .backlog: backlog(board)
-            case .yourTurn: BoardYourTurn(board: board, revealDecision: revealDecision)
+            case .yourTurn: BoardYourTurn(board: board, filter: turnFilter, revealDecision: revealDecision)
             case .inProgress: BoardLaneItems(board: board, lane: .inProgress)
             case .finished:
                 BoardLaneItems(board: board, lane: .finished)
@@ -404,11 +420,19 @@ struct LaneContent: View {
                 .foregroundStyle(TendPalette.orange)
                 .accessibilityIdentifier("coverageUnknown")
         }
-        ForEach(model.hosts) { section in
-            HostSectionView(section: section)
+        if turnFilter != .all && !AppModel.allClear(model.hosts)
+            && !model.hosts.contains(where: { section in
+                PendingDecision.waiting(section).contains { turnFilter.includes($0.turnCategory) }
+            }) {
+            Empty(text: String(localized: "No matching decisions"))
         }
-        FYIGroup()
-        CantAnswerGroup()
+        ForEach(model.hosts) { section in
+            HostSectionView(section: section, filter: turnFilter)
+        }
+        if turnFilter == .all {
+            FYIGroup()
+            CantAnswerGroup()
+        }
     }
 
     // MARK: In progress

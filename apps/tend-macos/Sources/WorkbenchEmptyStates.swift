@@ -70,32 +70,3 @@ struct ExploreEmptyState: View {
         }
     }
 }
-
-/// Inbox with nothing waiting: what lands here, and, before any agent runs,
-/// how to get one going.
-struct InboxEmptyState: View {
-    @ObservedObject var model: AppModel
-    @Environment(\.openWindow) private var openWindow
-
-    var body: some View {
-        SidebarGuidedEmptyRow(
-            title: "Nothing needs attention",
-            systemImage: "checkmark.circle",
-            detail: "Agents waiting for your input or a choice, blocked, or failing show up here."
-        ) {
-            if model.hostedAgents.isEmpty {
-                Button {
-                    model.presentNewAgent()
-                } label: {
-                    Label("Start Agent", systemImage: "sparkles.rectangle.stack")
-                }
-                .buttonStyle(.tendPrimary)
-                .disabled(!model.isConnected || model.isStartingAgent)
-                Button("Welcome Guide") {
-                    openWindow(id: OnboardingPreferences.windowID)
-                }
-                .buttonStyle(.tendGhost)
-            }
-        }
-    }
-}

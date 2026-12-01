@@ -61,31 +61,10 @@ struct WorkCommandCenterView: View {
                     working: workingCount,
                     work: model.workGroups.count,
                     hosts: model.fleetHosts.count,
-                    openInbox: { model.select(.inbox) },
+                    openInbox: { model.showHome() },
                     openWork: { model.showHome() },
                     openHosts: { model.show(.watch) }
                 )
-
-                let humanRequests = model.operatorMessages.filter { $0.isHumanRequest && $0.needsHumanDecision && !$0.request.isFYI }
-                if !humanRequests.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Label("Your decision needed", systemImage: "person.crop.circle.badge.exclamationmark")
-                            .font(.headline)
-                        ForEach(humanRequests) { message in
-                            Button {
-                                model.pendingOperatorMessageID = message.id
-                                model.select(.inbox)
-                            } label: {
-                                HStack {
-                                    Text(verbatim: "\(message.host.alias) · \(message.counterpart.label)").fontWeight(.medium)
-                                    Text(message.request.body).lineLimit(1)
-                                    Spacer()
-                                    Image(systemName: "arrow.right")
-                                }
-                            }.buttonStyle(.tendSecondary)
-                        }
-                    }
-                }
 
                 CommandCenterAttentionList(
                     attention: attentionAgents,
@@ -504,7 +483,7 @@ private struct CommandCenterStatusLine: View {
     let openWork: () -> Void
     let openHosts: () -> Void
 
-    private var needsYou: Int { attention.summary.needsYou }
+    private var needsYou: Int { attention.summary.agents + attention.summary.decisions }
     private var limited: Int { attention.summary.limited }
 
     var body: some View {
@@ -518,7 +497,7 @@ private struct CommandCenterStatusLine: View {
     private var items: some View {
         if needsYou > 0 {
             Button(action: openInbox) {
-                stat(needsYou, "Need attention", color: .orange, symbol: "exclamationmark.circle.fill")
+                stat(needsYou, "Your turn", color: .orange, symbol: "exclamationmark.circle.fill")
             }
             .buttonStyle(.plain)
             .help(attention.summary.needsYouLine ?? "")

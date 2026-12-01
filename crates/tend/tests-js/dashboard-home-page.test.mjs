@@ -555,6 +555,33 @@ test("one review id on two hosts: a link and a click open the named host's, and 
   await home.refresh();
 });
 
+test("Your turn filters questions, approvals and results, and a deep link reveals a filtered item", async () => {
+  const items = queue.hosts[0].queue.items;
+  items.push(
+    { kind: "human_request", action: "approval", request_id: "req_permission", body: "Allow this action?", created_at: recent },
+    { kind: "review", id: "rv_result", summary: "Ready to ship", requested_at: recent, target: { kind: "session", session_id: "s" } },
+  );
+  try {
+    await home.refresh();
+    const pick = (filter) => find(lanes(), (node) => node.dataset?.turnFilter === filter).click();
+    const card = (id) => find(lanes(), (node) => node.dataset?.id === id);
+    for (const [filter, id] of Object.entries({ questions: "req_9", approvals: "req_permission", results: "rv_result" })) {
+      pick(filter);
+      for (const candidate of ["req_9", "req_permission", "rv_result"]) {
+        assert.equal(Boolean(card(candidate)), candidate === id, `${filter}: ${candidate}`);
+      }
+    }
+    window.location.hash = "#item=req_permission";
+    await home.refresh();
+    assert.ok(card("req_permission"), "a deep link reveals the approval");
+    assert.equal(find(lanes(), (node) => node.dataset?.turnFilter === "all").getAttribute("aria-pressed"), "true");
+  } finally {
+    items.splice(-2);
+    window.location.hash = "";
+    await home.refresh();
+  }
+});
+
 test("Review goes through results three ways, with Later and Send feedback", async () => {
   const older = new Date(Date.now() - 120_000).toISOString();
   const result = (id, title, at, extra = {}) => ({

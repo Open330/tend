@@ -901,6 +901,7 @@ const UNIT_FIELDS: &[&str] = &[
     "host_aliases",
     "agent_kinds",
     "handled_limit",
+    "has_provider_approval",
     "orphan_helper",
     "probable_helper",
     "empty_session",

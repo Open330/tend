@@ -449,7 +449,7 @@ private struct TendEditorMenuCommands: Commands {
             Button("Open Ask") { dispatchActions?.openAsk?() }
                 .keyboardShortcut("2", modifiers: [.command, .shift])
                 .disabled(actions?.openAsk == nil)
-            Button("Open Inbox") { dispatchActions?.openInbox?() }
+            Button("Open Messages") { dispatchActions?.openInbox?() }
                 .keyboardShortcut("3", modifiers: [.command, .shift])
                 .disabled(actions?.openInbox == nil)
             Divider()

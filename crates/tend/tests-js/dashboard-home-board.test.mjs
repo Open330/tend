@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildBoard, cantAnswerGroup, evidenceChip, fromServerBoard, groupByProject, hostHue, isPaneless, lastTurn, needsAttention, productOf, seenPayload, taskOf, TEND_PROJECT } from "../src/dashboard/web/home-board.mjs";
+import { buildBoard, cantAnswerGroup, evidenceChip, fromServerBoard, groupByProject, hostHue, isPaneless, lastTurn, needsAttention, productOf, seenPayload, taskOf, TEND_PROJECT, turnCategory } from "../src/dashboard/web/home-board.mjs";
 
 const fixtures = join(dirname(fileURLToPath(import.meta.url)), "../../../apps/shared/Fixtures");
 const load = (name) => JSON.parse(readFileSync(join(fixtures, name), "utf8"));
@@ -37,6 +37,30 @@ const fleet = {
     { alias: "mini", local: false, state: "offline", error: "ssh timed out", remote: null },
   ],
 };
+
+test("a remote provider approval is categorized without exposing approval buttons", () => {
+  const queue = { hosts: [{ alias: "mini", local: false, queue: { items: [
+    { kind: "agent_waiting", session_id: "approval", state: "waiting_choice", provider_approvals: [{ id: "p1" }] },
+    { kind: "agent_waiting", session_id: "question", state: "waiting_choice" },
+  ] } }] };
+  const canonical = {
+    hosts: [{ alias: "mini", local: false, state: "online" }],
+    lanes: {
+      needs_you: { groups: [{ items: [
+        { type: "unit", id: "mini:approval", lane: "needs_you", has_provider_approval: true, host_aliases: ["mini"] },
+        { type: "unit", id: "mini:question", lane: "needs_you", host_aliases: ["mini"], focus: { host: "mini", state: "waiting_choice" } },
+      ] }] },
+    },
+  };
+  for (const board of [buildBoard({ decisions: queue, now: NOW }), fromServerBoard(canonical, { now: NOW })]) {
+    const cards = board.lanes.needsYou.groups.flatMap((group) => group.units);
+    const approval = cards.find((card) => card.id === "mini:approval");
+    const question = cards.find((card) => card.id === "mini:question");
+    assert.equal(turnCategory(approval), "approvals");
+    assert.equal(turnCategory(question), "questions");
+    assert.deepEqual(approval.providerApprovals, []);
+  }
+});
 
 test("lanes: the queue in Your turn, working agents in progress, idle ones finished", () => {
   const board = buildBoard({ decisions, fleet, now: NOW });

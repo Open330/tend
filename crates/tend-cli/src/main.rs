@@ -215,6 +215,7 @@ enum Cmd {
     /// Send a peer request through dedicated workers, creating one when needed.
     Peer(peer_cli::Args),
     /// Durable request/reply messaging with agents in the current tmux window.
+    #[command(visible_alias = "messages")]
     Msg {
         #[command(subcommand)]
         action: MsgCmd,
@@ -265,6 +266,8 @@ enum Cmd {
     /// Results someone asked to have reviewed, kept visible until accepted,
     /// returned or withdrawn.
     Review(Box<review_cmd::Args>),
+    /// Your turn: questions, approvals, and results waiting on you.
+    YourTurn(review_cmd::QueueArgs),
     /// Git worktrees tend created on this host, whether each could be
     /// cleaned up, and the cleanup: set aside, restore, delete. Lists only
     /// worktrees tend holds a receipt for; changes need --yes.

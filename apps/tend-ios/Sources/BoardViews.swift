@@ -275,6 +275,7 @@ struct MarkReviewedButton: View {
 /// decisions and units, the longest wait first, by project.
 struct BoardYourTurn: View {
     let board: DeviceHome
+    var filter: TurnFilter = .all
     let revealDecision: (String) -> Void
     @Environment(AppModel.self) private var model
     @State private var showsOlder = false
@@ -315,6 +316,14 @@ struct BoardYourTurn: View {
                 .foregroundStyle(TendPalette.orange)
                 .accessibilityIdentifier("undecoded")
         }
+        let older = board.older.filter { filter.includes($0.turnCategory) }
+        let overdue = board.overdue.filter { filter.includes($0.turnCategory) }
+        let deferred = board.deferred.filter { filter.includes($0.turnCategory) }
+        let account = board.needsAccount.filter { filter.includes($0.turnCategory) }
+        let rows = self.rows
+        if filter != .all, !board.allClear, rows.isEmpty, older.isEmpty, overdue.isEmpty, deferred.isEmpty, account.isEmpty {
+            Empty(text: String(localized: "No matching decisions"))
+        }
         ForEach(rows) { row in
             switch row {
             case .heading(let group):
@@ -323,15 +332,14 @@ struct BoardYourTurn: View {
                 BoardItemView(item: item, project: project)
             }
         }
-        if !board.older.isEmpty {
-            fold("Older (\(board.older.count))", isExpanded: $showsOlder)
+        if !older.isEmpty {
+            fold("Older (\(older.count))", isExpanded: $showsOlder)
             if showsOlder {
-                ForEach(board.older) { BoardItemView(item: $0) }
+                ForEach(older) { BoardItemView(item: $0) }
             }
         }
-        let overdue = board.overdue
-        if !board.deferred.isEmpty || !overdue.isEmpty {
-            fold("Overdue/Deferred (\(board.deferred.count + overdue.count))", isExpanded: $showsDeferred)
+        if !deferred.isEmpty || !overdue.isEmpty {
+            fold("Overdue/Deferred (\(deferred.count + overdue.count))", isExpanded: $showsDeferred)
                 .accessibilityIdentifier("deferredGroup")
             if showsDeferred {
                 if !overdue.isEmpty {
@@ -350,26 +358,31 @@ struct BoardYourTurn: View {
                         }
                     }
                 }
-                if !board.deferred.isEmpty {
+                if !deferred.isEmpty {
                     Text("Later").font(TendType.meta.weight(.semibold))
-                    ForEach(board.deferred) { BoardItemView(item: $0, deferred: true) }
+                    ForEach(deferred) { BoardItemView(item: $0, deferred: true) }
                 }
             }
         }
-        if !board.needsAccount.isEmpty {
-            fold("Needs account (\(board.needsAccount.count))", isExpanded: $showsAccount)
+        if !account.isEmpty {
+            fold("Needs account (\(account.count))", isExpanded: $showsAccount)
             if showsAccount {
-                ForEach(board.needsAccount) { BoardItemView(item: $0) }
+                ForEach(account) { BoardItemView(item: $0) }
             }
         }
-        FYIGroup()
-        CantAnswerGroup()
+        if filter == .all {
+            FYIGroup()
+            CantAnswerGroup()
+        }
     }
 
     /// Give the lane's LazyVStack a stable, single child for each row so
     /// one large project does not materialize every card at once.
     private var rows: [Row] {
-        let groups = board.lanes[.yourTurn] ?? []
+        let groups = (board.lanes[.yourTurn] ?? []).compactMap { group -> BoardGroup? in
+            let items = group.items.filter { filter.includes($0.turnCategory) }
+            return items.isEmpty ? nil : BoardGroup(project: group.project, system: group.system, items: items)
+        }
         return groups.flatMap { group in
             let cards = group.items.map { Row.card($0, project: group.project) }
             return groups.count > 1 ? [.heading(group)] + cards : cards
