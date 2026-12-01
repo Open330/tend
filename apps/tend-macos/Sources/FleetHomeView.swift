@@ -698,7 +698,7 @@ struct FleetHomeView: View {
                             cardSpace: animatesMoves ? cardSpace : nil,
                             movedFrom: movedFrom,
                             layout: cardLayout,
-                            approvalSessions: lane == .needsYou ? approvalSessions : [:]
+                            approvalSessions: lane == .needsYou ? approvalSessions : []
                         )
                     }
                 }
