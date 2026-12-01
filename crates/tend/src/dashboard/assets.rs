@@ -71,16 +71,21 @@ async fn welcome_handler(headers: HeaderMap) -> Response {
 
 /// A page, or `304` when the browser already holds this build's copy.
 pub(super) fn page_for(headers: &HeaderMap, path: &str) -> Response {
-    revalidated(headers).unwrap_or_else(|| serve_page(path))
+    conditional(headers, path, ASSET_CACHE_CONTROL, || serve_page(path))
 }
 
 async fn static_handler(Path(path): Path<String>, headers: HeaderMap) -> Response {
     match current_build_file(&path) {
         // This build's path names exactly these bytes: cache it for good.
-        Some(file) => immutable(serve_asset(file)),
+        Some(file) => conditional(&headers, file, IMMUTABLE_CACHE_CONTROL, || {
+            immutable(serve_asset(file))
+        }),
         // An unversioned or older build's path: the bytes behind it change
         // with an upgrade, so caches revalidate it against this build.
-        None => revalidated(&headers).unwrap_or_else(|| serve_asset(unversioned(&path))),
+        None => {
+            let file = unversioned(&path);
+            conditional(&headers, file, ASSET_CACHE_CONTROL, || serve_asset(file))
+        }
     }
 }
 
@@ -97,32 +102,50 @@ const ASSET_CACHE_CONTROL: &str = "no-cache";
 /// revalidate, so a warm page view sends no request for its modules.
 const IMMUTABLE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 
-/// The validator every revalidated response carries: the build id, since
-/// the pages and unversioned assets change exactly when it does.
+/// The validator every embedded file's response carries: the build id,
+/// which changes with any file or response header contract
+/// ([`asset_build_id`]), so a match means the cached copy is this one.
 fn build_etag() -> &'static str {
     static ETAG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     ETAG.get_or_init(|| format!("\"{}\"", asset_build_id()))
 }
 
-/// `304 Not Modified` when the request's `If-None-Match` names this build.
-fn revalidated(headers: &HeaderMap) -> Option<Response> {
-    let matches = headers
+/// Whether the request's `If-None-Match` names this build (or `*`).
+fn matches_build(headers: &HeaderMap) -> bool {
+    headers
         .get_all(header::IF_NONE_MATCH)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(','))
         .map(|tag| tag.trim().trim_start_matches("W/"))
-        .any(|tag| tag == "*" || tag == build_etag());
-    matches.then(|| {
-        (
-            StatusCode::NOT_MODIFIED,
-            [
-                (header::ETAG, build_etag()),
-                (header::CACHE_CONTROL, ASSET_CACHE_CONTROL),
-            ],
-        )
-            .into_response()
-    })
+        .any(|tag| tag == "*" || tag == build_etag())
+}
+
+/// The embedded file at `path`: 404 when there is none, `304 Not
+/// Modified` (with the headers the full response would carry) when the
+/// browser holds this build's copy, else `full()`.
+fn conditional(
+    headers: &HeaderMap,
+    path: &str,
+    cache_control: &'static str,
+    full: impl FnOnce() -> Response,
+) -> Response {
+    if WebAssets::get(path).is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if !matches_build(headers) {
+        return full();
+    }
+    (
+        StatusCode::NOT_MODIFIED,
+        [
+            (header::ETAG, build_etag()),
+            (header::CACHE_CONTROL, cache_control),
+            (header::CONTENT_SECURITY_POLICY, policy_for(path)),
+            (header::X_FRAME_OPTIONS, "DENY"),
+        ],
+    )
+        .into_response()
 }
 
 /// The file under `/static/v/<this build>/<file>`; `None` for an
@@ -136,23 +159,32 @@ fn current_build_file(path: &str) -> Option<&str> {
 /// A successful response for this build's path, marked immutable.
 fn immutable(mut response: Response) -> Response {
     if response.status() == StatusCode::OK {
-        let headers = response.headers_mut();
-        headers.insert(
+        response.headers_mut().insert(
             header::CACHE_CONTROL,
             HeaderValue::from_static(IMMUTABLE_CACHE_CONTROL),
         );
-        headers.remove(header::ETAG);
     }
     response
 }
 
 /// Identifies this build's embedded web assets: a digest of every file's
-/// content hash, so it changes exactly when any asset does.
+/// content hash and of the headers they are served with, so it changes
+/// exactly when any asset or its response contract does. A cache holding
+/// `/static/v/<id>/…` for a year, or revalidating a page against it, never
+/// keeps an older policy.
 fn asset_build_id() -> &'static str {
     static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     ID.get_or_init(|| {
         use std::hash::{Hash as _, Hasher as _};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for contract in [
+            HOME_POLICY,
+            FRAME_POLICY,
+            ASSET_CACHE_CONTROL,
+            IMMUTABLE_CACHE_CONTROL,
+        ] {
+            contract.hash(&mut hasher);
+        }
         for path in WebAssets::iter() {
             path.hash(&mut hasher);
             if let Some(file) = WebAssets::get(&path) {
@@ -409,27 +441,32 @@ mod tests {
     #[tokio::test]
     async fn this_builds_paths_are_immutable_and_everything_else_revalidates() {
         let id = asset_build_id();
-        // A page view's modules: cached for a year, never revalidated.
+        let etag = format!("\"{id}\"");
+        // A page view's modules: cached for a year, never revalidated; the
+        // validator stays for an explicit conditional request.
         for file in ["home.mjs", "home.css", "landing/board-dark.webp"] {
-            let response = get(&format!("/static/v/{id}/{file}"), None).await;
+            let uri = format!("/static/v/{id}/{file}");
+            let response = get(&uri, None).await;
             assert_eq!(response.status(), StatusCode::OK, "{file}");
             assert_eq!(
                 response.headers()[header::CACHE_CONTROL],
                 "public, max-age=31536000, immutable",
                 "{file}"
             );
-            assert!(response.headers().get(header::ETAG).is_none(), "{file}");
+            assert_eq!(response.headers()[header::ETAG], etag.as_str(), "{file}");
             assert_eq!(response.headers()[header::X_FRAME_OPTIONS], "DENY");
+            let response = get(&uri, Some(&etag)).await;
+            assert_eq!(response.status(), StatusCode::NOT_MODIFIED, "{file}");
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "public, max-age=31536000, immutable",
+                "{file}"
+            );
+            assert_eq!(response.headers()[header::ETAG], etag.as_str(), "{file}");
         }
-        assert_eq!(
-            get(&format!("/static/v/{id}/missing.mjs"), None)
-                .await
-                .status(),
-            StatusCode::NOT_FOUND
-        );
         // Pages, unversioned paths and an older build's path change with an
-        // upgrade: `no-cache` plus the build's ETag, and 304 for a match.
-        let etag = format!("\"{id}\"");
+        // upgrade: `no-cache` plus the build's ETag, and 304 for a match,
+        // carrying the same policy headers as the full response.
         for uri in [
             "/",
             "/explore",
@@ -438,13 +475,24 @@ mod tests {
             "/static/home.mjs",
             "/static/v/0123456789ab/home.mjs",
         ] {
-            let response = get(uri, None).await;
-            assert_eq!(response.status(), StatusCode::OK, "{uri}");
-            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-cache");
-            assert_eq!(response.headers()[header::ETAG], etag.as_str(), "{uri}");
+            let full = get(uri, None).await;
+            assert_eq!(full.status(), StatusCode::OK, "{uri}");
+            assert_eq!(full.headers()[header::CACHE_CONTROL], "no-cache");
+            assert_eq!(full.headers()[header::ETAG], etag.as_str(), "{uri}");
             let response = get(uri, Some(&etag)).await;
             assert_eq!(response.status(), StatusCode::NOT_MODIFIED, "{uri}");
-            assert_eq!(response.headers()[header::ETAG], etag.as_str());
+            for name in [
+                header::ETAG,
+                header::CACHE_CONTROL,
+                header::CONTENT_SECURITY_POLICY,
+                header::X_FRAME_OPTIONS,
+            ] {
+                assert_eq!(
+                    response.headers()[&name],
+                    full.headers()[&name],
+                    "{uri} {name}"
+                );
+            }
             let weak = format!("\"other\", W/{etag}");
             assert_eq!(
                 get(uri, Some(&weak)).await.status(),
@@ -457,6 +505,20 @@ mod tests {
                 StatusCode::OK,
                 "{uri}"
             );
+        }
+        // A missing file stays 404 whatever validator the request names.
+        for uri in [
+            format!("/static/v/{id}/missing.mjs"),
+            "/static/missing.mjs".to_owned(),
+            "/static/v/0123456789ab/missing.mjs".to_owned(),
+        ] {
+            for tag in [None, Some(etag.as_str()), Some("*")] {
+                assert_eq!(
+                    get(&uri, tag).await.status(),
+                    StatusCode::NOT_FOUND,
+                    "{uri} {tag:?}"
+                );
+            }
         }
     }
 
