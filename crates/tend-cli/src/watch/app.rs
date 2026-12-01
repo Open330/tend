@@ -1223,11 +1223,16 @@ impl App {
     }
 
     pub(super) fn tree_targets(&self) -> Vec<TreeTarget> {
-        if self.watch_cfg.layout == WatchLayout::Work {
-            let mut targets = self.work_targets();
-            self.append_paneless_targets(&mut targets);
-            return targets;
-        }
+        let mut targets = if self.watch_cfg.layout == WatchLayout::Work {
+            self.work_targets()
+        } else {
+            self.session_tree_targets()
+        };
+        self.append_paneless_targets(&mut targets);
+        targets
+    }
+
+    fn session_tree_targets(&self) -> Vec<TreeTarget> {
         let query = self.search_query.trim().to_lowercase();
         let filtering = !query.is_empty() || self.attention_only;
         let sessions = self.sorted_sessions();
@@ -1333,7 +1338,6 @@ impl App {
                 }
             }
         }
-        self.append_paneless_targets(&mut targets);
         targets
     }
 
