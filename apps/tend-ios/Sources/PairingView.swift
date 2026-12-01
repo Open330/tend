@@ -134,12 +134,18 @@ struct PairingView: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Approve this phone")
                 .font(.title3.bold())
-            Text("In your browser, sign in to \(origin.display), open **Settings ▸ Pair a phone**, and enter this code.")
-                .font(TendType.body)
-                .fixedSize(horizontal: false, vertical: true)
+            Group {
+                if model.pairingWorkStart == nil {
+                    Text("On a computer where you are signed in to \(origin.display), open **access ▸ Devices** and enter this code:")
+                } else {
+                    Text("In your browser, sign in to \(origin.display), open **Settings ▸ Pair a phone**, and enter this code.")
+                }
+            }
+            .font(TendType.body)
+            .fixedSize(horizontal: false, vertical: true)
             Text(model.pairingRequestedScope == .operate ? String(localized: "Decide and see hosts") : String(localized: "Decide only"))
                 .font(TendType.body.weight(.semibold))
-            if let workStart = model.pairingWorkStart {
+            if model.pairingRequestedScope == .operate, let workStart = model.pairingWorkStart {
                 Text(workStart ? String(localized: "Starting tasks is enabled on this dashboard.") :
                         String(localized: "Starting tasks is turned off on this dashboard."))
                     .font(TendType.meta)

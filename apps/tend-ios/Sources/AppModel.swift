@@ -686,7 +686,7 @@ final class AppModel {
                 let expires = Date().addingTimeInterval(TimeInterval(request.expiresIn))
                 model.checkingPairing = false
                 model.pairingRequestedScope = wanted
-                model.pairingWorkStart = wanted == .operate ? request.workStart : nil
+                model.pairingWorkStart = request.workStart
                 model.phase = .waitingForApproval(origin: origin, userCode: request.userCode, expires: expires)
                 let interval = UInt64(max(request.interval, 1))
                 while Date() < expires {
