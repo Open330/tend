@@ -142,7 +142,7 @@ enum AgentViewCmd {
 
 #[derive(Debug, Subcommand)]
 enum Cmd {
-    /// Open Tend: find running agents, start one, or try the short demo.
+    /// Open Tend: watch running agents, start a task, or try the short demo.
     Start,
     /// Start a task with one local agent in the selected checkout.
     #[command(

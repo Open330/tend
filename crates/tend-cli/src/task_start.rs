@@ -49,6 +49,23 @@ pub struct Args {
     json: bool,
 }
 
+impl Args {
+    pub(crate) fn first_task(prompt: String, cwd: PathBuf, agent: AgentProgram) -> Self {
+        Self {
+            prompt,
+            agent: Some(agent),
+            cwd: Some(cwd),
+            worktree: false,
+            shared_checkout: false,
+            yes: false,
+            work_id: None,
+            expect_head: None,
+            dry_run: false,
+            json: false,
+        }
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct TaskReceipt {
     identity: WorkIdentity,

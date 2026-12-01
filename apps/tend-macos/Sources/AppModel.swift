@@ -171,6 +171,7 @@ final class AppModel: ObservableObject {
     @Published var isPresentingFleetDispatch = false
     @Published private(set) var askUsesSnapshots = false
     @Published var isPresentingWorkStart = false
+    @Published var workStartUsesTeam = false
     /// The Work templates (pipelines and routes), opened from Start Work.
     @Published var isPresentingTemplates = false
     /// The Save / Restore snapshot sheet, when one is up. WS-F: snapshot
@@ -1154,6 +1155,14 @@ final class AppModel: ObservableObject {
         isPresentingTemplates = true
     }
 
+    func presentStartTask() {
+        guard !isPresentingWorkStart else { return }
+        workStartPreselectedPipeline = nil
+        workStartPreselectedHost = nil
+        workStartUsesTeam = false
+        isPresentingWorkStart = true
+    }
+
     func presentWorkStart(pipeline: String? = nil, host: String? = nil) {
         if isPresentingWorkStart && isPresentingTemplates {
             // Chosen in the template manager over an open Start Work: close
@@ -1167,6 +1176,7 @@ final class AppModel: ObservableObject {
         workStartPlan = nil
         workStartPreselectedPipeline = pipeline
         workStartPreselectedHost = host
+        workStartUsesTeam = true
         isPresentingWorkStart = true
         Task { [weak self] in await self?.loadWorkOptions(host: host) }
     }

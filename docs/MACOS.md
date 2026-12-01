@@ -39,7 +39,7 @@ The native workspace follows two proven desktop navigation patterns:
   unit of work (a solo agent counts as a one-stage unit) is a card in one of
   three lanes, **Your turn**, **In progress** and **Finished**, grouped by
   project, with an inspector (answer a waiting agent, send work back, mark it
-  **Looks Good**), **Start Work**, and the Review sheet (⇧⌘R). The Work list has no rail entry of its own; Home manages Work units,
+  **Looks Good**), **Start task**, and the Review sheet (⇧⌘R). The Work list has no rail entry of its own; Home manages Work units,
   and the list column folds while Home or a Work page is focused.
 - **Your turn** also holds the daemon's decision queue (`decision_queue_v1`,
   see [REVIEW](REVIEW.md#one-queue)): questions agents asked the person
@@ -125,8 +125,9 @@ The detail area is deliberately task-oriented:
 - **Shell** is the interactive native Ghostty surface owned by a tendd PTY.
   It also has a read-only **Raw** mode for the bounded PTY output stream.
 
-The app opens on Home (above). **Work Templates**, opened from **Start
-Work**, reads `tend work options --json` through the bundled CLI and draws
+The app opens on Home. **Start task** starts one local agent in the selected
+project. Choose **Task options** to pick a host, team, or route. **Work
+Templates** reads `tend work options --json` through the bundled CLI and draws
 every configured pipeline as a launchable card: the agents are
 laid out in the stages tend will start them in (one column per `after`
 level), with the routes that select the pipeline underneath and a **Start…**
@@ -134,7 +135,7 @@ button that opens the sheet with that pipeline preselected. The config file
 stays the source of truth; the app never keeps its own copy of routes or
 pipelines.
 
-**Start Work** collects the stable Work id, project folder, optional
+The team and route form collects the stable Work id, project folder, optional
 workspace, pipeline, external issue reference, and initial task. Typing a
 Work id shows the route it would take (`Route ^eng- → pipeline triad →
 workspace webapp → own git worktree`), the workspace field suggests the

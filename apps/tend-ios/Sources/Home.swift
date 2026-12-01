@@ -41,13 +41,12 @@ struct HomeView: View {
                     Button {
                         startingWork = true
                     } label: {
-                        Label(String(localized: "Start a task"), systemImage: "play.fill")
+                        Label(String(localized: "Start task"), systemImage: "play.fill")
                     }
                     .accessibilityIdentifier("startWork")
                 }
             }
         }
-        .environment(\.startWorkAction, { startingWork = true })
         .environment(\.showLater, { later = $0 })
         .sheet(item: $later) { card in
             LaterOptions(card: card)
@@ -618,25 +617,8 @@ extension AppModel {
     }
 }
 
-/// HomeView's Start Work sheet, for a button deeper in Home, so a poll
-/// that redraws that button never dismisses a half-filled form.
-private struct StartWorkActionKey: EnvironmentKey {
-    static let defaultValue: (@MainActor () -> Void)? = nil
-}
-
-extension EnvironmentValues {
-    var startWorkAction: (@MainActor () -> Void)? {
-        get { self[StartWorkActionKey.self] }
-        set { self[StartWorkActionKey.self] = newValue }
-    }
-}
-
-/// Your turn on a fleet with no tasks yet: where tasks start, and Start
-/// Work where this device may start one.
+/// Your turn on a fleet with no tasks yet.
 struct FirstRunEmpty: View {
-    @Environment(AppModel.self) private var model
-    @Environment(\.startWorkAction) private var startWork
-
     var body: some View {
         VStack(spacing: 12) {
             TendMark(waiting: false, error: false, working: true, done: true)
@@ -648,15 +630,6 @@ struct FirstRunEmpty: View {
                 .foregroundStyle(TendInk.secondary)
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
-            if model.canStartWork, let startWork {
-                Button {
-                    startWork()
-                } label: {
-                    Label(String(localized: "Start Work"), systemImage: "play.fill")
-                }
-                .buttonStyle(.borderedProminent)
-                .accessibilityIdentifier("firstRunStartWork")
-            }
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 28)

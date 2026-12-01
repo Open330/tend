@@ -2971,6 +2971,16 @@
         }
       }
     },
+    "Start task": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "작업 시작"
+          }
+        }
+      }
+    },
     "Started.": {
       "localizations": {
         "ko": {
@@ -3547,6 +3557,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "팀 사용"
+          }
+        }
+      }
+    },
+    "Use a team or route": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "팀 또는 라우트 사용"
           }
         }
       }

@@ -205,11 +205,12 @@ struct FleetHomeView: View {
             hostsButton
             FleetAutomationButton(model: model) { approvalSeed = FleetApprovalSeed() }
             Button {
-                model.presentWorkStart()
+                model.presentStartTask()
             } label: {
-                Label("Start Work", systemImage: "play.fill")
+                Label("Start task", systemImage: "play.fill")
             }
             .buttonStyle(.tendPrimary)
+            .accessibilityIdentifier("tend.startTask.open")
             .disabled(!homeBoard.isConnected || homeBoard.isStartingWork)
         }
         .padding(.horizontal, 20)
@@ -629,31 +630,19 @@ struct FleetHomeView: View {
             let backlog = backlog
             let cantAnswer = cantAnswerGroup
             let fyi = fyiGroup
-            // This Mac's Home (no other host picked) leads with one Start a
-            // task box, kept while a task is half-typed; a host filter keeps
-            // the plain notice.
-            let localScope = hostFilter == nil || hostFilter == homeBoard.localHostAlias
             let turn = decisionFeed.turn?.cards ?? [:]
             let older = decisions.filter { turn[$0.id]?.older == true }
             let overdue = decisions.filter { turn[$0.id]?.overdue == true }
             let deferred = filteredDecisions.filter { turn[$0.id]?.lane == "deferred" }.map(FleetTurnItem.decision)
                 + turnWorks.filter { turn[$0.id]?.lane == "deferred" }.map(FleetTurnItem.work)
             let account = turnWorks.filter { turn[$0.id]?.lane == "needs_account" }
-            FleetStartTaskGate(
-                launcher: model.agentLauncher,
-                boardIsEmpty: FleetBoard.showsEmptyBoard(visible: works.count + decisions.count + deferred.count + account.count + backlog.count + queued.count + problem + (cantAnswer == nil ? 0 : 1) + (fyi == nil ? 0 : 1), reviewed: reviewedCount),
-                holdsDraft: localScope
+            if FleetBoard.showsEmptyBoard(
+                visible: works.count + decisions.count + deferred.count + account.count + backlog.count + queued.count
+                    + problem + (cantAnswer == nil ? 0 : 1) + (fyi == nil ? 0 : 1),
+                reviewed: reviewedCount
             ) {
-                if localScope {
-                    FleetStartTaskBox(model: model, isConnected: homeBoard.isConnected)
-                } else {
-                    FleetEmptyBoard(
-                        isConnected: homeBoard.isConnected,
-                        newAgent: { model.presentNewAgent() },
-                        startWork: { model.presentWorkStart() }
-                    )
-                }
-            } board: {
+                FleetEmptyBoard(model: model, showSessions: queueIsShown)
+            } else {
                 HStack(alignment: .top, spacing: 12) {
                     // A failed backlog read shows its column with the reason.
                     if !backlog.isEmpty || backlogFeed.problem != nil {
@@ -1530,34 +1519,27 @@ private struct FleetHostsPopover: View {
 }
 
 private struct FleetEmptyBoard: View {
-    let isConnected: Bool
-    let newAgent: () -> Void
-    let startWork: () -> Void
+    @ObservedObject var model: AppModel
+    let showSessions: Bool
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        VStack(spacing: 12) {
-            Image(systemName: "rectangle.3.group")
-                .font(TendType.heroIcon)
-                .foregroundStyle(.secondary)
-            Text("No work yet")
-                .font(.title3.weight(.semibold))
-            Text("Start a Work from a template, or start one agent. Each shows up here as a unit of work.")
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 380)
-            HStack {
-                Button("Start Work", action: startWork)
-                    .buttonStyle(.tendPrimary)
-                Button("New Agent", action: newAgent)
-                    .buttonStyle(.tendSecondary)
+        ScrollView {
+            VStack(alignment: .leading, spacing: TendSpace.xl) {
+                Text("No tasks yet")
+                    .font(TendType.page)
+                if showSessions {
+                    FleetExistingSessions(model: model)
+                }
+                Button("Take the tour") { openWindow(id: OnboardingPreferences.windowID) }
+                    .buttonStyle(.link)
             }
-            .disabled(!isConnected)
+            .frame(maxWidth: 620, alignment: .leading)
+            .padding(32)
+            .frame(maxWidth: .infinity, alignment: .top)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(32)
     }
 }
-
 
 /// Each host a unit runs on: its icon (the one set for the menu bar) and
 /// its name.

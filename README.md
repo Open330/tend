@@ -32,9 +32,8 @@ Tend tells you when it needs you and takes you back to it.
 brew install --cask open330/tap/tend-app
 ```
 
-Open Tend. While Home is empty it shows a Start a task box: say what needs
-to get done, pick a project folder and one of your installed agents, and
-press Start. The agent starts with its own permission prompts; each one
+Open Tend and choose **Start task**. Describe what needs to get done,
+pick a project folder and an installed agent, then press **Start**. The agent starts with its own permission prompts; each one
 shows on Home as a card you answer with **Allow once** or **Deny**. Tick
 **Run unattended** only for a project where you want the agent to act
 without asking (Tend remembers it per project). Anything Start still needs
@@ -45,7 +44,7 @@ When the agent asks something or hits an error, the task moves to
 **Your turn**; when it is done, to **Finished**. Open it to answer, and use
 Changes to see the diff. The app carries its own `tend` and `tendd`; you
 need an agent CLI (Claude Code, Codex, Antigravity CLI or opencode)
-installed. To put a team of agents on one task, use Start Work. The Welcome
+installed. Choose **Task options** to use a team or route. The Welcome
 Guide (Help › Welcome Guide…) is there when you want a tour.
 
 <div align="center">
@@ -58,15 +57,18 @@ Guide (Help › Welcome Guide…) is there when you want a tour.
 
 ```bash
 brew install open330/tap/tend
-tend           # see the agents you already run, start one here, or try the demo
+tend watch                      # watch existing agents
+tend new "Fix the login timeout" # start a task in the current checkout
+tend attend                     # jump to the agent waiting for your answer
 ```
 
 `tend` opens watch directly when agents are already tracked. Otherwise,
-choose an installed agent to start in the current folder, view existing
-terminals, or try the demo. Starting an agent previews and backs up the
-hook/tmux changes; cancelling setup also cancels the launch. The agent
-keeps its own permission prompts, and when its first-run or trust question
-is waiting, Tend opens its pane in this terminal. MCP is not required. The terminal tools need tmux 3.x (or herdr) on macOS or Linux, or
+choose **Start task**, view existing terminals, or try the demo. First-time
+setup previews and backs up hook and tmux changes. Cancelling setup also
+cancels the launch. The agent keeps its own permission prompts and Tend
+opens its pane when a first-run or trust question needs an answer.
+Run `tend --help --all` for the full command list. MCP is optional. The
+terminal tools need tmux 3.x (or herdr) on macOS or Linux, or
 rmux on Windows 11; see [Platforms](#platforms).
 
 `tend onboard --quick` is a three-step practice run: open watch, inspect the

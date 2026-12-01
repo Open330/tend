@@ -70,10 +70,6 @@ struct DesignCaptureTests {
             try await capture(WorkTemplatesSheet(model: model).environmentObject(model),
                               name: "work-templates", scheme: scheme, size: CGSize(width: 960, height: 720))
             try await automation(model, scheme: scheme)
-            // Home's first-run box (P1), drawn on its own: the fixture's
-            // board is never empty. Lists the fixture's tmux sessions.
-            try await capture(FleetStartTaskBox(model: model, isConnected: true).environmentObject(model),
-                              name: "home-empty", scheme: scheme, size: CGSize(width: 1280, height: 800))
             try await capture(WhatsNewView(), name: "whats-new", scheme: scheme, size: CGSize(width: 560, height: 520), fit: true)
         }
 
@@ -157,7 +153,7 @@ struct DesignCaptureTests {
             try write(inspector.image(), text: inspector.text(), name: "home-inspector", scheme: scheme)
         }
 
-        model.isPresentingWorkStart = true
+        model.presentStartTask()
         try await window.settle(seconds: 2)
         if let sheet = window.sheetImage() { try write(sheet, text: window.sheetText(), name: "home-start-work", scheme: scheme) }
         model.isPresentingWorkStart = false

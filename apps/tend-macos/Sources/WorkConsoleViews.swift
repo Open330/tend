@@ -4,13 +4,14 @@ import SwiftUI
 struct WorkStartView: View {
     @ObservedObject var model: AppModel
     @Binding var isPresented: Bool
+    @Binding var taskBody: String
+    let selectedFolder: Binding<String>?
 
     @State private var work = ""
     @State private var workspace = ""
     @State private var pipeline = ""
     @State private var external = ""
     @State private var skill = ""
-    @State private var taskBody = ""
     @State private var context = ""
     @State private var dryRun = false
     @State private var host = ""
@@ -29,7 +30,7 @@ struct WorkStartView: View {
     /// and a per-sheet path for a remote host, because remote paths mean
     /// nothing here and must not be remembered as the local default.
     private var folderBinding: Binding<String> {
-        isLocalHost ? $cwd : $remoteFolder
+        isLocalHost ? (selectedFolder ?? $cwd) : $remoteFolder
     }
 
     @State private var showsMore = false
@@ -111,10 +112,8 @@ struct WorkStartView: View {
         VStack(spacing: 0) {
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Start Work")
+                    Text("Start task")
                         .font(TendType.page)
-                    Text("Say what needs to get done. The agents work out the rest.")
-                        .foregroundStyle(.secondary)
                 }
                 Spacer()
                 if model.isLoadingWorkOptions {
@@ -126,6 +125,10 @@ struct WorkStartView: View {
             Divider()
 
             Form {
+                Section("Task options") {
+                    Toggle("Use a team or route", isOn: $model.workStartUsesTeam)
+                        .disabled(model.isStartingWork || submitter.isBusy)
+                }
                 Section {
                     TextEditor(text: $taskBody)
                         .font(TendType.body)
@@ -256,7 +259,7 @@ struct WorkStartView: View {
                         .disabled(!canQueue)
                         .help(queueHelp)
                 }
-                Button(dryRun ? "Build Plan" : "Start Work") { submit() }
+                Button(dryRun ? "Build Plan" : "Start") { submit() }
                     .buttonStyle(.tendPrimary)
                     .disabled(!canSubmit)
                     .keyboardShortcut(.defaultAction)
@@ -279,17 +282,10 @@ struct WorkStartView: View {
             if let choice { pipeline = choice.pipeline ?? "" }
         }
         .onAppear {
-            if let preselected = model.workStartPreselectedPipeline {
-                pipeline = preselected
-            }
+            pipeline = model.workStartPreselectedPipeline ?? ""
             if let preselectedHost = model.workStartPreselectedHost, !model.isLocalHost(preselectedHost) {
                 host = preselectedHost
             }
-        }
-        .onChange(of: host) { selected in
-            pipeline = ""
-            workspace = ""
-            Task { await model.loadWorkOptions(host: model.isLocalHost(selected) ? nil : selected) }
         }
         .onChange(of: model.workOptions) { updated in
             // A preset installed from this sheet becomes the selection; a
@@ -306,7 +302,13 @@ struct WorkStartView: View {
     private var hostPicker: some View {
         let hosts = model.workCapableHosts
         if hosts.count > 1 {
-            Picker("Host", selection: $host) {
+            Picker("Host", selection: Binding(get: { host }, set: { selected in
+                guard selected != host else { return }
+                host = selected
+                pipeline = ""
+                workspace = ""
+                Task { await model.loadWorkOptions(host: model.isLocalHost(selected) ? nil : selected) }
+            })) {
                 ForEach(hosts) { candidate in
                     Group {
                         if candidate.local {
@@ -505,6 +507,7 @@ struct WorkStartView: View {
         guard canQueue, case .ready(let draft) = queueForm.plan(options: options) else { return }
         let client = model.client
         let model = model
+        let submitted = taskBody.trimmingCharacters(in: .whitespacesAndNewlines)
         let typedWork = work.trimmingCharacters(in: .whitespacesAndNewlines)
         let line = taskBody.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
         Task {
@@ -512,6 +515,7 @@ struct WorkStartView: View {
                 try await client.makeWorkQueueClient().add(request)
             }
             guard queued else { return }
+            taskBody = FleetStartTask.draftAfterStart(current: taskBody, submitted: submitted)
             isPresented = false
             model.reportAgentActionDone(String(localized: "Queued: \(typedWork.isEmpty ? line : typedWork)"))
             NotificationCenter.default.post(name: .tendWorkQueued, object: nil)
@@ -536,7 +540,12 @@ struct WorkStartView: View {
             let started = await submitter.start(busy: model.isStartingWork) {
                 await model.startWork(request)
             }
-            if started { isPresented = false }
+            if started {
+                taskBody = FleetStartTask.draftAfterStart(
+                    current: taskBody, submitted: (request.body ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                )
+                isPresented = false
+            }
         }
     }
 
@@ -545,11 +554,12 @@ struct WorkStartView: View {
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
-        panel.directoryURL = cwd.isEmpty
+        let folder = folderBinding.wrappedValue
+        panel.directoryURL = folder.isEmpty
             ? FileManager.default.homeDirectoryForCurrentUser
-            : URL(fileURLWithPath: cwd, isDirectory: true)
+            : URL(fileURLWithPath: folder, isDirectory: true)
         if panel.runModal() == .OK, let url = panel.url {
-            cwd = url.path
+            folderBinding.wrappedValue = url.path
             if workspace.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 workspace = url.lastPathComponent
             }
@@ -558,7 +568,7 @@ struct WorkStartView: View {
 
     private func configureWork() {
         Task {
-            if await model.configureWork(cwd: cwd) {
+            if await model.configureWork(cwd: folderBinding.wrappedValue) {
                 isPresented = false
             }
         }

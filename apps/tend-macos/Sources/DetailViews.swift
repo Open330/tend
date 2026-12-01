@@ -1418,7 +1418,7 @@ struct TendEmptyDetail: View {
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
             HStack {
-                Button("Start Work") { model.presentWorkStart() }
+                Button("Start task") { model.presentStartTask() }
                     .buttonStyle(.tendPrimary)
                     .disabled(!model.isConnected || model.isStartingWork)
                 Button("Open Live Watch") { model.select(.watch) }
