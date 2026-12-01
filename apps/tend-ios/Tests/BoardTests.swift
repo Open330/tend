@@ -9,6 +9,20 @@ final class BoardTests: XCTestCase {
         try JSONDecoder().decode(DeviceHome.self, from: Data(json.utf8))
     }
 
+    func testPlannedTaskLinkCarriesItsExactIdentityWithoutCredentials() throws {
+        let record = try JSONDecoder().decode(BacklogRecord.self, from: Data(
+            #"{"workspace":"my workspace","work":"task+1"}"#.utf8
+        ))
+        let origin = try ServerOrigin(parsing: "https://dashboard.example:8443")
+        let link = try XCTUnwrap(record.operatorURL(at: origin))
+        let parts = try XCTUnwrap(URLComponents(url: link, resolvingAgainstBaseURL: false))
+        XCTAssertEqual(parts.host, "dashboard.example")
+        XCTAssertEqual(parts.port, 8443)
+        XCTAssertEqual(parts.path, "/home")
+        XCTAssertNil(parts.query)
+        XCTAssertEqual(parts.percentEncodedFragment, "item=backlog:my%20workspace/task%2B1")
+    }
+
     func testTheRecordedBoardDecodesLaneByLane() throws {
         let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "device-home", withExtension: "json"))
         let board = try JSONDecoder().decode(DeviceHome.self, from: Data(contentsOf: url))

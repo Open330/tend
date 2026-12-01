@@ -420,6 +420,15 @@ struct BacklogRecord: Decodable, Hashable, Sendable, Identifiable {
 
     var id: String { "\(workspace ?? "")/\(work)" }
     var titleText: String { title?.nonEmpty ?? work }
+
+    func operatorURL(at origin: ServerOrigin) -> URL? {
+        var url = URLComponents(url: origin.endpoint("/home"), resolvingAgainstBaseURL: false)
+        var link = URLComponents()
+        link.queryItems = [URLQueryItem(name: "item", value: "backlog:" + id)]
+        // Web uses URLSearchParams, which decodes a bare plus as a space.
+        url?.percentEncodedFragment = link.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        return url?.url
+    }
 }
 
 /// One item in a lane.

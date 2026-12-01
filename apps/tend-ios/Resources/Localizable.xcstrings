@@ -41,6 +41,36 @@
         }
       }
     },
+    "Answer what needs you and see hosts, agents, and recent output. Starting tasks requires dashboard permission and Face ID or the passcode." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "내 결정이 필요한 항목에 응답하고 호스트, 에이전트 및 최근 출력을 볼 수 있습니다. 작업을 시작하려면 대시보드 권한과 Face ID 또는 암호가 필요합니다."
+          }
+        }
+      }
+    },
+    "Camera access is unavailable. Enter the dashboard address manually." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "카메라에 접근할 수 없습니다. 대시보드 주소를 직접 입력하세요."
+          }
+        }
+      }
+    },
+    "Checking dashboard connection" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "대시보드 연결 확인 중"
+          }
+        }
+      }
+    },
     "Checkout · %@": {
       "localizations": {
         "ko": {
@@ -91,6 +121,26 @@
         }
       }
     },
+    "Could not reach the dashboard at %@. Check that your phone can reach this HTTPS address. %@" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@의 대시보드에 연결할 수 없습니다. 휴대폰에서 이 HTTPS 주소에 접속할 수 있는지 확인하세요. %2$@"
+          }
+        }
+      }
+    },
+    "Could not read a dashboard address. Scan again or enter the address manually." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "대시보드 주소를 읽을 수 없습니다. 다시 스캔하거나 주소를 직접 입력하세요."
+          }
+        }
+      }
+    },
     "Create PR": {
       "localizations": {
         "ko": {
@@ -117,6 +167,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "PR 만들기…"
+          }
+        }
+      }
+    },
+    "Decide and see hosts" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "결정 및 호스트 보기"
           }
         }
       }
@@ -211,6 +271,16 @@
         }
       }
     },
+    "No registered project folders on %@." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@에 등록된 프로젝트 폴더가 없습니다."
+          }
+        }
+      }
+    },
     "Nothing to clean up.": {
       "localizations": {
         "ko": {
@@ -231,6 +301,36 @@
         }
       }
     },
+    "On a computer where you are signed in to %@, open **Settings ▸ Pair a phone** and enter this code." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@에 로그인한 컴퓨터에서 **설정 ▸ 휴대폰 페어링**을 열고 이 코드를 입력하세요."
+          }
+        }
+      }
+    },
+    "On the host, add an absolute folder path to `work_projects` under `[dashboard]` in the Tend config. Restart tendd on the dashboard host if you changed its config." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "호스트의 Tend 설정에서 `[dashboard]` 아래 `work_projects`에 폴더의 절대 경로를 추가하세요. 대시보드 호스트의 설정을 변경했다면 tendd를 다시 시작하세요."
+          }
+        }
+      }
+    },
+    "On your computer, open Settings, then Pair a phone. You can also enter the dashboard address manually." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "컴퓨터에서 설정을 열고 ‘휴대폰 페어링’을 선택하세요. 대시보드 주소를 직접 입력할 수도 있습니다."
+          }
+        }
+      }
+    },
     "One hour" : {
       "localizations" : {
         "ko" : {
@@ -247,6 +347,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "풀 리퀘스트 열기"
+          }
+        }
+      }
+    },
+    "Open task on dashboard" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "대시보드에서 작업 열기"
           }
         }
       }
@@ -297,6 +407,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "최근 활동"
+          }
+        }
+      }
+    },
+    "Refresh projects" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "프로젝트 새로고침"
           }
         }
       }
@@ -357,6 +477,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "검토 완료"
+          }
+        }
+      }
+    },
+    "Scan connection QR code" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "연결 QR 코드 스캔"
           }
         }
       }
@@ -2987,6 +3117,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "시작 중"
+          }
+        }
+      }
+    },
+    "Starting tasks is enabled on this dashboard." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 대시보드에서 작업 시작이 활성화되어 있습니다."
+          }
+        }
+      }
+    },
+    "Starting tasks is turned off on this dashboard." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 대시보드에서 작업 시작이 꺼져 있습니다."
           }
         }
       }

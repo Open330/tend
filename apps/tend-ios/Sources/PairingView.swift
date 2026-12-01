@@ -2,6 +2,8 @@
 // shows. The key the dashboard then issues never leaves this phone.
 import SwiftUI
 import UIKit
+import Vision
+import VisionKit
 
 struct PairingView: View {
     @Environment(AppModel.self) private var model
@@ -9,6 +11,8 @@ struct PairingView: View {
         ?? UserDefaults.standard.string(forKey: "lastServer") ?? ""
     @State private var name = ""
     @State private var scope: DeviceScope = .operate
+    @State private var scanning = false
+    @State private var scanProblem: String?
 
     var body: some View {
         NavigationStack {
@@ -37,6 +41,23 @@ struct PairingView: View {
             }
             .background(TendSurface.panel)
             .navigationBarTitleDisplayMode(.inline)
+            .sheet(isPresented: $scanning) {
+                NavigationStack {
+                    ConnectionScanner { value in
+                        scanning = false
+                        if let value, let origin = try? ServerOrigin(parsing: value),
+                           origin.url.scheme == "https", value.lowercased().hasPrefix("https://") {
+                            address = origin.display
+                            scanProblem = nil
+                        } else {
+                            scanProblem = String(localized: "Could not read a dashboard address. Scan again or enter the address manually.")
+                        }
+                    }
+                    .navigationTitle("Scan connection QR code")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar { Button("Cancel") { scanning = false } }
+                }
+            }
         }
     }
 
@@ -44,10 +65,23 @@ struct PairingView: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Pair with your dashboard")
                 .font(.title3.bold())
-            Text("Enter the address of the tend dashboard you use in the browser. This device gets its own key for every host that dashboard covers. It never types into panes.")
+            Text("On your computer, open Settings, then Pair a phone. You can also enter the dashboard address manually.")
                 .font(TendType.body)
                 .foregroundStyle(TendInk.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+            if DataScannerViewController.isSupported {
+                Button("Scan connection QR code", systemImage: "qrcode.viewfinder") {
+                    if DataScannerViewController.isAvailable {
+                        scanning = true
+                    } else {
+                        scanProblem = String(localized: "Camera access is unavailable. Enter the dashboard address manually.")
+                    }
+                }
+                .disabled(model.checkingPairing)
+            }
+            if let scanProblem {
+                Text(scanProblem).font(.callout).foregroundStyle(TendPalette.red)
+            }
             VStack(alignment: .leading, spacing: 6) {
                 Text("Dashboard address").font(.footnote.weight(.semibold))
                 TextField("https://tend.example.com", text: $address)
@@ -70,8 +104,8 @@ struct PairingView: View {
             VStack(alignment: .leading, spacing: 8) {
                 Text("What this device may do").font(.footnote.weight(.semibold))
                 ScopeChoice(scope: $scope, value: .operate,
-                            title: String(localized: "Decide, see hosts and start work"),
-                            detail: String(localized: "Answer what needs you; see every host and agent and their recent output; start new work, which runs agents on your hosts (Face ID first)."))
+                            title: String(localized: "Decide and see hosts"),
+                            detail: String(localized: "Answer what needs you and see hosts, agents, and recent output. Starting tasks requires dashboard permission and Face ID or the passcode."))
                 ScopeChoice(scope: $scope, value: .decide,
                             title: String(localized: "Decide only"),
                             detail: String(localized: "Read and answer what needs you. An answer can still tell an agent to go ahead."))
@@ -86,11 +120,15 @@ struct PairingView: View {
                     .accessibilityIdentifier("pairingProblem")
             }
             Button(action: start) {
-                Text("Pair").frame(maxWidth: .infinity)
+                if model.checkingPairing {
+                    ProgressView().accessibilityLabel("Checking dashboard connection")
+                } else {
+                    Text("Pair").frame(maxWidth: .infinity)
+                }
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
-            .disabled(address.trimmingCharacters(in: .whitespaces).isEmpty)
+            .disabled(model.checkingPairing || address.trimmingCharacters(in: .whitespaces).isEmpty)
             .accessibilityIdentifier("pairButton")
         }
     }
@@ -99,9 +137,17 @@ struct PairingView: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Approve this phone")
                 .font(.title3.bold())
-            Text("On a computer where you are signed in to \(origin.display), open **access ▸ Devices** and enter this code:")
+            Text("On a computer where you are signed in to \(origin.display), open **Settings ▸ Pair a phone** and enter this code.")
                 .font(TendType.body)
                 .fixedSize(horizontal: false, vertical: true)
+            Text(model.pairingRequestedScope == .operate ? String(localized: "Decide and see hosts") : String(localized: "Decide only"))
+                .font(TendType.body.weight(.semibold))
+            if let workStart = model.pairingWorkStart {
+                Text(workStart ? String(localized: "Starting tasks is enabled on this dashboard.") :
+                        String(localized: "Starting tasks is turned off on this dashboard."))
+                    .font(TendType.meta)
+                    .foregroundStyle(TendInk.secondary)
+            }
             Text(verbatim: userCode)
                 .font(.system(size: 40, weight: .bold, design: .monospaced))
                 .kerning(2)
@@ -125,6 +171,7 @@ struct PairingView: View {
     }
 
     private func start() {
+        guard !model.checkingPairing else { return }
         UserDefaults.standard.set(address, forKey: "lastServer")
         model.startPairing(address: address, name: name, scope: scope)
     }
@@ -158,5 +205,46 @@ private struct ScopeChoice: View {
         .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityIdentifier("scope-\(value.rawValue)")
+    }
+}
+
+/// Tap a highlighted QR code to fill the address. Pairing is a separate action.
+private struct ConnectionScanner: UIViewControllerRepresentable {
+    let onScan: (String?) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onScan: onScan) }
+
+    func makeUIViewController(context: Context) -> DataScannerViewController {
+        let scanner = DataScannerViewController(recognizedDataTypes: [.barcode(symbologies: [.qr])])
+        scanner.delegate = context.coordinator
+        do {
+            try scanner.startScanning()
+        } catch {
+            Task { @MainActor in onScan(nil) }
+        }
+        return scanner
+    }
+
+    func updateUIViewController(_ controller: DataScannerViewController, context: Context) {}
+
+    static func dismantleUIViewController(_ controller: DataScannerViewController, coordinator: Coordinator) {
+        controller.stopScanning()
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, DataScannerViewControllerDelegate {
+        let onScan: (String?) -> Void
+
+        init(onScan: @escaping (String?) -> Void) { self.onScan = onScan }
+
+        func dataScanner(_ dataScanner: DataScannerViewController, didTapOn item: RecognizedItem) {
+            guard case .barcode(let code) = item else { return }
+            dataScanner.stopScanning()
+            onScan(code.payloadStringValue)
+        }
+
+        func dataScanner(_ dataScanner: DataScannerViewController, becameUnavailableWithError error: DataScannerViewController.ScanningUnavailable) {
+            onScan(nil)
+        }
     }
 }

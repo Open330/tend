@@ -495,10 +495,10 @@ struct WorkCard: View {
     }
 }
 
-/// Planned Work in the backlog (`FleetBacklogCard`), without Start: a
-/// phone starts new work only, never a Work that already exists.
+/// A planned task links to the exact card on the operator dashboard.
 struct BacklogCard: View {
     let record: BacklogRecord
+    @Environment(AppModel.self) private var model
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
@@ -515,13 +515,20 @@ struct BacklogCard: View {
             if let line = record.line?.nonEmpty {
                 Text(verbatim: line).font(TendType.body).foregroundStyle(TendInk.secondary).lineLimit(TendLines.more(2, typeSize))
             }
+            if let origin = model.pairing?.origin, let url = record.operatorURL(at: origin) {
+                Link(destination: url) {
+                    Label("Open task on dashboard", systemImage: "arrow.up.right.square")
+                        .font(TendType.meta.weight(.medium))
+                }
+                .accessibilityIdentifier("openPlannedTask")
+            }
             let meta = [record.workspace, record.pipeline].compactMap { $0?.nonEmpty }
             if !meta.isEmpty {
                 Text(verbatim: meta.joined(separator: " · ")).font(TendType.meta).foregroundStyle(TendSurface.metaText).lineLimit(1)
             }
         }
         .tendCard()
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("backlogCard")
     }
 }

@@ -74,6 +74,7 @@ pub struct WorkOptions {
     pub presets: Vec<PipelineOption>,
     /// `[ticket].agent` — the CLI the resolver and `work init` default to.
     pub ticket_agent: String,
+    pub work_projects: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -202,6 +203,11 @@ pub fn options(config: &Config, config_path: &Path) -> WorkOptions {
             .collect(),
         presets: preset_options(),
         ticket_agent: config.ticket.agent.clone(),
+        work_projects: tend::config::DashboardTomlConfig::approved_work_projects(
+            &config.dashboard.work_projects,
+        )
+        .take(12)
+        .collect(),
     }
 }
 

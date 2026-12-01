@@ -4,6 +4,8 @@
 // and, if granted, sees hosts and starts work; see docs/DASHBOARD.md
 // "Paired devices"). Removing an operator, a
 // rule or a device ends what it allowed immediately.
+import { languageOf, stringsFor } from "./home-strings.mjs";
+
 const VIA = {
   group: "operator group",
   enrollment: "registered account",
@@ -66,20 +68,29 @@ export function devicePairing(request) {
   };
 }
 
-export function openAccessManager(request, { login = true, devices: pairing = false } = {}) {
+export function openAccessManager(request, { login = true, devices: pairing = false, workStart = false, showConnection = false } = {}) {
+  const words = stringsFor(languageOf(navigator.languages || [navigator.language]));
   const dialog = document.createElement("dialog");
   dialog.className = "share-dialog";
-  dialog.innerHTML = `<h2>Access</h2>
+  dialog.innerHTML = `<h2>${showConnection ? words.pairPhone : "Access"}</h2>
     <p class="access-current"></p>
     <p class="share-message" role="status"></p>
     <section class="access-devices-section" hidden>
     <h3>Devices</h3>
-    <p>A paired device (the Tend app on a phone) can read and answer what needs you, on every host this dashboard covers. If you allow it, it can also see every host and agent, read their recent output, and start new work. It never types into panes or changes settings. To pair one, open the app, enter this dashboard's address, and type the code it shows here. Only enter a code shown on a device you are holding yourself, right now; never a code someone sent you. Removing the operator who approved a device, or changing the access token, does not unpair it.</p>
-    <form class="access-pair-device"><label>Code shown on the device<input name="code" autocomplete="off" autocapitalize="characters" maxlength="16" placeholder="BCDF-GHJK" required></label><button type="submit">Look up</button></form>
+    <button type="button" class="access-show-qr">${words.pairQr}</button>
+    <div class="access-connect" hidden>
+      <p class="access-connect-message" role="status"></p>
+      <canvas class="access-qr" role="img" aria-label="${words.pairQr}" hidden></canvas>
+      <p class="access-address"></p>
+    </div>
+    <p>${words.pairSafety}</p>
+    <form class="access-pair-device"><label>${words.pairCode}<input name="code" autocomplete="off" autocapitalize="characters" maxlength="16" placeholder="BCDF-GHJK" required></label><button type="submit">${words.pairLookUp}</button></form>
     <form class="access-approve-device" hidden>
       <p class="access-approve-what"></p>
-      <label class="access-approve-operate" hidden><input type="checkbox" name="operate"> Also let this device see every host and agent, read their recent output, and start agents that run with permissions bypassed on every covered control-mode host. Only tick this for a code on a device you are holding right now.</label>
-      <div class="access-approve-buttons"><button type="submit">Approve</button> <button type="button" class="access-approve-cancel">Cancel</button></div>
+      <p>${words.pairCheckName}</p>
+      <label class="access-approve-operate" hidden><input type="checkbox" name="operate"> ${words.pairOperateGrant}</label>
+      <p class="access-approve-launch" hidden>${workStart ? `${words.pairStartGrant} ${words.pairStartWarning}` : words.pairStartOff}</p>
+      <div class="access-approve-buttons"><button type="submit">${words.pairApprove}</button> <button type="button" class="access-approve-cancel">${words.pairCancel}</button></div>
     </form>
     <div class="access-devices"></div>
     </section>
@@ -105,6 +116,40 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
   const approveWhat = approveForm.querySelector(".access-approve-what");
   const approveOperate = approveForm.querySelector(".access-approve-operate");
   const pairingFlow = devicePairing(request);
+  const showQr = dialog.querySelector(".access-show-qr");
+  showQr.addEventListener("click", async () => {
+    const connect = dialog.querySelector(".access-connect");
+    const status = dialog.querySelector(".access-connect-message");
+    const canvas = dialog.querySelector(".access-qr");
+    connect.hidden = false;
+    if (window.location.protocol !== "https:") {
+      status.textContent = words.pairQrUnavailable;
+      return;
+    }
+    showQr.disabled = true;
+    try {
+      const { address, width, modules } = await request("/api/devices/pairing-qr", {
+        method: "POST",
+        body: JSON.stringify({ origin: window.location.origin }),
+      });
+      const size = 4, quiet = 4;
+      canvas.width = canvas.height = (width + 2 * quiet) * size;
+      const context = canvas.getContext("2d");
+      context.fillStyle = "#fff";
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      context.fillStyle = "#000";
+      modules.forEach((dark, index) => {
+        if (dark) context.fillRect((index % width + quiet) * size, (Math.floor(index / width) + quiet) * size, size, size);
+      });
+      canvas.hidden = false;
+      showQr.hidden = true;
+      dialog.querySelector(".access-address").textContent = address;
+      status.textContent = words.pairQrHelp;
+    } catch (error) {
+      status.textContent = error.status === 400 ? words.pairQrUnavailable : words.pairQrFailed;
+      showQr.disabled = false;
+    }
+  });
   deviceSection.hidden = !pairing;
   dialog.querySelector(".access-login-section").hidden = !login;
   const when = (seconds) => new Date(seconds * 1000).toLocaleString();
@@ -212,7 +257,7 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
       const by = device.approved_by?.email || (device.approved_by?.credential === "token" ? "the access token" : "an operator");
       const operates = device.scope === "operate";
       const item = row(
-        `${device.name} (${device.platform}) · ${operates ? "decides, sees hosts, starts work" : "decides only"} · approved by ${by} · paired ${when(device.created_at)} · last used ${when(device.last_seen_at)}`,
+        `${device.name} (${device.platform}) · ${operates ? words.pairOperate : words.pairDecide} · approved by ${by} · paired ${when(device.created_at)} · last used ${when(device.last_seen_at)}`,
         device.id,
         async () => {
           await request(`/api/devices/${encodeURIComponent(device.id)}/remove`, { method: "POST" });
@@ -282,11 +327,9 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
     try {
       const asked = await pairingFlow.lookup(code);
       if (!asked) return;
-      const minutes = Math.max(0, Math.round((asked.age_secs || 0) / 60));
-      approveWhat.textContent = `"${asked.name}" (${asked.platform}) asked ${minutes ? `${minutes} min ago` : "just now"} to ${
-        asked.scope === "operate" ? "decide, see hosts and start work" : "decide only"
-      }. Check that this is the name on the device you are holding.`;
+      approveWhat.textContent = `${asked.name} (${asked.platform}) · ${asked.scope === "operate" ? words.pairOperate : words.pairDecide}`;
       approveOperate.hidden = asked.scope !== "operate";
+      approveForm.querySelector(".access-approve-launch").hidden = asked.scope !== "operate";
       approveForm.elements.operate.checked = false;
       approveForm.hidden = false;
       pairForm.hidden = true;
@@ -314,12 +357,10 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
     button.disabled = true;
     try {
       const scope = !approveOperate.hidden && approveForm.elements.operate.checked ? "operate" : "decide";
-      const data = await pairingFlow.approve(scope);
+      await pairingFlow.approve(scope);
       closeApproval();
       await refresh();
-      message.textContent = `Paired "${data.approved.name}" to ${
-        data.approved.scope === "operate" ? "decide, see hosts and start work" : "decide only"
-      }. It appears below once the app has picked up its key.`;
+      message.textContent = words.pairPaired;
     } catch (error) {
       message.textContent = error.message;
     } finally {
@@ -350,5 +391,6 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
   dialog.addEventListener("close", () => dialog.remove());
   document.body.append(dialog);
   dialog.showModal();
+  if (showConnection) showQr.click();
   refresh().catch((error) => { message.textContent = error.message; });
 }

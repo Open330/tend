@@ -1467,6 +1467,7 @@ function renderBacklog(records) {
   for (const record of records) {
     const card = el("article", "card backlog-card");
     const key = `backlog:${record.workspace}/${record.work}`;
+    card.dataset.id = `backlog:${record.workspace ?? ""}/${record.work}`;
     const top = el("div", "title-row");
     top.append(el("div", "e-title", record.title || record.work));
     if (record.priority != null) top.append(el("span", "pill", `P${record.priority}`));
@@ -3062,9 +3063,14 @@ function renderSettings() {
     admin.append(el("h2", null, S.settingsAccess));
     admin.append(el("p", "set-help", S.settingsAccessHelp));
     const row = el("div", "row");
-    row.append(
-      button(S.settingsManageAccess, () => openAccessManager(adminFetch, { login: Boolean(login.available), devices: Boolean(access?.capabilities?.device_pairing) }), "btn"),
-    );
+    const devices = Boolean(access?.capabilities?.device_pairing);
+    const workStart = Boolean(access?.capabilities?.work_start);
+    row.append(button(S.settingsManageAccess, () => {
+      openAccessManager(adminFetch, { login: Boolean(login.available), devices, workStart });
+    }, "btn"));
+    if (devices) row.append(button(S.pairPhone, () => {
+      openAccessManager(adminFetch, { login: false, devices, workStart, showConnection: true });
+    }, "btn"));
     if (access?.capabilities?.pane_sharing) row.append(button(S.settingsManageShares, () => openShareManager(null, adminFetch), "btn"));
     admin.append(row);
     page.append(admin);
@@ -3093,6 +3099,19 @@ function revealLinkedItem() {
   const id = linkedItemOf(window.location.hash);
   const host = linkedHostOf(window.location.hash);
   const link = itemHash(id || "", host);
+  if (id?.startsWith("backlog:")) {
+    const card = [...document.querySelectorAll(".backlog-card[data-id]")].find((node) => node.dataset.id === id);
+    if (!card) return;
+    card.classList.add("linked");
+    if (state.revealed !== link) {
+      state.revealed = link;
+      state.lane = "backlog";
+      $("board").dataset.lane = "backlog";
+      for (const tab of document.querySelectorAll("#segments button")) tab.setAttribute("aria-selected", String(tab.dataset.lane === "backlog"));
+      card.scrollIntoView?.({ block: "center" });
+    }
+    return;
+  }
   if (!id || state.revealed === link || !state.board) return;
   const unit = findUnit(id, host);
   if (!unit || unit.lane !== "needsYou") return;
