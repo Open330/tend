@@ -946,6 +946,13 @@ async fn collect_snapshot(
     // The Runs this host owns; an older daemon without the read leaves
     // them out rather than failing the snapshot.
     let pipeline_runs = client.pipeline_runs().await.unwrap_or_default();
+    // Accepted tasks it holds the record of, for tasks that ran without a
+    // Run; likewise left out by an older daemon.
+    let owned_tasks = client
+        .work_backlog(Some(tend::work::WorkStage::Done))
+        .await
+        .map(|records| tend::fleet::accepted_tasks(&records, OffsetDateTime::now_utc()))
+        .unwrap_or_default();
     let mut panes = Vec::new();
     for task in pane_tasks {
         panes.extend(task.await.context("pane scan task panicked")?);
@@ -962,6 +969,7 @@ async fn collect_snapshot(
         sessions,
         backends: backend_info(backends),
         pipeline_runs,
+        owned_tasks,
     })
 }
 

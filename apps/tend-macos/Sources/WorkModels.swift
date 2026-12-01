@@ -260,8 +260,9 @@ extension TendExecutionSnapshot {
                 )
             )
         }
-        // Another host's own Runs: that host holds the Work's record, so it
-        // is the owner even after every pane of the task is gone. The
+        // Another host's own Runs and accepted tasks: that host holds the
+        // Work's record, so it is the owner even after every pane of the
+        // task is gone. The
         // task's agents on any host (helpers included) join it. A Run of
         // the same name on two hosts names no owner; each is asked.
         var runHosts: [TendWorkIdentity: [TendFleetHostIdentity]] = [:]
@@ -270,9 +271,11 @@ extension TendExecutionSnapshot {
         }
         var remoteRuns: [TendWorkIdentity] = []
         for host in hosts where !host.local {
-            for run in host.remote?.pipelineRuns ?? [] where !(runHosts[run.identity] ?? []).contains(host.identity) {
-                if runHosts[run.identity] == nil { remoteRuns.append(run.identity) }
-                runHosts[run.identity, default: []].append(host.identity)
+            // Its Runs, and its accepted tasks that ran without one.
+            let owned = (host.remote?.pipelineRuns ?? []).map(\.identity) + (host.remote?.ownedTasks ?? [])
+            for identity in owned where !(runHosts[identity] ?? []).contains(host.identity) {
+                if runHosts[identity] == nil { remoteRuns.append(identity) }
+                runHosts[identity, default: []].append(host.identity)
             }
         }
         for index in groups.indices {

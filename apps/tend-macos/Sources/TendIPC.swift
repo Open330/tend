@@ -802,10 +802,15 @@ struct TendRemoteSnapshot: Decodable, Hashable, Sendable {
     /// The host's own durable Runs: each names a Work whose record that
     /// host's tendd holds. nil from an older relay.
     var pipelineRuns: [TendPipelineRun]? = nil
+    /// Tasks whose record that host holds and whose result was accepted
+    /// lately: the owner of a task started without a Run. nil from an
+    /// older relay.
+    var ownedTasks: [TendWorkIdentity]? = nil
 
     enum CodingKeys: String, CodingKey {
         case agents, panes
         case pipelineRuns = "pipeline_runs"
+        case ownedTasks = "owned_tasks"
     }
 }
 

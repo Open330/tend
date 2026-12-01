@@ -1042,12 +1042,23 @@ fn relay_supports_work_command(capabilities: &[String]) -> bool {
 /// Ignore observation timestamps/revision churn when deciding whether a
 /// periodic authoritative scan needs to invalidate native clients.
 fn remote_payload_changed(left: &RemoteSnapshot, right: &RemoteSnapshot) -> bool {
-    let left = serde_json::to_vec(&(&left.agents, &left.panes, &left.sessions, &left.backends));
+    // Who owns which Work (Runs, accepted tasks) is part of the payload: a
+    // scan that changes only that still has to reach clients.
+    let left = serde_json::to_vec(&(
+        &left.agents,
+        &left.panes,
+        &left.sessions,
+        &left.backends,
+        &left.pipeline_runs,
+        &left.owned_tasks,
+    ));
     let right = serde_json::to_vec(&(
         &right.agents,
         &right.panes,
         &right.sessions,
         &right.backends,
+        &right.pipeline_runs,
+        &right.owned_tasks,
     ));
     match (left, right) {
         (Ok(left), Ok(right)) => left != right,
@@ -1112,6 +1123,7 @@ async fn collect_local_snapshot(
         sessions,
         backends: local_backend_info(backends),
         pipeline_runs: Vec::new(),
+        owned_tasks: Vec::new(),
     }
 }
 
@@ -1691,6 +1703,7 @@ impl HostTask {
                     sessions: Vec::new(),
                     backends: hello.backends.clone(),
                     pipeline_runs: Vec::new(),
+                    owned_tasks: Vec::new(),
                 });
             })
             .await;
@@ -2536,6 +2549,42 @@ fn unbounded_claim_refusal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scan_that_changes_only_who_owns_a_work_still_invalidates() {
+        let base: RemoteSnapshot = serde_json::from_value(serde_json::json!({
+            "revision": 1, "observed_at": "2026-12-01T00:00:00Z",
+            "agents": [], "panes": [], "sessions": [], "backends": [],
+        }))
+        .unwrap();
+        let mut later = base.clone();
+        later.revision = 2;
+        later.observed_at = base.observed_at + time::Duration::minutes(1);
+        assert!(
+            !remote_payload_changed(&base, &later),
+            "churn alone is quiet"
+        );
+        let mut with_run = later.clone();
+        with_run.pipeline_runs = vec![tend::pipeline_run::PipelineRun {
+            identity: tend::work::WorkIdentity::new("app", "TASK-1"),
+            pipeline: "impl".into(),
+            desired: Vec::new(),
+            cwd: "/w".into(),
+            generation: 1,
+            window_id: None,
+            aliases: std::collections::BTreeMap::new(),
+            updated_at: base.observed_at,
+            queue_lease: None,
+        }];
+        assert!(remote_payload_changed(&later, &with_run), "a Run added");
+        assert!(remote_payload_changed(&with_run, &later), "a Run removed");
+        let mut with_task = later.clone();
+        with_task.owned_tasks = vec![tend::work::WorkIdentity::new("app", "TASK-2")];
+        assert!(
+            remote_payload_changed(&later, &with_task),
+            "an accepted task"
+        );
+    }
     use tend::event::{AgentEvent, AgentId, AgentKind, AgentState};
     use tend::state::Store;
 
@@ -2852,6 +2901,7 @@ mod tests {
             sessions: Vec::new(),
             backends: Vec::new(),
             pipeline_runs: Vec::new(),
+            owned_tasks: Vec::new(),
         };
         let host = local_host(&cfg, NodeId::generate(), 9, remote, None);
         assert!(host.local);
@@ -2887,6 +2937,7 @@ mod tests {
                     sessions: Vec::new(),
                     backends: Vec::new(),
                     pipeline_runs: Vec::new(),
+                    owned_tasks: Vec::new(),
                 },
                 None,
             ))
@@ -3135,6 +3186,7 @@ mod tests {
             sessions: Vec::new(),
             backends: Vec::new(),
             pipeline_runs: Vec::new(),
+            owned_tasks: Vec::new(),
         };
         let stale_scan = tend::fleet::RemoteSnapshot {
             revision: 1,
@@ -3144,6 +3196,7 @@ mod tests {
             sessions: Vec::new(),
             backends: Vec::new(),
             pipeline_runs: Vec::new(),
+            owned_tasks: Vec::new(),
         };
 
         let merged = merge_remote_snapshot(Some(current), stale_scan);

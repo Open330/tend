@@ -1121,9 +1121,10 @@ private func claimed(from session: String, label: String = "claude@%1") -> Strin
 }
 
 private func fleetHost(_ alias: String, local: Bool = false, agents: [[String: Any]] = [], panes: [[String: Any]] = [],
-                       runs: [[String: Any]] = []) throws -> TendFleetHost {
+                       runs: [[String: Any]] = [], tasks: [[String: Any]] = []) throws -> TendFleetHost {
     var remote: [String: Any] = ["agents": agents, "panes": panes]
     if !runs.isEmpty { remote["pipeline_runs"] = runs }
+    if !tasks.isEmpty { remote["owned_tasks"] = tasks }
     let object: [String: Any] = ["alias": alias, "local": local, "mode": "control", "state": "online", "remote": remote]
     return try JSONDecoder().decode(TendFleetHost.self, from: JSONSerialization.data(withJSONObject: object))
 }
@@ -1172,4 +1173,34 @@ private func fleetHomeRun() -> [String: Any] { [
     let work = FleetBoard.work(for: group, now: .now)
     // Both are asked; a write needs one holder and a denial from the other.
     #expect(work.ownerCandidates.map(\.alias) == ["jiun-mini", "mac"])
+}
+
+@Test func anAcceptedTaskWithoutARunKeepsItsOwnerAfterItsLastPaneCloses() throws {
+    // `tend new` on jiun-mini: no Run. While its pane is open the pane's
+    // stamp is all Home has; once accepted, the host's own record says so.
+    let taskPane: [String: Any] = [
+        "pane_id": "%3", "session_id": "$1", "session": "s", "window_id": "@1", "window_name": "w",
+        "window_index": "0", "pane_index": "0", "current_command": "claude", "title": "",
+        "current_path": "/w", "workspace_id": "app", "work_id": "TASK-1A2B",
+    ]
+    let identity = TendWorkIdentity(workspaceID: "app", workID: "TASK-1A2B")
+    let started = TendExecutionSnapshot(hosts: [
+        try fleetHost("mac", local: true),
+        try fleetHost("jiun-mini", agents: [["kind": "claude_code", "agent_session_id": "a", "pane": "%3", "state": "working"]],
+                      panes: [taskPane]),
+    ])
+    let open = try #require(started.workGroups(pipelineRuns: []).first { $0.identity == identity })
+    #expect(open.ownerHost == nil)
+    #expect(FleetBoard.work(for: open, now: .now).ownerCandidates.map(\.alias) == ["jiun-mini"])
+    // Accepted, then its pane closed: only the host's record remains.
+    let closed = TendExecutionSnapshot(hosts: [
+        try fleetHost("mac", local: true),
+        try fleetHost("jiun-mini", tasks: [["workspace_id": "app", "work_id": "TASK-1A2B"]]),
+    ])
+    let group = try #require(closed.workGroups(pipelineRuns: []).first { $0.identity == identity })
+    #expect(group.participants.isEmpty)
+    #expect(group.ownerHost?.alias == "jiun-mini")
+    let work = try #require(FleetBoard.works(groups: [group], agents: []).first)
+    #expect(work.ownerHost?.alias == "jiun-mini")
+    #expect(work.lane == .finished)
 }

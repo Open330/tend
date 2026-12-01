@@ -461,6 +461,38 @@ pub struct RemoteSnapshot {
     /// older relay.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pipeline_runs: Vec<crate::pipeline_run::PipelineRun>,
+    /// Tasks whose Work record this host holds and whose result was
+    /// accepted lately ([`accepted_tasks`]): the owner of a task started
+    /// without a Run (`tend new`, Start a task) after its panes are gone.
+    /// Empty from an older relay.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owned_tasks: Vec<crate::work::WorkIdentity>,
+}
+
+/// How long an accepted task stays in [`RemoteSnapshot::owned_tasks`]:
+/// Home's "Earlier" cut for finished units.
+pub const OWNED_TASK_WINDOW: time::Duration = time::Duration::days(7);
+
+/// The tasks among `records` a client may still finish here: started as a
+/// task (a recorded checkout), accepted (stage Done), and changed within
+/// [`OWNED_TASK_WINDOW`] of `now`.
+#[must_use]
+pub fn accepted_tasks(
+    records: &[crate::work::WorkRecord],
+    now: OffsetDateTime,
+) -> Vec<crate::work::WorkIdentity> {
+    records
+        .iter()
+        .filter(|record| {
+            record.metadata.stage == crate::work::WorkStage::Done
+                && record
+                    .plan
+                    .as_ref()
+                    .is_some_and(|plan| plan.checkout.is_some())
+                && now - record.metadata.updated_at <= OWNED_TASK_WINDOW
+        })
+        .map(|record| record.identity.clone())
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2200,6 +2232,37 @@ fn valid_dns_subdomain(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_tasks_are_accepted_tasks_from_the_last_week() {
+        let now = OffsetDateTime::parse(
+            "2026-12-02T00:00:00Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap();
+        let record =
+            |work: &str, stage: &str, updated: &str, task: bool| -> crate::work::WorkRecord {
+                let mut value = serde_json::json!({
+                    "identity": {"workspace_id": "app", "work_id": work},
+                    "metadata": {"stage": stage, "updated_at": updated},
+                    "created_at": "2026-11-01T00:00:00Z",
+                });
+                if task {
+                    value["plan"] = serde_json::json!({"checkout": {
+                        "mode": "worktree", "selected": "/w", "path": "/w/.tend/t",
+                    }});
+                }
+                serde_json::from_value(value).unwrap()
+            };
+        let records = [
+            record("accepted", "done", "2026-12-01T00:00:00Z", true),
+            record("old", "done", "2026-11-20T00:00:00Z", true),
+            record("running", "in_progress", "2026-12-01T00:00:00Z", true),
+            record("not-a-task", "done", "2026-12-01T00:00:00Z", false),
+        ];
+        let tasks = accepted_tasks(&records, now);
+        assert_eq!(tasks, [crate::work::WorkIdentity::new("app", "accepted")]);
+    }
 
     #[test]
     fn this_machine_has_a_name_without_hostname_variables() {
