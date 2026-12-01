@@ -3977,6 +3977,7 @@ async fn seen_is_the_persons_alone_and_clears_only_an_fyi() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // one scenario, end to end
 async fn accepting_a_turn_result_the_agent_moved_past_leaves_the_task_open() {
     use crate::review::{ActorKind, DispositionKind, NewReview, ReviewActor, ReviewTarget};
     use crate::work::{WorkEdit, WorkIdentity, WorkStage};
