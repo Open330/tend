@@ -220,7 +220,7 @@ enum Cmd {
         action: MsgCmd,
     },
     /// Ask a headless provider and print the durable reply. The built-ins
-    /// are claude, codex, anthropic, and openai — plus apple on a
+    /// are claude, codex, agy, anthropic, and openai — plus apple on a
     /// Mac; add your own with `tend ask provider add`, and `tend ask
     /// providers` lists every one the daemon can drive.
     #[command(args_conflicts_with_subcommands = true)]
@@ -864,6 +864,8 @@ enum MsgCmd {
 enum AskEngineArg {
     Claude,
     Codex,
+    /// Antigravity CLI. Uses the existing agy sign-in and sandboxed plan mode.
+    Agy,
     Anthropic,
     #[value(name = "openai")]
     OpenAi,
@@ -876,6 +878,7 @@ impl AskEngineArg {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Agy => "agy",
             Self::Anthropic => "anthropic",
             Self::OpenAi => "openai",
             Self::Apple => "apple",

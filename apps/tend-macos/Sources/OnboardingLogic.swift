@@ -368,8 +368,7 @@ enum OnboardingChecklist {
         command: "brew install tmux"
     )
 
-    /// Each provider's own documented install command. Antigravity ships as
-    /// an app with its CLI inside, so it has no line here.
+    /// Each provider's documented standalone CLI install command.
     static let agentInstalls: [OnboardingInstallCommand] = [
         OnboardingInstallCommand(
             program: "claude",
@@ -377,6 +376,11 @@ enum OnboardingChecklist {
             command: "curl -fsSL https://claude.ai/install.sh | bash"
         ),
         OnboardingInstallCommand(program: "codex", displayName: "Codex", command: "npm install -g @openai/codex"),
+        OnboardingInstallCommand(
+            program: TendAgentProgram.agy.rawValue,
+            displayName: TendAgentProgram.agy.pickerTitle,
+            command: AskProviderEngine.agyInstallCommand
+        ),
         OnboardingInstallCommand(
             program: "opencode",
             displayName: "OpenCode",

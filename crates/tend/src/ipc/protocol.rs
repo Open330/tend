@@ -1414,6 +1414,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     "ask_send_new_v1",
     "ask_subscribe",
     "ask_providers_v1",
+    "ask_agy_v1",
     crate::agent_directory::CAPABILITY,
     "ask_provider_default_v1",
     "work_compose_v1",

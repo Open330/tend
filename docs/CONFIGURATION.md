@@ -417,15 +417,20 @@ for the schema, limits, privacy boundary, and free versus paid tests.
 
 An **engine** is the code that drives a provider: the argv a CLI takes, the
 JSON an API answers with, the environment variable its key lives in. There
-are five and they are fixed — `claude` and `codex` drive the agent CLIs in
-print mode (`claude -p`, `codex exec --json`) and resume their own sessions
-between questions;
+are six built-in engines. `claude`, `codex`, and `agy` run their CLIs
+non-interactively and resume their own sessions between questions.
 `anthropic` and `openai` call the Messages and Chat Completions APIs
 directly over HTTPS; `apple` runs the Mac's own Foundation Models. API
 engines have no session to resume, so tendd replays the conversation's
 earlier turns from its own history — the most recent 40 turns or 60k
 characters — ahead of each question; `cwd`, `additional_dirs`, and
 `permission_mode` do not apply to them.
+
+`agy` uses the Antigravity CLI account already signed in on the daemon's
+host. Install and sign in to the CLI there before selecting Antigravity CLI
+(agy) in Ask. Tend always invokes its headless turns in plan mode with the
+terminal sandbox requested, regardless of the shared `permission_mode`.
+See [Antigravity headless mode](https://antigravity.google/docs/cli/headless).
 
 `apple` (macOS 26 or later, with Apple Intelligence turned on) takes no key
 and sends nothing to a vendor account. `model` picks between the two system
@@ -465,7 +470,7 @@ plain "runs only on macOS".
 
 A **provider** is an `[ask.providers.<id>]` table you compose. The id is
 yours to pick (a TOML bare key: letters, digits, `-`, `_`), and `engine`
-says which of the five drives it. Several providers may share one engine —
+says which engine drives it. Several providers may share one engine —
 a work and a personal OpenAI account, two Anthropic keys, a second `claude`
 binary — and each keeps its own conversation, so switching between them
 resumes rather than restarts. `[ask] agent` and `tend ask --agent` name a
@@ -500,6 +505,7 @@ The same daemon-owned history is available without opening the TUI:
 
 ```bash
 tend ask --agent codex "summarize the current implementation"
+tend ask --agent agy "outline the tests this project needs"
 tend ask --agent claude --detach --json "review the deployment plan"
 tend ask --agent anthropic "which files does the reaper touch?"
 security find-generic-password -w -s my-codex-key \

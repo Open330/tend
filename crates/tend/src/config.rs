@@ -607,7 +607,7 @@ impl Default for AskConfig {
 ///
 /// The table id is the instance's name on the wire, in `[ask] agent`, and
 /// in `tend ask --agent`. `engine` names the closed set of code that
-/// drives it (`claude`, `codex`, `anthropic`, `openai`, `apple`), so the
+/// drives it (`claude`, `codex`, `agy`, `anthropic`, `openai`, `apple`), so the
 /// operator can keep several instances of one engine side by side — a
 /// work and a personal `OpenAI` account, two Anthropic keys, a second
 /// `claude` binary — each with its own key.
@@ -2090,13 +2090,11 @@ fn validate_ask(cfg: &AskConfig) -> std::result::Result<(), ConfigError> {
                         crate::ask::supported_agents().join(", ")
                     ))
                 })?;
-                if let Some(builtin) = builtin {
-                    if builtin != parsed {
-                        return Err(invalid(format!(
-                            "`{id}` is a built-in provider and always uses the `{id}` engine; \
-                             name a different id to run engine = {engine:?}"
-                        )));
-                    }
+                if crate::ask::configured_engine_conflicts(builtin, parsed) {
+                    return Err(invalid(format!(
+                        "`{id}` is a built-in provider and always uses the `{id}` engine; \
+                         name a different id to run engine = {engine:?}"
+                    )));
                 }
             }
             None if builtin.is_some() => {}

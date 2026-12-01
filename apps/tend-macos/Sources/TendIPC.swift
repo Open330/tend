@@ -1282,6 +1282,7 @@ actor TendIPCClient {
     static let askCredentialCapability = "ask_one_turn_credential_v1"
     static let askConversationCapability = "ask_conversations_v1"
     static let askProvidersCapability = "ask_providers_v1"
+    static let askAGYCapability = "ask_agy_v1"
     static let fleetSubscribeCapability = "fleet_subscribe"
     static let fleetHostRevisionsCapability = "fleet_host_revisions_v1"
     static let sessionWaitCapability = "session_wait_v1"

@@ -83,7 +83,7 @@ final class PipelineComposerSession: ObservableObject {
     typealias BackendProbe = @Sendable () async -> Backend
     /// nil when the daemon has no provider list; the built-in pair stays.
     typealias ProviderLoader = @Sendable () async -> [Provider]?
-    typealias CredentialLookup = @Sendable (String) -> TendWorkComposeCredential?
+    typealias CredentialLookup = @MainActor @Sendable (String) -> TendWorkComposeCredential?
 
     let host: String?
 
@@ -381,9 +381,8 @@ extension AppModel {
     }
 
     /// The Keychain key for a provider, the way `sendAsk` attaches it.
-    nonisolated static func composeCredential(for agent: String) -> TendWorkComposeCredential? {
-        guard let provider = TendAskProvider(rawValue: agent),
-              let key = TendProviderCredentialStore.key(for: provider) else { return nil }
+    static func composeCredential(for agent: String) -> TendWorkComposeCredential? {
+        guard let key = AskProviderStore.shared.keyForTurn(providerID: agent) else { return nil }
         return TendWorkComposeCredential(agent: agent, apiKey: key)
     }
 

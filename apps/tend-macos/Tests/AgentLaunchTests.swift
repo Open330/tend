@@ -31,6 +31,7 @@ private func guide(program: String? = nil, placement: String? = nil, direction: 
     #expect(TendAgentProgram(configValue: "claude-code") == .claude)
     #expect(TendAgentProgram(configValue: " CX ") == .codex)
     #expect(TendAgentProgram(configValue: "antigravity") == .agy)
+    #expect(TendAgentProgram.agy.pickerTitle == "Antigravity CLI (agy)")
     #expect(TendAgentProgram(configValue: "bash") == nil)
     #expect(TendAgentProgram(configValue: nil) == nil)
 }

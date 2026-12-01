@@ -1185,6 +1185,7 @@ async fn hello_returns_capabilities_and_negotiated_protocol() {
     assert!(caps.contains(&"ask_conversations_v1"));
     assert!(caps.contains(&"ask_send_new_v1"));
     assert!(caps.contains(&"ask_providers_v1"));
+    assert!(caps.contains(&"ask_agy_v1"));
     assert!(caps.contains(&"ask_provider_default_v1"));
     assert!(caps.contains(&"work_compose_v1"));
     assert!(caps.contains(&"ask_one_shot_v1"));

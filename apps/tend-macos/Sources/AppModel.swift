@@ -1800,8 +1800,7 @@ final class AppModel: ObservableObject {
                 askConversations = snapshot.conversations
                 activeAskConversationID = snapshot.active?.id
             }
-            let provider = TendAskProvider(rawValue: agent)
-            let apiKey = provider.flatMap { TendProviderCredentialStore.key(for: $0) }
+            let apiKey = AskProviderStore.shared.keyForTurn(providerID: agent)
             let entry = try await client.sendAsk(prompt, agent: agent, apiKey: apiKey)
             askEntries.removeAll { $0.id == entry.id }
             askEntries.insert(entry, at: 0)
