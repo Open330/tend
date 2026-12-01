@@ -1399,7 +1399,7 @@ final class AppModel {
             guard session == mine else { return false }
             failures[decision.id] = nil
             submissions[decision.id] = nil
-            outcome = key == nil ? done : "\(done) \(String(localized: "Recorded."))"
+            outcome = key == nil || decision.isRemoteStart ? done : "\(done) \(String(localized: "Recorded."))"
             await refresh()
             await refreshHistory()
             return true
@@ -1457,7 +1457,7 @@ final class AppModel {
             KeptDecision(card: decision.id, kind: .request, item: entry.requestID, host: host, submission: key, generation: generation, sent: sent, title: decision.title, answer: text, declined: declined, startRecovery: decision.isRemoteStart ? true : nil, at: Date())
         }
         let done = if decision.isRemoteStart {
-            String(localized: "Recovery requested on \(decision.host).")
+            String(localized: "Recovery request recorded on \(decision.host).")
         } else {
             declined ? String(localized: "Declined.") : String(localized: "Answered.")
         }

@@ -5047,6 +5047,16 @@
         }
       }
     },
+    "Open Recovery in Browser" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "브라우저에서 복구 열기"
+          }
+        }
+      }
+    },
     "Open Review in Browser" : {
       "localizations" : {
         "ko" : {
