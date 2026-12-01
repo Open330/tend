@@ -336,10 +336,13 @@ pub(crate) fn render_triage(
         rows += 1;
     }
     if !triage.unknown.is_empty() {
-        table.add_row(header(format!(
-            "Unknown ({}) — tend doctor --observe",
-            triage.unknown.len()
-        )));
+        // The hint rides in the wide column: the name column would clip it.
+        let mut row = header(format!("Unknown ({})", triage.unknown.len()));
+        row[3] = theme.cell(
+            truncate_cell("Working unverified — tend doctor --observe", prompt_width),
+            TableTone::Dim,
+        );
+        table.add_row(row);
         for agent in &triage.unknown {
             let mut row = agent_row(agent);
             row[1] = theme.cell("unknown", TableTone::Dim);
@@ -561,10 +564,8 @@ mod tests {
             false,
         );
         assert!(output.contains("Working (1)"), "{output}");
-        assert!(
-            output.contains("Unknown (1) — tend doctor --observe"),
-            "{output}"
-        );
+        assert!(output.contains("Unknown (1)"), "{output}");
+        assert!(output.contains("tend doctor --observe"), "{output}");
     }
 
     #[test]
