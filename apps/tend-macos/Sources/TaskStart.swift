@@ -238,7 +238,10 @@ enum TendTaskStart {
 extension AppModel {
     /// `tend new --dry-run --json`: what a start in `folder` would do.
     func previewTask(_ request: TendTaskStart.Request) async -> TendTaskStart.Preview? {
-        let data = try? await Self.runTaskCLI(request.arguments(dryRun: true), socketPath: client.socketPath)
+        guard let config = try? await client.readDaemonConfig() else { return nil }
+        let data = try? await Self.runTaskCLI(
+            request.arguments(dryRun: true), socketPath: client.socketPath, configPath: config.path
+        )
         return data.flatMap { try? JSONDecoder().decode(TendTaskStart.Preview.self, from: $0) }
     }
 
@@ -269,7 +272,10 @@ extension AppModel {
             agentLauncher.status = nil
         }
         do {
-            let data = try await Self.runTaskCLI(request.arguments(dryRun: false), socketPath: client.socketPath)
+            let config = try await client.readDaemonConfig()
+            let data = try await Self.runTaskCLI(
+                request.arguments(dryRun: false), socketPath: client.socketPath, configPath: config.path
+            )
             let result = try JSONDecoder().decode(TendTaskStart.Result.self, from: data)
             TendRecentAgentDirectories.record(request.folder, in: agentLauncher.defaults)
             if let opened = result.agentResult {
@@ -287,9 +293,10 @@ extension AppModel {
         }
     }
 
-    /// The bundled `tend` with the socket pinned. A failure carries the
+    /// The bundled `tend` reads the connected daemon’s config file. A failure carries the
     /// message from `{"error": …}` on stdout, else the last stderr line.
-    nonisolated static func runTaskCLI(_ arguments: [String], socketPath: String) async throws -> Data {
+    nonisolated static func runTaskCLI(_ taskArguments: [String], socketPath: String, configPath: String) async throws -> Data {
+        let arguments = ["--config", configPath] + taskArguments
         let executable = bundledTendCLI()
         var environment = TendProviderCredentialStore.augmentPath(ProcessInfo.processInfo.environment)
         environment["TEND_SOCKET"] = socketPath

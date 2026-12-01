@@ -2341,7 +2341,11 @@ final class AppModel: ObservableObject {
         hostRegistrationError = nil
         defer { isRegisteringHost = false }
         do {
-            var arguments = ["host", "add", alias, ssh, "--mode", request.mode, "--connect", request.connect]
+            let config = try await client.readDaemonConfig()
+            var arguments = [
+                "--config", config.path, "host", "add", alias, ssh,
+                "--mode", request.mode, "--connect", request.connect,
+            ]
             let tendPath = request.tendPath.trimmingCharacters(in: .whitespacesAndNewlines)
             arguments += ["--tend-path", tendPath.isEmpty ? "tend" : tendPath]
             if let socket = request.remoteSocket?.trimmingCharacters(in: .whitespacesAndNewlines),

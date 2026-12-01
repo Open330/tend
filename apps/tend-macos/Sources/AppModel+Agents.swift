@@ -249,8 +249,15 @@ extension AppModel {
             if await client.supports(capability) {
                 result = try await client.makeAgentStartClient().start(request)
             } else if request.hostAlias == nil {
+                let arguments: [String]
+                if request.providerPermissions {
+                    let config = try await client.readDaemonConfig()
+                    arguments = ["--config", config.path] + request.cliArguments()
+                } else {
+                    arguments = request.cliArguments()
+                }
                 result = try await Self.startAgentWithBundledCLI(
-                    arguments: request.cliArguments(),
+                    arguments: arguments,
                     socketPath: client.socketPath,
                     environment: request.environment
                 )

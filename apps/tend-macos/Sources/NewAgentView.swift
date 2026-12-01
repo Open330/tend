@@ -70,9 +70,14 @@ struct NewAgentView: View {
         sessions.first { $0.id == windowSessionID } ?? sessions.first
     }
 
+    private var explicitOptions: [String]? {
+        guard overridesOptions else { return nil }
+        let options = TendAgentLaunchOptionsText.split(optionsText)
+        return options.isEmpty ? nil : options
+    }
+
     private var effectiveOptions: [String] {
-        if overridesOptions { return TendAgentLaunchOptionsText.split(optionsText) }
-        return launcher.launchSettings?.effectiveOptions(program: program.rawValue, override: nil) ?? []
+        explicitOptions ?? launcher.launchSettings?.effectiveOptions(program: program.rawValue, override: nil) ?? []
     }
 
     var body: some View {
@@ -422,7 +427,7 @@ struct NewAgentView: View {
 
     private func submit() {
         guard canStart else { return }
-        let options = overridesOptions ? TendAgentLaunchOptionsText.split(optionsText) : nil
+        let options = explicitOptions
         if makeDefault {
             TendAgentLaunchDefaults(program: program, placement: placement, options: options)
                 .save(to: launcher.defaults)
