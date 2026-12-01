@@ -84,7 +84,7 @@ struct TendSidebarInputs: Equatable {
         case files
         case work([TendWorkGroup])
         case watch(hosts: [TendWatchHost], pipelineRuns: [TendPipelineRun])
-        case inbox(messages: Int, attention: [TendHostedAgent])
+        case inbox(messages: Int, unread: Int)
         case ask(conversations: [TendAskConversation], entries: [TendAskEntry], agent: String, active: String?)
         case shells(sessions: [TendSession], remoteHosts: [String])
     }
@@ -98,6 +98,7 @@ struct TendSidebarInputs: Equatable {
     var homePartial = false
     var workAttention = 0
     var askRunning = 0
+    var askNeedsSetup = false
     var attention = TendAttentionSummary()
     var selection: TendSidebarSelection?
     var watchSelection: TendWatchPaneIdentity?
@@ -130,10 +131,11 @@ struct TendSidebarInputs: Equatable {
             rows = .watch(hosts: model.executionSnapshot.watchHosts, pipelineRuns: model.pipelineRuns)
         case .inbox:
             rows = .inbox(
-                messages: model.operatorMessages.count,
-                attention: model.hostedAgents.filter { $0.agent.status.needsAttention }
+                messages: model.operatorMessages.lazy.filter { !$0.isHumanRequest }.count,
+                unread: model.operatorMessages.lazy.filter(\.hasUnreadReply).count
             )
         case .ask:
+            askNeedsSetup = model.askEnabled == false
             rows = .ask(
                 conversations: model.askConversations, entries: model.askEntries,
                 agent: model.askAgent, active: model.activeAskConversationID

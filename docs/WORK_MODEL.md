@@ -129,7 +129,13 @@ Declared checks gate it like any agent result. It is not filed when the
 Work is done, when the agent filed its own result during that turn, or for
 a pipeline alias (those report with `tend work done`); a newer turn
 withdraws the older turn result that is still open, and so does a result
-the agent files itself. A Codex task is not
+the agent files itself (only the turn results filed before it). When the
+agent starts another turn, its open turn result is withdrawn: the card a
+person can accept is always the agent's resting state, and Accept refuses
+a turn result whose agent has a newer prompt or is working again (CLI,
+app and dashboard alike), so a late withdrawal never lets it close a
+running task. A turn that ends
+by asking the person something is not a result. A Codex task is not
 covered yet: Tend cannot name a Codex session, so its launch proves none.
 
 The filed record keeps tend's results apart from the agent's account

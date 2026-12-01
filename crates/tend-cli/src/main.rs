@@ -142,7 +142,7 @@ enum AgentViewCmd {
 
 #[derive(Debug, Subcommand)]
 enum Cmd {
-    /// Open Tend: find running agents, start one, or try the short demo.
+    /// Open Tend: watch running agents, start a task, or try the short demo.
     Start,
     /// Start a task with one local agent in the selected checkout.
     #[command(
@@ -215,12 +215,13 @@ enum Cmd {
     /// Send a peer request through dedicated workers, creating one when needed.
     Peer(peer_cli::Args),
     /// Durable request/reply messaging with agents in the current tmux window.
+    #[command(visible_alias = "messages")]
     Msg {
         #[command(subcommand)]
         action: MsgCmd,
     },
     /// Ask a headless provider and print the durable reply. The built-ins
-    /// are claude, codex, anthropic, and openai — plus apple on a
+    /// are claude, codex, agy, anthropic, and openai — plus apple on a
     /// Mac; add your own with `tend ask provider add`, and `tend ask
     /// providers` lists every one the daemon can drive.
     #[command(args_conflicts_with_subcommands = true)]
@@ -265,6 +266,8 @@ enum Cmd {
     /// Results someone asked to have reviewed, kept visible until accepted,
     /// returned or withdrawn.
     Review(Box<review_cmd::Args>),
+    /// Your turn: questions, approvals, and results waiting on you.
+    YourTurn(review_cmd::QueueArgs),
     /// Git worktrees tend created on this host, whether each could be
     /// cleaned up, and the cleanup: set aside, restore, delete. Lists only
     /// worktrees tend holds a receipt for; changes need --yes.
@@ -357,18 +360,15 @@ enum Cmd {
         /// Kubernetes-style host label selector used with `--fleet`.
         #[arg(short = 'l', long = "selector", requires = "fleet")]
         selector: Option<String>,
-        /// Show agents that have no tmux pane attached. Default behavior
-        /// (governed by `[watch] hide_paneless = true`) hides them
-        /// because Enter on the picker can't attach to them anyway —
-        /// the footer surfaces a count instead. This flag flips the
-        /// filter off for one invocation, e.g. when debugging a
-        /// detached SDK session.
+        /// Start with agents without a pane shown. Shift+P toggles them at runtime.
         #[arg(long)]
         include_paneless: bool,
-        /// List agents idle for over a day too. By default they fold into
-        /// the footer's `Earlier (N)`; `E` toggles it at runtime.
+        /// Show agents idle for over a day in local watch (the default).
         #[arg(short, long)]
         all: bool,
+        /// Fold agents idle for over a day in local watch. Shift+E toggles the fold.
+        #[arg(long, conflicts_with = "all")]
+        fold_earlier: bool,
         /// Default expansion depth: session, window (default), or pane.
         #[arg(long, value_enum)]
         view: Option<WatchViewArg>,
@@ -867,6 +867,8 @@ enum MsgCmd {
 enum AskEngineArg {
     Claude,
     Codex,
+    /// Antigravity CLI. Uses the existing agy sign-in and sandboxed plan mode.
+    Agy,
     Anthropic,
     #[value(name = "openai")]
     OpenAi,
@@ -879,6 +881,7 @@ impl AskEngineArg {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Agy => "agy",
             Self::Anthropic => "anthropic",
             Self::OpenAi => "openai",
             Self::Apple => "apple",
@@ -1315,10 +1318,21 @@ fn parse_args() -> Args {
     stats::check_flag_placement(&mut command, &matches).unwrap_or_else(|error| error.exit());
     Args::from_arg_matches(&matches).unwrap_or_else(|error| error.exit())
 }
-#[allow(clippy::large_futures)] // delegates the existing command future without changing its allocation
-#[tokio::main]
-async fn main() -> Result<()> {
-    command_dispatch::main().await
+fn main() -> Result<()> {
+    let args = parse_args();
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    if matches!(args.cmd, Some(Cmd::Mcp)) {
+        // One `tend mcp` lives beside every agent for the agent's whole
+        // life, mostly waiting on stdin: two workers serve it, not one per
+        // core (each idle worker still costs a stack and, on glibc, a
+        // malloc arena).
+        runtime.worker_threads(2);
+    }
+    let runtime = runtime
+        .enable_all()
+        .build()
+        .context("starting the async runtime")?;
+    runtime.block_on(Box::pin(command_dispatch::main(args)))
 }
 
 #[cfg(test)]

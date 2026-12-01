@@ -1185,6 +1185,7 @@ async fn hello_returns_capabilities_and_negotiated_protocol() {
     assert!(caps.contains(&"ask_conversations_v1"));
     assert!(caps.contains(&"ask_send_new_v1"));
     assert!(caps.contains(&"ask_providers_v1"));
+    assert!(caps.contains(&"ask_agy_v1"));
     assert!(caps.contains(&"ask_provider_default_v1"));
     assert!(caps.contains(&"work_compose_v1"));
     assert!(caps.contains(&"ask_one_shot_v1"));
@@ -2162,9 +2163,19 @@ async fn ask_providers_lists_every_provider_and_follows_the_selection() {
     let providers = client.ask_providers().await.unwrap();
     let ids: Vec<&str> = providers.iter().map(|info| info.id.as_str()).collect();
     assert_eq!(ids, crate::ask::supported_agents());
-    assert!(providers[0].selected);
-    assert_eq!(providers[2].model.as_deref(), Some("claude-sonnet-5"));
-    assert_eq!(providers[3].model.as_deref(), Some("gpt-5"));
+    let provider = |id| providers.iter().find(|info| info.id == id).unwrap();
+    assert!(provider("claude").selected);
+    assert_eq!(
+        provider("anthropic").model.as_deref(),
+        Some("claude-sonnet-5")
+    );
+    assert_eq!(provider("openai").model.as_deref(), Some("gpt-5"));
+    let agy = provider("agy");
+    assert_eq!(agy.engine, "agy");
+    assert_eq!(agy.executable.as_deref(), Some("agy"));
+    assert!(agy.credential_env.is_empty());
+    assert!(!agy.credential_required);
+    assert_eq!(client.ask_agent(Some("agy")).await.unwrap(), "agy");
 
     assert_eq!(client.ask_agent(Some("openai")).await.unwrap(), "openai");
     let providers = client.ask_providers().await.unwrap();
@@ -2324,15 +2335,11 @@ async fn ask_provider_add_and_remove_compose_the_list_over_the_wire() {
     }
     let providers = client.ask_providers().await.unwrap();
     let ids: Vec<&str> = providers.iter().map(|info| info.id.as_str()).collect();
-    let mut expected = vec![
-        "anthropic-personal",
-        "anthropic-work",
-        "claude",
-        "codex",
-        "anthropic",
-        "openai",
-    ];
-    expected.push("apple");
+    let expected = [
+        &["anthropic-personal", "anthropic-work"][..],
+        crate::ask::supported_agents(),
+    ]
+    .concat();
     assert_eq!(
         ids, expected,
         "composed instances lead, then the built-ins they do not cover"
@@ -3973,6 +3980,117 @@ async fn seen_is_the_persons_alone_and_clears_only_an_fyi() {
     let decision = mailbox.row_for_test(&ids[1]).await.unwrap();
     assert!(decision.needs_human_response());
     tx.send(()).unwrap();
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one scenario, end to end
+async fn accepting_a_turn_result_the_agent_moved_past_leaves_the_task_open() {
+    use crate::review::{ActorKind, DispositionKind, NewReview, ReviewActor, ReviewTarget};
+    use crate::work::{WorkEdit, WorkIdentity, WorkStage};
+    let dir = tempdir().unwrap();
+    let sock = dir.path().join("tend-stale-turn.sock");
+    let work_store = Arc::new(tokio::sync::Mutex::new(
+        crate::dashboard::work_store::WorkStore::load(Some(dir.path().join("work.json"))),
+    ));
+    let store = Store::shared();
+    let server = Server::new(sock.clone(), store.clone()).with_work_store(work_store.clone());
+    let (tx, rx) = broadcast::channel(1);
+    let handle = tokio::spawn(async move { server.run(rx).await.unwrap() });
+    wait_for_socket(&sock).await;
+    let client = Client::new(sock);
+    let id = WorkIdentity::new("app", "TASK-8");
+    client
+        .work_edit(
+            &id,
+            &WorkEdit {
+                title: Some("Write a greeting".into()),
+                stage: Some(WorkStage::InProgress),
+                ..WorkEdit::default()
+            },
+        )
+        .await
+        .unwrap();
+    let agent = AgentId {
+        kind: AgentKind::ClaudeCode,
+        session_id: "c2d8ad39-2210-40c0-b748-37d23103c115".into(),
+        surface: None,
+        pane: Some("%4".into()),
+        tmux_socket: Some("/nonexistent/stale-turn/default".into()),
+        cwd: None,
+    };
+    let now = time::OffsetDateTime::now_utc();
+    store
+        .apply(&AgentEvent::PromptSubmitted {
+            id: agent.clone(),
+            prompt: "Write a greeting in greeting.txt".into(),
+            at: now,
+        })
+        .await;
+    store
+        .apply(&AgentEvent::TurnStopped {
+            id: agent.clone(),
+            response: Some("I created greeting.txt.".into()),
+            recap: None,
+            ai_title: None,
+            idle_confirmed: false,
+            at: now,
+        })
+        .await;
+    let ended = store
+        .snapshot()
+        .await
+        .into_iter()
+        .find(|row| row.session_id == agent.session_id)
+        .unwrap()
+        .state_entered_at;
+    let item = client
+        .review_create(&NewReview {
+            target: ReviewTarget::Work {
+                workspace: "app".into(),
+                work: "TASK-8".into(),
+                alias: None,
+                pipeline_generation: None,
+            },
+            summary: "I created greeting.txt.".into(),
+            anchor: None,
+            idempotency_key: Some(format!(
+                "{}{}:{}",
+                crate::turn_result::KEY_PREFIX,
+                agent.session_id,
+                ended.unix_timestamp_nanos()
+            )),
+            requested_by: ReviewActor {
+                kind: ActorKind::Agent,
+                label: Some("task agent (turn ended)".into()),
+            },
+            decision: None,
+        })
+        .await
+        .unwrap();
+    // The person prompts again; the withdrawal is paused (no tendd task
+    // runs here), so the old card is still open and still the newest.
+    store
+        .apply(&AgentEvent::PromptSubmitted {
+            id: agent.clone(),
+            prompt: "now commit it".into(),
+            at: time::OffsetDateTime::now_utc(),
+        })
+        .await;
+    let user = ReviewActor {
+        kind: ActorKind::User,
+        label: Some("mac".into()),
+    };
+    let refused = client
+        .review_dispose(&item.id, DispositionKind::Accepted, &user, None)
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("out of date"), "{refused}");
+    assert_eq!(
+        work_store.lock().await.get(&id).unwrap().metadata.stage,
+        WorkStage::InProgress
+    );
+    let _ = tx.send(());
     handle.await.unwrap();
 }
 

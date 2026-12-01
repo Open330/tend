@@ -622,8 +622,18 @@ struct WatchFlatPaneRow: View {
     }
 
     private var location: String {
+        if pane.needsAttention { return pane.host.alias }
         let window = pane.pane.windowName.nonEmpty ?? pane.pane.stableWindowID
         return "\(pane.host.alias) · \(pane.pane.session) › \(window)"
+    }
+
+    private var attentionContext: String {
+        if let work = pane.pane.workIdentity {
+            return work.workspaceID == work.workID ? work.workspaceID : "\(work.workspaceID) › \(work.workID)"
+        }
+        let session = pane.pane.session.nonEmpty ?? pane.pane.sessionID
+        let window = pane.pane.windowName.nonEmpty ?? pane.pane.stableWindowID
+        return session == window ? session : "\(session) › \(window)"
     }
 
     var body: some View {
@@ -632,8 +642,14 @@ struct WatchFlatPaneRow: View {
                 HostIdentityBadge(identity: pane.host, size: 22)
                     .padding(.top, 1)
                 VStack(alignment: .leading, spacing: 2) {
+                    if pane.needsAttention {
+                        Text(verbatim: attentionContext)
+                            .font(TendType.detail.weight(.semibold))
+                            .lineLimit(2)
+                            .truncationMode(.middle)
+                    }
                     HStack(spacing: 6) {
-                        // The name first: a short one ("auth") was cut to
+                        // A short name ("auth") was cut to
                         // "a…" to make room for the status beside it.
                         Text(title)
                             .font(TendType.detail.weight(.medium))
@@ -648,7 +664,7 @@ struct WatchFlatPaneRow: View {
                         Text(activity)
                             .font(TendType.detail)
                             .foregroundStyle(watchRowInk(highlight, colorScheme))
-                            .lineLimit(1)
+                            .lineLimit(pane.needsAttention ? 2 : 1)
                     }
                     Text(location)
                         .font(TendType.meta)
@@ -667,7 +683,7 @@ struct WatchFlatPaneRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(watchPaneHelp(pane))
+        .help(pane.needsAttention ? "\(attentionContext)\n\(watchPaneHelp(pane))" : watchPaneHelp(pane))
         .simultaneousGesture(
             TapGesture(count: 2).onEnded { openPinnedPane(pane.id) }
         )

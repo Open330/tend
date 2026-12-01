@@ -9,9 +9,10 @@ import UIKit
 /// its cards.
 struct HostSectionView: View {
     let section: HostQueue
+    var filter: TurnFilter = .all
 
     var body: some View {
-        let decisions = PendingDecision.from(section).filter { $0.unanswerable == nil }
+        let decisions = PendingDecision.waiting(section)
         VStack(alignment: .leading, spacing: 10) {
             ForEach(section.unavailable, id: \.self) { reason in
                 Label(String(localized: "\(section.alias): not everything could be read: \(reason)"), systemImage: "exclamationmark.triangle")
@@ -29,7 +30,7 @@ struct HostSectionView: View {
                     .foregroundStyle(TendPalette.orange)
                     .accessibilityIdentifier("undecoded")
             }
-            ForEach(decisions) { decision in
+            ForEach(decisions.filter { filter.includes($0.turnCategory) }) { decision in
                 DecisionWithChanges(decision: decision)
             }
         }

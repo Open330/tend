@@ -4,6 +4,7 @@
 //! | --- | --- | --- |
 //! | `POST /auth/devices/request` | a device | a device code (secret) and a user code (shown) |
 //! | `POST /auth/devices/token` | the device holding the device code | pending, or its token once approved |
+//! | `POST /api/devices/pairing-qr` | operator | the QR matrix for a dashboard HTTPS origin |
 //! | `POST /api/devices/lookup` | operator | the request with this user code, granting nothing |
 //! | `POST /api/devices/approve` | operator | approve the request with this user code, granting a scope up to what it asked |
 //! | `GET /api/devices` | operator | paired devices |
@@ -80,6 +81,10 @@ pub(in crate::dashboard) fn pairing_routes() -> Router<AppState> {
 pub(in crate::dashboard) fn admin_routes() -> Router<AppState> {
     Router::new()
         .route("/api/devices", get(list))
+        .route(
+            "/api/devices/pairing-qr",
+            post(pairing_qr).layer(DefaultBodyLimit::max(1024)),
+        )
         .route(
             "/api/devices/lookup",
             post(lookup).layer(DefaultBodyLimit::max(1024)),
@@ -211,6 +216,56 @@ struct RequestBody {
     scope: String,
 }
 
+#[derive(Deserialize)]
+struct PairingQr {
+    origin: String,
+}
+
+async fn pairing_qr(State(state): State<AppState>, Json(body): Json<PairingQr>) -> Response {
+    if state.config.token.is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Ok(origin) = url::Url::parse(&body.origin) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let reachable_address = match origin.host() {
+        Some(url::Host::Domain(host)) => {
+            let host = host.trim_end_matches('.');
+            host != "localhost" && !host.ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(ip)) => !ip.is_loopback() && !ip.is_unspecified(),
+        Some(url::Host::Ipv6(ip)) => {
+            !ip.is_loopback()
+                && !ip.is_unspecified()
+                && !ip
+                    .to_ipv4_mapped()
+                    .is_some_and(|ip| ip.is_loopback() || ip.is_unspecified())
+        }
+        None => false,
+    };
+    if origin.scheme() != "https"
+        || !reachable_address
+        || !origin.username().is_empty()
+        || origin.password().is_some()
+        || origin.path() != "/"
+        || origin.query().is_some()
+        || origin.fragment().is_some()
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let address = origin.origin().ascii_serialization();
+    let Ok(code) = qrcode::QrCode::new(address.as_bytes()) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let width = code.width();
+    let modules: Vec<_> = code
+        .into_colors()
+        .into_iter()
+        .map(|color| color == qrcode::Color::Dark)
+        .collect();
+    Json(json!({ "address": address, "width": width, "modules": modules })).into_response()
+}
+
 async fn request(State(state): State<AppState>, body: Bytes) -> Response {
     if state.config.token.is_none() {
         return error(StatusCode::NOT_FOUND, "device pairing is unavailable");
@@ -235,6 +290,7 @@ async fn request(State(state): State<AppState>, body: Bytes) -> Response {
             "user_code": format!("{}-{}", &user_code[..4], &user_code[4..]),
             "expires_in": expires_in,
             "interval": interval,
+            "work_start": state.config.allow_work_start,
         })),
     )
         .into_response()

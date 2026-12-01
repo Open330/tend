@@ -8,6 +8,7 @@ import Security
 enum AskProviderEngine: String, CaseIterable, Identifiable, Sendable {
     case claude
     case codex
+    case agy
     case anthropic
     case openai
     /// Apple's Foundation Models — the on-device model and Private Cloud
@@ -19,7 +20,7 @@ enum AskProviderEngine: String, CaseIterable, Identifiable, Sendable {
     var kind: TendAskProvider.Kind {
         switch self {
         // `apple` is a CLI to tendd: a binary it spawns, and no key.
-        case .claude, .codex, .apple: .cli
+        case .claude, .codex, .agy, .apple: .cli
         case .anthropic, .openai: .api
         }
     }
@@ -29,6 +30,7 @@ enum AskProviderEngine: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .claude: "Claude Code"
         case .codex: "Codex CLI"
+        case .agy: "Antigravity CLI (agy)"
         case .anthropic: "Anthropic API"
         case .openai: "OpenAI API"
         case .apple: "Apple Intelligence"
@@ -38,7 +40,7 @@ enum AskProviderEngine: String, CaseIterable, Identifiable, Sendable {
     /// Executable an instance runs unless it overrides `executable`.
     var defaultExecutable: String? {
         switch self {
-        case .claude, .codex: rawValue
+        case .claude, .codex, .agy: rawValue
         case .apple: Self.appleHelperName
         case .anthropic, .openai: nil
         }
@@ -54,8 +56,7 @@ enum AskProviderEngine: String, CaseIterable, Identifiable, Sendable {
         case .claude, .anthropic: "ANTHROPIC_API_KEY"
         case .codex: "CODEX_API_KEY"
         case .openai: "OPENAI_API_KEY"
-        // No key at all: the model belongs to the signed-in Mac.
-        case .apple: ""
+        case .agy, .apple: ""
         }
     }
 
@@ -64,31 +65,34 @@ enum AskProviderEngine: String, CaseIterable, Identifiable, Sendable {
         case .anthropic: "claude-sonnet-5"
         case .openai: "gpt-5"
         case .apple: AskAppleModel.onDevice.rawValue
-        case .claude, .codex: nil
+        case .claude, .codex, .agy: nil
         }
     }
 
     var credentialRequired: Bool { kind == .api }
 
-    /// False for an engine that has no key to give, so the pane offers
-    /// neither a key field nor a sign-in.
-    var takesCredential: Bool { self != .apple }
+    /// Whether Tend accepts a per-turn API key for this engine.
+    var takesCredential: Bool { !defaultCredentialEnv.isEmpty }
 
     var symbolName: String {
         switch self {
         case .claude: "brain.head.profile"
         case .codex: "chevron.left.forwardslash.chevron.right"
+        case .agy: "arrow.up.circle"
         case .anthropic: "brain"
         case .openai: "cpu"
         case .apple: "apple.logo"
         }
     }
 
+    static let agyInstallCommand = "curl -fsSL https://antigravity.google/cli/install.sh | bash"
+
     /// Shell command that installs the CLI; nil for the API engines.
     var installCommand: String? {
         switch self {
         case .claude: "npm install -g @anthropic-ai/claude-code"
         case .codex: "npm install -g @openai/codex"
+        case .agy: Self.agyInstallCommand
         // The helper ships inside Tend.app; there is nothing to install.
         case .anthropic, .openai, .apple: nil
         }
@@ -176,7 +180,7 @@ struct TendAskProvider: Decodable, Identifiable, Sendable {
     /// instances may share one engine; it defaults from the instance id so a
     /// daemon that predates instances still names an engine.
     let engine: String
-    /// True when the id is one of the five engines tend ships. It stays
+    /// True when the id is one of the engines tend ships. It stays
     /// true after the user configures that id, so it answers "is this a
     /// shipped engine", not "is this in config" — see `isConfigured`.
     let builtin: Bool
@@ -316,17 +320,21 @@ struct TendAskProvider: Decodable, Identifiable, Sendable {
 
     /// Keychain account under `TendProviderCredentialStore.service`; must stay
     /// `claude-api-key` / `codex-api-key` so migrated keys keep resolving.
-    var keychainAccount: String { "\(id)-api-key" }
+    var keychainAccount: String { Self.keychainAccount(forProviderID: id) }
+
+    static func keychainAccount(forProviderID id: String) -> String { "\(id)-api-key" }
 
     var isCLI: Bool { kind == .cli }
 
-    /// False when there is no key to save or sign in with. tendd says so
+    /// False when there is no per-turn key to save. tendd says so
     /// with an empty `credential_env`, which also covers a keyless engine
     /// this build has never heard of.
     var takesCredential: Bool {
         if let engineDescriptor, !engineDescriptor.takesCredential { return false }
         return credentialEnv?.isEmpty != true
     }
+
+    var offersCLILogin: Bool { isCLI && (takesCredential || engineDescriptor == .agy) }
 
     var isApple: Bool { engineDescriptor == .apple }
 
@@ -387,6 +395,14 @@ struct TendAskProvider: Decodable, Identifiable, Sendable {
         credentialEnv: "CODEX_API_KEY"
     )
 
+    static let agy = TendAskProvider(
+        id: AskProviderEngine.agy.rawValue,
+        title: AskProviderEngine.agy.title,
+        kind: .cli,
+        cliExecutable: AskProviderEngine.agy.defaultExecutable,
+        credentialEnv: AskProviderEngine.agy.defaultCredentialEnv
+    )
+
     static let anthropic = TendAskProvider(
         id: "anthropic",
         title: "Anthropic API",
@@ -419,7 +435,7 @@ struct TendAskProvider: Decodable, Identifiable, Sendable {
     static let builtIn: [TendAskProvider] = [claude, codex]
 
     /// Providers this build knows how to describe without the daemon.
-    static let known: [TendAskProvider] = [claude, codex, anthropic, openai, apple]
+    static let known: [TendAskProvider] = [claude, codex, agy, anthropic, openai, apple]
 
     /// Display title for an id, from the known table or capitalized.
     static func fallbackTitle(for id: String) -> String {
@@ -460,10 +476,19 @@ enum TendProviderCredentialStore {
     }
 
     static func key(for provider: TendAskProvider) -> String? {
+        guard provider.takesCredential else { return nil }
+        return key(forProviderID: provider.id)
+    }
+
+    /// Older daemons can select an instance before its provider metadata has
+    /// arrived. Its key remains keyed by id, even if it is named for an engine.
+    static func key(forProviderID id: String) -> String? {
+        let id = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty else { return nil }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: provider.keychainAccount,
+            kSecAttrAccount as String: TendAskProvider.keychainAccount(forProviderID: id),
             kSecMatchLimit as String: kSecMatchLimitOne,
             kSecReturnData as String: true,
         ]

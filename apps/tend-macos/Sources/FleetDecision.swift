@@ -21,6 +21,7 @@ struct FleetDecision: Identifiable, Hashable, Sendable {
     /// The question or the result to look at, as the asker wrote it.
     let summary: String
     let decision: TendDecision?
+    let turnCategory: TurnFilter
     /// Who asked, as they declared it.
     let asker: String?
     /// The asking agent's session, to find its checkout and its pane.
@@ -143,6 +144,7 @@ struct FleetDecision: Identifiable, Hashable, Sendable {
         self.host = host
         summary = entry.body
         decision = entry.decision
+        turnCategory = .question(action: entry.action)
         asker = entry.fromAlias.map { "@\($0)" } ?? (entry.fromPane.isEmpty ? nil : entry.fromPane)
         askerSessionID = entry.fromSessionID.nilIfEmpty
         workID = entry.workID
@@ -173,6 +175,7 @@ struct FleetDecision: Identifiable, Hashable, Sendable {
         host = message.host
         summary = request.body
         decision = request.decision
+        turnCategory = .question(action: request.humanAction)
         asker = request.from.label
         askerSessionID = request.from.agentSessionID.nilIfEmpty
         workID = request.workID
@@ -190,6 +193,7 @@ struct FleetDecision: Identifiable, Hashable, Sendable {
         self.host = host
         summary = item.summary
         decision = item.decision
+        turnCategory = .results
         asker = item.requestedBy.label ?? (item.requestedBy.kind == "agent" ? String(localized: "an agent") : String(localized: "a person"))
         askerSessionID = item.target.sessionID
         workID = item.target.work

@@ -6,6 +6,7 @@ struct FleetHomeView: View {
     /// it shows. Read the model's other state in actions, not in `body`.
     let model: AppModel
     @ObservedObject var homeBoard: FleetHomeBoard
+    private let pendingMessageID: String?
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var selectedID: String?
@@ -48,9 +49,10 @@ struct FleetHomeView: View {
     /// `presentsReview` opens with the Review sheet up: for the off-screen
     /// design capture, which cannot press the toolbar button.
     /// `selecting` opens with that unit's inspector up, for the same capture.
-    init(model: AppModel, homeBoard: FleetHomeBoard, presentsReview: Bool = false, selecting: String? = nil) {
+    init(model: AppModel, homeBoard: FleetHomeBoard, presentsReview: Bool = false, selecting: String? = nil, pendingMessageID: String? = nil) {
         self.model = model
         self.homeBoard = homeBoard
+        self.pendingMessageID = pendingMessageID
         _decisionFeed = ObservedObject(wrappedValue: homeBoard.decisionFeed)
         _showsReview = State(initialValue: presentsReview)
         _selectedID = State(initialValue: selecting)
@@ -60,7 +62,7 @@ struct FleetHomeView: View {
         homeBoard.works
     }
 
-    /// What hides a finished result: tendd's record of Looks Good when the
+    /// What hides a finished result: tendd's record of Mark reviewed when the
     /// daemon keeps one, else this Mac's own marks (an older tendd).
     private var marks: FleetReviewMarks {
         var marks = reviewed
@@ -68,7 +70,7 @@ struct FleetHomeView: View {
         return marks
     }
 
-    /// Looks Good: recorded by tendd, which then hides the result. Against
+    /// Mark reviewed: recorded by tendd, which then hides the result. Against
     /// a tendd that cannot record, a local mark hides it as before.
     private func markReviewed(_ work: FleetWork) {
         if decisionFeed.reviewedKeys != nil {
@@ -205,11 +207,12 @@ struct FleetHomeView: View {
             hostsButton
             FleetAutomationButton(model: model) { approvalSeed = FleetApprovalSeed() }
             Button {
-                model.presentWorkStart()
+                model.presentStartTask()
             } label: {
-                Label("Start Work", systemImage: "play.fill")
+                Label("Start task", systemImage: "play.fill")
             }
             .buttonStyle(.tendPrimary)
+            .accessibilityIdentifier("tend.startTask.open")
             .disabled(!homeBoard.isConnected || homeBoard.isStartingWork)
         }
         .padding(.horizontal, 20)
@@ -315,6 +318,17 @@ struct FleetHomeView: View {
 
     // MARK: - Board
 
+    private var approvalSessions: [String: Set<String>] {
+        var sessions: [String: Set<String>] = [:]
+        if let queue = decisionFeed.queue {
+            sessions[homeBoard.localHostAlias] = FleetTurnItem.approvalSessions(queue: queue)
+        }
+        for (host, queue) in decisionFeed.remoteQueues {
+            sessions[host.alias] = FleetTurnItem.approvalSessions(queue: queue)
+        }
+        return sessions
+    }
+
     /// The decisions Home shows under the same host and project filters as
     /// the cards: Your turn's, without FYIs and questions nobody can answer.
     private var decisions: [FleetDecision] {
@@ -388,9 +402,9 @@ struct FleetHomeView: View {
 
     /// A decision card wired to the feed. `openRevision` is the sheet the
     /// card's host view presents Changes in.
-    func decisionCard(_ decision: FleetDecision, openRevision: @escaping (FleetRevisionTarget) -> Void) -> FleetDecisionCard {
+    func decisionCard(_ decision: FleetDecision, autoLoadChanges: Bool = false, openRevision: @escaping (FleetRevisionTarget) -> Void) -> FleetDecisionCard {
         let asker = decision.askerAgentID.flatMap(model.hostedAgent(id:))
-        return decisionFeed.card(decision, model: model, openRevision: openRevision, openAsker: asker.map { hosted in { open(hosted) } })
+        return decisionFeed.card(decision, model: model, openRevision: openRevision, openAsker: asker.map { hosted in { open(hosted) } }, autoLoadChanges: autoLoadChanges)
     }
 
     private func shownIn(_ id: String, lane: String) -> Bool {
@@ -468,6 +482,15 @@ struct FleetHomeView: View {
         .onChange(of: cardLayout) { layout in
             if layout == .emphasis, selectedID?.hasPrefix("decision:") == true { selectedID = nil }
         }
+        .task(id: pendingMessageID) {
+            guard let pendingMessageID else { return }
+            hostFilter = nil
+            projectFilter = nil
+            selectedID = "decision:human:\(pendingMessageID)"
+            if model.pendingYourTurnMessageID == pendingMessageID {
+                model.pendingYourTurnMessageID = nil
+            }
+        }
         .onExitCommand { selectedID = nil }
         // Display filters hide units; they are not gone. Prune review marks
         // against the whole board.
@@ -514,10 +537,9 @@ struct FleetHomeView: View {
             let asker = decision.askerAgentID.flatMap(model.hostedAgent(id:))
             FleetDecisionDetail(
                 decision: decision,
-                card: decisionCard(decision) { revisionTarget = $0 },
+                card: decisionCard(decision, autoLoadChanges: true) { revisionTarget = $0 },
                 openAsker: asker.map { hosted in { open(hosted) } },
-                close: { selectedID = nil },
-                model: model
+                close: { selectedID = nil }
             )
             .id(decision.id)
         }
@@ -545,7 +567,7 @@ struct FleetHomeView: View {
             agentDraft: { draftBinding(Self.agentDraftKey(work, $0)) },
             submitAgent: { submit(for: Self.agentDraftKey(work, $0)) },
             decisions: TaskResult.decisions(for: work, in: decisionFeed.decisions(model)),
-            decisionCard: { decisionCard($0) { revisionTarget = $0 } },
+            decisionCard: { decisionCard($0, autoLoadChanges: true) { revisionTarget = $0 } },
             // Resolved when the sheet opens: Home's body reads no model state.
             viewChanges: { start in
                 changesStart = start
@@ -630,31 +652,19 @@ struct FleetHomeView: View {
             let backlog = backlog
             let cantAnswer = cantAnswerGroup
             let fyi = fyiGroup
-            // This Mac's Home (no other host picked) leads with one Start a
-            // task box, kept while a task is half-typed; a host filter keeps
-            // the plain notice.
-            let localScope = hostFilter == nil || hostFilter == homeBoard.localHostAlias
             let turn = decisionFeed.turn?.cards ?? [:]
             let older = decisions.filter { turn[$0.id]?.older == true }
             let overdue = decisions.filter { turn[$0.id]?.overdue == true }
             let deferred = filteredDecisions.filter { turn[$0.id]?.lane == "deferred" }.map(FleetTurnItem.decision)
                 + turnWorks.filter { turn[$0.id]?.lane == "deferred" }.map(FleetTurnItem.work)
             let account = turnWorks.filter { turn[$0.id]?.lane == "needs_account" }
-            FleetStartTaskGate(
-                launcher: model.agentLauncher,
-                boardIsEmpty: FleetBoard.showsEmptyBoard(visible: works.count + decisions.count + deferred.count + account.count + backlog.count + queued.count + problem + (cantAnswer == nil ? 0 : 1) + (fyi == nil ? 0 : 1), reviewed: reviewedCount),
-                holdsDraft: localScope
+            if FleetBoard.showsEmptyBoard(
+                visible: works.count + decisions.count + deferred.count + account.count + backlog.count + queued.count
+                    + problem + (cantAnswer == nil ? 0 : 1) + (fyi == nil ? 0 : 1),
+                reviewed: reviewedCount
             ) {
-                if localScope {
-                    FleetStartTaskBox(model: model, isConnected: homeBoard.isConnected)
-                } else {
-                    FleetEmptyBoard(
-                        isConnected: homeBoard.isConnected,
-                        newAgent: { model.presentNewAgent() },
-                        startWork: { model.presentWorkStart() }
-                    )
-                }
-            } board: {
+                FleetEmptyBoard(model: model, showSessions: queueIsShown)
+            } else {
                 HStack(alignment: .top, spacing: 12) {
                     // A failed backlog read shows its column with the reason.
                     if !backlog.isEmpty || backlogFeed.problem != nil {
@@ -690,7 +700,8 @@ struct FleetHomeView: View {
                             showsReviewed: $showsReviewed,
                             cardSpace: animatesMoves ? cardSpace : nil,
                             movedFrom: movedFrom,
-                            layout: cardLayout
+                            layout: cardLayout,
+                            approvalSessions: lane == .needsYou ? approvalSessions : [:]
                         )
                     }
                 }
@@ -735,7 +746,7 @@ extension FleetHomeView: @MainActor Equatable {
     /// cannot compare the `@StateObject`/`@AppStorage` wrappers and
     /// re-evaluates Home whenever ContentView redraws (every model publish).
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.model === rhs.model && lhs.homeBoard === rhs.homeBoard
+        lhs.model === rhs.model && lhs.homeBoard === rhs.homeBoard && lhs.pendingMessageID == rhs.pendingMessageID
     }
 }
 
@@ -772,6 +783,8 @@ struct FleetLaneColumn: View {
     var cardSpace: Namespace.ID?
     var movedFrom: [String: FleetLane] = [:]
     var layout: FleetCardLayout = .emphasis
+    var approvalSessions: [String: Set<String>] = [:]
+    @State private var turnFilter: TurnFilter = .all
     @State private var showsEarlier = false
     @State private var showsProbable = false
     @State private var showsEmpty = false
@@ -829,15 +842,19 @@ struct FleetLaneColumn: View {
         switch lane {
         case .needsYou: String(localized: "Decide or review")
         case .running: String(localized: "Agents are on it")
-        case .finished: String(localized: "Ready for the next instruction")
+        case .finished: String(localized: "Agent results and decisions")
         }
+    }
+
+    private func matches(_ item: FleetTurnItem) -> Bool {
+        turnFilter.includes(item.category(approvalSessions: approvalSessions))
     }
 
     private var empty: String {
         switch lane {
         case .needsYou: String(localized: "Nothing needs you right now.")
         case .running: String(localized: "No agent is working.")
-        case .finished: String(localized: "Nothing finished yet.")
+        case .finished: String(localized: "No recent activity.")
         }
     }
 
@@ -866,6 +883,15 @@ struct FleetLaneColumn: View {
             .padding(.horizontal, 12)
             .padding(.top, 10)
             .padding(.bottom, 8)
+            if lane == .needsYou {
+                Picker("Your turn", selection: $turnFilter) {
+                    ForEach(TurnFilter.allCases) { filter in Text(filter.title).tag(filter) }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .padding(.horizontal, 10)
+                .padding(.bottom, 6)
+            }
             ScrollView {
                 LazyVStack(spacing: layout == .compact ? 2 : 8) {
                     if let decisionProblem {
@@ -886,10 +912,24 @@ struct FleetLaneColumn: View {
                     if lane == .needsYou {
                         // Decisions and waiting units in one list, the
                         // longest wait first.
+                        let olderAsks = self.olderAsks.filter { matches(.decision($0)) }
+                        let overdue = self.overdue.filter { matches(.decision($0)) }
+                        let deferred = self.deferred.filter(matches)
+                        let account = self.account.filter { matches(.work($0)) }
                         let olderIDs = Set(olderAsks.map(\.id))
-                        let groups = FleetBoard.byProject(FleetBoard.yourTurn(
+                        let items = FleetBoard.yourTurn(
                             works: shown, decisions: decisionCard == nil ? [] : decisions.filter { !olderIDs.contains($0.id) }
-                        ))
+                        ).filter(matches)
+                        let groups = FleetBoard.byProject(items)
+                        if turnFilter != .all && items.isEmpty && olderAsks.isEmpty
+                            && overdue.isEmpty && deferred.isEmpty && account.isEmpty
+                            && !(works.isEmpty && decisions.isEmpty && self.deferred.isEmpty && self.account.isEmpty) {
+                            Text("No matching decisions")
+                                .font(TendType.detail)
+                                .foregroundStyle(TendInk.secondary(colorScheme))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 24)
+                        }
                         ForEach(groups) { group in
                             if groups.count > 1 {
                                 FleetProjectHeader(project: group.project, count: group.items.count, isSystem: group.isSystem)
@@ -920,8 +960,10 @@ struct FleetLaneColumn: View {
                                 ForEach(account) { turnCard(.work($0)) }
                             }
                         }
-                        if let fyi { fyi }
-                        if let cantAnswer { cantAnswer }
+                        if turnFilter == .all {
+                            if let fyi { fyi }
+                            if let cantAnswer { cantAnswer }
+                        }
                     } else {
                         let groups = FleetBoard.byProject(shown)
                         ForEach(groups) { group in
@@ -1175,6 +1217,14 @@ private struct FleetWorkInspector: View {
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
+                    if work.lane == .finished {
+                        HStack(spacing: 8) {
+                            Label("Finished", systemImage: "checkmark.circle")
+                            if isReviewed { Label("Reviewed", systemImage: "checkmark.seal") }
+                        }
+                        .font(TendType.meta)
+                        .foregroundStyle(.secondary)
+                    }
                     now
                     TaskResultSection(
                         source: TaskResult.changesSource(for: work),
@@ -1239,6 +1289,8 @@ private struct FleetWorkInspector: View {
                     .foregroundStyle(.secondary)
             }
             if work.lane == .needsYou, let focus = work.focus,
+               FleetBlockerAction.canControl(focus, model: model)
+                   || (model.isConnected && focus.host.local && FleetChoicePanel<EmptyView>.providerWait(focus)),
                focus.pane != nil || FleetChoicePanel<EmptyView>.providerWait(focus),
                ["waiting_input", "waiting_choice"].contains(focus.agent.state) {
                 // The screen decides: option buttons for a choice, the answer
@@ -1249,8 +1301,17 @@ private struct FleetWorkInspector: View {
                     }
                 }
                 .id(focus.id)
-            } else if FleetBoard.replyTarget(for: work) != nil || !draft.isIdle {
+            } else if work.focus.map({ FleetBlockerAction.canControl($0, model: model) }) == true,
+                      FleetBoard.replyTarget(for: work) != nil || !draft.isIdle {
                 FleetReplyField(work: work, draft: $draft, submit: submit)
+            }
+            if work.lane == .needsYou {
+                if let focus = work.focus {
+                    FleetBlockerAction(model: model, hosted: focus, open: open)
+                } else {
+                    Text(BlockerHandoff.inspectRun.instruction)
+                        .font(TendType.meta)
+                }
             }
             let others = FleetBoard.waiting(work).filter { $0.id != work.focus?.id }
             if work.lane == .needsYou, !others.isEmpty {
@@ -1273,8 +1334,8 @@ private struct FleetWorkInspector: View {
                 .padding(.top, 4)
             }
             HStack(spacing: 8) {
-                if let focus = work.focus {
-                    Button(paneButtonTitle) { open(focus) }
+                if work.lane != .needsYou, let focus = work.focus {
+                    Button(focus.pane == nil ? "Open Agent" : "Open Pane") { open(focus) }
                         .buttonStyle(FleetBoard.reply(for: work) == nil ? .tendPrimary : .tendSecondary)
                 }
                 if case .work(let identity) = work.source {
@@ -1282,7 +1343,8 @@ private struct FleetWorkInspector: View {
                         .buttonStyle(.tendSecondary)
                 }
                 if FleetBoard.choosesInPane(work), work.focus.map({
-                    FleetApprovalRules.supportedKinds.contains($0.agent.kind)
+                    FleetBlockerAction.canControl($0, model: model)
+                        && FleetApprovalRules.supportedKinds.contains($0.agent.kind)
                         && !FleetChoicePanel<EmptyView>.providerWait($0)
                 }) == true {
                     Button("Always Approve This Command…", action: approveLikeThis)
@@ -1292,7 +1354,7 @@ private struct FleetWorkInspector: View {
                 if work.lane == .finished && !isReviewed {
                     Spacer(minLength: 0)
                     Button(action: markReviewed) {
-                        Label("Looks Good", systemImage: "checkmark")
+                        Label("Mark reviewed", systemImage: "checkmark")
                     }
                     .buttonStyle(.tendGhost)
                     .help("Set this aside until it changes again")
@@ -1322,13 +1384,6 @@ private struct FleetWorkInspector: View {
                 .controlSize(.small)
         }
     }
-
-    private var paneButtonTitle: String {
-        if FleetBoard.choosesInPane(work) { return String(localized: "Choose in Pane") }
-        if work.lane == .needsYou && FleetBoard.reply(for: work) == nil { return String(localized: "Answer in Pane") }
-        return String(localized: "Open Pane")
-    }
-
 
     private var laneTitle: String {
         switch work.lane {
@@ -1412,7 +1467,7 @@ struct FleetReplyField: View {
                 .lineLimit(1...6)
                 .disabled(draft.isSending)
                 .onSubmit(send)
-                Button(kind == .answer ? String(localized: "Answer") : String(localized: "Send Back"), action: send)
+                Button(kind == .answer ? String(localized: "Answer") : String(localized: "Send feedback"), action: send)
                     .buttonStyle(.tendPrimary)
                     .disabled(draft.isSending || isStale || draft.target == nil || !draft.hasText)
             }
@@ -1522,35 +1577,31 @@ private struct FleetHostsPopover: View {
     }
 }
 
-private struct FleetEmptyBoard: View {
-    let isConnected: Bool
-    let newAgent: () -> Void
-    let startWork: () -> Void
+struct FleetEmptyBoard: View {
+    @ObservedObject var model: AppModel
+    let showSessions: Bool
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        VStack(spacing: 12) {
-            Image(systemName: "rectangle.3.group")
-                .font(TendType.heroIcon)
-                .foregroundStyle(.secondary)
-            Text("No work yet")
-                .font(.title3.weight(.semibold))
-            Text("Start a Work from a template, or start one agent. Each shows up here as a unit of work.")
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 380)
-            HStack {
-                Button("Start Work", action: startWork)
-                    .buttonStyle(.tendPrimary)
-                Button("New Agent", action: newAgent)
-                    .buttonStyle(.tendSecondary)
+        ScrollView {
+            VStack(alignment: .leading, spacing: TendSpace.xl) {
+                Text("No tasks yet")
+                    .font(TendType.page)
+                if showSessions {
+                    FleetExistingSessions(model: model)
+                    Button("Take the tour") {
+                        openWindow(id: OnboardingPreferences.windowID)
+                        NSApp.activate(ignoringOtherApps: true)
+                    }
+                    .buttonStyle(.link)
+                }
             }
-            .disabled(!isConnected)
+            .frame(maxWidth: 620, alignment: .leading)
+            .padding(32)
+            .frame(maxWidth: .infinity, alignment: .top)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(32)
     }
 }
-
 
 /// Each host a unit runs on: its icon (the one set for the menu bar) and
 /// its name.

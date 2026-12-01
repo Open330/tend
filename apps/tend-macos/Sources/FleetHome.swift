@@ -18,7 +18,7 @@ enum FleetLane: Int, CaseIterable, Identifiable, Sendable {
         switch self {
         case .needsYou: String(localized: "Your turn")
         case .running: String(localized: "In progress")
-        case .finished: String(localized: "Finished")
+        case .finished: String(localized: "Recent activity")
         }
     }
 }
@@ -714,6 +714,24 @@ enum FleetTurnItem: Identifiable, Sendable {
         }
     }
 
+    func category(approvalSessions: [String: Set<String>]) -> TurnFilter {
+        switch self {
+        case .decision(let decision): decision.turnCategory
+        case .work(let work):
+            .waiting(hasApproval: (work.agents + work.helpers).contains {
+                approvalSessions[$0.host.alias]?.contains($0.agent.agentSessionID) == true
+            })
+        }
+    }
+
+    static func approvalSessions(queue: TendPendingQueue) -> Set<String> {
+        Set(queue.items.compactMap { item -> String? in
+            guard case .agentWaiting(let waiting) = item,
+                  waiting.providerApprovals?.isEmpty == false else { return nil }
+            return waiting.sessionID
+        })
+    }
+
     var isSystemAsk: Bool {
         if case .decision(let decision) = self { return decision.isSystemAsk }
         return false
@@ -724,7 +742,7 @@ enum FleetTurnItem: Identifiable, Sendable {
 /// as `FleetBoard.counts` works them out. Your turn is its units and
 /// decisions without the questions nobody can answer and without FYIs,
 /// and is also the rail's Home badge; In progress and Finished count their folded units
-/// too; Finished leaves out what Looks Good set aside, which is
+/// too; Finished leaves out what Mark reviewed set aside, which is
 /// `reviewed`. Decided history is never counted.
 struct FleetCounts: Equatable, Sendable {
     var yourTurn = 0
@@ -1059,7 +1077,7 @@ struct FleetReviewMarks: Equatable, Sendable {
     static let defaultsKey = "fleetHome.reviewed"
 
     private(set) var marks: [String: String] = [:]
-    /// The results tendd recorded as Looks Good from Home (their review
+    /// The results tendd recorded as Mark reviewed from Home (their review
     /// keys). When set, it decides what is hidden and the local marks are
     /// only what is left to migrate.
     var recorded: Set<String>?

@@ -104,6 +104,26 @@ struct TendReviewItem: Decodable, Hashable, Identifiable, Sendable {
         workClose = try? values.decodeIfPresent(WorkClose.self, forKey: .workClose)
     }
 
+    /// A Home action stored in the legacy review format. Its key distinguishes
+    /// an acknowledgement or a pane reply from a result decision.
+    enum HomeAction: Equatable, Sendable {
+        case looksGood, sentBack, answered
+
+        static let reviewedPrefix = "home:"
+        static let feedbackPrefix = "home-sendback:"
+        static let answerPrefix = "home-answer:"
+
+        static func of(key: String?) -> Self? {
+            guard let key else { return nil }
+            if key.hasPrefix(Self.reviewedPrefix) { return .looksGood }
+            if key.hasPrefix(Self.feedbackPrefix) { return .sentBack }
+            if key.hasPrefix(Self.answerPrefix) { return .answered }
+            return nil
+        }
+    }
+
+    var homeAction: HomeAction? { HomeAction.of(key: idempotencyKey) }
+
     /// Who asked, as they declared it (not verified).
     var askedBy: String {
         let who = requestedBy.label ?? (requestedBy.kind == "agent" ? String(localized: "an agent") : String(localized: "a person"))

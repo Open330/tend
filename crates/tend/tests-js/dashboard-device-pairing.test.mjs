@@ -4,6 +4,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { devicePairing } from "../src/dashboard/web/operators-admin.mjs";
+import { stringsFor } from "../src/dashboard/web/home-strings.mjs";
+
+test("the pairing dialog uses Korean instructions and scope labels", () => {
+  const words = stringsFor("ko");
+  assert.equal(words.pairPhone, "휴대폰 페어링");
+  assert.equal(words.pairQr, "연결 QR 코드 표시");
+  assert.equal(words.pairOperate, "결정 및 호스트 보기");
+  assert.equal(words.pairStartOff, "이 대시보드에서 작업 시작이 꺼져 있습니다.");
+  assert.match(words.pairDeviceDetails("Casey", "1", "2"), /승인한 운영자: Casey/);
+});
 
 function server() {
   const calls = [];

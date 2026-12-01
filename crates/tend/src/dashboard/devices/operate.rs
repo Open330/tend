@@ -363,6 +363,8 @@ struct HostOptions {
     pipelines: Vec<OptionPipeline>,
     #[serde(default)]
     routes: Vec<OptionRoute>,
+    #[serde(default)]
+    work_projects: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -459,8 +461,34 @@ pub(in crate::dashboard) async fn local_projects(
 ) -> Option<(String, Vec<String>)> {
     let snapshot = state.fleet.as_ref()?.store.snapshot_selected(None).await;
     let host = snapshot.hosts.iter().find(|host| host.local)?;
-    let resolved = target(&snapshot, &host.alias).ok()?;
+    let mut resolved = target(&snapshot, &host.alias).ok()?;
+    include_approved_projects(state, &mut resolved, Vec::new());
     Some((resolved.alias, resolved.projects))
+}
+
+/// Put explicitly registered folders first while preserving discovered
+/// folders for existing installs. Remote registration comes from that host.
+fn include_approved_projects(state: &AppState, target: &mut Target, remote: Vec<String>) {
+    let approved: Vec<_> = if target.local {
+        crate::config::DashboardTomlConfig::approved_work_projects(&state.config.work_projects)
+            .take(MAX_PROJECTS)
+            .collect()
+    } else {
+        remote
+    };
+    let mut projects = Vec::new();
+    for path in approved
+        .into_iter()
+        .chain(std::mem::take(&mut target.projects))
+    {
+        if !projects.contains(&path) {
+            projects.push(path);
+        }
+        if projects.len() == MAX_PROJECTS {
+            break;
+        }
+    }
+    target.projects = projects;
 }
 
 /// `tend work options --json` on that host, exactly: no stdin, no other
@@ -505,7 +533,7 @@ pub(super) async fn work_options(
         );
     };
     let snapshot = fleet.store.snapshot_selected(None).await;
-    let target = match target(&snapshot, &query.host) {
+    let mut target = match target(&snapshot, &query.host) {
         Ok(target) => target,
         Err((status, message)) => return refuse(status, &message),
     };
@@ -514,11 +542,16 @@ pub(super) async fn work_options(
         .as_ref()
         .filter(|_| target.local && state.config.allow_work_start)
         .map(|launcher| (launcher.agents)());
-    let options = match host_options(fleet, &target.alias).await {
+    let mut options = match host_options(fleet, &target.alias).await {
         Ok(options) => options,
         Err(_) if quick.is_some() => HostOptions::default(),
         Err((status, message)) => return refuse(status, &message),
     };
+    include_approved_projects(
+        &state,
+        &mut target,
+        std::mem::take(&mut options.work_projects),
+    );
     Json(json!({
         "allow_work_start": state.config.allow_work_start,
         "pipelines": options.pipelines.iter().map(|p| json!({
@@ -682,14 +715,19 @@ async fn prepare(
         ));
     };
     let snapshot = fleet.store.snapshot_selected(None).await;
-    let target = target(&snapshot, &body.host)?;
+    let mut target = target(&snapshot, &body.host)?;
+    let mut options = host_options(fleet, &target.alias).await?;
+    include_approved_projects(
+        state,
+        &mut target,
+        std::mem::take(&mut options.work_projects),
+    );
     if !target.projects.contains(&body.project) {
         return Err((
             StatusCode::BAD_REQUEST,
             "project must be one of the folders listed for this host".into(),
         ));
     }
-    let options = host_options(fleet, &target.alias).await?;
     if !options.pipelines.iter().any(|p| p.name == body.pipeline) {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -863,6 +901,7 @@ const UNIT_FIELDS: &[&str] = &[
     "host_aliases",
     "agent_kinds",
     "handled_limit",
+    "has_provider_approval",
     "orphan_helper",
     "probable_helper",
     "empty_session",

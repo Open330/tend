@@ -1,4 +1,4 @@
-// Home: Tend for Mac's three lanes (Your turn, In progress, Finished).
+// Home: Tend for Mac's three lanes (Your turn, In progress, Recent activity).
 //
 // iPad shows them side by side as the Mac does. iPhone shows a lane strip
 // with all three lanes and their counts, always on screen, over the list of
@@ -37,17 +37,23 @@ struct HomeView: View {
                 ToolbarItem(placement: .topBarLeading) { HostsSummary() }
             }
             ToolbarItem(placement: .topBarTrailing) {
+                if let pairing = model.pairing {
+                    Link(destination: pairing.origin.endpoint("/explore/messages")) {
+                        Label("Messages", systemImage: "tray.full")
+                    }
+                }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
                 if model.canStartWork {
                     Button {
                         startingWork = true
                     } label: {
-                        Label(String(localized: "Start a task"), systemImage: "play.fill")
+                        Label(String(localized: "Start task"), systemImage: "play.fill")
                     }
                     .accessibilityIdentifier("startWork")
                 }
             }
         }
-        .environment(\.startWorkAction, { startingWork = true })
         .environment(\.showLater, { later = $0 })
         .sheet(item: $later) { card in
             LaterOptions(card: card)
@@ -102,9 +108,6 @@ struct HomeView: View {
                             .padding(16)
                         }
                         .accessibilityIdentifier("laneList-\(lane.rawValue)")
-                        .onChange(of: model.focusedDecision) { _, id in
-                            if let id { withAnimation { proxy.scrollTo(id, anchor: .top) } }
-                        }
                     }
                     .refreshable { await model.refresh(); await model.refreshHistory() }
                     .tag(lane)
@@ -196,7 +199,7 @@ struct LaneStrip: View {
                     }
                     Text(lane.title)
                         .font(TendType.meta.weight(.semibold))
-                        .lineLimit(1)
+                        .lineLimit(2, reservesSpace: true)
                         .minimumScaleFactor(0.8)
                 }
                 .foregroundStyle(selected ? Color.primary : TendInk.secondary)
@@ -264,9 +267,6 @@ struct LaneColumn: View {
                     .padding(.bottom, 12)
                 }
                 .accessibilityIdentifier("laneList-\(lane.rawValue)")
-                .onChange(of: model.focusedDecision) { _, id in
-                    if let id, lane == .yourTurn { withAnimation { proxy.scrollTo(id, anchor: .top) } }
-                }
             }
             .refreshable { await model.refresh(); await model.refreshHistory() }
         }
@@ -283,6 +283,7 @@ struct LaneContent: View {
     @Environment(AppModel.self) private var model
     @State private var showsOlder = false
     @State private var showsEarlierAgents = false
+    @State private var turnFilter: TurnFilter = .all
 
     var body: some View {
         Group {
@@ -296,6 +297,14 @@ struct LaneContent: View {
         }
         .frame(maxWidth: 760, alignment: .leading)
         .frame(maxWidth: .infinity)
+        .onChange(of: model.focusedDecision) { _, id in
+            guard lane == .yourTurn, let id else { return }
+            turnFilter = .all
+            Task { @MainActor in
+                await Task.yield()
+                revealDecision(id)
+            }
+        }
     }
 
     @ViewBuilder
@@ -310,11 +319,17 @@ struct LaneContent: View {
             }
         }
         notices
-        if lane == .yourTurn { NotificationOffer() }
+        if lane == .yourTurn {
+            NotificationOffer()
+            Picker("Your turn", selection: $turnFilter) {
+                ForEach(TurnFilter.allCases) { filter in Text(filter.title).tag(filter) }
+            }
+            .pickerStyle(.segmented)
+        }
         if let board = model.visibleBoard, model.readsBoard || lane == .yourTurn {
             switch lane {
             case .backlog: backlog(board)
-            case .yourTurn: BoardYourTurn(board: board, revealDecision: revealDecision)
+            case .yourTurn: BoardYourTurn(board: board, filter: turnFilter, revealDecision: revealDecision)
             case .inProgress: BoardLaneItems(board: board, lane: .inProgress)
             case .finished:
                 BoardLaneItems(board: board, lane: .finished)
@@ -353,12 +368,6 @@ struct LaneContent: View {
     private func backlog(_ board: DeviceHome) -> some View {
         if board.backlog.isEmpty { Empty(text: lane.empty) }
         ForEach(board.backlog) { BacklogCard(record: $0) }
-        if !board.backlog.isEmpty {
-            Text("Planned Work starts from Tend for Mac or the dashboard; here you can start new work.")
-                .font(TendType.meta)
-                .foregroundStyle(TendInk.tertiary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
     }
 
     /// Finished's decided items (from the history), after the board's units.
@@ -411,11 +420,19 @@ struct LaneContent: View {
                 .foregroundStyle(TendPalette.orange)
                 .accessibilityIdentifier("coverageUnknown")
         }
-        ForEach(model.hosts) { section in
-            HostSectionView(section: section)
+        if turnFilter != .all && !AppModel.allClear(model.hosts)
+            && !model.hosts.contains(where: { section in
+                PendingDecision.waiting(section).contains { turnFilter.includes($0.turnCategory) }
+            }) {
+            Empty(text: String(localized: "No matching decisions"))
         }
-        FYIGroup()
-        CantAnswerGroup()
+        ForEach(model.hosts) { section in
+            HostSectionView(section: section, filter: turnFilter)
+        }
+        if turnFilter == .all {
+            FYIGroup()
+            CantAnswerGroup()
+        }
     }
 
     // MARK: In progress
@@ -618,24 +635,9 @@ extension AppModel {
     }
 }
 
-/// HomeView's Start Work sheet, for a button deeper in Home, so a poll
-/// that redraws that button never dismisses a half-filled form.
-private struct StartWorkActionKey: EnvironmentKey {
-    static let defaultValue: (@MainActor () -> Void)? = nil
-}
-
-extension EnvironmentValues {
-    var startWorkAction: (@MainActor () -> Void)? {
-        get { self[StartWorkActionKey.self] }
-        set { self[StartWorkActionKey.self] = newValue }
-    }
-}
-
-/// Your turn on a fleet with no tasks yet: where tasks start, and Start
-/// Work where this device may start one.
+/// Your turn on a fleet with no tasks yet.
 struct FirstRunEmpty: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.startWorkAction) private var startWork
 
     var body: some View {
         VStack(spacing: 12) {
@@ -643,19 +645,12 @@ struct FirstRunEmpty: View {
                 .frame(width: 44, height: 44)
             Text(String(localized: "No tasks yet"))
                 .font(TendType.body.weight(.semibold))
-            Text(String(localized: "Start a task in Tend for Mac, or with the tend command in a terminal. It shows up here, and in Your turn when the agent needs you."))
-                .font(TendType.detail)
-                .foregroundStyle(TendInk.secondary)
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
-            if model.canStartWork, let startWork {
-                Button {
-                    startWork()
-                } label: {
-                    Label(String(localized: "Start Work"), systemImage: "play.fill")
-                }
-                .buttonStyle(.borderedProminent)
-                .accessibilityIdentifier("firstRunStartWork")
+            if !model.canStartWork {
+                Text(String(localized: "Start a task in Tend for Mac, or with the tend command in a terminal. It shows up here, and in Your turn when the agent needs you."))
+                    .font(TendType.detail)
+                    .foregroundStyle(TendInk.secondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .frame(maxWidth: .infinity)

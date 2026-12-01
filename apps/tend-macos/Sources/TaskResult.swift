@@ -310,7 +310,7 @@ struct TaskStart: Equatable, Sendable {
 
 // MARK: - Views
 
-/// The task page's Result: what changed in the checkout with View Changes,
+/// The task page's Result: what changed in the checkout with Review changes,
 /// the pull requests its agents recorded, and the results waiting to be
 /// accepted. Questions for the person come first, under Your turn.
 struct TaskResultSection: View {
@@ -373,9 +373,6 @@ struct TaskResultSection: View {
                 VStack(alignment: .leading, spacing: 10) {
                     ForEach(results) { decision in
                         card(decision)
-                        if let model, case .review(let item) = decision.source {
-                            ResultChangesView(reviewID: item.id, host: decision.host, model: model)
-                        }
                     }
                     if let finish {
                         let row = finish(results.map(\.id).joined(separator: ","))
@@ -420,7 +417,7 @@ struct TaskResultSection: View {
             summaryText
                 .frame(maxWidth: .infinity, alignment: .leading)
             if let viewChanges, canView {
-                Button("View Changes") { viewChanges(start) }
+                Button("Review changes") { viewChanges(start) }
                     .buttonStyle(.tendSecondary)
                     .controlSize(.small)
             }
@@ -594,7 +591,8 @@ extension FleetDecisionFeed {
         _ decision: FleetDecision,
         model: AppModel,
         openRevision: @escaping (FleetRevisionTarget) -> Void,
-        openAsker: (() -> Void)?
+        openAsker: (() -> Void)?,
+        autoLoadChanges: Bool = false
     ) -> FleetDecisionCard {
         FleetDecisionCard(
             decision: decision,
@@ -606,7 +604,9 @@ extension FleetDecisionFeed {
             openAsker: openAsker,
             decline: decision.isHumanRequest ? { [self] reason in await decline(decision, reason: reason, model: model) } : nil,
             dashboard: dashboard,
-            draft: drafts.row(for: decision.id)
+            draft: drafts.row(for: decision.id),
+            evidenceModel: model,
+            autoLoadChanges: autoLoadChanges
         )
     }
 }

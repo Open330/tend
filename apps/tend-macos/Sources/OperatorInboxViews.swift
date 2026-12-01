@@ -1,4 +1,4 @@
-// Inbox: commands sent to agents, peers' requests, and collaboration.
+// Messages: commands sent to agents and their replies.
 import AppKit
 import SwiftUI
 
@@ -27,8 +27,12 @@ struct TendOperatorInboxView: View {
     @State private var compactShowingDetail = false
     @State private var showingHostFailureDetails = false
 
+    private var messages: [TendOperatorMessage] {
+        model.operatorMessages.filter { !$0.isHumanRequest }
+    }
+
     private var visibleMessages: [TendOperatorMessage] {
-        let filtered = model.operatorMessages.filter { message in
+        let filtered = messages.filter { message in
             // Waiting shows only requests the agent can still answer; a
             // blocked/declined/failed request without a reply is an operator
             // decision and lives under Needs Action instead.
@@ -63,15 +67,15 @@ struct TendOperatorInboxView: View {
 
 
     private var unreadReplies: Int {
-        model.operatorMessages.lazy.filter(\.hasUnreadReply).count
+        messages.lazy.filter(\.hasUnreadReply).count
     }
 
     private var waitingReplies: Int {
-        model.operatorMessages.lazy.filter(\.isAwaitingAgentReply).count
+        messages.lazy.filter(\.isAwaitingAgentReply).count
     }
 
     private var humanDecisions: Int {
-        model.operatorMessages.lazy.filter(\.needsHumanDecision).count
+        messages.lazy.filter(\.needsHumanDecision).count
     }
 
     private var selectedMessage: TendOperatorMessage? {
@@ -81,7 +85,7 @@ struct TendOperatorInboxView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                Label("Operator Inbox", systemImage: "tray.full")
+                Label("Messages", systemImage: "tray.full")
                     .font(.headline)
                 inboxMetric(Text("\(unreadReplies) New"), unreadReplies, color: .orange)
                 inboxMetric(Text("\(waitingReplies) Waiting"), waitingReplies, color: .blue)
@@ -131,7 +135,6 @@ struct TendOperatorInboxView: View {
             reconcileMessageSelection()
         }
         .onChange(of: visibleMessages.map(\.id)) { _ in reconcileMessageSelection() }
-        .onChange(of: model.pendingOperatorMessageID) { _ in reconcileMessageSelection() }
         .onChange(of: scope) { _ in
             if !visibleMessages.contains(where: { $0.id == selectedMessageID }) {
                 compactShowingDetail = false
@@ -210,7 +213,7 @@ struct TendOperatorInboxView: View {
                         Button {
                             compactShowingDetail = false
                         } label: {
-                            Label("Inbox", systemImage: "chevron.left")
+                            Label("Messages", systemImage: "chevron.left")
                         }
                         .buttonStyle(.tendGhost)
                         Spacer()
@@ -244,7 +247,7 @@ struct TendOperatorInboxView: View {
 
             if visibleMessages.isEmpty {
                 ConsoleUnavailableView(
-                    title: model.operatorMessages.isEmpty ? LocalizedStringKey("No commands sent yet") : LocalizedStringKey("No matching commands"),
+                    title: messages.isEmpty ? LocalizedStringKey("No commands sent yet") : LocalizedStringKey("No matching commands"),
                     systemImage: "paperplane",
                     description: "Use Collaborate on an agent pane. Its reply will appear here without reopening that pane."
                 )
@@ -279,6 +282,7 @@ struct TendOperatorInboxView: View {
     private var operatorMessageDetail: some View {
         if let selectedMessage {
             OperatorMessageDetail(message: selectedMessage, model: model)
+                .id(selectedMessage.id)
         } else {
             ConsoleUnavailableView(
                 title: "Select a message",
@@ -290,15 +294,6 @@ struct TendOperatorInboxView: View {
     }
 
     private func reconcileMessageSelection() {
-        if let pending = model.pendingOperatorMessageID,
-           model.operatorMessages.contains(where: { $0.id == pending }) {
-            scope = .all
-            search = ""
-            selectedMessageID = pending
-            compactShowingDetail = true
-            model.pendingOperatorMessageID = nil
-            return
-        }
         if let selectedMessageID,
            visibleMessages.contains(where: { $0.id == selectedMessageID }) {
             return
@@ -308,7 +303,7 @@ struct TendOperatorInboxView: View {
 
     private var inboxScopePicker: some View {
         TendSegmented(selection: $scope, options: Array(Scope.allCases)) { Text($0.title) }
-            .accessibilityLabel("Inbox scope")
+            .accessibilityLabel("Messages")
     }
 
     private var inboxSearchField: some View {
@@ -329,28 +324,18 @@ private struct OperatorMessageRow: View {
     let selected: Bool
 
     private var request: TendCollaborationRequest { message.request }
-    private var statusColor: Color {
-        if request.asksPersonToDecide { return .orange }
-        if request.isOpenFYI { return .secondary }
-        if request.reply?.status == "completed" { return .green }
-        if ["blocked", "failed", "declined", "expired", "cancelled"].contains(request.status) {
-            return .red
-        }
-        if request.reply != nil { return .green }
-        return request.expectsReply ? .blue : .secondary
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 7) {
-                Circle().fill(statusColor).frame(width: 7, height: 7)
+                Circle().fill(message.inboxStatusColor).frame(width: 7, height: 7)
                 Text(message.counterpart.label)
                     .font(TendType.meta.weight(.semibold))
                     .lineLimit(1)
                 Spacer(minLength: 6)
-                Text(request.isOpenFYI ? String(localized: "FYI") : request.asksPersonToDecide ? String(localized: "Needs Action") : collaborationStatusLabel(request.reply?.status ?? request.status))
+                Text(message.inboxStatusTitle)
                     .font(TendType.detail.weight(.semibold))
-                    .foregroundStyle(statusColor)
+                    .foregroundStyle(message.inboxStatusColor)
                 Text(compactInboxTimestamp(request.createdAt))
                     .font(TendType.detail.monospacedDigit())
                     .foregroundStyle(.secondary)
@@ -370,7 +355,7 @@ private struct OperatorMessageRow: View {
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                Label("Sent", systemImage: "paperplane.fill")
+                Label(message.inboxRequestTitle, systemImage: "paperplane.fill")
                     .font(TendType.meta.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Text(inboxPreview(request.body))
@@ -402,10 +387,10 @@ private struct OperatorMessageRow: View {
                     (message.hasUnreadReply ? Color.orange : Color.primary).opacity(0.06),
                     in: RoundedRectangle(cornerRadius: 8)
                 )
-            } else if request.isOpenFYI {
+            } else if message.isOpenInboxFYI {
                 Label("FYI · not your turn", systemImage: "info.circle")
                     .font(TendType.detail).foregroundStyle(.secondary)
-            } else if request.asksPersonToDecide {
+            } else if message.isAwaitingHumanResponse {
                 Label("Your response is required", systemImage: "person.crop.circle.badge.exclamationmark")
                     .font(TendType.detail).foregroundStyle(.orange)
             } else if message.needsHumanDecision {
@@ -463,16 +448,6 @@ private struct OperatorMessageDetail: View {
         default: String(localized: "Open Context")
         }
     }
-    private var statusColor: Color {
-        if request.asksPersonToDecide { return .orange }
-        if request.isOpenFYI { return .secondary }
-        if request.reply?.status == "completed" { return .green }
-        if ["blocked", "failed", "declined", "expired", "cancelled"].contains(request.status) {
-            return .red
-        }
-        if request.reply != nil { return .green }
-        return request.expectsReply ? .blue : .secondary
-    }
 
     private var location: String {
         [message.counterpart.sessionName, message.counterpart.windowName, message.counterpart.pane]
@@ -483,11 +458,14 @@ private struct OperatorMessageDetail: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 9) {
-                Circle().fill(statusColor).frame(width: 8, height: 8)
+                Circle().fill(message.inboxStatusColor).frame(width: 8, height: 8)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(message.counterpart.label)
                         .font(.headline)
                         .lineLimit(1)
+                    Text(message.inboxStatusTitle)
+                        .font(TendType.detail.weight(.semibold))
+                        .foregroundStyle(message.inboxStatusColor)
                     Text(verbatim: "\(message.host.alias) · \(compactInboxTimestamp(request.createdAt))")
                         .font(TendType.detail)
                         .foregroundStyle(.secondary)
@@ -503,7 +481,7 @@ private struct OperatorMessageDetail: View {
                 } label: {
                     Label(openDestinationLabel, systemImage: "rectangle.and.hand.point.up.left")
                 }
-                .buttonStyle(.tendPrimary)
+                .buttonStyle(.tendSecondary)
                 .disabled(openDestination == nil)
             }
             .padding(.horizontal, 16)
@@ -529,12 +507,18 @@ private struct OperatorMessageDetail: View {
                     .font(TendType.detail)
                     .foregroundStyle(.secondary)
 
+                    if message.isCancelled {
+                        Label("This request was cancelled. No action is needed.", systemImage: "xmark.circle")
+                            .font(TendType.meta.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
+
                     OperatorMessageDetailSection(
-                        title: message.isHumanRequest ? "Request for you" : "Sent",
+                        title: message.inboxRequestTitle,
                         icon: "paperplane.fill",
                         timestamp: compactInboxTimestamp(request.createdAt),
                         source: request.body,
-                        tint: .accentColor
+                        tint: message.isCancelled ? .secondary : .accentColor
                     )
 
                     if let reply = request.reply {
@@ -545,11 +529,11 @@ private struct OperatorMessageDetail: View {
                             source: reply.body,
                             tint: message.hasUnreadReply ? .orange : .green
                         )
-                    } else if request.isOpenFYI {
+                    } else if message.isOpenInboxFYI {
                         Label("FYI: nothing to answer. Mark it seen from Home.", systemImage: "info.circle")
                             .font(TendType.meta.weight(.medium))
                             .foregroundStyle(.secondary)
-                    } else if request.asksPersonToDecide {
+                    } else if message.isAwaitingHumanResponse {
                         Button("Respond…") { replying = true }.buttonStyle(.tendPrimary)
                     } else if message.needsHumanDecision {
                         Label(
@@ -576,6 +560,9 @@ private struct OperatorMessageDetail: View {
             }
         }
         .background(Color(nsColor: .textBackgroundColor).opacity(0.28))
+        .onChange(of: message.isAwaitingHumanResponse) { needsResponse in
+            if !needsResponse { replying = false }
+        }
         .sheet(isPresented: $replying) {
             CollaborationReplyView(
                 request: request,
@@ -623,6 +610,32 @@ private struct OperatorMessageDetailSection: View {
 
 private func inboxPreview(_ value: String) -> String {
     TendMarkdownText.previewText(markdown: value)
+}
+
+private extension TendOperatorMessage {
+    var isOpenInboxFYI: Bool { !isCancelled && request.isOpenFYI }
+
+    var inboxRequestTitle: LocalizedStringKey {
+        if isOpenInboxFYI { return "FYI" }
+        guard isHumanRequest else { return "Sent" }
+        return isAwaitingHumanResponse ? "Request for you" : "Original request"
+    }
+
+    var inboxStatusTitle: String {
+        if isOpenInboxFYI { return String(localized: "FYI") }
+        return isAwaitingHumanResponse ? String(localized: "Needs Action") : collaborationStatusLabel(inboxStatus)
+    }
+
+    var inboxStatusColor: Color {
+        if isAwaitingHumanResponse { return .orange }
+        if isOpenInboxFYI { return .secondary }
+        if Self.inboxFailures.contains(inboxStatus) { return .red }
+        if request.reply != nil { return .green }
+        return request.expectsReply ? .blue : .secondary
+    }
+
+    var inboxStatus: String { isCancelled ? "cancelled" : request.reply?.status ?? request.status }
+    static let inboxFailures: Set<String> = ["blocked", "failed", "declined", "expired", "cancelled"]
 }
 
 /// "waiting_reply" -> "Waiting Reply", matching the status pill wording.

@@ -49,6 +49,23 @@ pub struct Args {
     json: bool,
 }
 
+impl Args {
+    pub(crate) fn first_task(prompt: String, cwd: PathBuf, agent: AgentProgram) -> Self {
+        Self {
+            prompt,
+            agent: Some(agent),
+            cwd: Some(cwd),
+            worktree: false,
+            shared_checkout: false,
+            yes: false,
+            work_id: None,
+            expect_head: None,
+            dry_run: false,
+            json: false,
+        }
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct TaskReceipt {
     identity: WorkIdentity,
@@ -256,5 +273,24 @@ fn print_preview(preview: &task_start::TaskPreview) {
     match preview.agent {
         Some(agent) => println!("Agent: {}", agent.label()),
         None => println!("Agent: choose one with --agent"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interactive_start_uses_the_selected_agent_and_checkout_with_permission_prompts() {
+        let project = PathBuf::from("project");
+        let args = Args::first_task(
+            "Check the build".into(),
+            project.clone(),
+            AgentProgram::Codex,
+        );
+        assert_eq!(args.prompt, "Check the build");
+        assert_eq!(args.cwd, Some(project));
+        assert_eq!(args.agent, Some(AgentProgram::Codex));
+        assert!(!args.worktree && !args.shared_checkout && !args.yes);
     }
 }

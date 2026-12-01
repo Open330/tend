@@ -722,10 +722,13 @@ struct TendFleetUpdate: Decodable, Sendable {
     let revision: UInt64?
     let resync: Bool?
     let mailboxRevision: UInt64?
+    /// The host's content stamp after this change (`fleet_host_revisions_v1`).
+    var contentRevision: UInt64? = nil
 
     enum CodingKeys: String, CodingKey {
         case host, state, revision, resync
         case mailboxRevision = "mailbox_revision"
+        case contentRevision = "content_revision"
     }
 }
 
@@ -1059,6 +1062,8 @@ struct TendIPCResponse: Decodable, Sendable {
     let output: TendSessionOutput?
     let capture: String?
     let fleet: TendFleetSnapshot?
+    /// Content stamp of each host in `fleet` (`fleet_host_revisions_v1`).
+    var fleetRevisions: [String: UInt64]? = nil
     let fleetResult: TendFleetCommandResult?
     let pipelineRuns: [TendPipelineRun]?
     let workOperation: TendWorkOperation?
@@ -1098,6 +1103,7 @@ struct TendIPCResponse: Decodable, Sendable {
         case bootID = "boot_id"
         case dashboardURL = "dashboard_url"
         case fleetResult = "fleet_result"
+        case fleetRevisions = "fleet_revisions"
         case pipelineRuns = "pipeline_runs"
         case workCommand = "work_command"
         case turnEvidence = "turn_evidence"
@@ -1276,7 +1282,9 @@ actor TendIPCClient {
     static let askCredentialCapability = "ask_one_turn_credential_v1"
     static let askConversationCapability = "ask_conversations_v1"
     static let askProvidersCapability = "ask_providers_v1"
+    static let askAGYCapability = "ask_agy_v1"
     static let fleetSubscribeCapability = "fleet_subscribe"
+    static let fleetHostRevisionsCapability = "fleet_host_revisions_v1"
     static let sessionWaitCapability = "session_wait_v1"
     static let askSubscribeCapability = "ask_subscribe"
     static let pipelineSubscribeCapability = "pipeline_subscribe"
@@ -1487,6 +1495,12 @@ actor TendIPCClient {
     }
 
     func executionSnapshot() async throws -> TendExecutionSnapshot {
+        try await fleetState().snapshot
+    }
+
+    /// The whole Fleet as an execution snapshot, with each host's content
+    /// stamp when the daemon has `fleet_host_revisions_v1` (else empty).
+    func fleetState() async throws -> (snapshot: TendExecutionSnapshot, revisions: [String: UInt64]) {
         if capabilities.contains("fleet_v1") {
             let request: [String: Any] = [
                 "protocol": Self.protocolVersion,
@@ -1494,16 +1508,35 @@ actor TendIPCClient {
             ]
             let data = try await rawCall(request)
             // Only the hosts whose JSON changed are decoded again.
-            if let hosts = try fleetHostCache.hosts(fromResponse: data) {
-                return TendExecutionSnapshot(hosts: hosts)
+            if let decoded = try fleetHostCache.decode(data, partial: false) {
+                return (TendExecutionSnapshot(hosts: decoded.hosts), decoded.revisions)
             }
             fleetHostCache.reset()
             let response = try Self.decodeResponse(data)
             if let fleet = response.fleet {
-                return TendExecutionSnapshot(hosts: fleet.hosts)
+                return (TendExecutionSnapshot(hosts: fleet.hosts), response.fleetRevisions ?? [:])
             }
         }
+        return (try await legacyExecutionSnapshot(), [:])
+    }
 
+    /// Only `aliases` (`fleet_host_revisions_v1`): the hosts the daemon still
+    /// has, in its order, and their content stamps. Nil from a daemon
+    /// without the capability.
+    func fleetHosts(_ aliases: [String]) async throws -> (hosts: [TendFleetHost], revisions: [String: UInt64])? {
+        guard capabilities.contains(Self.fleetHostRevisionsCapability) else { return nil }
+        let data = try await rawCall([
+            "protocol": Self.protocolVersion,
+            "kind": "fleet_snapshot",
+            "hosts": aliases,
+        ])
+        if let decoded = try fleetHostCache.decode(data, partial: true) { return decoded }
+        let response = try Self.decodeResponse(data)
+        guard let fleet = response.fleet else { throw TendIPCError.missingField("fleet") }
+        return (fleet.hosts, response.fleetRevisions ?? [:])
+    }
+
+    private func legacyExecutionSnapshot() async throws -> TendExecutionSnapshot {
         let response = try await call([
             "protocol": Self.protocolVersion,
             "kind": "snapshot",
@@ -2484,18 +2517,20 @@ actor TendIPCClient {
         }
     }
 
-    func askUpdates() throws -> AsyncThrowingStream<UInt64, Error> {
-        try revisionUpdates(kind: "ask_subscribe", capability: Self.askSubscribeCapability)
+    /// `onReady` fires once each subscription is acknowledged.
+    func askUpdates(onReady: (@Sendable (TendDaemonHello) -> Void)? = nil) throws -> AsyncThrowingStream<UInt64, Error> {
+        try revisionUpdates(kind: "ask_subscribe", capability: Self.askSubscribeCapability, onReady: onReady)
     }
 
     func supports(_ capability: String) -> Bool {
         capabilities.contains(capability)
     }
 
-    func pipelineUpdates() throws -> AsyncThrowingStream<UInt64, Error> {
+    func pipelineUpdates(onReady: (@Sendable (TendDaemonHello) -> Void)? = nil) throws -> AsyncThrowingStream<UInt64, Error> {
         try revisionUpdates(
             kind: "pipeline_subscribe",
-            capability: Self.pipelineSubscribeCapability
+            capability: Self.pipelineSubscribeCapability,
+            onReady: onReady
         )
     }
 
@@ -2556,7 +2591,8 @@ actor TendIPCClient {
 
     private func revisionUpdates(
         kind: String,
-        capability: String
+        capability: String,
+        onReady: (@Sendable (TendDaemonHello) -> Void)? = nil
     ) throws -> AsyncThrowingStream<UInt64, Error> {
         guard capabilities.contains(capability) else {
             throw TendIPCError.server("tendd does not support \(kind); update tend and restart tendd")
@@ -2576,6 +2612,7 @@ actor TendIPCClient {
                 path: path,
                 hello: hello,
                 request: subscribe,
+                onReady: onReady,
                 onLine: { data in
                     let update = try JSONDecoder().decode(TendRevisionUpdate.self, from: data)
                     continuation.yield(update.revision)

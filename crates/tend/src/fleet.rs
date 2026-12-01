@@ -1644,14 +1644,45 @@ pub struct FleetUpdate {
     pub resync: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mailbox_revision: Option<u64>,
+    /// Stamp of the host's content after this change (see
+    /// [`FleetStore::host_revisions`]). A client that already holds this host
+    /// at an equal or newer stamp can skip the update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_revision: Option<u64>,
 }
+
+/// Advertised when `fleet_snapshot` accepts a `hosts` filter, returns
+/// `fleet_revisions`, and Fleet updates carry `content_revision`.
+pub const FLEET_HOST_REVISIONS_CAPABILITY: &str = "fleet_host_revisions_v1";
 
 /// Central cache. Remote snapshots remain isolated per node and are never
 /// inserted into the local agent Store, preventing pane-id collisions and
 /// local reconciler/GC activity from mutating remote truth.
 pub struct FleetStore {
     hosts: RwLock<BTreeMap<String, FleetHostSnapshot>>,
+    /// Per-host content stamp, written only while `hosts` is write-locked and
+    /// read while it is read-locked, so a snapshot and its stamps agree.
+    /// Stamps come from one store-wide counter seeded with the start time,
+    /// so they keep increasing across a daemon restart.
+    stamps: std::sync::Mutex<ContentStamps>,
     updates: broadcast::Sender<FleetUpdate>,
+}
+
+struct ContentStamps {
+    next: u64,
+    hosts: BTreeMap<String, u64>,
+}
+
+impl ContentStamps {
+    fn bump(&mut self, alias: &str) -> u64 {
+        self.next += 1;
+        self.hosts.insert(alias.to_string(), self.next);
+        self.next
+    }
+
+    fn get(&self, alias: &str) -> Option<u64> {
+        self.hosts.get(alias).copied()
+    }
 }
 
 impl Default for FleetStore {
@@ -1664,8 +1695,14 @@ impl FleetStore {
     #[must_use]
     pub fn new() -> Self {
         let (updates, _) = broadcast::channel(512);
+        let seed = u64::try_from(OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000)
+            .unwrap_or_default();
         Self {
             hosts: RwLock::new(BTreeMap::new()),
+            stamps: std::sync::Mutex::new(ContentStamps {
+                next: seed,
+                hosts: BTreeMap::new(),
+            }),
             updates,
         }
     }
@@ -1680,14 +1717,35 @@ impl FleetStore {
     }
 
     pub async fn snapshot_selected(&self, selector: Option<&LabelSelector>) -> FleetSnapshot {
-        let mut hosts = self
-            .hosts
-            .read()
-            .await
+        self.snapshot_with_revisions(selector, None).await.0
+    }
+
+    /// The selected snapshot, optionally narrowed to `aliases`, with each
+    /// returned host's content stamp read under the same lock.
+    pub async fn snapshot_with_revisions(
+        &self,
+        selector: Option<&LabelSelector>,
+        aliases: Option<&[String]>,
+    ) -> (FleetSnapshot, BTreeMap<String, u64>) {
+        let guard = self.hosts.read().await;
+        let mut hosts = guard
             .values()
             .filter(|host| selector.is_none_or(|selector| selector.matches(&host.labels)))
+            .filter(|host| aliases.is_none_or(|aliases| aliases.contains(&host.alias)))
             .cloned()
             .collect::<Vec<_>>();
+        let revisions = {
+            let stamps = self.stamps();
+            hosts
+                .iter()
+                .filter_map(|host| {
+                    stamps
+                        .get(&host.alias)
+                        .map(|stamp| (host.alias.clone(), stamp))
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        drop(guard);
         // The controller is the operator's anchor and should not disappear
         // below alphabetically-earlier SSH aliases.
         hosts.sort_by(|left, right| {
@@ -1696,10 +1754,19 @@ impl FleetStore {
                 .cmp(&left.local)
                 .then(left.alias.cmp(&right.alias))
         });
-        FleetSnapshot {
-            generated_at: OffsetDateTime::now_utc(),
-            hosts,
-        }
+        (
+            FleetSnapshot {
+                generated_at: OffsetDateTime::now_utc(),
+                hosts,
+            },
+            revisions,
+        )
+    }
+
+    fn stamps(&self) -> std::sync::MutexGuard<'_, ContentStamps> {
+        self.stamps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<FleetUpdate> {
@@ -1746,13 +1813,17 @@ impl FleetStore {
         let alias = host.alias.clone();
         let state = host.state;
         let revision = host.remote.as_ref().map(|remote| remote.revision);
-        self.hosts.write().await.insert(alias.clone(), host);
+        let mut hosts = self.hosts.write().await;
+        hosts.insert(alias.clone(), host);
+        let content_revision = self.stamps().bump(&alias);
+        drop(hosts);
         let _ = self.updates.send(FleetUpdate {
             host: alias,
             state,
             revision,
             resync: false,
             mailbox_revision: None,
+            content_revision: Some(content_revision),
         });
     }
 
@@ -1768,6 +1839,7 @@ impl FleetStore {
             revision: host.remote.as_ref().map(|remote| remote.revision),
             resync: false,
             mailbox_revision: None,
+            content_revision: Some(self.stamps().bump(alias)),
         };
         drop(hosts);
         let _ = self.updates.send(update);
@@ -1781,9 +1853,26 @@ impl FleetStore {
         mutate: impl FnOnce(&mut FleetHostSnapshot),
     ) {
         let mut hosts = self.hosts.write().await;
-        if let Some(host) = hosts.get_mut(alias) {
-            mutate(host);
+        let Some(host) = hosts.get_mut(alias) else {
+            return;
+        };
+        let before = (host.state, host.mode, host.error.clone());
+        mutate(host);
+        // Bookkeeping only: a state or error flip (a same-payload snapshot
+        // bringing a degraded host back online) is visible and published.
+        if before == (host.state, host.mode, host.error.clone()) {
+            return;
         }
+        let update = FleetUpdate {
+            host: alias.to_string(),
+            state: host.state,
+            revision: host.remote.as_ref().map(|remote| remote.revision),
+            resync: false,
+            mailbox_revision: None,
+            content_revision: Some(self.stamps().bump(alias)),
+        };
+        drop(hosts);
+        let _ = self.updates.send(update);
     }
 
     /// Publish a content-free mailbox invalidation without rebuilding or
@@ -1797,6 +1886,7 @@ impl FleetStore {
             revision: host.remote.as_ref().map(|remote| remote.revision),
             resync: false,
             mailbox_revision: Some(mailbox_revision),
+            content_revision: self.stamps().get(alias),
         };
         drop(hosts);
         let _ = self.updates.send(update);
@@ -2178,6 +2268,70 @@ mod tests {
             }
         ));
         assert!(FLEET_CAPABILITIES.contains(&FLEET_DECISION_HISTORY_CLOSURES_CAPABILITY));
+    }
+
+    #[tokio::test]
+    async fn content_revisions_stamp_visible_changes_only() {
+        let store = FleetStore::new();
+        let mut updates = store.subscribe();
+        store
+            .upsert_host(host("local", true, BTreeMap::new()))
+            .await;
+        store
+            .upsert_host(host("remote", false, BTreeMap::new()))
+            .await;
+        let first = updates.recv().await.unwrap().content_revision.unwrap();
+        let second = updates.recv().await.unwrap().content_revision.unwrap();
+        assert!(second > first);
+
+        // The snapshot and its stamps agree, and the host filter narrows both.
+        let (all, revisions) = store.snapshot_with_revisions(None, None).await;
+        assert_eq!(all.hosts.len(), 2);
+        assert_eq!(revisions["local"], first);
+        assert_eq!(revisions["remote"], second);
+        let only = ["remote".to_string()];
+        let (one, revisions) = store.snapshot_with_revisions(None, Some(&only)).await;
+        assert_eq!(one.hosts.len(), 1);
+        assert_eq!(one.hosts[0].alias, "remote");
+        assert_eq!(revisions.len(), 1);
+
+        // Bookkeeping neither publishes nor moves the stamp.
+        store
+            .mutate_host_silent("remote", |host| host.latency_ms = Some(3))
+            .await;
+        assert!(updates.try_recv().is_err());
+        assert_eq!(
+            store.snapshot_with_revisions(None, None).await.1["remote"],
+            second
+        );
+
+        // A silent state flip is visible, so it is published and stamped.
+        store
+            .mutate_host_silent("remote", |host| host.state = FleetHostState::Degraded)
+            .await;
+        let flip = updates.recv().await.unwrap();
+        assert_eq!(flip.host, "remote");
+        let third = flip.content_revision.unwrap();
+        assert!(third > second);
+
+        store.mutate_host("local", |_| {}).await;
+        let fourth = updates.recv().await.unwrap().content_revision.unwrap();
+        assert!(fourth > third);
+
+        // A mailbox notice reports the current stamp without moving it.
+        store.notify_mailbox("local", 9).await;
+        let mailbox = updates.recv().await.unwrap();
+        assert_eq!(mailbox.mailbox_revision, Some(9));
+        assert_eq!(mailbox.content_revision, Some(fourth));
+
+        // A restarted daemon's stamps continue above the old ones (they are
+        // seeded with the start time in microseconds).
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        let restarted = FleetStore::new();
+        restarted
+            .upsert_host(host("local", true, BTreeMap::new()))
+            .await;
+        assert!(restarted.snapshot_with_revisions(None, None).await.1["local"] > fourth);
     }
 
     #[tokio::test]

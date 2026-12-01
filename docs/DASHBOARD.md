@@ -260,6 +260,7 @@ already enforces env-beats-flag for the fields it covers).
 | `token`              | string  | unset (required with `token`/`public_read`) | `--dashboard-token` / `TEND_DASHBOARD_TOKEN` |
 | `allow_public`       | bool    | `false`            | `--allow-public` / `TEND_DASHBOARD_ALLOW_PUBLIC`                |
 | `pane_cache_ttl_ms`  | u64     | `2000`             | (TOML only)                                                     |
+| `work_projects`     | array of strings | `[]` | (TOML only, see [Approved project folders](#approved-project-folders)) |
 
 ## How "global" works
 
@@ -709,15 +710,14 @@ two scopes:
   `POST /api/device/home/reviewed` `{"id", "review_key"}` marks one Looks
   Good exactly as Home's `/api/home/reviewed` does: the unit must be on
   the board tendd builds now with that key (else 404, or 409 when it
-  changed since), the record names the device, and the audit says so. A device only shows the
-  backlog: starting a planned Work names an existing Work, which only the
-  operator routes do. `GET /api/device` lists what the dashboard serves the
+  changed since), the record names the device, and the audit says so. **Open
+  task on dashboard** links to the exact planned task card on the operator
+  dashboard. Starting an existing task still requires operator access. `GET /api/device` lists what the dashboard serves the
   device in `features` (`home` and `task_finish` always, `capture` and
   `work` when Fleet runs). It also serves
   starting new work, which runs agents with permissions bypassed:
   `GET /api/device/work-options?host=…` (whether `allow_work_start` is on,
-  the host's pipelines by name, and the project folders its agents already
-  work in) and `POST /api/device/work` `{"idempotency_key": "<uuid>",
+  the host's pipelines by name, and its [approved project folders](#approved-project-folders)) and `POST /api/device/work` `{"idempotency_key": "<uuid>",
   "host", "project", "pipeline", "request"}`:
   - **New work only.** The dashboard mints the Work id (`phone-MMDD-…`) and
     launches with `new_only`, which tendd refuses for an id that exists.
@@ -750,14 +750,26 @@ Pairing is shaped like the OAuth device authorization grant (RFC 8628),
 with tend's own endpoints: no secret passes through a link, the clipboard
 or another app.
 
-1. The app sends `POST /auth/devices/request` `{"name": "…", "platform":
+1. On a dashboard you operate, open **Settings → Pair a phone**. On the
+   phone, open Tend and select **Scan connection QR code** to scan it in
+   the app. The QR code contains just the dashboard address. You can also
+   enter it manually.
+   Use the dashboard's HTTPS address on a network your phone can reach.
+   The default local address is reachable only on the host. See
+   [Public bind with token-protected reads](#public-bind-with-fully-token-protected-reads-lan--vpn)
+   for the bind and access settings. Serve the phone-facing address over
+   trusted HTTPS.
+   The phone then sends `POST /auth/devices/request` `{"name": "…", "platform":
    "ios"}` and gets `{device_code, user_code, expires_in, interval}`. It
-   keeps the device code and shows the user code (`BCDF-GHJK`).
+   reports address and connection errors before it shows a code. It keeps
+   the device code and shows the user code (`BCDF-GHJK`). New dashboards
+   also return `work_start` so the phone can preview whether task starts
+   are enabled.
    It may add `"scope": "operate"` to ask for hosts and new work; anything
    else asks for `decide`.
-2. An operator opens **Manage access…** in Settings and types the code
-   under **Devices**. The dashboard first looks it up without granting
-   anything (`POST /api/devices/lookup` `{"user_code": "…"}`: the name,
+2. Enter the code in the dashboard's pairing dialog. The dashboard first
+   looks it up and shows the requested scope and whether an operating
+   device can start tasks. The lookup grants nothing (`POST /api/devices/lookup` `{"user_code": "…"}`: the name,
    platform, requested scope and when it asked), then the operator approves
    that request (`POST /api/devices/approve` `{"user_code": "…", "scope":
    "decide" | "operate"}`). For a device that asked for `operate`, the
@@ -809,6 +821,26 @@ Paired devices are stored in SQLite at
 the device id, name, platform, who approved it, the times, and the SHA-256
 of its token, never the token. The file is created when the first device
 pairs. `/api/access` reports `capabilities.device_pairing`.
+
+### Approved project folders
+
+On the host that should run tasks, add existing absolute folder paths to
+the operator's Tend config. A running agent is optional.
+
+```toml
+[dashboard]
+allow_work_start = true
+work_projects = ["/home/you/projects/example"]
+```
+
+Restart tendd after changing the dashboard host's config. On an online
+control-mode Fleet host, set `work_projects` in the config used by the
+host's `tend work options --json`. The dashboard host's
+`allow_work_start` setting controls whether phones can launch. Phone team
+launches also need a configured pipeline on the selected host.
+Registered folders appear first in the project picker, followed by
+folders discovered from existing agents. If the list is empty, use
+**Refresh projects** in the phone's task composer after registering a folder.
 
 ### Push notifications (iOS)
 

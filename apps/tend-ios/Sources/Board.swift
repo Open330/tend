@@ -192,6 +192,7 @@ struct BoardUnit: Decodable, Hashable, Sendable, Identifiable {
     let agents: [BoardAgent]
     let helpers: [BoardAgent]
     let providerApprovals: [TendProviderApproval]
+    let hasProviderApproval: Bool
     /// Whom the person would talk to; nil when nobody is on the stage.
     let focus: BoardAgent?
     let since: Date?
@@ -219,6 +220,7 @@ struct BoardUnit: Decodable, Hashable, Sendable, Identifiable {
         case id, lane, title, headline, stages, repo, agents, helpers, focus, since, recent, reviewed, source, authority
         case laterRevision = "later_revision"
         case providerApprovals = "provider_approvals"
+        case hasProviderApproval = "has_provider_approval"
         case reviewKey = "review_key"
         case hostAliases = "host_aliases"
         case agentKinds = "agent_kinds"
@@ -258,6 +260,7 @@ struct BoardUnit: Decodable, Hashable, Sendable, Identifiable {
         repo = ((try? values.decodeIfPresent(String.self, forKey: .repo)) ?? nil).flatMap { $0.isEmpty ? nil : $0 }
         hostAliases = (try? values.decodeIfPresent([String].self, forKey: .hostAliases)) ?? nil ?? []
         providerApprovals = (try? values.decodeIfPresent([TendProviderApproval].self, forKey: .providerApprovals)) ?? []
+        hasProviderApproval = flag(.hasProviderApproval) || !providerApprovals.isEmpty
         agentKinds = (try? values.decodeIfPresent([String].self, forKey: .agentKinds)) ?? nil ?? []
         agents = refs(.agents)
         helpers = refs(.helpers)
@@ -420,12 +423,28 @@ struct BacklogRecord: Decodable, Hashable, Sendable, Identifiable {
 
     var id: String { "\(workspace ?? "")/\(work)" }
     var titleText: String { title?.nonEmpty ?? work }
+
+    func operatorURL(at origin: ServerOrigin) -> URL? {
+        var url = URLComponents(url: origin.endpoint("/home"), resolvingAgainstBaseURL: false)
+        var link = URLComponents()
+        link.queryItems = [URLQueryItem(name: "item", value: "backlog:" + id)]
+        // Web uses URLSearchParams, which decodes a bare plus as a space.
+        url?.percentEncodedFragment = link.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        return url?.url
+    }
 }
 
 /// One item in a lane.
 enum BoardItem: Hashable, Sendable, Identifiable {
     case unit(BoardUnit)
     case decision(PendingDecision)
+
+    var turnCategory: TurnFilter {
+        switch self {
+        case .unit(let unit): .waiting(hasApproval: unit.hasProviderApproval)
+        case .decision(let decision): decision.turnCategory
+        }
+    }
 
     var later: LaterCard? {
         switch self {

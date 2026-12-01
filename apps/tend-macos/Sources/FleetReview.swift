@@ -49,7 +49,7 @@ enum FleetReviewMode: String, CaseIterable, Identifiable, Sendable {
     var title: String {
         switch self {
         case .cards: String(localized: "Cards")
-        case .inbox: String(localized: "Inbox")
+        case .inbox: String(localized: "List")
         case .digest: String(localized: "Digest")
         }
     }

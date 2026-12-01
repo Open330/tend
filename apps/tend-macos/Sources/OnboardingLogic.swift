@@ -4,8 +4,8 @@ import Foundation
 // MARK: - Preferences and the launch decision
 
 /// What opens by itself on launch: a short What's New after an upgrade
-/// that has highlights. A first run opens nothing: Home's Start a task box
-/// is the first screen, and the Welcome guide waits in Help and on Home
+/// that has highlights. A first run opens Home, and the Welcome guide waits
+/// in Help and on Home
 /// (docs/proposals/APPROACHABLE.md, P1).
 enum OnboardingLaunchPresentation: Equatable, Sendable {
     case whatsNew(version: String)
@@ -168,6 +168,18 @@ enum TendWhatsNew {
 
     static var catalog: [Release] {
         [
+            Release(version: "0.10.49", highlights: [
+                Highlight(
+                    systemImage: "checklist",
+                    title: String(localized: "Return to the review you opened"),
+                    detail: String(localized: "Dashboard sign-in returns you to the original review, and the Mac Inbox shows when a request was canceled.")
+                ),
+                Highlight(
+                    systemImage: "bubble.left.and.bubble.right",
+                    title: String(localized: "Use Antigravity in Global Ask"),
+                    detail: String(localized: "Select Antigravity CLI in Ask to start and continue a conversation with agy.")
+                ),
+            ]),
             Release(version: "0.10.0", highlights: [
                 Highlight(
                     systemImage: "character.cursor.ibeam",
@@ -368,8 +380,7 @@ enum OnboardingChecklist {
         command: "brew install tmux"
     )
 
-    /// Each provider's own documented install command. Antigravity ships as
-    /// an app with its CLI inside, so it has no line here.
+    /// Each provider's documented standalone CLI install command.
     static let agentInstalls: [OnboardingInstallCommand] = [
         OnboardingInstallCommand(
             program: "claude",
@@ -377,6 +388,11 @@ enum OnboardingChecklist {
             command: "curl -fsSL https://claude.ai/install.sh | bash"
         ),
         OnboardingInstallCommand(program: "codex", displayName: "Codex", command: "npm install -g @openai/codex"),
+        OnboardingInstallCommand(
+            program: TendAgentProgram.agy.rawValue,
+            displayName: TendAgentProgram.agy.pickerTitle,
+            command: AskProviderEngine.agyInstallCommand
+        ),
         OnboardingInstallCommand(
             program: "opencode",
             displayName: "OpenCode",

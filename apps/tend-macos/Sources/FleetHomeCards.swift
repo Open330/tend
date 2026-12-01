@@ -397,8 +397,6 @@ struct FleetDecisionDetail: View {
     let card: FleetDecisionCard
     var openAsker: (() -> Void)?
     let close: () -> Void
-    /// Reads a reported result's changes under the card; nil shows none.
-    var model: AppModel? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -430,9 +428,6 @@ struct FleetDecisionDetail: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     card
-                    if let model, case .review(let item) = decision.source {
-                        ResultChangesView(reviewID: item.id, host: decision.host, model: model)
-                    }
                 }
                 .padding(16)
                 .frame(maxWidth: .infinity, alignment: .leading)

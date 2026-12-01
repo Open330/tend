@@ -1456,7 +1456,7 @@ struct TendIPCTests {
 
     @Test
     func operatorInboxSeparatesHumanDecisionsFromOrdinaryReplies() throws {
-        func message(replyStatus: String) throws -> TendOperatorMessage {
+        func message(replyStatus: String, requestStatus: String? = nil) throws -> TendOperatorMessage {
             let request = try JSONDecoder().decode(
                 TendCollaborationRequest.self,
                 from: Data("""
@@ -1464,7 +1464,7 @@ struct TendIPCTests {
                   "id":"request-\(replyStatus)",
                   "from":{"agent_kind":"unknown","agent_session_id":"__tend_console__","pane":"console","room":{"host":"tmux","window_id":"@4"},"console":true},
                   "to":{"agent_kind":"codex","agent_session_id":"agent-17","pane":"%17","room":{"host":"tmux","window_id":"@4"},"alias":"impl"},
-                  "kind":"review","body":"Review this","expects_reply":true,"work_mode":"read_only","status":"\(replyStatus)","created_at":"2026-08-31T10:00:00Z",
+                  "kind":"review","body":"Review this","expects_reply":true,"work_mode":"read_only","status":"\(requestStatus ?? replyStatus)","created_at":"2026-08-31T10:00:00Z",
                   "reply":{"status":"\(replyStatus)","body":"Result","at":"2026-08-31T10:01:00Z"}
                 }
                 """.utf8)
@@ -1495,6 +1495,10 @@ struct TendIPCTests {
         #expect(try message(replyStatus: "blocked").needsHumanDecision)
         #expect(try message(replyStatus: "declined").needsHumanDecision)
         #expect(!(try message(replyStatus: "completed").needsHumanDecision))
+        let cancelled = try message(replyStatus: "failed", requestStatus: "cancelled")
+        #expect(cancelled.isCancelled)
+        #expect(!cancelled.needsHumanDecision)
+        #expect(!cancelled.isAwaitingAgentReply)
     }
 
     @Test
@@ -2649,7 +2653,7 @@ private let onboardingTestReleases = [
 ]
 
 @Test func onboardingOpensNothingOnFirstLaunch() {
-    // Home's Start a task box is the first screen; the guide waits in Help.
+    // The first run opens Home. The guide is available from Help.
     #expect(OnboardingPreferences.launchPresentation(
         currentVersion: "0.2.0", completedVersion: nil, releases: onboardingTestReleases
     ) == nil)
@@ -4120,7 +4124,7 @@ func remoteShellHostsListOnlyReachableFleetHosts() {
     #expect(model.remoteShellHosts.map(\.alias) == ["alpha", "zeta"])
 }
 
-@Test func shellRowStateTextDescribesExitOutcome() {
+@Test func shellRowStateTextDescribesAttachmentAndExit() {
     func session(exited: Bool, status: Int32?, attached: Int = 0) -> TendSession {
         TendSession(
             id: "s",
@@ -4138,7 +4142,7 @@ func remoteShellHostsListOnlyReachableFleetHosts() {
     #expect(session(exited: true, status: 0).shellStateText == "Exited")
     #expect(session(exited: true, status: nil).shellStateText == "Exited")
     #expect(session(exited: true, status: 130).shellStateText == "Exited with status 130")
-    #expect(session(exited: false, status: nil).shellStateText == "Running")
+    #expect(session(exited: false, status: nil).shellStateText == "Running · Detached")
     #expect(session(exited: false, status: nil, attached: 2).shellStateText == "2 attached")
 }
 
@@ -4539,6 +4543,43 @@ func askProviderExecutablePathDetectionSkipsThePathProbe() throws {
 }
 
 @Test
+func askAGYUsesCLILoginAndRequiresDaemonSupport() throws {
+    let engine = AskProviderEngine.agy
+    #expect(engine.kind == .cli)
+    #expect(engine.defaultExecutable == "agy")
+    #expect(engine.defaultCredentialEnv.isEmpty)
+    #expect(engine.defaultModel == nil)
+    #expect(!engine.takesCredential)
+    #expect(!engine.credentialRequired)
+    #expect(engine.logo == .antigravity)
+
+    let row = try JSONDecoder().decode(TendAskProvider.self, from: Data(#"""
+    {"id":"agy","title":"Antigravity CLI (agy)","engine":"agy","kind":"cli",
+     "executable":"agy","credential_env":"","builtin":true}
+    """#.utf8))
+    #expect(row.id == "agy")
+    #expect(!row.takesCredential)
+    #expect(row.offersCLILogin)
+    #expect(!row.isConfigured)
+    #expect(!TendAskProvider.apple.offersCLILogin)
+    #expect(TendAskProvider.claude.offersCLILogin)
+    #expect(TendAskProvider(rawValue: "agy")?.environmentKey == "")
+    #expect(TendAskProvider(rawValue: "agy")?.title == "Antigravity CLI (agy)")
+    #expect(!AskProviderStore.availableEngines(listed: TendAskProvider.builtIn, supportsAGY: false).contains(.agy))
+    #expect(!AskProviderStore.availableEngines(listed: [.agy], supportsAGY: false).contains(.agy))
+    #expect(AskProviderStore.availableEngines(listed: [row], supportsAGY: false).contains(.agy))
+
+    let legacy = try JSONDecoder().decode(TendAskProvider.self, from: Data(#"""
+    {"id":"agy","engine":"anthropic","kind":"api","credential_env":"ANTHROPIC_API_KEY"}
+    """#.utf8))
+    #expect(legacy.takesCredential)
+    #expect(legacy.keychainAccount == row.keychainAccount)
+    #expect(!AskProviderStore.availableEngines(listed: [legacy], supportsAGY: false).contains(.agy))
+    #expect(AskProviderStore.availableEngines(listed: [legacy], supportsAGY: true).contains(.agy))
+    #expect(AskProviderDraft.suggestedIdentifier(for: .agy, taken: [legacy.id]) == "agy-2")
+}
+
+@Test
 func askAppleEngineIsAKeylessCLIShippedInTheBundle() throws {
     let engine = AskProviderEngine.apple
     #expect(engine.kind == .cli)
@@ -4690,7 +4731,7 @@ func askProviderDraftValidatesIdsTheWayTheDaemonDoes() {
     #expect(draft.validationMessage(taken: none)?.isEmpty == false)
 
     // The engine supplies every default the sheet only hints at.
-    #expect(AskProviderEngine.allCases.map(\.rawValue) == ["claude", "codex", "anthropic", "openai", "apple"])
+    #expect(AskProviderEngine.allCases.map(\.rawValue) == ["claude", "codex", "agy", "anthropic", "openai", "apple"])
     // The Gemini CLI engine was removed from tendd; a stored id no longer decodes.
     #expect(AskProviderEngine(rawValue: "gemini") == nil)
     #expect(AskProviderEngine.codex.defaultExecutable == "codex")

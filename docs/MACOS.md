@@ -39,7 +39,7 @@ The native workspace follows two proven desktop navigation patterns:
   unit of work (a solo agent counts as a one-stage unit) is a card in one of
   three lanes, **Your turn**, **In progress** and **Finished**, grouped by
   project, with an inspector (answer a waiting agent, send work back, mark it
-  **Looks Good**), **Start Work**, and the Review sheet (⇧⌘R). The Work list has no rail entry of its own; Home manages Work units,
+  **Looks Good**), **Start task**, and the Review sheet (⇧⌘R). The Work list has no rail entry of its own; Home manages Work units,
   and the list column folds while Home or a Work page is focused.
 - **Your turn** also holds the daemon's decision queue (`decision_queue_v1`,
   see [REVIEW](REVIEW.md#one-queue)): questions agents asked the person
@@ -84,10 +84,10 @@ The native workspace follows two proven desktop navigation patterns:
   is not shown when the backlog is empty or the daemon has none.
 - Below Home, VS Code's Activity Bar pattern switches one contextual sidebar
   at a time while the editor area remains stable. Tend applies that to
-  **Explore**, **Inbox**, **Ask**, **Shells**, and **Files**, with a filter scoped
-  to the active context. Explore owns topology and host registration; Inbox owns the
-  operator's sent commands, durable replies, and agents that require operator
-  attention; Ask owns Global Ask conversations, which are questions to a
+  **Explore**, **Messages**, **Ask**, **Shells**, and **Files**. Explore owns topology
+  and host registration. Messages holds the operator's sent commands and durable
+  replies. Home’s **Your turn** has **Questions**, **Approvals**, and **Results**
+  filters. Ask owns Global Ask conversations, which are questions to a
   provider rather than requests from an agent. Explore already uses hosts as its
   roots, so it does not duplicate them in a separate Hosts activity.
 - Lens separates resource navigation from contextual details and supports
@@ -113,7 +113,7 @@ The detail area is deliberately task-oriented:
   replies. The small session cards lead with the most urgent/current outcome
   and open this report instead of truncating a multi-agent window into two
   indistinguishable pane rows.
-- **Inbox** is an operator queue rather than another agent list. It reads the
+- **Messages** reads the
   console's sent mailbox once per reachable host, deduplicates requests,
   and exposes waiting, replied, and unread states. Opening a command returns
   to its exact agent pane; reading a reply uses the durable collaboration get
@@ -125,8 +125,9 @@ The detail area is deliberately task-oriented:
 - **Shell** is the interactive native Ghostty surface owned by a tendd PTY.
   It also has a read-only **Raw** mode for the bounded PTY output stream.
 
-The app opens on Home (above). **Work Templates**, opened from **Start
-Work**, reads `tend work options --json` through the bundled CLI and draws
+The app opens on Home. **Start task** starts one local agent in the selected
+project. Choose **Task options** to pick a host, team, or route. **Work
+Templates** reads `tend work options --json` through the bundled CLI and draws
 every configured pipeline as a launchable card: the agents are
 laid out in the stages tend will start them in (one column per `after`
 level), with the routes that select the pipeline underneath and a **Start…**
@@ -134,7 +135,7 @@ button that opens the sheet with that pipeline preselected. The config file
 stays the source of truth; the app never keeps its own copy of routes or
 pipelines.
 
-**Start Work** collects the stable Work id, project folder, optional
+The team and route form collects the stable Work id, project folder, optional
 workspace, pipeline, external issue reference, and initial task. Typing a
 Work id shows the route it would take (`Route ^eng- → pipeline triad →
 workspace webapp → own git worktree`), the workspace field suggests the
@@ -219,7 +220,7 @@ and code blocks only as presentation intents that SwiftUI `Text` ignores, so
 Tend rebuilds those block boundaries before display: `TendMarkdownText` keeps
 a single line-limited `Text` for cards and inspectors, and
 `ReadableMarkdownContent` renders full block layouts (including pipe tables)
-for the Inbox and Ask conversations. The user-facing vocabulary is **Hosts**;
+for Messages and Ask conversations. The user-facing vocabulary is **Hosts**;
 `fleet` survives only in protocol and type names.
 
 Selecting a new item opens it as a replaceable preview tab. Pinning preserves
@@ -227,9 +228,8 @@ the tab while another Work, Agent, Host, or Shell is inspected. `Command-Shift-P
 opens the workspace command palette, and each sidebar context supports text and
 status filters (`All`, `Attention`, `Active`); in Ask, Active is a
 conversation still being answered and Attention one whose last turn failed.
-Every attention count reads one summary (`TendAttentionSummary`). The Inbox
-badge and the menu bar show what needs the
-person — agents that need them, peers' requests for a decision, and unread
+Every attention count reads one summary (`TendAttentionSummary`). The Messages
+badge counts unread replies. The menu bar shows what needs the person — agents that need them, peers' requests for a decision, and unread
 replies — even when another context is selected; commands still waiting on an
 agent are listed but not counted. Explore's badge counts unread panes, the
 Dock both (each once), and the Ask badge questions still being answered. Editor tab
@@ -427,12 +427,14 @@ which release a user is running.
 
 ## Headless providers and API keys
 
-Global Ask uses the installed `claude` and `codex` CLIs in their
+Global Ask uses the installed `claude`, `codex`, and `agy` CLIs in their
 structured non-interactive modes, the Anthropic and OpenAI APIs with a key, or
 Apple Intelligence through the bundled `tend-afm` helper on macOS 26 or later
 (see [Configuration](CONFIGURATION.md)). The app augments a GUI-launched tendd PATH with
 `~/.local/bin`, `~/.cargo/bin`, and Homebrew locations, while preserving
-normal Claude Code/Codex CLI sign-in.
+normal CLI sign-in. Antigravity CLI (agy) uses the account signed in on
+the daemon host and always runs Ask turns in plan mode with the terminal
+sandbox requested.
 
 When `[ask].enabled` is absent or false, the Ask view shows an explicit
 **Enable & Reload** action instead of allowing the first question to fail.
@@ -527,7 +529,7 @@ The workbench's **Navigate** and **Editor** menus list the available shortcuts:
 | `⌘\` | Split the active editor to the right |
 | `⌘⌥Enter` | Keep the preview editor open (pin) |
 | `⌘W` | Close the editor, without terminating its session |
-| `⌘⇧1` / `⌘⇧2` / `⌘⇧3` | Open Home / Ask / Inbox |
+| `⌘⇧1` / `⌘⇧2` / `⌘⇧3` | Open Home / Ask / Messages |
 | `⌘⇧F` | Focus the sidebar filter |
 | `⌘Enter` | Send from the focused pane/work prompt composer |
 
@@ -604,10 +606,18 @@ and resize control remain responsive while that lane waits.
 ## Event-driven refresh and render budget
 
 Tend.app opens compact `fleet_subscribe`, `pipeline_subscribe`, and
-`ask_subscribe` streams after its initial coherent load. Host update bursts
-are coalesced for 75 ms and capped at four snapshot reads per second. A slow
-15-second full reconciliation repairs stream disconnects and lag gaps; it is
-not the primary freshness path. Collaboration revisions travel per host, so
+`ask_subscribe` streams after its initial coherent load, and re-reads each
+stream's data once whenever that stream is acknowledged. Host update bursts
+are coalesced for 75 ms and capped at four snapshot reads per second. With
+`fleet_host_revisions_v1`, every Fleet update names the host's content stamp:
+an update at or below the stamp the app already holds is skipped, and
+otherwise only the changed hosts are read (`fleet_snapshot` with `hosts`),
+with native sessions re-read only when the local host moved. Lag, a host
+joining or leaving, or an older daemon reads the whole Fleet. A slow
+15-second reconciliation repairs stream disconnects and lag gaps; it is not
+the primary freshness path. While a stream is live, that turn skips the reads
+the stream already carries (the Fleet, Ask history, pipeline runs); the whole
+Fleet is still read every five minutes, and after any failed Fleet read. Collaboration revisions travel per host, so
 the operator inbox and an open Collaborate module re-read only the affected
 host rather than polling every mailbox every two seconds. Inbox safety
 reconciliation runs at most once per minute even when Inbox is not visible, and equal
@@ -767,8 +777,8 @@ information. These requests do not fabricate a waiting agent state. The app
 reads the human incoming queue as well as operator-sent requests from every
 registered Fleet host, including hosts with no remaining terminal panes.
 
-They appear in Work Attention, Inbox > Needs Action, and the Dock badge. A
-notification opens the exact host/request in Inbox, where Respond records a
+They appear in Home’s **Your turn** and the Dock badge. A notification
+opens the exact host/request on Home, where the decision card records a
 human reply through the existing durable collaboration protocol. There is no
 notification action that blindly types an approval into the terminal. Reading,
 opening or dismissing the banner does not resolve the request. Each Mac keeps

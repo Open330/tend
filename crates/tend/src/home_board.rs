@@ -1606,6 +1606,18 @@ fn turn_unit(
         return None;
     }
     let mut item = unit_json(unit, agents, reviewed, now, approvals);
+    // A remote approval still categorizes the unit. Actionable card
+    // details stay in the existing local-only provider_approvals field.
+    let has_approval = unit.agents.iter().chain(&unit.helpers).any(|&i| {
+        let agent = &agents[i];
+        waiting
+            .get(&(agent.host.alias.as_str(), agent.session()))
+            .and_then(|entry| entry["provider_approvals"].as_array())
+            .is_some_and(|cards| !cards.is_empty())
+    });
+    if has_approval {
+        item["has_provider_approval"] = json!(true);
+    }
     if let Some(entry) =
         focus.and_then(|agent| waiting.get(&(agent.host.alias.as_str(), agent.session())))
     {
@@ -2013,8 +2025,25 @@ type TurnEntry = (bool, Option<OffsetDateTime>, usize, Option<String>, Value);
 
 /// The whole board: lanes of units and decisions in the Mac's order,
 /// grouped by project, with each unit's fold flags and reviewed mark.
-#[allow(clippy::too_many_lines)] // FleetBoard.works + yourTurn + lanes, in that order
 pub fn build(input: &BoardInput) -> Value {
+    draft(input).finish(input.reviewed.as_ref())
+}
+
+/// The board's units, sorted into lanes, before the reviewed marks are
+/// known: a caller that looks the marks up by the finished units' keys
+/// ([`BoardDraft::finished_keys`]) finishes the same draft with them
+/// instead of building the board twice.
+pub struct BoardDraft<'a> {
+    input: &'a BoardInput,
+    now: OffsetDateTime,
+    agents: Vec<Hosted<'a>>,
+    units: Vec<Unit>,
+}
+
+/// Group and sort `input`'s agents into units: everything [`build`] does
+/// that does not depend on the reviewed marks.
+#[must_use]
+pub fn draft(input: &BoardInput) -> BoardDraft<'_> {
     let now = input.now.unwrap_or_else(OffsetDateTime::now_utc);
     let coverage = Coverage::new(input);
     let agents = hosted_agents(input, &coverage, now);
@@ -2079,140 +2108,171 @@ pub fn build(input: &BoardInput) -> Value {
             by_time.then(a.id.cmp(&b.id))
         })
     });
-    let approvals: HashMap<&str, &Vec<Value>> = input
-        .decisions
-        .iter()
-        .filter(|section| section.get("local").and_then(Value::as_bool) == Some(true))
-        .filter_map(|section| section.pointer("/queue/items").and_then(Value::as_array))
-        .flatten()
-        .filter(|item| str_of(item, "kind") == Some("agent_waiting"))
-        .filter_map(|item| {
-            Some((
-                str_of(item, "session_id")?,
-                item.get("provider_approvals")?.as_array()?,
-            ))
-        })
-        .collect();
-    let scoped_waiting = waiting_entries(input);
-    let reviewed = input.reviewed.as_ref();
-    let decisions = decisions(input, &agents);
-    // FYIs are not the person's turn: their own lane, oldest first, until
-    // the person marks each seen (C1-A, apps/shared/Design/COUNTS.md).
-    let fyi_items: Vec<(Option<String>, bool, Value)> = decisions
-        .iter()
-        .filter(|d| d.fyi)
-        .map(|d| (d.repo.clone(), d.system, decision_json(d)))
-        .collect();
-    // Your turn: decisions and units, the longest wait first; tend's own
-    // asks after everything an agent asked; a decision first on a tie.
-    let mut turn: Vec<TurnEntry> = Vec::new();
-    for (position, decision) in decisions.iter().enumerate().filter(|(_, d)| !d.fyi) {
-        turn.push((
-            decision.system,
-            decision.since,
-            position,
-            decision.repo.clone(),
-            decision_json(decision),
-        ));
+    BoardDraft {
+        input,
+        now,
+        agents,
+        units,
     }
-    let offset = decisions.len();
-    for (position, unit) in units
-        .iter()
-        .filter(|u| u.lane == Lane::NeedsYou)
-        .enumerate()
-    {
-        let Some(item) = turn_unit(unit, &agents, reviewed, now, &approvals, &scoped_waiting)
-        else {
-            continue;
-        };
-        turn.push((
-            false,
-            unit.since,
-            offset + position,
-            unit.repo.clone(),
-            item,
-        ));
-    }
-    turn.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-    // Questions nobody can answer (`subject_check_v1`) stay in the lane for
-    // older clients, which list them as before, but are not the person's
-    // turn: a client that knows them folds them into their own group.
-    let needs_count = turn
-        .iter()
-        .filter(|entry| entry.4.pointer("/entry/unanswerable").is_none())
-        .count();
-    let mut counts = counts_json(&turn, &units, reviewed, input, now);
-    counts["fyi"] = json!(fyi_items.len());
-    let fyi_lane = json!({"count": fyi_items.len(), "groups": grouped(fyi_items)});
-    let needs_you = grouped(
-        turn.into_iter()
-            .map(|(system, _, _, repo, item)| (repo, system, item))
-            .collect(),
-    );
-    let lane_of = |lane: Lane| {
-        let items: Vec<(Option<String>, bool, Value)> = units
+}
+
+impl BoardDraft<'_> {
+    /// The review keys of the finished units, to look their marks up: the
+    /// keys [`finished_keys`] reads from the built board.
+    #[must_use]
+    pub fn finished_keys(&self) -> Vec<String> {
+        self.units
             .iter()
-            .filter(|u| u.lane == lane)
-            .map(|u| {
-                (
-                    u.repo.clone(),
-                    false,
-                    unit_json(u, &agents, reviewed, now, &approvals),
-                )
+            .filter(|unit| unit.lane == Lane::Finished)
+            .map(|unit| review_key(&unit.id, &unit.revision))
+            .collect()
+    }
+
+    /// The whole board, with `reviewed` as the accepted review marks
+    /// (`None` when the review store could not be read).
+    #[must_use]
+    #[allow(clippy::too_many_lines)] // FleetBoard.works + yourTurn + lanes, in that order
+    pub fn finish(self, reviewed: Option<&HashSet<String>>) -> Value {
+        let BoardDraft {
+            input,
+            now,
+            agents,
+            units,
+        } = self;
+        let approvals: HashMap<&str, &Vec<Value>> = input
+            .decisions
+            .iter()
+            .filter(|section| section.get("local").and_then(Value::as_bool) == Some(true))
+            .filter_map(|section| section.pointer("/queue/items").and_then(Value::as_array))
+            .flatten()
+            .filter(|item| str_of(item, "kind") == Some("agent_waiting"))
+            .filter_map(|item| {
+                Some((
+                    str_of(item, "session_id")?,
+                    item.get("provider_approvals")?.as_array()?,
+                ))
             })
             .collect();
-        let count = items.len();
-        json!({"count": count, "groups": grouped(items)})
-    };
-    let mut projects: Vec<String> = units
-        .iter()
-        .filter_map(|u| u.repo.clone())
-        .chain(decisions.iter().filter_map(|d| d.repo.clone()))
-        .collect();
-    projects.sort();
-    projects.dedup();
-    json!({
-        "generated_at": format_time(Some(now)),
-        "hosts": input.hosts.iter().map(|h| json!({
-            "alias": h.alias, "local": h.local, "state": h.state, "error": h.error,
-            "mode": h.mode, "tend_version": h.tend_version,
-        })).collect::<Vec<_>>(),
-        "lanes": {
-            "needs_you": {"count": needs_count, "groups": needs_you},
-            // Declared FYIs, outside Your turn and its number.
-            "fyi": fyi_lane,
-            "running": lane_of(Lane::Running),
-            "finished": lane_of(Lane::Finished),
-        },
-        "backlog": backlog_json(input, &units),
-        "projects": projects,
-        "reviewed_marks": input.reviewed.is_some(),
-        // The numbers every client shows, one meaning each (PARITY P3,
-        // apps/shared/Design/COUNTS.md): a lane header says its count and
-        // the badge says `your_turn`.
-        "counts": counts,
-        // What each host's queue covers and could not read, so a client can
-        // tell an empty Your turn from one it could not see.
-        "decision_hosts": input.decisions.iter().map(|section| json!({
-            "alias": section.get("alias"),
-            "local": section.get("local"),
-            "control": section.get("control"),
-            "decides_reviews": section.get("decides_reviews"),
-            "approval_dashboard": section.get("approval_dashboard"),
-            "covers": section.get("covers"),
-            "truncated": section.pointer("/queue/truncated"),
-            "unavailable": section.get("unavailable"),
-            // `subject_check_v1`: folded questions can be kept here, and
-            // closed while `[review] close_unanswerable` is on; their exact
-            // count even when the list was cut.
-            "subject_check": section.get("subject_check"),
-            "close_unanswerable": section.get("close_unanswerable"),
-            // Another host's: why Keep or Close all cannot be sent there.
-            "unanswerable_note": section.get("unanswerable_note"),
-            "unanswerable_count": section.pointer("/queue/unanswerable_count"),
-        })).collect::<Vec<_>>(),
-        "agent_count": agents.len(),
-    })
+        let scoped_waiting = waiting_entries(input);
+        let decisions = decisions(input, &agents);
+        // FYIs are not the person's turn: their own lane, oldest first, until
+        // the person marks each seen (C1-A, apps/shared/Design/COUNTS.md).
+        let fyi_items: Vec<(Option<String>, bool, Value)> = decisions
+            .iter()
+            .filter(|d| d.fyi)
+            .map(|d| (d.repo.clone(), d.system, decision_json(d)))
+            .collect();
+        // Your turn: decisions and units, the longest wait first; tend's own
+        // asks after everything an agent asked; a decision first on a tie.
+        let mut turn: Vec<TurnEntry> = Vec::new();
+        for (position, decision) in decisions.iter().enumerate().filter(|(_, d)| !d.fyi) {
+            turn.push((
+                decision.system,
+                decision.since,
+                position,
+                decision.repo.clone(),
+                decision_json(decision),
+            ));
+        }
+        let offset = decisions.len();
+        for (position, unit) in units
+            .iter()
+            .filter(|u| u.lane == Lane::NeedsYou)
+            .enumerate()
+        {
+            let Some(item) = turn_unit(unit, &agents, reviewed, now, &approvals, &scoped_waiting)
+            else {
+                continue;
+            };
+            turn.push((
+                false,
+                unit.since,
+                offset + position,
+                unit.repo.clone(),
+                item,
+            ));
+        }
+        turn.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        // Questions nobody can answer (`subject_check_v1`) stay in the lane for
+        // older clients, which list them as before, but are not the person's
+        // turn: a client that knows them folds them into their own group.
+        let needs_count = turn
+            .iter()
+            .filter(|entry| entry.4.pointer("/entry/unanswerable").is_none())
+            .count();
+        let mut counts = counts_json(&turn, &units, reviewed, input, now);
+        counts["fyi"] = json!(fyi_items.len());
+        let fyi_lane = json!({"count": fyi_items.len(), "groups": grouped(fyi_items)});
+        let needs_you = grouped(
+            turn.into_iter()
+                .map(|(system, _, _, repo, item)| (repo, system, item))
+                .collect(),
+        );
+        let lane_of = |lane: Lane| {
+            let items: Vec<(Option<String>, bool, Value)> = units
+                .iter()
+                .filter(|u| u.lane == lane)
+                .map(|u| {
+                    (
+                        u.repo.clone(),
+                        false,
+                        unit_json(u, &agents, reviewed, now, &approvals),
+                    )
+                })
+                .collect();
+            let count = items.len();
+            json!({"count": count, "groups": grouped(items)})
+        };
+        let mut projects: Vec<String> = units
+            .iter()
+            .filter_map(|u| u.repo.clone())
+            .chain(decisions.iter().filter_map(|d| d.repo.clone()))
+            .collect();
+        projects.sort();
+        projects.dedup();
+        json!({
+            "generated_at": format_time(Some(now)),
+            "hosts": input.hosts.iter().map(|h| json!({
+                "alias": h.alias, "local": h.local, "state": h.state, "error": h.error,
+                "mode": h.mode, "tend_version": h.tend_version,
+            })).collect::<Vec<_>>(),
+            "lanes": {
+                "needs_you": {"count": needs_count, "groups": needs_you},
+                // Declared FYIs, outside Your turn and its number.
+                "fyi": fyi_lane,
+                "running": lane_of(Lane::Running),
+                "finished": lane_of(Lane::Finished),
+            },
+            "backlog": backlog_json(input, &units),
+            "projects": projects,
+            "reviewed_marks": reviewed.is_some(),
+            // The numbers every client shows, one meaning each (PARITY P3,
+            // apps/shared/Design/COUNTS.md): a lane header says its count and
+            // the badge says `your_turn`.
+            "counts": counts,
+            // What each host's queue covers and could not read, so a client can
+            // tell an empty Your turn from one it could not see.
+            "decision_hosts": input.decisions.iter().map(|section| json!({
+                "alias": section.get("alias"),
+                "local": section.get("local"),
+                "control": section.get("control"),
+                "decides_reviews": section.get("decides_reviews"),
+                "approval_dashboard": section.get("approval_dashboard"),
+                "covers": section.get("covers"),
+                "truncated": section.pointer("/queue/truncated"),
+                "unavailable": section.get("unavailable"),
+                // `subject_check_v1`: folded questions can be kept here, and
+                // closed while `[review] close_unanswerable` is on; their exact
+                // count even when the list was cut.
+                "subject_check": section.get("subject_check"),
+                "close_unanswerable": section.get("close_unanswerable"),
+                // Another host's: why Keep or Close all cannot be sent there.
+                "unanswerable_note": section.get("unanswerable_note"),
+                "unanswerable_count": section.pointer("/queue/unanswerable_count"),
+            })).collect::<Vec<_>>(),
+            "agent_count": agents.len(),
+        })
+    }
 }
 
 /// The review keys of the board's finished units, to look their marks up.

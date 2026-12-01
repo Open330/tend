@@ -127,7 +127,7 @@
 # your account.
 # [ask]
 # enabled = true
-# agent = "claude"          # claude | codex | anthropic | openai | apple
+# agent = "claude"          # claude | codex | anthropic | openai | apple | agy
 #                           # (apple: the Mac's own models, macOS 26+, no key);
 #                           # ←/→ switches at runtime
 # cwd = "~"                 # where the headless process runs; defaults to $HOME
@@ -342,9 +342,12 @@
 # Hide agents that aren't bound to a tmux pane (Claude SDK sub-processes,
 # agents launched outside tmux). Default true because picker actions
 # can't target them anyway; the footer surfaces a `+N paneless` count so
-# they remain discoverable. `tend watch --include-paneless` reveals them
-# for one invocation without flipping this flag.
+# they remain discoverable. Shift+P toggles them and `--include-paneless`
+# starts with them shown.
 # hide_paneless = true
+# Show agents idle for over a day in local watch. Shift+E toggles the fold
+# at runtime. `--fold-earlier` folds at launch and `--all` shows them.
+# show_earlier = true
 
 # Animate the state glyph in the `tend watch` TUI: a spinning braille dot for
 # `working` and a rotating half-circle for `starting`. Purely a watch-TUI
@@ -461,6 +464,8 @@
 # permissions bypassed. Requires [[route]] and [pipeline.*] to be
 # configured; see docs/PIPELINE.md.
 # allow_work_start = false
+# Register existing project folders on this host for dashboard and phone starts.
+# work_projects = ["/home/you/projects/example"]
 
 # External sinks. Default off — none of these forward data anywhere
 # unless you explicitly opt in.

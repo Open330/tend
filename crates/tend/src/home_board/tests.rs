@@ -56,6 +56,31 @@ fn items(board: &Value, lane: &str) -> Vec<Value> {
 }
 
 #[test]
+fn remote_provider_approval_is_classified_without_a_local_action_card() {
+    let b = board(BoardInput {
+        hosts: vec![host(
+            "mini",
+            false,
+            vec![agent("a", "%1", "waiting_choice", "check status", 10)],
+            vec![pane("%1", "/w/tend")],
+        )],
+        decisions: vec![json!({
+            "alias": "mini",
+            "local": false,
+            "queue": {"items": [{
+                "kind": "agent_waiting", "session_id": "a", "state": "waiting_choice",
+                "provider_approvals": [{"id": "approval"}]
+            }]}
+        })],
+        ..Default::default()
+    });
+    let turn = items(&b, "needs_you");
+    assert_eq!(turn[0]["id"], "agent:mini:a");
+    assert_eq!(turn[0]["has_provider_approval"], true);
+    assert_eq!(turn[0]["provider_approvals"], json!([]));
+}
+
+#[test]
 fn solo_agents_take_the_lane_of_their_state() {
     let b = board(BoardInput {
         hosts: vec![host(
@@ -342,6 +367,31 @@ fn reviewed_marks_use_the_macs_key() {
     });
     assert_eq!(items(&reviewed, "finished")[0]["reviewed"], true);
     assert_eq!(items(&reviewed, "finished")[0]["requested_by_person"], true);
+}
+
+#[test]
+fn a_draft_names_the_finished_keys_and_finishes_into_the_built_board() {
+    // `/api/home` looks the marks up from the draft, then finishes that
+    // same draft: one grouping pass, and the board `build` would give.
+    let finished = json!({"agent_session_id": "d", "kind": "claude_code", "pane": "%3", "state": "idle",
+                           "last_prompt": "fix toast", "last_response": "done", "state_entered_at": at(10)});
+    let running = json!({"agent_session_id": "e", "kind": "codex", "pane": "%4", "state": "running",
+                          "last_prompt": "port it", "state_entered_at": at(5)});
+    let mut input = BoardInput {
+        hosts: vec![host("mba", true, vec![finished, running], vec![])],
+        now: Some(now()),
+        ..Default::default()
+    };
+    let keys = draft(&input).finished_keys();
+    assert_eq!(keys, finished_keys(&build(&input)));
+    assert_eq!(keys.len(), 1);
+    let reviewed = HashSet::from([keys[0].clone()]);
+    let finished_once = draft(&input).finish(Some(&reviewed));
+    input.reviewed = Some(reviewed);
+    assert_eq!(finished_once, build(&input));
+    assert_eq!(items(&finished_once, "finished")[0]["reviewed"], true);
+    input.reviewed = None;
+    assert_eq!(draft(&input).finish(None), build(&input));
 }
 
 fn hex_of(bytes: &[u8]) -> String {

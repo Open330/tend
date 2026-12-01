@@ -5,9 +5,9 @@
 // Windows app, in which case the page never sees it) or the OIDC operator
 // session cookie. Everything an agent wrote is set with textContent only.
 
-import { boardAttention, buildBoard, byProject, digest, fromServerBoard, historyComplete, hostHue, keepPayload, LANES, productOf, replyTarget, reviewQueue, sameTarget, seenPayload, TEND_PROJECT, withLater } from "./home-board.mjs";
+import { blockerHandoff, blockerTarget, boardAttention, buildBoard, byProject, digest, fromServerBoard, historyComplete, hostHue, keepPayload, LANES, productOf, replyTarget, reviewQueue, sameTarget, seenPayload, TEND_PROJECT, turnCategory, withLater } from "./home-board.mjs";
 import { languageOf, relativeTime, stringsFor, textOf } from "./home-strings.mjs";
-import { itemHash, linkedHostOf, linkedItemOf, safeHref } from "./needs-model.mjs";
+import { itemHash, linkedHostOf, linkedItemOf, reviewReturnTarget, safeHref } from "./needs-model.mjs";
 import { mountExplore } from "./explore.mjs";
 import { MESSAGES_PATH, messagesReturnPath } from "./messages-model.mjs";
 import { legacyLink } from "./legacy-link.mjs";
@@ -38,6 +38,7 @@ const state = {
   readOnly: false,
   selected: null,
   lane: "needsYou",
+  turnFilter: "all",
   layout: "emphasis",
   /// Which page of the shell is showing: home, explore or settings.
   route: "home",
@@ -458,7 +459,7 @@ function canWrite() {
   return operatorAccess(state.data.access);
 }
 
-// Looks Good marks a finished unit of the daemon's board. Where /api/access
+// Mark reviewed marks a finished unit of the daemon's board. Where /api/access
 // answers, it takes write authority; where it is not forwarded (the Windows
 // app's proxy forwards the board and this mark, nothing else of the
 // operator's), the board read itself is the proof: tendd serves it only to
@@ -723,7 +724,7 @@ function composer(unit) {
     row.append(cancel, primary);
   } else {
     // Return: the note is optional.
-    primary = button(S.returnVerb, () => {
+    primary = button(S.returnForChanges, () => {
       const body = { disposition: "returned" };
       if (area.value.trim()) body.note = area.value;
       decide(unit, reviewPath, body, S.returned);
@@ -912,7 +913,7 @@ function answering(unit, surface = "board") {
     const row = el("div", "row");
     row.append(
       button(S.accept, () => decide(unit, `/api/decisions/reviews/${encodeURIComponent(unit.id)}`, { disposition: "accepted" }, S.accepted), "btn"),
-      button(S.returnEllipsis, () => open(unit, "return", null, null), "btn ghost"),
+      button(S.returnForChanges, () => open(unit, "return", null, null), "btn ghost"),
     );
     nodes.push(row);
   }
@@ -930,13 +931,14 @@ function decisionMenu(unit) {
 /// A question or a result to review. `emphasis`: the status-emphasis card
 /// (FleetDecisionCard.emphasisBody); otherwise the plain card the details
 /// panel shows.
-function decisionCard(unit, emphasis = state.layout === "emphasis", surface = "board") {
+function decisionCard(unit, emphasis = state.layout === "emphasis", surface = "board", autoLoadChanges = false) {
   const key = cardKey(unit);
   const busy = state.busy.has(key);
   const card = el("article", `card decision${emphasis ? " emphasis needsYou" : ""}${busy ? " busy" : ""}`);
   card.dataset.id = unit.id;
   card.dataset.host = unit.host;
   const question = unit.decision === "question";
+  const changes = unit.decision === "review" ? resultChanges(unit, autoLoadChanges) : null;
   if (emphasis) {
     const head = el("div", "e-kind");
     head.append(icon(question ? "question-fill" : "checklist"), el("span", "kind", kindWord(unit)));
@@ -946,7 +948,9 @@ function decisionCard(unit, emphasis = state.layout === "emphasis", surface = "b
     card.append(head, el("div", "e-title", tx(unit.title)));
     const inset = el("div", "inset");
     if (unit.checks) inset.append(checksBox(unit.checks));
-    inset.append(...account(unit), ...answering(unit, surface));
+    inset.append(...account(unit));
+    if (changes) inset.append(changes);
+    inset.append(...answering(unit, surface));
     card.append(inset);
     const result = resultLine(key);
     if (result) card.append(result);
@@ -967,7 +971,9 @@ function decisionCard(unit, emphasis = state.layout === "emphasis", surface = "b
   if (menu) head.append(menu);
   card.append(head);
   if (unit.checks) card.append(checksBox(unit.checks));
-  card.append(el("div", "d-title", tx(unit.title)), ...account(unit), ...answering(unit, surface));
+  card.append(el("div", "d-title", tx(unit.title)), ...account(unit));
+  if (changes) card.append(changes);
+  card.append(...answering(unit, surface));
   const result = resultLine(key);
   if (result) card.append(result);
   return card;
@@ -1069,7 +1075,8 @@ function decidedCard(unit) {
   card.append(el("div", "e-title", tx(unit.title)));
   const inset = el("div", "inset");
   const outcome = el("div", "outcome");
-  outcome.append(icon(unit.outcome === "accepted" || unit.outcome === "answered" ? "check" : "turn"), el("span", null, outcomeText(unit)));
+  const positive = ["accepted", "answered", "reviewed"].includes(unit.outcome);
+  outcome.append(icon(positive ? "check" : "turn"), el("span", null, outcomeText(unit)));
   inset.append(outcome);
   if (unit.taskLeftOpen) inset.append(el("div", "task-note", S.taskLeftOpen(unit.taskLeftOpen)));
   card.append(inset);
@@ -1085,6 +1092,10 @@ function decidedCard(unit) {
     el("span", "when", when(unit.since)),
   ]));
   return card;
+}
+
+function canAllowProviderPermission() {
+  return canDecide() && (canWrite() || state.data.decisions?.can_allow_provider_permissions === true);
 }
 
 function permissionCards(unit) {
@@ -1114,7 +1125,7 @@ function permissionCards(unit) {
       }
     };
     if (!state.results.get(key)?.ok && canDecide()) {
-      if (canWrite() || state.data.decisions?.can_allow_provider_permissions === true) {
+      if (canAllowProviderPermission()) {
         actions.append(button(S.allowOnce, () => submit("allow_once"), "btn primary"));
       }
       actions.append(button(S.denyPermission, () => submit("deny"), "btn"));
@@ -1193,6 +1204,41 @@ function noteText(note) {
   return String(note.text || "");
 }
 
+function turnFilterControls() {
+  const controls = el("div", "seg turn-filters");
+  controls.setAttribute("role", "group");
+  controls.setAttribute("aria-label", S.yourTurn);
+  for (const [filter, label] of [
+    ["all", S.scopeAll], ["questions", S.questions], ["approvals", S.approvals], ["results", S.results],
+  ]) {
+    const option = button(label, () => {
+      state.turnFilter = filter;
+      const selected = findSelected(state.selected);
+      if (selected?.lane === "needsYou" && filter !== "all" && turnCategory(selected) !== filter) state.selected = null;
+      render();
+      document.querySelector(`.turn-filters [data-turn-filter="${filter}"]`)?.focus();
+    });
+    option.dataset.turnFilter = filter;
+    option.setAttribute("aria-pressed", String(state.turnFilter === filter));
+    controls.append(option);
+  }
+  return controls;
+}
+
+function filterTurnLane(data) {
+  const matching = (units) => units?.filter((unit) => turnCategory(unit) === state.turnFilter);
+  return {
+    ...data,
+    groups: data.groups.map((group) => ({ ...group, units: matching(group.units) })).filter((group) => group.units.length),
+    older: matching(data.older),
+    overdue: matching(data.overdue),
+    deferred: matching(data.deferred),
+    account: matching(data.account),
+    cantAnswer: null,
+    fyi: null,
+  };
+}
+
 function renderLane(lane, data) {
   const [title, sub, empty] = LANE_WORDS[lane];
   // Anything to show, folded or not: Finished's count is its main list
@@ -1204,6 +1250,8 @@ function renderLane(lane, data) {
   const head = el("header", "lane-head");
   const count = laneCountText(lane, data);
   head.append(el("h2", null, S[title]), el("span", "count", count), el("span", "sub", S[sub]));
+  const filtered = lane === "needsYou" && state.turnFilter !== "all";
+  if (filtered) data = filterTurnLane(data);
   const body = el("div", "lane-body");
   const error = state.errors[lane === "needsYou" ? "decisions" : lane === "running" ? "fleet" : "history"];
   if (error) {
@@ -1220,6 +1268,9 @@ function renderLane(lane, data) {
     line.append(el("span", null, noteText(note)));
     body.append(line);
   }
+  if (filtered && !data.groups.length && ![data.older, data.overdue, data.deferred, data.account].some((units) => units?.length)) {
+    body.append(el("div", "lane-empty", S.noMatchingDecisions));
+  }
   const several = data.groups.length > 1;
   for (const group of data.groups) {
     if (several) {
@@ -1231,11 +1282,11 @@ function renderLane(lane, data) {
     for (const unit of group.units) body.append(unitCard(unit));
   }
   // "Nothing needs you" only when every queue was read whole.
-  if (!any && !error && !(lane === "needsYou" && state.board?.partial)) body.append(el("div", "lane-empty", S[empty]));
+  if (!filtered && !any && !error && !(lane === "needsYou" && state.board?.partial)) body.append(el("div", "lane-empty", S[empty]));
   // The group, or only what the last Close all did once it emptied the
   // group: that report stays until the person dismisses it.
   if (data.cantAnswer?.count) body.append(cantAnswerSection(data.cantAnswer));
-  else if (state.results.has(CANT_ANSWER_KEY)) body.append(cantAnswerReport());
+  else if (lane === "needsYou" && !filtered && state.results.has(CANT_ANSWER_KEY)) body.append(cantAnswerReport());
   const fyi = lane === "needsYou" ? fyiSection(data.fyi) : null;
   if (fyi) body.append(fyi);
   const fold = (list, open, show, hide, toggle, count = list?.length) => {
@@ -1286,7 +1337,9 @@ function renderLane(lane, data) {
       render();
     }, "btn ghost small fold"));
   }
-  section.append(head, body);
+  section.append(head);
+  if (lane === "needsYou") section.append(turnFilterControls());
+  section.append(body);
   return section;
 }
 
@@ -1461,6 +1514,7 @@ function renderBacklog(records) {
   for (const record of records) {
     const card = el("article", "card backlog-card");
     const key = `backlog:${record.workspace}/${record.work}`;
+    card.dataset.id = `backlog:${record.workspace ?? ""}/${record.work}`;
     const top = el("div", "title-row");
     top.append(el("div", "e-title", record.title || record.work));
     if (record.priority != null) top.append(el("span", "pill", `P${record.priority}`));
@@ -1503,7 +1557,7 @@ function renderBacklog(records) {
 const SCOPES = [["today", "scopeToday"], ["day", "scopeDay"], ["week", "scopeWeek"], ["all", "scopeAll"]];
 /// Three ways through the same results (FleetReviewMode); the Mac's
 /// default is the digest.
-const REVIEW_MODES = [["digest", "rvModeDigest", "list"], ["cards", "rvModeCards", "stack"], ["inbox", "rvModeInbox", "tray"]];
+const REVIEW_MODES = [["digest", "rvModeDigest", "list"], ["cards", "rvModeCards", "stack"], ["inbox", "rvModeList", "tray"]];
 const REVIEW_MODE_KEY = "tend.home.review.mode";
 
 /// Review counts every finished result, whatever Home's host and project
@@ -1688,7 +1742,7 @@ function reviewBlock(title, ...content) {
   return block;
 }
 
-/// Looks Good, Later, Send Back and Open, with their keys
+/// Mark reviewed, Later, Send Back and Open, with their keys
 /// (FleetReviewButtons), and the reply when Send Back is open.
 function reviewButtons(unit) {
   const key = `reviewed:${unit.id}`;
@@ -1700,7 +1754,7 @@ function reviewButtons(unit) {
   };
   row.append(hint(button(S.rvLater, () => reviewActions.later(unit), "btn", "clock"), "H"));
   if (canWrite()) {
-    const back = hint(button(S.sendBack, () => {
+    const back = hint(button(S.sendFeedback, () => {
       state.review.sendingBack = !state.review.sendingBack;
       renderReviewSheet();
     }, "btn", "uturn"), "R");
@@ -1715,7 +1769,7 @@ function reviewButtons(unit) {
   }
   row.append(el("span", "spacer"));
   if (canMarkReviewed()) {
-    const good = hint(button(S.looksGood, () => reviewActions.looksGood(unit), "btn primary", "check"), "E");
+    const good = hint(button(S.markReviewed, () => reviewActions.looksGood(unit), "btn primary", "check"), "E");
     good.disabled = state.busy.has(key);
     row.append(good);
   }
@@ -1846,7 +1900,7 @@ function reviewDigest(queue) {
         renderReviewSheet();
       }, "btn ghost small"),
       el("span", "spacer"),
-      button(S.rvMarkSelected, () => {
+      button(S.markReviewed, () => {
         state.review.checked = new Set();
         checked.forEach(reviewActions.looksGood);
       }, "btn primary small"),
@@ -1879,8 +1933,8 @@ function digestRow(unit) {
   line.append(text, el("span", "when", when(unit.since)));
   if (canMarkReviewed()) {
     const good = button("", () => reviewActions.looksGood(unit), "btn ghost icon-only", "check");
-    good.title = S.looksGood;
-    good.setAttribute("aria-label", `${S.looksGood}: ${tx(unit.title)}`);
+    good.title = S.markReviewed;
+    good.setAttribute("aria-label", `${S.markReviewed}: ${tx(unit.title)}`);
     good.disabled = state.busy.has(key);
     line.append(good);
   }
@@ -1905,7 +1959,7 @@ function digestRow(unit) {
   return row;
 }
 
-/// The review keys (FleetReviewKey): E or L Looks Good, H Later, J/K next
+/// The review keys (FleetReviewKey): E or L Mark reviewed, H Later, J/K next
 /// and previous, R Send Back, O or Return Open; the arrows and Space do the
 /// same. Typing in a field and modified keys are left alone.
 function reviewKey(event) {
@@ -2136,7 +2190,7 @@ function replyComposer(unit, key, target) {
     area.maxLength = 16384;
     area.placeholder = target.kind === "answer" ? S.yourAnswer : S.nextInstruction;
     area.value = draft?.text || "";
-    const send = button(target.kind === "answer" ? S.answerVerb : S.sendBack, () => sendToPane(target, area.value, key, unit.id), "btn primary");
+    const send = button(target.kind === "answer" ? S.answerVerb : S.sendFeedback, () => sendToPane(target, area.value, key, unit.id), "btn primary");
     // A draft being sent is frozen (FleetReplyDraft.pending).
     area.disabled = state.busy.has(key);
     const sync = () => (send.disabled = !area.value.trim() || state.busy.has(key));
@@ -2298,16 +2352,16 @@ function evidenceAllowed(unit) {
 const evidenceBoxes = new Map();
 
 function refillEvidence(key) {
-  for (const [box, unit] of evidenceBoxes.get(key) || []) fillChanges(box, unit);
+  for (const [box, { unit, autoLoad }] of evidenceBoxes.get(key) || []) fillChanges(box, unit, autoLoad);
 }
 
-async function loadEvidence(unit) {
+async function loadEvidence(unit, openIn = null) {
   const key = evidenceKey(unit);
   const entry = state.evidence.get(key);
   if (entry?.loading || entry?.data) return;
   const epoch = state.accessEpoch;
   const token = {};
-  state.evidence.set(key, { loading: true, token, open: entry?.open || false });
+  state.evidence.set(key, { loading: true, token, openIn: openIn ?? entry?.openIn ?? null });
   refillEvidence(key);
   const host = unit.remote ? `?host=${encodeURIComponent(unit.host)}` : "";
   let next;
@@ -2328,7 +2382,7 @@ async function loadEvidence(unit) {
     state.evidence.delete(key);
     return refillEvidence(key);
   }
-  state.evidence.set(key, { ...next, open: state.evidence.get(key)?.open || false });
+  state.evidence.set(key, { ...next, openIn: state.evidence.get(key)?.openIn ?? null });
   refillEvidence(key);
 }
 
@@ -2352,17 +2406,17 @@ function retryEvidence(unit) {
 /// What a reported result changed, from the host that holds it: a summary
 /// line with where it was read, then on request the files and the patch.
 /// Paths and the patch are text, never markup.
-export function resultChanges(unit) {
+export function resultChanges(unit, autoLoad = true) {
   const box = el("div", "result-changes");
   const key = evidenceKey(unit);
   if (!evidenceBoxes.has(key)) evidenceBoxes.set(key, new Map());
-  evidenceBoxes.get(key).set(box, unit);
-  fillChanges(box, unit);
-  if (!state.evidence.has(key) && evidenceAllowed(unit)) queueMicrotask(() => loadEvidence(unit));
+  evidenceBoxes.get(key).set(box, { unit, autoLoad });
+  fillChanges(box, unit, autoLoad);
+  if (autoLoad && !state.evidence.has(key) && evidenceAllowed(unit)) queueMicrotask(() => loadEvidence(unit));
   return box;
 }
 
-function fillChanges(box, unit) {
+function fillChanges(box, unit, autoLoad) {
   const key = evidenceKey(unit);
   if (!evidenceAllowed(unit)) {
     state.evidence.delete(key);
@@ -2370,7 +2424,12 @@ function fillChanges(box, unit) {
     return;
   }
   const entry = state.evidence.get(key);
+  const surface = autoLoad ? "detail" : "board";
   const retry = () => button(S.tryAgain, () => retryEvidence(unit), "btn small ghost");
+  if (!entry && !autoLoad) {
+    box.replaceChildren(button(S.reviewChanges, () => loadEvidence(unit, surface), "btn small", "diff"));
+    return;
+  }
   if (!entry || entry.loading) {
     box.replaceChildren(el("div", "sub", S.readingChanges));
     return;
@@ -2394,13 +2453,15 @@ function fillChanges(box, unit) {
   const line = el("div", "row");
   line.append(icon("diff"), el("span", "summary", S.changesSummary(summary.files || 0, summary.added || 0, summary.deleted || 0)));
   if (summary.binary) line.append(el("span", "sub", S.changesBinary(summary.binary)));
-  line.append(button(entry.open ? S.hideChanges : S.viewChanges, () => {
-    entry.open = !entry.open;
+  const open = entry.openIn === surface;
+  line.append(button(open ? S.hideChanges : S.reviewChanges, () => {
+    entry.openIn = open ? null : surface;
     refillEvidence(key);
   }, "btn small"));
   nodes.push(line, el("div", "sub", S.changesSource(String(data.host || unit.host), String(data.revision || "").slice(0, 12))));
+  if (data.checkout_name) nodes.push(el("div", "sub", S.reviewCheckout(String(data.checkout_name))));
   if (data.private_paths_omitted) nodes.push(el("div", "sub", S.changesPrivateOmitted(data.private_paths_omitted)));
-  if (entry.open) {
+  if (open) {
     const files = el("ul", "change-files");
     for (const file of data.files || []) {
       const row = el("li");
@@ -2419,6 +2480,49 @@ function fillChanges(box, unit) {
   box.replaceChildren(...nodes);
 }
 
+function blockerAction(unit, agent, { note, permission } = {}) {
+  const action = blockerHandoff(agent, { note, permission });
+  const box = el("div", "blocker-handoff");
+  box.append(el("p", "sub", S[action]));
+  const canOpenPane = agent?.pane && !agent.remote && canWrite();
+  if (canOpenPane) {
+    const open = el("a", "btn primary", S.openPane);
+    open.href = paneLink(agent);
+    box.append(open);
+  }
+  // Explore can show local output and send text. Terminal menus and
+  // provider-owned prompts still need a client that can operate them.
+  if (!canOpenPane || (action !== "answerAgentQuestion" && action !== "inspectBlockedAgent")) {
+    const address = agent
+      ? blockerTarget(agent.host, agent.session, agent.targetSocket, agent.targetPane)
+      : blockerTarget(unit.host, unit.source?.workspace, unit.source?.work);
+    if (address) {
+      box.append(el("p", "sub", S.useTargetHost));
+      const input = el("input", "blocker-target");
+      input.value = address;
+      input.readOnly = true;
+      input.spellcheck = false;
+      input.setAttribute("aria-label", S.copyTarget);
+      const status = el("span", "sub");
+      status.setAttribute("role", "status");
+      const copy = button(S.copyTarget, async () => {
+        try {
+          await navigator.clipboard.writeText(address);
+          status.textContent = S.targetCopied;
+        } catch {
+          input.focus();
+          input.select();
+          status.textContent = S.selectAndCopyTarget;
+        }
+      }, "btn small");
+      const row = el("div", "row");
+      row.append(input, copy, status);
+      box.append(row);
+    }
+  }
+  return box;
+}
+
 function renderInspector() {
   evidenceBoxes.clear();
   const box = $("inspector");
@@ -2435,6 +2539,9 @@ function renderInspector() {
   const head = el("div", "ins-head");
   const titles = el("div", "titles");
   titles.append(el("h2", null, tx(unit.title)), el("div", "sub", [unit.project, unit.host].filter(Boolean).join(" · ")));
+  if (unit.lane === "finished") {
+    titles.append(el("div", "sub", [S.statusFinished, unit.reviewed ? S.reviewed : null].filter(Boolean).join(" · ")));
+  }
   const close = button("", () => select(null), "btn icon-only", "xmark");
   close.setAttribute("aria-label", S.close);
   head.append(titles, close);
@@ -2445,31 +2552,34 @@ function renderInspector() {
   const text = headlineText(unit);
   if (text) now.append(el("div", "text", text));
   const key = `reply:${unit.id}`;
-  const providerWait = unit.providerApprovals?.length || [
-    "Open the agent to answer", "Claude approval required:", "codex permission:",
-  ].some((prefix) => text?.startsWith(prefix));
+  const focus = "focus" in unit ? unit.focus : unit.agents?.[0];
+  const permission = Boolean(unit.providerApprovals?.length);
+  const action = blockerHandoff(focus, { note: text || "", permission });
+  const providerWait = action === "reviewAgentPermission" || action === "respondInAgent";
   const target = canWrite() && !providerWait ? replyTarget(unit) : null;
   now.append(...permissionCards(unit));
-  const replyable = Boolean(target);
   const paneLinks = Boolean(state.data.access);
   const reply = replyComposer(unit, key, target);
   if (reply) now.append(reply);
   const result = resultLine(key);
   if (result) now.append(result);
-  if (unit.pane && !unit.remote && paneLinks) {
+  const inlinePermission = permission && canAllowProviderPermission()
+    && unit.providerApprovals.every((item) => state.results.get(`provider-permission:${item.id}`)?.ok !== false);
+  if (unit.lane === "needsYou" && !target && !inlinePermission) {
+    now.append(blockerAction(unit, focus, { note: text || "", permission }));
+  } else if (unit.pane && !unit.remote && paneLinks) {
     const row = el("div", "row");
-    const label = providerWait ? S.openAgentToAnswer : unit.lane === "needsYou" && !replyable ? S.answerInPane : S.openPane;
-    const open = el("a", replyable ? "btn" : "btn primary", label);
+    const open = el("a", target ? "btn" : "btn primary", S.openPane);
     open.href = paneLink(unit);
     row.append(open);
     now.append(row);
   }
-  // Looks Good: the review mark the Mac records, for a finished unit the
+  // Mark reviewed: the review mark the Mac records, for a finished unit the
   // daemon's board knows.
   if (state.board?.server && unit.lane === "finished" && !unit.reviewed && canMarkReviewed()) {
     const row = el("div", "row end");
     const key = `reviewed:${unit.id}`;
-    row.append(button(S.looksGood, () => markReviewed(unit, key), "btn ghost", "check"));
+    row.append(button(S.markReviewed, () => markReviewed(unit, key), "btn ghost", "check"));
     const line = resultLine(key);
     now.append(row);
     if (line) now.append(line);
@@ -2485,8 +2595,7 @@ function renderInspector() {
     const result = el("section");
     result.append(el("div", "section-label", S.result));
     for (const decision of mine) {
-      result.append(decisionCard(decision, false, "task"));
-      if (decision.decision === "review") result.append(resultChanges(decision));
+      result.append(decisionCard(decision, false, "task", true));
     }
     body.append(result);
   }
@@ -2522,7 +2631,11 @@ function renderInspector() {
       const mark = logo(agent.product);
       if (mark) row.append(mark);
       row.append(el("span", "owner", agent.owner || agent.name || agent.kind || "agent"), el("span", "st", agent.status ? tx(agent.status) : S.stateLabels[agent.state] || agent.state || ""));
-      if (agent.pane && !agent.remote && paneLinks) {
+      if (unit.lane === "needsYou" && agent.needsAttention
+          && (agent.host !== focus?.host || agent.session !== focus?.session)) {
+        agents.append(row, blockerAction(unit, agent));
+        continue;
+      } else if (agent.pane && !agent.remote && paneLinks) {
         const open = el("a", "btn small", S.open);
         open.href = paneLink(agent);
         row.append(open);
@@ -2552,8 +2665,7 @@ function renderDecisionDetail(box, unit) {
   close.setAttribute("aria-label", S.close);
   head.append(close);
   const body = el("div", "ins-body divided");
-  body.append(decisionCard(unit, false));
-  if (unit.decision === "review") body.append(resultChanges(unit));
+  body.append(decisionCard(unit, false, "board", true));
   box.replaceChildren(head, body);
 }
 
@@ -2646,8 +2758,6 @@ function renderHeader(board) {
   // Shown to whoever may write, like the Mac's; where this host turned
   // dashboard starts off, the sheet says so instead of starting.
   $("start-work").hidden = !canWrite();
-  // The empty Home offers the same start where it is allowed at all.
-  $("empty-start-work").hidden = !canWrite();
 }
 
 function fillSelect(select, all, values, current) {
@@ -2715,7 +2825,10 @@ function render() {
   const readOnly = state.readOnly;
   for (const id of ["segments", "layout-toggle", "filter-menu"]) $(id).hidden = readOnly;
   $("operator-notice").hidden = !readOnly;
-  if (readOnly) return renderReadOnlyHome();
+  if (readOnly) {
+    $("linked-review-notice").hidden = true;
+    return renderReadOnlyHome();
+  }
   $("operator-notice").replaceChildren();
   delete $("operator-notice").dataset.signature;
   const board = currentBoard();
@@ -2745,6 +2858,7 @@ function render() {
   // queue-only read keeps the plain lanes).
   const nothing = board.empty && quiet && !board.partial && Boolean(state.data.decisions || state.data.server) && Boolean(state.data.server || state.data.fleet) && historyComplete(state.data.history, (state.data.server?.hosts || state.data.fleet?.hosts || []).map((host) => host.alias)) && !board.reviewedCount;
   $("empty-board").hidden = !nothing;
+  $("empty-start-hint").hidden = canWrite() && Boolean(state.data.access?.capabilities?.work_start);
   lanes.hidden = nothing;
   const columns = LANES.map((lane) => renderLane(lane, board.lanes[lane]));
   if (board.backlog?.length) columns.unshift(renderBacklog(board.backlog));
@@ -3048,9 +3162,14 @@ function renderSettings() {
     admin.append(el("h2", null, S.settingsAccess));
     admin.append(el("p", "set-help", S.settingsAccessHelp));
     const row = el("div", "row");
-    row.append(
-      button(S.settingsManageAccess, () => openAccessManager(adminFetch, { login: Boolean(login.available), devices: Boolean(access?.capabilities?.device_pairing) }), "btn"),
-    );
+    const devices = Boolean(access?.capabilities?.device_pairing);
+    const workStart = Boolean(access?.capabilities?.work_start);
+    row.append(button(S.settingsManageAccess, () => {
+      openAccessManager(adminFetch, { login: Boolean(login.available), devices, workStart });
+    }, "btn"));
+    if (devices) row.append(button(S.pairPhone, () => {
+      openAccessManager(adminFetch, { login: false, devices, workStart, showConnection: true });
+    }, "btn"));
     if (access?.capabilities?.pane_sharing) row.append(button(S.settingsManageShares, () => openShareManager(null, adminFetch), "btn"));
     admin.append(row);
     page.append(admin);
@@ -3079,10 +3198,46 @@ function revealLinkedItem() {
   const id = linkedItemOf(window.location.hash);
   const host = linkedHostOf(window.location.hash);
   const link = itemHash(id || "", host);
+  const notice = $("linked-review-notice");
+  notice.hidden = true;
+  if (state.route !== "home") return;
+  const status = $("status");
+  if (id?.startsWith("backlog:")) {
+    const card = [...document.querySelectorAll(".backlog-card[data-id]")].find((node) => node.dataset.id === id);
+    if (!card) {
+      if (Array.isArray(state.data.server?.backlog) && !status.textContent) status.textContent = S.plannedLinkUnavailable;
+      return;
+    }
+    if (status.textContent === S.plannedLinkUnavailable) status.textContent = "";
+    card.classList.add("linked");
+    if (state.revealed !== link) {
+      state.revealed = link;
+      state.lane = "backlog";
+      $("board").dataset.lane = "backlog";
+      for (const tab of document.querySelectorAll("#segments button")) tab.setAttribute("aria-selected", String(tab.dataset.lane === "backlog"));
+      card.scrollIntoView?.({ block: "center" });
+    }
+    return;
+  }
+  if (status.textContent === S.plannedLinkUnavailable) status.textContent = "";
   if (!id || state.revealed === link || !state.board) return;
   const unit = findUnit(id, host);
-  if (!unit || unit.lane !== "needsYou") return;
+  if (!unit || unit.lane !== "needsYou") {
+    const review = reviewReturnTarget(homeReturnPath(window.location.hash));
+    if (!review || !(state.data.server || state.data.decisions)) return;
+    if ((state.filter.host || state.filter.project)
+        && findIn(currentBoard({ filtered: false }), id, host)?.lane === "needsYou") {
+      state.filter = { host: "", project: "" };
+      render();
+      return;
+    }
+    notice.hidden = false;
+    $("linked-review-host").hidden = !host || !Array.from($("filter-host").children).some((option) => option.value === host);
+    return;
+  }
   state.revealed = link;
+  const resetFilter = state.turnFilter !== "all";
+  state.turnFilter = "all";
   state.lane = "needsYou";
   $("board").dataset.lane = "needsYou";
   for (const tab of document.querySelectorAll("#segments button")) tab.setAttribute("aria-selected", String(tab.dataset.lane === "needsYou"));
@@ -3093,6 +3248,8 @@ function revealLinkedItem() {
     render();
   } else if (state.layout === "compact") {
     state.selected = selectionKey(unit);
+    render();
+  } else if (resetFilter) {
     render();
   }
   const node = [...document.querySelectorAll(".lane.needsYou [data-id]")].find((n) => n.dataset.id === id && (!host || n.dataset.host === host));
@@ -3196,6 +3353,7 @@ function dropPrivate() {
   $("review-button").hidden = true;
   state.composer = null;
   state.selected = null;
+  state.revealed = null;
   state.filter = { host: "", project: "" };
   state.data = { decisions: null, history: null, fleet: null, access: null, server: null };
   state.board = null;
@@ -3213,7 +3371,6 @@ function dropPrivate() {
   $("filter-label").textContent = S.filter;
   for (const menu of document.querySelectorAll("details.menu[open]")) menu.open = false;
   $("start-work").hidden = true;
-  $("empty-start-work").hidden = true;
   $("start-work-id").value = "";
   $("start-body").value = "";
   $("start-project").replaceChildren();
@@ -3230,6 +3387,7 @@ function dropPrivate() {
   $("view-explore").hidden = true;
   $("view-settings").hidden = true;
   $("operator-notice").hidden = true;
+  $("linked-review-notice").hidden = true;
 }
 
 /// One poll at a time: a slow host makes the next one wait rather than
@@ -3377,7 +3535,6 @@ function currentBoard({ filtered = true } = {}) {
 
 function wireStartWork() {
   const dialog = $("start-dialog");
-  $("empty-start-work").addEventListener("click", () => $("start-work").click());
   const project = $("start-project");
   const agent = $("start-agent");
   const checkout = $("start-checkout");
@@ -3691,6 +3848,14 @@ export function start() {
   } catch {
     // ignore
   }
+  $("linked-review-host").addEventListener("click", () => {
+    const host = linkedHostOf(window.location.hash);
+    if (!host) return;
+    history.replaceState(null, "", window.location.pathname + window.location.search);
+    state.filter = { host, project: "" };
+    state.lane = "needsYou";
+    render();
+  });
   $("filter-host").addEventListener("change", (event) => {
     state.filter.host = event.target.value;
     render();

@@ -1,6 +1,7 @@
 // The choice an agent is waiting on, answered from Home: the question and
 // options read off its screen, an option sent by its number, or the
 // person's own words through a "Type something" option.
+import AppKit
 import SwiftUI
 
 /// What an agent waiting on the person takes, decided by what is on its
@@ -203,10 +204,6 @@ struct FleetChoicePanel<Fallback: View>: View {
                             .disabled(sending || ownWordsAreStale || ownWords.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 }
-            } else if !loading {
-                Text("No numbered choice is on screen. Open the pane to see what it is asking.")
-                    .font(TendType.meta)
-                    .foregroundStyle(.secondary)
             }
             if sending {
                 ProgressView().controlSize(.small)
@@ -377,11 +374,6 @@ struct FleetProviderPermissionPanel: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if approvals.isEmpty {
-                Text("Open the agent to answer")
-                    .font(TendType.detail)
-                    .foregroundStyle(.secondary)
-            }
             ForEach(approvals.filter { !resolved.contains($0.id) }) { approval in
                 Label("Permission requested", systemImage: "hand.raised")
                     .font(TendType.label.weight(.semibold))
@@ -448,24 +440,84 @@ struct FleetWaitingAgent<Answer: View>: View {
                 TendAgentLogo(kind: hosted.agent.kind, size: 15)
                 Text(FleetBoard.owner(hosted))
                     .font(TendType.body.weight(.medium))
-                Spacer(minLength: 4)
-                Button("Open") { open(hosted) }
-                    .buttonStyle(.tendSecondary)
-                    .controlSize(.small)
             }
             Text(FleetBoard.question(for: hosted.agent, now: .now))
                 .font(TendType.body)
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
             FleetAskedContext(agent: hosted.agent)
-            if hosted.pane != nil || FleetChoicePanel<Answer>.providerWait(hosted),
+            if FleetBlockerAction.canControl(hosted, model: model)
+                   || (model.isConnected && hosted.host.local && FleetChoicePanel<Answer>.providerWait(hosted)),
+               hosted.pane != nil || FleetChoicePanel<Answer>.providerWait(hosted),
                ["waiting_input", "waiting_choice"].contains(hosted.agent.state) {
                 FleetChoicePanel(model: model, hosted: hosted, fallback: answer)
                     .id(hosted.id)
+            } else if FleetBlockerAction.canControl(hosted, model: model) {
+                answer()
             }
+            FleetBlockerAction(model: model, hosted: hosted, open: open)
         }
         .padding(10)
         .background(Color.orange.opacity(0.07), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+}
+
+/// Open the exact live pane when this Mac can control it. A snapshot from
+/// an observe-only host still carries a usable address for another client.
+struct FleetBlockerAction: View {
+    @ObservedObject var model: AppModel
+    let hosted: TendHostedAgent
+    let open: (TendHostedAgent) -> Void
+    @State private var copiedTarget: String?
+
+    @MainActor
+    static func canControl(_ hosted: TendHostedAgent, model: AppModel) -> Bool {
+        guard model.isConnected,
+              let id = TendAgentAttentionCenter.paneIdentity(for: hosted),
+              let live = model.executionSnapshot.watchPane(id: id),
+              live.agent?.agentSessionID == hosted.agent.agentSessionID else { return false }
+        return TendNotificationActions.replyBlocker(live) == nil
+    }
+
+    var body: some View {
+        let agent = hosted.agent
+        let status = agent.status
+        let isWaiting = ["waiting_input", "waiting_choice"].contains(agent.state)
+        let providerPrompt = isWaiting && FleetChoicePanel<EmptyView>.providerWait(hosted)
+        let note = isWaiting ? agent.lastNotification ?? "" : ""
+        let handoff = BlockerHandoff(
+            state: agent.state, status: status.isLimited ? "limited" : agent.awaitingReply == nil ? nil : "asked",
+            note: note, providerPrompt: providerPrompt
+        )
+        VStack(alignment: .leading, spacing: 6) {
+            Text(handoff.instruction).font(TendType.meta)
+            if Self.canControl(hosted, model: model) {
+                if status.isLimited {
+                    TendAgentPrimaryActionButton(model: model, target: TendAgentActionTarget(hosted))
+                }
+                Button("Open Pane") { open(hosted) }
+                    .buttonStyle(.tendSecondary)
+                    .help("Use Click to Type to enter interactive mode")
+            } else if hosted.pane == nil, hosted.host.local, model.isConnected {
+                Button("Open Agent") { open(hosted) }
+                    .buttonStyle(.tendSecondary)
+            } else if let address = BlockerHandoff.target(
+                hosted.host.alias, agent.agentSessionID, hosted.pane?.endpointSocket ?? agent.tmuxSocket,
+                hosted.pane?.paneID ?? agent.pane
+            ) {
+                Text("Use a terminal on the target host.")
+                    .font(TendType.meta)
+                    .foregroundStyle(.secondary)
+                Text(verbatim: address)
+                    .font(TendType.meta.monospaced())
+                    .textSelection(.enabled)
+                Button(copiedTarget == address ? "Target Copied" : "Copy Target") {
+                    NSPasteboard.general.clearContents()
+                    if NSPasteboard.general.setString(address, forType: .string) { copiedTarget = address }
+                }
+                .buttonStyle(.tendSecondary)
+            }
+        }
     }
 }
 

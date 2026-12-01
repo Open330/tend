@@ -718,6 +718,20 @@ fn ask_accepts_every_provider_id_and_its_admin_subcommands() {
         "--clear-model"
     ])
     .is_err());
+    for engine in tend::ask::supported_agents() {
+        let args =
+            Args::try_parse_from(["tend", "ask", "provider", "add", "work", "--engine", engine])
+                .unwrap();
+        assert!(matches!(
+            args.cmd,
+            Some(Cmd::Ask {
+                action: Some(AskCmd::Provider {
+                    action: AskProviderCmd::Add { engine: parsed, .. },
+                }),
+                ..
+            }) if parsed.label() == *engine
+        ));
+    }
     // Composing a provider: the id is free text, the engine is not.
     let args = Args::try_parse_from([
         "tend",
@@ -1245,6 +1259,25 @@ pub(crate) fn pane(id: &str, session: &str) -> tend::tmux::PaneInfo {
         pane_pid: 0,
         current_path: String::new(),
     }
+}
+
+#[test]
+fn watch_accepts_either_earlier_override() {
+    for (flag, expected) in [
+        ("--all", (true, false)),
+        ("-a", (true, false)),
+        ("--fold-earlier", (false, true)),
+    ] {
+        let args = Args::try_parse_from(["tend", "watch", flag]).unwrap();
+        let Some(Cmd::Watch {
+            all, fold_earlier, ..
+        }) = args.cmd
+        else {
+            panic!("expected watch");
+        };
+        assert_eq!((all, fold_earlier), expected);
+    }
+    assert!(Args::try_parse_from(["tend", "watch", "--fold-earlier", "--all"]).is_err());
 }
 
 #[test]
@@ -1840,6 +1873,28 @@ fn bare_cli_and_explicit_start_share_the_entry_point() {
         }))
     ));
     assert!(Args::try_parse_from(["tend", "onboard", "--quick", "--tour", "live"]).is_err());
+}
+
+#[test]
+fn your_turn_filters_keep_the_legacy_queue_and_messages_commands() {
+    for filter in ["questions", "approvals", "results"] {
+        for command in [&["your-turn"][..], &["review", "queue"][..]] {
+            let args = ["tend"]
+                .into_iter()
+                .chain(command.iter().copied())
+                .chain(["--filter", filter, "--json"]);
+            assert!(Args::try_parse_from(args).is_ok());
+        }
+    }
+    for command in ["msg", "messages"] {
+        let parsed = Args::try_parse_from(["tend", command, "list", "--mailbox", "sent"]).unwrap();
+        assert!(matches!(
+            parsed.cmd,
+            Some(Cmd::Msg {
+                action: MsgCmd::List { .. }
+            })
+        ));
+    }
 }
 
 #[test]

@@ -618,21 +618,49 @@ impl ReviewStore {
         .await
     }
 
-    /// Withdraw the open turn results (keys under `prefix`) on `keep`'s
-    /// Work, other than `keep`, in one transaction.
+    /// Withdraw the open turn results (keys under `prefix`) on `work`, or
+    /// only the one with id `only`, in one transaction.
     pub async fn withdraw_turn_results(
         &self,
-        keep: ReviewItem,
+        work: crate::work::WorkIdentity,
         prefix: &'static str,
+        only: Option<String>,
         by: ReviewActor,
         note: String,
     ) -> Result<(), ReviewError> {
         self.with(move |connection| {
             withdraw_turn_results(
                 connection,
-                &keep,
+                &work,
                 prefix,
+                only.as_deref(),
                 &by,
+                &note,
+                OffsetDateTime::now_utc(),
+            )
+        })
+        .await
+    }
+
+    /// [`Self::create_bound`], and in the same transaction an agent's own
+    /// result on a Work withdraws the turn results (keys under `prefix`)
+    /// filed before it. A replay of an existing key changes nothing.
+    pub async fn create_superseding(
+        &self,
+        new: NewReview,
+        verification: Option<crate::work_verify::Verification>,
+        binding: Option<crate::launch_identity::LaunchBinding>,
+        prefix: &'static str,
+        note: String,
+    ) -> Result<ReviewItem, ReviewError> {
+        new.validate()?;
+        self.with(move |connection| {
+            create_superseding(
+                connection,
+                new,
+                verification,
+                binding,
+                prefix,
                 &note,
                 OffsetDateTime::now_utc(),
             )
@@ -1487,25 +1515,75 @@ fn create_turn_result(
 /// [`ReviewStore::withdraw_turn_results`] in one transaction.
 fn withdraw_turn_results(
     connection: &mut Connection,
-    keep: &ReviewItem,
+    work: &crate::work::WorkIdentity,
     prefix: &str,
+    only: Option<&str>,
     by: &ReviewActor,
     note: &str,
     now: OffsetDateTime,
 ) -> Result<(), ReviewError> {
-    let ReviewTarget::Work {
-        workspace, work, ..
-    } = &keep.target
-    else {
-        return Ok(());
-    };
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let open = work_items(&tx, workspace, work)?
+    let open = work_items(&tx, &work.workspace_id, &work.work_id)?
         .into_iter()
-        .filter(|item| item.id != keep.id && turn_end(item, prefix).is_some());
+        .filter(|item| turn_end(item, prefix).is_some())
+        .filter(|item| only.is_none_or(|id| item.id == id));
     withdraw_in(&tx, open, by, note, now)?;
     tx.commit()?;
     Ok(())
+}
+
+/// [`ReviewStore::create_superseding`] in one transaction.
+fn create_superseding(
+    connection: &mut Connection,
+    new: NewReview,
+    verification: Option<crate::work_verify::Verification>,
+    binding: Option<crate::launch_identity::LaunchBinding>,
+    prefix: &str,
+    note: &str,
+    now: OffsetDateTime,
+) -> Result<ReviewItem, ReviewError> {
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    refuse_if_held(&new.target)?;
+    if let Some(key) = &new.idempotency_key {
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT body FROM review_items WHERE idempotency_key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(body) = existing {
+            // A replay: the original stands and nothing else changes.
+            let item: ReviewItem = serde_json::from_str(&body)?;
+            if item.target != new.target {
+                return Err(ReviewError::Conflict(format!(
+                    "idempotency key {key:?} already names review {} for another target",
+                    item.id
+                )));
+            }
+            return Ok(item);
+        }
+    }
+    let item = insert(&tx, new, verification, binding, now)?;
+    let own_result =
+        item.requested_by.kind == ActorKind::Agent && turn_end(&item, prefix).is_none();
+    if let (
+        true,
+        ReviewTarget::Work {
+            workspace, work, ..
+        },
+    ) = (own_result, &item.target)
+    {
+        // The agent's own result replaces the turn results filed before it,
+        // never a later turn's.
+        let older = work_items(&tx, workspace, work)?
+            .into_iter()
+            .filter(|old| old.id != item.id && old.requested_at < item.requested_at)
+            .filter(|old| turn_end(old, prefix).is_some());
+        withdraw_in(&tx, older, &item.requested_by, note, now)?;
+    }
+    tx.commit()?;
+    Ok(item)
 }
 
 fn record(

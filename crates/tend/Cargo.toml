@@ -20,6 +20,7 @@ dashboard = [
     "dep:openidconnect",
     "dep:hmac",
     "dep:p256",
+    "dep:qrcode",
     # APNs (iOS push) speaks HTTP/2 only.
     "reqwest/http2",
 ]
@@ -59,6 +60,7 @@ base64 = { workspace = true }
 sha2 = "0.10"
 # The dashboard's server proof (`/api/proof`): HMAC-SHA256 under the token.
 hmac = { version = "0.12", optional = true }
+qrcode = { version = "0.14.1", default-features = false, optional = true }
 # The APNs provider token (ES256) for iOS push. The same 0.14 openidconnect
 # already pulls in.
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "pem"], optional = true }

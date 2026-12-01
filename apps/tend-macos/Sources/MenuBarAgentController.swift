@@ -55,6 +55,17 @@ final class TendMenuBarAgentController: NSObject, NSPopoverDelegate {
     private var measuredPillWidth = TendMenuBarGeometry.disc
     /// What the last refresh was built from; an unchanged snapshot skips.
     private var lastInputs: TendMenuBarInputs?
+    /// The folded agents of `executionRevision`, so an unread, connection
+    /// or usage change does not rebuild them from every hosted agent.
+    private var inputAgents: (revision: UInt64, agents: [TendMenuBarInputs.Agent])?
+    /// Uptime of the last pointer move seen; at rest the timer stops.
+    private var lastMoveAt = ProcessInfo.processInfo.systemUptime
+    /// The pointer rests: mouse-moved monitors, not the timer, wake hover.
+    private var resting = false
+    /// Uptime when the timer last found a move the monitors missed.
+    private var lastMissAt = -TimeInterval.infinity
+    /// Caps and usage may expire without a new daemon snapshot.
+    private var statusTimer: Timer?
     /// A refresh was asked for by something other than a Fleet snapshot.
     private var refreshForced = false
     private var drawnPillWidth = TendMenuBarGeometry.disc
@@ -106,14 +117,15 @@ final class TendMenuBarAgentController: NSObject, NSPopoverDelegate {
         // @Published fires before assignment. Defer the read until the model
         // and its attention center have both consumed the execution snapshot.
         model.$executionSnapshot.sink { [weak self] _ in self?.scheduleRefresh(force: false) }.store(in: &subscriptions)
-        model.attention.$unreadPanes.sink { [weak self] _ in self?.scheduleRefresh() }.store(in: &subscriptions)
-        model.$connectionState.sink { [weak self] _ in self?.scheduleRefresh() }.store(in: &subscriptions)
+        // Each of these is in the skip key, so an unchanged result skips.
+        model.attention.$unreadPanes.sink { [weak self] _ in self?.scheduleRefresh(force: false) }.store(in: &subscriptions)
+        model.$connectionState.sink { [weak self] _ in self?.scheduleRefresh(force: false) }.store(in: &subscriptions)
         observers.append(NotificationCenter.default.addObserver(forName: TendLimitCoverage.didChange, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.scheduleRefresh() }
         })
-        registry.objectWillChange.sink { [weak self] _ in self?.scheduleRefresh() }.store(in: &subscriptions)
+        registry.objectWillChange.sink { [weak self] _ in self?.scheduleRefresh(force: false) }.store(in: &subscriptions)
         if let aas = registry.module(AasModule.self) {
-            aas.store.objectWillChange.sink { [weak self] _ in self?.scheduleRefresh() }.store(in: &subscriptions)
+            aas.store.objectWillChange.sink { [weak self] _ in self?.scheduleRefresh(force: false) }.store(in: &subscriptions)
         }
         observers.append(NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -145,11 +157,13 @@ final class TendMenuBarAgentController: NSObject, NSPopoverDelegate {
                     self.lastPoint = nil
                     if sleeping { self.hidePeek() }
                     self.updatePollingRate()
+                    self.setStatusTimer(!sleeping)
                     if !sleeping { self.refresh() }
                 }
             })
         }
         refresh()
+        setStatusTimer(true)
         updatePollingRate()
     }
 
@@ -158,6 +172,7 @@ final class TendMenuBarAgentController: NSObject, NSPopoverDelegate {
         stopped = true
         timer?.invalidate()
         timer = nil
+        setStatusTimer(false)
         setPointerMonitors(false)
         subscriptions.removeAll()
         appearanceObservation = nil
@@ -195,8 +210,23 @@ final class TendMenuBarAgentController: NSObject, NSPopoverDelegate {
     }
 
     private func currentInputs() -> TendMenuBarInputs {
-        TendMenuBarInputs(hosted: model.executionSnapshot.hostedAgents, unread: model.attention.unreadPanes,
-                          connection: model.connectionState)
+        let revision = model.executionRevision
+        let agents: [TendMenuBarInputs.Agent]
+        if let cached = inputAgents, cached.revision == revision {
+            agents = cached.agents
+        } else {
+            agents = TendMenuBarInputs.agents(model.executionSnapshot.hostedAgents)
+            inputAgents = (revision, agents)
+        }
+        return TendMenuBarInputs(agents: agents, unread: model.attention.unreadPanes,
+                                 connection: model.connectionState, usage: usageChip())
+    }
+
+    /// The usage chip as `refresh` would draw it; nil while hidden.
+    private func usageChip() -> TendMenuBarChip? {
+        // No usage chip while the daemon's account module is off.
+        let aas = showAasChip && registry.isEnabled("aas") && !model.swaps.accountModuleOff ? registry.module(AasModule.self) : nil
+        return aas.flatMap { $0.availability.isAvailable ? TendMenuBarChip.aas($0.store) : nil }
     }
 
     private func refresh() {
@@ -235,9 +265,7 @@ final class TendMenuBarAgentController: NSObject, NSPopoverDelegate {
         }
         state.agents = content
         let activity = TendMenuBarChip.activity(candidates, grouping: grouping)
-        // No usage chip while the daemon's account module is off.
-        let aas = showAasChip && registry.isEnabled("aas") && !model.swaps.accountModuleOff ? registry.module(AasModule.self) : nil
-        let usage = aas.flatMap { $0.availability.isAvailable ? TendMenuBarChip.aas($0.store) : nil }
+        let usage = lastInputs?.usage
         availableChips = activity + (usage.map { [$0] } ?? [])
         // Freeze membership, capsule width and overflow while pointing or reading.
         // Existing chips still receive live status; vanished sessions cannot act.
@@ -299,24 +327,47 @@ final class TendMenuBarAgentController: NSObject, NSPopoverDelegate {
         updateAccessibility()
     }
 
+    /// Every 15 s, on its own timer so a resting pointer needs no polling:
+    /// caps and usage may expire without a new daemon snapshot.
+    private func setStatusTimer(_ on: Bool) {
+        statusTimer?.invalidate()
+        statusTimer = nil
+        guard on, !stopped else { return }
+        let timer = Timer(timeInterval: TendMenuBarPolling.statusRefresh, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.statusTick() }
+        }
+        timer.tolerance = 1
+        RunLoop.main.add(timer, forMode: .common)
+        statusTimer = timer
+    }
+
+    private func statusTick() {
+        guard !stopped, !screenSleeping else { return }
+        statusRefreshAt = Date()
+        refresh()
+        if showAasChip, registry.isEnabled("aas"), !model.swaps.accountModuleOff,
+           let aas = registry.module(AasModule.self), aas.availability.isAvailable,
+           !aas.store.isRefreshing,
+           TendMenuBarPolling.refreshUsage(chipShown: true, lastAttempt: usageRefreshAt, lastSuccess: aas.store.lastRefreshedAt, now: statusRefreshAt) {
+            usageRefreshAt = statusRefreshAt
+            Task { await aas.store.refresh() }
+        }
+        // A pointer warped while resting sent no event: look once. A move
+        // found here was missed by the monitors, which suspends resting.
+        if resting { tick(fromTimer: true) }
+    }
+
     private func tick(fromTimer: Bool = false) {
         TendPerf.count(fromTimer ? "menubar.tick" : "menubar.tick.event")
-        // Caps may expire without a new daemon snapshot.
-        if Date().timeIntervalSince(statusRefreshAt) >= 15 {
-            statusRefreshAt = Date()
-            refresh()
-            if showAasChip, registry.isEnabled("aas"), !model.swaps.accountModuleOff,
-               let aas = registry.module(AasModule.self), aas.availability.isAvailable,
-               !aas.store.isRefreshing,
-               TendMenuBarPolling.refreshUsage(chipShown: true, lastAttempt: usageRefreshAt, lastSuccess: aas.store.lastRefreshedAt, now: statusRefreshAt) {
-                usageRefreshAt = statusRefreshAt
-                Task { await aas.store.refresh() }
-            }
-        }
         let now = Date()
         let point = NSEvent.mouseLocation
         if point != lastPoint {
-            if fromTimer, lastPoint != nil { pointerEvents.timerSawMove(at: ProcessInfo.processInfo.systemUptime) }
+            if fromTimer, lastPoint != nil {
+                pointerEvents.timerSawMove(at: ProcessInfo.processInfo.systemUptime)
+                // Events missed a move: keep polling for a while.
+                if pointerEvents.missed { lastMissAt = ProcessInfo.processInfo.systemUptime }
+            }
+            if lastPoint != nil { lastMoveAt = ProcessInfo.processInfo.systemUptime }
             lastPoint = point
             let wasInside = pointerInside
             let wasOnChip = pointerOnChip
@@ -389,9 +440,28 @@ final class TendMenuBarAgentController: NSObject, NSPopoverDelegate {
             timer?.invalidate()
             timer = nil
             pollingInterval = 0
+            resting = false
             setPointerMonitors(false)
             return
         }
+        let busy = animationStarted != nil || foldIntent.deadline != nil || pointerInside || focus != nil
+            || peek != nil || popover?.isShown == true
+        if !monitorsUnavailable,
+           TendMenuBarPolling.rests(busy: busy, sinceMove: ProcessInfo.processInfo.systemUptime - lastMoveAt,
+                                    sinceMiss: ProcessInfo.processInfo.systemUptime - lastMissAt) {
+            // Nothing moves and nothing animates: the next mouse-moved
+            // event, not a timer, wakes the hover check.
+            setPointerMonitors(true)
+            if pointerEvents.installed {
+                if !resting { TendPerf.count("menubar.rest") }
+                resting = true
+                timer?.invalidate()
+                timer = nil
+                pollingInterval = 0
+                return
+            }
+        }
+        resting = false
         let distance = focus == nil && peek == nil ? distanceToMenuBar(lastPoint ?? NSEvent.mouseLocation) : 0
         setPointerMonitors(distance < TendMenuBarPolling.eventDrivenDistance)
         let interval = TendMenuBarPolling.interval(pointerInside: pointerInside, animating: animationStarted != nil, popoverShown: popover?.isShown == true, waitingToFold: foldIntent.deadline != nil,
@@ -442,6 +512,14 @@ final class TendMenuBarAgentController: NSObject, NSPopoverDelegate {
 
     private func pointerMoved() {
         guard !stopped, !screenSleeping, pointerEvents.installed else { return }
+        if resting {
+            // The pointer woke up: check it now, then poll or follow events
+            // for its distance as usual.
+            resting = false
+            lastMoveAt = ProcessInfo.processInfo.systemUptime
+            tick()
+            return
+        }
         let restored = !pointerEvents.drivesHover
         let now = ProcessInfo.processInfo.systemUptime
         switch pointerEvents.received(at: now, timerTracking: pollingInterval <= 1.0 / 60) {

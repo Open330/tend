@@ -3,15 +3,15 @@ use super::{
     cmd_dashboard, cmd_detach, cmd_fleet_watch, cmd_forget_agent, cmd_identity, cmd_msg, cmd_panes,
     cmd_peers, cmd_prune, cmd_recap, cmd_register, cmd_run, cmd_status, cmd_status_line, cmd_sync,
     cmd_watch, cmd_zellij_plugin_snapshot, collaboration_client_kind, config_cmd, daemon, doctor,
-    fleet_cli, handle_hook, init, logs, mcp, message_skill, mux_control, onboarding, parse_args,
-    paths, peek, relay, reload, run_agent_cmd, run_window_cmd, run_work_cmd, run_workspace_cmd,
-    servers_cmd, set_icon_set, sidebar, start, stats, swap, timeline, upgrade, worker_cmd,
-    worktrees_cmd, AgentCmd, AgentViewCmd, AskOptions, Client, Cmd, Config, Context, ProcCmd,
-    RegistryCmd, Result, WatchInvocation, WindowCmd, WorkCmd, WorkspaceCmd, CALLER_CLIENT,
+    fleet_cli, handle_hook, init, logs, mcp, message_skill, mux_control, onboarding, paths, peek,
+    relay, reload, run_agent_cmd, run_window_cmd, run_work_cmd, run_workspace_cmd, servers_cmd,
+    set_icon_set, sidebar, start, stats, swap, timeline, upgrade, worker_cmd, worktrees_cmd,
+    AgentCmd, AgentViewCmd, Args, AskOptions, Client, Cmd, Config, Context, ProcCmd, RegistryCmd,
+    Result, WatchInvocation, WindowCmd, WorkCmd, WorkspaceCmd, CALLER_CLIENT,
 };
 
 #[allow(clippy::too_many_lines)] // top-level CLI subcommand wiring
-pub(super) async fn main() -> Result<()> {
+pub(super) async fn main(args: Args) -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -20,7 +20,6 @@ pub(super) async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
-    let args = parse_args();
     if args.check_config {
         let path = args.config.clone().or_else(paths::default_config_file);
         Config::load_or_default(path.as_deref()).context("checking startup configuration")?;
@@ -186,6 +185,7 @@ pub(super) async fn main() -> Result<()> {
         Cmd::Config(a) => config_cmd::run(a, socket.clone()).await,
         Cmd::Workers(a) => worker_cmd::run(a, &Client::new(socket.clone())).await,
         Cmd::Review(a) => Box::pin(super::review_cmd::run(*a, &client)).await,
+        Cmd::YourTurn(args) => super::review_cmd::show_queue(&client, args).await,
         Cmd::Worktrees(a) => worktrees_cmd::run(a).await,
         Cmd::Servers(a) => servers_cmd::run(a, &Client::new(socket.clone())).await,
         Cmd::Host(a) => fleet_cli::run_host(a, &client, &cfg, config_path.as_deref()).await,
@@ -230,6 +230,7 @@ pub(super) async fn main() -> Result<()> {
             selector,
             include_paneless,
             all,
+            fold_earlier,
             view,
             layout,
             collab_layout,
@@ -242,7 +243,9 @@ pub(super) async fn main() -> Result<()> {
             caller_pane,
         } => {
             let mut cfg = cfg;
-            cfg.watch.show_earlier = all;
+            if all || fold_earlier {
+                cfg.watch.show_earlier = all;
+            }
             if let Some(board_sort) = board_sort {
                 cfg.watch.board_sort = board_sort;
             }

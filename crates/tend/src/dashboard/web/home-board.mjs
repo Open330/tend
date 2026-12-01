@@ -178,14 +178,19 @@ export function evidenceChip(item) {
   }
 }
 
-function decisionFields(decision, verification) {
+function decisionFields(decision, verification, anchor) {
   const checks = checksOf(verification);
   const evidence = Array.isArray(decision?.evidence) ? decision.evidence : [];
+  // Older reviews can carry a PR link as an anchor instead of typed evidence.
+  const anchorURL = typeof anchor === "string" ? safeHref(anchor.trim().replace(/^pr\s*:\s*/, "")) : null;
+  const withAnchor = anchorURL && !evidence.some((item) => item?.kind === "pull_request" && safeHref(item.url) === anchorURL)
+    ? [...evidence, { kind: "pull_request", url: anchorURL }]
+    : evidence;
   return {
     checks,
     options: Array.isArray(decision?.options) ? decision.options.map(String) : [],
     recommendation: decision?.recommendation ? String(decision.recommendation) : null,
-    evidence: evidence
+    evidence: withAnchor
       .filter((item) => !(checks && item?.kind === "test" && item.verified === true))
       .map(evidenceChip)
       .filter(Boolean),
@@ -274,7 +279,7 @@ function decisionUnit(item, host, index) {
       work: target.work ? { workspace: target.workspace || null, work: String(target.work) } : null,
       // Another host's diff is read only under control mode.
       control,
-      ...decisionFields(item.decision, item.verification),
+      ...decisionFields(item.decision, item.verification, item.anchor),
     };
   }
   return null;
@@ -298,7 +303,7 @@ function agentUnit(agent, host, lane, overrides = {}) {
     since: agent.state_entered_at || agent.last_activity_at || null,
     pane: agent.pane || null,
     socket: agent.tmux_socket || null,
-    agents: [{ kind: agent.kind, name: kindName(agent.kind), product: productOf(agent.kind), state: agent.state, host: host.alias, pane: host.local ? agent.pane || null : null, socket: host.local ? agent.tmux_socket || null : null, session: agent.agent_session_id || null, since: agent.state_entered_at || null, owner: `${kindName(agent.kind)} · ${host.alias}`, remote: !host.local, status: agent.awaiting_reply ? { key: "status", status: "asked" } : null }],
+    agents: [{ kind: agent.kind, name: kindName(agent.kind), product: productOf(agent.kind), state: agent.state, host: host.alias, pane: host.local ? agent.pane || null : null, socket: host.local ? agent.tmux_socket || null : null, session: agent.agent_session_id || null, targetPane: agent.pane || null, targetSocket: agent.tmux_socket || null, since: agent.state_entered_at || null, owner: `${kindName(agent.kind)} · ${host.alias}`, remote: !host.local, status: agent.awaiting_reply ? { key: "status", status: "asked" } : null }],
     ...overrides,
   };
 }
@@ -306,7 +311,7 @@ function agentUnit(agent, host, lane, overrides = {}) {
 /// A waiting agent from the queue (it stopped on a question in its pane).
 function waitingUnit(item, host, index) {
   const found = findAgent(index, host.alias, item.session_id, item.pane, item.tmux_socket);
-  const agent = found?.agent || { kind: item.agent_kind, pane: item.pane, tmux_socket: item.tmux_socket, state: item.state };
+  const agent = found?.agent || { kind: item.agent_kind, pane: item.pane, tmux_socket: item.tmux_socket, state: item.state, agent_session_id: item.session_id };
   const message = firstLine(item.message);
   return agentUnit(agent, host, "needsYou", {
     id: `${host.alias}:${item.session_id || item.pane || ""}`,
@@ -315,6 +320,7 @@ function waitingUnit(item, host, index) {
     pane: host.local ? item.pane || agent.pane || null : null,
     socket: host.local ? item.tmux_socket || agent.tmux_socket || null : null,
     providerApprovals: host.local ? item.provider_approvals || [] : [],
+    hasProviderApproval: Boolean(item.provider_approvals?.length),
     waiting: item.state || null,
     remote: !host.local,
   });
@@ -354,7 +360,11 @@ function decidedUnit(item, host, now) {
     };
   }
   const disposition = item.kind === "review" ? item.disposition || {} : null;
-  const outcome = item.kind === "review" ? disposition.kind || "decided" : item.status === "completed" ? "answered" : item.status || "answered";
+  const homeKey = typeof item.idempotency_key === "string" ? item.idempotency_key : "";
+  const homeOutcome = homeKey.startsWith("home:") ? "reviewed"
+    : homeKey.startsWith("home-sendback:") ? "feedbackSent"
+    : homeKey.startsWith("home-answer:") ? "answered" : null;
+  const outcome = item.kind === "review" ? homeOutcome || disposition.kind || "decided" : item.status === "completed" ? "answered" : item.status || "answered";
   return {
     type: "decided",
     lane: "finished",
@@ -616,6 +626,8 @@ function serverAgent(ref) {
     needsAttention: ref?.needs_attention === true,
     pane: ref?.local ? ref?.pane || null : null,
     socket: ref?.local ? ref?.socket || null : null,
+    targetPane: ref?.pane || null,
+    targetSocket: ref?.socket || null,
     remote: !ref?.local,
   };
 }
@@ -639,6 +651,7 @@ function serverUnit(item) {
     title: item.title,
     headline: item.headline,
     providerApprovals: item.provider_approvals || [],
+    hasProviderApproval: item.has_provider_approval === true || Boolean(item.scoped_waiting?.provider_approvals?.length),
     stages: (item.stages || []).map((stage) => ({ name: stage.name, owner: stage.owner, state: STAGE[stage.state] || "waiting", kind: stage.kind })),
     agentKind: focus?.kind || null,
     product: productOf(item.agent_kinds?.[0] || focus?.kind),
@@ -818,6 +831,15 @@ export function fromServerBoard(server, { history = null, filter = {}, now = Dat
   };
 }
 
+/// The filter category for one item already on Your turn.
+export function turnCategory(unit) {
+  if (unit.type === "decision") {
+    if (unit.decision === "review") return "results";
+    return unit.action === "approval" ? "approvals" : "questions";
+  }
+  return unit.hasProviderApproval || unit.providerApprovals?.length ? "approvals" : "questions";
+}
+
 /// Units Review lists (FleetReview.reviewQueue): finished, asked for by a
 /// person, not yet marked, changed since the scope's start; newest first.
 export function reviewQueue(board, scope = "day", now = Date.now()) {
@@ -855,6 +877,23 @@ export function replyTarget(unit) {
   else if (unit.lane === "finished" && (focus.state === "idle" || focus.state === "done")) kind = "sendBack";
   if (!kind) return null;
   return { kind, session: focus.session || null, state: focus.state || null, since: focus.since || null, owner: focus.owner || focus.name || focus.kind || "", pane: focus.pane, socket: focus.socket || null };
+}
+
+/// A terminal handoff can name a remote agent even when Home cannot act there.
+export function blockerHandoff(agent, { note = "", permission = false } = {}) {
+  if (!agent) return "inspectBlockedRun";
+  if (permission || note === "Provider permission requested"
+      || note.startsWith("Claude approval required:") || note.startsWith("codex permission:")) return "reviewAgentPermission";
+  if (note.startsWith("Open the agent to answer")) return "respondInAgent";
+  if (agent.status?.status === "limited") return "switchOrWait";
+  if (agent.state === "waiting_choice") return "chooseInAgent";
+  if (agent.state === "waiting_input" || agent.status?.status === "asked") return "answerAgentQuestion";
+  return "inspectBlockedAgent";
+}
+
+export function blockerTarget(...parts) {
+  const address = parts.filter(Boolean);
+  return address.length > 1 ? address.join(" · ") : null;
 }
 
 /// A draft's target is still the agent at the same question.

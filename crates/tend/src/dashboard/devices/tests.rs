@@ -51,6 +51,40 @@ async fn call(
     )
 }
 
+#[tokio::test]
+async fn pairing_qr_is_operator_only_and_encodes_a_bare_https_address() {
+    let app = router(state(Some(TOKEN)));
+    let path = "/api/devices/pairing-qr";
+    let origin = "https://dashboard.example:8443";
+    let body = json!({"origin": origin});
+    let (status, _) = call(&app, "POST", path, None, Some(body.clone())).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, qr) = call(&app, "POST", path, Some(TOKEN), Some(body)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(qr["address"], origin);
+    let width = usize::try_from(qr["width"].as_u64().unwrap()).unwrap();
+    assert_eq!(qr["modules"].as_array().unwrap().len(), width * width);
+
+    for invalid in [
+        "http://dashboard.example",
+        "https://localhost",
+        "https://127.0.0.2",
+        "https://[::1]",
+        "https://dashboard.example/path",
+        "https://dashboard.example/?token=abc",
+    ] {
+        let (status, _) = call(
+            &app,
+            "POST",
+            path,
+            Some(TOKEN),
+            Some(json!({"origin": invalid})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+    }
+}
+
 /// Request, approve with the operator token, and collect the device token.
 async fn pair(app: &Router, name: &str) -> (String, String) {
     pair_with(app, name, None, None).await
@@ -1265,6 +1299,7 @@ async fn work_app(
                             "pipelines": [{"name": "solo", "description": "one implementer",
                                            "agents": [{"prompt": "secret prompt"}]}],
                             "routes": routes,
+                            "work_projects": ["/w/approved"],
                         })
                         .to_string(),
                     );
@@ -1330,7 +1365,7 @@ async fn work_options_list_only_what_a_phone_chooses_from() {
     .await;
     assert_eq!(status, StatusCode::OK, "{options}");
     assert_eq!(options["allow_work_start"], true);
-    assert_eq!(options["projects"], json!(["/w/tend"]));
+    assert_eq!(options["projects"], json!(["/w/approved", "/w/tend"]));
     assert_eq!(options["pipelines"][0]["name"], "solo");
     assert_eq!(options["pipelines"][0]["agents"], 1);
     let text = options.to_string();
@@ -2119,10 +2154,7 @@ async fn single_agent_task_start_keeps_scope_project_and_retry_boundaries() {
                 "mode": "control", "state": "online",
                 "remote": {
                     "revision": 1, "observed_at": now, "sessions": [], "backends": [], "panes": [],
-                    "agents": [{
-                        "kind": "claude_code", "agent_session_id": "s1", "pane": "%3", "cwd": "/w/tend",
-                        "state": "idle", "started_at": now, "last_activity_at": now, "state_entered_at": now
-                    }]
+                    "agents": []
                 }
             }))
             .unwrap(),
@@ -2134,7 +2166,15 @@ async fn single_agent_task_start_keeps_scope_project_and_retry_boundaries() {
     let mut state = state(Some(TOKEN))
         .with_fleet(Some(runtime))
         .with_devices(devices);
-    Arc::make_mut(&mut state.config).allow_work_start = true;
+    let project = directory.path().canonicalize().unwrap();
+    let cfg = Arc::make_mut(&mut state.config);
+    cfg.allow_work_start = true;
+    cfg.work_projects = vec![
+        project.clone(),
+        directory.path().join("missing"),
+        "relative".into(),
+    ];
+    let expected_project = project.clone();
     state.task_launcher = Some(TaskLauncher {
         agents: Arc::new(|| TaskAgents {
             agents: vec![TaskAgent {
@@ -2146,8 +2186,9 @@ async fn single_agent_task_start_keeps_scope_project_and_retry_boundaries() {
         mint_id: |_| "TASK-CHECK-12345678".into(),
         run: Arc::new(move |task, work| {
             let attempt = seen.fetch_add(1, Ordering::Relaxed);
+            let expected_project = expected_project.clone();
             Box::pin(async move {
-                assert_eq!(task.project, "/w/tend");
+                assert_eq!(std::path::Path::new(&task.project), expected_project);
                 assert_eq!(task.expect_head.as_deref(), Some("abc"));
                 assert_eq!(work.as_deref(), Some("TASK-CHECK-12345678"));
                 if attempt == 0 {
@@ -2170,9 +2211,19 @@ async fn single_agent_task_start_keeps_scope_project_and_retry_boundaries() {
     let (operate, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
     let (decide, _) = pair_with(&app, "decide", Some("decide"), Some("decide")).await;
     let body = json!({"idempotency_key": KEY, "task": {
-        "host": "mini", "project": "/w/tend", "request": "check", "agent": "claude",
+        "host": "mini", "project": project, "request": "check", "agent": "claude",
         "expect_head": "abc", "worktree": false,
     }});
+    let (status, options) = call(
+        &app,
+        "GET",
+        "/api/work-control/task-options",
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(options["projects"], json!([project]));
     let start = "/api/device/task-start";
     for (path, token) in [
         (start, decide.as_str()),

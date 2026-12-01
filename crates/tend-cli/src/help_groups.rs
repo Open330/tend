@@ -5,23 +5,25 @@
 //! built from [`GROUPS`]; a test fails when a visible subcommand is missing
 //! from it, so new commands cannot silently drop out of the help.
 //!
-//! The default help shows the Everyday group. `--help --all` adds the other
-//! groups and Labs; `tend work --help --all` includes Work authoring. All
+//! The default help shows three examples. `--help --all` lists the grouped
+//! inventory and Labs; `tend work --help --all` includes Work authoring. All
 //! command names still parse.
 
 use clap::Command;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 
+use crate::onboarding::{tr, Language, UiLanguage};
+
 /// Every visible top-level subcommand, by purpose, in display order.
 pub(crate) const GROUPS: &[(&str, &[&str])] = &[
     (
         "Everyday",
-        &["start", "new", "status", "watch", "attend", "review"],
+        &["new", "status", "your-turn", "watch", "attend", "start"],
     ),
     (
         "Other views",
-        &["agents", "dashboard", "peek", "sidebar", "recap"],
+        &["agents", "dashboard", "peek", "sidebar", "recap", "review"],
     ),
     (
         "Collaborate",
@@ -106,16 +108,35 @@ pub(crate) fn with_advanced(mut command: Command, all: bool) -> Command {
     })
 }
 
-/// The grouped command list, as `{tab}`-free text for the help template.
-/// `all` adds the [`ADVANCED`] groups; otherwise a last line says how to
-/// see them.
+/// Copyable commands for the three things a newcomer can do first.
+pub(crate) fn examples(language: UiLanguage) -> String {
+    let observe = tr(language, "Watch existing agents", "실행 중인 에이전트 보기");
+    let start = tr(language, "Start task", "작업 시작");
+    let answer = tr(
+        language,
+        "Go to the agent waiting for your answer",
+        "응답을 기다리는 에이전트로 이동",
+    );
+    let prompt = tr(
+        language,
+        "Fix the login timeout",
+        "로그인 시간 초과 문제 수정",
+    );
+    let all = tr(
+        language,
+        "See all commands with `tend --help --all`.",
+        "모든 명령을 보려면 `tend --help --all`을 실행하세요.",
+    );
+    format!("  # {observe}\n  tend watch\n\n  # {start}\n  tend new \"{prompt}\"\n\n  # {answer}\n  tend attend\n\n{all}\n\n")
+}
+
 pub(crate) fn grouped_commands(command: &Command, all: bool) -> String {
-    let groups: Vec<&(&str, &[&str])> = (if all { GROUPS } else { &GROUPS[..1] })
-        .iter()
-        .chain(if all { ADVANCED } else { &[] })
-        .collect();
+    if !all {
+        return examples(Language::Auto.resolve());
+    }
+    let groups = GROUPS.iter().chain(ADVANCED);
     let width = groups
-        .iter()
+        .clone()
         .flat_map(|(_, names)| names.iter())
         .map(|name| display_name(command, name).chars().count())
         .max()
@@ -132,9 +153,6 @@ pub(crate) fn grouped_commands(command: &Command, all: bool) -> String {
             let _ = writeln!(out, "  {:<width$}  {about}", display_name(command, name));
         }
         out.push('\n');
-    }
-    if !all {
-        out.push_str("Run `tend --help --all` for all commands.\n\n");
     }
     out
 }
@@ -226,7 +244,8 @@ mod tests {
         }
         assert!(crate::Args::try_parse_from(["tend", "status-line", "--needs-attention"]).is_ok());
         let help = grouped_commands(&command, false);
-        assert!(help.contains("attend (go)"));
+        assert!(help.contains("tend attend"));
+        assert!(grouped_commands(&command, true).contains("attend (go)"));
         assert!(!help.contains("relay"));
     }
 
@@ -236,26 +255,36 @@ mod tests {
 
     #[test]
     fn help_all_lists_labs_and_work_authoring() {
-        let command = crate::Args::command();
-        let everyday = grouped_commands(&command, false);
-        assert!(!everyday.contains("  stats"), "{everyday}");
-        assert!(!everyday.contains("  timeline"), "{everyday}");
-        assert!(everyday.contains("--help --all"));
-        assert_eq!(
-            everyday
+        for language in [UiLanguage::En, UiLanguage::Ko] {
+            let everyday = examples(language);
+            let examples: Vec<_> = everyday
                 .lines()
-                .filter(|line| line.starts_with("  "))
-                .count(),
-            6
-        );
-        assert!(!everyday.contains("  doctor"));
+                .filter_map(|line| line.strip_prefix("  tend "))
+                .collect();
+            assert_eq!(examples.len(), 3, "{everyday}");
+            assert_eq!(examples[0], "watch");
+            assert!(examples[1].starts_with("new \""), "{everyday}");
+            assert_eq!(examples[2], "attend");
+            assert!(everyday.contains("--help --all"));
+            assert!(!everyday.contains("doctor"));
+        }
 
         let all = with_advanced(crate::Args::command(), true);
         let listed = grouped_commands(&all, true);
         assert!(
             listed.contains("Labs:") && listed.contains("  stats") && listed.contains("  timeline")
         );
-        assert!(listed.contains("  doctor"));
+        for entry in [
+            "doctor",
+            "peek",
+            "sidebar",
+            "daemon",
+            "registry",
+            "your-turn",
+            "review",
+        ] {
+            assert!(listed.contains(&format!("  {entry}")), "{listed}");
+        }
         assert!(!all.find_subcommand("stats").expect("stats").is_hide_set());
         let work = all.find_subcommand("work").expect("work");
         for name in ADVANCED_WORK {

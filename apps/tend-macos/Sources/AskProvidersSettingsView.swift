@@ -389,7 +389,7 @@ struct AskProviderRow: View {
     @ViewBuilder
     private var buttons: some View {
         HStack(spacing: TendSpace.s) {
-            if provider.kind == .cli, provider.takesCredential {
+            if provider.offersCLILogin {
                 Button("Log In…") {
                     Task { await model.openProviderCLI(provider) }
                 }
@@ -602,6 +602,9 @@ struct AskProviderEditSheet: View {
                         AskAppleAvailabilityLine(provider: provider, store: store)
                     } else if provider.kind == .cli {
                         detectionLine
+                        if provider.engineDescriptor == .agy {
+                            TendSettingsCaption("Global Ask uses the Antigravity CLI account and runs in Plan mode. Use Log In before your first Ask.")
+                        }
                     }
                 } header: {
                     Label {
@@ -871,7 +874,7 @@ struct AskProviderAddSheet: View {
                 }
                 Section("New provider") {
                     Picker("Engine", selection: $draft.engine) {
-                        ForEach(AskProviderEngine.allCases) { engine in
+                        ForEach(store.availableEngines) { engine in
                             Text(verbatim: engine.title).tag(engine)
                         }
                     }
@@ -924,6 +927,9 @@ struct AskProviderAddSheet: View {
             prefillIdentifier()
         }
         .onChange(of: draft.engine) { _ in prefillIdentifier() }
+        .onChange(of: store.availableEngines) { engines in
+            if !engines.contains(draft.engine) { draft.engine = .anthropic }
+        }
     }
 
     @ViewBuilder
@@ -935,6 +941,11 @@ struct AskProviderAddSheet: View {
                 .fixedSize(horizontal: false, vertical: true)
         } else if draft.engine == .apple {
             Text("Runs on this Mac's own models, with no key. Leave the model empty for on-device, or enter private-cloud for Private Cloud Compute (macOS 27 or later; it does not work yet). The helper ships inside Tend, so the executable can stay empty.")
+                .font(TendType.detail)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        } else if draft.engine == .agy {
+            Text("Install agy and sign in through the CLI first. Global Ask uses Plan mode. Leave the executable empty to use agy on tendd's PATH.")
                 .font(TendType.detail)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -973,7 +984,7 @@ struct AskProviderAddSheet: View {
                 title: draft.title,
                 model: draft.model,
                 executable: draft.engine.kind == .cli ? draft.executable : nil,
-                apiKey: draft.apiKey,
+                apiKey: draft.engine.takesCredential ? draft.apiKey : nil,
                 using: model
             )
             if added { dismiss() }

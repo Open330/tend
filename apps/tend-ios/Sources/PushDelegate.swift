@@ -82,9 +82,9 @@ final class PushDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCen
         )
         let sendBack = UNTextInputNotificationAction(
             identifier: PushCategory.sendBack,
-            title: String(localized: "Return"),
+            title: String(localized: "Return for changes"),
             options: [.authenticationRequired, .destructive],
-            textInputButtonTitle: String(localized: "Return"),
+            textInputButtonTitle: String(localized: "Return for changes"),
             textInputPlaceholder: String(localized: "What should change? (optional)")
         )
         let answer = UNTextInputNotificationAction(
@@ -204,7 +204,7 @@ struct NotificationSettings: View {
         } footer: {
             if model.pushSupport?.enabled == true {
                 Text(content && model.pushSupport?.contentAllowed == true
-                     ? String(localized: "A notification shows the question or result and who asked. The text passes through Apple and shows on the lock screen as far as iOS's Show Previews allows; turning this off stops later ones only. Accept, Return and Answer work from the notification once the phone is unlocked.")
+                     ? String(localized: "A notification shows the question or result and who asked. The text passes through Apple and shows on the lock screen as far as iOS's Show Previews allows; turning this off stops later ones only. Accept result, Return for changes and Answer work from the notification once the phone is unlocked.")
                      : String(localized: "A notification says only which host needs you and how many. Tap it to open the item."))
             }
         }

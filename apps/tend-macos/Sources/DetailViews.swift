@@ -176,7 +176,7 @@ private struct WorkResultSection: View {
             ),
             card: { decision in
                 let asker = decision.askerAgentID.flatMap(model.hostedAgent(id:))
-                return feed.card(decision, model: model, openRevision: openRevision, openAsker: asker.map { hosted in { model.select(.agent(hosted.id)) } })
+                return feed.card(decision, model: model, openRevision: openRevision, openAsker: asker.map { hosted in { model.select(.agent(hosted.id)) } }, autoLoadChanges: true)
             },
             viewChanges: viewChanges,
             model: model,
@@ -1418,9 +1418,6 @@ struct TendEmptyDetail: View {
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
             HStack {
-                Button("Start Work") { model.presentWorkStart() }
-                    .buttonStyle(.tendPrimary)
-                    .disabled(!model.isConnected || model.isStartingWork)
                 Button("Open Live Watch") { model.select(.watch) }
                     .buttonStyle(.tendSecondary)
                 Button("New Shell") { model.createShell() }

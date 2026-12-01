@@ -32,9 +32,8 @@ Tend tells you when it needs you and takes you back to it.
 brew install --cask open330/tap/tend-app
 ```
 
-Open Tend. While Home is empty it shows a Start a task box: say what needs
-to get done, pick a project folder and one of your installed agents, and
-press Start. The agent starts with its own permission prompts; each one
+Open Tend and choose **Start task**. Describe what needs to get done,
+pick a project folder and an installed agent, then press **Start**. The agent starts with its own permission prompts; each one
 shows on Home as a card you answer with **Allow once** or **Deny**. Tick
 **Run unattended** only for a project where you want the agent to act
 without asking (Tend remembers it per project). Anything Start still needs
@@ -45,7 +44,7 @@ When the agent asks something or hits an error, the task moves to
 **Your turn**; when it is done, to **Finished**. Open it to answer, and use
 Changes to see the diff. The app carries its own `tend` and `tendd`; you
 need an agent CLI (Claude Code, Codex, Antigravity CLI or opencode)
-installed. To put a team of agents on one task, use Start Work. The Welcome
+installed. Choose **Task options** to use a team or route. The Welcome
 Guide (Help › Welcome Guide…) is there when you want a tour.
 
 <div align="center">
@@ -58,15 +57,18 @@ Guide (Help › Welcome Guide…) is there when you want a tour.
 
 ```bash
 brew install open330/tap/tend
-tend           # see the agents you already run, start one here, or try the demo
+tend watch                      # watch existing agents
+tend new "Fix the login timeout" # start a task in the current checkout
+tend attend                     # jump to the agent waiting for your answer
 ```
 
 `tend` opens watch directly when agents are already tracked. Otherwise,
-choose an installed agent to start in the current folder, view existing
-terminals, or try the demo. Starting an agent previews and backs up the
-hook/tmux changes; cancelling setup also cancels the launch. The agent
-keeps its own permission prompts, and when its first-run or trust question
-is waiting, Tend opens its pane in this terminal. MCP is not required. The terminal tools need tmux 3.x (or herdr) on macOS or Linux, or
+choose **Start task**, view existing terminals, or try the demo. First-time
+setup previews and backs up hook and tmux changes. Cancelling setup also
+cancels the launch. The agent keeps its own permission prompts and Tend
+opens its pane when a first-run or trust question needs an answer.
+Run `tend --help --all` for the full command list. MCP is optional. The
+terminal tools need tmux 3.x (or herdr) on macOS or Linux, or
 rmux on Windows 11; see [Platforms](#platforms).
 
 `tend onboard --quick` is a three-step practice run: open watch, inspect the
@@ -506,7 +508,9 @@ the tour. `--print` emits the same sixteen-step workflow without starting tmux.
 | Command | Purpose |
 | --- | --- |
 | `tend status [--all\|--flat\|--json] [-v]` | What needs you: your turn (decisions and agents waiting on you), working agents, and one `Idle (N): … today · Earlier (M)` line for the rest (Earlier = idle over a day, as on Home). A prompt that is tend's own delivery marker reads as the task's title or sender. `--all`: every agent as a session / window / pane tree; `--flat`: one row per agent; `--json`: the versioned snapshot, unchanged. `-v` shows prompts as delivered and lists where each row's state came from (`hook`, `provider_record`, `~screen`, `~timing`, …; `~` marks a heuristic). |
-| `tend watch [--view session\|window\|pane] [--all]` | Live workspace → work → agent TUI picker/dashboard. Agents idle over a day fold into the footer's `Earlier (N)`; `E` (or `--all`) lists them, and a search always looks through everything. |
+| `tend your-turn [--filter questions\|approvals\|results]` | Show the decision queue or one category. `tend review queue` also opens this queue. |
+| `tend messages list --mailbox sent` | See sent commands and their replies. `tend msg` is also available. |
+| `tend watch [--view session\|window\|pane] [--fold-earlier]` | Live workspace → work → agent TUI picker/dashboard. Older sessions and their agents appear by default. Shift+E toggles the age fold, and Shift+P toggles agents without panes. |
 | `tend dashboard [--since today]` | The watch Work board: per-agent and Work-wide prompt/interrupt, messages and mailbox as an agent, collaboration counts, and an ACT/WACT summary. |
 | `tend attend [--cycle] [--list]` | Focus or list agents needing attention. |
 | `tend status-line [--pane %N]` | tmux status-line output. |
@@ -528,7 +532,7 @@ the tour. `--print` emits the same sixteen-step workflow without starting tmux.
 | `tend agent start --agent codex [--host auto\|native\|tmux]` | Start an allowlisted agent. `auto` uses tmux inside tmux and a tend-owned PTY in a plain terminal. |
 | `tend work init` | Describe a work pipeline in your own words; an agent writes the `[ticket]`/`[[route]]`/`[pipeline.*]` config, validated and shown before anything is written. |
 | `tend work compose "implementer in claude, reviewer in codex after it"` | Draft one pipeline from a description without writing anything: the reply is the same JSON `tend work pipeline set --from-json` accepts, validated like it, so Tend.app can show it for review first. |
-| `tend ask providers` / `tend ask provider add anthropic-work --engine anthropic` / `tend ask provider use codex` | List the Ask providers with what each needs, and compose the list: an instance names its engine (Claude Code, Codex CLIs; Anthropic, OpenAI APIs; Apple Intelligence on a Mac, with no key), its model, and its own key variable, so several keys for one engine can coexist. `use` makes one the default and saves it as `[ask] agent`. |
+| `tend ask providers` / `tend ask provider add anthropic-work --engine anthropic` / `tend ask provider use codex` | List the Ask providers with what each needs, and compose the list: an instance names its engine (Claude Code, Codex, Antigravity CLIs; Anthropic, OpenAI APIs; Apple Intelligence on a Mac, with no key), its model, and its own key variable, so several keys for one engine can coexist. `use` makes one the default and saves it as `[ask] agent`. |
 | `tend automation list` / `tend automation test resume-after-limit` | Inspect the rule engine and see what a rule would do right now without firing it. A rule reacts to an agent event (a session limit, a wait for input, an idle stretch) after a delay, with guards that a rule cannot opt out of. See [docs/AUTOMATION.md](docs/AUTOMATION.md). |
 | `tend config show` / `tend config set --from new.toml` | Read and replace the daemon's `config.toml` through tendd, which parses and validates before writing. Tend.app's Settings › Advanced edits the same file the same way. |
 | `tend work preset apply solo --route '.*'` | Write a built-in pipeline (`solo`, `pair`, `triad`) into `config.toml` without an agent turn; `tend work options --json` prints the routes, pipelines, skills, and presets a launcher can offer. |

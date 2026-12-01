@@ -1,18 +1,20 @@
 //! A single interactive entry point; explicit commands remain scriptable.
 
 use anyhow::{Context, Result};
+use clap::ValueEnum as _;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use tend::{ipc::Client, Config};
 
-use crate::agent_launch::{AgentProgram, LaunchHost, Placement, StartArgs};
+use crate::agent_launch::AgentProgram;
+use crate::onboarding::{tr, Language, UiLanguage};
 
 pub(crate) fn interactive() -> bool {
     std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
 pub(crate) fn print_help() {
-    println!("Tend — see your coding agents and go to the one waiting for you.\n\nRun `tend` in a terminal to get started.\n  tend status --json          inspect running agents\n  tend watch                 open the live view\n  tend doctor --observe      check that Tend sees your agents\n  tend onboard --quick        try the three-step demo\n  tend onboard --quick --print  read the demo guide\n  tend --help                list all commands");
+    print!("{}", crate::help_groups::examples(Language::Auto.resolve()));
 }
 
 pub(crate) async fn run(
@@ -32,7 +34,8 @@ pub(crate) async fn run(
     }
 
     let cwd = std::env::current_dir().context("finding the current project")?;
-    let choice = choose(&cwd)?;
+    let language = Language::Auto.resolve();
+    let choice = choose(&cwd, language)?;
     if choice == "exit" {
         return Ok(());
     }
@@ -45,74 +48,27 @@ pub(crate) async fn run(
             ..Default::default()
         });
     }
-    if choice == "watch" {
-        crate::daemon::run(
-            crate::daemon::Action::Start { quiet: true },
-            client,
-            &socket,
-            config_path.as_deref(),
-        )
-        .await?;
-    } else {
-        anyhow::ensure!(
-            which::which("tmux").is_ok(),
-            "Starting an agent in this terminal needs tmux. Install tmux, then run `tend` again."
-        );
-        let program = AgentProgram::parse(choice).map_err(anyhow::Error::msg)?;
-        if !configure_agent(program, &socket, config_path.clone()).await? {
+    if choice == "task" {
+        let Some((program, prompt)) = task_input(&cfg, language)? else {
             return Ok(());
-        }
-        crate::daemon::run(
-            crate::daemon::Action::Start { quiet: true },
+        };
+        return crate::task_start::run(
+            crate::task_start::Args::first_task(prompt, cwd, program),
             client,
-            &socket,
-            config_path.as_deref(),
-        )
-        .await?;
-        let launched = crate::agent_launch::run(
-            StartArgs {
-                // The agent asks before it acts, as it does on its own: the
-                // person never consented to running it without prompts here.
-                provider_permissions: true,
-                purpose: tend::collaboration::LaunchPurpose::Primary,
-                agent: program,
-                host: LaunchHost::Tmux,
-                placement: if std::env::var_os("TMUX").is_some() {
-                    Placement::Pane
-                } else {
-                    Placement::Session
-                },
-                cwd: Some(cwd),
-                target: None,
-                prompt: None,
-                name: None,
-                workspace: None,
-                work: None,
-                role: None,
-                task: None,
-                alias: None,
-                options: Vec::new(),
-                direction: None,
-                json: false,
-            },
-            client,
-            &socket,
             &cfg,
+            &socket,
+            config_path,
         )
         .await;
-        if let Err(error) = launched {
-            // A first-run or trust dialog kept the pane: take the person to
-            // it rather than leaving them at a shell with a pane id.
-            let Some(pane) = crate::agent_launch::not_started_in(&error)
-                .and_then(|not_started| not_started.pane.clone())
-            else {
-                return Err(error);
-            };
-            eprintln!("{error:#}");
-            go_to_waiting_pane(&pane);
-            return Ok(());
-        }
     }
+
+    crate::daemon::run(
+        crate::daemon::Action::Start { quiet: true },
+        client,
+        &socket,
+        config_path.as_deref(),
+    )
+    .await?;
     crate::cmd_watch(client, cfg, config_path, crate::WatchInvocation::default()).await
 }
 
@@ -145,37 +101,66 @@ pub(crate) async fn configure_agent(
     .await
 }
 
-fn choose(cwd: &std::path::Path) -> Result<&'static str> {
-    let language = crate::onboarding::Language::Auto.resolve();
-    let text = |en, ko| crate::onboarding::tr(language, en, ko);
+fn task_input(cfg: &Config, language: UiLanguage) -> Result<Option<(AgentProgram, String)>> {
+    let prompt = cliclack::input(tr(
+        language,
+        "What needs to get done?",
+        "어떤 작업을 해야 하나요?",
+    ))
+    .validate(move |value: &String| {
+        if value.trim().is_empty() {
+            Err(tr(
+                language,
+                "Describe the task to start.",
+                "시작할 작업을 설명하세요.",
+            ))
+        } else {
+            Ok(())
+        }
+    })
+    .interact()?;
+    let program = match tend_work::task_start::resolve_agent(None, cfg) {
+        Ok(program) => program,
+        Err(error) => {
+            let mut choice = cliclack::select(tr(language, "Agent", "에이전트"));
+            let mut available = false;
+            for program in AgentProgram::value_variants() {
+                if which::which(program.label()).is_ok() {
+                    available = true;
+                    choice = choice.item(Some(*program), program.label(), "");
+                }
+            }
+            if !available {
+                return Err(error);
+            }
+            let Some(program) = choice
+                .item(None, tr(language, "Cancel", "취소"), "")
+                .interact()?
+            else {
+                return Ok(None);
+            };
+            program
+        }
+    };
+    Ok(Some((program, prompt)))
+}
+
+fn choose(cwd: &std::path::Path, language: UiLanguage) -> Result<&'static str> {
+    let text = |en, ko| tr(language, en, ko);
     cliclack::intro("Tend")?;
     let mut choices = cliclack::select(format!(
         "{}: {}",
         text("Project", "프로젝트"),
         cwd.display()
     ));
-    let programs = [
-        AgentProgram::Codex,
-        AgentProgram::Claude,
-        AgentProgram::Antigravity,
-        AgentProgram::Opencode,
-    ];
-    for program in programs {
-        if which::which(program.label()).is_ok() {
-            choices = choices.item(
-                program.label(),
-                format!(
-                    "{} {}",
-                    program.label(),
-                    text("— start here", "— 여기서 시작")
-                ),
-                text(
-                    "Use the current folder; no task or role required",
-                    "현재 폴더에서 시작합니다. 작업명·역할 입력은 필요 없습니다.",
-                ),
-            );
-        }
-    }
+    choices = choices.item(
+        "task",
+        text("Start task", "작업 시작"),
+        text(
+            "Start one agent in the current checkout",
+            "현재 체크아웃에서 에이전트 하나를 시작합니다.",
+        ),
+    );
     choices = choices.item(
         "watch",
         text("View existing terminals", "기존 터미널 보기"),

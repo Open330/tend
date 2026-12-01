@@ -36,6 +36,25 @@ private func run(aliases: [String: String]) throws -> TendPipelineRun {
     return try JSONDecoder().decode(TendPipelineRun.self, from: JSONSerialization.data(withJSONObject: object))
 }
 
+@Test func turnFilterRecognizesProviderApprovalsByHostAndSession() throws {
+    let waiting = TendHostedAgent(
+        host: host,
+        agent: try agent(["state": "waiting_choice"], id: "shared-session"),
+        pane: nil
+    )
+    let work = try #require(FleetBoard.works(groups: [], agents: [waiting]).first)
+    let turn = FleetTurnItem.work(work)
+    let request = TendProviderApproval(id: "approval", sessionID: "shared-session", tool: "Bash", detail: "Check status")
+    let queue = TendPendingQueue(items: [.agentWaiting(TendAgentWaitingEntry(
+        sessionID: "shared-session", agentKind: "claude_code", pane: "%4", state: "waiting_choice",
+        message: nil, since: "2026-11-08T02:00:00Z", providerApprovals: [request]
+    ))])
+    let sessions = FleetTurnItem.approvalSessions(queue: queue)
+    #expect(turn.category(approvalSessions: [:]) == .questions)
+    #expect(turn.category(approvalSessions: ["mba": sessions]) == .questions)
+    #expect(turn.category(approvalSessions: [host.alias: sessions]) == .approvals)
+}
+
 @Test func soloAgentsBecomeOneStageWorkInTheirLane() throws {
     let waiting = TendHostedAgent(host: host, agent: try agent([
         "state": "waiting_input", "ai_title": "Sandbox location", "last_notification": "Where should the sandbox live?",

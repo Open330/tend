@@ -1,6 +1,16 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "A notification shows the question or result and who asked. The text passes through Apple and shows on the lock screen as far as iOS's Show Previews allows; turning this off stops later ones only. Accept result, Return for changes and Answer work from the notification once the phone is unlocked.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "알림에 질문이나 결과와 요청자가 표시됩니다. 텍스트는 Apple을 거쳐 iOS의 미리보기 표시 설정에 따라 잠금 화면에 나타납니다. 이 옵션을 끄면 이후 알림에만 적용됩니다. 휴대전화의 잠금을 해제하면 알림에서 결과 수락, 수정 요청, 답하기를 할 수 있습니다."
+          }
+        }
+      }
+    },
     "A pull request from this branch is already open.": {
       "localizations": {
         "ko": {
@@ -17,6 +27,86 @@
           "stringUnit": {
             "state": "translated",
             "value": "수락했습니다. 이 작업은 완료되었습니다."
+          }
+        }
+      }
+    },
+    "Agent results and decisions": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "에이전트 결과 및 결정"
+          }
+        }
+      }
+    },
+    "All": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "전체"
+          }
+        }
+      }
+    },
+    "Answer what needs you and see hosts, agents, and recent output. Starting tasks requires dashboard permission and Face ID or the passcode." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "내 결정이 필요한 항목에 응답하고 호스트, 에이전트 및 최근 출력을 볼 수 있습니다. 작업을 시작하려면 대시보드 권한과 Face ID 또는 암호가 필요합니다."
+          }
+        }
+      }
+    },
+    "Approvals": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "승인"
+          }
+        }
+      }
+    },
+    "Camera access is unavailable. Enter the dashboard address manually." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "카메라에 접근할 수 없습니다. 대시보드 주소를 직접 입력하세요."
+          }
+        }
+      }
+    },
+    "Checking dashboard connection" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "대시보드 연결 확인 중"
+          }
+        }
+      }
+    },
+    "Checkout · %@": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "체크아웃 · %@"
+          }
+        }
+      }
+    },
+    "Choose an option in the agent.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "에이전트에서 옵션을 선택하세요."
           }
         }
       }
@@ -61,6 +151,26 @@
         }
       }
     },
+    "Could not reach the dashboard at %@. Check that your phone can reach this HTTPS address. %@" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@의 대시보드에 연결할 수 없습니다. 휴대폰에서 이 HTTPS 주소에 접속할 수 있는지 확인하세요. %2$@"
+          }
+        }
+      }
+    },
+    "Could not read a dashboard address. Scan again or enter the address manually." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "대시보드 주소를 읽을 수 없습니다. 다시 스캔하거나 주소를 직접 입력하세요."
+          }
+        }
+      }
+    },
     "Create PR": {
       "localizations": {
         "ko": {
@@ -87,6 +197,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "PR 만들기…"
+          }
+        }
+      }
+    },
+    "Decide and see hosts" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "결정 및 호스트 보기"
+          }
+        }
+      }
+    },
+    "Feedback sent": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "피드백 전송됨"
           }
         }
       }
@@ -141,12 +271,62 @@
         }
       }
     },
+    "Mark reviewed": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "검토 완료로 표시"
+          }
+        }
+      }
+    },
+    "Messages": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "메시지"
+          }
+        }
+      }
+    },
     "Needs account (%lld)" : {
       "localizations" : {
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "계정 확인 필요 (%lld)"
+          }
+        }
+      }
+    },
+    "No matching decisions": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "일치하는 결정 없음"
+          }
+        }
+      }
+    },
+    "No recent activity.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "최근 활동이 없습니다."
+          }
+        }
+      }
+    },
+    "No registered project folders on %@." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@에 등록된 프로젝트 폴더가 없습니다."
           }
         }
       }
@@ -171,6 +351,36 @@
         }
       }
     },
+    "In your browser, sign in to %@, open **Settings ▸ Pair a phone**, and enter this code." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "브라우저에서 %@에 로그인한 후 **설정 ▸ 휴대폰 페어링**을 열고 이 코드를 입력하세요."
+          }
+        }
+      }
+    },
+    "On the host, add an absolute folder path to `work_projects` under `[dashboard]` in the Tend config. Restart tendd on the dashboard host if you changed its config." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "호스트의 Tend 설정에서 `[dashboard]` 아래 `work_projects`에 폴더의 절대 경로를 추가하세요. 대시보드 호스트의 설정을 변경했다면 tendd를 다시 시작하세요."
+          }
+        }
+      }
+    },
+    "In the dashboard in your browser, open **Settings ▸ Pair a phone**. You can also enter the dashboard address manually." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "브라우저에서 대시보드를 열고 **설정 ▸ 휴대폰 페어링**을 선택하세요. 대시보드 주소를 직접 입력할 수도 있습니다."
+          }
+        }
+      }
+    },
     "One hour" : {
       "localizations" : {
         "ko" : {
@@ -187,6 +397,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "풀 리퀘스트 열기"
+          }
+        }
+      }
+    },
+    "Open task on dashboard" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "대시보드에서 작업 열기"
           }
         }
       }
@@ -231,6 +451,36 @@
         }
       }
     },
+    "Questions": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "질문"
+          }
+        }
+      }
+    },
+    "Recent activity": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "최근 활동"
+          }
+        }
+      }
+    },
+    "Refresh projects" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "프로젝트 새로고침"
+          }
+        }
+      }
+    },
     "Removed %@.": {
       "localizations": {
         "ko": {
@@ -251,12 +501,72 @@
         }
       }
     },
+    "Results": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "결과"
+          }
+        }
+      }
+    },
+    "Return for changes": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "수정 요청"
+          }
+        }
+      }
+    },
     "Return now" : {
       "localizations" : {
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "지금 다시 표시"
+          }
+        }
+      }
+    },
+    "Review changes": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "변경 사항 검토"
+          }
+        }
+      }
+    },
+    "Review the permission request in the agent.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "에이전트에서 권한 요청을 검토하세요."
+          }
+        }
+      }
+    },
+    "Reviewed": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "검토 완료"
+          }
+        }
+      }
+    },
+    "Scan connection QR code" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "연결 QR 코드 스캔"
           }
         }
       }
@@ -805,6 +1115,16 @@
         }
       }
     },
+    "Answer the agent’s question.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "에이전트의 질문에 답하세요."
+          }
+        }
+      }
+    },
     "Answer what needs you; see every host and agent and their recent output; start new work, which runs agents on your hosts (Face ID first).": {
       "localizations": {
         "ko": {
@@ -1261,6 +1581,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "연결 중"
+          }
+        }
+      }
+    },
+    "Copy Target": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "대상 복사"
           }
         }
       }
@@ -1801,6 +2131,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "진행 중"
+          }
+        }
+      }
+    },
+    "Inspect the agent to see what blocked it.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "에이전트에서 무엇이 진행을 막고 있는지 확인하세요."
+          }
+        }
+      }
+    },
+    "Inspect the blocked run.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "진행이 막힌 실행을 확인하세요."
           }
         }
       }
@@ -2531,6 +2881,16 @@
         }
       }
     },
+    "Respond to the prompt in the agent.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "에이전트에 표시된 요청에 응답하세요."
+          }
+        }
+      }
+    },
     "Result": {
       "localizations": {
         "ko": {
@@ -2831,6 +3191,16 @@
         }
       }
     },
+    "Start task" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "작업 시작"
+          }
+        }
+      }
+    },
     "Start Work": {
       "localizations": {
         "ko": {
@@ -2891,6 +3261,26 @@
         }
       }
     },
+    "Starting tasks is enabled on this dashboard." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 대시보드에서 작업 시작이 활성화되어 있습니다."
+          }
+        }
+      }
+    },
+    "Starting tasks is turned off on this dashboard." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 대시보드에서 작업 시작이 꺼져 있습니다."
+          }
+        }
+      }
+    },
     "Starting work is turned off": {
       "localizations": {
         "ko": {
@@ -2927,6 +3317,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "중지됨"
+          }
+        }
+      }
+    },
+    "Switch accounts or wait for the limit to reset.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "계정을 바꾸거나 사용 한도가 초기화될 때까지 기다리세요."
+          }
+        }
+      }
+    },
+    "Target Copied": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "대상을 복사했습니다"
           }
         }
       }
@@ -3451,6 +3861,16 @@
         }
       }
     },
+    "Use a team or route" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "팀 또는 라우트 사용"
+          }
+        }
+      }
+    },
     "Use an https:// address.": {
       "localizations": {
         "ko": {
@@ -3467,6 +3887,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "https://를 쓰세요. 일반 http://는 이 기기 자신(127.0.0.1)에만 쓸 수 있습니다."
+          }
+        }
+      }
+    },
+    "Use Tend for Mac or a terminal on the target host.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mac용 Tend 또는 대상 호스트의 터미널을 사용하세요."
           }
         }
       }

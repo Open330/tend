@@ -180,7 +180,7 @@ test("the three lanes render with the Mac's words and counts", () => {
   assert.match(sections[0].text, /Ship it\?/);
   assert.match(sections[1].text, /In progress 1/);
   assert.match(sections[1].text, /port the board/);
-  assert.match(sections[2].text, /Nothing finished yet\./);
+  assert.match(sections[2].text, /No recent activity\./);
   assert.equal(document.getElementById("conn-label").textContent, "tendd");
   assert.equal(document.getElementById("rail-badge").textContent, "1");
 });
@@ -353,7 +353,7 @@ test("a Finished lane of only folded units is not empty; its header counts the m
   const text = lanes().text;
   assert.match(text, /Earlier \(2\)/, "one Earlier row for everything idle over a day");
   assert.doesNotMatch(text, /idle over a week/, "no separate week row");
-  assert.doesNotMatch(text, /Nothing finished yet/, "folded units are still there");
+  assert.doesNotMatch(text, /No recent activity/, "folded units are still there");
   assert.doesNotMatch(text, /old a/, "folded until opened");
   status.home = 404;
   serverBoard = null;
@@ -369,12 +369,12 @@ test("without the daemon's board, older decided history alone is not an empty Fi
   await home.refresh();
   const text = lanes().text;
   assert.match(text, /1 older decided/);
-  assert.doesNotMatch(text, /Nothing finished yet/);
+  assert.doesNotMatch(text, /No recent activity/);
   historyBody = { hosts: [] };
   await home.refresh();
 });
 
-test("without /api/access (the Windows app), the board alone offers Looks Good and nothing more", async () => {
+test("without /api/access (the Windows app), the board alone offers Mark reviewed and nothing more", async () => {
   serverBoard = {
     hosts: [{ alias: "mba", local: true, state: "online" }],
     agent_count: 1,
@@ -396,14 +396,14 @@ test("without /api/access (the Windows app), the board alone offers Looks Good a
   dialog.open = true;
   // The digest's mark is an icon button named by its title.
   const looksGood = () => find(document.getElementById("review-list"),
-    (n) => n.tag === "button" && (/Looks Good/.test(n.text) || n.title === "Looks Good"));
+    (n) => n.tag === "button" && (/Mark reviewed/.test(n.text) || n.title === "Mark reviewed"));
   try {
     status.home = 200;
     status.access = 403;
     await home.refresh();
     document.getElementById("review-button").click();
     const good = looksGood();
-    assert.ok(good, "Looks Good is offered from the board read alone");
+    assert.ok(good, "Mark reviewed is offered from the board read alone");
     assert.equal(document.getElementById("start-work").hidden, true, "Start Work stays hidden");
     assert.equal(document.getElementById("rail-explore").hidden, true, "Explore stays hidden");
     posts.length = 0;
@@ -416,7 +416,7 @@ test("without /api/access (the Windows app), the board alone offers Looks Good a
     status.home = 404;
     serverBoard = null;
     await home.refresh();
-    assert.equal(looksGood(), null, "no board, no Looks Good");
+    assert.equal(looksGood(), null, "no board, no Mark reviewed");
   } finally {
     dialog.open = false;
     status.access = 200;
@@ -555,7 +555,34 @@ test("one review id on two hosts: a link and a click open the named host's, and 
   await home.refresh();
 });
 
-test("Review goes through results three ways, with Later and Send Back", async () => {
+test("Your turn filters questions, approvals and results, and a deep link reveals a filtered item", async () => {
+  const items = queue.hosts[0].queue.items;
+  items.push(
+    { kind: "human_request", action: "approval", request_id: "req_permission", body: "Allow this action?", created_at: recent },
+    { kind: "review", id: "rv_result", summary: "Ready to ship", requested_at: recent, target: { kind: "session", session_id: "s" } },
+  );
+  try {
+    await home.refresh();
+    const pick = (filter) => find(lanes(), (node) => node.dataset?.turnFilter === filter).click();
+    const card = (id) => find(lanes(), (node) => node.dataset?.id === id);
+    for (const [filter, id] of Object.entries({ questions: "req_9", approvals: "req_permission", results: "rv_result" })) {
+      pick(filter);
+      for (const candidate of ["req_9", "req_permission", "rv_result"]) {
+        assert.equal(Boolean(card(candidate)), candidate === id, `${filter}: ${candidate}`);
+      }
+    }
+    window.location.hash = "#item=req_permission";
+    await home.refresh();
+    assert.ok(card("req_permission"), "a deep link reveals the approval");
+    assert.equal(find(lanes(), (node) => node.dataset?.turnFilter === "all").getAttribute("aria-pressed"), "true");
+  } finally {
+    items.splice(-2);
+    window.location.hash = "";
+    await home.refresh();
+  }
+});
+
+test("Review goes through results three ways, with Later and Send feedback", async () => {
   const older = new Date(Date.now() - 120_000).toISOString();
   const result = (id, title, at, extra = {}) => ({
     type: "unit", id, lane: "finished", title, repo: "tend", headline: `${title} done.`,
@@ -580,7 +607,7 @@ test("Review goes through results three ways, with Later and Send Back", async (
   // The digest, the Mac's default: by project, each result in a line.
   assert.match(list.text, /tend 2/);
   assert.match(list.text, /fix toast Report fix toast is done\. All tests pass\./, "the result's digest, Markdown marks dropped");
-  assert.match(list.text, /Mark Project Reviewed/);
+  assert.match(list.text, /Mark project reviewed/);
   // Cards: one at a time, what was asked and what came back.
   modeButtons[1].click();
   assert.equal(stored.get("tend.home.review.mode"), "cards");
@@ -593,16 +620,16 @@ test("Review goes through results three ways, with Later and Send Back", async (
   dialog.fire("keydown", { key: "h" });
   assert.match(list.text, /write docs/);
   assert.doesNotMatch(list.text, /fix toast/);
-  // R opens Send Back: the reply goes to that agent's pane, then is
+  // R opens Send feedback: the reply goes to that agent's pane, then is
   // recorded as sent back. Home's filters do not narrow Review, nor whom
   // its replies reach.
   document.getElementById("filter-project").fire("change", { target: { value: "elsewhere" } });
   dialog.fire("keydown", { key: "r" });
   const area = find(list, (n) => n.tag === "textarea");
-  assert.ok(area, "Send Back's reply field");
+  assert.ok(area, "Send feedback's reply field");
   area.value = "also the README";
   area.fire("input");
-  find(list, (n) => n.tag === "button" && n.text.includes("Send Back") && n.className.includes("primary")).click();
+  find(list, (n) => n.tag === "button" && n.text.includes("Send feedback") && n.className.includes("primary")).click();
   await settle();
   const sent = posts.findLast((p) => p.path.startsWith("/api/panes/"));
   assert.equal(sent.path, "/api/panes/%258/prompt");
@@ -612,7 +639,7 @@ test("Review goes through results three ways, with Later and Send Back", async (
   assert.equal(record.text, "also the README");
   // Inbox: the list and the selected result; J moves, E marks it.
   modeButtons[2].click();
-  assert.match(list.text, /Mark All Reviewed…/);
+  assert.match(list.text, /Mark all reviewed…/);
   assert.match(list.text, /J\/K Move/);
   dialog.fire("keydown", { key: "j" });
   dialog.fire("keydown", { key: "e" });
@@ -643,6 +670,59 @@ test("the workbench's old links open Explore; Home's own stay (legacy-link.mjs h
   assert.deepEqual(home.legacyLink("/", "", "#item=req_9"), { token: null, href: "/#item=req_9" });
   assert.deepEqual(home.legacyLink("/home", "", "#pane=%251"), { token: null, href: "/home#pane=%251" });
   assert.equal(home.paneLink({ pane: "%1", socket: "s" }), "/explore#pane=%251&socket=s");
+});
+
+test("pane blockers hand off the exact target and keep usable local pane links", async () => {
+  const focus = (host, local, state) => ({
+    host, local, state, pane: "%4", socket: local ? "local-socket" : "remote-socket",
+    session_id: `${host}-session`, kind: "codex",
+  });
+  const unit = (id, ref) => ({
+    type: "unit", id, lane: "needs_you", title: id, headline: "Agent is blocked", shown_time: recent,
+    stages: [{ name: "Implement", state: "needs_you" }], focus: ref, agents: [ref],
+  });
+  const clipboard = [];
+  navigator.clipboard = { writeText: async (text) => clipboard.push(text) };
+  status.home = 200;
+  serverBoard = {
+    hosts: [{ alias: "mba", local: true }, { alias: "mini", local: false }],
+    lanes: {
+      needs_you: { groups: [{ items: [
+        unit("remote-choice", focus("mini", false, "waiting_choice")),
+        unit("local-choice", focus("mba", true, "waiting_choice")),
+        unit("local-error", focus("mba", true, "error")),
+        unit("local-question", focus("mba", true, "waiting_input")),
+      ] }] },
+    },
+  };
+  try {
+    await home.refresh();
+    const select = (id) => find(lanes(), (node) => node.dataset?.id === id).click();
+    const inspector = document.getElementById("inspector");
+    const action = () => find(inspector, (node) => node.className === "blocker-handoff");
+    select("remote-choice");
+    assert.match(action().text, /Choose an option in the agent/);
+    assert.equal(find(action(), (node) => node.tag === "input").value, "mini · mini-session · remote-socket · %4");
+    assert.equal(find(action(), (node) => node.tag === "a"), null);
+    find(action(), (node) => node.tag === "button" && node.text.includes("Copy Target")).click();
+    await settle();
+    assert.deepEqual(clipboard, ["mini · mini-session · remote-socket · %4"]);
+    select("local-choice");
+    assert.match(action().text, /Choose an option in the agent/);
+    assert.equal(find(action(), (node) => node.tag === "a").href, "/explore#pane=%254&socket=local-socket");
+    assert.ok(find(action(), (node) => node.tag === "button"), "the live preview still needs the terminal-choice handoff");
+    select("local-error");
+    assert.match(action().text, /Inspect the agent/);
+    assert.equal(find(action(), (node) => node.tag === "a").href, "/explore#pane=%254&socket=local-socket");
+    select("local-question");
+    assert.equal(action(), null);
+    assert.ok(find(inspector, (node) => node.tag === "textarea" && node.dataset?.key === "reply:local-question"));
+  } finally {
+    delete navigator.clipboard;
+    status.home = 404;
+    serverBoard = null;
+    await home.refresh();
+  }
 });
 
 test("Steer this Work sends the next instruction to every agent of the Work, operator-only", async () => {
@@ -756,6 +836,40 @@ test("sign-in returns to Home, and to the linked card", () => {
   assert.equal(home.homeReturnPath("#item=rv_1&host=mini"), "/home#item=rv_1&host=mini");
   // A collaboration link comes back to the message, never with a token.
   assert.equal(home.homeReturnPath("#message=req_1&host=mba&token=t", "/explore/messages"), "/explore/messages#message=req_1&host=mba");
+});
+
+test("a planned-task link reveals that exact workspace and task", async () => {
+  const query = document.querySelectorAll;
+  const hash = window.location.hash;
+  const path = "#item=backlog%3Asecond%2Ftask%2B1";
+  window.location.hash = path;
+  document.querySelectorAll = (selector) => selector === ".backlog-card[data-id]"
+    ? lanes().children.find((lane) => lane.classList.contains("backlog"))?.children[1].children || []
+    : query(selector);
+  serverBoard = {
+    ...questionBoard(),
+    backlog: [
+      { workspace: "first", work: "task+1", title: "Unrelated workspace" },
+      { workspace: "second", work: "task+1", title: "The phone's planned task" },
+    ],
+  };
+  status.home = 200;
+  try {
+    await home.refresh();
+    assert.equal(home.homeReturnPath(path), "/home" + path);
+    assert.equal(document.getElementById("board").dataset.lane, "backlog");
+    const linked = find(lanes(), (node) => node.classList?.contains("linked"));
+    assert.equal(linked?.dataset.id, "backlog:second/task+1");
+    serverBoard.backlog.pop();
+    await home.refresh();
+    assert.match(document.getElementById("status").textContent, /planned task is no longer listed/);
+  } finally {
+    document.querySelectorAll = query;
+    window.location.hash = hash;
+    status.home = 404;
+    serverBoard = null;
+    await home.refresh();
+  }
 });
 
 test("the report's Markdown becomes nodes, never markup", () => {
@@ -1103,7 +1217,7 @@ test("a task's page shows its result with what it changed, read from the host th
   };
   const review = (id, target, summary) => ({
     type: "decision", id: `review:${id}`, host: "mba", local: true, actionable: true, since: recent,
-    entry: { kind: "review", id, summary, requested_at: recent, target },
+    entry: { kind: "review", id, summary, requested_at: recent, target, anchor: "pr:https://github.com/Open330/tend/pull/37" },
   });
   serverBoard = {
     hosts: [{ alias: "mba", local: true, state: "online" }],
@@ -1119,7 +1233,7 @@ test("a task's page shows its result with what it changed, read from the host th
     },
   };
   evidenceBody = {
-    review_id: "rv_task", host: "mba", status: "available",
+    review_id: "rv_task", host: "mba", status: "available", checkout_name: "tend-task",
     base_revision: "a".repeat(40), revision: "b".repeat(40),
     summary: { files: 5, added: 9, deleted: 1, binary: 0 },
     files: [{ path: "src/login.rs", status: "M", added: 5, deleted: 1 }, { path: "<b>evil</b>.md", status: "A", added: 2, deleted: 0 }],
@@ -1129,6 +1243,11 @@ test("a task's page shows its result with what it changed, read from the host th
   evidenceReads.length = 0;
   await home.refresh();
   const inspector = () => document.getElementById("inspector");
+  const pending = find(lanes(), (n) => n.dataset?.id === "rv_task");
+  assert.ok(find(pending, (n) => n.tag === "button" && n.text.trim() === "Review changes"));
+  assert.ok(find(pending, (n) => n.tag === "button" && n.text.trim() === "Accept result"));
+  assert.ok(find(pending, (n) => n.tag === "button" && n.text.trim() === "Return for changes"));
+  assert.deepEqual(evidenceReads, [], "the board reads diffs on demand");
   find(lanes(), (n) => n.dataset?.id === "work:tend/TASK-FIX-1").click();
   await settle();
   assert.match(inspector().text, /Result/);
@@ -1138,9 +1257,11 @@ test("a task's page shows its result with what it changed, read from the host th
   assert.deepEqual(evidenceReads, ["/api/decisions/reviews/rv_task/evidence"]);
   assert.match(inspector().text, /5 files · \+9 −1/, "the totals count every file, listed or not");
   assert.match(inspector().text, /On mba at bbbbbbbbbbbb/);
+  assert.match(inspector().text, /Checkout · tend-task/);
+  assert.match(inspector().text, /Open330\/tend#37/, "legacy PR evidence is beside the decision");
   assert.match(inspector().text, /1 path changed before the task started/);
-  assert.doesNotMatch(inspector().text, /src\/login\.rs/, "files wait for View changes");
-  find(inspector(), (n) => n.tag === "button" && n.text.includes("View changes")).click();
+  assert.doesNotMatch(inspector().text, /src\/login\.rs/, "files wait for Review changes");
+  find(inspector(), (n) => n.tag === "button" && n.text.includes("Review changes")).click();
   assert.match(inspector().text, /src\/login\.rs/);
   assert.match(inspector().text, /3 more files not listed/);
   assert.match(inspector().text, /The diff is cut here/);

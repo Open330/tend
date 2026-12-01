@@ -138,7 +138,7 @@ enum Lane: String, CaseIterable, Identifiable, Hashable, Sendable {
         case .backlog: String(localized: "Backlog")
         case .yourTurn: String(localized: "Your turn")
         case .inProgress: String(localized: "In progress")
-        case .finished: String(localized: "Finished")
+        case .finished: String(localized: "Recent activity")
         }
     }
 
@@ -147,7 +147,7 @@ enum Lane: String, CaseIterable, Identifiable, Hashable, Sendable {
         case .backlog: String(localized: "Planned, not started")
         case .yourTurn: String(localized: "Decide or review")
         case .inProgress: String(localized: "Agents are on it")
-        case .finished: String(localized: "Ready for the next instruction")
+        case .finished: String(localized: "Agent results and decisions")
         }
     }
 
@@ -156,7 +156,7 @@ enum Lane: String, CaseIterable, Identifiable, Hashable, Sendable {
         case .backlog: String(localized: "Nothing planned.")
         case .yourTurn: String(localized: "Nothing needs you right now.")
         case .inProgress: String(localized: "No agent is working.")
-        case .finished: String(localized: "Nothing finished yet.")
+        case .finished: String(localized: "No recent activity.")
         }
     }
 

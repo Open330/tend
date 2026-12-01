@@ -16,6 +16,7 @@ struct StartWorkView: View {
     @State private var useTeam = false
     @State private var showOptions = false
     @State private var loadedHost = ""
+    @State private var projectReload = 0
     @State private var lastRequest: StartWorkRequest?
     @State private var preview: TaskPreview?
     @State private var previewStarted = false
@@ -88,9 +89,12 @@ struct StartWorkView: View {
                     if let options, options.allowed {
                         Section {
                             if options.projects.isEmpty {
-                                Text("Start an agent in a project on \(host) to make that folder available here.")
+                                Text("No registered project folders on \(host).")
+                                    .font(TendType.body.weight(.semibold))
+                                Text("On the host, add an absolute folder path to `work_projects` under `[dashboard]` in the Tend config. Restart tendd on the dashboard host if you changed its config.")
                                     .font(TendType.meta)
                                     .foregroundStyle(TendInk.secondary)
+                                Button("Refresh projects") { projectReload += 1 }
                             } else {
                                 Picker(String(localized: "Project"), selection: $folder) {
                                     ForEach(options.projects, id: \.self) { path in
@@ -170,7 +174,7 @@ struct StartWorkView: View {
                             }
                             .accessibilityIdentifier("workHost")
                             if options?.task != nil {
-                                Toggle(String(localized: "Use a team"), isOn: $useTeam)
+                                Toggle(String(localized: "Use a team or route"), isOn: $useTeam)
                             }
                             if let options, options.allowed, usesPipeline {
                                 if options.pipelines.isEmpty {
@@ -205,7 +209,7 @@ struct StartWorkView: View {
             }
             .scrollContentBackground(.hidden)
             .background(TendSurface.panel)
-            .navigationTitle(String(localized: "Start a task"))
+            .navigationTitle(String(localized: "Start task"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -225,7 +229,7 @@ struct StartWorkView: View {
             .onChange(of: hosts.map(\.alias), initial: true) { _, aliases in
                 if !aliases.contains(host) { host = aliases.first ?? "" }
             }
-            .task(id: host) { await loadOptions(for: host) }
+            .task(id: OptionsLoad(host: host, reload: projectReload)) { await loadOptions(for: host) }
             .task(id: previewRequest) { await loadPreview() }
             .onChange(of: folder) { _, _ in restoreCheckoutChoice() }
             // The device lost the launch capability (narrowed, or the dashboard stopped
@@ -234,6 +238,11 @@ struct StartWorkView: View {
                 if !allowed { dismiss() }
             }
         }
+    }
+
+    private struct OptionsLoad: Equatable {
+        let host: String
+        let reload: Int
     }
 
     private var isRetry: Bool {

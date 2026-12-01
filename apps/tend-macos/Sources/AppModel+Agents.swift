@@ -24,15 +24,10 @@ final class TendAgentLauncher: ObservableObject {
     /// A first prompt typed elsewhere (Fleet Home's assign bar) that the
     /// sheet starts with; taken once when the sheet seeds itself.
     @Published var draftPrompt: String?
-    /// The task typed into Home's Start a task box. Held here, above Home's
-    /// empty/board switch, so a board that fills up while someone types
-    /// keeps the box (and the text) until it is started or cleared.
+    /// Task composer state kept while the operator resolves a launch blocker.
     @Published var homeTaskDraft = ""
-
-    /// Home keeps its Start a task box while a task is half-typed.
-    var holdsHomeTaskDraft: Bool {
-        !homeTaskDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
+    @Published var taskDraftFolder = ""
+    var taskResume: FleetTaskResume?
 
     let defaults: UserDefaults
 
@@ -199,9 +194,7 @@ extension AppModel {
 
     /// A no-sheet launch request: the remembered provider options, the
     /// configured split direction, and a native PTY's environment. Shared by
-    /// ⌥⌘T, the Welcome guide's first agent and Home's Start a task box
-    /// (which passes the task as `prompt`); each resolves the placement
-    /// itself.
+    /// ⌥⌘T and the Welcome guide's first agent.
     func defaultAgentStartRequest(
         program: TendAgentProgram,
         placement: TendAgentPlacementKind,

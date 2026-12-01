@@ -358,9 +358,9 @@ private struct OnboardingWelcomePage: View {
                     Text("Every tmux pane on every host, live, whether or not Tend started it.")
                 }
                 OnboardingSurfaceCard(systemImage: TendSidebarMode.inbox.systemImage) {
-                    Text("Inbox")
+                    Text("Messages")
                 } detail: {
-                    Text("Agents waiting on you: a question, a choice, or an error.")
+                    Text("Commands you sent to agents and their replies.")
                 }
                 OnboardingSurfaceCard(systemImage: TendSidebarMode.ask.systemImage) {
                     Text("Ask")
@@ -586,7 +586,7 @@ private struct OnboardingChecklistPage: View {
             Text("Work folder")
         } detail: {
             if workDirectory.isEmpty {
-                Text("Optional. Choose a default project folder so Start Work and your first agent open in the right place.")
+                Text("Optional. Choose a default project folder for new tasks and agents.")
             } else if workFolderStatus == .ready {
                 Text(verbatim: workDirectory)
             } else {
@@ -730,6 +730,7 @@ private struct OnboardingAgentToolLine: View {
 struct OnboardingCommandLine: View {
     @ObservedObject var model: AppModel
     let command: String
+    var willOpenShell: (() -> Void)?
     @Environment(\.colorScheme) private var colorScheme
     @State private var copied = false
 
@@ -770,6 +771,7 @@ struct OnboardingCommandLine: View {
                 copied = false
             }
             Button {
+                willOpenShell?()
                 model.createShell(typing: command)
                 TendWorkbenchPresenter.present()
             } label: {
@@ -906,7 +908,7 @@ private struct OnboardingFirstAgentPage: View {
                         TendSegmented(
                             selection: Binding(get: { selectedProgram }, set: { program = $0 }),
                             options: installed,
-                            label: { Text(verbatim: $0.displayName) },
+                            label: { Text(verbatim: $0.pickerTitle) },
                             logo: { $0.logo }
                         )
                     } else if installed == nil {
@@ -1123,12 +1125,12 @@ private struct OnboardingWorkbenchPage: View {
                 OnboardingAnatomyRow(systemImage: "rectangle.topthird.inset.filled") {
                     Text("Title row")
                 } detail: {
-                    Text("Open tabs, then the window's actions at the right end: Go to Anything, Start Work, New Shell, New Agent, and a … menu for the rest.")
+                    Text("Use the window actions to go to anything, start a task, or open a new shell. Add an agent from the More menu.")
                 }
                 OnboardingAnatomyRow(systemImage: "sidebar.squares.left") {
                     Text("Activity bar")
                 } detail: {
-                    Text("The strip on the left edge switches between Work, Explore, Inbox, Ask, Shells, and Files.")
+                    Text("The strip on the left edge switches between Home, Explore, Messages, Ask, Shells, and Files.")
                 }
                 OnboardingAnatomyRow(systemImage: "sidebar.left") {
                     Text("Side bar")
@@ -1210,9 +1212,9 @@ private struct OnboardingFlowPage: View {
 
             HStack(alignment: .top, spacing: TendSpace.s) {
                 OnboardingFlowNode(systemImage: "play.square.stack") {
-                    Text("Start Work")
+                    Text("Start task")
                 } detail: {
-                    Text("Pick a pipeline and say what done looks like.")
+                    Text("Describe the task. Use Task options to choose a team or route.")
                 }
                 OnboardingFlowArrow()
                 OnboardingFlowNode(systemImage: "rectangle.3.group") {
@@ -1221,8 +1223,8 @@ private struct OnboardingFlowPage: View {
                     Text("Agents run in stages and hand their results to the next stage.")
                 }
                 OnboardingFlowArrow()
-                OnboardingFlowNode(systemImage: TendSidebarMode.inbox.systemImage) {
-                    Text("Inbox")
+                OnboardingFlowNode(systemImage: "house") {
+                    Text("Your turn")
                 } detail: {
                     Text("An agent that needs a decision or an answer shows up here.")
                 }
@@ -1235,7 +1237,7 @@ private struct OnboardingFlowPage: View {
             }
 
             VStack(alignment: .leading, spacing: TendSpace.m) {
-                Label("Start Work is in the title row's actions, or press ⌥⌘N.", systemImage: "play.square.stack")
+                Label("Choose Start task or press ⌥⌘N.", systemImage: "play.square.stack")
                 Label("Press ⇧⌘P for the command palette: every action, one keystroke away.", systemImage: "command")
                 Label("Open Live Watch with ⇧⌘W to see every pane on every host side by side.", systemImage: "rectangle.on.rectangle")
             }
@@ -1245,9 +1247,9 @@ private struct OnboardingFlowPage: View {
             HStack {
                 Button {
                     openMainWindow()
-                    model.presentWorkStart()
+                    model.presentStartTask()
                 } label: {
-                    Label("Start Work…", systemImage: "play.square.stack")
+                    Label("Start task", systemImage: "play.square.stack")
                 }
                 .buttonStyle(.tendSecondary)
                 .disabled(!model.isConnected || model.isStartingWork)
@@ -1307,7 +1309,7 @@ private struct OnboardingDonePage: View {
                 .foregroundStyle(Color.accentColor)
             Text("You're ready")
                 .font(TendType.page)
-            Text("Start an agent with ⌥⌘T or Work with ⌥⌘N, jump to whichever agent needs you with ⌘J, and keep an eye on the Inbox.")
+            Text("Start an agent with ⌥⌘T or Work with ⌥⌘N, jump to whichever agent needs you with ⌘J, and check Your turn on Home.")
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

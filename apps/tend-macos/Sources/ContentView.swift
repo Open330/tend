@@ -117,7 +117,10 @@ struct ContentView: View, @MainActor Equatable {
             FleetDispatchView(model: model)
         }
         .sheet(isPresented: binding(\.isPresentingWorkStart, \.isPresentingWorkStart)) {
-            WorkStartView(model: model, isPresented: binding(\.isPresentingWorkStart, \.isPresentingWorkStart))
+            FleetStartTaskBox(
+                model: model,
+                isPresented: binding(\.isPresentingWorkStart, \.isPresentingWorkStart)
+            )
         }
         .sheet(isPresented: binding(\.isPresentingHostRegistration, \.isPresentingHostRegistration)) {
             HostRegistrationView(model: model)
@@ -185,13 +188,15 @@ struct ContentView: View, @MainActor Equatable {
             }
             .help("Go to Anything (⌘P)")
 
-            Button {
-                model.presentWorkStart()
-            } label: {
-                Label("Start Work", systemImage: "play.square.stack")
+            if tabs.focusedSelection != .workBoard {
+                Button {
+                    model.presentStartTask()
+                } label: {
+                    Label("Start task", systemImage: "play.fill")
+                }
+                .help("Start task")
+                .disabled(!shown.isConnected || shown.isStartingWork)
             }
-            .help("Start Work")
-            .disabled(!shown.isConnected || shown.isStartingWork)
 
             Button {
                 model.createShell()
@@ -201,16 +206,10 @@ struct ContentView: View, @MainActor Equatable {
             .help("New shell")
             .disabled(!shown.isConnected || shown.isCreatingSession)
 
-            // WS-B: new agent
-            Button {
-                model.presentNewAgent()
-            } label: {
-                Label("New Agent…", systemImage: "sparkles.rectangle.stack")
-            }
-            .help("New Agent… (⌥⇧⌘T)")
-            .disabled(!shown.isConnected || shown.isStartingAgent)
-
             Menu {
+                Button("Add agent…") { model.presentNewAgent() }
+                    .disabled(!shown.isConnected || shown.isStartingAgent)
+                Divider()
                 Button("Open File…") { chooseFile() }
                 Button("Show Files") { showFiles() }
                 Divider()
@@ -330,7 +329,7 @@ struct ContentView: View, @MainActor Equatable {
         if case .workBoard? = selection {
             // Equatable: Home's state wrappers would otherwise make SwiftUI
             // treat it as changed each time this view redraws.
-            FleetHomeView(model: model, homeBoard: model.homeBoard)
+            FleetHomeView(model: model, homeBoard: model.homeBoard, pendingMessageID: model.pendingYourTurnMessageID)
                 .equatable()
         } else {
             TendEditorDetail(
@@ -518,7 +517,7 @@ struct ContentView: View, @MainActor Equatable {
         case .command(let command):
             guard command.disabledReason(model: model) == nil else { return }
             switch command {
-            case .startWork: model.presentWorkStart()
+            case .startWork: model.presentStartTask()
             case .workCommandCenter: openEditor(.workBoard)
             case .liveWatch: openEditor(.watch)
             case .ask: openEditor(.ask)
@@ -769,7 +768,7 @@ private struct TendEditorDetail: View {
             ArtifactPreviewView(location: location, model: model, isFocused: groupID == tabs.focusedGroupID, openFile: openFile)
                 .id(location)
         case .workBoard:
-            FleetHomeView(model: model, homeBoard: model.homeBoard)
+            FleetHomeView(model: model, homeBoard: model.homeBoard, pendingMessageID: model.pendingYourTurnMessageID)
                 .equatable()
         case .watch:
             NativeWatchView(model: model)

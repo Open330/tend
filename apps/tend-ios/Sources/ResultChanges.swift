@@ -5,20 +5,17 @@
 // Paths and the patch are the host's text, shown verbatim, never Markdown.
 import SwiftUI
 
-/// A decision's card, and under a result's card what it changed.
+/// A decision card with its changes beside the result actions.
 struct DecisionWithChanges: View {
     let decision: PendingDecision
     var project: String?
     /// Read the changes as soon as it is shown (a task's own Result);
-    /// otherwise only on View changes, so a list of results never asks
+    /// otherwise only on Review changes, so a list of results never asks
     /// every source host for a diff at once (each reads two at a time).
     var autoLoad = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            DecisionCard(decision: decision, project: project)
-            if case .result = decision.kind { ResultChanges(decision: decision, autoLoad: autoLoad) }
-        }
+        DecisionCard(decision: decision, project: project, autoLoadChanges: autoLoad)
     }
 }
 
@@ -62,7 +59,7 @@ private struct ResultChangesBox: View {
                 open = true
                 model.loadEvidence(decision)
             } label: {
-                Label(String(localized: "View changes"), systemImage: "plusminus")
+                Label(String(localized: "Review changes"), systemImage: "plusminus")
             }
             .buttonStyle(.bordered)
             .font(TendType.meta.weight(.medium))
@@ -124,13 +121,14 @@ private struct ResultChangesBox: View {
                 .accessibilityIdentifier("changesSummary")
             if let binary = evidence.binaryText { sub(binary) }
             Spacer(minLength: 4)
-            Button(open ? String(localized: "Hide changes") : String(localized: "View changes")) {
+            Button(open ? String(localized: "Hide changes") : String(localized: "Review changes")) {
                 withAnimation { open.toggle() }
             }
             .buttonStyle(.bordered)
             .font(TendType.meta.weight(.medium))
             .accessibilityIdentifier("viewChanges")
         }
+        if let name = evidence.checkoutName { sub(String(localized: "Checkout · \(name)")) }
         sub(evidence.sourceText(fallbackHost: decision.host))
         if let omitted = evidence.privatePathsText { sub(omitted) }
         if open {

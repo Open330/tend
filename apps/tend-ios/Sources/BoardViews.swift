@@ -2,6 +2,7 @@
 // decisions in its order and project groups, the Mac's folds, and a unit's
 // detail with its stages, agents and helpers.
 import SwiftUI
+import UIKit
 
 /// A lane's project heading: a project, "No project", or tend's own asks.
 struct BoardGroupHeader: View {
@@ -135,9 +136,8 @@ struct LaterOptions: View {
     }
 }
 
-/// A unit's card, opening what it is: one agent on its own opens that
-/// agent (its latest result and recent output), as the Mac's inspector
-/// does; a Work with stages or helpers opens the unit.
+/// A managed task opens its task page. A standalone agent opens its own
+/// latest result and recent output.
 struct UnitLink: View {
     let unit: BoardUnit
     @Environment(AppModel.self) private var model
@@ -145,7 +145,8 @@ struct UnitLink: View {
     var body: some View {
         VStack(alignment: .trailing, spacing: 6) {
             Group {
-                if unit.agents.count == 1, unit.helpers.isEmpty, unit.stages.count <= 1,
+                if unit.source?.kind != "work", !unit.id.hasPrefix("work:"),
+                   unit.agents.count == 1, unit.helpers.isEmpty, unit.stages.count <= 1,
                    let agent = model.laneAgent(unit.agents[0]) {
                     NavigationLink(value: agent) { WorkCard(unit: unit) }
                 } else {
@@ -153,19 +154,80 @@ struct UnitLink: View {
                 }
             }
             .buttonStyle(.plain)
+            if unit.lane == .yourTurn, !unit.handledLimit {
+                BoardBlockerHandoff(unit: unit, agent: unit.focus)
+            }
             ForEach(unit.providerApprovals) { approval in
                 ProviderApprovalCard(approval: approval)
             }
-            LooksGoodButton(unit: unit)
+            MarkReviewedButton(unit: unit)
         }
     }
 }
 
-/// Looks Good on a finished unit (the Mac's and the web's): sets the
+private struct BoardBlockerHandoff: View {
+    let unit: BoardUnit
+    let agent: BoardAgent?
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        if let agent {
+            let isFocus = agent.id == unit.focus?.id
+            let approvals = isFocus ? unit.providerApprovals : []
+            let needsHandoff = !agent.local || !model.operates || approvals.isEmpty
+                || approvals.contains { model.failures[$0.id] != nil }
+            if needsHandoff {
+                let note = isFocus ? unit.headlineText ?? "" : ""
+                let live = model.laneAgent(agent)?.agent
+                BlockerHandoffView(
+                    handoff: BlockerHandoff(state: agent.state, status: agent.status?.statusName,
+                                            note: note, permission: !approvals.isEmpty),
+                    address: BlockerHandoff.target(agent.host, agent.sessionID, live?.tmuxSocket, live?.pane)
+                )
+                .tendCard()
+            }
+        } else {
+            BlockerHandoffView(
+                handoff: .inspectRun,
+                address: BlockerHandoff.target(unit.hosts.first, unit.source?.workspace, unit.source?.work)
+            )
+            .tendCard()
+        }
+    }
+}
+
+struct BlockerHandoffView: View {
+    let handoff: BlockerHandoff
+    let address: String?
+    @State private var copiedTarget: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(handoff.instruction).font(TendType.meta.weight(.medium))
+            if let address {
+                Text("Use Tend for Mac or a terminal on the target host.")
+                    .font(TendType.meta)
+                    .foregroundStyle(TendInk.secondary)
+                Text(verbatim: address)
+                    .font(TendType.meta.monospaced())
+                    .textSelection(.enabled)
+                Button(copiedTarget == address ? "Target Copied" : "Copy Target") {
+                    UIPasteboard.general.string = address
+                    copiedTarget = address
+                }
+                .font(TendType.meta)
+                .buttonStyle(.bordered)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Mark reviewed on a finished unit sets the
 /// result aside until it changes again. Shown only where it can be
 /// recorded: a device that reads the board, a finished unit not yet set
 /// aside, with the key of the result shown.
-struct LooksGoodButton: View {
+struct MarkReviewedButton: View {
     let unit: BoardUnit
     var prominent = false
     @Environment(AppModel.self) private var model
@@ -202,7 +264,7 @@ struct LooksGoodButton: View {
         } label: {
             HStack(spacing: 6) {
                 if busy { ProgressView().controlSize(.small) }
-                Label(String(localized: "Looks Good"), systemImage: "checkmark")
+                Label(String(localized: "Mark reviewed"), systemImage: "checkmark")
             }
         }
         .help(String(localized: "Set this aside until it changes again"))
@@ -213,6 +275,7 @@ struct LooksGoodButton: View {
 /// decisions and units, the longest wait first, by project.
 struct BoardYourTurn: View {
     let board: DeviceHome
+    var filter: TurnFilter = .all
     let revealDecision: (String) -> Void
     @Environment(AppModel.self) private var model
     @State private var showsOlder = false
@@ -253,6 +316,14 @@ struct BoardYourTurn: View {
                 .foregroundStyle(TendPalette.orange)
                 .accessibilityIdentifier("undecoded")
         }
+        let older = board.older.filter { filter.includes($0.turnCategory) }
+        let overdue = board.overdue.filter { filter.includes($0.turnCategory) }
+        let deferred = board.deferred.filter { filter.includes($0.turnCategory) }
+        let account = board.needsAccount.filter { filter.includes($0.turnCategory) }
+        let rows = self.rows
+        if filter != .all, !board.allClear, rows.isEmpty, older.isEmpty, overdue.isEmpty, deferred.isEmpty, account.isEmpty {
+            Empty(text: String(localized: "No matching decisions"))
+        }
         ForEach(rows) { row in
             switch row {
             case .heading(let group):
@@ -261,15 +332,14 @@ struct BoardYourTurn: View {
                 BoardItemView(item: item, project: project)
             }
         }
-        if !board.older.isEmpty {
-            fold("Older (\(board.older.count))", isExpanded: $showsOlder)
+        if !older.isEmpty {
+            fold("Older (\(older.count))", isExpanded: $showsOlder)
             if showsOlder {
-                ForEach(board.older) { BoardItemView(item: $0) }
+                ForEach(older) { BoardItemView(item: $0) }
             }
         }
-        let overdue = board.overdue
-        if !board.deferred.isEmpty || !overdue.isEmpty {
-            fold("Overdue/Deferred (\(board.deferred.count + overdue.count))", isExpanded: $showsDeferred)
+        if !deferred.isEmpty || !overdue.isEmpty {
+            fold("Overdue/Deferred (\(deferred.count + overdue.count))", isExpanded: $showsDeferred)
                 .accessibilityIdentifier("deferredGroup")
             if showsDeferred {
                 if !overdue.isEmpty {
@@ -288,26 +358,31 @@ struct BoardYourTurn: View {
                         }
                     }
                 }
-                if !board.deferred.isEmpty {
+                if !deferred.isEmpty {
                     Text("Later").font(TendType.meta.weight(.semibold))
-                    ForEach(board.deferred) { BoardItemView(item: $0, deferred: true) }
+                    ForEach(deferred) { BoardItemView(item: $0, deferred: true) }
                 }
             }
         }
-        if !board.needsAccount.isEmpty {
-            fold("Needs account (\(board.needsAccount.count))", isExpanded: $showsAccount)
+        if !account.isEmpty {
+            fold("Needs account (\(account.count))", isExpanded: $showsAccount)
             if showsAccount {
-                ForEach(board.needsAccount) { BoardItemView(item: $0) }
+                ForEach(account) { BoardItemView(item: $0) }
             }
         }
-        FYIGroup()
-        CantAnswerGroup()
+        if filter == .all {
+            FYIGroup()
+            CantAnswerGroup()
+        }
     }
 
     /// Give the lane's LazyVStack a stable, single child for each row so
     /// one large project does not materialize every card at once.
     private var rows: [Row] {
-        let groups = board.lanes[.yourTurn] ?? []
+        let groups = (board.lanes[.yourTurn] ?? []).compactMap { group -> BoardGroup? in
+            let items = group.items.filter { filter.includes($0.turnCategory) }
+            return items.isEmpty ? nil : BoardGroup(project: group.project, system: group.system, items: items)
+        }
         return groups.flatMap { group in
             let cards = group.items.map { Row.card($0, project: group.project) }
             return groups.count > 1 ? [.heading(group)] + cards : cards
@@ -449,6 +524,11 @@ struct WorkDetailView: View {
                         Label(u.lane.statusLabel, systemImage: u.lane.statusImage)
                             .font(TendType.meta.weight(.semibold))
                             .foregroundStyle(u.lane.tint)
+                        if u.reviewed {
+                            Label("Reviewed", systemImage: "checkmark.seal")
+                                .font(TendType.meta)
+                                .foregroundStyle(TendInk.secondary)
+                        }
                         if let repo = u.repo {
                             Text(verbatim: repo).font(TendType.meta).foregroundStyle(TendInk.secondary)
                         }
@@ -462,7 +542,7 @@ struct WorkDetailView: View {
                 // Only on the unit the board lists now, finished with the
                 // key of what is shown: never on the old snapshot.
                 if let live = model.liveReviewable(u) {
-                    LooksGoodButton(unit: live, prominent: true)
+                    MarkReviewedButton(unit: live, prominent: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 if let headline = u.headlineText {
@@ -471,6 +551,15 @@ struct WorkDetailView: View {
                             .font(TendType.body)
                             .textSelection(.enabled)
                             .accessibilityIdentifier("workHeadline")
+                    }
+                }
+                if let live, live.lane == .yourTurn, !live.handledLimit {
+                    BoardBlockerHandoff(unit: live, agent: live.focus)
+                    ForEach(live.providerApprovals) { approval in
+                        ProviderApprovalCard(approval: approval)
+                    }
+                    ForEach((live.agents + live.helpers).filter { $0.needsAttention && $0.id != live.focus?.id }) {
+                        BoardBlockerHandoff(unit: live, agent: $0)
                     }
                 }
                 // The unit's own questions and reported results, each

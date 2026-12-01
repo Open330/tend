@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use crate::backend::{pane_endpoint_identity, pane_id_host_kind, HostKind};
-use crate::event::{AgentState, SurfaceKind};
+use crate::event::{AgentKind, AgentState, SurfaceKind};
 use crate::state::Agent;
 use crate::tmux::PaneInfo;
 
@@ -93,21 +93,19 @@ pub enum TopologyNodeKey {
     Session(SessionKey),
     Window(WindowKey),
     Pane(PaneKey),
+    Paneless { kind: AgentKind, session_id: String },
 }
 
 impl TopologyNodeKey {
-    /// The backend endpoint this node lives on, whatever level it is.
-    ///
-    /// Every level carries the same endpoint through its ancestry, so callers
-    /// that only need "which server, which multiplexer" — a rename, a control
-    /// command — do not have to match the variant to find out.
+    /// The multiplexer endpoint, if this key belongs to the pane tree.
     #[must_use]
-    pub fn endpoint(&self) -> &BackendEndpoint {
-        match self {
+    pub fn endpoint(&self) -> Option<&BackendEndpoint> {
+        Some(match self {
             TopologyNodeKey::Session(session) => &session.endpoint,
             TopologyNodeKey::Window(window) => &window.session.endpoint,
             TopologyNodeKey::Pane(pane) => &pane.window.session.endpoint,
-        }
+            TopologyNodeKey::Paneless { .. } => return None,
+        })
     }
 }
 
@@ -593,6 +591,7 @@ impl TopologySnapshot {
                 .flat_map(|window| &window.panes)
                 .find(|pane| &pane.key == wanted)
                 .map(TopologyNodeRef::Pane),
+            TopologyNodeKey::Paneless { .. } => None,
         }
     }
 }

@@ -717,6 +717,12 @@ private struct MenuReplyError: LocalizedError {
     let pane = try #require(TendAgentAttentionCenter.paneIdentity(for: first.hostedAgents[0]))
     #expect(inputs(first, []) != inputs(first, [pane]), "unread is shown")
     #expect(TendMenuBarInputs(hosted: first.hostedAgents, unread: [], connection: .connecting) != inputs(first, []))
+    // The usage chip is in the key, so a registry or usage change that
+    // leaves it alone skips the refresh, and one that moves it does not.
+    let usage = TendMenuBarChip.agent(TendMenuBarAgent(hosted: first.hostedAgents[0], unread: false))
+    let cached = TendMenuBarInputs.agents(first.hostedAgents)
+    #expect(TendMenuBarInputs(agents: cached, unread: [], connection: .connected, usage: nil) == inputs(first, []))
+    #expect(TendMenuBarInputs(agents: cached, unread: [], connection: .connected, usage: usage) != inputs(first, []))
     // Grouping by Work or window changes the cluster with the same names.
     let workA = try menuBarSnapshot([("coder", "working", "1")], workspace: "tend", work: "A")
     let workB = try menuBarSnapshot([("coder", "working", "1")], workspace: "tend", work: "B")

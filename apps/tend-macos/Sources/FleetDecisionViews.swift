@@ -112,11 +112,11 @@ final class FleetDecisionFeed: ObservableObject {
     /// The daemon has no `decision_history` (an older tendd).
     @Published private(set) var historyUnsupported = false
     @Published private(set) var historyLoading = false
-    /// Results marked Looks Good in Home that tendd holds a record of; nil
+    /// Results marked Mark reviewed in Home that tendd holds a record of; nil
     /// while the daemon cannot record or report them, when Home keeps its
     /// own marks instead.
     @Published private(set) var reviewedKeys: Set<String>?
-    /// Looks Good sent and not yet seen in the history.
+    /// Mark reviewed sent and not yet seen in the history.
     var pendingKeys: Set<String> = []
     var lastHistoryLoad = Date.distantPast
     var lastReviewedLoad = Date.distantPast
@@ -388,7 +388,7 @@ final class FleetDecisionFeed: ObservableObject {
         }
     }
 
-    /// Which of the board's finished results tendd recorded as Looks Good.
+    /// Which of the board's finished results tendd recorded as Mark reviewed.
     /// Reads every review item newest first, page by page, back to the
     /// oldest finished result on the board (a review of it cannot be older
     /// than its finish), so nothing that still matters falls out of a
@@ -443,7 +443,7 @@ final class FleetDecisionFeed: ObservableObject {
     /// could matter.
     var reviewedIsComplete: Bool { scan == nil }
 
-    /// Looks Good, recorded by tendd. Hidden at once; shown again with the
+    /// Mark reviewed, recorded by tendd. Hidden at once; shown again with the
     /// reason if the record fails.
     func recordLooksGood(_ work: FleetWork, client: TendIPCClient, works: [FleetWork]) async {
         guard let target = FleetBoard.reviewTarget(work) else { return }
@@ -460,7 +460,7 @@ final class FleetDecisionFeed: ObservableObject {
         } catch {
             pendingKeys.remove(key)
             reviewedKeys?.remove(key)
-            problem = String(localized: "Could not record Looks Good: \(error.localizedDescription)")
+            problem = String(localized: "Could not mark as reviewed: \(error.localizedDescription)")
         }
         await loadReviewed(client, works: works, force: true)
     }
@@ -1075,6 +1075,8 @@ struct FleetDecisionCard: View {
     /// The dashboard tendd named: another host's review item is decided
     /// there (`FleetDecision.decidedOnDashboard`).
     var dashboard: URL?
+    let evidenceModel: AppModel?
+    let autoLoadChanges: Bool
     /// Opens with the answer field showing, for previews and tests.
     var initialAnswer: String?
     /// What that field is for, for previews and tests.
@@ -1102,7 +1104,9 @@ struct FleetDecisionCard: View {
         initialAnswer: String? = nil,
         initialMode: FleetComposerMode = .answer,
         initialOption: String? = nil,
-        draft: FleetDecisionDraft? = nil
+        draft: FleetDecisionDraft? = nil,
+        evidenceModel: AppModel? = nil,
+        autoLoadChanges: Bool = false
     ) {
         self.decision = decision
         self.busy = busy
@@ -1113,6 +1117,8 @@ struct FleetDecisionCard: View {
         self.openAsker = openAsker
         self.decline = decline
         self.dashboard = dashboard
+        self.evidenceModel = evidenceModel
+        self.autoLoadChanges = autoLoadChanges
         self.initialAnswer = initialAnswer
         self.initialMode = initialMode
         self.initialOption = initialOption
@@ -1197,7 +1203,7 @@ struct FleetDecisionCard: View {
                 Button("Open Agent", action: openAsker)
             }
             if let link = dashboardLink {
-                Button("Open on the Dashboard") { NSWorkspace.shared.open(link) }
+                Button("Open Review in Browser") { NSWorkspace.shared.open(link) }
             } else if canWithdraw {
                 Button("Withdraw") { Task { _ = await decide(.withdrawn, nil) } }
             }
@@ -1253,6 +1259,7 @@ struct FleetDecisionCard: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .textSelection(.enabled)
             account
+            reviewChanges
             answering
             failureLabel
         }
@@ -1288,6 +1295,7 @@ struct FleetDecisionCard: View {
                     FleetVerificationChecks(verification: verification)
                 }
                 account
+                reviewChanges
                 answering
             }
             failureLabel
@@ -1343,6 +1351,13 @@ struct FleetDecisionCard: View {
         }
         if !decision.evidence.isEmpty {
             FleetEvidenceChips(decision: decision, openRevision: openRevision)
+        }
+    }
+
+    @ViewBuilder
+    private var reviewChanges: some View {
+        if let evidenceModel, case .review(let item) = decision.source {
+            ResultChangesView(reviewID: item.id, host: decision.host, model: evidenceModel, autoLoad: autoLoadChanges)
         }
     }
 
@@ -1415,9 +1430,9 @@ struct FleetDecisionCard: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             if let link = dashboardLink {
-                Button("Open on the Dashboard") { NSWorkspace.shared.open(link) }
+                Button("Open Review in Browser") { NSWorkspace.shared.open(link) }
                     .buttonStyle(.tendSecondary)
-                    .help(String(localized: "Open this result on the dashboard's Needs you page, and decide it there"))
+                    .help("Opens the dashboard in your browser. Sign in if prompted to return to this review.")
             }
         }
     }
@@ -1451,7 +1466,7 @@ struct FleetDecisionCard: View {
     }
 
     /// CARDS.md's action row: Answer… (or Other… under the options) then
-    /// Decline… for a question; Accept then Return… for a review.
+    /// Decline… for a question; Accept result and Return for changes for a review.
     private var otherActions: some View {
         PipelineFlowLayout(spacing: 6) {
             switch decision.source {
@@ -1468,7 +1483,7 @@ struct FleetDecisionCard: View {
             case .review:
                 Button("Accept result") { Task { _ = await decide(.accepted, nil) } }
                     .buttonStyle(.tendSecondary)
-                Button("Return…") { compose(.decline) }
+                Button("Return for changes") { compose(.decline) }
                     .buttonStyle(.tendGhost)
             }
         }
@@ -1520,7 +1535,7 @@ struct FleetDecisionCard: View {
                         .buttonStyle(.tendPrimary)
                         .keyboardShortcut(.return, modifiers: .command)
                 case (.review, .decline):
-                    Button("Return") { submit { await decide(.returned, FleetDecisions.reviewNote(answerText)) } }
+                    Button("Return for changes") { submit { await decide(.returned, FleetDecisions.reviewNote(answerText)) } }
                         .buttonStyle(.tendPrimary)
                         .keyboardShortcut(.return, modifiers: .command)
                 }

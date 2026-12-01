@@ -319,6 +319,14 @@ export function linkedHostOf(hash) {
   return new URLSearchParams(String(hash || "").replace(/^#/, "")).get("host");
 }
 
+/// Identify a review deep link in a sanitized dashboard return path.
+export function reviewReturnTarget(path) {
+  const [page, hash] = path.split("#", 2);
+  if (page !== "/home" && page !== "/needs") return null;
+  const id = linkedItemOf(hash);
+  return id?.startsWith("rv_") ? { id, host: linkedHostOf(hash) } : null;
+}
+
 /// The `#item=<id>[&host=<alias>]` part of a link to a card.
 export function itemHash(item, host = null) {
   return `#item=${encodeURIComponent(item)}${host ? `&host=${encodeURIComponent(host)}` : ""}`;

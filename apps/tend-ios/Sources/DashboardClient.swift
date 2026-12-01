@@ -142,8 +142,10 @@ struct PairingRequest: Decodable, Sendable {
     let userCode: String
     let expiresIn: Int
     let interval: Int
+    let workStart: Bool?
 
     enum CodingKeys: String, CodingKey {
+        case workStart = "work_start"
         case deviceCode = "device_code", userCode = "user_code", expiresIn = "expires_in", interval
     }
 }
@@ -589,7 +591,7 @@ struct DashboardClient: Sendable {
     // MARK: Pairing
 
     func requestPairing(name: String, platform: String, scope: DeviceScope) async throws -> PairingRequest {
-        let (status, data) = try await send("POST", "/auth/devices/request", body: ["name": name, "platform": platform, "scope": scope.rawValue], authorized: false)
+        let (status, data) = try await send("POST", "/auth/devices/request", body: ["name": name, "platform": platform, "scope": scope.rawValue], authorized: false, timeout: 8)
         switch status {
         case 201: return try decode(PairingRequest.self, data)
         case 404, 405: throw DashboardError.pairingUnavailable
@@ -960,6 +962,7 @@ struct ReviewEvidence: Decodable, Hashable, Sendable {
     let message: String?
     let baseRevision: String?
     let revision: String?
+    let checkoutName: String?
     let summary: Summary
     let files: [File]
     let filesOmitted: Int
@@ -971,6 +974,7 @@ struct ReviewEvidence: Decodable, Hashable, Sendable {
         case host, status, reason, message, revision, summary, files, diff, truncated
         case reviewID = "review_id"
         case baseRevision = "base_revision"
+        case checkoutName = "checkout_name"
         case filesOmitted = "files_omitted"
         case privatePathsOmitted = "private_paths_omitted"
     }
@@ -988,6 +992,7 @@ struct ReviewEvidence: Decodable, Hashable, Sendable {
         message = text(.message)
         baseRevision = text(.baseRevision)
         revision = text(.revision)
+        checkoutName = text(.checkoutName)
         var summary = Summary()
         if let counts = try? values.nestedContainer(keyedBy: SummaryKeys.self, forKey: .summary) {
             func count(_ key: SummaryKeys) -> Int { max(0, ((try? counts.decodeIfPresent(Int.self, forKey: key)) ?? nil) ?? 0) }

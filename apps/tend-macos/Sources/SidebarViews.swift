@@ -136,6 +136,7 @@ struct TendSidebar: View {
     @Binding var dismissedShellIDs: Set<String>
     @State private var remoteShellError: String?
     @State private var isOpeningRemoteShell = false
+    @State private var shellToTerminate: TendSession?
     @AppStorage("tend.explore.sort") private var exploreSort: ExploreSort = .topology
     @AppStorage("tend.explore.grouping") private var exploreGrouping: ExploreGrouping = .host
 
@@ -191,32 +192,34 @@ struct TendSidebar: View {
                         ArtifactFileSidebar(model: model, openFile: openFile)
                     } else {
                     VStack(spacing: 0) {
-                        TendFilterField(
-                            prompt: model.sidebarMode.filterPrompt,
-                            text: $filterText,
-                            focused: $filterFocused
-                        ) {
-                            Menu {
-                                Picker("Status", selection: $statusScope) {
-                                    ForEach(StatusScope.allCases) { scope in
-                                        Label(scope.title, systemImage: scope.systemImage)
-                                            .tag(scope)
+                        if model.sidebarMode != .inbox {
+                            TendFilterField(
+                                prompt: model.sidebarMode.filterPrompt,
+                                text: $filterText,
+                                focused: $filterFocused
+                            ) {
+                                Menu {
+                                    Picker("Status", selection: $statusScope) {
+                                        ForEach(StatusScope.allCases) { scope in
+                                            Label(scope.title, systemImage: scope.systemImage)
+                                                .tag(scope)
+                                        }
                                     }
+                                } label: {
+                                    Image(systemName: "line.3.horizontal.decrease")
+                                        .foregroundStyle(statusScope == .all ? Color.secondary : Color.accentColor)
                                 }
-                            } label: {
-                                Image(systemName: "line.3.horizontal.decrease")
-                                    .foregroundStyle(statusScope == .all ? Color.secondary : Color.accentColor)
+                                .menuStyle(.borderlessButton)
+                                .menuIndicator(.hidden)
+                                .fixedSize()
+                                .frame(width: 20, height: 20)
+                                .help("Filter by status")
                             }
-                            .menuStyle(.borderlessButton)
-                            .menuIndicator(.hidden)
-                            .fixedSize()
-                            .frame(width: 20, height: 20)
-                            .help("Filter by status")
+                            .onChange(of: focusRequest) { _ in filterFocused = true }
+                            .padding(.horizontal, 10)
+                            .padding(.top, 8)
+                            .padding(.bottom, 6)
                         }
-                        .onChange(of: focusRequest) { _ in filterFocused = true }
-                        .padding(.horizontal, 10)
-                        .padding(.top, 8)
-                        .padding(.bottom, 6)
 
                         List {
                             contextualRows
@@ -237,6 +240,17 @@ struct TendSidebar: View {
             statusScope = .all
             remoteShellError = nil
         }
+        .alert("End Shell?", isPresented: Binding(
+            get: { shellToTerminate != nil },
+            set: { if !$0 { shellToTerminate = nil } }
+        ), presenting: shellToTerminate) { shell in
+            Button("End Shell", role: .destructive) {
+                model.terminateSession(id: shell.id)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { shell in
+            Text("Ending \(shell.displayName ?? shell.id) stops the shell and any commands running in it.")
+        }
         .onReceive(model.$sessions) { sessions in
             dismissedShellIDs = dismissedShellIDs.filter { id in
                 sessions.contains { $0.id == id }
@@ -255,22 +269,6 @@ struct TendSidebar: View {
                 .background(Color.primary.opacity(0.07), in: Capsule())
                 .padding(.trailing, 4)
             }
-            if model.sidebarMode == .watch {
-                Button {
-                    model.select(.watch)
-                } label: {
-                    Image(systemName: "rectangle.on.rectangle")
-                }
-                .buttonStyle(.tendIcon)
-                .help("Open Live Watch")
-                Button {
-                    model.presentHostRegistration()
-                } label: {
-                    Image(systemName: "plus")
-                }
-                .buttonStyle(.tendIcon)
-                .help("Register SSH Host")
-            }
             if model.sidebarMode == .ask {
                 Button {
                     Task { await model.resetAskConversation() }
@@ -279,7 +277,7 @@ struct TendSidebar: View {
                     Image(systemName: "plus.bubble")
                 }
                 .buttonStyle(.tendIcon)
-                .disabled(!model.isConnected)
+                .disabled(!model.isConnected || inputs.value.askNeedsSetup)
                 .help("New Conversation")
             }
             if model.sidebarMode == .shells {
@@ -320,6 +318,17 @@ struct TendSidebar: View {
             }
             if model.sidebarMode == .watch {
                 Menu {
+                    Button {
+                        model.select(.watch)
+                    } label: {
+                        Label("Open Live Watch", systemImage: "rectangle.on.rectangle")
+                    }
+                    Button {
+                        model.presentHostRegistration()
+                    } label: {
+                        Label("Register SSH Host", systemImage: "plus")
+                    }
+                    Divider()
                     Picker("Group", selection: $exploreGrouping) {
                         ForEach(ExploreGrouping.allCases) { grouping in
                             Label(grouping.title, systemImage: grouping.systemImage)
@@ -345,10 +354,6 @@ struct TendSidebar: View {
                 .help("Group by \(exploreGrouping.title.lowercased()), ordered by \(exploreSort.title.lowercased())")
             }
         }
-    }
-
-    private func openInLiveWatch(_ participant: TendHostedAgent) {
-        model.openInLiveWatch(participant)
     }
 
     private func openRemoteShell(on listed: TendFleetHost) {
@@ -377,7 +382,7 @@ struct TendSidebar: View {
         switch model.sidebarMode {
         case .work: model.workGroups.count
         case .watch: model.executionSnapshot.watchHosts.reduce(0) { $0 + $1.paneCount }
-        case .inbox: inboxBadgeCount
+        case .inbox: model.operatorMessages.lazy.filter(\.hasUnreadReply).count
         case .ask: askConversations.count
         case .files: 0
         case .shells: model.sessions.lazy.filter { !$0.exited }.count
@@ -388,7 +393,7 @@ struct TendSidebar: View {
         switch model.sidebarMode {
         case .work: filteredWorkGroups.count
         case .watch: filteredWatchHosts.reduce(0) { $0 + $1.paneCount }
-        case .inbox: inboxBadgeCount
+        case .inbox: model.operatorMessages.lazy.filter(\.hasUnreadReply).count
         case .ask: filteredAskConversations.count
         case .files: 0
         case .shells: filteredSessions.count
@@ -421,7 +426,7 @@ struct TendSidebar: View {
     }
 
     private var sidebarCountLabel: String {
-        filterText.isEmpty && statusScope == .all
+        model.sidebarMode == .inbox || filterText.isEmpty && statusScope == .all
             ? "\(sidebarCount)"
             : "\(filteredSidebarCount)/\(sidebarCount)"
     }
@@ -454,29 +459,6 @@ struct TendSidebar: View {
                 && !dismissedShellIDs.contains($0.id)
                 && matchesFilter([$0.displayName, $0.id])
         }
-    }
-
-    private var attentionAgents: [TendHostedAgent] {
-        model.hostedAgents.filter { $0.agent.status.needsAttention }
-    }
-
-    private var filteredAttentionAgents: [TendHostedAgent] {
-        attentionAgents.filter { participant in
-            matchesFilter([
-                participant.host.alias,
-                participant.agent.aiTitle,
-                participant.agent.agentSessionID,
-                participant.agent.recap,
-                participant.agent.lastResponse,
-                participant.pane?.session,
-                participant.pane?.windowName,
-                participant.pane?.agentAlias,
-            ]) && matchesScope(attention: true, active: false)
-        }
-    }
-
-    private var inboxBadgeCount: Int {
-        model.attention.summary.needsYou
     }
 
     private var filteredWatchHosts: [TendWatchHost] {
@@ -694,66 +676,25 @@ struct TendSidebar: View {
         case .watch:
             watchContextualRows
         case .inbox:
-            Section("Operator") {
-                Button {
-                    model.select(.inbox)
-                } label: {
-                    OperatorInboxRow(
-                        commands: model.operatorMessages.count,
-                        attention: inboxBadgeCount
-                    )
-                }
-                .buttonStyle(.plain)
+            Button {
+                model.select(.inbox)
+            } label: {
+                OperatorInboxRow(
+                    commands: model.operatorMessages.lazy.filter { !$0.isHumanRequest }.count,
+                    attention: model.operatorMessages.lazy.filter(\.hasUnreadReply).count
+                )
             }
-            Section("Needs attention") {
-                if attentionAgents.isEmpty {
-                    InboxEmptyState(model: model)
-                } else if filteredAttentionAgents.isEmpty {
-                    SidebarEmptyRow(title: "No matching requests", systemImage: "line.3.horizontal.decrease.circle")
-                } else {
-                    ForEach(filteredAttentionAgents) { participant in
-                        // The row is the selection; the sidebar stays on
-                        // Inbox and the detail explains the request. The
-                        // trailing button keeps one-click access to the
-                        // pane in Live Watch.
-                        HStack(spacing: 2) {
-                            Button {
-                                model.select(.agent(participant.id))
-                            } label: {
-                                InboxAgentRow(participant: participant)
-                            }
-                            .buttonStyle(.plain)
-                            if participant.pane != nil {
-                                Button {
-                                    openInLiveWatch(participant)
-                                } label: {
-                                    Image(systemName: "rectangle.on.rectangle")
-                                        .foregroundStyle(.secondary)
-                                }
-                                .buttonStyle(.tendIcon)
-                                .controlSize(.small)
-                                .help("Open in Live Watch")
-                            }
-                        }
-                        .listRowBackground(
-                            model.sidebarSelection == .agent(participant.id)
-                                ? Color.accentColor.opacity(0.14) : Color.clear
-                        )
-                        .contextMenu {
-                            Button("Open in Live Watch") {
-                                openInLiveWatch(participant)
-                            }
-                            .disabled(participant.pane == nil)
-                        }
-                    }
-                }
-            }
+            .buttonStyle(.plain)
         case .ask:
             Section("Global Ask") {
                 Button {
                     model.select(.ask)
                 } label: {
-                    GlobalAskRow(conversationCount: askConversations.count, agent: model.askAgent)
+                    GlobalAskRow(
+                        conversationCount: askConversations.count,
+                        agent: model.askAgent,
+                        needsSetup: inputs.value.askNeedsSetup
+                    )
                 }
                 .buttonStyle(.plain)
                 .listRowBackground(
@@ -761,23 +702,25 @@ struct TendSidebar: View {
                         ? Color.accentColor.opacity(0.14) : Color.clear
                 )
             }
-            Section("Conversations") {
-                if askConversations.isEmpty {
-                    SidebarEmptyRow(title: "No conversations yet", systemImage: "bubble.left.and.bubble.right")
-                } else if filteredAskConversations.isEmpty {
-                    SidebarEmptyRow(title: "No matching conversations", systemImage: "line.3.horizontal.decrease.circle")
-                } else {
-                    ForEach(filteredAskConversations) { conversation in
-                        Button {
-                            Task { await model.selectAskConversation(conversation.id) }
-                            model.select(.ask)
-                        } label: {
-                            AskConversationRow(
-                                conversation: conversation,
-                                isActive: conversation.id == model.activeAskConversationID
-                            )
+            if !inputs.value.askNeedsSetup || !askConversations.isEmpty {
+                Section("Conversations") {
+                    if askConversations.isEmpty {
+                        SidebarEmptyRow(title: "No conversations yet", systemImage: "bubble.left.and.bubble.right")
+                    } else if filteredAskConversations.isEmpty {
+                        SidebarEmptyRow(title: "No matching conversations", systemImage: "line.3.horizontal.decrease.circle")
+                    } else {
+                        ForEach(filteredAskConversations) { conversation in
+                            Button {
+                                Task { await model.selectAskConversation(conversation.id) }
+                                model.select(.ask)
+                            } label: {
+                                AskConversationRow(
+                                    conversation: conversation,
+                                    isActive: conversation.id == model.activeAskConversationID
+                                )
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
                 }
             }
@@ -799,16 +742,31 @@ struct TendSidebar: View {
                     SidebarEmptyRow(title: "No matching shells", systemImage: "line.3.horizontal.decrease.circle")
                 } else {
                     ForEach(filteredSessions) { session in
-                        Button {
-                            model.select(.shell(session.id))
-                        } label: {
-                            SessionRow(session: session)
+                        HStack(spacing: 2) {
+                            Button {
+                                model.select(.shell(session.id))
+                            } label: {
+                                SessionRow(session: session)
+                            }
+                            .buttonStyle(.plain)
+                            Menu {
+                                shellActions(for: session)
+                            } label: {
+                                Image(systemName: "ellipsis")
+                            }
+                            .menuStyle(.borderlessButton)
+                            .menuIndicator(.hidden)
+                            .fixedSize()
+                            .accessibilityLabel("Shell actions")
+                            .help("Shell actions")
                         }
-                        .buttonStyle(.plain)
                         .listRowBackground(
                             model.sidebarSelection == .shell(session.id)
                                 ? Color.accentColor.opacity(0.14) : Color.clear
                         )
+                        .contextMenu {
+                            shellActions(for: session)
+                        }
                     }
                     ForEach(visibleExitedSessions) { session in
                         // Not selectable: the model drops an exited shell
@@ -831,6 +789,16 @@ struct TendSidebar: View {
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func shellActions(for session: TendSession) -> some View {
+        Button(session.attachedClients == 0 ? "Reconnect to Shell" : "Open Shell") {
+            model.select(.shell(session.id))
+        }
+        Divider()
+        Button("End Shell…", role: .destructive) { shellToTerminate = session }
+            .disabled(!model.isConnected)
     }
 
     @ViewBuilder
@@ -1021,7 +989,7 @@ private struct SidebarActivityRail: View {
         case .watch:
             return attention.summary.unreadPanes // WS-A
         case .inbox:
-            return attention.summary.needsYou
+            return attention.summary.unreadReplies
         case .ask:
             // A question still being answered is the one thing worth a dot.
             return inputs.askRunning
@@ -1126,6 +1094,7 @@ private struct ShellsEmptyRow: View {
 private struct GlobalAskRow: View {
     let conversationCount: Int
     let agent: String
+    let needsSetup: Bool
 
     var body: some View {
         HStack(spacing: 10) {
@@ -1135,10 +1104,16 @@ private struct GlobalAskRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Global Ask")
                     .fontWeight(.medium)
-                Text("@\(agent) · \(conversationCount) conversations")
-                    .font(TendType.meta)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                Group {
+                    if needsSetup {
+                        Text("Setup required")
+                    } else {
+                        Text("@\(agent) · \(conversationCount) conversations")
+                    }
+                }
+                .font(TendType.meta)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
             }
             Spacer(minLength: 4)
             Image(systemName: "chevron.right")
@@ -1194,9 +1169,9 @@ private struct OperatorInboxRow: View {
                 .foregroundStyle(attention > 0 ? Color.orange : Color.accentColor)
                 .frame(width: 18)
             VStack(alignment: .leading, spacing: 2) {
-                Text("Operator Inbox")
+                Text("Messages")
                     .fontWeight(.medium)
-                Text(attention > 0 ? "\(attention) waiting or new" : "\(commands) sent commands")
+                Text(attention > 0 ? "\(attention) New" : "\(commands) sent commands")
                     .font(TendType.meta)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -1212,57 +1187,6 @@ private struct OperatorInboxRow: View {
     }
 }
 
-private struct InboxAgentRow: View {
-    let participant: TendHostedAgent
-
-    /// Its alias, its own title, else the window it runs in, as Explore
-    /// names it: the logo beside it already says which agent it is, and
-    /// "claude code" alone did not tell two rows apart (and was cut short).
-    private var title: String {
-        presentText(participant.pane?.agentAlias).map { "@\($0)" }
-            ?? presentText(participant.agent.aiTitle)
-            ?? presentText(participant.pane?.windowName)
-            ?? participant.agent.kind.replacingOccurrences(of: "_", with: " ")
-    }
-
-    private var summary: String {
-        presentText(participant.agent.lastResponse)
-            ?? presentText(participant.agent.recap)
-            ?? presentText(participant.agent.lastNotification)
-            ?? presentText(participant.agent.lastPrompt)
-            ?? String(localized: "Waiting for input")
-    }
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 9) {
-            Circle()
-                .fill(participant.agent.status.color)
-                .frame(width: 8, height: 8)
-                .padding(.top, 5)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    TendAgentLogo(kind: participant.agent.kind, size: 13)
-                    Text(title)
-                        .fontWeight(.medium)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    Text(participant.host.alias)
-                        .font(TendType.monoSmall)
-                        .foregroundStyle(.secondary)
-                }
-                Text(summary)
-                    .font(TendType.meta)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
-            }
-        }
-        .padding(.horizontal, 4)
-        .padding(.vertical, 5)
-        .frame(maxWidth: .infinity, minHeight: 42, alignment: .leading)
-        .contentShape(Rectangle())
-    }
-}
 
 private struct NativeWatchRow: View {
     let hostCount: Int
@@ -1308,13 +1232,16 @@ private struct SessionRow: View {
                 Text(session.displayName ?? session.id)
                     .foregroundStyle(session.exited ? .secondary : .primary)
                     .lineLimit(1)
-                HStack(spacing: 6) {
-                    if session.exited {
-                        Text(session.shellStateText)
-                    } else {
-                        if let pid = session.pid { Text("pid \(pid)") }
-                        if session.attachedClients > 0 { Text("\(session.attachedClients) attached") }
+                ViewThatFits(in: .horizontal) {
+                    if !session.exited, let pid = session.pid {
+                        HStack(spacing: 6) {
+                            Text(session.shellStateText)
+                            Text("pid \(pid)")
+                                .foregroundStyle(.tertiary)
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
                     }
+                    Text(session.shellStateText)
                 }
                 .font(TendType.meta)
                 .foregroundStyle(.secondary)
@@ -1325,6 +1252,7 @@ private struct SessionRow: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
         .padding(.vertical, 2)
+        .help(session.pid.map { "\(session.shellStateText) · pid \($0)" } ?? session.shellStateText)
     }
 }
 

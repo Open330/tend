@@ -84,6 +84,7 @@ extension AskProviderEngine {
         case .claude: .claude
         case .codex, .openai: .openai
         case .anthropic: .anthropic
+        case .agy: .antigravity
         case .apple: nil
         }
     }

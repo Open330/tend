@@ -607,7 +607,7 @@ impl Default for AskConfig {
 ///
 /// The table id is the instance's name on the wire, in `[ask] agent`, and
 /// in `tend ask --agent`. `engine` names the closed set of code that
-/// drives it (`claude`, `codex`, `anthropic`, `openai`, `apple`), so the
+/// drives it (`claude`, `codex`, `agy`, `anthropic`, `openai`, `apple`), so the
 /// operator can keep several instances of one engine side by side — a
 /// work and a personal `OpenAI` account, two Anthropic keys, a second
 /// `claude` binary — each with its own key.
@@ -1262,11 +1262,30 @@ pub struct DashboardTomlConfig {
     /// bypassed. That is a different kind of authority and deserves a
     /// different grant, the same way `[ask]` and `[collaboration]` do.
     pub allow_work_start: Option<bool>,
+    /// Absolute folders approved on this host for dashboard and phone starts.
+    pub work_projects: Vec<PathBuf>,
     /// `[dashboard.push]`: notifications to paired iOS devices through
     /// APNs. Kept as raw TOML here and parsed when the dashboard starts, so
     /// a bad push section never fails the config load: push stays off and
     /// says why (`dashboard::push`).
     pub push: Option<toml::Value>,
+}
+
+impl DashboardTomlConfig {
+    /// Only existing, absolute directories become launch choices. Resolve them
+    /// on the host whose operator registered them.
+    pub fn approved_work_projects(paths: &[PathBuf]) -> impl Iterator<Item = String> + '_ {
+        paths.iter().filter_map(|path| {
+            if !path.is_absolute() {
+                return None;
+            }
+            let path = path.canonicalize().ok()?;
+            if !path.is_dir() {
+                return None;
+            }
+            path.into_os_string().into_string().ok()
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2071,13 +2090,11 @@ fn validate_ask(cfg: &AskConfig) -> std::result::Result<(), ConfigError> {
                         crate::ask::supported_agents().join(", ")
                     ))
                 })?;
-                if let Some(builtin) = builtin {
-                    if builtin != parsed {
-                        return Err(invalid(format!(
-                            "`{id}` is a built-in provider and always uses the `{id}` engine; \
-                             name a different id to run engine = {engine:?}"
-                        )));
-                    }
+                if crate::ask::configured_engine_conflicts(builtin, parsed) {
+                    return Err(invalid(format!(
+                        "`{id}` is a built-in provider and always uses the `{id}` engine; \
+                         name a different id to run engine = {engine:?}"
+                    )));
                 }
             }
             None if builtin.is_some() => {}
@@ -2459,7 +2476,7 @@ pub struct WatchConfig {
     /// to from the picker — Enter is a no-op — so they default to hidden
     /// to keep the row list focused on actionable targets. The footer
     /// surfaces a `+N paneless` count so they remain discoverable, and
-    /// `tend watch --include-paneless` reveals them for one invocation.
+    /// Shift+P toggles them, and `--include-paneless` starts with them shown.
     /// Set `false` here to flip the default the other way.
     #[serde(default = "default_true")]
     pub hide_paneless: bool,
@@ -2472,10 +2489,10 @@ pub struct WatchConfig {
     pub spinner: bool,
     /// Behaviour of the `p` preview overlay. See [`PreviewConfig`].
     pub preview: PreviewConfig,
-    /// List agents idle for over a day instead of folding them into the
-    /// footer's `Earlier (N)`: `tend watch --all`, or `E` at runtime. Per
-    /// invocation only, never read from or written to the config file.
-    #[serde(skip)]
+    /// Show agents idle for over a day in the local watch topology.
+    /// Use `--fold-earlier` or `--all` to override this for one invocation.
+    /// Shift+E toggles the fold at runtime.
+    #[serde(default = "default_true")]
     pub show_earlier: bool,
 }
 
@@ -2726,7 +2743,7 @@ impl Default for WatchConfig {
             hide_paneless: true,
             spinner: true,
             preview: PreviewConfig::default(),
-            show_earlier: false,
+            show_earlier: true,
         }
     }
 }
@@ -3681,6 +3698,24 @@ sort = ["activity", "act", "latest", "st", "dur", "duration"]
         assert_eq!(WatchView::default(), WatchView::Window);
         let cfg: Config = toml::from_str("[watch]\n").unwrap();
         assert_eq!(cfg.watch.view, WatchView::Window);
+    }
+
+    #[test]
+    fn watch_shows_earlier_by_default_and_preserves_explicit_values() {
+        assert!(Config::default().watch.show_earlier);
+        assert!(
+            toml::from_str::<Config>("[watch]")
+                .unwrap()
+                .watch
+                .show_earlier
+        );
+        for show_earlier in [false, true] {
+            let source = format!("[watch]\nshow_earlier = {show_earlier}");
+            let config: Config = toml::from_str(&source).unwrap();
+            assert_eq!(config.watch.show_earlier, show_earlier);
+            let saved = toml::to_string(&config.watch).unwrap();
+            assert!(saved.contains(&format!("show_earlier = {show_earlier}")));
+        }
     }
 
     #[test]

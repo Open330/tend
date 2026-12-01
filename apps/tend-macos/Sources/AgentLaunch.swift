@@ -22,6 +22,10 @@ enum TendAgentProgram: String, CaseIterable, Codable, Identifiable, Sendable {
         }
     }
 
+    var pickerTitle: String {
+        self == .agy ? "Antigravity CLI (agy)" : displayName
+    }
+
     /// The CLI's own aliases, so a config value such as `claude-code` or
     /// `cx` still names a provider.
     init?(configValue: String?) {

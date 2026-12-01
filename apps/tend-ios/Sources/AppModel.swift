@@ -39,6 +39,15 @@ struct PendingDecision: Identifiable, Hashable, Sendable {
         }
     }
 
+    var turnCategory: TurnFilter {
+        switch kind {
+        case .question(let entry): .question(action: entry.action)
+        case .result: .results
+        case .waiting(let entry):
+            .waiting(hasApproval: entry.providerApprovals?.isEmpty == false)
+        }
+    }
+
     var isQuestion: Bool { if case .question = kind { true } else { false } }
 
     /// tendd's "did not start" items (`start_failed_card_v1`).
@@ -192,6 +201,21 @@ struct PastDecision: Identifiable, Hashable, Sendable {
     let host: String
     var hostIsLocal = false
     var hostCanFinish = false
+    /// When it was decided, parsed once here: sorts and the Finished
+    /// window read it per comparison.
+    let at: Date?
+
+    init(item: TendDecidedItem, host: String, hostIsLocal: Bool = false, hostCanFinish: Bool = false) {
+        self.item = item
+        self.host = host
+        self.hostIsLocal = hostIsLocal
+        self.hostCanFinish = hostCanFinish
+        at = switch item {
+        case .review(let review): review.disposition.flatMap { Timestamp.parse($0.at) }
+        case .humanAnswer(let answer): Timestamp.parse(answer.answeredAt)
+        case .closedByTend(let closed): Timestamp.parse(closed.closedAt)
+        }
+    }
 
     var id: String {
         switch item {
@@ -222,10 +246,13 @@ struct PastDecision: Identifiable, Hashable, Sendable {
     var outcome: String {
         switch item {
         case .review(let review):
-            switch review.disposition?.kind {
-            case "accepted": String(localized: "Accepted")
-            case "returned": String(localized: "Returned")
-            case "withdrawn": String(localized: "Withdrawn")
+            switch (review.homeAction, review.disposition?.kind) {
+            case (.looksGood?, _): String(localized: "Reviewed")
+            case (.sentBack?, _): String(localized: "Feedback sent")
+            case (.answered?, _): String(localized: "Answered")
+            case (nil, "accepted"): String(localized: "Accepted")
+            case (nil, "returned"): String(localized: "Returned")
+            case (nil, "withdrawn"): String(localized: "Withdrawn")
             default: review.disposition?.kind ?? String(localized: "Decided")
             }
         case .humanAnswer(let answer):
@@ -256,21 +283,30 @@ struct PastDecision: Identifiable, Hashable, Sendable {
         if case .review(let review) = item { return review.disposition?.by.label }
         return nil
     }
-
-    var at: Date? {
-        switch item {
-        case .review(let review): review.disposition.flatMap { Timestamp.parse($0.at) }
-        case .humanAnswer(let answer): Timestamp.parse(answer.answeredAt)
-        case .closedByTend(let closed): Timestamp.parse(closed.closedAt)
-        }
-    }
 }
 
 enum Timestamp {
+    /// Made once: a formatter costs far more to build than to use, and
+    /// parse runs per row on every read. Formatters are not Sendable, and
+    /// decoders call this from any thread, so one lock serialises them.
+    private final class Parsers: @unchecked Sendable {
+        private let lock = NSLock()
+        private let fractional: ISO8601DateFormatter = {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            return formatter
+        }()
+        private let whole = ISO8601DateFormatter()
+
+        func parse(_ text: String) -> Date? {
+            lock.withLock { fractional.date(from: text) ?? whole.date(from: text) }
+        }
+    }
+
+    private static let parsers = Parsers()
+
     static func parse(_ text: String) -> Date? {
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return fractional.date(from: text) ?? ISO8601DateFormatter().date(from: text)
+        parsers.parse(text)
     }
 }
 
@@ -323,7 +359,12 @@ final class AppModel {
     private var capability = UUID() {
         didSet { fenceEvidence() }
     }
-    private(set) var history: [HostHistory] = []
+    private(set) var history: [HostHistory] = [] {
+        didSet { if history != oldValue { past = Self.past(history) } }
+    }
+    /// Every decided item, newest first: kept with `history`, since views
+    /// read it several times per render.
+    private(set) var past: [PastDecision] = []
     private(set) var loaded = false
     private(set) var historyLoaded = false
     /// The last board and history reads both succeeded: a kept board or
@@ -335,6 +376,9 @@ final class AppModel {
     /// Why the last read failed; the last good queue stays on screen.
     private(set) var problem: String?
     private(set) var pairingProblem: String?
+    private(set) var checkingPairing = false
+    private(set) var pairingWorkStart: Bool?
+    private(set) var pairingRequestedScope: DeviceScope = .decide
     /// What the last decision did, said once ("Answered.", "Accepted.").
     var outcome: String?
     /// The task an Accept just closed, while its Create PR / Clean up sheet
@@ -643,7 +687,7 @@ final class AppModel {
         return loaded && (hosts.isEmpty || !hosts.allSatisfy { $0.unavailable.isEmpty && $0.queue.isComplete })
     }
 
-    var past: [PastDecision] {
+    private static func past(_ history: [HostHistory]) -> [PastDecision] {
         history
             .flatMap { section in section.history.items.map { PastDecision(item: $0, host: section.alias, hostIsLocal: section.local, hostCanFinish: section.canFinishTasks) } }
             .sorted { ($0.at ?? .distantPast) > ($1.at ?? .distantPast) }
@@ -653,6 +697,7 @@ final class AppModel {
 
     func startPairing(address: String, name: String, scope wanted: DeviceScope = .decide) {
         pairingProblem = nil
+        pairingWorkStart = nil
         let origin: ServerOrigin
         do {
             origin = try ServerOrigin(parsing: address)
@@ -663,6 +708,7 @@ final class AppModel {
         let deviceName = name.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty ?? UIDevice.current.name
         let platform = UIDevice.current.userInterfaceIdiom == .pad ? "ipados" : "ios"
         pairingTask?.cancel()
+        checkingPairing = true
         let mine = UUID()
         attempt = mine
         pairingTask = Task { [weak self] in
@@ -676,6 +722,9 @@ final class AppModel {
                 let request = try await client.requestPairing(name: deviceName, platform: platform, scope: wanted)
                 guard let model = current() else { return }
                 let expires = Date().addingTimeInterval(TimeInterval(request.expiresIn))
+                model.checkingPairing = false
+                model.pairingRequestedScope = wanted
+                model.pairingWorkStart = request.workStart
                 model.phase = .waitingForApproval(origin: origin, userCode: request.userCode, expires: expires)
                 let interval = UInt64(max(request.interval, 1))
                 while Date() < expires {
@@ -694,7 +743,11 @@ final class AppModel {
             } catch is CancellationError {
                 return
             } catch {
-                current()?.fail(error.localizedDescription)
+                if case DashboardError.transport(let detail) = error {
+                    current()?.fail(String(localized: "Could not reach the dashboard at \(origin.display). Check that your phone can reach this HTTPS address. \(detail)"))
+                } else {
+                    current()?.fail(error.localizedDescription)
+                }
             }
         }
     }
@@ -723,6 +776,7 @@ final class AppModel {
 
     private func fail(_ message: String) {
         attempt = UUID()
+        checkingPairing = false
         pairingProblem = message
         phase = .unpaired
     }
@@ -731,6 +785,7 @@ final class AppModel {
         attempt = UUID()
         pairingTask?.cancel()
         pairingTask = nil
+        checkingPairing = false
         phase = .unpaired
     }
 
@@ -962,19 +1017,22 @@ final class AppModel {
         do {
             let read = try await client.queue()
             guard session == mine else { await fleetRead; return false }
-            hosts = read
+            // @Observable notifies on every write: an unchanged tick writes
+            // nothing, so Home does not re-render every 10 s.
+            if hosts != read { hosts = read }
             let listed = Set(read.flatMap(PendingDecision.fyi).map(\.id))
             let seen = seenHeld.intersection(listed)
             if seen != seenHeld { seenHeld = seen }
             pruneEvidence(read.map { ($0.alias, $0.local, $0.control) })
-            loaded = true
-            problem = nil
+            if !loaded { loaded = true }
+            if problem != nil { problem = nil }
         } catch is CancellationError {
             await fleetRead
             return false
         } catch {
             guard session == mine else { await fleetRead; return false }
-            problem = handle(error, session: mine)
+            let message = handle(error, session: mine)
+            if problem != message { problem = message }
         }
         await fleetRead
         return session == mine && !Task.isCancelled
@@ -990,7 +1048,7 @@ final class AppModel {
             // Narrowed while this was in flight: the answer is no longer ours.
             guard session == mine, capability == generation, scope == .operate else { return }
             if fleet != read { fleet = read }
-            fleetProblem = nil
+            if fleetProblem != nil { fleetProblem = nil }
         } catch DashboardError.notAllowed {
             guard session == mine else { return }
             narrow()
@@ -998,7 +1056,8 @@ final class AppModel {
             return
         } catch {
             guard session == mine else { return }
-            fleetProblem = handle(error, session: mine)
+            let message = handle(error, session: mine)
+            if fleetProblem != message { fleetProblem = message }
         }
     }
 
@@ -1016,19 +1075,20 @@ final class AppModel {
             if seen != seenHeld { seenHeld = seen }
             if board != read { board = read }
             pruneEvidence(read.decisionHosts.map { ($0.alias, $0.local, $0.control) })
-            loaded = true
-            boardIsCurrent = true
-            problem = nil
+            if !loaded { loaded = true }
+            if !boardIsCurrent { boardIsCurrent = true }
+            if problem != nil { problem = nil }
         } catch DashboardError.notAllowed {
             guard session == mine else { return }
-            boardIsCurrent = false
+            if boardIsCurrent { boardIsCurrent = false }
             narrow()
         } catch is CancellationError {
             return
         } catch {
             guard session == mine else { return }
-            boardIsCurrent = false
-            problem = handle(error, session: mine)
+            if boardIsCurrent { boardIsCurrent = false }
+            let message = handle(error, session: mine)
+            if problem != message { problem = message }
         }
     }
 
@@ -1167,15 +1227,16 @@ final class AppModel {
         do {
             let read = try await client.history()
             guard session == mine else { return }
-            history = read
-            historyLoaded = true
-            historyIsCurrent = true
+            if history != read { history = read }
+            if !historyLoaded { historyLoaded = true }
+            if !historyIsCurrent { historyIsCurrent = true }
         } catch is CancellationError {
             return
         } catch {
             guard session == mine else { return }
-            historyIsCurrent = false
-            problem = handle(error, session: mine)
+            if historyIsCurrent { historyIsCurrent = false }
+            let message = handle(error, session: mine)
+            if problem != message { problem = message }
         }
     }
 

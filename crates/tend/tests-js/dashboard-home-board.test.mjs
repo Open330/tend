@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildBoard, cantAnswerGroup, evidenceChip, fromServerBoard, groupByProject, hostHue, isPaneless, lastTurn, needsAttention, productOf, seenPayload, taskOf, TEND_PROJECT } from "../src/dashboard/web/home-board.mjs";
+import { buildBoard, cantAnswerGroup, evidenceChip, fromServerBoard, groupByProject, hostHue, isPaneless, lastTurn, needsAttention, productOf, seenPayload, taskOf, TEND_PROJECT, turnCategory } from "../src/dashboard/web/home-board.mjs";
 
 const fixtures = join(dirname(fileURLToPath(import.meta.url)), "../../../apps/shared/Fixtures");
 const load = (name) => JSON.parse(readFileSync(join(fixtures, name), "utf8"));
@@ -37,6 +37,30 @@ const fleet = {
     { alias: "mini", local: false, state: "offline", error: "ssh timed out", remote: null },
   ],
 };
+
+test("a remote provider approval is categorized without exposing approval buttons", () => {
+  const queue = { hosts: [{ alias: "mini", local: false, queue: { items: [
+    { kind: "agent_waiting", session_id: "approval", state: "waiting_choice", provider_approvals: [{ id: "p1" }] },
+    { kind: "agent_waiting", session_id: "question", state: "waiting_choice" },
+  ] } }] };
+  const canonical = {
+    hosts: [{ alias: "mini", local: false, state: "online" }],
+    lanes: {
+      needs_you: { groups: [{ items: [
+        { type: "unit", id: "mini:approval", lane: "needs_you", has_provider_approval: true, host_aliases: ["mini"] },
+        { type: "unit", id: "mini:question", lane: "needs_you", host_aliases: ["mini"], focus: { host: "mini", state: "waiting_choice" } },
+      ] }] },
+    },
+  };
+  for (const board of [buildBoard({ decisions: queue, now: NOW }), fromServerBoard(canonical, { now: NOW })]) {
+    const cards = board.lanes.needsYou.groups.flatMap((group) => group.units);
+    const approval = cards.find((card) => card.id === "mini:approval");
+    const question = cards.find((card) => card.id === "mini:question");
+    assert.equal(turnCategory(approval), "approvals");
+    assert.equal(turnCategory(question), "questions");
+    assert.deepEqual(approval.providerApprovals, []);
+  }
+});
 
 test("lanes: the queue in Your turn, working agents in progress, idle ones finished", () => {
   const board = buildBoard({ decisions, fleet, now: NOW });
@@ -106,13 +130,20 @@ test("remote cards: observe-only hosts cannot act; results only where the host d
   assert.ok(units.every((u) => u !== null));
 });
 
-test("history lands in Finished with what was decided", () => {
+test("Recent activity distinguishes decisions from acknowledgements and feedback", () => {
   const history = load("decisions-history.json");
+  const accepted = history.history.items.find((item) => item.kind === "review" && item.disposition?.kind === "accepted");
+  history.history.items.push(
+    { ...accepted, id: "rv_ack", idempotency_key: "home:mark" },
+    { ...accepted, id: "rv_feedback", idempotency_key: "home-sendback:reply", disposition: { ...accepted.disposition, kind: "returned" } },
+  );
   const board = buildBoard({ history: { hosts: [{ alias: "local", local: true, history: history.history }] }, now: Date.parse("2026-11-15T09:00:00Z"), window: 365 * 86400_000 });
   const decided = board.lanes.finished.groups.flatMap((g) => g.units).filter((u) => u.type === "decided");
   assert.ok(decided.length >= 2);
   assert.ok(decided.some((u) => u.outcome === "accepted"));
   assert.ok(decided.some((u) => u.outcome === "answered"));
+  assert.ok(decided.some((u) => u.outcome === "reviewed"));
+  assert.ok(decided.some((u) => u.outcome === "feedbackSent"));
 });
 
 test("filters narrow every lane to one host or project", () => {

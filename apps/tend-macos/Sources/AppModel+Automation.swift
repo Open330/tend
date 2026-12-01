@@ -540,7 +540,7 @@ struct TendAgentMark: Hashable, Sendable {
     /// The product's name. A proper noun, so it is not localized.
     let name: String
     /// The Ask engine that already owns this product's symbol, when there
-    /// is one; `antigravity`, `opencode` and `copilot` have no Ask engine yet.
+    /// is one; `opencode` and `copilot` have no Ask engine yet.
     let engine: AskProviderEngine?
     /// The same product as `agentProgramTint` spells it.
     let program: String
@@ -566,7 +566,7 @@ struct TendAgentMark: Hashable, Sendable {
         ),
         TendAgentMark(
             wire: "antigravity", name: "Antigravity",
-            engine: nil, program: "agy", ownSymbol: "arrow.up.circle"
+            engine: .agy, program: "agy", ownSymbol: nil
         ),
         TendAgentMark(
             wire: "opencode", name: "OpenCode",

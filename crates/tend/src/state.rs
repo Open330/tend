@@ -2493,6 +2493,24 @@ impl Store {
         }
     }
 
+    /// Run `then` with `session`'s row while holding the registry's read
+    /// lock, so no event (a new prompt) is applied to any agent until it
+    /// finishes. Keep `then` short: every hook waits on it.
+    pub async fn while_reading<T, F>(
+        &self,
+        session: &str,
+        then: impl FnOnce(Option<Agent>) -> F,
+    ) -> T
+    where
+        F: std::future::Future<Output = T>,
+    {
+        let agents = self.agents.read().await;
+        let row = agents.get(session).cloned();
+        let out = then(row).await;
+        drop(agents);
+        out
+    }
+
     /// The Work `session`'s recorded launch started it for
     /// ([`crate::launch_identity::LaunchIdentities::bound_work`]).
     pub async fn launch_bound_work(

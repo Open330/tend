@@ -1,10 +1,9 @@
 import AppKit
 import SwiftUI
 
-// MARK: - Home's first-run box: start a task
+// MARK: - Task composer
 
-/// The pure pieces of Home's empty state (docs/proposals/APPROACHABLE.md,
-/// P1): one "Start a task" box and the sessions Tend already sees.
+/// Logic shared by Start task and Home's existing-session list.
 enum FleetStartTask {
     /// A task needs a prompt and an available launcher.
     static func canStart(
@@ -85,36 +84,16 @@ struct FleetTaskPreviewTrigger: Hashable {
     let refresh: Int
 }
 
-/// Home's switch between the Start a task box and the board: the box while
-/// the board is empty, and also while a task is half-typed in it, so a board
-/// that fills up meanwhile never throws the text away.
-struct FleetStartTaskGate<Box: View, Board: View>: View {
-    @ObservedObject var launcher: TendAgentLauncher
-    let boardIsEmpty: Bool
-    /// Only this Mac's Home holds the box for a draft.
-    let holdsDraft: Bool
-    @ViewBuilder let box: () -> Box
-    @ViewBuilder let board: () -> Board
-
-    var body: some View {
-        if boardIsEmpty || (holdsDraft && launcher.holdsHomeTaskDraft) {
-            box()
-        } else {
-            board()
-        }
-    }
-}
-
-/// Home when nothing is on the board: say what to do, pick a project and an
-/// agent, start. Uses the same launch as ⌥⌘T and the Welcome Guide's first
-/// agent (`defaultAgentStartRequest` + `startAgent`), with the prompt.
+/// The Start task composer keeps its draft when switching to team options.
 struct FleetStartTaskBox: View {
     @ObservedObject var model: AppModel
     @ObservedObject var launcher: TendAgentLauncher
-    let isConnected: Bool
-    @Environment(\.openWindow) private var openWindow
+    @Binding var isPresented: Bool
+    private var isConnected: Bool { model.isConnected }
+    @FocusState private var promptFocused: Bool
+    @State private var showsOptions = false
     @AppStorage(TendPreferences.workDirectoryKey) private var workDirectory = ""
-    @State private var folder = ""
+    private var folder: String { launcher.taskDraftFolder }
     @State private var program: TendAgentProgram?
     @State private var tmuxInstalled: Bool?
     /// Homebrew, when the tmux fix can be one press.
@@ -138,9 +117,6 @@ struct FleetStartTaskBox: View {
     @State private var previewFailed = false
     /// Bumped to look again (a refused start, Check Again).
     @State private var previewRefresh = 0
-    /// A launch that failed after its task was saved: Start again resumes
-    /// that task for the same folder and draft instead of making another.
-    @State private var resume: FleetTaskResume?
     /// False from the moment a new look starts until it lands: Start never
     /// uses a preview that is being replaced.
     @State private var previewIsFresh = false
@@ -150,10 +126,10 @@ struct FleetStartTaskBox: View {
     /// every time, never remembered.
     @State private var confirmsSharedCheckout = false
 
-    init(model: AppModel, isConnected: Bool) {
+    init(model: AppModel, isPresented: Binding<Bool>) {
         self.model = model
         self.launcher = model.agentLauncher
-        self.isConnected = isConnected
+        _isPresented = isPresented
     }
 
     private var installed: [TendAgentProgram]? {
@@ -249,7 +225,7 @@ struct FleetStartTaskBox: View {
 
     /// The saved task Start resumes: the same folder, draft and checkout.
     private var resumingWorkID: String? {
-        resume.flatMap { $0.key == previewKey && $0.checkout == effectiveCheckout ? $0.workID : nil }
+        launcher.taskResume.flatMap { $0.key == previewKey && $0.checkout == effectiveCheckout ? $0.workID : nil }
     }
 
     /// The preview for this folder, possibly for an older draft: what the
@@ -262,50 +238,42 @@ struct FleetStartTaskBox: View {
         TendTaskStart.effectiveCheckout(remembered: checkout, preview: taskPreview)
     }
 
-    private var sessions: [FleetStartTask.Session] {
-        FleetStartTask.existingSessions(in: model.executionSnapshot.watchHosts)
+    var body: some View {
+        Group {
+            if model.workStartUsesTeam {
+                WorkStartView(
+                    model: model,
+                    isPresented: $isPresented,
+                    taskBody: $launcher.homeTaskDraft,
+                    selectedFolder: seeded ? $launcher.taskDraftFolder : nil
+                )
+            } else {
+                quickTask
+            }
+        }
+        .interactiveDismissDisabled(model.isStartingWork || launcher.isStarting)
     }
 
-    var body: some View {
+    private var quickTask: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: TendSpace.xl) {
-                VStack(alignment: .leading, spacing: TendSpace.s) {
-                    Text("Start a task")
-                        .font(TendType.page)
-                    Text("Pick a project, say what needs to get done, and an agent starts on it. When it needs you, the task shows up in Your turn.")
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
+            VStack(alignment: .leading, spacing: TendSpace.l) {
+                Text("Start task")
+                    .font(TendType.page)
                 taskBox
-
-                if !sessions.isEmpty {
-                    existingSessions
+                DisclosureGroup("Task options", isExpanded: $showsOptions) {
+                    Button("Use a team or route") { model.presentWorkStart() }
+                        .buttonStyle(.tendSecondary)
+                        .disabled(launcher.isStarting || !isConnected)
                 }
-
-                HStack(spacing: TendSpace.m) {
-                    Text("More ways to start:")
-                        .foregroundStyle(.secondary)
-                    Button("Start Work with a team…") { model.presentWorkStart() }
-                        .buttonStyle(.link)
-                        .disabled(!isConnected)
-                    // The task stays here: the sheet starts its own agent and
-                    // never inherits a prompt past this box's consent.
-                    Button("New Agent…") { model.presentNewAgent() }
-                        .buttonStyle(.link)
-                        .disabled(!isConnected)
-                    Button("Take the tour") {
-                        openWindow(id: OnboardingPreferences.windowID)
-                        NSApp.activate(ignoringOtherApps: true)
-                    }
-                    .buttonStyle(.link)
+                HStack {
+                    Spacer()
+                    Button("Cancel") { isPresented = false }
+                        .disabled(launcher.isStarting)
                 }
-                .font(TendType.detail)
             }
-            .frame(maxWidth: 620, alignment: .leading)
-            .padding(32)
-            .frame(maxWidth: .infinity)
+            .padding(24)
         }
+        .frame(width: 620, height: 640)
         .onAppear(perform: seed)
         .task {
             if launcher.launchSettings == nil { await model.loadAgentLaunchSettings() }
@@ -392,9 +360,10 @@ struct FleetStartTaskBox: View {
     private var taskBox: some View {
         VStack(alignment: .leading, spacing: TendSpace.l) {
             TextEditor(text: $launcher.homeTaskDraft)
+                .focused($promptFocused)
                 .font(TendType.body)
                 .scrollContentBackground(.hidden)
-                .frame(minHeight: 96)
+                .frame(height: 96)
                 .overlay(alignment: .topLeading) {
                     if prompt.isEmpty {
                         Text("What needs to get done? For example: fix the login timeout on slow networks and add a test.")
@@ -413,7 +382,7 @@ struct FleetStartTaskBox: View {
                 Text("Project")
                     .font(TendType.detail.weight(.semibold))
                 HStack(spacing: TendSpace.s) {
-                    TextField("Project folder", text: $folder)
+                    TextField("Project folder", text: $launcher.taskDraftFolder)
                         .tendFieldChrome()
                         .accessibilityIdentifier("tend.startTask.folder")
                     Button("Choose…", action: chooseFolder)
@@ -437,7 +406,7 @@ struct FleetStartTaskBox: View {
                     TendSegmented(
                         selection: Binding(get: { selectedProgram }, set: { program = $0 }),
                         options: installed,
-                        label: { Text(verbatim: $0.displayName) },
+                        label: { Text(verbatim: $0.pickerTitle) },
                         logo: { $0.logo }
                     )
                 } else if installed == nil {
@@ -518,7 +487,7 @@ struct FleetStartTaskBox: View {
     @ViewBuilder
     private var checkoutChoice: some View {
         VStack(alignment: .leading, spacing: TendSpace.s) {
-            Text("Where it runs")
+            Text("Where to edit")
                 .font(TendType.detail.weight(.semibold))
             if let preview = shownPreview {
                 let unavailable = TendTaskStart.worktreeUnavailable(preview)
@@ -543,10 +512,9 @@ struct FleetStartTaskBox: View {
                         }
                     }
                 )
-                // The group is "Where it runs"; each choice keeps its own
-                // name (VoiceOver read both as "Where it runs").
+                // Keep each choice's accessibility name inside the group.
                 .accessibilityElement(children: .contain)
-                .accessibilityLabel(Text("Where it runs"))
+                .accessibilityLabel(Text("Where to edit"))
                 Text(verbatim: TendTaskStart.note(choice: effectiveCheckout, preview: preview))
                     .font(TendType.detail)
                     .foregroundStyle(preview.isBusy && effectiveCheckout == .here ? Color.orange : Color.secondary)
@@ -559,7 +527,7 @@ struct FleetStartTaskBox: View {
                 if TendTaskStart.needsSharedConfirmation(choice: effectiveCheckout, preview: preview) {
                     // Only against the preview Start will use: a yes given to
                     // a look being replaced would carry to another task.
-                    Toggle("Start in this checkout anyway", isOn: $confirmsSharedCheckout)
+                    Toggle("Use this checkout for both tasks", isOn: $confirmsSharedCheckout)
                         .toggleStyle(.checkbox)
                         .font(TendType.detail)
                         .disabled(!previewIsFresh)
@@ -571,7 +539,7 @@ struct FleetStartTaskBox: View {
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                         if blocked.reason == "route" || blocked.reason == "fleet" {
-                            Button("Start Work with a team…") { model.presentWorkStart() }
+                            Button("Use a team or route") { model.presentWorkStart() }
                                 .buttonStyle(.link)
                                 .font(TendType.detail)
                         }
@@ -632,7 +600,161 @@ struct FleetStartTaskBox: View {
         }
     }
 
-    private var existingSessions: some View {
+    private func blockerMessage(_ blocker: FleetStartBlocker) -> Text {
+        switch blocker {
+        case .base(.notConnected): Text("Available once tendd is connected.")
+        case .base(.checking): Text("Checking tendd and your agent CLIs…")
+        case .base(.noAgentCLI): Text("Install an agent CLI first.")
+        case .base(.daemonTooOld): Text("The running tendd cannot start agents. Update Tend and restart tendd.")
+        case .base(.missingFolder): Text("Choose a folder that exists on this Mac.")
+        case .noTmux: Text("Install tmux first.")
+        case .notSignedIn(let program): Text("Sign in to \(program.displayName) first.")
+        case .trustPending(let program): Text("\(program.displayName) has not been allowed in this folder yet.")
+        }
+    }
+
+    /// The fix for a blocker that needs one, shown above Start. Every fix
+    /// keeps the draft; the box looks again by itself when Tend is back in
+    /// front, and Check Again looks now.
+    private func blockerFix(_ blocker: FleetStartBlocker) -> FleetStartBlockerFix? {
+        switch blocker {
+        case .base(.noAgentCLI):
+            FleetStartBlockerFix(
+                model: model,
+                willOpenShell: { isPresented = false },
+                title: "Install an agent CLI",
+                detail: "Run one of these in a terminal, then come back. Tend finds it on its own.",
+                commands: OnboardingChecklist.agentInstalls.map(\.command),
+                checkAgain: { Task { await detectTools(force: true) } }
+            )
+        case .noTmux(let brew):
+            FleetStartBlockerFix(
+                model: model,
+                willOpenShell: { isPresented = false },
+                title: "Install tmux",
+                detail: brew == nil
+                    ? "A task runs its agent in tmux. Install Homebrew from brew.sh, then run this in a terminal and come back:"
+                    : "A task runs its agent in tmux. Tend can install it with Homebrew now.",
+                commands: brew == nil ? [OnboardingChecklist.tmuxInstall.command] : [],
+                primary: brew.map { brew in
+                    FleetStartBlockerFix.Action(
+                        title: installingTmux ? "Installing tmux…" : "Install tmux",
+                        busy: installingTmux
+                    ) { installTmux(brew: brew) }
+                },
+                error: tmuxInstallError,
+                explore: {
+                    isPresented = false
+                    model.select(.watch)
+                },
+                checkAgain: { Task { await detectTools(force: true) } }
+            )
+        case .notSignedIn(let program):
+            FleetStartBlockerFix(
+                model: model,
+                willOpenShell: { isPresented = false },
+                title: "Sign in to \(program.displayName)",
+                detail: program == .codex
+                    ? "Run this in a shell tab and finish signing in. Start becomes available as soon as it is done."
+                    : "Run Claude once in a shell tab and sign in when it asks. Start becomes available as soon as it is done.",
+                commands: FleetStartReadiness.signInCommand(program).map { [$0] } ?? [],
+                checkAgain: { readinessRefresh += 1 }
+            )
+        case .trustPending(let program):
+            FleetStartBlockerFix(
+                model: model,
+                willOpenShell: { isPresented = false },
+                title: "Allow \(program.displayName) in this folder",
+                detail: "\(program.displayName) asks once whether it may work in this folder. Run it here in a shell tab and answer yes, or answer it in the agent's tab after Start.",
+                commands: FleetStartReadiness.trustCommand(program, folder: expandedFolder).map { [$0] } ?? [],
+                secondary: FleetStartBlockerFix.Action(title: "Answer it in the agent's tab", busy: false) {
+                    trustAnsweredInAgent.insert(expandedFolder)
+                },
+                checkAgain: { readinessRefresh += 1 }
+            )
+        case .base:
+            nil
+        }
+    }
+
+    private func seed() {
+        promptFocused = true
+        guard !seeded else { return }
+        seeded = true
+        launcher.error = nil
+        guard folder.isEmpty else { return }
+        launcher.taskDraftFolder = OnboardingFirstAgent.defaultFolder(
+            workDirectory: workDirectory,
+            recent: launcher.recentDirectories,
+            home: FileManager.default.homeDirectoryForCurrentUser.path
+        )
+    }
+
+    private func chooseFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = folderExists
+            ? URL(fileURLWithPath: expandedFolder, isDirectory: true)
+            : FileManager.default.homeDirectoryForCurrentUser
+        if panel.runModal() == .OK, let url = panel.url {
+            launcher.taskDraftFolder = url.path
+        }
+    }
+
+    /// Starts the task: one Work with one agent (`tend new`), in this
+    /// checkout or its own worktree. Its row shows on Home and the agent's
+    /// tab opens once its pane shows up.
+    private func start() {
+        guard canStart, startsTask, let program = selectedProgram else { return }
+        let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = previewKey
+        let choice = effectiveCheckout
+        let resuming = resumingWorkID
+        let request = TendTaskStart.Request(
+            prompt: text,
+            folder: expandedFolder,
+            agent: program,
+            checkout: choice,
+            sharedCheckout: confirmsSharedCheckout,
+            bypassPermissions: unattendedPreference.wrappedValue,
+            expectHead: resuming == nil ? taskPreview?.headCommit : nil,
+            workID: resuming ?? taskPreview?.workID
+        )
+        // The yes was for this one start, and this look is used up.
+        confirmsSharedCheckout = false
+        previewIsFresh = false
+        Task {
+            guard let failure = await model.startTask(request) else {
+                launcher.taskResume = nil
+                launcher.homeTaskDraft = FleetStartTask.draftAfterStart(current: launcher.homeTaskDraft, submitted: text)
+                isPresented = false
+                return
+            }
+            if let saved = failure.savedWorkID {
+                launcher.taskResume = FleetTaskResume(key: key, checkout: choice, workID: saved)
+            }
+            // Look again either way: Start needs a fresh preview.
+            previewRefresh += 1
+        }
+    }
+}
+
+struct FleetExistingSessions: View {
+    @ObservedObject var model: AppModel
+
+    private var sessions: [FleetStartTask.Session] {
+        FleetStartTask.existingSessions(in: model.executionSnapshot.watchHosts)
+    }
+
+    var body: some View {
+        if !sessions.isEmpty {
+            sessionsList
+        }
+    }
+
+    private var sessionsList: some View {
         VStack(alignment: .leading, spacing: TendSpace.s) {
             Text("Your existing sessions")
                 .font(TendType.detail.weight(.semibold))
@@ -670,137 +792,6 @@ struct FleetStartTaskBox: View {
             }
         }
     }
-
-    private func blockerMessage(_ blocker: FleetStartBlocker) -> Text {
-        switch blocker {
-        case .base(.notConnected): Text("Available once tendd is connected.")
-        case .base(.checking): Text("Checking tendd and your agent CLIs…")
-        case .base(.noAgentCLI): Text("Install an agent CLI first.")
-        case .base(.daemonTooOld): Text("The running tendd cannot start agents. Update Tend and restart tendd.")
-        case .base(.missingFolder): Text("Choose a folder that exists on this Mac.")
-        case .noTmux: Text("Install tmux first.")
-        case .notSignedIn(let program): Text("Sign in to \(program.displayName) first.")
-        case .trustPending(let program): Text("\(program.displayName) has not been allowed in this folder yet.")
-        }
-    }
-
-    /// The fix for a blocker that needs one, shown above Start. Every fix
-    /// keeps the draft; the box looks again by itself when Tend is back in
-    /// front, and Check Again looks now.
-    private func blockerFix(_ blocker: FleetStartBlocker) -> FleetStartBlockerFix? {
-        switch blocker {
-        case .base(.noAgentCLI):
-            FleetStartBlockerFix(
-                model: model,
-                title: "Install an agent CLI",
-                detail: "Run one of these in a terminal, then come back. Tend finds it on its own.",
-                commands: OnboardingChecklist.agentInstalls.map(\.command),
-                checkAgain: { Task { await detectTools(force: true) } }
-            )
-        case .noTmux(let brew):
-            FleetStartBlockerFix(
-                model: model,
-                title: "Install tmux",
-                detail: brew == nil
-                    ? "A task runs its agent in tmux. Install Homebrew from brew.sh, then run this in a terminal and come back:"
-                    : "A task runs its agent in tmux. Tend can install it with Homebrew now.",
-                commands: brew == nil ? [OnboardingChecklist.tmuxInstall.command] : [],
-                primary: brew.map { brew in
-                    FleetStartBlockerFix.Action(
-                        title: installingTmux ? "Installing tmux…" : "Install tmux",
-                        busy: installingTmux
-                    ) { installTmux(brew: brew) }
-                },
-                error: tmuxInstallError,
-                explore: { model.select(.watch) },
-                checkAgain: { Task { await detectTools(force: true) } }
-            )
-        case .notSignedIn(let program):
-            FleetStartBlockerFix(
-                model: model,
-                title: "Sign in to \(program.displayName)",
-                detail: program == .codex
-                    ? "Run this in a shell tab and finish signing in. Start becomes available as soon as it is done."
-                    : "Run Claude once in a shell tab and sign in when it asks. Start becomes available as soon as it is done.",
-                commands: FleetStartReadiness.signInCommand(program).map { [$0] } ?? [],
-                checkAgain: { readinessRefresh += 1 }
-            )
-        case .trustPending(let program):
-            FleetStartBlockerFix(
-                model: model,
-                title: "Allow \(program.displayName) in this folder",
-                detail: "\(program.displayName) asks once whether it may work in this folder. Run it here in a shell tab and answer yes, or answer it in the agent's tab after Start.",
-                commands: FleetStartReadiness.trustCommand(program, folder: expandedFolder).map { [$0] } ?? [],
-                secondary: FleetStartBlockerFix.Action(title: "Answer it in the agent's tab", busy: false) {
-                    trustAnsweredInAgent.insert(expandedFolder)
-                },
-                checkAgain: { readinessRefresh += 1 }
-            )
-        case .base:
-            nil
-        }
-    }
-
-    private func seed() {
-        guard !seeded else { return }
-        seeded = true
-        launcher.error = nil
-        folder = OnboardingFirstAgent.defaultFolder(
-            workDirectory: workDirectory,
-            recent: launcher.recentDirectories,
-            home: FileManager.default.homeDirectoryForCurrentUser.path
-        )
-    }
-
-    private func chooseFolder() {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.allowsMultipleSelection = false
-        panel.directoryURL = folderExists
-            ? URL(fileURLWithPath: expandedFolder, isDirectory: true)
-            : FileManager.default.homeDirectoryForCurrentUser
-        if panel.runModal() == .OK, let url = panel.url {
-            folder = url.path
-        }
-    }
-
-    /// Starts the task: one Work with one agent (`tend new`), in this
-    /// checkout or its own worktree. Its row then shows on Home, which
-    /// replaces this box, and the agent's tab opens once its pane shows up.
-    private func start() {
-        guard canStart, startsTask, let program = selectedProgram else { return }
-        let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        let key = previewKey
-        let choice = effectiveCheckout
-        let resuming = resumingWorkID
-        let request = TendTaskStart.Request(
-            prompt: text,
-            folder: expandedFolder,
-            agent: program,
-            checkout: choice,
-            sharedCheckout: confirmsSharedCheckout,
-            bypassPermissions: unattendedPreference.wrappedValue,
-            expectHead: resuming == nil ? taskPreview?.headCommit : nil,
-            workID: resuming ?? taskPreview?.workID
-        )
-        // The yes was for this one start, and this look is used up.
-        confirmsSharedCheckout = false
-        previewIsFresh = false
-        Task {
-            guard let failure = await model.startTask(request) else {
-                resume = nil
-                launcher.homeTaskDraft = FleetStartTask.draftAfterStart(current: launcher.homeTaskDraft, submitted: text)
-                previewRefresh += 1
-                return
-            }
-            if let saved = failure.savedWorkID {
-                resume = FleetTaskResume(key: key, checkout: choice, workID: saved)
-            }
-            // Look again either way: Start needs a fresh preview.
-            previewRefresh += 1
-        }
-    }
 }
 
 /// What the box reads sign-in and trust for.
@@ -821,6 +812,7 @@ struct FleetStartBlockerFix: View {
     }
 
     @ObservedObject var model: AppModel
+    let willOpenShell: () -> Void
     let title: LocalizedStringKey
     let detail: LocalizedStringKey
     var commands: [String] = []
@@ -841,7 +833,7 @@ struct FleetStartBlockerFix: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             ForEach(commands, id: \.self) { command in
-                OnboardingCommandLine(model: model, command: command)
+                OnboardingCommandLine(model: model, command: command, willOpenShell: willOpenShell)
             }
             if let error {
                 Text(verbatim: error)
