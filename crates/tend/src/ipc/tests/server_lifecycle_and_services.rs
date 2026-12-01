@@ -2163,9 +2163,19 @@ async fn ask_providers_lists_every_provider_and_follows_the_selection() {
     let providers = client.ask_providers().await.unwrap();
     let ids: Vec<&str> = providers.iter().map(|info| info.id.as_str()).collect();
     assert_eq!(ids, crate::ask::supported_agents());
-    assert!(providers[0].selected);
-    assert_eq!(providers[2].model.as_deref(), Some("claude-sonnet-5"));
-    assert_eq!(providers[3].model.as_deref(), Some("gpt-5"));
+    let provider = |id| providers.iter().find(|info| info.id == id).unwrap();
+    assert!(provider("claude").selected);
+    assert_eq!(
+        provider("anthropic").model.as_deref(),
+        Some("claude-sonnet-5")
+    );
+    assert_eq!(provider("openai").model.as_deref(), Some("gpt-5"));
+    let agy = provider("agy");
+    assert_eq!(agy.engine, "agy");
+    assert_eq!(agy.executable.as_deref(), Some("agy"));
+    assert!(agy.credential_env.is_empty());
+    assert!(!agy.credential_required);
+    assert_eq!(client.ask_agent(Some("agy")).await.unwrap(), "agy");
 
     assert_eq!(client.ask_agent(Some("openai")).await.unwrap(), "openai");
     let providers = client.ask_providers().await.unwrap();
@@ -2325,15 +2335,11 @@ async fn ask_provider_add_and_remove_compose_the_list_over_the_wire() {
     }
     let providers = client.ask_providers().await.unwrap();
     let ids: Vec<&str> = providers.iter().map(|info| info.id.as_str()).collect();
-    let mut expected = vec![
-        "anthropic-personal",
-        "anthropic-work",
-        "claude",
-        "codex",
-        "anthropic",
-        "openai",
-    ];
-    expected.push("apple");
+    let expected = [
+        &["anthropic-personal", "anthropic-work"][..],
+        crate::ask::supported_agents(),
+    ]
+    .concat();
     assert_eq!(
         ids, expected,
         "composed instances lead, then the built-ins they do not cover"
