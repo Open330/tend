@@ -353,7 +353,7 @@ tend work route set --match '<regex>' [--pipeline <name>] [--position <n>]   # [
 tend work route remove --match '<regex>'             # 그 route 제거
 tend work up <work> --external <id>  # 외부 이슈 연결 → routing → 없는 것만 생성
 tend work up <id>                    # 호환 경로: <id>를 외부 이슈로도 조회
-tend work up <id> --dry-run          # 계획만 출력, tmux는 건드리지 않음
+tend work up <id> --dry-run          # 에이전트를 시작하지 않고 계획 미리보기
 tend work up <id> --pipeline triad   # route의 pipeline을 덮어씀
 tend work up <id> --body "..."       # 일감 내용; launch 또는 전달
 tend work up <id> --skill review-plan --context "..."   # tend_call_peer와 같은 합성기
@@ -362,6 +362,12 @@ tend work up <id> --refresh          # 캐시된 ticket 무시
 tend work up <id> --json             # 구조화된 plan + 결과
 tend work down <id>                  # window와 그 안의 agent 전부 종료
 ```
+
+플랜을 만들 때 Git 워크트리가 생성되거나 캐시되지 않은 티켓을 조회할 수
+있습니다. 조회를 건너뛰려면 `--no-ticket`을 사용합니다. 라우트의 `prepare`
+명령은 미리보기에 표시됩니다. 실행 시 작업 폴더가 없으면 이 명령으로 만들
+수 있습니다.
+
 
 `tend work down`은 `tend work close`의 다른 표기입니다. 둘 다 unmanaged window는
 건드리지 않고, 같은 work id가 여러 workspace에 있으면 `--workspace`를 요구합니다.

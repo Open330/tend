@@ -25,6 +25,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
 use crate::fleet::{drain_bounded, HostAccessMode, LOCAL_HOST_ALIAS};
@@ -99,11 +100,56 @@ pub struct WorkUpRequest {
     /// person routed by is kept apart from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_key: Option<String>,
+    /// Configuration fingerprint captured before building a reviewed plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_config_revision: Option<String>,
+    /// Fingerprint of the directory and provisioning rendered in the plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_directory_revision: Option<String>,
+    /// Route pattern shown by the client. Empty means no matched route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_route: Option<String>,
     /// Fleet host alias that runs the CLI. Absent or `"local"` runs it next
     /// to the daemon that accepted the request; any other alias must be a
     /// configured host in `mode = "control"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+}
+
+/// Fingerprint the configuration used to resolve a Work. Include the
+/// complete route, including the worktree or prepare command that the
+/// options display represents only as a flag.
+pub fn work_plan_config_revision(
+    config: &crate::Config,
+    host_boot_id: Option<&str>,
+) -> Result<String, serde_json::Error> {
+    revision(&(
+        host_boot_id,
+        &config.route,
+        &config.pipeline,
+        &config.ticket,
+        &config.message.skills,
+        &config.agent,
+        &config.mcp.guide.options,
+        &config.modules,
+        &config.accounts,
+        &config.swap,
+    ))
+}
+
+/// Fingerprint the intended directory and rendered provisioning before
+/// a worktree or prepare command can make changes.
+pub fn work_plan_directory_revision(
+    path: &Path,
+    worktree: Option<&crate::pipeline::WorktreePlan>,
+    prepare: Option<&str>,
+    plan_inputs: &impl Serialize,
+) -> Result<String, serde_json::Error> {
+    revision(&(path, worktree, prepare, plan_inputs))
+}
+
+fn revision(value: &impl Serialize) -> Result<String, serde_json::Error> {
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))
 }
 
 /// How a failed `work up` operation's message starts ([`WorkUpError::Failed`]).
@@ -153,6 +199,14 @@ impl WorkUpRequest {
                 "external cannot be combined with no_ticket".into(),
             ));
         }
+        for revision in [&self.plan_config_revision, &self.plan_directory_revision]
+            .into_iter()
+            .flatten()
+        {
+            if revision.len() != 64 || !revision.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(WorkUpError::Invalid("invalid Work plan revision".into()));
+            }
+        }
         let remote = crate::paths::is_remote_host(self.host.as_deref());
         if self
             .cwd
@@ -176,6 +230,7 @@ impl WorkUpRequest {
             + optional_len(self.skill.as_deref())
             + optional_len(self.body.as_deref())
             + optional_len(self.context.as_deref())
+            + optional_len(self.plan_route.as_deref())
             + optional_len(self.host.as_deref());
         if input_bytes > MAX_WORK_UP_INPUT_BYTES {
             return Err(WorkUpError::Invalid(format!(
@@ -233,6 +288,19 @@ impl WorkUpRequest {
             args.push(lease.to_string());
         }
         push_option(&mut args, "--route-key", self.route_key.as_deref());
+        push_option(
+            &mut args,
+            "--plan-config-revision",
+            self.plan_config_revision.as_deref(),
+        );
+        push_option(
+            &mut args,
+            "--plan-directory-revision",
+            self.plan_directory_revision.as_deref(),
+        );
+        if let Some(route) = &self.plan_route {
+            args.push(format!("--plan-route={route}"));
+        }
         args
     }
 }
@@ -919,6 +987,9 @@ mod tests {
             new_only: false,
             queue_lease: None,
             route_key: None,
+            plan_config_revision: None,
+            plan_directory_revision: None,
+            plan_route: None,
             host: host.map(str::to_string),
         }
     }
@@ -965,6 +1036,9 @@ mod tests {
             new_only: false,
             queue_lease: None,
             route_key: None,
+            plan_config_revision: None,
+            plan_directory_revision: None,
+            plan_route: None,
             host: None,
         };
         assert!(matches!(input.validate(), Err(WorkUpError::Invalid(_))));

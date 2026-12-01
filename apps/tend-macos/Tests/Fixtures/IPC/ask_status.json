@@ -1,5 +1,7 @@
 {
   "ask_enabled": false,
+  "ask_permission_mode": "bypass",
+  "ask_runtime_id": "00000000-0000-4000-8000-000000000001",
   "ok": true,
   "protocol": 6
 }

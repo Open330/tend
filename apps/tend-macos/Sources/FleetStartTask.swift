@@ -266,6 +266,8 @@ struct FleetStartTaskBox: View {
                         .disabled(launcher.isStarting || !isConnected)
                 }
                 HStack {
+                    MacUsageGuideButton(title: "First task help", topic: "first-task")
+                        .buttonStyle(.link)
                     Spacer()
                     Button("Cancel") { isPresented = false }
                         .disabled(launcher.isStarting)

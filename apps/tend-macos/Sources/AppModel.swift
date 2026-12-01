@@ -218,6 +218,11 @@ final class AppModel: ObservableObject {
     @Published private(set) var activeAskConversationID: String?
     @Published private(set) var askAgent = "claude"
     @Published private(set) var askEnabled: Bool?
+    @Published private(set) var askPermissionMode: String?
+    private var askRuntimeID: UUID?
+    private var checkedAskSendObserved = false
+    @Published private(set) var askNeedsRuntimeStatus = false
+    @Published private(set) var askHostNeedsUpdate = false
     @Published private(set) var askConfigurationPendingReload = false
     /// The boot id from the last successful `hello` — every refresh and
     /// every Fleet stream (re)connect — or from the daemon that served the
@@ -436,6 +441,10 @@ final class AppModel: ObservableObject {
         askRefreshPending = false
         pipelineRefreshPending = false
         resetFleetDeltas()
+        askPermissionMode = nil
+        askRuntimeID = nil
+        askNeedsRuntimeStatus = checkedAskSendObserved
+        askHostNeedsUpdate = false
         askStream.reset()
         pipelineStream.reset()
         askDirty = false
@@ -630,6 +639,7 @@ final class AppModel: ObservableObject {
         do {
             let epoch = daemonIdentityEpoch
             let hello = try await client.hello()
+            let supportsCheckedAskSend = await client.supports(TendIPCClient.askCheckedSendCapability)
             if daemonIdentityEpoch == epoch, generation == nil || connectionGeneration == generation {
                 adoptDaemonHello(hello)
             }
@@ -714,9 +724,20 @@ final class AppModel: ObservableObject {
             }
             if let selectedAskAgent, askAgent != selectedAskAgent { askAgent = selectedAskAgent }
             if let listedAskStatus {
-                if askEnabled != listedAskStatus { askEnabled = listedAskStatus }
-                if listedAskStatus { askConfigurationPendingReload = false }
+                if askEnabled != listedAskStatus.enabled { askEnabled = listedAskStatus.enabled }
+                if listedAskStatus.enabled { askConfigurationPendingReload = false }
             }
+            askRuntimeID = listedAskStatus?.runtimeID
+            checkedAskSendObserved = checkedAskSendObserved || askRuntimeID != nil
+                || supportsCheckedAskSend
+            let needsStatus = askRuntimeID == nil && checkedAskSendObserved
+            if askNeedsRuntimeStatus != needsStatus { askNeedsRuntimeStatus = needsStatus }
+            // A successful reply without a runtime id is an older host, not
+            // a failed status read. Waiting cannot supply that field.
+            let hostNeedsUpdate = needsStatus && listedAskStatus != nil
+            if askHostNeedsUpdate != hostNeedsUpdate { askHostNeedsUpdate = hostNeedsUpdate }
+            let reportedMode = askRuntimeID == nil ? nil : listedAskStatus?.permissionMode
+            if askPermissionMode != reportedMode { askPermissionMode = reportedMode }
             if Date().timeIntervalSince(lastInboxRefresh) >= 60,
                !isRefreshingInbox {
                 Task { [weak self] in await self?.refreshOperatorInbox() }
@@ -1429,21 +1450,26 @@ final class AppModel: ObservableObject {
         )
     }
 
+    func fetchWorkOptions(host: String?) async throws -> TendWorkOptions {
+        let output = try await runWorkCommand(host: host, arguments: ["work", "options", "--json"])
+        return try TendWorkOptions.decode(Data(output.utf8))
+    }
+
     /// Reads routes, pipelines, message skills, and presets for one host
     /// through the canonical CLI so the Start Work form and the Command
     /// Center can offer real choices. The config file on that host is the
     /// source of truth, so this is a fresh read every time.
-    func loadWorkOptions(host: String? = nil) async {
+    @discardableResult
+    func loadWorkOptions(host: String? = nil) async -> TendWorkOptions? {
         let local = isLocalHost(host)
         if local {
-            guard !isLoadingWorkOptions else { return }
+            guard !isLoadingWorkOptions else { return nil }
             isLoadingWorkOptions = true
         }
         defer { if local { isLoadingWorkOptions = false } }
         supportsHostWorkCommands = await client.supports(TendIPCClient.workCommandCapability)
         do {
-            let output = try await runWorkCommand(host: host, arguments: ["work", "options", "--json"])
-            let decoded = try TendWorkOptions.decode(Data(output.utf8))
+            let decoded = try await fetchWorkOptions(host: host)
             if local {
                 if workOptions != decoded { workOptions = decoded }
                 workOptionsError = nil
@@ -1451,6 +1477,7 @@ final class AppModel: ObservableObject {
                 if workOptionsByHost[host] != decoded { workOptionsByHost[host] = decoded }
                 workOptionsErrorsByHost[host] = nil
             }
+            return decoded
         } catch {
             TendLog.app.warning(
                 "work options unavailable on \(host ?? "local", privacy: .public): \(error.localizedDescription, privacy: .public)"
@@ -1460,6 +1487,7 @@ final class AppModel: ObservableObject {
             } else if let host {
                 workOptionsErrorsByHost[host] = error.localizedDescription
             }
+            return nil
         }
     }
 
@@ -1787,21 +1815,35 @@ final class AppModel: ObservableObject {
         return sent
     }
 
-    func sendAsk(prompt: String, agent: String) async -> Bool {
+    func sendAsk(prompt: String, agent: String, conversationID: String?) async -> Bool {
         let prompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty, !isSendingAsk else { return false }
+        let runtimeID = askRuntimeID
         isSendingAsk = true
         askError = nil
         defer { isSendingAsk = false }
+        if runtimeID == nil {
+            if !checkedAskSendObserved {
+                checkedAskSendObserved = await client.supports(TendIPCClient.askCheckedSendCapability)
+            }
+            if checkedAskSendObserved {
+                askError = String(localized: askHostNeedsUpdate
+                    ? "Update the host serving Global Ask to use checked sends."
+                    : "Waiting for Global Ask’s runtime status. Check the connection and try again.")
+                return false
+            }
+        }
         do {
-            if askAgent != agent {
+            if runtimeID == nil, askAgent != agent {
                 askAgent = try await client.selectAskAgent(agent)
                 let snapshot = try await client.listAskConversations()
                 askConversations = snapshot.conversations
                 activeAskConversationID = snapshot.active?.id
             }
             let apiKey = AskProviderStore.shared.keyForTurn(providerID: agent)
-            let entry = try await client.sendAsk(prompt, agent: agent, apiKey: apiKey)
+            let entry = try await client.sendAsk(
+                prompt, agent: agent, apiKey: apiKey, runtimeID: runtimeID, conversationID: conversationID
+            )
             askEntries.removeAll { $0.id == entry.id }
             askEntries.insert(entry, at: 0)
             if let snapshot = try? await client.listAskConversations() {
@@ -1821,7 +1863,7 @@ final class AppModel: ObservableObject {
     }
 
     func enableAsk() async {
-        guard !isEnablingAsk else { return }
+        guard !isEnablingAsk, !askUsesSnapshots else { return }
         isEnablingAsk = true
         askError = nil
         defer { isEnablingAsk = false }

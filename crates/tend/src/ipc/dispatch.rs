@@ -409,6 +409,7 @@ async fn route(
         body @ (RequestBody::AskOneShot { .. }
         | RequestBody::AskSend { .. }
         | RequestBody::AskSendNew { .. }
+        | RequestBody::AskSendChecked { .. }
         | RequestBody::AskStatus { .. }
         | RequestBody::AskList { .. }
         | RequestBody::AskConversationList { .. }

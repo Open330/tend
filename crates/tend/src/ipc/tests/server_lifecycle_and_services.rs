@@ -1443,10 +1443,35 @@ async fn ask_status_reports_the_explicit_runtime_grant() {
     let dir = tempdir().unwrap();
     let sock = dir.path().join("tend-ask-status.sock");
     let store = Store::shared();
-    let server = Server::new(sock.clone(), store);
+    let ask = crate::ask::AskStore::in_memory(crate::ask::AskOptions {
+        permission_mode: crate::config::AskPermissionMode::Plan,
+        ..crate::ask::AskOptions::default()
+    });
+    let server = Server::new(sock.clone(), store).with_ask(ask);
     let (tx, rx) = broadcast::channel(1);
     let handle = tokio::spawn(async move { server.run(rx).await.unwrap() });
     wait_for_socket(&sock).await;
+
+    let status = raw_call(
+        &sock,
+        &serde_json::json!({"protocol": crate::ipc::PROTOCOL_VERSION, "kind": "ask_status"}),
+    )
+    .await;
+    assert_eq!(status["ask_permission_mode"], "plan");
+    assert!(status["ask_runtime_id"].as_str().is_some());
+    let rejected = raw_call(
+        &sock,
+        &serde_json::json!({
+            "protocol": crate::ipc::PROTOCOL_VERSION, "kind": "ask_send_checked",
+            "runtime_id": uuid::Uuid::nil(), "provider": "claude", "prompt": "Check the status"
+        }),
+    )
+    .await;
+    assert_eq!(rejected["ok"], false);
+    assert!(rejected["error"]
+        .as_str()
+        .unwrap()
+        .contains("daemon changed"));
 
     let client = Client::new(sock);
     assert!(!client.ask_status().await.unwrap());

@@ -303,6 +303,11 @@ private let engineering = TendWorkOptions(
         let untyped = try ready(WorkQueueForm(prompt: "p", routeKey: "ENG-made-up", folder: "~/x").plan(options: engineering))
         #expect(untyped.work == nil && untyped.routeKey == "ENG-made-up")
         #expect(untyped.cwd?.hasPrefix("/") == true)
+
+        let linked = try ready(WorkQueueForm(prompt: "p", work: "auth-cleanup", routeKey: "auth-cleanup",
+                                             folder: "/src", external: "ENG-42").plan(options: engineering))
+        #expect(linked.routeKey == "auth-cleanup" && linked.work == "auth-cleanup")
+        #expect(linked.pipeline == "special" && linked.workspace == "engineering")
     }
 
     @Test func aRouteThatProvidesTheFolderSendsNoCwd() throws {

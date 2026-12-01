@@ -383,10 +383,14 @@ import Testing
     #expect(options.pipelines.map(\.name) == ["solo", "triad"])
     #expect(options.route(matching: "cal-123")?.pipeline == "triad")
     #expect(options.route(matching: "CAL-9")?.workspace == "callabo")
+    #expect(TendWorkOptions.normalizedTaskID("cal-é") == "CAL-é")
     #expect(options.route(matching: "auth-cleanup")?.match == ".*")
     #expect(options.route(matching: "   ") == nil)
     #expect(options.defaultPipeline(for: "cal-1")?.name == "triad")
     #expect(options.defaultPipeline(for: "misc")?.name == "solo")
+    #expect(options.route(matching: "misc", externalIssue: "  CAL-9  ")?.workspace == "callabo")
+    #expect(options.defaultPipeline(for: "misc", externalIssue: "CAL-9")?.name == "triad")
+    #expect(options.defaultPipeline(for: "cal-1", externalIssue: "  ")?.name == "triad")
     #expect(options.skills.first?.summary == "Review the current diff")
     #expect(options.presets.first?.stages.map { $0.map(\.alias) } == [["impl"], ["review"]])
     #expect(options.pipeline(named: "triad")?.agents[1].direction == "down")
@@ -1187,6 +1191,7 @@ struct TendIPCTests {
 
     @Test
     func askIPCExposesDurableHistoryAndAgentSelection() async throws {
+        let runtimeID = UUID()
         let handler: TendIPCRequestHandler = { _, payload in
             let object = try #require(JSONSerialization.jsonObject(with: payload) as? [String: Any])
             switch object["kind"] as? String {
@@ -1211,9 +1216,13 @@ struct TendIPCTests {
             case "ask_status":
                 return try JSONSerialization.data(withJSONObject: [
                     "ok": true,
-                    "ask_enabled": true,
+                    "ask_enabled": true, "ask_permission_mode": "plan",
+                    "ask_runtime_id": runtimeID.uuidString,
                 ])
-            case "ask_send":
+            case "ask_send_checked":
+                #expect(object["provider"] as? String == "codex")
+                #expect(object["runtime_id"] as? String == runtimeID.uuidString)
+                #expect(object["conversation_id"] as? String == "conversation-1")
                 let credential = try #require(object["credential"] as? [String: Any])
                 #expect(credential["agent"] as? String == "codex")
                 #expect(credential["api_key"] as? String == "test-only-secret")
@@ -1277,12 +1286,17 @@ struct TendIPCTests {
         let client = TendIPCClient(socketPath: "/tmp/tend-ask-test.sock", request: handler)
         try await client.hello()
 
-        #expect(try await client.askStatus())
+        let runtime = try await client.askStatus()
+        #expect(runtime.enabled)
+        #expect(runtime.permissionMode == "plan")
+        #expect(runtime.runtimeID == runtimeID)
         #expect(try await client.selectAskAgent("codex") == "codex")
         let pending = try await client.sendAsk(
             "Review the plan",
             agent: "codex",
-            apiKey: "test-only-secret"
+            apiKey: "test-only-secret",
+            runtimeID: runtime.runtimeID,
+            conversationID: "conversation-1"
         )
         #expect(pending.prompt == "Review the plan")
         #expect(pending.status == "running")

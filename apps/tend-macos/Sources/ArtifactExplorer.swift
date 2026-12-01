@@ -22,12 +22,17 @@ struct ArtifactOutline: NSViewRepresentable {
         outline.target = context.coordinator; outline.action = #selector(Coordinator.clicked)
         outline.doubleAction = #selector(Coordinator.doubleClicked)
         let menu = NSMenu()
-        for (title, action) in [("Keep Open", #selector(Coordinator.keepOpen)), ("Copy Path", #selector(Coordinator.copyPath)), ("Open Folder", #selector(Coordinator.openFolder))] {
+        let actions: [(String, Selector)] = [
+            (String(localized: "Keep Open"), #selector(Coordinator.keepOpen)),
+            (String(localized: "Copy Path"), #selector(Coordinator.copyPath)),
+            (String(localized: "Open Folder"), #selector(Coordinator.openFolder)),
+        ]
+        for (title, action) in actions {
             let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
             item.target = context.coordinator; menu.addItem(item)
         }
         outline.menu = menu
-        outline.setAccessibilityLabel("File explorer")
+        outline.setAccessibilityLabel(String(localized: "File explorer"))
         let scroll = NSScrollView(); scroll.documentView = outline
         scroll.hasVerticalScroller = true; scroll.drawsBackground = false
         context.coordinator.outline = outline
@@ -342,7 +347,9 @@ private struct ArtifactPathField: NSViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> NSTextField {
         let field = NSTextField(); field.delegate = context.coordinator
-        field.placeholderString = "Folder path"; field.setAccessibilityLabel("Folder path")
+        let label = String(localized: "Folder path")
+        field.placeholderString = label
+        field.setAccessibilityLabel(label)
         field.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
         DispatchQueue.main.async { field.window?.makeFirstResponder(field); field.selectText(nil) }
         return field
