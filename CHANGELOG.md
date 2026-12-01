@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.49] - 2026-12-02
+
+### Added
+
+- Global Ask and `tend ask --agent agy` support Antigravity CLI and continue an existing conversation across turns.
+- One Start task composer on Mac, web and iOS, plus a consistent Your turn view across those clients and the CLI.
+- Phone pairing and approved project folders for iOS.
+- Clearer review actions, recent activity, and next actions for blocked agents.
+
+### Changed
+
+- The dashboard caches versioned assets, compresses API responses, and builds Home once per request.
+- The Mac app reconciles changed fleet hosts without refreshing every host, and iOS avoids redundant polling updates.
+
+### Fixed
+
+- Dashboard sign-in preserves the original review target. The Mac Inbox shows canceled requests as closed.
+- Global Ask explains how to enable it. Shell tabs explain when a shell stays attached or detached.
+- Files makes long folder names easier to inspect, and Explore shows where similarly named agents are running.
+
 ## [0.10.48] - 2026-12-01
 
 ### Changed

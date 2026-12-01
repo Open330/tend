@@ -211,6 +211,16 @@
         }
       }
     },
+    "Dashboard sign-in returns you to the original review, and the Mac Inbox shows when a request was canceled." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "대시보드에 로그인하면 원래 검토 항목으로 돌아가고, Mac 받은 편지함에서는 요청이 취소됐는지 확인할 수 있습니다."
+          }
+        }
+      }
+    },
     "Describe the task. Use Task options to choose a team or route." : {
       "localizations" : {
         "ko" : {
@@ -611,6 +621,16 @@
         }
       }
     },
+    "Return to the review you opened" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "열었던 검토 항목으로 돌아가기"
+          }
+        }
+      }
+    },
     "Review changes" : {
       "localizations" : {
         "ko" : {
@@ -687,6 +707,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "작업 브랜치를 어디에 푸시할지 확인한 뒤 풀 리퀘스트를 엽니다"
+          }
+        }
+      }
+    },
+    "Select Antigravity CLI in Ask to start and continue a conversation with agy." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ask에서 Antigravity CLI를 선택하면 agy로 대화를 시작하고 이어갈 수 있습니다."
           }
         }
       }
@@ -5193,6 +5223,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "팀 또는 라우트 사용"
+          }
+        }
+      }
+    },
+    "Use Antigravity in Global Ask" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Global Ask에서 Antigravity 사용하기"
           }
         }
       }

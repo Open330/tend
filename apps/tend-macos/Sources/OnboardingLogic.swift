@@ -168,6 +168,18 @@ enum TendWhatsNew {
 
     static var catalog: [Release] {
         [
+            Release(version: "0.10.49", highlights: [
+                Highlight(
+                    systemImage: "checklist",
+                    title: String(localized: "Return to the review you opened"),
+                    detail: String(localized: "Dashboard sign-in returns you to the original review, and the Mac Inbox shows when a request was canceled.")
+                ),
+                Highlight(
+                    systemImage: "bubble.left.and.bubble.right",
+                    title: String(localized: "Use Antigravity in Global Ask"),
+                    detail: String(localized: "Select Antigravity CLI in Ask to start and continue a conversation with agy.")
+                ),
+            ]),
             Release(version: "0.10.0", highlights: [
                 Highlight(
                     systemImage: "character.cursor.ibeam",
