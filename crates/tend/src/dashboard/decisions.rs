@@ -441,8 +441,8 @@ async fn remote_history(
 /// which renders the two reads above with the Fleet snapshot. Like every
 /// dashboard page it is never framed, and it runs under a strict CSP
 /// ([`super::assets`]).
-pub(super) async fn page_handler() -> Response {
-    super::assets::serve_page("home.html")
+pub(super) async fn page_handler(headers: axum::http::HeaderMap) -> Response {
+    super::assets::page_for(&headers, "home.html")
 }
 
 const MAX_NOTE_BYTES: usize = 1024;

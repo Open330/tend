@@ -42,7 +42,7 @@ use time::{OffsetDateTime, UtcOffset};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::{errors::BroadcastStreamRecvError, BroadcastStream};
-use tower_http::trace::TraceLayer;
+use tower_http::{compression::CompressionLayer, trace::TraceLayer};
 
 use crate::backend::{HostKind, SharedBackend};
 use crate::collaboration::{
@@ -554,7 +554,12 @@ pub fn router(state: AppState) -> Router {
         .merge(super::devices::operate_routes(state.clone()))
         .merge(super::sharing::recipient_routes(state.clone()))
         .merge(super::operator::routes())
-        .with_state(state.clone());
+        .with_state(state.clone())
+        // JSON compresses 4–13× (`/api/home` 584 KB → 141 KB gzipped), and
+        // only a CDN in front of tendd would otherwise do it: LAN and
+        // loopback clients got raw bytes. The default predicate leaves the
+        // event streams (`text/event-stream`) and tiny bodies alone.
+        .layer(CompressionLayer::new());
     // Static assets sit OUTSIDE the auth layer — see assets.rs for the
     // rationale (token bootstrap in the browser). The DNS-rebinding host
     // guard, by contrast, wraps *everything* (API + assets). The
@@ -8470,6 +8475,74 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         check()
+    }
+
+    #[tokio::test]
+    async fn api_json_is_compressed_on_request_and_event_streams_are_not() {
+        let state = state_with_token("op");
+        for n in 0..8 {
+            let id = AgentId {
+                tmux_socket: None,
+                kind: AgentKind::Codex,
+                session_id: format!("compress-{n}"),
+                surface: None,
+                pane: Some(format!("%{n}")),
+                cwd: None,
+            };
+            state
+                .store
+                .apply(&AgentEvent::Started {
+                    id,
+                    at: OffsetDateTime::now_utc(),
+                })
+                .await;
+        }
+        let app = router(state);
+        let get = |uri: &'static str, encoding: Option<&'static str>| {
+            let app = app.clone();
+            async move {
+                let mut request = Request::builder()
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, "Bearer op");
+                if let Some(encoding) = encoding {
+                    request = request.header(header::ACCEPT_ENCODING, encoding);
+                }
+                app.oneshot(request.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap()
+            }
+        };
+        let plain = get("/api/agents", None).await;
+        assert_eq!(plain.status(), StatusCode::OK);
+        assert!(plain.headers().get(header::CONTENT_ENCODING).is_none());
+        let agents = body_json(plain).await;
+        assert_eq!(
+            agents["agents"].as_array().map(Vec::len),
+            Some(8),
+            "{agents}"
+        );
+        for (accept, encoding) in [("gzip", "gzip"), ("br", "br"), ("br, gzip", "br")] {
+            let response = get("/api/agents", Some(accept)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CONTENT_ENCODING], encoding);
+            assert_eq!(response.headers()[header::VARY], "accept-encoding");
+        }
+        // Home under the apps' name revalidates like the shell itself.
+        let page = get("/home", None).await;
+        let etag = page.headers()[header::ETAG].clone();
+        let request = Request::builder()
+            .uri("/home")
+            .header(header::IF_NONE_MATCH, etag)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(request).await.unwrap().status(),
+            StatusCode::NOT_MODIFIED
+        );
+        let events = get("/api/events", Some("gzip, br")).await;
+        assert_eq!(events.status(), StatusCode::OK);
+        assert_eq!(events.headers()[header::CONTENT_TYPE], "text/event-stream");
+        assert!(events.headers().get(header::CONTENT_ENCODING).is_none());
     }
 
     #[tokio::test]

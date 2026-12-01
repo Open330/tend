@@ -40,7 +40,7 @@ strum = { version = "0.27", features = ["derive"] }
 subtle = "2"
 axum = "0.8"
 tower = "0.5"
-tower-http = { version = "0.6", features = ["trace"] }
+tower-http = { version = "0.6", features = ["trace", "compression-gzip", "compression-br"] }
 futures = "0.3"
 tokio-stream = { version = "0.1", features = ["sync"] }
 rust-embed = "8"

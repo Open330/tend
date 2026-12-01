@@ -344,6 +344,31 @@ fn reviewed_marks_use_the_macs_key() {
     assert_eq!(items(&reviewed, "finished")[0]["requested_by_person"], true);
 }
 
+#[test]
+fn a_draft_names_the_finished_keys_and_finishes_into_the_built_board() {
+    // `/api/home` looks the marks up from the draft, then finishes that
+    // same draft: one grouping pass, and the board `build` would give.
+    let finished = json!({"agent_session_id": "d", "kind": "claude_code", "pane": "%3", "state": "idle",
+                           "last_prompt": "fix toast", "last_response": "done", "state_entered_at": at(10)});
+    let running = json!({"agent_session_id": "e", "kind": "codex", "pane": "%4", "state": "running",
+                          "last_prompt": "port it", "state_entered_at": at(5)});
+    let mut input = BoardInput {
+        hosts: vec![host("mba", true, vec![finished, running], vec![])],
+        now: Some(now()),
+        ..Default::default()
+    };
+    let keys = draft(&input).finished_keys();
+    assert_eq!(keys, finished_keys(&build(&input)));
+    assert_eq!(keys.len(), 1);
+    let reviewed = HashSet::from([keys[0].clone()]);
+    let finished_once = draft(&input).finish(Some(&reviewed));
+    input.reviewed = Some(reviewed);
+    assert_eq!(finished_once, build(&input));
+    assert_eq!(items(&finished_once, "finished")[0]["reviewed"], true);
+    input.reviewed = None;
+    assert_eq!(draft(&input).finish(None), build(&input));
+}
+
 fn hex_of(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     bytes.iter().fold(String::new(), |mut out, b| {
