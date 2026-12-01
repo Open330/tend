@@ -299,12 +299,68 @@ pub fn plan(checkout: &WorkCheckout, head: &str, message: &str) -> Result<Option
     }))
 }
 
+/// Git's lock on the real index, held the way Git holds it: `index.lock`
+/// created exclusively. While it stands, no `git add`, `git commit` or
+/// `git checkout` can change the index or switch the checkout. Released
+/// (removed) on drop unless [`IndexLock::replace`] renamed it into place.
+struct IndexLock {
+    index: PathBuf,
+    lock: PathBuf,
+    replaced: bool,
+}
+
+impl IndexLock {
+    fn take(root: &Path) -> Result<Self> {
+        let index = PathBuf::from(
+            git::git(
+                root,
+                ["rev-parse", "--path-format=absolute", "--git-path", "index"],
+            )?
+            .trim(),
+        );
+        let mut lock = index.clone().into_os_string();
+        lock.push(".lock");
+        let lock = PathBuf::from(lock);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock)
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "Git is busy in the task's checkout (its index is locked); try again in a moment."
+                )
+            })?;
+        Ok(Self {
+            index,
+            lock,
+            replaced: false,
+        })
+    }
+
+    /// Make `built` the real index: written into the lock, then renamed
+    /// over the index, as Git does.
+    fn replace(mut self, built: &Path) -> std::io::Result<()> {
+        std::fs::copy(built, &self.lock)?;
+        std::fs::rename(&self.lock, &self.index)?;
+        self.replaced = true;
+        Ok(())
+    }
+}
+
+impl Drop for IndexLock {
+    fn drop(&mut self) {
+        if !self.replaced {
+            let _ = std::fs::remove_file(&self.lock);
+        }
+    }
+}
+
 /// A commit "Commit them" made.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Committed {
     pub commit: String,
-    /// The commit is on the branch, but Git's index was not refreshed for
-    /// the committed files: why, and what the person sees.
+    /// The commit is on the branch, but Git's index was left as it was:
+    /// why, and what the person sees.
     pub index_warning: Option<String>,
 }
 
@@ -313,15 +369,31 @@ pub struct Committed {
 /// nothing new for the committed paths. The real index then takes the
 /// committed paths from the new commit; the working tree is not touched.
 ///
+/// All of it runs under Git's own index lock: the checks, the commit and
+/// the index refresh are one step no `git add` or `git checkout` can come
+/// between.
+///
 /// # Errors
-/// The checkout moved or was staged since the preview, Git has no author
-/// identity, or Git fails before the branch moved.
+/// Git is busy in the checkout, the checkout moved or was staged since the
+/// preview, Git has no author identity, or Git fails before the branch
+/// moved.
 pub fn commit(checkout: &WorkCheckout, branch: &str, plan: &CommitPlan) -> Result<Committed> {
+    commit_with(checkout, branch, plan, |_| {})
+}
+
+#[allow(clippy::too_many_lines)] // one locked step: check, commit, refresh
+fn commit_with(
+    checkout: &WorkCheckout,
+    branch: &str,
+    plan: &CommitPlan,
+    before_refresh: impl FnOnce(&Path),
+) -> Result<Committed> {
     if plan.files.is_empty() || plan.tree.is_empty() {
         bail!("Nothing of the task's is left to commit.");
     }
     let root = git::toplevel(Path::new(&checkout.path))
         .context("the task's folder is not a Git checkout")?;
+    let lock = IndexLock::take(&root)?;
     let changed = || anyhow::anyhow!("The task's checkout changed since you looked; check again.");
     let on = git::git(&root, ["symbolic-ref", "--quiet", "HEAD"]).map_err(|_| changed())?;
     let head =
@@ -331,14 +403,15 @@ pub fn commit(checkout: &WorkCheckout, branch: &str, plan: &CommitPlan) -> Resul
     }
     // What the person has staged for these paths must still be the
     // branch's version or exactly what is committed: anything else was
-    // staged on purpose, and the index refresh would drop it.
+    // staged on purpose, and the refresh would drop it.
+    let mut committed = Vec::with_capacity(plan.files.len());
     for file in &plan.files {
         let staged = entry(&root, None, &file.path)?;
-        if staged != entry(&root, Some(&plan.parent), &file.path)?
-            && staged != entry(&root, Some(&plan.tree), &file.path)?
-        {
+        let after = entry(&root, Some(&plan.tree), &file.path)?;
+        if staged != entry(&root, Some(&plan.parent), &file.path)? && staged != after {
             bail!("{} was staged since you looked; check again.", file.path);
         }
+        committed.push((file.path.as_str(), after));
     }
     let made = git::git(
         &root,
@@ -376,33 +449,46 @@ pub fn commit(checkout: &WorkCheckout, branch: &str, plan: &CommitPlan) -> Resul
         ],
     )
     .map_err(|_| anyhow::anyhow!("The task's branch moved since you looked; check again."))?;
-    // The index takes the committed paths from the new commit (named, not
-    // HEAD), so they do not read as staged reversals; whatever else the
-    // person staged stays staged. The commit stands either way.
-    let mut index_warning = None;
-    for chunk in plan.files.chunks(200) {
-        let mut args: Vec<std::ffi::OsString> = vec![
-            "reset".into(),
-            "-q".into(),
-            made.clone().into(),
-            "--".into(),
-        ];
-        args.extend(
-            chunk
-                .iter()
-                .map(|file| OsStr::new(&format!(":(top,literal){}", file.path)).to_owned()),
-        );
-        if let Err(error) = git::git(&root, &args) {
-            index_warning = Some(format!(
-                "Committed {}, but Git's index was not refreshed for the committed files, so `git status` may show them as staged ({error:#}). `git reset -q -- <path>` fixes it.",
-                &made[..made.len().min(12)]
-            ));
-            break;
+    before_refresh(&root);
+    // The committed paths take the new commit's entries in a copy of the
+    // index, which then replaces it, still under the lock; whatever else
+    // the person staged stays staged. The commit stands either way.
+    let refreshed = (|| -> Result<()> {
+        let shared = git::git(&root, ["rev-parse", "--shared-index-path"])?;
+        if !shared.trim().is_empty() {
+            bail!("this checkout uses a split index");
         }
-    }
+        let built = ScratchIndex::new(&root)?;
+        if lock.index.exists() {
+            std::fs::copy(&lock.index, &built.0).context("copy the index")?;
+        } else {
+            built.git(&root, &["read-tree", &plan.parent])?;
+        }
+        for (path, after) in &committed {
+            match after {
+                Some((mode, oid)) => built.git(
+                    &root,
+                    &[
+                        "update-index",
+                        "--add",
+                        "--cacheinfo",
+                        &format!("{mode},{oid},{path}"),
+                    ],
+                )?,
+                None => built.git(&root, &["update-index", "--force-remove", "--", path])?,
+            };
+        }
+        lock.replace(&built.0).context("replace the index")?;
+        Ok(())
+    })();
     Ok(Committed {
+        index_warning: refreshed.err().map(|error| {
+            format!(
+                "Committed {}, but Git's index was left as it was ({error:#}), so `git status` may show the committed files as staged. `git reset -q -- <path>` fixes it.",
+                &made[..made.len().min(12)]
+            )
+        }),
         commit: made,
-        index_warning,
     })
 }
 
@@ -562,15 +648,44 @@ mod tests {
         assert!(commit(&checkout, "main", &planned).is_err());
         assert_eq!(run(&repo, &["rev-parse", "main"]), head);
         run(&repo, &["checkout", "-q", "main"]);
-        // The index is locked after the look: the commit stands, and says
-        // the index was not refreshed.
+        // Git is busy (its index locked): refused before anything moves.
         let lock =
             PathBuf::from(run(&repo, &["rev-parse", "--absolute-git-dir"])).join("index.lock");
         std::fs::write(&lock, "").unwrap();
-        let made = commit(&checkout, "main", &planned).unwrap();
+        assert!(commit(&checkout, "main", &planned).is_err());
         std::fs::remove_file(&lock).unwrap();
+        assert_eq!(run(&repo, &["rev-parse", "main"]), head);
+        // Between the checks and the refresh, a person stages another
+        // version and switches branches: Git refuses both while the lock
+        // stands, so the refresh never drops what they did.
+        let tried = std::cell::RefCell::new(Vec::new());
+        let made = commit_with(&checkout, "main", &planned, |root| {
+            std::fs::write(root.join("keep.txt"), "staged in between\n").unwrap();
+            for args in [
+                &["add", "keep.txt"][..],
+                &["checkout", "-q", "-b", "elsewhere"][..],
+            ] {
+                let status = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(root)
+                    .args(args)
+                    .status()
+                    .unwrap();
+                tried.borrow_mut().push(status.success());
+            }
+        })
+        .unwrap();
+        assert_eq!(*tried.borrow(), [false, false], "Git waits for the lock");
+        assert!(made.index_warning.is_none(), "{made:?}");
         assert_eq!(run(&repo, &["rev-parse", "main"]), made.commit);
-        assert!(made.index_warning.unwrap().contains("not refreshed"));
+        assert_eq!(run(&repo, &["symbolic-ref", "--short", "HEAD"]), "main");
+        // The index has the committed version; the person's later edit is
+        // on disk, unstaged.
+        assert_eq!(run(&repo, &["show", ":keep.txt"]), "two");
+        assert_eq!(
+            run(&repo, &["diff", "--name-only"]),
+            "a.txt\nkeep.txt\nmine.txt"
+        );
     }
 
     #[test]
