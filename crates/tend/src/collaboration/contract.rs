@@ -387,6 +387,7 @@ pub(super) fn supersession_notice(
     notice.from = new.from.clone();
     notice.initiator.clone_from(&new.initiator);
     notice.provenance = None;
+    notice.protected_review = None;
     notice.kind = RequestKind::Notice;
     notice.body=format!("Read-only request {} was superseded by {}. Its results will not be used for the newer attempt. Any late report is retained only as history; it cannot complete the newer attempt. Read the old request for details.",old.id,new.id);
     notice.expects_reply = false;

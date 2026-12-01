@@ -507,7 +507,7 @@ fn subjects<'a>(
             continue;
         };
         let subject = match kind {
-            SystemAskKind::Recovery => &parent.to,
+            SystemAskKind::Recovery | SystemAskKind::ReviewHandoff => &parent.to,
             SystemAskKind::ReplyWake => {
                 if parent.source_node_id.is_some() || parent.delegation_parent.is_some() {
                     return None;
@@ -1539,7 +1539,9 @@ impl CollaborationStore {
         let mut open: Vec<(&CollaborationRequest, Option<Unanswerable>)> = requests
             .values()
             .filter(|request| {
-                request.needs_human_response() && !crate::decision_queue::is_seen_fyi(request)
+                request.needs_human_response()
+                    && !crate::decision_queue::is_seen_fyi(request)
+                    && super::protected_review::handoff_pending(&requests, request)
             })
             .map(|request| {
                 let folded = unanswerable(

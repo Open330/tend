@@ -1936,7 +1936,9 @@ fn start_once(
     }
     // The provider is a new process in the same pane: its receipt names it,
     // not the placeholder it replaced.
-    receipt.process = pane_pid(&pane).and_then(tend::launch_identity::ProcessKey::read);
+    let provider_pid = pane_pid(&pane);
+    receipt.process = provider_pid.and_then(tend::launch_identity::ProcessKey::read);
+    receipt.pane_process = provider_pid.and_then(tend::collaboration::ProcessFence::capture);
     if let Some(directory) = &archive {
         if let Err(error) = tend::launch_identity::complete(directory, receipt.clone()) {
             // Provenance failure must not skip worker stamps or ordinary registration

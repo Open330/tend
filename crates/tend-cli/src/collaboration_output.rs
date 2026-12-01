@@ -17,6 +17,7 @@ fn endpoint(participant: &Participant) -> Value {
 
 fn delivery_state(request: &CollaborationRequest) -> &'static str {
     match request.status {
+        RequestStatus::Queued if request.review_held() => "held",
         RequestStatus::Queued => "queued",
         RequestStatus::Cancelled => "cancelled",
         RequestStatus::Expired => "expired",
@@ -51,7 +52,12 @@ pub(crate) fn receipt(request: &CollaborationRequest) -> Value {
     if let Some(parent) = &request.delegation_parent {
         value["delegation_parent"] = json!(parent);
     }
-    if request.status == RequestStatus::Queued && request.awaits_turn_boundary(&request.to) {
+    if request.status == RequestStatus::Queued && request.review_held() {
+        value["route"] = json!("your_turn");
+        value["next_step"] = json!(request.review_handoff_instruction());
+    } else if request.status == RequestStatus::Queued && request.protected_review.is_some() {
+        value["route"] = json!("review_notice");
+    } else if request.status == RequestStatus::Queued && request.awaits_turn_boundary(&request.to) {
         value["deferred"] = json!("awaiting_primary_turn");
         value["next_step"] =
             json!("The recipient hook can offer this request at its next turn. Do not resend it.");
@@ -130,6 +136,16 @@ pub(crate) fn delivery_diagnostics(request: &CollaborationRequest) -> Value {
         )
     } else if request.peer_interrupted() {
         ("recovery_pending", "Check the interruption and continue through its linked recovery request. Keep this request ID.")
+    } else if request.status == RequestStatus::Queued && request.review_held() {
+        (
+            "held",
+            "Open Your turn on the recipient host and follow the acceptance instructions.",
+        )
+    } else if request.status == RequestStatus::Queued && request.protected_review.is_some() {
+        (
+            "review_notice",
+            "Wait for by-id acceptance. The notice carries only the acceptance command.",
+        )
     } else if request.status == RequestStatus::Queued && request.awaits_turn_boundary(&request.to) {
         (
             "awaiting_primary_turn",
