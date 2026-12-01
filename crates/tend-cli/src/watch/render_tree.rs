@@ -664,12 +664,12 @@ impl WorkTableColumn {
     fn header(self) -> &'static str {
         match self {
             Self::State => "STATE",
-            Self::Work => "WORK",
-            Self::Workspace => "WORKSPACE",
-            Self::Generation => "GEN",
+            Self::Work => "TASK",
+            Self::Workspace => "PROJECT",
+            Self::Generation => "RUN",
             Self::Aliases => "ALIASES",
             Self::Done => "DONE",
-            Self::Cwd => "CWD",
+            Self::Cwd => "CHECKOUT",
         }
     }
 

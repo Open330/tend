@@ -97,8 +97,10 @@ pub struct BoardInput {
     /// Idempotency keys of Home's accepted review records (`home:` keys).
     /// `None` when the review store could not be read.
     pub reviewed: Option<HashSet<String>>,
-    /// Work records queued in the backlog (`work_backlog`, this host).
+    /// Saved task records on this host, in planned-task order.
     pub backlog: Vec<Value>,
+    /// Pending items from this host’s scheduler, with a title and status only.
+    pub scheduled: Vec<Value>,
     pub now: Option<OffsetDateTime>,
 }
 
@@ -807,6 +809,7 @@ pub struct Stage {
 struct Unit {
     id: String,
     source: Value,
+    runs: Vec<RunContext>,
     title: Text,
     repo: Option<String>,
     lane: Lane,
@@ -824,6 +827,12 @@ struct Unit {
     orphan_helper: bool,
     probable_helper: bool,
     empty_session: bool,
+}
+
+impl Unit {
+    fn project(&self) -> Option<&str> {
+        non_empty(&self.source, "workspace").or(self.repo.as_deref())
+    }
 }
 
 fn revision(agents: &[&Hosted], run: Option<&Value>) -> String {
@@ -898,8 +907,105 @@ fn desired_alias_of(group: &Group, hosted: &Hosted) -> Option<String> {
         })
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct RunContext {
+    host: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    generation: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checkout: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    branch: Option<String>,
+    terminals: Vec<String>,
+}
+
+fn run_contexts(group: &Group, participants: &[&Hosted], input: &BoardInput) -> Vec<RunContext> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let mut live: BTreeMap<_, Vec<&Hosted>> = BTreeMap::new();
+    for agent in participants {
+        let pane = agent.pane;
+        live.entry((
+            agent.host.alias.as_str(),
+            agent.host.local,
+            agent.socket(),
+            pane.and_then(|p| non_empty(p, "session_id")),
+            pane.and_then(|p| non_empty(p, "window_id")),
+        ))
+        .or_default()
+        .push(agent);
+    }
+
+    // The durable pipeline Run belongs to this daemon. Stamped panes on
+    // other hosts or in other windows can run the same task independently.
+    let durable_window = group.run.and_then(|run| non_empty(run, "window_id"));
+    let durable_key = live
+        .keys()
+        .copied()
+        .filter(|(_, local, _, _, window)| {
+            *local && durable_window.is_some() && *window == durable_window
+        })
+        .collect::<Vec<_>>();
+    let durable_key = match durable_key.as_slice() {
+        [key] => Some(*key),
+        _ => input.hosts.iter().find(|host| host.local).and_then(|host| {
+            group
+                .run
+                .map(|_| (host.alias.as_str(), true, None, None, durable_window))
+        }),
+    };
+    if let Some(key) = durable_key {
+        live.entry(key).or_default();
+    }
+    let recorded = input.backlog.iter().find_map(|record| {
+        let id = record.get("identity")?;
+        (str_of(id, "workspace_id") == Some(group.workspace.as_str())
+            && str_of(id, "work_id") == Some(group.work.as_str()))
+        .then(|| record.pointer("/plan/checkout"))
+        .flatten()
+    });
+    live.into_iter()
+        .map(|(key, agents)| {
+            let (host, local, _, _, _) = key;
+            let run = group.run.filter(|_| Some(key) == durable_key);
+            let observed = agents.iter().find_map(|agent| {
+                agent
+                    .pane
+                    .and_then(|p| non_empty(p, "current_path"))
+                    .or_else(|| non_empty(agent.agent, "cwd"))
+            });
+            let checkout = run.and_then(|r| non_empty(r, "cwd")).or(observed);
+            let start = recorded.filter(|start| {
+                local && non_empty(start, "path").is_some_and(|path| Some(path) == checkout)
+            });
+            RunContext {
+                host: host.to_owned(),
+                generation: run
+                    .and_then(|r| r.get("generation"))
+                    .and_then(Value::as_u64),
+                checkout: checkout.map(str::to_owned),
+                branch: start
+                    .and_then(|s| non_empty(s, "branch"))
+                    .map(str::to_owned),
+                terminals: agents
+                    .iter()
+                    .filter_map(|agent| {
+                        let pane = agent.pane?;
+                        let session = non_empty(pane, "session")?;
+                        let window = non_empty(pane, "window_index")?;
+                        let index = non_empty(pane, "pane_index")?;
+                        Some(format!("{session}:{window}.{index}"))
+                    })
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
+            }
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_lines)] // FleetBoard.work(for: group), rule for rule in its order
-fn managed_unit(group: &Group, agents: &[Hosted]) -> Unit {
+fn managed_unit(group: &Group, agents: &[Hosted], input: &BoardInput) -> Unit {
     let participants: Vec<&Hosted> = group.participants.iter().map(|i| &agents[*i]).collect();
     let run_aliases = group
         .run
@@ -1035,6 +1141,7 @@ fn managed_unit(group: &Group, agents: &[Hosted]) -> Unit {
     Unit {
         id: format!("work:{}/{}", group.workspace, group.work),
         source: json!({"kind": "work", "workspace": group.workspace, "work": group.work}),
+        runs: run_contexts(group, &participants, input),
         title: Text::plain(group.work.clone()),
         repo: cwd.as_deref().and_then(repo_name),
         lane,
@@ -1085,6 +1192,7 @@ fn solo_unit(index: usize, agents: &[Hosted]) -> Unit {
     Unit {
         id: format!("agent:{}:{}", hosted.host.alias, hosted.session()),
         source: json!({"kind": "agent", "host": hosted.host.alias, "session_id": hosted.session()}),
+        runs: Vec::new(),
         title,
         repo,
         lane,
@@ -1436,6 +1544,7 @@ struct Decision {
     system: bool,
     since: Option<OffsetDateTime>,
     repo: Option<String>,
+    project: Option<String>,
     entry: Value,
     actionable: bool,
     /// Declared FYI (`collaboration/fyi.rs`): information, not a decision.
@@ -1519,7 +1628,6 @@ fn decisions(input: &BoardInput, agents: &[Hosted]) -> Vec<Decision> {
                     continue;
                 }
             }
-            // The asker's checkout names the project (attachAskers).
             // The asker: who filed the question, or the session a result
             // is about (FleetDecision.askerSessionID).
             let asker = match str_of(&item, "kind") {
@@ -1537,6 +1645,21 @@ fn decisions(input: &BoardInput, agents: &[Hosted]) -> Vec<Decision> {
             let repo = asking
                 .and_then(|h| non_empty(h.agent, "cwd"))
                 .and_then(repo_name);
+            let project = match kind {
+                "review" => item
+                    .get("target")
+                    .filter(|target| str_of(target, "kind") == Some("work"))
+                    .and_then(|target| non_empty(target, "workspace")),
+                _ => non_empty(&item, "work_id").and_then(|_| non_empty(&item, "workspace_id")),
+            };
+            let project = project
+                .map(str::to_owned)
+                .or_else(|| {
+                    asking
+                        .and_then(Hosted::work_identity)
+                        .map(|(workspace, _)| workspace)
+                })
+                .or_else(|| repo.clone());
             let asker = asking.map(Hosted::reference);
             // Only what the asker declared; an older tendd sends no
             // `attention`, and has no FYI.
@@ -1551,6 +1674,7 @@ fn decisions(input: &BoardInput, agents: &[Hosted]) -> Vec<Decision> {
                 system,
                 since,
                 repo,
+                project,
                 entry: item,
                 actionable,
                 fyi,
@@ -1692,8 +1816,10 @@ fn unit_json(
         "provider_approvals": provider_approvals,
         "id": unit.id,
         "source": unit.source,
+        "runs": unit.runs,
         "title": unit.title,
         "repo": unit.repo,
+        "project": unit.project(),
         "lane": unit.lane,
         "stages": unit.stages,
         "headline": unit.headline,
@@ -1805,6 +1931,7 @@ fn decision_json(decision: &Decision) -> Value {
         "local": decision.local,
         "system": decision.system,
         "repo": decision.repo,
+        "project": decision.project,
         "since": format_time(decision.since),
         "actionable": decision.actionable,
         "attention": if decision.fyi { "fyi" } else { "decide" },
@@ -2013,7 +2140,7 @@ fn backlog_json(input: &BoardInput, units: &[Unit]) -> Vec<Value> {
                 "priority": plan.get("priority"),
                 "pipeline": str_of(&plan, "pipeline"),
                 "external": str_of(&plan, "external"),
-                "project": non_empty(&plan, "cwd").and_then(repo_name),
+                "project": str_of(&identity, "workspace_id"),
             })
         })
         .collect()
@@ -2067,7 +2194,7 @@ pub fn draft(input: &BoardInput) -> BoardDraft<'_> {
     }
     let mut units = Vec::new();
     for group in &groups {
-        let mut unit = managed_unit(group, &agents);
+        let mut unit = managed_unit(group, &agents, input);
         let helpers: Vec<usize> = group
             .participants
             .iter()
@@ -2160,7 +2287,7 @@ impl BoardDraft<'_> {
         let fyi_items: Vec<(Option<String>, bool, Value)> = decisions
             .iter()
             .filter(|d| d.fyi)
-            .map(|d| (d.repo.clone(), d.system, decision_json(d)))
+            .map(|d| (d.project.clone(), d.system, decision_json(d)))
             .collect();
         // Your turn: decisions and units, the longest wait first; tend's own
         // asks after everything an agent asked; a decision first on a tie.
@@ -2170,7 +2297,7 @@ impl BoardDraft<'_> {
                 decision.system,
                 decision.since,
                 position,
-                decision.repo.clone(),
+                decision.project.clone(),
                 decision_json(decision),
             ));
         }
@@ -2188,7 +2315,7 @@ impl BoardDraft<'_> {
                 false,
                 unit.since,
                 offset + position,
-                unit.repo.clone(),
+                unit.project().map(str::to_owned),
                 item,
             ));
         }
@@ -2214,7 +2341,7 @@ impl BoardDraft<'_> {
                 .filter(|u| u.lane == lane)
                 .map(|u| {
                     (
-                        u.repo.clone(),
+                        u.project().map(str::to_owned),
                         false,
                         unit_json(u, &agents, reviewed, now, &approvals),
                     )
@@ -2223,10 +2350,18 @@ impl BoardDraft<'_> {
             let count = items.len();
             json!({"count": count, "groups": grouped(items)})
         };
+        let backlog = backlog_json(input, &units);
         let mut projects: Vec<String> = units
             .iter()
-            .filter_map(|u| u.repo.clone())
-            .chain(decisions.iter().filter_map(|d| d.repo.clone()))
+            .filter_map(Unit::project)
+            .chain(decisions.iter().filter_map(|d| d.project.as_deref()))
+            .chain(
+                backlog
+                    .iter()
+                    .chain(&input.scheduled)
+                    .filter_map(|item| non_empty(item, "project")),
+            )
+            .map(str::to_owned)
             .collect();
         projects.sort();
         projects.dedup();
@@ -2243,7 +2378,8 @@ impl BoardDraft<'_> {
                 "running": lane_of(Lane::Running),
                 "finished": lane_of(Lane::Finished),
             },
-            "backlog": backlog_json(input, &units),
+            "backlog": backlog,
+            "scheduled": input.scheduled,
             "projects": projects,
             "reviewed_marks": reviewed.is_some(),
             // The numbers every client shows, one meaning each (PARITY P3,

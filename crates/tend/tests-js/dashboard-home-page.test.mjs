@@ -294,6 +294,7 @@ test("the daemon's board, when it has one, is what the page draws", async () => 
     projects: ["tend"],
     decision_hosts: [{ alias: "mba", local: true, control: true, decides_reviews: true }],
     backlog: [{ workspace: "tend", work: "next-up", title: "next-up", line: "Plan the release", priority: 1 }],
+    scheduled: [{ id: "q1", title: "Prepare the release", state: "waiting", wait: "no_slot" }],
     lanes: {
       needs_you: { count: 1, groups: [{ project: null, system: false, items: [
         { type: "decision", id: "human:mba:req_9", host: "mba", local: true, actionable: true, since: recent,
@@ -319,7 +320,9 @@ test("the daemon's board, when it has one, is what the page draws", async () => 
   status.home = 200;
   await home.refresh();
   const text = lanes().text;
-  assert.match(text, /Backlog 1 Planned, not started/);
+  assert.match(text, /Planned 1 Start manually/);
+  assert.match(text, /Scheduled to start 1 Starts automatically/);
+  assert.match(text, /Prepare the release Waiting for a free slot: too many agents are busy/);
   assert.match(text, /fix-login/);
   assert.match(text, /Waiting on codex · mba: Reading the diff/, "a key the daemon sent, worded here");
   assert.match(text, /Implement|Review/);
@@ -1211,7 +1214,8 @@ test("a task's page shows its result with what it changed, read from the host th
   const agent = { host: "mba", local: true, kind: "codex", pane: "%4", socket: "s", state: "idle", session_id: "s-task", owner: "codex · mba" };
   const work = {
     type: "unit", id: "work:tend/TASK-FIX-1", source: { kind: "work", workspace: "tend", work: "TASK-FIX-1" },
-    lane: "finished", title: "fix the login", repo: "tend", headline: "Done",
+    lane: "finished", title: "fix the login", repo: "tend-fix-checkout", headline: "Done",
+    runs: [{host: "mba", generation: 2, checkout: "/w/tend-fix-checkout", branch: "fix-login", terminals: ["tend:1.0"]}],
     stages: [{ name: "codex", state: "done", kind: "codex" }], shown_time: recent, host_aliases: ["mba"], agent_kinds: ["codex"],
     agents: [agent], helpers: [], recent: true, focus: agent,
   };
@@ -1250,6 +1254,9 @@ test("a task's page shows its result with what it changed, read from the host th
   assert.deepEqual(evidenceReads, [], "the board reads diffs on demand");
   find(lanes(), (n) => n.dataset?.id === "work:tend/TASK-FIX-1").click();
   await settle();
+  assert.match(inspector().text, /Project · tend/);
+  assert.match(inspector().text, /Run · 2/);
+  assert.match(inspector().text, /Checkout \/w\/tend-fix-checkout Branch fix-login Terminal tend:1\.0/);
   assert.match(inspector().text, /Result/);
   assert.match(inspector().text, /login fixed/, "the task's own result");
   assert.doesNotMatch(inspector().text, /another workspace/, "same id, other workspace");
@@ -1276,10 +1283,11 @@ test("a task's page shows its result with what it changed, read from the host th
   await settle();
   assert.deepEqual(evidenceReads, ["/api/decisions/reviews/rv_task/evidence"]);
 
-  // A project filter that hides the review keeps it on its task's page.
+  // A review stays with its task's project even in a differently named checkout.
   document.getElementById("filter-project").fire("change", { target: { value: "tend" } });
-  assert.doesNotMatch(lanes().text, /login fixed/, "the filter hides the review card on the board");
-  assert.match(inspector().text, /login fixed/, "the task's own result, whatever the filter hides");
+  assert.match(lanes().text, /login fixed/);
+  assert.doesNotMatch(lanes().text, /another workspace|someone else/);
+  assert.match(inspector().text, /login fixed/, "the task's own result");
   document.getElementById("filter-project").fire("change", { target: { value: "" } });
 
   // A lost sign-in forgets every diff; the next look reads again.

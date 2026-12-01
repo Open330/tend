@@ -865,7 +865,7 @@ fn each_work_gets_the_activity_of_its_own_panes_and_can_sort_by_it() {
 
 #[test]
 fn the_corner_title_shortens_then_yields_instead_of_overlapping_the_counts() {
-    let left = " Board · 20 Works · 0 need you · 78 unlinked · by name ";
+    let left = " Home · 20 tasks · 0 need you · 78 unlinked · by name ";
     let full = " all sessions · today · ACT 6h04m · WACT 6h04m ".to_string();
     let short = " ACT 6h04m · WACT 6h04m ".to_string();
     let candidates = [full.clone(), short.clone()];
@@ -1180,7 +1180,7 @@ fn board_renders_works_with_their_detail_and_moves_with_j() {
             .join("\n")
     };
     let screen = draw(&mut app, 110);
-    assert!(screen.contains("Board · 2 Works · 0 need you"), "{screen}");
+    assert!(screen.contains("Home · 2 tasks · 0 need you"), "{screen}");
     assert!(screen.contains("webapp/ENG-1"), "{screen}");
     assert!(screen.contains("goal  ship it"), "{screen}");
     assert!(screen.contains("go to Run"), "{screen}");

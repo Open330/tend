@@ -828,7 +828,7 @@ extension FleetDecisions {
     /// A decision card's meta line: asker · host · project. The host is
     /// always named, as on a work unit's card.
     static func metaLine(_ decision: FleetDecision) -> String {
-        [decision.asker, decision.host.alias, decision.repo].compactMap { $0 }.joined(separator: " · ")
+        [decision.asker, decision.host.alias, decision.project].compactMap { $0 }.joined(separator: " · ")
     }
 
     /// Whether a composer's primary button can send `text`: only a
@@ -854,6 +854,7 @@ extension FleetDecisions {
             }
             decision.askerAgentID = agent.id
             decision.askerCwd = agent.agent.cwd
+            decision.askerProject = agent.pane?.workIdentity?.workspaceID
             return decision
         }
     }

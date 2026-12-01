@@ -132,14 +132,19 @@ async fn collaboration_context(
     let collaboration_actor = &mut conn.collaboration_actor;
     let kind = &mut turn.kind;
     let pending_audit = &mut turn.pending_audit;
-    let RequestBody::CollaborationContext { origin } = body else {
+    let RequestBody::CollaborationContext {
+        origin,
+        preview_target,
+    } = body
+    else {
         unreachable!("dispatch routed another request to collaboration_context")
     };
     let response = {
         *kind = "collaboration_context";
         collaboration_actor.observe_pane(backends).await;
-        let audit_context =
+        let mut audit_context =
             CollaborationAuditContext::new(CollaborationAuditOperation::Context, origin.clone());
+        audit_context.target.clone_from(&preview_target);
         let response = if collaboration.enabled() {
             let topology = collaboration_participants(
                 store,
@@ -150,6 +155,20 @@ async fn collaboration_context(
             )
             .await;
             match topology.resolve_origin(&origin) {
+                Ok(current) if preview_target.is_some() => {
+                    match topology.resolve_target_with_slot(
+                        &current,
+                        preview_target.as_deref().unwrap_or_default(),
+                        collaboration.scope(),
+                    ) {
+                        Ok((recipient, _)) => {
+                            let mut response = Response::ok();
+                            response.resolved_recipient = Some(recipient);
+                            response
+                        }
+                        Err(error) => Response::err(error.to_string()),
+                    }
+                }
                 Ok(current) => Response::with_room(
                     collaboration::room_context(
                         collaboration.as_ref(),

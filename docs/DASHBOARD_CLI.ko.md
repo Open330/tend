@@ -1,10 +1,11 @@
-# CLI dashboard
+# CLI의 홈과 탐색
 
-`tend dashboard`는 `tend watch`를 **Work board** 화면으로 엽니다. `Alt-3` /
-`:screen board` / `tend watch --screen board`와 같은 화면입니다. 웹 대시보드가 쓰는
-canonical `WorkSnapshot`(저장된 Work, 외부 이슈, 모든 Run과 그 agent)을 읽습니다.
-board 자체는 [WATCH.ko.md](WATCH.ko.md)를 보세요. 이 문서는 명령과, 이전 카드
-콘솔을 대체하면서 바뀐 점을 다룹니다.
+`tend home`으로 **홈**을 엽니다. `tend dashboard`, `Alt-3`,
+`tend watch --screen board`로도 같은 작업 보드를 열 수 있습니다. 홈은 웹 대시보드와
+동일한 `WorkSnapshot`에서 저장된 작업, 연결된 이슈, 실행과 에이전트를 읽습니다.
+
+`tend explore`와 `tend watch`는 모두 **탐색**의 **모니터링** 화면을 엽니다.
+[모니터링 레이아웃과 단축키](WATCH.ko.md)
 
 ## 열기
 

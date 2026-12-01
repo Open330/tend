@@ -97,7 +97,7 @@ struct DeviceSettingsView: View {
 }
 
 enum SidebarItem: Hashable {
-    case home, host(String), settings
+    case home, explore, host(String), settings
 }
 
 struct RootView: View {
@@ -159,7 +159,7 @@ struct RootView: View {
             NavigationStack {
                 HostsView().withAgentDestinations()
             }
-            .tabItem { Label(String(localized: "Hosts"), systemImage: "server.rack") }
+            .tabItem { Label(String(localized: "Explore"), systemImage: "sidebar.left") }
             .tag(1)
             NavigationStack { DeviceSettingsView() }
                 .tabItem { Label(String(localized: "Settings"), systemImage: "gearshape") }
@@ -174,7 +174,10 @@ struct RootView: View {
                     .badge(model.badgeLabel.map { Text(verbatim: $0) })
                     .tag(SidebarItem.home)
                     .accessibilityIdentifier("sidebarHome")
-                Section(String(localized: "Hosts")) {
+                Label(String(localized: "Explore"), systemImage: "sidebar.left")
+                    .tag(SidebarItem.explore)
+                    .accessibilityIdentifier("sidebarExplore")
+                Section(String(localized: "Watch")) {
                     if let fleet = model.visibleFleet {
                         ForEach(fleet.ordered) { host in
                             HostRow(host: host)
@@ -202,6 +205,7 @@ struct RootView: View {
             NavigationStack(path: $homePath) {
                 switch selection ?? .home {
                 case .home: HomeView().withAgentDestinations()
+                case .explore: HostsView().withAgentDestinations()
                 case .host(let alias): HostDetailView(alias: alias).withAgentDestinations()
                 case .settings: DeviceSettingsView()
                 }

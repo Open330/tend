@@ -121,13 +121,16 @@ fn a_pipeline_run_groups_its_agents_into_one_unit_with_stages() {
     impl_pane["workspace_id"] = json!("tend");
     impl_pane["work_id"] = json!("fix-login");
     impl_pane["agent_alias"] = json!("impl");
+    impl_pane["session"] = json!("tend");
+    impl_pane["window_index"] = json!("1");
+    impl_pane["pane_index"] = json!("0");
     let mut review_pane = pane("%2", "/w/tend");
     review_pane["workspace_id"] = json!("tend");
     review_pane["work_id"] = json!("fix-login");
     review_pane["agent_alias"] = json!("review");
     let run = json!({
         "identity": {"workspace_id": "tend", "work_id": "fix-login"},
-        "pipeline": "impl-review", "cwd": "/w/tend", "generation": 3,
+        "pipeline": "impl-review", "cwd": "/w/tend", "generation": 3, "window_id": "@1",
         "desired": [
             {"alias": "impl", "program": "claude", "role": "Implement"},
             {"alias": "review", "program": "codex", "role": "Review"},
@@ -146,6 +149,10 @@ fn a_pipeline_run_groups_its_agents_into_one_unit_with_stages() {
             vec![impl_pane, review_pane],
         )],
         runs: vec![run],
+        backlog: vec![json!({
+            "identity": {"workspace_id": "tend", "work_id": "fix-login"},
+            "plan": {"checkout": {"path": "/w/tend", "branch": "fix-login"}}
+        })],
         ..Default::default()
     });
     let running = items(&b, "running");
@@ -153,6 +160,13 @@ fn a_pipeline_run_groups_its_agents_into_one_unit_with_stages() {
     let unit = &running[0];
     assert_eq!(unit["id"], "work:tend/fix-login");
     assert_eq!(unit["title"], "fix-login");
+    assert_eq!(unit["project"], "tend");
+    assert_eq!(unit["runs"][0]["generation"], 3);
+    assert_eq!(unit["runs"][0]["host"], "mba");
+    assert_eq!(unit["runs"][0]["checkout"], "/w/tend");
+    assert_eq!(unit["runs"][0]["branch"], "fix-login");
+    assert_eq!(unit["runs"][0]["terminals"], json!(["tend:1.0"]));
+    assert_eq!(unit["runs"].as_array().unwrap().len(), 1);
     assert_eq!(unit["stages"].as_array().unwrap().len(), 2);
     assert_eq!(unit["stages"][0]["name"], "Implement");
     assert_eq!(unit["stages"][0]["state"], "done");
@@ -506,6 +520,29 @@ fn a_blocked_stage_with_nobody_on_it_has_no_focus() {
     assert!(unit["focus"].is_null(), "not impl's pane: {unit}");
     // The planned Codex stage's mark shows, though no Codex agent runs yet.
     assert_eq!(unit["agent_kinds"], json!(["claude_code", "codex"]));
+}
+
+#[test]
+fn task_questions_and_reviews_use_the_project_instead_of_the_checkout_name() {
+    let mut asker = agent("q", "%2", "waiting_input", "pick", 5);
+    asker["cwd"] = json!("/worktrees/site-fix");
+    let mut terminal = pane("%2", "/worktrees/site-fix");
+    terminal["workspace_id"] = json!("website");
+    terminal["work_id"] = json!("fix");
+    let input = BoardInput {
+        hosts: vec![host("mba", true, vec![asker], vec![terminal])],
+        decisions: vec![json!({"alias": "mba", "local": true, "queue": {"items": [
+            {"kind": "human_request", "request_id": "question", "body": "pick", "from_session_id": "q"},
+            {"kind": "review", "id": "result", "target": {"kind": "work", "workspace": "website", "work": "fix"}},
+        ]}})],
+        ..Default::default()
+    };
+    let b = board(input);
+    assert_eq!(b["projects"], json!(["website"]));
+    let groups = b["lanes"]["needs_you"]["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["project"], "website");
+    assert_eq!(groups[0]["items"].as_array().unwrap().len(), 3);
 }
 
 #[test]

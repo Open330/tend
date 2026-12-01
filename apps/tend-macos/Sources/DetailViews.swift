@@ -43,31 +43,16 @@ struct WorkDetailView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(work.workspaceID.uppercased())
+                    Text("Project · \(work.workspaceID)")
                         .font(TendType.detail.weight(.semibold))
                         .foregroundStyle(.secondary)
                     Text(work.title)
                         .font(TendType.page)
                     HStack(spacing: 8) {
                         Label(work.pipelineLabel, systemImage: "point.3.connected.trianglepath.dotted")
-                        if let generation = work.pipelineRun?.generation {
-                            Text("generation \(generation)")
-                        } else {
-                            Text("observed from tmux metadata")
-                        }
-                        if !work.hostAliases.isEmpty {
-                            Text(verbatim: "·")
-                            Label(work.hostAliases.joined(separator: ", "), systemImage: "network")
-                        }
                     }
                     .font(TendType.meta)
                     .foregroundStyle(.secondary)
-                    if let cwd = work.cwd {
-                        Text(cwd)
-                            .font(TendType.mono)
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-                    }
                 }
 
                 LazyVGrid(columns: metricColumns, alignment: .leading, spacing: 12) {
@@ -180,6 +165,7 @@ private struct WorkResultSection: View {
             },
             viewChanges: viewChanges,
             model: model,
+            runGroup: work,
             finish: (work.participants.isEmpty || work.participants.contains { $0.host.local }) ? { [model, identity = work.identity] refresh in
                 TaskFinishRow(identity: identity, model: model, refresh: refresh)
             } : nil
@@ -495,11 +481,11 @@ struct FleetAgentDetailView: View {
                             Button {
                                 model.openInLiveWatch(participant)
                             } label: {
-                                Label("Open in Live Watch", systemImage: "rectangle.on.rectangle")
+                                Label("Open in Watch", systemImage: "rectangle.on.rectangle")
                             }
                             .buttonStyle(.tendSecondary)
                             .disabled(participant.pane == nil)
-                            .help("Follow this agent's pane in Live Watch")
+                            .help("Follow this agent's pane in Watch")
                         }
                         // Whatever the enabled modules offer for this agent;
                         // nothing at all when none is switched on.
@@ -1418,7 +1404,7 @@ struct TendEmptyDetail: View {
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
             HStack {
-                Button("Open Live Watch") { model.select(.watch) }
+                Button("Open Watch") { model.select(.watch) }
                     .buttonStyle(.tendSecondary)
                 Button("New Shell") { model.createShell() }
                     .buttonStyle(.tendSecondary)

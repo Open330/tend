@@ -266,7 +266,7 @@ extension Lane {
     /// The state word on a card's meta row (`FleetLane.statusLabel`).
     var statusLabel: String {
         switch self {
-        case .backlog: String(localized: "Planned")
+        case .backlog, .scheduled: title
         case .yourTurn: String(localized: "Your turn")
         case .inProgress: String(localized: "Working")
         case .finished: String(localized: "Finished")
@@ -276,6 +276,7 @@ extension Lane {
     var statusImage: String {
         switch self {
         case .backlog: "tray"
+        case .scheduled: "clock"
         case .yourTurn: "hand.raised.fill"
         case .inProgress: "circle.dotted.circle"
         case .finished: "checkmark.circle.fill"
@@ -522,7 +523,8 @@ struct BacklogCard: View {
                 }
                 .accessibilityIdentifier("openPlannedTask")
             }
-            let meta = [record.workspace, record.pipeline].compactMap { $0?.nonEmpty }
+            let project = record.workspace?.nonEmpty.map { String(localized: "Project · \($0)") }
+            let meta = [project, record.pipeline].compactMap { $0?.nonEmpty }
             if !meta.isEmpty {
                 Text(verbatim: meta.joined(separator: " · ")).font(TendType.meta).foregroundStyle(TendSurface.metaText).lineLimit(1)
             }

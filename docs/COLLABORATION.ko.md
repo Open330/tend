@@ -780,3 +780,14 @@ Codex 폴더 신뢰 확인창은 sandbox 영향 검증 전까지 자동 수락�
 
 확인창을 수동 해결한 후에도 `tend agent prepare`를 다시 실행해 준비 상태를 갱신해야 합니다.
 Codex 자동 준비는 폴더 신뢰 확인이 필요 없는 cwd에서 지원됩니다.
+
+## 에이전트에게 메시지 보내기와 워커에게 위임하기
+
+`tend msg send @alias --preview`로 현재 수신자를 확인하고
+`tend msg send @alias "메시지"`로 해당 에이전트에게 보냅니다.
+
+`tend delegate codex --preview`로 선택된 에이전트나 새로 시작할 워커를 확인하고
+`tend delegate codex "변경 사항을 리뷰하세요"`로 요청을 위임합니다. 기존
+`tend peer` 명령도 사용할 수 있습니다. 고급 대상 지정에는 정확한 페인 ID,
+역할 선택자, 프로젝트/작업/역할 경로를 사용합니다. 전송 시 현재 작업방에서
+대상을 다시 확인합니다.

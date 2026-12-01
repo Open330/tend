@@ -260,7 +260,13 @@ pub(super) async fn turn_handler(
     };
     let board = scoped_board(&state, DEFAULT_LIMIT, &actor, true).await;
     let mut response = super::devices::turn_board(&board);
-    for key in ["hosts", "backlog", "agent_count", "reviewed_marks"] {
+    for key in [
+        "hosts",
+        "backlog",
+        "scheduled",
+        "agent_count",
+        "reviewed_marks",
+    ] {
         response.as_object_mut().expect("board object").remove(key);
     }
     for key in ["running", "finished"] {

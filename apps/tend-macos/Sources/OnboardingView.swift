@@ -1230,7 +1230,7 @@ private struct OnboardingFlowPage: View {
                 }
                 OnboardingFlowArrow()
                 OnboardingFlowNode(systemImage: "eye") {
-                    Text("Live Watch")
+                    Text("Watch")
                 } detail: {
                     Text("Open the pane to see exactly what the agent is doing.")
                 }
@@ -1239,7 +1239,7 @@ private struct OnboardingFlowPage: View {
             VStack(alignment: .leading, spacing: TendSpace.m) {
                 Label("Choose Start task or press ⌥⌘N.", systemImage: "play.square.stack")
                 Label("Press ⇧⌘P for the command palette: every action, one keystroke away.", systemImage: "command")
-                Label("Open Live Watch with ⇧⌘W to see every pane on every host side by side.", systemImage: "rectangle.on.rectangle")
+                Label("Open Watch in Explore with ⌃⌘W to see every pane on every host side by side.", systemImage: "rectangle.on.rectangle")
             }
             .font(TendType.detail)
             .foregroundStyle(.secondary)

@@ -216,7 +216,7 @@ final class ParityShotsUITests: XCTestCase {
                 missing.append("hosts: no host in the sidebar")
             }
         } else {
-            app.tabBars.buttons["Hosts"].tap()
+            app.tabBars.buttons["Explore"].tap()
             pause(3)
             shot(app, "hosts")
             let row = app.buttons["hostRow"].firstMatch.exists ? app.buttons["hostRow"].firstMatch : app.otherElements["hostRow"].firstMatch

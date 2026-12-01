@@ -7,10 +7,17 @@ use tend::{config::Config, ipc::Client};
 #[derive(Debug, Parser)]
 #[allow(clippy::struct_excessive_bools)] // independent CLI switches, not internal state
 pub(crate) struct Args {
-    /// Provider (codex/claude), pane, alias, role, or auto for an opposite-provider review.
+    /// Worker provider (codex/claude), auto for an opposite-provider review, or @alias.
+    ///
+    /// Advanced targeting accepts an exact pane, role:<role>, or
+    /// a project/task/role[@alias] path.
     pub target: String,
     /// Bounded instructions. Review and question requests are read-only.
-    pub body: String,
+    #[arg(required_unless_present = "preview")]
+    pub body: Option<String>,
+    /// Show the current target or proposed worker without sending or starting anything.
+    #[arg(long)]
+    pub preview: bool,
     #[arg(long, default_value = "review", value_parser = ["review", "question", "task"])]
     pub intent: String,
     /// Authorize edits within the user's delegated scope; requires --intent task.
@@ -49,8 +56,19 @@ pub(crate) async fn run(client: &Client, config: &Config, args: Args) -> Result<
     if args.user_authorized {
         request["user_authorized"] = json!(true);
     }
+    if args.preview {
+        return preview(client, config, &request).await;
+    }
     let result = crate::mcp::call_peer(client, &request, config).await;
     print_result(&result)
+}
+
+async fn preview(client: &Client, config: &Config, request: &Value) -> Result<()> {
+    let description = crate::mcp::preview_peer(client, request, config)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    println!("Delegate to worker → {description}");
+    Ok(())
 }
 
 fn print_result(result: &Value) -> Result<()> {
@@ -83,6 +101,13 @@ mod tests {
         assert_eq!(args.intent, "review");
         assert!(!args.execute && !args.context_bound && !args.wait && !args.no_spawn);
         assert!(Args::try_parse_from(["peer", "codex", "review", "--timeout-secs", "0"]).is_err());
+    }
+
+    #[test]
+    fn preview_accepts_a_target_without_instructions() {
+        let args = Args::try_parse_from(["delegate", "codex", "--preview"]).unwrap();
+        assert!(args.preview && args.body.is_none());
+        assert!(Args::try_parse_from(["delegate", "codex"]).is_err());
     }
 
     #[test]

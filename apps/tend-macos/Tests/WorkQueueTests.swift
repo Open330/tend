@@ -110,7 +110,7 @@ private final class QueueDaemon: @unchecked Sendable {
         let newWork = try #require(byID["q-1"])
         #expect(newWork.statusText == "Waiting")
         #expect(newWork.detailText == "Waiting for a free slot: too many agents are busy")
-        #expect(newWork.targetText == "New Work · csv-export · tend · implement-review")
+        #expect(newWork.targetText == "New task · csv-export · tend · implement-review")
 
         let agent = try #require(byID["q-3"])
         #expect(agent.detailText == "Waiting behind an earlier item for the same agent")

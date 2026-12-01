@@ -179,10 +179,10 @@ struct WorkStartView: View {
 
                 Section {
                     DisclosureGroup("More options", isExpanded: $showsMore) {
-                        TextField("Work ID", text: $work, prompt: Text(WorkStartID.make(task: taskBody, at: startedAt, suffix: idSuffix)))
+                        TextField("Task ID", text: $work, prompt: Text(WorkStartID.make(task: taskBody, at: startedAt, suffix: idSuffix)))
                         routeSummary
                         HStack {
-                            TextField("Workspace (optional)", text: $workspace)
+                            TextField("Project (optional)", text: $workspace)
                             if !workspaceSuggestions.isEmpty {
                                 Menu {
                                     ForEach(workspaceSuggestions, id: \.self) { suggestion in
@@ -193,7 +193,7 @@ struct WorkStartView: View {
                                 }
                                 .menuStyle(.borderlessButton)
                                 .fixedSize()
-                                .help("Use the route's workspace or an existing session")
+                                .help("Use the route's project or an existing session")
                             }
                         }
                         TextField("External issue, for example ENG-1234 (optional)", text: $external)
@@ -254,7 +254,7 @@ struct WorkStartView: View {
                 Button("Cancel") { isPresented = false }
                     .disabled(model.isStartingWork || submitter.isBusy)
                 if queueSupported {
-                    Button("Add to Queue") { addToQueue() }
+                    Button("Schedule start") { addToQueue() }
                         .buttonStyle(.tendSecondary)
                         .disabled(!canQueue)
                         .help(queueHelp)
@@ -518,7 +518,7 @@ struct WorkStartView: View {
             guard queued else { return }
             taskBody = FleetStartTask.draftAfterStart(current: taskBody, submitted: submitted)
             isPresented = false
-            model.reportAgentActionDone(String(localized: "Queued: \(typedWork.isEmpty ? line : typedWork)"))
+            model.reportAgentActionDone(String(localized: "Scheduled to start: \(typedWork.isEmpty ? line : typedWork)"))
             NotificationCenter.default.post(name: .tendWorkQueued, object: nil)
         }
     }

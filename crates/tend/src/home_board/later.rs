@@ -170,6 +170,7 @@ fn project_for_scope(mut card: Value, decide_only: bool) -> Value {
     }
     if let Some(fields) = card.as_object_mut() {
         fields.remove("repo");
+        fields.remove("project");
         fields.remove("asker");
     }
     card
@@ -250,7 +251,7 @@ fn active_mark<'a>(
 
 fn lane(items: Vec<Value>, count: usize) -> Value {
     json!({"count": count, "groups": grouped(items.into_iter().map(|item| (
-        str_of(&item, "repo").map(str::to_owned),
+        str_of(&item, "project").or_else(|| str_of(&item, "repo")).map(str::to_owned),
         item["system"].as_bool().unwrap_or(false),
         item,
     )).collect())})

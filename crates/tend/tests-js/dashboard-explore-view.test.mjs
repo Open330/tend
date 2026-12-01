@@ -38,6 +38,7 @@ const deps = {
     {
       stateLabels: {},
       statusGroups: {},
+      exploreIdleSessions: (count) => `${count} idle sessions`,
       exploreSorts: { topology: "Topology", recent: "Latest activity", myPrompt: "My latest prompt", agentActivity: "Agent latest update" },
       exploreMenuHelp: (group, order) => `by ${group}, ordered by ${order}`,
       showAllCount: (n) => `Show all ${n}`,

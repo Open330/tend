@@ -807,10 +807,20 @@ struct TendCollaborationView: View {
                     Text("Execute").tag("execute")
                 }
                 .frame(width: 130)
-                Text("to \(pane.pane.agentAlias.map { "@\($0)" } ?? pane.pane.paneID)")
-                    .font(TendType.mono)
-                    .foregroundStyle(.secondary)
                 Spacer()
+            }
+            let recipient = pane.pane.agentAlias.map { "@\($0)" }
+                ?? pane.agent?.aiTitle
+                ?? pane.agent?.kind
+                ?? pane.pane.title
+            LabeledContent {
+                Text(verbatim: "\(recipient) · \(pane.host.alias)")
+            } label: { Text("To") }
+            .font(TendType.meta)
+            DisclosureGroup("Advanced targeting") {
+                Text(verbatim: "\(pane.pane.endpointSocket)/\(pane.pane.paneID)")
+                    .font(TendType.mono)
+                    .textSelection(.enabled)
             }
             TextEditor(text: $message)
                 .scrollContentBackground(.hidden)
@@ -823,7 +833,7 @@ struct TendCollaborationView: View {
                 }
                 Spacer()
                 if sending { ProgressView().controlSize(.small) }
-                Button("Send Collaboration") { send() }
+                Button("Message agent") { send() }
                     .buttonStyle(.tendPrimary)
                     .disabled(sending || message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }

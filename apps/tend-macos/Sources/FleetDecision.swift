@@ -37,6 +37,7 @@ struct FleetDecision: Identifiable, Hashable, Sendable {
     /// The asking agent as Home sees it, when it is on the board.
     var askerAgentID: String?
     var askerCwd: String?
+    var askerProject: String?
     /// The asking agent's session is not on its host's board as Home last
     /// read it. Not proof that it exited (a new asker can be missing from a
     /// board read before it started), so see `asksUnlisted(at:)`.
@@ -83,9 +84,10 @@ struct FleetDecision: Identifiable, Hashable, Sendable {
         return now.timeIntervalSince(since) >= Self.unlistedGrace
     }
 
-    /// The asking agent's project, for Home's project filter.
-    var repo: String? {
-        askerCwd.map { ($0 as NSString).lastPathComponent }
+    /// A decision on a task follows its Project. For a standalone agent,
+    /// fall back to the folder where its conversation is running.
+    var project: String? {
+        workspaceID?.nilIfEmpty ?? askerProject ?? askerCwd.map { ($0 as NSString).lastPathComponent }
     }
 
     var id: String {

@@ -44,7 +44,7 @@ pub(super) fn render_table(f: &mut Frame, area: Rect, app: &mut App) {
 
     let header_cells = columns.iter().map(|c| {
         let header = if app.watch_cfg.view == WatchView::Window && matches!(c, WatchColumn::Pane) {
-            "WORKSPACE › WORK"
+            "PROJECT › TASK"
         } else if matches!(c, WatchColumn::Prompt) && app.watch_cfg.summary != WatchSummary::Prompt
         {
             // The column still falls back to the last prompt, but its

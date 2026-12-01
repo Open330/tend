@@ -762,6 +762,9 @@ pub(super) enum RequestBody {
 
     CollaborationContext {
         origin: CollaborationOrigin,
+        /// Preview the same mailbox target resolution as a send.
+        #[serde(default)]
+        preview_target: Option<String>,
     },
     CollaborationSetIdentity {
         origin: CollaborationOrigin,
@@ -1571,6 +1574,8 @@ pub struct Response {
     pub submission_confirmed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub room: Option<RoomContext>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_recipient: Option<collaboration::Participant>,
     /// Handle issued by the room's namespace arbiter. Absent when the room
     /// had no free name, or when the pane could not be placed in one.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1788,6 +1793,7 @@ impl Response {
             submitted: None,
             submission_confirmed: None,
             room: None,
+            resolved_recipient: None,
             handle: None,
             collaboration_requests: None,
             turn_boundary_offers: None,

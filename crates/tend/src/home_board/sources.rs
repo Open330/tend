@@ -29,6 +29,7 @@ pub struct HomeSources {
     pub automation: Option<Arc<crate::automation::AutomationStore>>,
     pub swap: Option<Arc<dyn crate::swap_api::SwapJobs>>,
     pub work_store: Option<crate::dashboard::work_store::SharedWorkStore>,
+    schedule: Option<Arc<crate::work_queue::WorkQueueStore>>,
     swap_ready: Cached<Option<bool>>,
     /// The last board built and when.
     pub last_board: Cached<Value>,
@@ -56,6 +57,12 @@ impl HomeSources {
 
 #[cfg(feature = "dashboard")]
 impl HomeSources {
+    #[must_use]
+    pub fn with_schedule(mut self, queue: Arc<crate::work_queue::WorkQueueStore>) -> Self {
+        self.schedule = Some(queue);
+        self
+    }
+
     /// Configure operator triage persistence in the daemon's own data directory.
     pub fn with_later_store(mut self, path: Option<std::path::PathBuf>) -> Result<Self, String> {
         self.later = super::later::Store::open(path)?;
@@ -129,8 +136,36 @@ impl HomeSources {
             swap_ready: self.swap_ready().await,
             reviewed: None,
             backlog,
+            scheduled: self.scheduled().await,
             now: Some(now),
         }
+    }
+
+    async fn scheduled(&self) -> Vec<Value> {
+        use crate::work_queue::{QueueState, QueueTarget};
+        use serde_json::json;
+
+        let Some(queue) = &self.schedule else {
+            return Vec::new();
+        };
+        queue.snapshot(false).await.items.into_iter().map(|view| {
+            let item = view.item;
+            let title = item.title.as_deref().map(str::trim).filter(|title| !title.is_empty())
+                .or_else(|| item.prompt.lines().map(str::trim).find(|line| !line.is_empty()))
+                .unwrap_or(&item.id);
+            let title: String = title.chars().take(160).collect();
+            let (state, project) = match &item.target {
+                QueueTarget::NewWork { request } => ("starting", request.workspace.as_deref()),
+                QueueTarget::Work { identity, .. } => ("sending", Some(identity.workspace_id.as_str())),
+                QueueTarget::Agent { .. } => ("sending", None),
+            };
+            let state = match item.state {
+                QueueState::Waiting => "waiting",
+                QueueState::Uncertain { .. } => "uncertain",
+                _ => state,
+            };
+            json!({"id": item.id, "title": title, "state": state, "wait": view.wait, "project": project})
+        }).collect()
     }
 
     async fn swap_ready(&self) -> Option<bool> {

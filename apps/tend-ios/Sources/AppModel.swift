@@ -1133,9 +1133,12 @@ final class AppModel {
         visibleFleet.map { FleetLanes.earlier($0) } ?? []
     }
 
-    /// Home's lanes: the backlog first when there is planned Work.
+    /// Home's optional launch lanes, followed by the live board.
     var lanes: [Lane] {
-        (visibleBoard?.backlog.isEmpty == false ? [.backlog] : []) + Lane.board
+        var result: [Lane] = []
+        if visibleBoard?.backlog.isEmpty == false { result.append(.backlog) }
+        if visibleBoard?.scheduled.isEmpty == false { result.append(.scheduled) }
+        return result + Lane.board
     }
 
     /// Decisions taken within the Finished window.
@@ -1150,7 +1153,7 @@ final class AppModel {
     func count(_ lane: Lane) -> Int {
         if let board = visibleBoard { return board.count(lane) }
         switch lane {
-        case .backlog: return 0
+        case .backlog, .scheduled: return 0
         case .yourTurn: return pending.count
         case .inProgress: return inProgress.count
         case .finished: return finishedAgents.count

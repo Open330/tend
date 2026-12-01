@@ -542,7 +542,11 @@ pub(super) fn render_header(
 
     let mut spans = vec![
         Span::styled(theme.title, theme.accent_badge()),
-        Span::raw("  "),
+        Span::raw(match app.watch_cfg.screen {
+            WatchScreen::Topology => "  Explore › Watch  ",
+            WatchScreen::Collab => "  Explore › Messages  ",
+            WatchScreen::Board => "  ",
+        }),
     ];
 
     if !app.legacy_flat_table {

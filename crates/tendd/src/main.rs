@@ -601,12 +601,15 @@ async fn run() -> Result<()> {
         tracing::info!("desktop notifier enabled");
     }
 
+    let work_queue =
+        tend::work_queue::WorkQueueStore::load(tend::work_queue::default_work_queue_file());
     let home_sources = tend::home_board::HomeSources::new(
         Some(pipeline_runs.clone()),
         Some(automation.clone()),
         Some(swap_jobs.clone()),
         Some(work_store.clone()),
     )
+    .with_schedule(work_queue.clone())
     .with_later_store(if owns_data_dir {
         paths::data_dir().map(|dir| dir.join("tend").join("later.json"))
     } else {
@@ -736,10 +739,7 @@ async fn run() -> Result<()> {
         .with_pipeline_runs(pipeline_runs.clone())
         .with_reviews(reviews)
         .with_work_store(work_store)
-        .with_work_queue(
-            tend::work_queue::WorkQueueStore::load(tend::work_queue::default_work_queue_file()),
-            cfg.work_queue.max_busy_agents,
-        )
+        .with_work_queue(work_queue, cfg.work_queue.max_busy_agents)
         .with_mux_snapshots(mux_snapshots) // WS-F: snapshot
         .with_swap(Some(swap_jobs))
         .with_restart_controller(Arc::clone(&restart));

@@ -244,8 +244,8 @@ struct FleetWorkCard: View {
             // it shows, and the host keeps its name before the repo does.
             FleetHostBadges(hosts: work.hosts)
                 .layoutPriority(1)
-            if let repo = work.repo, movedFrom == nil {
-                Text(verbatim: "· \(repo)")
+            if let project = work.project, movedFrom == nil {
+                Text(verbatim: "· \(project)")
                     .lineLimit(1)
             }
             if !work.helpers.isEmpty {
@@ -406,7 +406,7 @@ struct FleetDecisionDetail: View {
                           systemImage: decision.isHumanRequest ? "questionmark.bubble" : "checklist")
                         .font(TendType.label.weight(.semibold))
                         .foregroundStyle(.orange)
-                    Text([decision.asker, decision.host.alias, decision.repo].compactMap { $0 }.joined(separator: " · "))
+                    Text([decision.asker, decision.host.alias, decision.project].compactMap { $0 }.joined(separator: " · "))
                         .font(TendType.meta)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)

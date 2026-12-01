@@ -13,11 +13,11 @@ use tend::work_queue::{
 
 #[derive(Debug, Subcommand)]
 pub enum QueueCmd {
-    /// Show the queue in order, with why each waiting item has not gone.
+    /// Show Scheduled to start items in order, with each item's wait reason.
     #[command(alias = "ls")]
     List(ListArgs),
-    /// Queue a prompt for an agent (`--agent`), for one agent of a Work
-    /// (`--work`), or as a new Work (`--new`).
+    /// Schedule a prompt for an agent (`--agent`), an agent on a task
+    /// (`--work`), or the start of a new task (`--new`).
     Add(AddArgs),
     /// Change a waiting item's prompt or title.
     Edit(EditArgs),
@@ -322,7 +322,11 @@ async fn add(args: AddArgs, client: &Client, config: &tend::config::Config) -> R
             }))?
         );
     } else {
-        println!("queued {} ({})", item.id, target_text(&item.target));
+        println!(
+            "Scheduled to start · {} ({})",
+            item.id,
+            target_text(&item.target)
+        );
     }
     Ok(())
 }
@@ -500,7 +504,7 @@ fn render(snapshot: &QueueSnapshot) -> String {
         );
     }
     if snapshot.items.is_empty() {
-        out.push_str("the queue is empty\n");
+        out.push_str("Nothing scheduled.\n");
         return out;
     }
     for view in &snapshot.items {
@@ -509,7 +513,8 @@ fn render(snapshot: &QueueSnapshot) -> String {
             .position
             .map_or_else(|| "  -".to_string(), |p| format!("{p:>3}"));
         let status = match (&item.state, view.wait) {
-            (QueueState::Waiting, Some(reason)) => format!("waiting: {}", wait_text(reason)),
+            (QueueState::Waiting, Some(reason)) => wait_text(reason).into(),
+            (QueueState::Waiting, None) => "Waiting for the scheduler".into(),
             (state, _) => state_text(state),
         };
         let title = item
@@ -656,6 +661,6 @@ mod tests {
             unsaved: false,
             fences: Vec::new(),
         };
-        assert_eq!(render(&snapshot), "the queue is empty\n");
+        assert_eq!(render(&snapshot), "Nothing scheduled.\n");
     }
 }

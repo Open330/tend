@@ -57,7 +57,7 @@ extension HostRow {
     }
 }
 
-/// Every host (iPhone's Hosts tab).
+/// The live hosts and agents in Explore’s Watch layout.
 struct HostsView: View {
     @Environment(AppModel.self) private var model
 
@@ -88,6 +88,7 @@ struct HostsView: View {
                         }
                     }
                 } else if let fleet = model.visibleFleet {
+                    SectionTitle(text: String(localized: "Watch"), count: fleet.ordered.count)
                     ForEach(fleet.ordered) { host in
                         NavigationLink(value: host) {
                             HostRow(host: host).tendCard()
@@ -106,7 +107,7 @@ struct HostsView: View {
         }
         .background(TendSurface.panel)
         .refreshable { await model.refresh() }
-        .navigationTitle(String(localized: "Hosts"))
+        .navigationTitle(String(localized: "Explore"))
         .navigationDestination(for: FleetHost.self) { HostDetailView(alias: $0.alias) }
     }
 }

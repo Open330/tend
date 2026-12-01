@@ -141,7 +141,7 @@ struct LaneStrip: View {
     @Environment(\.dynamicTypeSize) private var typeSize
 
     private var twoRows: Bool {
-        typeSize >= (model.lanes.count > 3 ? .xxLarge : .accessibility1)
+        model.lanes.contains(.scheduled) || typeSize >= (model.lanes.count > 3 ? .xxLarge : .accessibility1)
     }
 
     var body: some View {
@@ -329,6 +329,16 @@ struct LaneContent: View {
         if let board = model.visibleBoard, model.readsBoard || lane == .yourTurn {
             switch lane {
             case .backlog: backlog(board)
+            case .scheduled:
+                if board.scheduled.isEmpty { Empty(text: lane.empty) }
+                ForEach(board.scheduled) { item in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(verbatim: item.title).font(TendType.body.weight(.semibold))
+                        Text(item.detail).font(TendType.meta).foregroundStyle(TendInk.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .tendCard()
+                }
             case .yourTurn: BoardYourTurn(board: board, filter: turnFilter, revealDecision: revealDecision)
             case .inProgress: BoardLaneItems(board: board, lane: .inProgress)
             case .finished:
@@ -337,7 +347,7 @@ struct LaneContent: View {
             }
         } else {
             switch lane {
-            case .backlog: EmptyView()
+            case .backlog, .scheduled: EmptyView()
             case .yourTurn: yourTurn
             case .inProgress: inProgress
             case .finished: finished
@@ -614,7 +624,7 @@ extension DeviceHome {
         !hosts.isEmpty && hosts.allSatisfy { $0.state == "online" }
             && allClear && coverageKnown && !serverPartial
             && undecoded.values.allSatisfy { $0 == 0 }
-            && backlog.isEmpty && cantAnswerCount == 0
+            && backlog.isEmpty && scheduled.isEmpty && cantAnswerCount == 0
             && lanes.values.allSatisfy { groups in groups.allSatisfy(\.items.isEmpty) }
     }
 }
