@@ -2,6 +2,7 @@
 // decisions in its order and project groups, the Mac's folds, and a unit's
 // detail with its stages, agents and helpers.
 import SwiftUI
+import UIKit
 
 /// A lane's project heading: a project, "No project", or tend's own asks.
 struct BoardGroupHeader: View {
@@ -153,11 +154,72 @@ struct UnitLink: View {
                 }
             }
             .buttonStyle(.plain)
+            if unit.lane == .yourTurn, !unit.handledLimit {
+                BoardBlockerHandoff(unit: unit, agent: unit.focus)
+            }
             ForEach(unit.providerApprovals) { approval in
                 ProviderApprovalCard(approval: approval)
             }
             MarkReviewedButton(unit: unit)
         }
+    }
+}
+
+private struct BoardBlockerHandoff: View {
+    let unit: BoardUnit
+    let agent: BoardAgent?
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        if let agent {
+            let isFocus = agent.id == unit.focus?.id
+            let approvals = isFocus ? unit.providerApprovals : []
+            let needsHandoff = !agent.local || !model.operates || approvals.isEmpty
+                || approvals.contains { model.failures[$0.id] != nil }
+            if needsHandoff {
+                let note = isFocus ? unit.headlineText ?? "" : ""
+                let live = model.laneAgent(agent)?.agent
+                BlockerHandoffView(
+                    handoff: BlockerHandoff(state: agent.state, status: agent.status?.statusName,
+                                            note: note, permission: !approvals.isEmpty),
+                    address: BlockerHandoff.target(agent.host, agent.sessionID, live?.tmuxSocket, live?.pane)
+                )
+                .tendCard()
+            }
+        } else {
+            BlockerHandoffView(
+                handoff: .inspectRun,
+                address: BlockerHandoff.target(unit.hosts.first, unit.source?.workspace, unit.source?.work)
+            )
+            .tendCard()
+        }
+    }
+}
+
+struct BlockerHandoffView: View {
+    let handoff: BlockerHandoff
+    let address: String?
+    @State private var copiedTarget: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(handoff.instruction).font(TendType.meta.weight(.medium))
+            if let address {
+                Text("Use Tend for Mac or a terminal on the target host.")
+                    .font(TendType.meta)
+                    .foregroundStyle(TendInk.secondary)
+                Text(verbatim: address)
+                    .font(TendType.meta.monospaced())
+                    .textSelection(.enabled)
+                Button(copiedTarget == address ? "Target Copied" : "Copy Target") {
+                    UIPasteboard.general.string = address
+                    copiedTarget = address
+                }
+                .font(TendType.meta)
+                .buttonStyle(.bordered)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -476,6 +538,15 @@ struct WorkDetailView: View {
                             .font(TendType.body)
                             .textSelection(.enabled)
                             .accessibilityIdentifier("workHeadline")
+                    }
+                }
+                if let live, live.lane == .yourTurn, !live.handledLimit {
+                    BoardBlockerHandoff(unit: live, agent: live.focus)
+                    ForEach(live.providerApprovals) { approval in
+                        ProviderApprovalCard(approval: approval)
+                    }
+                    ForEach((live.agents + live.helpers).filter { $0.needsAttention && $0.id != live.focus?.id }) {
+                        BoardBlockerHandoff(unit: live, agent: $0)
                     }
                 }
                 // The unit's own questions and reported results, each

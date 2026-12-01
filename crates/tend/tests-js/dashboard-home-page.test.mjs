@@ -645,6 +645,59 @@ test("the workbench's old links open Explore; Home's own stay (legacy-link.mjs h
   assert.equal(home.paneLink({ pane: "%1", socket: "s" }), "/explore#pane=%251&socket=s");
 });
 
+test("pane blockers hand off the exact target and keep usable local pane links", async () => {
+  const focus = (host, local, state) => ({
+    host, local, state, pane: "%4", socket: local ? "local-socket" : "remote-socket",
+    session_id: `${host}-session`, kind: "codex",
+  });
+  const unit = (id, ref) => ({
+    type: "unit", id, lane: "needs_you", title: id, headline: "Agent is blocked", shown_time: recent,
+    stages: [{ name: "Implement", state: "needs_you" }], focus: ref, agents: [ref],
+  });
+  const clipboard = [];
+  navigator.clipboard = { writeText: async (text) => clipboard.push(text) };
+  status.home = 200;
+  serverBoard = {
+    hosts: [{ alias: "mba", local: true }, { alias: "mini", local: false }],
+    lanes: {
+      needs_you: { groups: [{ items: [
+        unit("remote-choice", focus("mini", false, "waiting_choice")),
+        unit("local-choice", focus("mba", true, "waiting_choice")),
+        unit("local-error", focus("mba", true, "error")),
+        unit("local-question", focus("mba", true, "waiting_input")),
+      ] }] },
+    },
+  };
+  try {
+    await home.refresh();
+    const select = (id) => find(lanes(), (node) => node.dataset?.id === id).click();
+    const inspector = document.getElementById("inspector");
+    const action = () => find(inspector, (node) => node.className === "blocker-handoff");
+    select("remote-choice");
+    assert.match(action().text, /Choose an option in the agent/);
+    assert.equal(find(action(), (node) => node.tag === "input").value, "mini · mini-session · remote-socket · %4");
+    assert.equal(find(action(), (node) => node.tag === "a"), null);
+    find(action(), (node) => node.tag === "button" && node.text.includes("Copy Target")).click();
+    await settle();
+    assert.deepEqual(clipboard, ["mini · mini-session · remote-socket · %4"]);
+    select("local-choice");
+    assert.match(action().text, /Choose an option in the agent/);
+    assert.equal(find(action(), (node) => node.tag === "a").href, "/explore#pane=%254&socket=local-socket");
+    assert.ok(find(action(), (node) => node.tag === "button"), "the live preview still needs the terminal-choice handoff");
+    select("local-error");
+    assert.match(action().text, /Inspect the agent/);
+    assert.equal(find(action(), (node) => node.tag === "a").href, "/explore#pane=%254&socket=local-socket");
+    select("local-question");
+    assert.equal(action(), null);
+    assert.ok(find(inspector, (node) => node.tag === "textarea" && node.dataset?.key === "reply:local-question"));
+  } finally {
+    delete navigator.clipboard;
+    status.home = 404;
+    serverBoard = null;
+    await home.refresh();
+  }
+});
+
 test("Steer this Work sends the next instruction to every agent of the Work, operator-only", async () => {
   const agent = (host, local, pane) => ({ host, local, kind: "codex", pane, socket: "s", state: "working", session_id: `${host}${pane}`, owner: `codex · ${host}` });
   const work = (agents) => ({

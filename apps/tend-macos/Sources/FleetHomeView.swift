@@ -1246,6 +1246,8 @@ private struct FleetWorkInspector: View {
                     .foregroundStyle(.secondary)
             }
             if work.lane == .needsYou, let focus = work.focus,
+               FleetBlockerAction.canControl(focus, model: model)
+                   || (model.isConnected && focus.host.local && FleetChoicePanel<EmptyView>.providerWait(focus)),
                focus.pane != nil || FleetChoicePanel<EmptyView>.providerWait(focus),
                ["waiting_input", "waiting_choice"].contains(focus.agent.state) {
                 // The screen decides: option buttons for a choice, the answer
@@ -1256,8 +1258,17 @@ private struct FleetWorkInspector: View {
                     }
                 }
                 .id(focus.id)
-            } else if FleetBoard.replyTarget(for: work) != nil || !draft.isIdle {
+            } else if work.focus.map({ FleetBlockerAction.canControl($0, model: model) }) == true,
+                      FleetBoard.replyTarget(for: work) != nil || !draft.isIdle {
                 FleetReplyField(work: work, draft: $draft, submit: submit)
+            }
+            if work.lane == .needsYou {
+                if let focus = work.focus {
+                    FleetBlockerAction(model: model, hosted: focus, open: open)
+                } else {
+                    Text(BlockerHandoff.inspectRun.instruction)
+                        .font(TendType.meta)
+                }
             }
             let others = FleetBoard.waiting(work).filter { $0.id != work.focus?.id }
             if work.lane == .needsYou, !others.isEmpty {
@@ -1280,8 +1291,8 @@ private struct FleetWorkInspector: View {
                 .padding(.top, 4)
             }
             HStack(spacing: 8) {
-                if let focus = work.focus {
-                    Button(paneButtonTitle) { open(focus) }
+                if work.lane != .needsYou, let focus = work.focus {
+                    Button(focus.pane == nil ? "Open Agent" : "Open Pane") { open(focus) }
                         .buttonStyle(FleetBoard.reply(for: work) == nil ? .tendPrimary : .tendSecondary)
                 }
                 if case .work(let identity) = work.source {
@@ -1289,7 +1300,8 @@ private struct FleetWorkInspector: View {
                         .buttonStyle(.tendSecondary)
                 }
                 if FleetBoard.choosesInPane(work), work.focus.map({
-                    FleetApprovalRules.supportedKinds.contains($0.agent.kind)
+                    FleetBlockerAction.canControl($0, model: model)
+                        && FleetApprovalRules.supportedKinds.contains($0.agent.kind)
                         && !FleetChoicePanel<EmptyView>.providerWait($0)
                 }) == true {
                     Button("Always Approve This Command…", action: approveLikeThis)
@@ -1329,13 +1341,6 @@ private struct FleetWorkInspector: View {
                 .controlSize(.small)
         }
     }
-
-    private var paneButtonTitle: String {
-        if FleetBoard.choosesInPane(work) { return String(localized: "Choose in Pane") }
-        if work.lane == .needsYou && FleetBoard.reply(for: work) == nil { return String(localized: "Answer in Pane") }
-        return String(localized: "Open Pane")
-    }
-
 
     private var laneTitle: String {
         switch work.lane {

@@ -6556,6 +6556,16 @@
         }
       }
     },
+    "Choose an option in the agent." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "에이전트에서 옵션을 선택하세요."
+          }
+        }
+      }
+    },
     "Choose in Pane" : {
       "localizations" : {
         "ko" : {
@@ -7761,6 +7771,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "이 대화를 복사하거나 저장합니다"
+          }
+        }
+      }
+    },
+    "Copy Target" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "대상 복사"
           }
         }
       }
@@ -10133,6 +10153,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "프로바이더 기본값 상속"
+          }
+        }
+      }
+    },
+    "Inspect the agent to see what blocked it." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "에이전트에서 무엇이 진행을 막고 있는지 확인하세요."
+          }
+        }
+      }
+    },
+    "Inspect the blocked run." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "진행이 막힌 실행을 확인하세요."
           }
         }
       }
@@ -15821,6 +15861,16 @@
         }
       }
     },
+    "Review the permission request in the agent." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "에이전트에서 권한 요청을 검토하세요."
+          }
+        }
+      }
+    },
     "Review the results of work you asked for (⇧⌘R)" : {
       "localizations" : {
         "ko" : {
@@ -18024,6 +18074,16 @@
         }
       }
     },
+    "Switch accounts or wait for the limit to reset." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "계정을 바꾸거나 사용 한도가 초기화될 때까지 기다리세요."
+          }
+        }
+      }
+    },
     "Switch Account…" : {
       "localizations" : {
         "ko" : {
@@ -18236,6 +18296,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "제목 행의 탭, ⌘B로 여닫는 사이드 바와 액티비티 바, 그리고 상태 바. ⌘/로 모든 단축키를 볼 수 있습니다."
+          }
+        }
+      }
+    },
+    "Target Copied" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "대상을 복사했습니다"
           }
         }
       }
@@ -23115,6 +23185,16 @@
         }
       }
     },
+    "Use a terminal on the target host." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "대상 호스트의 터미널을 사용하세요."
+          }
+        }
+      }
+    },
     "Use Active Work Folder" : {
       "localizations" : {
         "ko" : {
@@ -23376,6 +23456,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "나에게 온 요청"
+          }
+        }
+      }
+    },
+    "Respond to the prompt in the agent." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "에이전트에 표시된 요청에 응답하세요."
           }
         }
       }
@@ -25087,6 +25177,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "요청자가 권하는 선택"
+          }
+        }
+      }
+    },
+    "Answer the agent’s question." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "에이전트의 질문에 답하세요."
           }
         }
       }

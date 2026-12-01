@@ -306,6 +306,10 @@ a.chip-e { color: var(--accent); background: color-mix(in srgb, var(--accent) 12
 .nowbox .label { font-size: var(--size-meta); font-weight: 700; color: var(--tint); }
 .nowbox .text { font-size: var(--size-now); white-space: pre-wrap; overflow-wrap: anywhere; }
 .nowbox.needsYou .text { font-weight: 600; }
+.blocker-handoff { display: grid; justify-items: start; gap: 6px; min-width: 0; }
+.blocker-handoff p { margin: 0; font-size: var(--size-meta); color: var(--text-secondary); }
+.blocker-handoff .row { width: 100%; }
+.blocker-target { min-width: 0; flex: 1 0 12ch; font-family: var(--font-mono); }
 .section-label { font-size: var(--size-meta); font-weight: 700; text-transform: uppercase; color: var(--text-secondary); margin-bottom: 8px; }
 .timeline { display: grid; gap: 0; }
 .tl-row { display: grid; grid-template-columns: 12px 1fr auto; gap: 10px; align-items: start; position: relative; padding-bottom: 12px; }

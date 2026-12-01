@@ -5,7 +5,7 @@
 // Windows app, in which case the page never sees it) or the OIDC operator
 // session cookie. Everything an agent wrote is set with textContent only.
 
-import { boardAttention, buildBoard, byProject, digest, fromServerBoard, historyComplete, hostHue, keepPayload, LANES, productOf, replyTarget, reviewQueue, sameTarget, seenPayload, TEND_PROJECT, withLater } from "./home-board.mjs";
+import { blockerHandoff, blockerTarget, boardAttention, buildBoard, byProject, digest, fromServerBoard, historyComplete, hostHue, keepPayload, LANES, productOf, replyTarget, reviewQueue, sameTarget, seenPayload, TEND_PROJECT, withLater } from "./home-board.mjs";
 import { languageOf, relativeTime, stringsFor, textOf } from "./home-strings.mjs";
 import { itemHash, linkedHostOf, linkedItemOf, safeHref } from "./needs-model.mjs";
 import { mountExplore } from "./explore.mjs";
@@ -1093,6 +1093,10 @@ function decidedCard(unit) {
   return card;
 }
 
+function canAllowProviderPermission() {
+  return canDecide() && (canWrite() || state.data.decisions?.can_allow_provider_permissions === true);
+}
+
 function permissionCards(unit) {
   return (unit.providerApprovals || []).map((permission) => {
     const key = `provider-permission:${permission.id}`;
@@ -1120,7 +1124,7 @@ function permissionCards(unit) {
       }
     };
     if (!state.results.get(key)?.ok && canDecide()) {
-      if (canWrite() || state.data.decisions?.can_allow_provider_permissions === true) {
+      if (canAllowProviderPermission()) {
         actions.append(button(S.allowOnce, () => submit("allow_once"), "btn primary"));
       }
       actions.append(button(S.denyPermission, () => submit("deny"), "btn"));
@@ -2432,6 +2436,49 @@ function fillChanges(box, unit, autoLoad) {
   box.replaceChildren(...nodes);
 }
 
+function blockerAction(unit, agent, { note, permission } = {}) {
+  const action = blockerHandoff(agent, { note, permission });
+  const box = el("div", "blocker-handoff");
+  box.append(el("p", "sub", S[action]));
+  const canOpenPane = agent?.pane && !agent.remote && canWrite();
+  if (canOpenPane) {
+    const open = el("a", "btn primary", S.openPane);
+    open.href = paneLink(agent);
+    box.append(open);
+  }
+  // Explore can show local output and send text. Terminal menus and
+  // provider-owned prompts still need a client that can operate them.
+  if (!canOpenPane || (action !== "answerAgentQuestion" && action !== "inspectBlockedAgent")) {
+    const address = agent
+      ? blockerTarget(agent.host, agent.session, agent.targetSocket, agent.targetPane)
+      : blockerTarget(unit.host, unit.source?.workspace, unit.source?.work);
+    if (address) {
+      box.append(el("p", "sub", S.useTargetHost));
+      const input = el("input", "blocker-target");
+      input.value = address;
+      input.readOnly = true;
+      input.spellcheck = false;
+      input.setAttribute("aria-label", S.copyTarget);
+      const status = el("span", "sub");
+      status.setAttribute("role", "status");
+      const copy = button(S.copyTarget, async () => {
+        try {
+          await navigator.clipboard.writeText(address);
+          status.textContent = S.targetCopied;
+        } catch {
+          input.focus();
+          input.select();
+          status.textContent = S.selectAndCopyTarget;
+        }
+      }, "btn small");
+      const row = el("div", "row");
+      row.append(input, copy, status);
+      box.append(row);
+    }
+  }
+  return box;
+}
+
 function renderInspector() {
   evidenceBoxes.clear();
   const box = $("inspector");
@@ -2461,21 +2508,24 @@ function renderInspector() {
   const text = headlineText(unit);
   if (text) now.append(el("div", "text", text));
   const key = `reply:${unit.id}`;
-  const providerWait = unit.providerApprovals?.length || [
-    "Open the agent to answer", "Claude approval required:", "codex permission:",
-  ].some((prefix) => text?.startsWith(prefix));
+  const focus = "focus" in unit ? unit.focus : unit.agents?.[0];
+  const permission = Boolean(unit.providerApprovals?.length);
+  const action = blockerHandoff(focus, { note: text || "", permission });
+  const providerWait = action === "reviewAgentPermission" || action === "respondInAgent";
   const target = canWrite() && !providerWait ? replyTarget(unit) : null;
   now.append(...permissionCards(unit));
-  const replyable = Boolean(target);
   const paneLinks = Boolean(state.data.access);
   const reply = replyComposer(unit, key, target);
   if (reply) now.append(reply);
   const result = resultLine(key);
   if (result) now.append(result);
-  if (unit.pane && !unit.remote && paneLinks) {
+  const inlinePermission = permission && canAllowProviderPermission()
+    && unit.providerApprovals.every((item) => state.results.get(`provider-permission:${item.id}`)?.ok !== false);
+  if (unit.lane === "needsYou" && !target && !inlinePermission) {
+    now.append(blockerAction(unit, focus, { note: text || "", permission }));
+  } else if (unit.pane && !unit.remote && paneLinks) {
     const row = el("div", "row");
-    const label = providerWait ? S.openAgentToAnswer : unit.lane === "needsYou" && !replyable ? S.answerInPane : S.openPane;
-    const open = el("a", replyable ? "btn" : "btn primary", label);
+    const open = el("a", target ? "btn" : "btn primary", S.openPane);
     open.href = paneLink(unit);
     row.append(open);
     now.append(row);
@@ -2537,7 +2587,11 @@ function renderInspector() {
       const mark = logo(agent.product);
       if (mark) row.append(mark);
       row.append(el("span", "owner", agent.owner || agent.name || agent.kind || "agent"), el("span", "st", agent.status ? tx(agent.status) : S.stateLabels[agent.state] || agent.state || ""));
-      if (agent.pane && !agent.remote && paneLinks) {
+      if (unit.lane === "needsYou" && agent.needsAttention
+          && (agent.host !== focus?.host || agent.session !== focus?.session)) {
+        agents.append(row, blockerAction(unit, agent));
+        continue;
+      } else if (agent.pane && !agent.remote && paneLinks) {
         const open = el("a", "btn small", S.open);
         open.href = paneLink(agent);
         row.append(open);
