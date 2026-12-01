@@ -610,11 +610,11 @@ fn a_task_agent_sees_its_work_at_once_and_its_instant_result_closes_the_task() {
     let marks = scratch.root.path().join("claude/marks");
     let until = Instant::now() + Duration::from_secs(8);
     let (seen, filed) = loop {
-        let files: Vec<_> = std::fs::read_dir(&marks)
+        let entries: Vec<_> = std::fs::read_dir(&marks)
             .map(|dir| dir.filter_map(Result::ok).map(|e| e.path()).collect())
             .unwrap_or_default();
-        let seen = files.iter().find(|p| p.extension().is_none());
-        let filed = files
+        let seen = entries.iter().find(|p| p.extension().is_none());
+        let filed = entries
             .iter()
             .find(|p| p.extension().is_some_and(|e| e == "result"));
         if let (Some(seen), Some(filed)) = (seen, filed) {
