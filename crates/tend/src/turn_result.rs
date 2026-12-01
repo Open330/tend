@@ -141,32 +141,64 @@ pub async fn file(
 pub const STALE: &str =
     "this result is out of date: the agent started another turn; accept its next result";
 
-/// Whether accepting `item` would accept a turn its agent has moved past: a
-/// turn result whose session has a prompt newer than the turn's end, or is
-/// working again. Every Accept path checks it before the store records the
-/// acceptance, so a stale card never closes a task that is running, however
-/// late the withdrawal runs.
+/// Record a person's Accept of `item` with `record`, unless `item` is a
+/// turn result its agent has moved past (a prompt newer than the turn's
+/// end, or working again). The check and the recording run under the agent
+/// registry's read lock, so a new prompt is applied either before the check
+/// (the Accept is refused) or after the acceptance is recorded (the card was
+/// the agent's current turn when it was accepted), never in between. Every
+/// Accept path (IPC, keyed or not; dashboard) records through this.
+///
+/// # Errors
+/// [`STALE`] when the turn result is out of date.
+pub async fn accept_fenced<T, F>(
+    store: &SharedStore,
+    item: &ReviewItem,
+    record: F,
+) -> Result<T, &'static str>
+where
+    F: std::future::Future<Output = T>,
+{
+    let Some((session, ended)) = turn_of(item) else {
+        return Ok(record.await);
+    };
+    store
+        .while_reading(&session, |row| async move {
+            if row.is_some_and(|row| moved_past(&row, ended)) {
+                Err(STALE)
+            } else {
+                Ok(record.await)
+            }
+        })
+        .await
+}
+
+/// Whether accepting `item` now would accept a turn its agent has moved past.
 pub async fn stale(store: &SharedStore, item: &ReviewItem) -> bool {
-    let Some((session, ended)) = item
-        .idempotency_key
-        .as_deref()
-        .and_then(|key| key.strip_prefix(KEY_PREFIX))
-        .and_then(|rest| rest.rsplit_once(':'))
-        .and_then(|(session, ended)| Some((session.to_owned(), ended.parse::<i128>().ok()?)))
-    else {
+    let Some((session, ended)) = turn_of(item) else {
         return false;
     };
     store
-        .snapshot()
-        .await
-        .into_iter()
-        .find(|row| row.session_id == session)
-        .is_some_and(|row| {
-            row.state == AgentState::Working
-                || row
-                    .last_prompt_at
-                    .is_some_and(|prompt| prompt.unix_timestamp_nanos() > ended)
+        .while_reading(&session, |row| async move {
+            row.is_some_and(|row| moved_past(&row, ended))
         })
+        .await
+}
+
+fn turn_of(item: &ReviewItem) -> Option<(String, i128)> {
+    let (session, ended) = item
+        .idempotency_key
+        .as_deref()?
+        .strip_prefix(KEY_PREFIX)?
+        .rsplit_once(':')?;
+    Some((session.to_owned(), ended.parse().ok()?))
+}
+
+fn moved_past(row: &Agent, ended: i128) -> bool {
+    row.state == AgentState::Working
+        || row
+            .last_prompt_at
+            .is_some_and(|prompt| prompt.unix_timestamp_nanos() > ended)
 }
 
 /// The agent is still on the turn `agent` ended: no newer prompt since.
@@ -579,6 +611,98 @@ mod tests {
             .await
             .unwrap();
         assert!(!stale(&store, &own).await);
+    }
+
+    #[tokio::test]
+    async fn a_prompt_cannot_land_between_the_check_and_the_recorded_accept() {
+        let store = Store::shared();
+        let mut transitions = store.subscribe();
+        turn(&store, Some("I created greeting.txt.")).await;
+        let agent = ended(&mut transitions).expect("the turn ended");
+        let reviews = ReviewStore::in_memory();
+        let item = reviews
+            .create(result_on_work(
+                Some(key(&agent.session_id, agent.state_entered_at)),
+                ActorKind::Agent,
+            ))
+            .await
+            .unwrap();
+        let person = ReviewActor {
+            kind: ActorKind::User,
+            label: None,
+        };
+        // Paused after the check: a newer prompt is sent meanwhile. It
+        // waits until the acceptance is recorded, so the card accepted is
+        // the turn that was current.
+        let prompt = {
+            let store = store.clone();
+            async move {
+                store
+                    .apply(&AgentEvent::PromptSubmitted {
+                        id: id(),
+                        prompt: "now commit it".into(),
+                        at: OffsetDateTime::now_utc(),
+                    })
+                    .await;
+            }
+        };
+        let accepted = accept_fenced(&store, &item, async {
+            let pending = tokio::spawn(prompt);
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            assert!(!pending.is_finished(), "the prompt waits for the Accept");
+            let recorded = reviews
+                .dispose_closing(
+                    item.id.clone(),
+                    DispositionKind::Accepted,
+                    person.clone(),
+                    None,
+                    false,
+                    true,
+                )
+                .await
+                .unwrap();
+            (recorded, pending)
+        })
+        .await
+        .expect("current when checked");
+        let (recorded, pending) = accepted;
+        pending.await.unwrap();
+        assert_eq!(
+            recorded.0.disposition.map(|d| d.kind),
+            Some(DispositionKind::Accepted)
+        );
+        // The other order: the prompt first, and the Accept is refused.
+        turn(&store, Some("Committed.")).await;
+        let agent = ended(&mut transitions).expect("the next turn ended");
+        let next = reviews
+            .create(result_on_work(
+                Some(key(&agent.session_id, agent.state_entered_at)),
+                ActorKind::Agent,
+            ))
+            .await
+            .unwrap();
+        store
+            .apply(&AgentEvent::PromptSubmitted {
+                id: id(),
+                prompt: "and push it".into(),
+                at: OffsetDateTime::now_utc(),
+            })
+            .await;
+        let refused = accept_fenced(&store, &next, async {
+            reviews
+                .dispose_closing(
+                    next.id.clone(),
+                    DispositionKind::Accepted,
+                    person,
+                    None,
+                    false,
+                    true,
+                )
+                .await
+        })
+        .await;
+        assert_eq!(refused.err(), Some(STALE));
+        assert!(reviews.get(next.id).await.unwrap().is_open());
     }
 
     #[test]

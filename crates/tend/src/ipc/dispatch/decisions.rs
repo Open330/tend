@@ -323,25 +323,38 @@ async fn review_dispose(
     }
     let may_close = disposition == crate::review::DispositionKind::Accepted
         && by.kind == crate::review::ActorKind::User;
-    if may_close {
-        if let Ok(item) = ctx.reviews.get(id.clone()).await {
-            if item.is_open() && crate::turn_result::stale(&ctx.store, &item).await {
-                return Response::err(crate::turn_result::STALE);
+    // A person's Accept of a turn result its agent moved past is refused, in
+    // step with the agent's prompts (`turn_result::accept_fenced`).
+    let open_item = if may_close {
+        ctx.reviews
+            .get(id.clone())
+            .await
+            .ok()
+            .filter(crate::review::ReviewItem::is_open)
+    } else {
+        None
+    };
+    let record = async {
+        match submitted {
+            // The keyed path (`decision_submission_v1`), under the same rules.
+            Some((generation, submission)) => {
+                ctx.reviews
+                    .dispose_submitted(id, disposition, by, note, generation, submission, may_close)
+                    .await
+            }
+            None => {
+                ctx.reviews
+                    .dispose_closing(id, disposition, by, note, false, may_close)
+                    .await
             }
         }
-    }
-    let decided = match submitted {
-        // The keyed path (`decision_submission_v1`), under the same rules.
-        Some((generation, submission)) => {
-            ctx.reviews
-                .dispose_submitted(id, disposition, by, note, generation, submission, may_close)
-                .await
-        }
-        None => {
-            ctx.reviews
-                .dispose_closing(id, disposition, by, note, false, may_close)
-                .await
-        }
+    };
+    let decided = match open_item {
+        Some(item) => match crate::turn_result::accept_fenced(&ctx.store, &item, record).await {
+            Ok(decided) => decided,
+            Err(stale) => return Response::err(stale),
+        },
+        None => record.await,
     };
     match decided {
         Ok((item, _)) => Response::with_review_item(
