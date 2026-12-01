@@ -19,13 +19,11 @@ use crate::onboarding::{tr, Language, UiLanguage};
 pub(crate) const GROUPS: &[(&str, &[&str])] = &[
     (
         "Everyday",
-        &[
-            "new", "status", "your-turn", "watch", "attend", "review", "start",
-        ],
+        &["new", "status", "your-turn", "watch", "attend", "start"],
     ),
     (
         "Other views",
-        &["agents", "dashboard", "peek", "sidebar", "recap"],
+        &["agents", "dashboard", "peek", "sidebar", "recap", "review"],
     ),
     (
         "Collaborate",
@@ -276,7 +274,15 @@ mod tests {
         assert!(
             listed.contains("Labs:") && listed.contains("  stats") && listed.contains("  timeline")
         );
-        for entry in ["doctor", "peek", "sidebar", "daemon", "registry"] {
+        for entry in [
+            "doctor",
+            "peek",
+            "sidebar",
+            "daemon",
+            "registry",
+            "your-turn",
+            "review",
+        ] {
             assert!(listed.contains(&format!("  {entry}")), "{listed}");
         }
         assert!(!all.find_subcommand("stats").expect("stats").is_hide_set());
