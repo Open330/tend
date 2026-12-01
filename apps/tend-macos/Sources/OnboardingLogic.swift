@@ -4,8 +4,8 @@ import Foundation
 // MARK: - Preferences and the launch decision
 
 /// What opens by itself on launch: a short What's New after an upgrade
-/// that has highlights. A first run opens nothing: Home's Start a task box
-/// is the first screen, and the Welcome guide waits in Help and on Home
+/// that has highlights. A first run opens Home, and the Welcome guide waits
+/// in Help and on Home
 /// (docs/proposals/APPROACHABLE.md, P1).
 enum OnboardingLaunchPresentation: Equatable, Sendable {
     case whatsNew(version: String)

@@ -194,9 +194,7 @@ extension AppModel {
 
     /// A no-sheet launch request: the remembered provider options, the
     /// configured split direction, and a native PTY's environment. Shared by
-    /// ⌥⌘T, the Welcome guide's first agent and Home's Start a task box
-    /// (which passes the task as `prompt`); each resolves the placement
-    /// itself.
+    /// ⌥⌘T and the Welcome guide's first agent.
     func defaultAgentStartRequest(
         program: TendAgentProgram,
         placement: TendAgentPlacementKind,

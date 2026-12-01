@@ -1,10 +1,9 @@
 import AppKit
 import SwiftUI
 
-// MARK: - Home's first-run box: start a task
+// MARK: - Task composer
 
-/// The pure pieces of Home's empty state (docs/proposals/APPROACHABLE.md,
-/// P1): one "Start a task" box and the sessions Tend already sees.
+/// Logic shared by Start task and Home's existing-session list.
 enum FleetStartTask {
     /// A task needs a prompt and an available launcher.
     static func canStart(

@@ -275,3 +275,22 @@ fn print_preview(preview: &task_start::TaskPreview) {
         None => println!("Agent: choose one with --agent"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interactive_start_uses_the_selected_agent_and_checkout_with_permission_prompts() {
+        let project = PathBuf::from("project");
+        let args = Args::first_task(
+            "Check the build".into(),
+            project.clone(),
+            AgentProgram::Codex,
+        );
+        assert_eq!(args.prompt, "Check the build");
+        assert_eq!(args.cwd, Some(project));
+        assert_eq!(args.agent, Some(AgentProgram::Codex));
+        assert!(!args.worktree && !args.shared_checkout && !args.yes);
+    }
+}

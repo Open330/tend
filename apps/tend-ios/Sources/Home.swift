@@ -619,17 +619,21 @@ extension AppModel {
 
 /// Your turn on a fleet with no tasks yet.
 struct FirstRunEmpty: View {
+    @Environment(AppModel.self) private var model
+
     var body: some View {
         VStack(spacing: 12) {
             TendMark(waiting: false, error: false, working: true, done: true)
                 .frame(width: 44, height: 44)
             Text(String(localized: "No tasks yet"))
                 .font(TendType.body.weight(.semibold))
-            Text(String(localized: "Start a task in Tend for Mac, or with the tend command in a terminal. It shows up here, and in Your turn when the agent needs you."))
-                .font(TendType.detail)
-                .foregroundStyle(TendInk.secondary)
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
+            if !model.canStartWork {
+                Text(String(localized: "Start a task in Tend for Mac, or with the tend command in a terminal. It shows up here, and in Your turn when the agent needs you."))
+                    .font(TendType.detail)
+                    .foregroundStyle(TendInk.secondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 28)
