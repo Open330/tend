@@ -6544,3 +6544,26 @@ func workCapableHostsSkipDisabledHosts() {
     let slice = Data("xx\nyy\nzz".utf8)[3...]
     #expect(UnixSocket.newlineIndex(in: slice, from: 0) == 5)
 }
+
+@Test func taskFinishUsesTheRemoteOwnerAndReturnsPendingReceipt() async throws {
+    let client = TendIPCClient(socketPath: "/tmp/tend-task-finish-test.sock") { _, payload in
+        let envelope = try #require(JSONSerialization.jsonObject(with: payload) as? [String: Any])
+        #expect(envelope["kind"] as? String == "task_finish")
+        #expect(envelope["host"] as? String == "builder")
+        let request = try #require(envelope["request"] as? [String: Any])
+        #expect(request["action"] as? String == "cleanup")
+        #expect(request["token"] as? String == "preview")
+        #expect(request["identity"] as? [String: String] == ["workspace_id": "app", "work_id": "TASK-7"])
+        return Data(#"{"ok":true,"task_finish":{"error":"builder is offline","receipt":{"state":"pending","host":"builder"}}}"#.utf8)
+    }
+    do {
+        let _: TendTaskFinish.CleanupDone = try await client.taskFinish(
+            "cleanup", identity: TendWorkIdentity(workspaceID: "app", workID: "TASK-7"),
+            host: "builder", token: "preview"
+        )
+        Issue.record("The offline finish must carry its pending receipt.")
+    } catch let failure as TendTaskFinish.Failure {
+        #expect(failure.receipt?.state == "pending")
+        #expect(failure.receipt?.host == "builder")
+    }
+}

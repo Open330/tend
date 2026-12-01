@@ -189,7 +189,7 @@ token = "{KEY}"
         # The native row's IPC, with no checkout or Work on A.
         assert a.finish("owner", "status")["accepted"]
         preview = a.finish("owner", "pr_preview")
-        assert preview["enabled"], preview
+        assert preview["enabled"] and preview["host"] == "owner", preview
         assert (preview["branch"], preview["remote"], preview["remote_url"]) == ("task/fleet", "origin", str(remote))
         wrong = a.finish(None, "pr", preview["token"])
         assert wrong["receipt"]["state"] == "refused", wrong

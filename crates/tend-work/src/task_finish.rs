@@ -562,7 +562,14 @@ pub async fn cleanup_preview(client: &Client, identity: &WorkIdentity) -> Result
         .as_ref()
         .filter(|tree| !receipt.is_empty() && tree.path.is_absolute())
     {
-        Some(tree) => live_worktree_blocker(client, &tree.path).await?,
+        Some(tree) => {
+            live_worktree_blocker(
+                client,
+                &tree.path,
+                everywhere.as_deref().unwrap_or_default(),
+            )
+            .await?
+        }
         None => None,
     };
     let nothing =
@@ -708,24 +715,39 @@ fn inspect_worktree(
     )
 }
 
-async fn live_worktree_blocker(client: &Client, root: &Path) -> Result<Option<String>> {
+async fn live_worktree_blocker(
+    client: &Client,
+    root: &Path,
+    panes: &[(String, PathBuf)],
+) -> Result<Option<String>> {
     let agents = client
         .snapshot()
         .await
         .context("check the worktree for live agents")?;
-    Ok(agents.iter().find_map(|agent| {
-        let cwd = agent
+    let inside =
+        |path: &Path| tend::paths::canonicalize(path).is_ok_and(|path| path.starts_with(root));
+    let live = agents.iter().any(|agent| {
+        if agent.state == tend::AgentState::Stopped {
+            return false;
+        }
+        agent
             .cwd
             .as_deref()
-            .and_then(|cwd| tend::paths::canonicalize(Path::new(cwd)).ok());
-        (agent.state != tend::AgentState::Stopped
-            && !agent
-                .session_id
-                .starts_with(tend::state::SYNTHETIC_SESSION_PREFIX)
-            && cwd.is_some_and(|cwd| cwd.starts_with(root)))
-        .then(|| {
-            "A live agent still holds this worktree. Close the agent before cleaning up.".to_owned()
-        })
+            .is_some_and(|cwd| inside(Path::new(cwd)))
+            || agent.pane.as_deref().is_some_and(|agent_pane| {
+                panes.iter().any(|(key, cwd)| {
+                    key.rsplit_once(':').is_some_and(|(socket, pane)| {
+                        pane == agent_pane
+                            && agent.tmux_socket.as_deref().is_none_or(|endpoint| {
+                                endpoint == socket
+                                    || endpoint == tend::tmux::socket_short_name(socket)
+                            })
+                    }) && inside(cwd)
+                })
+            })
+    });
+    Ok(live.then(|| {
+        "A live agent still holds this worktree. Close the agent before cleaning up.".to_owned()
     }))
 }
 
@@ -789,7 +811,9 @@ pub async fn cleanup(client: &Client, identity: &WorkIdentity, token: &str) -> R
         .as_ref()
         .filter(|_| !preview.receipt.is_empty())
     {
-        match live_worktree_blocker(client, &tree.path).await {
+        let panes = crate::tmux_work::panes_on_every_server();
+        match live_worktree_blocker(client, &tree.path, panes.as_deref().unwrap_or_default()).await
+        {
             Ok(None) => {}
             blocked => {
                 let _ = client.work_release(identity, &hold).await;
@@ -898,7 +922,13 @@ async fn clean_held(
         };
         // Last before the removal, as before a kill.
         let blocker = match blocker {
-            None => match live_worktree_blocker(client, &tree.path).await {
+            None => match live_worktree_blocker(
+                client,
+                &tree.path,
+                panes.as_deref().unwrap_or_default(),
+            )
+            .await
+            {
                 Ok(None) => renew(client, identity, hold).await.err(),
                 Ok(Some(reason)) => Some(reason),
                 Err(error) => Some(format!("{error:#}")),

@@ -461,6 +461,7 @@ pub(crate) async fn finish_owned(
                 .filter(|inner| valid_inner_token(inner))
             {
                 answer["token"] = scoped_finish_token(request, &node, boot, inner).into();
+                answer["host"] = host.into();
             }
             answer
         }
@@ -530,6 +531,9 @@ pub(crate) async fn finish_remote(
             Some(mut answer) => {
                 if let Some(receipt) = answer.get_mut("receipt") {
                     receipt["host"] = host.into();
+                }
+                if let Some(destination) = answer.get_mut("host") {
+                    *destination = host.into();
                 }
                 answer
             }
