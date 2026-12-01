@@ -2228,6 +2228,11 @@ fn await_ready(
             } else {
                 "did not start"
             };
+            let message = if reason.ends_with(" — open the agent to answer") {
+                reason.clone()
+            } else {
+                format!("{label}: {reason}")
+            };
             note(
                 &facts,
                 if blocked {
@@ -2235,7 +2240,7 @@ fn await_ready(
                 } else {
                     tend::event::NotificationLevel::Error
                 },
-                &format!("{label}: {reason}"),
+                &message,
             );
             // An exited agent's pane may be gone, or hold something else:
             // name it only while it is still there.

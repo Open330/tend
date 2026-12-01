@@ -313,26 +313,52 @@ pub fn codex_conversation_from(open: Option<&[PathBuf]>) -> Conversation {
 /// after, so a pid reused in between is not taken for this one.
 #[must_use]
 pub fn codex_conversation(pid: u32) -> Conversation {
+    inspect_codex_rollout(pid).0
+}
+
+/// The verified thread and its open rollout, including for a non-default
+/// `CODEX_HOME`. An ambiguous or changing descriptor set provides no path.
+#[must_use]
+pub fn codex_open_rollout(pid: u32) -> Option<(String, PathBuf)> {
+    match inspect_codex_rollout(pid) {
+        (Conversation::Verified(id), Some(path)) => Some((id, path)),
+        _ => None,
+    }
+}
+
+fn inspect_codex_rollout(pid: u32) -> (Conversation, Option<PathBuf>) {
     let before = process_start(pid);
     if before.is_none() {
-        return Conversation::Unknown("the process start time cannot be read here".into());
+        return (
+            Conversation::Unknown("the process start time cannot be read here".into()),
+            None,
+        );
     }
     let open = open_files(pid);
     let answer = match codex_conversation_from(open.as_deref()) {
         // The file name is the claim; the rollout's own first record has
         // to agree before it is taken as the thread.
         Conversation::Verified(id) => {
-            let mut named = open
+            let paths = open_rollouts(open.as_deref()).unwrap_or_default();
+            if paths
                 .iter()
-                .flatten()
-                .filter(|path| rollout_thread_id(path).as_deref() == Some(id.as_str()));
-            if named.all(|path| rollout_meta_id(path).as_deref() == Some(id.as_str())) {
-                Conversation::Verified(id)
+                .all(|path| rollout_meta_id(path).as_deref() == Some(id.as_str()))
+            {
+                let path = match paths.as_slice() {
+                    [path] => Some((*path).clone()),
+                    _ => None,
+                };
+                (Conversation::Verified(id), path)
             } else {
-                Conversation::Unknown("the open rollout's session record does not name it".into())
+                (
+                    Conversation::Unknown(
+                        "the open rollout's session record does not name it".into(),
+                    ),
+                    None,
+                )
             }
         }
-        other => other,
+        other => (other, None),
     };
     // A `/new` or `/resume` in this same process swaps its rollout without
     // changing its start: listed again after the record was read, the
@@ -341,7 +367,10 @@ pub fn codex_conversation(pid: u32) -> Conversation {
     if process_start(pid) != before
         || open_rollouts(open.as_deref()) != open_rollouts(again.as_deref())
     {
-        return Conversation::Unstable("the process changed while it was being read".into());
+        return (
+            Conversation::Unstable("the process changed while it was being read".into()),
+            None,
+        );
     }
     answer
 }
@@ -382,7 +411,7 @@ fn rollout_meta_id(path: &Path) -> Option<String> {
 /// `path` opened for reading only if it is a regular file. Opened without
 /// following a final symlink and without blocking, so a FIFO or device put
 /// at a rollout's name is refused instead of waited on.
-fn open_regular(path: &Path) -> Option<std::fs::File> {
+pub(crate) fn open_regular(path: &Path) -> Option<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]

@@ -95,6 +95,40 @@ pub fn is_wrapper_command(cmd: &str) -> bool {
     )
 }
 
+fn classify_pane_root(pane: &PaneInfo) -> Option<AgentKind> {
+    classify_command(&pane.current_command).or_else(|| {
+        // Claude's native installer execs e.g. claude/versions/2.1.333.
+        // tmux can report the version filename even when argv[0] is claude.
+        let version = command_name(&pane.current_command);
+        let parts: Vec<_> = version.split('.').collect();
+        if pane.pane_pid == 0
+            || parts.len() != 3
+            || !parts
+                .iter()
+                .all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit()))
+        {
+            return None;
+        }
+        let argv = crate::process_snapshot::process_argv(pane.pane_pid)?;
+        let program = argv.first()?;
+        (classify_command(program) == Some(AgentKind::ClaudeCode)
+            || std::path::Path::new(program)
+                .parent()
+                .is_some_and(|dir| dir.ends_with("claude/versions")))
+        .then_some(AgentKind::ClaudeCode)
+    })
+}
+
+// The private Codex approval relay remains the pane process while its TUI
+// runs as a child. Other Tend commands may spawn headless agents.
+fn is_agent_wrapper(pane: &PaneInfo) -> bool {
+    is_wrapper_command(&pane.current_command)
+        || (command_name(&pane.current_command) == "tend"
+            && crate::process_snapshot::process_argv(pane.pane_pid).is_some_and(|argv| {
+                matches!(argv.get(1..3), Some([hook, sub]) if hook == "hook" && sub == "codex-task")
+            }))
+}
+
 /// Filter a list of panes down to the ones running a known agent CLI.
 ///
 /// Pure on `panes` for direct foreground commands. For wrapper panes it
@@ -105,9 +139,9 @@ pub fn discover_from_panes(panes: &[PaneInfo]) -> Vec<Discovered> {
     panes
         .iter()
         .filter_map(|p| {
-            classify_command(&p.current_command)
+            classify_pane_root(p)
                 .or_else(|| {
-                    if is_wrapper_command(&p.current_command) {
+                    if is_agent_wrapper(p) {
                         classify_descendants(p.pane_pid)
                     } else {
                         None
@@ -146,9 +180,7 @@ fn discover_from_panes_cached(
     read_table: &dyn Fn() -> ProcessTable,
 ) -> Vec<Discovered> {
     let wrapper = |p: &PaneInfo| {
-        classify_command(&p.current_command).is_none()
-            && is_wrapper_command(&p.current_command)
-            && p.pane_pid != 0
+        classify_command(&p.current_command).is_none() && p.pane_pid != 0 && is_agent_wrapper(p)
     };
     // Answer what the cache can, and walk the table only for the rest.
     let mut known: HashMap<&str, Option<AgentKind>> = HashMap::new();
@@ -182,7 +214,7 @@ fn discover_from_panes_cached(
     panes
         .iter()
         .filter_map(|p| {
-            classify_command(&p.current_command)
+            classify_pane_root(p)
                 .or_else(|| known.get(p.pane_id.as_str()).copied().flatten())
                 .map(|kind| Discovered {
                     pane: p.clone(),

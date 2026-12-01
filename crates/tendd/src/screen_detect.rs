@@ -188,7 +188,7 @@ struct ScreenDetector {
     /// pane id → last classified state. A capture that classifies to the same
     /// state is a no-op; a classification of `None` (unknown screen) leaves the
     /// entry untouched — the "unknown transitions are dropped" rule.
-    last_state: HashMap<String, ScreenState>,
+    last_state: HashMap<String, (ScreenState, Option<&'static str>)>,
     /// Panes we currently own a synthetic row for. When a tracked pane stops
     /// being a candidate (its foreground command changed away from the agent),
     /// its synthetic row is stopped so it doesn't freeze.
@@ -460,15 +460,21 @@ impl ScreenDetector {
 
         let prepared = tend::screen::prepare_capture(&raw, CAPTURE_TAIL_LINES);
 
+        let startup_message = tend::discovery::classify_command(&manifest.name)
+            .and_then(|kind| tend::worker_startup::operator_startup_prompt(kind, &prepared));
         // `None` = unknown screen → keep previous state, no change.
-        let Some(state) = manifest.classify(&prepared) else {
+        let Some(state) = startup_message
+            .map(|_| ScreenState::Blocked)
+            .or_else(|| manifest.classify(&prepared))
+        else {
             return recap_changed;
         };
 
-        if self.already_applied(&pane_id, state, &ownership, &occupants) {
-            return recap_changed; // no state change since last capture
+        let observation = (state, startup_message);
+        if self.already_applied(&pane_id, observation, &ownership, &occupants) {
+            return recap_changed; // no state or message change since last capture
         }
-        self.last_state.insert(pane_id.clone(), state);
+        self.last_state.insert(pane_id.clone(), observation);
 
         if let synthetic::PaneOwnership::AttentionBlind {
             id,
@@ -484,7 +490,7 @@ impl ScreenDetector {
                 owner_state,
                 to_synthetic(state),
                 &manifest.name,
-                None,
+                startup_message.map(str::to_owned),
                 OffsetDateTime::now_utc(),
             );
             if events.is_empty() {
@@ -507,7 +513,7 @@ impl ScreenDetector {
             id,
             to_synthetic(state),
             &manifest.name,
-            None,
+            startup_message.map(str::to_owned),
             OffsetDateTime::now_utc(),
         );
         synthetic::apply_if_unowned(&self.store, &pane_id, &events, StateSource::Screen).await;
@@ -522,13 +528,13 @@ impl ScreenDetector {
     fn already_applied(
         &self,
         pane_id: &str,
-        state: ScreenState,
+        observation: (ScreenState, Option<&'static str>),
         ownership: &synthetic::PaneOwnership,
         occupants: &[tend::Agent],
     ) -> bool {
-        self.last_state.get(pane_id) == Some(&state)
+        self.last_state.get(pane_id) == Some(&observation)
             && (matches!(ownership, synthetic::PaneOwnership::AttentionBlind { .. })
-                || synthetic_row_shows(occupants, state))
+                || synthetic_row_shows(occupants, observation.0))
     }
 
     async fn observe_claude_idle(

@@ -399,7 +399,7 @@ const RESPONSE_TAIL_BYTES: usize = 1_200;
 
 /// Bound an assistant response to about 4 KB, keeping its start and its end
 /// with an elided middle marked by a paragraph holding a single ellipsis.
-pub(crate) fn truncate_response(s: String) -> String {
+pub fn truncate_response(s: String) -> String {
     if s.len() <= RESPONSE_HEAD_BYTES + RESPONSE_TAIL_BYTES {
         return s;
     }

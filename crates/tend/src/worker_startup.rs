@@ -78,6 +78,88 @@ fn normalize_capture(screen: String) -> String {
     screen
 }
 
+/// Deterministic provider startup menus, with the action shown on Your turn.
+pub fn operator_startup_prompt(kind: AgentKind, screen: &str) -> Option<&'static str> {
+    match kind {
+        AgentKind::ClaudeCode => {
+            let normalized = normalize_capture(screen.to_owned());
+            if pending_dialog(&normalized, STARTUP_DIALOGS, &[]).is_some_and(|dialog| {
+                dialog.pick == Some("Yes, I trust this folder")
+                    && option_rows(&normalized).is_some_and(|(rows, _)| {
+                        rows.len() == 2
+                            && rows.iter().any(|row| {
+                                matches!(row.as_str(), "No, exit" | "No, exit Claude Code" | "Quit")
+                            })
+                    })
+            }) {
+                return Some(
+                    "Claude is asking you to trust this folder — open the agent to answer",
+                );
+            }
+            if pending_dialog(&normalized, STARTUP_DIALOGS, &[])
+                .is_some_and(|dialog| dialog.consent == Consent::Settings)
+            {
+                return Some("Claude is asking you to trust this folder’s settings — open the agent to answer");
+            }
+            let tail = io::screen_tail(screen, 30);
+            let theme = tail.contains("Welcome to Claude Code")
+                && tail.contains("Choose the text style that looks best with your terminal")
+                && tail.lines().any(|line| line.trim_start().starts_with('❯'))
+                && tail
+                    .lines()
+                    .last()
+                    .is_some_and(|line| line.trim_start().starts_with("Syntax theme:"));
+            let compact = tail.split_whitespace().collect::<Vec<_>>().join(" ");
+            let login = compact.contains("Select login method:")
+                && compact.contains("1. Claude account with subscription")
+                && compact.contains("2. Anthropic Console account")
+                && compact.contains("3. 3rd-party platform")
+                && compact.ends_with("Vertex AI");
+            if theme || login {
+                return Some("Claude needs first-run setup — open the agent to answer");
+            }
+        }
+        AgentKind::Codex => {
+            if codex_hook_review(screen) {
+                return Some("Codex is asking you to review hooks — open the agent to answer");
+            }
+            let tail = io::screen_tail(screen, 16);
+            let compact = tail.split_whitespace().collect::<Vec<_>>().join(" ");
+            let has = |text| compact.contains(text);
+            let legacy_footer = compact.ends_with("Press enter to continue");
+            let trust_footer = legacy_footer || compact.ends_with("enter continue · esc back");
+            let trust_title = has("Do you trust this folder?")
+                || has("Do you trust the contents of this directory?")
+                || has("Trust this folder");
+            let rows: Vec<_> = tail.lines().map(str::trim).collect();
+            if trust_title
+                && trust_footer
+                && matches!(rows.as_slice(), [.., yes, no, _] if {
+                    let cursor = ['›', '❯', '>'];
+                    let selected = yes.starts_with(cursor) != no.starts_with(cursor);
+                    let yes = yes.trim_start_matches(cursor).trim_start();
+                    let no = no.trim_start_matches(cursor).trim_start();
+                    selected
+                        && matches!(yes, "1. Yes, continue" | "1. Trust and continue")
+                        && matches!(no, "2. No, quit" | "2. Quit" | "2. Back to Agent Command Center")
+                })
+            {
+                return Some("Codex is asking you to trust this folder — open the agent to answer");
+            }
+            if legacy_footer
+                && has("Choose how you want to use Codex.")
+                && has("1. Sign in with ChatGPT")
+                && has("2. Sign in with Device Code")
+                && has("3. Sign in another way")
+            {
+                return Some("Codex is asking you to sign in — open the agent to answer");
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
 // Custom statusLine replaces Claude's default prompt hints. This probe is
 // worker-only: account-swap resume must never accept an old composer's frame.
 // Restrict the actual composer to the bottom of the screen, leaving at most
@@ -385,6 +467,10 @@ fn watch_prompted_with(
                 raw
             }
         });
+        if let Some(message) = operator_startup_prompt(kind, &screen).filter(|_| !bypass_requested)
+        {
+            break (State::Blocked, Some(message.to_owned()));
+        }
         if let Some(blocker) = launch_blocker(&screen).filter(|_| fresh) {
             break blocked_launch(blocker);
         }
@@ -579,6 +665,42 @@ mod tests {
     use crate::agent_tui::{DOWN, ENTER, ESC};
     use std::cell::Cell;
     use std::time::Instant;
+    #[test]
+    fn surfaces_only_active_provider_startup_menus() {
+        let claude = "Quick safety check\n\n \u{276f} No, exit\n   Yes, I trust this\n   folder\n\n Enter to confirm ·\n Esc to cancel";
+        let codex = " > You are in /tmp/project\n\n  Do you trust the contents of this directory?\n\n› 1. Yes, continue\n  2. No, quit\n\n  Press enter to continue";
+        let current_codex = "  Folder access\n  /tmp/project\n\n  Trust this folder? Codex can read, edit, and run files here, subject to your\n  permission settings. Folder settings can run code automatically, even\n  without a model request. Continue only if you trust these files. Your trust\n  decision will be saved.\n\n› 1. Trust and continue\n  2. Back to Agent Command Center\n\n  enter continue · esc back";
+        let signin = "Welcome to Codex, OpenAI's command-line coding agent\n\n  Choose how you want to use Codex.\n\n> 1. Sign in with ChatGPT\n     Usage included with Plus, Pro, Business, and Enterprise plans\n  2. Sign in with Device Code\n     Sign in from another device with a one-time code\n  3. Sign in another way\n     Use an API key or another provider\n  Press enter to continue";
+        for (kind, screen, message) in [
+            (
+                AgentKind::ClaudeCode,
+                claude,
+                "Claude is asking you to trust this folder",
+            ),
+            (
+                AgentKind::Codex,
+                codex,
+                "Codex is asking you to trust this folder",
+            ),
+            (
+                AgentKind::Codex,
+                current_codex,
+                "Codex is asking you to trust this folder",
+            ),
+            (AgentKind::Codex, signin, "Codex is asking you to sign in"),
+        ] {
+            assert_eq!(
+                operator_startup_prompt(kind, screen),
+                Some(format!("{message} — open the agent to answer").as_str())
+            );
+            assert_eq!(
+                operator_startup_prompt(kind, &format!("{screen}\n\n› Ask Codex to do anything")),
+                None
+            );
+            assert_eq!(operator_startup_prompt(AgentKind::Opencode, screen), None);
+        }
+    }
+
     struct FakeClock {
         base: Instant,
         elapsed: Cell<Duration>,
