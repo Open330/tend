@@ -829,6 +829,11 @@ async fn handle_request(
                     &collaboration_request_id,
                 )
                 .await?;
+            // Retry, Edit draft and Discard act on this host's task: no
+            // operate authority comes over Fleet, so its own host decides.
+            if tend::collaboration::start_failed::is_start_item(&stored) {
+                anyhow::bail!(tend::collaboration::start_failed::NEEDS_OPERATE);
+            }
             if !stored.to.console {
                 exact_backend(&backends, &pane).await?;
             }

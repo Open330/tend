@@ -1655,6 +1655,9 @@ fn start_once(
                     .as_deref()
                     .zip(work.as_deref())
                     .map(|(workspace, work)| tend::work::WorkIdentity::new(workspace, work)),
+                session_generated,
+                alias: request.alias.clone(),
+                pipeline_generation: request.generation,
                 ..Default::default()
             },
         ) {
@@ -1790,6 +1793,25 @@ fn start_once(
     .filter(|out| out.status.success())
     .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
     .filter(|endpoint| !endpoint.is_empty() && !endpoint.contains("#{"));
+    // Pending first: until the provider replaces the placeholder, no scan
+    // takes this pane for a running agent, whatever else is marked on it.
+    if let Err(error) = crate::mux_control::Control::Ambient.run(&[
+        "set-option",
+        "-p",
+        "-t",
+        &pane,
+        crate::tmux_work::PANE_PENDING_OPTION,
+        &launch_id,
+    ]) {
+        crate::tmux_work::cleanup_pane(&pane);
+        if let Some(directory) = &archive {
+            let _ = tend::launch_identity::failed(directory, &launch_id);
+        }
+        return Err(not_started(
+            format!("did not start: tend could not record the new pane: {error:#}"),
+            None,
+        ));
+    }
     receipt.marked = crate::mux_control::ambient_command_with_args(&[
         "set-option",
         "-p",
@@ -1991,20 +2013,44 @@ fn start_once(
 
 /// What a new surface runs until its marks are written: nothing, quietly.
 /// Bounded, so a start that dies in between cannot leave it forever.
-fn hold_command() -> &'static str {
+pub(crate) fn hold_command() -> &'static str {
     match tend::shell::Dialect::native() {
         tend::shell::Dialect::Posix => "exec sleep 3600",
         tend::shell::Dialect::PowerShell => "Start-Sleep -Seconds 3600",
     }
 }
 
-/// Replace the placeholder in `pane` with the provider's launch line.
+/// Replace the placeholder in `pane` with the provider's launch line, and
+/// clear the pane's pending mark. On tmux both are one command list, which
+/// the server finishes before it reads the provider's first request: the
+/// provider never sees its pane pending, and a failed respawn leaves it so.
 fn run_provider(pane: &str, cwd: &Path, command: &str) -> Result<()> {
     let cwd = cwd
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("cwd is not valid UTF-8: {}", cwd.display()))?;
-    crate::mux_control::Control::Ambient
-        .run(&["respawn-pane", "-k", "-c", cwd, "-t", pane, command])
+    let respawn = ["respawn-pane", "-k", "-c", cwd, "-t", pane, command];
+    let clear = [
+        "set-option",
+        "-pu",
+        "-t",
+        pane,
+        crate::tmux_work::PANE_PENDING_OPTION,
+    ];
+    let control = crate::mux_control::Control::Ambient;
+    if crate::mux_control::ambient_rmux().is_some() {
+        control
+            .run(&respawn)
+            .context("respawn the pane with the agent")?;
+        return control.run(&clear).context("record the agent as started");
+    }
+    let chained: Vec<&str> = respawn
+        .iter()
+        .chain(&[";"])
+        .chain(&clear)
+        .copied()
+        .collect();
+    control
+        .run(&chained)
         .context("respawn the pane with the agent")
 }
 

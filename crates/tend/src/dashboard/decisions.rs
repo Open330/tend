@@ -1106,6 +1106,16 @@ pub(super) async fn provider_permission_handler(
     }
 }
 
+/// Whether this caller may answer a "did not start" item: the operator
+/// (session or token), or a paired device with operate scope.
+fn can_operate_start(device: Option<&super::devices::DeviceAuth>) -> bool {
+    device.is_none_or(|device| device.scope == super::devices::Scope::Operate)
+}
+
+async fn start_item(state: &AppState, id: &str) -> bool {
+    state.collaboration.is_start_item(id).await
+}
+
 pub(super) async fn answer_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -1198,6 +1208,13 @@ async fn answer_decide(
             mine,
         )
         .await
+    } else if !can_operate_start(device.as_ref()) && start_item(&state, &id).await {
+        // A "did not start" item's answers start an agent or change the
+        // task: only an operator, or a device allowed to operate.
+        failure(
+            StatusCode::FORBIDDEN,
+            crate::collaboration::start_failed::NEEDS_OPERATE,
+        )
     } else {
         answer_local(
             &state,
@@ -1233,6 +1250,11 @@ fn console() -> crate::collaboration::Participant {
         socket: None,
         window_id: "dashboard".into(),
     })
+}
+
+#[cfg(test)]
+pub(super) fn console_for_test() -> crate::collaboration::Participant {
+    console()
 }
 
 /// A question asked on this host, answered in its store. A key or a
@@ -1376,6 +1398,17 @@ async fn answer_remote(
         return failure(
             StatusCode::CONFLICT,
             format!("open the authenticated dashboard on {alias} for approval {id}"),
+        );
+    }
+    // No operate authority crosses Fleet: the task's own host decides it
+    // (its relay refuses the answer too).
+    if crate::collaboration::start_failed::is_start_item(&stored) {
+        return failure(
+            StatusCode::FORBIDDEN,
+            format!(
+                "{} ({alias})",
+                crate::collaboration::start_failed::NEEDS_OPERATE
+            ),
         );
     }
     let recorded = |receipt| {

@@ -480,7 +480,11 @@ async fn seen_refused(ctx: &ServerCtx, conn: &mut Conn) -> bool {
 }
 
 /// Why this caller may not decide for the person over Fleet, if it may not.
-async fn refuse_agent_caller(ctx: &ServerCtx, conn: &mut Conn, action: &str) -> Option<String> {
+pub(super) async fn refuse_agent_caller(
+    ctx: &ServerCtx,
+    conn: &mut Conn,
+    action: &str,
+) -> Option<String> {
     let refused = || {
         format!(
             "{action}: run this from your own terminal, not from an agent, or use the dashboard"
@@ -618,11 +622,13 @@ async fn bind_to_launch_work(
         work = binding.work.key(),
         "result filed on a session moved to the Work its launch was started for",
     );
+    // The launch's own alias and run: a pipeline result is of the run it
+    // was started for, which the accept's run fence then checks.
     review.target = crate::review::ReviewTarget::Work {
         workspace: binding.work.workspace_id.clone(),
         work: binding.work.work_id.clone(),
-        alias: None,
-        pipeline_generation: None,
+        alias: binding.pipeline_generation.and(binding.alias.clone()),
+        pipeline_generation: binding.alias.as_ref().and(binding.pipeline_generation),
     };
     Some(binding)
 }

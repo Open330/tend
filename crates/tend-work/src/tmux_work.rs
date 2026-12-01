@@ -52,7 +52,10 @@ const EXTERNAL_STATUS_OPTION: &str = "@tend_external_status";
 
 pub const SESSION_FORMAT: &str = "#{session_name}\t#{session_id}\t#{@tend_workspace_id}\t#{@tend_workspace_cwd}\t#{@tend_managed_workspace}\t#{session_attached}\t#{session_windows}\t#{session_group}";
 const WINDOW_FORMAT: &str = "#{session_name}\t#{session_id}\t#{window_id}\t#{window_index}\t#{window_name}\t#{@tend_work_id}\t#{@tend_work_cwd}\t#{@tend_managed_work}\t#{@tend_external_source}\t#{@tend_external_scope}\t#{@tend_external_stable_id}\t#{@tend_external_key}\t#{@tend_external_title}\t#{@tend_external_url}\t#{@tend_external_status}";
-const PANE_FORMAT: &str = "#{session_name}\t#{window_id}\t#{pane_id}\t#{@tend_agent}\t#{@tend_agent_role}\t#{@tend_agent_task}\t#{pane_current_command}\t#{pane_current_path}\t#{@tend_managed_agent}\t#{@tend_agent_workspace_id}\t#{@tend_agent_work_id}\t#{@tend_agent_alias}";
+const PANE_FORMAT: &str = "#{session_name}\t#{window_id}\t#{pane_id}\t#{@tend_agent}\t#{@tend_agent_role}\t#{@tend_agent_task}\t#{pane_current_command}\t#{pane_current_path}\t#{@tend_managed_agent}\t#{@tend_agent_workspace_id}\t#{@tend_agent_work_id}\t#{@tend_agent_alias}\t#{@tend_launch_pending}";
+/// Set on a pane from its creation until its provider replaces the
+/// placeholder: a pane carrying it runs no agent yet, whatever its marks say.
+pub const PANE_PENDING_OPTION: &str = "@tend_launch_pending";
 const WINDOW_IDENTITY_FORMAT: &str =
     "#{window_id}\t#{session_id}\t#{session_name}\t#{window_name}\t#{automatic-rename}";
 
@@ -2004,6 +2007,31 @@ pub fn all_pane_paths() -> Result<Vec<(String, String, PathBuf)>> {
 }
 
 /// Close one pane. Errors when tmux refuses.
+/// Panes a start for this Work created and marked but never handed to its
+/// provider (the start died between): each still runs exactly the
+/// placeholder it was created with.
+pub fn abandoned_placeholders(workspace: &str, work: &str) -> Result<Vec<String>> {
+    let hold = crate::agent_launch::hold_command();
+    let panes = tmux_output_allow_no_server(&[
+        "list-panes",
+        "-a",
+        "-F",
+        "#{pane_id}\t#{@tend_launch_pending}\t#{@tend_agent_workspace_id}\t#{@tend_agent_work_id}\t#{pane_start_command}",
+    ])?;
+    Ok(panes
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split('\t').collect();
+            (fields.len() == 5
+                && !fields[1].trim().is_empty()
+                && fields[2].eq_ignore_ascii_case(workspace)
+                && fields[3].eq_ignore_ascii_case(work)
+                && fields[4].trim().trim_matches('"') == hold)
+                .then(|| fields[0].to_owned())
+        })
+        .collect())
+}
+
 pub fn kill_pane(pane: &str) -> Result<()> {
     validate_pane_id(pane)?;
     tmux_status(&["kill-pane", "-t", pane])
@@ -2270,6 +2298,8 @@ fn parse_agent_pane(
         || fields[8] != "1"
         || !fields[9].eq_ignore_ascii_case(workspace)
         || !fields[10].eq_ignore_ascii_case(work)
+        // Still the placeholder: its start has not run the provider.
+        || fields.get(12).is_some_and(|pending| !pending.trim().is_empty())
     {
         return None;
     }
@@ -2893,5 +2923,23 @@ mod tests {
         assert!(validate_pane_id("%42").is_ok());
         assert!(validate_pane_id("42").is_err());
         assert!(validate_pane_id("%4x").is_err());
+    }
+
+    #[test]
+    fn a_pane_still_holding_its_placeholder_is_not_a_running_agent() {
+        let line = |pending: &str| {
+            format!("web\t@3\t%7\tclaude\t\t\tsleep\t/tmp\t1\tweb\tTASK-1\t\t{pending}")
+        };
+        assert!(parse_agent_pane(&line(""), "@3", "web", "TASK-1").is_some());
+        assert!(parse_agent_pane(
+            &line("ca58dbee-96bd-46e0-9090-fc1ede12e009"),
+            "@3",
+            "web",
+            "TASK-1"
+        )
+        .is_none());
+        // A tmux that predates the field still reads as before.
+        let old = "web\t@3\t%7\tclaude\t\t\tclaude\t/tmp\t1\tweb\tTASK-1\t";
+        assert!(parse_agent_pane(old, "@3", "web", "TASK-1").is_some());
     }
 }

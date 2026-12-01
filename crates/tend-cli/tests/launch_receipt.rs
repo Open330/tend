@@ -697,3 +697,85 @@ fn a_retry_after_a_lost_launch_reply_reuses_the_agent_and_never_launches_twice()
         "{agents}"
     );
 }
+
+/// A start died after marking its pane and before running the provider:
+/// the marked placeholder is not an agent. Starting the task again closes
+/// it and starts a real one, rather than "reusing" a sleep.
+#[test]
+fn a_start_interrupted_before_its_provider_ran_is_started_again_not_reused() {
+    let scratch = Scratch::new();
+    let project = scratch.root.path().join("interrupted-project");
+    std::fs::create_dir(&project).unwrap();
+    let dir = project.to_str().unwrap();
+    let first = scratch.cli(&[
+        "new",
+        "--agent",
+        "claude",
+        "--cwd",
+        dir,
+        "--json",
+        "interrupted",
+    ]);
+    let work = first["identity"]["work_id"].as_str().unwrap().to_owned();
+    let workspace = first["identity"]["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let window = first["execution"]["window"].as_str().unwrap().to_owned();
+    let agent = first["pane"].as_str().unwrap().to_owned();
+    // What the interrupted start left: a marked pane still on its placeholder.
+    let placeholder = scratch.tmux(&[
+        "split-window",
+        "-d",
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "-t",
+        &window,
+        "exec sleep 3600",
+    ]);
+    for (key, value) in [
+        ("@tend_managed_agent", "1"),
+        ("@tend_agent", "claude"),
+        ("@tend_agent_workspace_id", workspace.as_str()),
+        ("@tend_agent_work_id", work.as_str()),
+        (
+            "@tend_launch_pending",
+            "ca58dbee-96bd-46e0-9090-fc1ede12e009",
+        ),
+    ] {
+        scratch.tmux(&["set-option", "-p", "-t", &placeholder, key, value]);
+    }
+    scratch.tmux(&["kill-pane", "-t", &agent]);
+
+    let again = scratch.cli(&[
+        "new",
+        "--agent",
+        "claude",
+        "--cwd",
+        dir,
+        "--work-id",
+        &work,
+        "--json",
+        "interrupted",
+    ]);
+    assert_eq!(
+        again["reused"], false,
+        "a placeholder is not an agent: {again}"
+    );
+    let started = again["pane"].as_str().unwrap();
+    assert_ne!(started, placeholder);
+    let panes = scratch.tmux(&["list-panes", "-a", "-F", "#{pane_id}"]);
+    assert!(
+        !panes.lines().any(|id| id == placeholder),
+        "placeholder closed: {panes}"
+    );
+    let pending = scratch.tmux(&[
+        "display-message",
+        "-p",
+        "-t",
+        started,
+        "#{@tend_launch_pending}",
+    ]);
+    assert!(pending.is_empty(), "the new agent's pane is not pending");
+}

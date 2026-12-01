@@ -113,6 +113,17 @@ fn attempt_of(request: &CollaborationRequest) -> Option<&StartAttempt> {
     request.system_ask.as_ref()?.start.as_deref()
 }
 
+/// Whether `request` is a "did not start" item: its answers are control
+/// actions, which need operate authority on the task's own host.
+#[must_use]
+pub fn is_start_item(request: &CollaborationRequest) -> bool {
+    attempt_of(request).is_some()
+}
+
+/// Why an answer to a "did not start" item is refused from somewhere that
+/// cannot operate the task's host.
+pub const NEEDS_OPERATE: &str = "Retry, Edit draft and Discard change the task: answer it with operate access on the task's own host (Tend for Mac or the terminal there, or its dashboard from a device allowed to operate)";
+
 fn attempt_mut(request: &mut CollaborationRequest) -> Option<&mut StartAttempt> {
     if request.from.agent_session_id != START_FAILED_SESSION || !request.to.console {
         return None;
@@ -410,6 +421,34 @@ impl super::CollaborationStore {
         self.commit_request_rows(&[row]).await?;
         self.publish_change();
         Ok(())
+    }
+
+    /// The attempt `item_id`'s taken answer is about, only while that answer
+    /// may still be carried out: taken and not finished, and its generation
+    /// still the Work's newest. A start that ran its agent since (which
+    /// settles the item) or a newer failure makes it `None`.
+    pub async fn current_start_choice(&self, item_id: &str) -> Option<StartAttempt> {
+        let requests = self.requests.read().await;
+        let attempt = requests.get(item_id).and_then(attempt_of)?;
+        if attempt.taken.as_ref().is_none_or(|taken| taken.done) {
+            return None;
+        }
+        let newest = requests
+            .values()
+            .filter(|request| same_work(request, &attempt.identity))
+            .filter_map(attempt_of)
+            .map(|attempt| attempt.generation)
+            .max()?;
+        (newest == attempt.generation).then(|| attempt.clone())
+    }
+
+    /// Whether `request_id` is a "did not start" item ([`is_start_item`]).
+    pub async fn is_start_item(&self, request_id: &str) -> bool {
+        self.requests
+            .read()
+            .await
+            .get(request_id)
+            .is_some_and(is_start_item)
     }
 
     /// The start attempt an item is about, if it is a start item.

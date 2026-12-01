@@ -446,6 +446,19 @@ async fn replay(
             identity.work_id
         )));
     };
+    // A start that died between marking its pane and running the provider
+    // left the placeholder: it is no agent. Close exactly those before
+    // looking (this start holds the checkout's lock, so none is in flight).
+    for pane in tmux_work::abandoned_placeholders(&identity.workspace_id, &identity.work_id)
+        .map_err(|e| failure(&identity, &checkout, &e))?
+    {
+        tracing::info!(
+            pane,
+            work = identity.key(),
+            "closing a placeholder its start left behind"
+        );
+        tmux_work::cleanup_pane(&pane);
+    }
     if let Some(pane) = live_pane(&identity).map_err(|e| failure(&identity, &checkout, &e))? {
         let needs_you = waiting_on_you(client, &pane).await;
         return Ok(TaskStartResult {
