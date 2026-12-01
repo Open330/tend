@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.48] - 2026-12-01
+
+### Changed
+
+- `tend watch` shows every session by default, including agents idle for
+  over a day. Shift+E folds them (`--fold-earlier` starts folded), and the
+  new Shift+P shows or hides agents without a pane. `tend status` keeps its
+  compact summary.
+- `tend status` leads with this host's Your turn count (the fleet total
+  moves to the footer), says when panes are unobserved, and the default
+  `--help` lists the everyday commands (`--all` for the rest).
+- `tend mcp` runs on a two-worker runtime: 13 → 5 threads per agent on
+  macOS, 34 → 4 on Linux.
+
+### Added
+
+- A task's agent is bound to its task before the provider starts, so even an
+  instant result lands on the task and Accept closes it. A start that fails
+  before a pane exists becomes a Your turn card with Retry, Edit draft and
+  Discard (Retry is fenced so it never launches twice); on another host the
+  card says where to decide.
+- Create PR and Clean up work for tasks on other hosts: Mac, web and iOS
+  send them to the owning host with a host- and run-bound preview, and show
+  pending, partial or done receipts.
+- A review request to an idle agent that Tend started wakes it with a
+  one-line notice; other protected panes get a Your turn card and a held
+  receipt instead of waiting silently.
+
+- `scripts/first-run-real/`: a timed first task with real Claude Code and
+  Codex from a fresh, isolated profile (your own aas accounts, a bare
+  remote, a stand-in gh), from install to Accept, Create PR and Clean up.
+
 ### Fixed
 
 - A real first task reaches Accept. `tend new` and Start a task with Claude
@@ -27,12 +59,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and how to commit just the task's files. `tend init` no longer marks a missing
   `cargo` red for a release install. `tend new` prints the task as
   `workspace/TASK-…`, the name `tend work pr` and `tend work cleanup` take.
-
-### Added
-
-- `scripts/first-run-real/`: a timed first task with real Claude Code and
-  Codex from a fresh, isolated profile (your own aas accounts, a bare
-  remote, a stand-in gh), from install to Accept, Create PR and Clean up.
 
 ## [0.10.47] - 2026-12-01
 
