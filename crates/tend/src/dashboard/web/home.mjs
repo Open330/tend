@@ -7,7 +7,7 @@
 
 import { blockerHandoff, blockerTarget, boardAttention, buildBoard, byProject, digest, fromServerBoard, historyComplete, hostHue, keepPayload, LANES, productOf, replyTarget, reviewQueue, sameTarget, seenPayload, TEND_PROJECT, withLater } from "./home-board.mjs";
 import { languageOf, relativeTime, stringsFor, textOf } from "./home-strings.mjs";
-import { itemHash, linkedHostOf, linkedItemOf, safeHref } from "./needs-model.mjs";
+import { itemHash, linkedHostOf, linkedItemOf, reviewReturnTarget, safeHref } from "./needs-model.mjs";
 import { mountExplore } from "./explore.mjs";
 import { MESSAGES_PATH, messagesReturnPath } from "./messages-model.mjs";
 import { legacyLink } from "./legacy-link.mjs";
@@ -2782,7 +2782,10 @@ function render() {
   const readOnly = state.readOnly;
   for (const id of ["segments", "layout-toggle", "filter-menu"]) $(id).hidden = readOnly;
   $("operator-notice").hidden = !readOnly;
-  if (readOnly) return renderReadOnlyHome();
+  if (readOnly) {
+    $("linked-review-notice").hidden = true;
+    return renderReadOnlyHome();
+  }
   $("operator-notice").replaceChildren();
   delete $("operator-notice").dataset.signature;
   const board = currentBoard();
@@ -3152,6 +3155,9 @@ function revealLinkedItem() {
   const id = linkedItemOf(window.location.hash);
   const host = linkedHostOf(window.location.hash);
   const link = itemHash(id || "", host);
+  const notice = $("linked-review-notice");
+  notice.hidden = true;
+  if (state.route !== "home") return;
   const status = $("status");
   if (id?.startsWith("backlog:")) {
     const card = [...document.querySelectorAll(".backlog-card[data-id]")].find((node) => node.dataset.id === id);
@@ -3173,7 +3179,19 @@ function revealLinkedItem() {
   if (status.textContent === S.plannedLinkUnavailable) status.textContent = "";
   if (!id || state.revealed === link || !state.board) return;
   const unit = findUnit(id, host);
-  if (!unit || unit.lane !== "needsYou") return;
+  if (!unit || unit.lane !== "needsYou") {
+    const review = reviewReturnTarget(homeReturnPath(window.location.hash));
+    if (!review || !(state.data.server || state.data.decisions)) return;
+    if ((state.filter.host || state.filter.project)
+        && findIn(currentBoard({ filtered: false }), id, host)?.lane === "needsYou") {
+      state.filter = { host: "", project: "" };
+      render();
+      return;
+    }
+    notice.hidden = false;
+    $("linked-review-host").hidden = !host || !Array.from($("filter-host").children).some((option) => option.value === host);
+    return;
+  }
   state.revealed = link;
   state.lane = "needsYou";
   $("board").dataset.lane = "needsYou";
@@ -3288,6 +3306,7 @@ function dropPrivate() {
   $("review-button").hidden = true;
   state.composer = null;
   state.selected = null;
+  state.revealed = null;
   state.filter = { host: "", project: "" };
   state.data = { decisions: null, history: null, fleet: null, access: null, server: null };
   state.board = null;
@@ -3321,6 +3340,7 @@ function dropPrivate() {
   $("view-explore").hidden = true;
   $("view-settings").hidden = true;
   $("operator-notice").hidden = true;
+  $("linked-review-notice").hidden = true;
 }
 
 /// One poll at a time: a slow host makes the next one wait rather than
@@ -3781,6 +3801,14 @@ export function start() {
   } catch {
     // ignore
   }
+  $("linked-review-host").addEventListener("click", () => {
+    const host = linkedHostOf(window.location.hash);
+    if (!host) return;
+    history.replaceState(null, "", window.location.pathname + window.location.search);
+    state.filter = { host, project: "" };
+    state.lane = "needsYou";
+    render();
+  });
   $("filter-host").addEventListener("change", (event) => {
     state.filter.host = event.target.value;
     render();

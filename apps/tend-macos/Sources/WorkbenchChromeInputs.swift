@@ -98,6 +98,7 @@ struct TendSidebarInputs: Equatable {
     var homePartial = false
     var workAttention = 0
     var askRunning = 0
+    var askNeedsSetup = false
     var attention = TendAttentionSummary()
     var selection: TendSidebarSelection?
     var watchSelection: TendWatchPaneIdentity?
@@ -134,6 +135,7 @@ struct TendSidebarInputs: Equatable {
                 attention: model.hostedAgents.filter { $0.agent.status.needsAttention }
             )
         case .ask:
+            askNeedsSetup = model.askEnabled == false
             rows = .ask(
                 conversations: model.askConversations, entries: model.askEntries,
                 agent: model.askAgent, active: model.activeAskConversationID

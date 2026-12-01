@@ -1203,7 +1203,7 @@ struct FleetDecisionCard: View {
                 Button("Open Agent", action: openAsker)
             }
             if let link = dashboardLink {
-                Button("Open on the Dashboard") { NSWorkspace.shared.open(link) }
+                Button("Open Review in Browser") { NSWorkspace.shared.open(link) }
             } else if canWithdraw {
                 Button("Withdraw") { Task { _ = await decide(.withdrawn, nil) } }
             }
@@ -1430,9 +1430,9 @@ struct FleetDecisionCard: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             if let link = dashboardLink {
-                Button("Open on the Dashboard") { NSWorkspace.shared.open(link) }
+                Button("Open Review in Browser") { NSWorkspace.shared.open(link) }
                     .buttonStyle(.tendSecondary)
-                    .help(String(localized: "Open this result on the dashboard's Needs you page, and decide it there"))
+                    .help("Opens the dashboard in your browser. Sign in if prompted to return to this review.")
             }
         }
     }

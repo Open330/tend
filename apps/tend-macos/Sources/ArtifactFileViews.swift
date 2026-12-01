@@ -12,6 +12,7 @@ struct ArtifactFileSidebar: View {
     @State private var showHidden = false
     @State private var showLocation = false
     @State private var revision = 0
+    @State private var selectedLocation: TendFileLocation?
     @AppStorage("tend.files.lastLocalFolder") private var lastLocalFolder = ""
     private var root: TendFileLocation {
         model.fileRoot ?? TendFileLocation(hostAlias: "local", path: lastLocalFolder.isEmpty ? FileManager.default.homeDirectoryForCurrentUser.path : lastLocalFolder)
@@ -19,15 +20,23 @@ struct ArtifactFileSidebar: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Text("EXPLORER").font(TendType.label.weight(.semibold)).foregroundStyle(.secondary)
-                Spacer()
                 Menu {
                     Button("This Mac") { model.fileRoot = .init(hostAlias: "local", path: lastLocalFolder.isEmpty ? "~" : lastLocalFolder) }
                     ForEach(model.fleetHosts.filter { !$0.local }) { host in
                         Button(host.alias) { model.fileRoot = .init(hostAlias: host.alias, path: "~") }
                     }
-                } label: { Text(root.hostAlias == "local" ? "This Mac" : root.hostAlias).font(TendType.detail) }
-                .menuStyle(.borderlessButton).fixedSize()
+                } label: {
+                    if root.hostAlias == "local" {
+                        Label("This Mac", systemImage: "desktopcomputer")
+                    } else {
+                        Label(root.hostAlias, systemImage: "server.rack")
+                    }
+                }
+                .font(TendType.detail)
+                .lineLimit(1)
+                .menuStyle(.borderlessButton)
+                .help("Choose where to browse")
+                Spacer(minLength: 6)
                 Button { revision += 1 } label: { Image(systemName: "arrow.clockwise") }.help("Refresh files")
                 Menu {
                     Button("Go to Folder…") { showLocation = true }
@@ -54,8 +63,29 @@ struct ArtifactFileSidebar: View {
                 }.frame(width: 440)
             }
             Divider()
-            ArtifactOutline(model: model, root: root, showHidden: showHidden, revision: revision, openFile: openFile)
-        }.buttonStyle(.borderless)
+            ArtifactOutline(
+                model: model,
+                root: root,
+                showHidden: showHidden,
+                revision: revision,
+                openFile: openFile,
+                onSelect: { selectedLocation = $0 }
+            )
+            if let selectedLocation, selectedLocation.hostAlias == root.hostAlias, root.contains(selectedLocation) {
+                Divider()
+                Text(verbatim: selectedLocation.name)
+                    .font(TendType.detail)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .help(selectedLocation.path)
+            }
+        }
+        .buttonStyle(.borderless)
+        .onChange(of: root) { _ in selectedLocation = nil }
 
     }
     private func chooseFolder() {
