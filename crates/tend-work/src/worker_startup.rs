@@ -88,6 +88,22 @@ pub enum Mode {
     Prompted,
 }
 
+impl Mode {
+    pub(crate) fn for_launch(prompted: bool, worker: bool, bypass: bool) -> Self {
+        if prompted {
+            Self::Prompted
+        } else if worker || bypass {
+            Self::Prepare
+        } else {
+            Self::Probe
+        }
+    }
+
+    fn passive(self, bypass: bool) -> bool {
+        self == Self::Probe || (self == Self::Prompted && !bypass)
+    }
+}
+
 fn prepare_inner(
     pane: &str,
     cwd: &Path,
@@ -97,7 +113,7 @@ fn prepare_inner(
     fresh: bool,
     timeout: Duration,
 ) -> Result<Report> {
-    let passive = mode == Mode::Probe || (mode == Mode::Prompted && !bypass);
+    let passive = mode.passive(bypass);
     let control = Control::Ambient;
     let fence = observe(&control, pane).context("cannot fence worker startup")?;
     anyhow::ensure!(
@@ -238,6 +254,13 @@ pub fn run(args: Args) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_provider_permission_primary_start_is_passive() {
+        assert_eq!(Mode::for_launch(false, false, false), Mode::Probe);
+        assert!(Mode::for_launch(true, false, false).passive(false));
+        assert_eq!(Mode::for_launch(false, true, false), Mode::Prepare);
+    }
+
     use super::*;
     struct Cleanup(Control);
     impl Drop for Cleanup {

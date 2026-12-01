@@ -78,8 +78,22 @@ fn normalize_capture(screen: String) -> String {
     screen
 }
 
-/// The action appended to a recognized provider setup menu.
-pub const STARTUP_ANSWER_ACTION: &str = " — open the agent to answer";
+const CLAUDE_TRUST: &str = "Claude is asking you to trust this folder — open the agent to answer";
+const CLAUDE_SETTINGS: &str =
+    "Claude is asking you to trust this folder’s settings — open the agent to answer";
+const CLAUDE_SETUP: &str = "Claude needs first-run setup — open the agent to answer";
+const CODEX_TRUST: &str = "Codex is asking you to trust this folder — open the agent to answer";
+const CODEX_HOOKS: &str = "Codex is asking you to review hooks — open the agent to answer";
+const CODEX_SIGN_IN: &str = "Codex is asking you to sign in — open the agent to answer";
+
+/// Whether this is the message attached to a recognized provider menu.
+pub fn is_operator_startup_prompt(kind: AgentKind, message: &str) -> bool {
+    match kind {
+        AgentKind::ClaudeCode => matches!(message, CLAUDE_TRUST | CLAUDE_SETTINGS | CLAUDE_SETUP),
+        AgentKind::Codex => matches!(message, CODEX_TRUST | CODEX_HOOKS | CODEX_SIGN_IN),
+        _ => false,
+    }
+}
 
 /// Deterministic provider startup menus, with the action shown on Your turn.
 pub fn operator_startup_prompt(kind: AgentKind, screen: &str) -> Option<&'static str> {
@@ -95,14 +109,12 @@ pub fn operator_startup_prompt(kind: AgentKind, screen: &str) -> Option<&'static
                             })
                     })
             }) {
-                return Some(
-                    "Claude is asking you to trust this folder — open the agent to answer",
-                );
+                return Some(CLAUDE_TRUST);
             }
             if pending_dialog(&normalized, STARTUP_DIALOGS, &[])
                 .is_some_and(|dialog| dialog.consent == Consent::Settings)
             {
-                return Some("Claude is asking you to trust this folder’s settings — open the agent to answer");
+                return Some(CLAUDE_SETTINGS);
             }
             let tail = io::screen_tail(screen, 30);
             let theme = tail.contains("Welcome to Claude Code")
@@ -123,12 +135,12 @@ pub fn operator_startup_prompt(kind: AgentKind, screen: &str) -> Option<&'static
                 && (compact.contains("Claude can make mistakes")
                     || compact.contains("prompt injection"));
             if theme || login || security_notes {
-                return Some("Claude needs first-run setup — open the agent to answer");
+                return Some(CLAUDE_SETUP);
             }
         }
         AgentKind::Codex => {
             if codex_hook_review(screen) {
-                return Some("Codex is asking you to review hooks — open the agent to answer");
+                return Some(CODEX_HOOKS);
             }
             let tail = io::screen_tail(screen, 16);
             let compact = tail.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -151,7 +163,7 @@ pub fn operator_startup_prompt(kind: AgentKind, screen: &str) -> Option<&'static
                         && matches!(no, "2. No, quit" | "2. Quit" | "2. Back to Agent Command Center")
                 })
             {
-                return Some("Codex is asking you to trust this folder — open the agent to answer");
+                return Some(CODEX_TRUST);
             }
             if legacy_footer
                 && has("Choose how you want to use Codex.")
@@ -159,7 +171,7 @@ pub fn operator_startup_prompt(kind: AgentKind, screen: &str) -> Option<&'static
                 && has("2. Sign in with Device Code")
                 && has("3. Sign in another way")
             {
-                return Some("Codex is asking you to sign in — open the agent to answer");
+                return Some(CODEX_SIGN_IN);
             }
         }
         _ => {}
@@ -1043,6 +1055,19 @@ mod tests {
             },
         );
         (report, keys.into_inner())
+    }
+
+    #[test]
+    fn prompted_provider_permission_launch_leaves_folder_trust_to_the_person() {
+        let (report, keys) = watch(AgentKind::ClaudeCode, false, |_, _| {
+            Some("❯ No, exit\n  Yes, I trust this folder\nEnter to confirm · Esc to cancel".into())
+        });
+        assert_eq!(report.state, State::Blocked);
+        assert!(keys.is_empty());
+        assert!(report
+            .reason
+            .unwrap()
+            .contains("Claude is asking you to trust this folder"));
     }
 
     #[test]

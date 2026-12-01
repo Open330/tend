@@ -127,7 +127,7 @@ pub struct CodexThread {
     session_id: String,
     pane: String,
     endpoint: String,
-    pid: u32,
+    process: crate::collaboration::ProcessFence,
     server_start: Option<u64>,
 }
 
@@ -308,20 +308,37 @@ fn archive_update_lock(directory: &Path) -> std::io::Result<std::fs::File> {
 /// Record provider evidence obtained by the wrapper in the marked launch
 /// pane. The wrapper must itself be that pane's original process.
 pub fn record_codex_thread(id: &AgentId, launch_id: &str) -> std::io::Result<()> {
-    let missing = || std::io::Error::other("Codex launch provenance unavailable");
-    let directory = archive_directory().ok_or_else(missing)?;
+    let directory = archive_directory().ok_or_else(missing_codex_provenance)?;
+    let process = crate::collaboration::ProcessFence::capture(std::process::id())
+        .ok_or_else(missing_codex_provenance)?;
+    record_codex_thread_with(&directory, id, launch_id, process, &SystemPaneMarks)
+}
+
+fn missing_codex_provenance() -> std::io::Error {
+    std::io::Error::other("Codex launch provenance unavailable")
+}
+
+fn record_codex_thread_with(
+    directory: &Path,
+    id: &AgentId,
+    launch_id: &str,
+    process: crate::collaboration::ProcessFence,
+    marks: &impl PaneMarks,
+) -> std::io::Result<()> {
+    let missing = missing_codex_provenance;
     let pane = id.pane.as_deref().ok_or_else(missing)?;
     let endpoint = id.tmux_socket.as_deref().ok_or_else(missing)?;
     if id.kind != AgentKind::Codex || uuid::Uuid::parse_str(&id.session_id).is_err() {
         return Err(missing());
     }
-    let observed = SystemPaneMarks.read(endpoint, pane).ok_or_else(missing)?;
-    let _lock = archive_update_lock(&directory)?;
-    let mut record = read_archive(&directory, launch_id).ok_or_else(missing)?;
+    let observed = marks.read(endpoint, pane).ok_or_else(missing)?;
+    let _lock = archive_update_lock(directory)?;
+    let mut record = read_archive(directory, launch_id).ok_or_else(missing)?;
     if record.provider != Some(AgentKind::Codex)
         || !live_launch(&record, &observed)
-        || observed.pid != Some(std::process::id())
-        || !receipt_matches(&record, pane, endpoint, &observed)
+        || observed.pid != Some(process.pid)
+        || !receipt_matches(&record, pane, endpoint, &process, &observed)
+        || !marks.process_current(&process)
     {
         return Err(missing());
     }
@@ -329,7 +346,7 @@ pub fn record_codex_thread(id: &AgentId, launch_id: &str) -> std::io::Result<()>
         session_id: id.session_id.clone(),
         pane: pane.to_owned(),
         endpoint: endpoint.to_owned(),
-        pid: std::process::id(),
+        process,
         server_start: observed.server_start,
     };
     if let Some(saved) = &record.codex_thread {
@@ -340,7 +357,7 @@ pub fn record_codex_thread(id: &AgentId, launch_id: &str) -> std::io::Result<()>
         };
     }
     record.codex_thread = Some(thread);
-    replace_archive(&directory, &record)
+    replace_archive(directory, &record)
 }
 
 fn replace_archive(directory: &Path, record: &LaunchRecord) -> std::io::Result<()> {
@@ -641,9 +658,14 @@ pub struct PaneLaunch {
 
 trait PaneMarks {
     fn read(&self, endpoint: &str, pane: &str) -> Option<PaneLaunch>;
+    fn process_current(&self, process: &crate::collaboration::ProcessFence) -> bool;
 }
 struct SystemPaneMarks;
 impl PaneMarks for SystemPaneMarks {
+    fn process_current(&self, process: &crate::collaboration::ProcessFence) -> bool {
+        process.is_current()
+    }
+
     fn read(&self, endpoint: &str, pane: &str) -> Option<PaneLaunch> {
         let fmt = "#{@tend_launch_id}\t#{@tend_agent_workspace_id}\t#{@tend_agent_work_id}\t#{@tend_launch_pending}\t#{pane_dead}\t#{pane_pid}\t#{start_time}";
         let target = pane.strip_prefix("rmux:").unwrap_or(pane);
@@ -679,7 +701,13 @@ fn live_launch(record: &LaunchRecord, mark: &PaneLaunch) -> bool {
         })
 }
 
-fn receipt_matches(record: &LaunchRecord, pane: &str, endpoint: &str, mark: &PaneLaunch) -> bool {
+fn receipt_matches(
+    record: &LaunchRecord,
+    pane: &str,
+    endpoint: &str,
+    process: &crate::collaboration::ProcessFence,
+    mark: &PaneLaunch,
+) -> bool {
     record.receipt.as_ref().is_none_or(|receipt| {
         receipt.marked
             && receipt.launch_id == record.launch_id
@@ -687,10 +715,10 @@ fn receipt_matches(record: &LaunchRecord, pane: &str, endpoint: &str, mark: &Pan
             && receipt.endpoint.as_deref().is_some_and(|recorded| {
                 crate::backend::pane_endpoints_match(Some(pane), endpoint, recorded)
             })
-            && receipt.process.as_ref().is_none_or(|process| {
-                mark.pid == Some(process.pid)
-                    && ProcessKey::read(process.pid).as_ref() == Some(process)
-            })
+            && receipt
+                .pane_process
+                .as_ref()
+                .is_none_or(|saved| saved == process)
             && receipt
                 .server_start_time
                 .is_none_or(|start| mark.server_start == Some(start))
@@ -716,10 +744,11 @@ fn codex_bound_work_with(
         || thread.session_id != agent.session_id
         || thread.pane != pane
         || !crate::backend::pane_endpoints_match(Some(pane), endpoint, &thread.endpoint)
-        || mark.pid != Some(thread.pid)
+        || mark.pid != Some(thread.process.pid)
         || mark.server_start != thread.server_start
         || !live_launch(&record, &mark)
-        || !receipt_matches(&record, pane, endpoint, &mark)
+        || !receipt_matches(&record, pane, endpoint, &thread.process, &mark)
+        || !marks.process_current(&thread.process)
     {
         return None;
     }
@@ -895,6 +924,10 @@ mod tests {
     /// The pane as it stands now.
     struct Pane(Option<PaneLaunch>);
     impl PaneMarks for Pane {
+        fn process_current(&self, process: &crate::collaboration::ProcessFence) -> bool {
+            process.birth == "current"
+        }
+
         fn read(&self, endpoint: &str, pane: &str) -> Option<PaneLaunch> {
             assert!(matches!(endpoint, "/tmp/scratch/default" | "default"));
             assert_eq!(pane, "%4");
@@ -925,13 +958,18 @@ mod tests {
         bound_in(identities, record, &runs(LAUNCH))
     }
     #[tokio::test]
-    async fn codex_result_requires_the_recorded_thread_and_current_live_mark() {
+    async fn codex_result_requires_the_original_wrapper_and_current_live_mark() {
         let directory = tempfile::tempdir().unwrap();
+        let process = crate::collaboration::ProcessFence {
+            pid: 7,
+            birth: "current".into(),
+        };
         let receipt = LaunchReceipt {
             launch_id: LAUNCH.into(),
             pane: "%4".into(),
             endpoint: Some("/tmp/scratch/default".into()),
             process: None,
+            pane_process: Some(process.clone()),
             server: None,
             server_start_time: Some(42),
             marked: true,
@@ -942,34 +980,56 @@ mod tests {
                 provider: Some(AgentKind::Codex),
                 expected_session: None,
                 session_generated: false,
-                codex_thread: Some(CodexThread {
-                    session_id: SESSION.into(),
-                    pane: "%4".into(),
-                    endpoint: "/tmp/scratch/default".into(),
-                    pid: 7,
-                    server_start: Some(42),
-                }),
                 receipt: None,
                 ..bound_record()
             },
         )
         .unwrap();
+
+        let codex = AgentId {
+            kind: AgentKind::Codex,
+            ..id(SESSION)
+        };
+        let mut mark = runs(LAUNCH).0.unwrap();
+        mark.server_start = Some(42);
+        let record = |mark: &PaneLaunch| {
+            record_codex_thread_with(
+                directory.path(),
+                &codex,
+                LAUNCH,
+                process.clone(),
+                &Pane(Some(mark.clone())),
+            )
+        };
+        mark.pid = Some(8);
+        assert!(
+            record(&mark).is_err(),
+            "another process cannot record a thread"
+        );
+        mark.pid = Some(7);
+        mark.pending = true;
+        assert!(
+            record(&mark).is_err(),
+            "the launch must have left its pending phase"
+        );
+        mark.pending = false;
+        mark.work = "another-task".into();
+        assert!(
+            record(&mark).is_err(),
+            "the launch must still belong to its original Work"
+        );
+        mark.work = "TASK-1".into();
+        record(&mark).unwrap();
         complete(directory.path(), receipt).unwrap();
 
         let store = crate::Store::shared();
         store
             .apply(&AgentEvent::Started {
-                id: AgentId {
-                    kind: AgentKind::Codex,
-                    ..id(SESSION)
-                },
+                id: codex,
                 at: time::OffsetDateTime::now_utc(),
             })
             .await;
         let mut agent = store.by_session(SESSION).await.unwrap();
-        let mut mark = runs(LAUNCH).0.unwrap();
-        mark.pid = Some(7);
-        mark.server_start = Some(42);
         let bound = |agent: &Agent, mark: &PaneLaunch| {
             codex_bound_work_with(agent, directory.path(), &Pane(Some(mark.clone())))
         };

@@ -105,14 +105,10 @@ fn in_startup_window(owner: &Agent, now: OffsetDateTime) -> bool {
 /// A row can spend arbitrarily long on known setup menus. Its next menu or
 /// composer is still observable until a real provider event takes over.
 pub fn awaiting_provider_setup(owner: &Agent) -> bool {
-    matches!(
-        owner.kind,
-        tend::AgentKind::Codex | tend::AgentKind::ClaudeCode
-    ) && owner.state == AgentState::WaitingInput
-        && owner
-            .last_notification
-            .as_deref()
-            .is_some_and(|message| message.ends_with(tend::worker_startup::STARTUP_ANSWER_ACTION))
+    owner.state == AgentState::WaitingInput
+        && owner.last_notification.as_deref().is_some_and(|message| {
+            tend::worker_startup::is_operator_startup_prompt(owner.kind, message)
+        })
 }
 
 /// Classify `occupants` (as returned by `Store::by_pane`) into the update the
