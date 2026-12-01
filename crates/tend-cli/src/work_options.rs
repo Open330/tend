@@ -74,6 +74,7 @@ pub struct WorkOptions {
     pub presets: Vec<PipelineOption>,
     /// `[ticket].agent` — the CLI the resolver and `work init` default to.
     pub ticket_agent: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub work_projects: Vec<String>,
 }
 
@@ -732,6 +733,18 @@ role = 'implementer'
 direction = 'down'
 after = ['plan']
 "#;
+
+    #[test]
+    fn options_expose_registered_folders_when_configured() {
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().canonicalize().unwrap();
+        let mut config = Config::default();
+        config.dashboard.work_projects = vec![project.clone()];
+
+        let options = options(&config, &directory.path().join("config.toml"));
+        let json = serde_json::to_value(options).unwrap();
+        assert_eq!(json["work_projects"], serde_json::json!([project]));
+    }
 
     #[test]
     fn options_on_an_empty_config_offer_only_presets() {
