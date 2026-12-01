@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.50] - 2026-12-02
+
+### Added
+
+- Home and task details show Project, Task and Run, with host, checkout, branch and terminal under Run. Planned tasks and Scheduled to start items are listed separately, with scheduler wait reasons on web and iOS.
+- `Message agent` and `Delegate to worker` show a read-only preview of the recipient before sending.
+
+### Changed
+
+- Home and Explore are the main destinations, with Watch inside Explore. Existing routes, CLI spellings, IDs and JSON fields are unchanged.
+
+### Fixed
+
+- Real Codex results bind to their task, and first-run provider prompts surface in Tend instead of stalling the start.
+
 ## [0.10.49] - 2026-12-02
 
 ### Added
