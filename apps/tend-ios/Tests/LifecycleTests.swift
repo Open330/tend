@@ -845,6 +845,23 @@ extension LifecycleTests {
         XCTAssertFalse(changed)
     }
 
+    func testTimestampParsesBothFormsFromAnyThread() async {
+        let whole = Date(timeIntervalSince1970: 1_764_547_200)
+        XCTAssertEqual(Timestamp.parse("2025-12-01T00:00:00Z"), whole)
+        XCTAssertEqual(Timestamp.parse("2025-12-01T09:00:00+09:00"), whole)
+        XCTAssertEqual(Timestamp.parse("2025-12-01T00:00:00.250Z")?.timeIntervalSince1970 ?? 0, 1_764_547_200.25, accuracy: 0.001)
+        XCTAssertNil(Timestamp.parse("yesterday"))
+        // Decoders call it off the main actor, many at once.
+        let parsed = await withTaskGroup(of: Date?.self) { group in
+            for _ in 0..<200 { group.addTask { Timestamp.parse("2025-12-01T00:00:00.250Z") } }
+            return await group.reduce(into: [Date?]()) { $0.append($1) }
+        }
+        XCTAssertEqual(parsed.count, 200)
+        for date in parsed {
+            XCTAssertEqual(date?.timeIntervalSince1970 ?? 0, 1_764_547_200.25, accuracy: 0.001)
+        }
+    }
+
     func testPastIsNewestFirst() async {
         let history = #"{"hosts":[{"alias":"here","local":true,"history":{"items":[{"kind":"human_answer","request_id":"old","body":"A?","from_session_id":"s","from_pane":"%1","created_at":"2020-01-01T00:00:00Z","status":"completed","answer":"yes","answered_at":"2020-01-02T00:00:00Z"},{"kind":"human_answer","request_id":"new","body":"B?","from_session_id":"s","from_pane":"%1","created_at":"2020-01-01T00:00:00Z","status":"completed","answer":"yes","answered_at":"2020-01-03T00:00:00.5Z"}]}}]}"#
         StubProtocol.on("/api/decisions/history", .init(status: 200, body: history))

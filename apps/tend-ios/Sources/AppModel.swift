@@ -277,18 +277,27 @@ struct PastDecision: Identifiable, Hashable, Sendable {
 }
 
 enum Timestamp {
-    // Made once: a formatter costs far more to build than to use, and
-    // parse runs per row on every read. ISO8601DateFormatter is
-    // thread-safe for parsing.
-    nonisolated(unsafe) private static let fractional: ISO8601DateFormatter = {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter
-    }()
-    nonisolated(unsafe) private static let whole = ISO8601DateFormatter()
+    /// Made once: a formatter costs far more to build than to use, and
+    /// parse runs per row on every read. Formatters are not Sendable, and
+    /// decoders call this from any thread, so one lock serialises them.
+    private final class Parsers: @unchecked Sendable {
+        private let lock = NSLock()
+        private let fractional: ISO8601DateFormatter = {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            return formatter
+        }()
+        private let whole = ISO8601DateFormatter()
+
+        func parse(_ text: String) -> Date? {
+            lock.withLock { fractional.date(from: text) ?? whole.date(from: text) }
+        }
+    }
+
+    private static let parsers = Parsers()
 
     static func parse(_ text: String) -> Date? {
-        fractional.date(from: text) ?? whole.date(from: text)
+        parsers.parse(text)
     }
 }
 
