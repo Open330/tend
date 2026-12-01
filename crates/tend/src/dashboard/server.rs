@@ -3888,7 +3888,14 @@ mod tests {
             (1, 2, 0)
         );
         assert_eq!(
-            outcome.hosts[0].items[0].reason.as_deref(),
+            outcome
+                .hosts
+                .iter()
+                .find(|host| host.host == "offline")
+                .unwrap()
+                .items[0]
+                .reason
+                .as_deref(),
             Some("host is unreachable")
         );
         listener.await.unwrap();

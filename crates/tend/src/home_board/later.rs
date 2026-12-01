@@ -290,10 +290,7 @@ fn apply(
         if targeted {
             // The owner profile owns this daemon's console. A device
             // expressly scoped to decide sees cards it can decide here.
-            let mine = if card["type"] != "decision" {
-                // The local owner's own waiting pane can be opened here.
-                !decide_only && card["focus"]["local"] == true
-            } else {
+            let mine = if card["type"] == "decision" {
                 let in_scope = if decide_only {
                     card["entry"]["from_session_id"]
                         != crate::collaboration::start_failed::START_FAILED_SESSION
@@ -301,6 +298,9 @@ fn apply(
                     card["local"] == true
                 };
                 in_scope && card["actionable"] == true
+            } else {
+                // The local owner's own waiting pane can be opened here.
+                !decide_only && card["focus"]["local"] == true
             };
             card["mine"] = json!(mine);
         }
