@@ -854,7 +854,9 @@ extension LifecycleTests {
         // Decoders call it off the main actor, many at once.
         let parsed = await withTaskGroup(of: Date?.self) { group in
             for _ in 0..<200 { group.addTask { Timestamp.parse("2025-12-01T00:00:00.250Z") } }
-            return await group.reduce(into: [Date?]()) { $0.append($1) }
+            var all: [Date?] = []
+            for await date in group { all.append(date) }
+            return all
         }
         XCTAssertEqual(parsed.count, 200)
         for date in parsed {
