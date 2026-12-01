@@ -245,6 +245,7 @@ async fn review_remote(
     ok(result
         .ok()
         .and_then(|result| result.review_submission_check)
+        .map(|receipt| *receipt)
         .filter(|receipt| receipt["state"] != "recorded" || receipt["submission"] == mine.key)
         .unwrap_or_else(|| json!({ "state": "unknown" })))
 }

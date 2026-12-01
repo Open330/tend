@@ -1747,7 +1747,7 @@ pub struct Response {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_finish: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub review_submission_check: Option<serde_json::Value>,
+    pub review_submission_check: Option<Box<serde_json::Value>>,
     /// `work_hold_v1`: the granted hold's id.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub work_hold: Option<String>,

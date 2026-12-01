@@ -1266,7 +1266,7 @@ pub struct FleetCommandResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_finish: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub review_submission_check: Option<serde_json::Value>,
+    pub review_submission_check: Option<Box<serde_json::Value>>,
     /// How a `review_dispose` ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_dispose: Option<FleetReviewOutcome>,
@@ -1290,7 +1290,7 @@ impl FleetCommandResult {
     #[must_use]
     pub fn review_submission_check(receipt: serde_json::Value) -> Self {
         Self {
-            review_submission_check: Some(receipt),
+            review_submission_check: Some(Box::new(receipt)),
             ..Self::accepted("review submission check")
         }
     }

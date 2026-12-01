@@ -3938,7 +3938,7 @@ impl CollaborationStore {
         artifacts: Vec<String>,
         report: Option<TaskReport>,
     ) -> Result<CollaborationRequest, CollaborationError> {
-        self.reply_with_provenance(
+        Box::pin(self.reply_with_provenance(
             caller,
             request_id,
             status,
@@ -3947,7 +3947,7 @@ impl CollaborationStore {
             report,
             None,
             OperatorGuard::default(),
-        )
+        ))
         .await
     }
 
@@ -3959,7 +3959,7 @@ impl CollaborationStore {
         body: String,
         seen: fyi::SeenMark,
     ) -> Result<CollaborationRequest, CollaborationError> {
-        self.reply_with_provenance(
+        Box::pin(self.reply_with_provenance(
             caller,
             request_id,
             RequestStatus::Completed,
@@ -3971,7 +3971,7 @@ impl CollaborationStore {
                 seen: Some(seen),
                 ..OperatorGuard::default()
             },
-        )
+        ))
         .await
     }
 
@@ -3987,7 +3987,7 @@ impl CollaborationStore {
             ApprovalDecision::Approved => RequestStatus::Completed,
             ApprovalDecision::Declined => RequestStatus::Declined,
         };
-        self.reply_with_provenance(
+        Box::pin(self.reply_with_provenance(
             caller,
             request_id,
             status,
@@ -3996,7 +3996,7 @@ impl CollaborationStore {
             None,
             Some(approval),
             OperatorGuard::default(),
-        )
+        ))
         .await
     }
 
@@ -4029,7 +4029,7 @@ impl CollaborationStore {
             Some(ApprovalDecision::Declined) => RequestStatus::Declined,
             None => status,
         };
-        self.reply_with_provenance(
+        Box::pin(self.reply_with_provenance(
             caller,
             request_id,
             status,
@@ -4042,7 +4042,7 @@ impl CollaborationStore {
                 submission,
                 ..OperatorGuard::default()
             },
-        )
+        ))
         .await
     }
 
@@ -4059,7 +4059,7 @@ impl CollaborationStore {
             socket: None,
             window_id: CONSOLE_PANE.into(),
         });
-        self.reply_with_provenance(
+        Box::pin(self.reply_with_provenance(
             &console,
             &recovery.id,
             RequestStatus::Completed,
@@ -4073,7 +4073,7 @@ impl CollaborationStore {
                 submission: Some(recovery.submission),
                 ..OperatorGuard::default()
             },
-        )
+        ))
         .await
     }
 
