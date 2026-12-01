@@ -237,12 +237,12 @@ enum TendTaskStart {
 
 extension AppModel {
     /// `tend new --dry-run --json`: what a start in `folder` would do.
-    func previewTask(_ request: TendTaskStart.Request) async -> TendTaskStart.Preview? {
-        guard let config = try? await client.readDaemonConfig() else { return nil }
-        let data = try? await Self.runTaskCLI(
+    func previewTask(_ request: TendTaskStart.Request) async throws -> TendTaskStart.Preview {
+        let config = try await client.readDaemonConfig()
+        let data = try await Self.runTaskCLI(
             request.arguments(dryRun: true), socketPath: client.socketPath, configPath: config.path
         )
-        return data.flatMap { try? JSONDecoder().decode(TendTaskStart.Preview.self, from: $0) }
+        return try JSONDecoder().decode(TendTaskStart.Preview.self, from: data)
     }
 
     /// Starts the task and, once its pane shows up, opens it, the same way

@@ -454,13 +454,15 @@ private struct MacGuidePracticeView: View {
             ForEach(practices.indices, id: \.self) { index in
                 let practice = practices[index]
                 VStack(alignment: .leading, spacing: 9) {
-                    Text(verbatim: practice.scenario).foregroundStyle(.secondary)
-                    Text(verbatim: practice.question)
-                        .font(.headline)
-                        .focusable()
-                        .focused(focusedHeading, equals: .practice(index))
-                        .accessibilityAddTraits(.isHeader)
-                        .accessibilityFocused(accessibleHeading, equals: .practice(index))
+                    VStack(alignment: .leading, spacing: 9) {
+                        Text(verbatim: practice.scenario).foregroundStyle(.secondary)
+                        Text(verbatim: practice.question).font(.headline)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .focusable()
+                    .focused(focusedHeading, equals: .practice(index))
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityFocused(accessibleHeading, equals: .practice(index))
                     ForEach(practice.options.indices, id: \.self) { option in
                         Button {
                             progress.choose(option, for: index)
