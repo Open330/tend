@@ -378,7 +378,8 @@ struct TaskResultSection: View {
                         }
                     }
                     if let finish {
-                        finish(results.map(\.id).joined(separator: ","))
+                        let row = finish(results.map(\.id).joined(separator: ","))
+                        row.id(row.targetID)
                     }
                     changesRow
                     let pulls = TaskResult.pullRequests(in: decisions, recorded: record.evidence + record.held)

@@ -100,6 +100,7 @@ struct TaskFinishRow: View {
     var host: TendFleetHostIdentity?
     private var remote: String? { host.flatMap { $0.local ? nil : $0.alias } }
     private var destination: String { host?.alias ?? String(localized: "this Mac") }
+    var targetID: String { "\(remote ?? "")|\(identity.id)" }
     @StateObject private var finish = TaskFinishModel()
 
     var body: some View {

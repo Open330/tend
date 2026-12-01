@@ -1454,6 +1454,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     async fn accept_task(client: &Client, identity: &WorkIdentity) {
         use tend::review::{ActorKind, DispositionKind, NewReview, ReviewActor, ReviewTarget};
         client

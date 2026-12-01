@@ -2251,7 +2251,7 @@ async fn create_pr_and_clean_up_need_operate_on_a_phone_and_the_token_on_the_web
         "POST",
         path,
         Some(&decide),
-        Some(json!({"dry_run": true})),
+        Some(json!({"dry_run": true, "host": "remote-builder"})),
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "deciding is not enough");
