@@ -296,6 +296,7 @@ const EN = {
   stateLabels: {
     working: "Working", starting: "Starting", idle: "Idle", error: "Error",
     waiting_input: "Waiting for input", waiting_choice: "Waiting for choice", stopped: "Stopped",
+    unknown: "Unknown — tend doctor --observe",
   },
   genericAsk: "Waits for your answer. Open to see the question.",
   genericChoice: "Asks you to choose. Open to see the question.",
@@ -601,6 +602,7 @@ const EN = {
 const KO_STATES = {
   working: "작업 중", starting: "시작 중", idle: "대기", error: "오류",
   waiting_input: "입력 대기 중", waiting_choice: "선택 대기 중", stopped: "멈춤", blocked: "차단됨", failed: "오류", done: "완료",
+  unknown: "알 수 없음 — tend doctor --observe",
 };
 
 const KO = {
@@ -893,6 +895,7 @@ const KO = {
   stateLabels: {
     working: "작업 중", starting: "시작 중", idle: "대기", error: "오류",
     waiting_input: "입력 대기 중", waiting_choice: "선택 대기 중", stopped: "멈춤",
+    unknown: "알 수 없음 — tend doctor --observe",
   },
   genericAsk: "답을 기다립니다. 열어서 질문을 보세요.",
   genericChoice: "선택을 기다립니다. 열어서 질문을 보세요.",

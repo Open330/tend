@@ -263,6 +263,55 @@ pub struct Reconciler<L: LivenessSource> {
     /// `tmux list-panes` under load must not stop every long-idle tmux agent.
     last_protected: std::sync::Mutex<HashMap<HostKind, Instant>>,
     agent_directory: Option<Arc<crate::agent_directory::AgentDirectory>>,
+    /// Reads when a candidate's pane last printed anything, for the
+    /// unverified-Working sweep ([`Self::with_pane_output_reader`]). `None`
+    /// (default) leaves the sweep off.
+    pane_output: Option<PaneOutputReader>,
+    /// When the unverified-Working sweep last ran; it runs at most every
+    /// [`UNVERIFIED_SWEEP_EVERY`].
+    unverified_swept: std::sync::Mutex<Option<Instant>>,
+}
+
+/// When a candidate's pane last printed anything; `None` when that is not
+/// known. Blocking: the sweep calls it off the runtime.
+pub type PaneOutputReader =
+    Arc<dyn Fn(&crate::state::UnverifiedCandidate) -> Option<time::OffsetDateTime> + Send + Sync>;
+
+/// How often the unverified-Working sweep reads pane output.
+const UNVERIFIED_SWEEP_EVERY: Duration = Duration::from_secs(60);
+
+/// tmux's last output time for the window the candidate's pane is in
+/// (`#{window_activity}`). Any pane of the window refreshes it, so a quiet
+/// answer proves the pane itself was quiet at least that long.
+#[must_use]
+pub fn tmux_pane_last_output(
+    candidate: &crate::state::UnverifiedCandidate,
+) -> Option<time::OffsetDateTime> {
+    let output = crate::tmux::capture_control_on(
+        candidate.tmux_socket.as_deref(),
+        &[
+            "display-message",
+            "-p",
+            "-t",
+            &candidate.pane,
+            "#{pane_id}\t#{window_activity}",
+        ],
+    )
+    .ok()?;
+    parse_window_activity(&output, &candidate.pane)
+}
+
+fn parse_window_activity(output: &str, pane: &str) -> Option<time::OffsetDateTime> {
+    let (answered, activity) = output.trim_end_matches(['\r', '\n']).split_once('\t')?;
+    if answered != pane {
+        return None;
+    }
+    let seconds: i64 = activity
+        .trim()
+        .parse()
+        .ok()
+        .filter(|seconds| *seconds > 0)?;
+    time::OffsetDateTime::from_unix_timestamp(seconds).ok()
 }
 
 impl<L: LivenessSource> Reconciler<L> {
@@ -299,12 +348,69 @@ impl<L: LivenessSource> Reconciler<L> {
             codex_rollouts: Arc::default(),
             copilot_home: None,
             native_sessions: None,
+            pane_output: None,
+            unverified_swept: std::sync::Mutex::new(None),
             last_protected: std::sync::Mutex::new(
                 kinds
                     .into_iter()
                     .map(|kind| (kind, Instant::now()))
                     .collect(),
             ),
+        }
+    }
+
+    /// Turn on the unverified-Working sweep: a hookless `Working` row with
+    /// no event for [`crate::state::STALE_WORKING_AFTER`], whose pane (by
+    /// `read`) printed nothing for as long, is marked Unknown
+    /// (`working_unverified_since`) until it speaks or prints again.
+    #[must_use]
+    pub fn with_pane_output_reader(mut self, read: PaneOutputReader) -> Self {
+        self.pane_output = Some(read);
+        self
+    }
+
+    /// The unverified-Working sweep ([`Self::with_pane_output_reader`]).
+    async fn sweep_unverified_working(&self) {
+        let Some(read) = self.pane_output.clone() else {
+            return;
+        };
+        {
+            let mut swept = self
+                .unverified_swept
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if swept.is_some_and(|at| at.elapsed() < UNVERIFIED_SWEEP_EVERY) {
+                return;
+            }
+            *swept = Some(Instant::now());
+        }
+        let threshold = crate::state::STALE_WORKING_AFTER;
+        let now = time::OffsetDateTime::now_utc();
+        let candidates = self
+            .store
+            .unverified_working_candidates(threshold, now)
+            .await;
+        let observed = if candidates.is_empty() {
+            Vec::new()
+        } else {
+            tokio::task::spawn_blocking(move || {
+                candidates
+                    .into_iter()
+                    .map(|candidate| {
+                        let last_output = read(&candidate);
+                        (candidate, last_output)
+                    })
+                    .collect()
+            })
+            .await
+            .unwrap_or_default()
+        };
+        let changed = self
+            .store
+            .settle_unverified_working(observed, threshold, now)
+            .await;
+        if changed > 0 {
+            tracing::info!(changed, "unverified-Working sweep changed {changed} row(s)");
         }
     }
 
@@ -873,6 +979,7 @@ impl<L: LivenessSource> Reconciler<L> {
                 self.stuck_waiting_timeout,
             )
             .await;
+        self.sweep_unverified_working().await;
         // Age out fully orphaned rows (no pane/surface/pid) so the GC can
         // reap them — otherwise paneless codex rows from detached
         // app-server/remote sessions accumulate without bound.
@@ -1046,6 +1153,16 @@ mod tests {
     //! - demoting orphan synthetics that somehow coexist with a real row
     //!   (defense-in-depth, planted via the public `Store::hydrate` seam).
     use super::*;
+
+    #[test]
+    fn window_activity_is_read_only_for_the_pane_asked_about() {
+        let at = parse_window_activity("%7\t1700000000\n", "%7").unwrap();
+        assert_eq!(at.unix_timestamp(), 1_700_000_000);
+        assert!(parse_window_activity("%8\t1700000000\n", "%7").is_none());
+        assert!(parse_window_activity("%7\t\n", "%7").is_none());
+        assert!(parse_window_activity("%7\t0\n", "%7").is_none());
+        assert!(parse_window_activity("garbage", "%7").is_none());
+    }
     use crate::event::{AgentEvent, AgentId, AgentKind};
     use crate::state::Store;
     use std::io::Write;
@@ -1817,6 +1934,7 @@ mod tests {
             last_event_at: None,
             last_response_at: None,
             awaiting_reply: None,
+            working_unverified_since: None,
         };
         store
             .hydrate(vec![

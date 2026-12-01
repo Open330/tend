@@ -832,6 +832,34 @@ pub async fn run(
     // block or fail.
     let _ = wake_tx.try_send(());
 
+    // The coverage gap, read once as Watch opens: which agent panes Tend
+    // cannot observe. Off the input loop; it scans process trees.
+    let (coverage_tx, mut coverage_rx) = tokio::sync::oneshot::channel::<usize>();
+    {
+        let client = client.clone();
+        let backends = backends.clone();
+        tokio::spawn(async move {
+            let Ok(agents) = client.snapshot().await else {
+                return;
+            };
+            let panes = tokio::task::spawn_blocking(move || {
+                backends
+                    .iter()
+                    .flat_map(|backend| backend.list_panes())
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_default();
+            let unobserved = crate::doctor::observe::unobserved_panes(
+                &panes,
+                &agents,
+                OffsetDateTime::now_utc(),
+            )
+            .await;
+            let _ = coverage_tx.send(unobserved);
+        });
+    }
+
     let mut ask_updates = ask_revision_updates(client.clone());
     let mut jump_target: Option<WatchOpenTarget> = None;
 
@@ -844,6 +872,10 @@ pub async fn run(
     let mut last_board_refresh = std::time::Instant::now();
 
     loop {
+        if let Ok(unobserved) = coverage_rx.try_recv() {
+            app.unobserved_panes = Some(unobserved);
+            needs_render = true;
+        }
         // Animate on a fast cadence only while there's something to move:
         // the swarm view always, or the table views when `[watch] spinner`
         // is on and at least one agent is working/starting — or while a

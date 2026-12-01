@@ -351,7 +351,7 @@ pub(super) async fn main(args: Args) -> Result<()> {
         }
         Cmd::Onboard(onboard_args) => onboarding::run(onboard_args),
         Cmd::Mcp => mcp::run(client, cfg, config_path).await,
-        Cmd::Logs(logs_args) => logs::run(logs_args).await,
+        Cmd::Logs(logs_args) => logs::run(logs_args, &socket).await,
         Cmd::Snapshot(snapshot_args) => reload::snapshot(&client, snapshot_args).await,
         Cmd::Restore(mut restore_args) => {
             restore_args.jobs = restore_args.jobs.or(cfg.snapshot.restore_jobs);

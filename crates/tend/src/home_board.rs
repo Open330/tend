@@ -251,6 +251,9 @@ impl Status {
                 ],
             ),
             Status::Asked(_) => Text::with("status", vec![("status", Text::plain("asked"))]),
+            Status::Other(other) if other == "unknown" => {
+                Text::with("status", vec![("status", Text::plain("unknown"))])
+            }
             _ => Text::with("status", vec![("status", Text::plain(state))]),
         }
     }
@@ -384,6 +387,20 @@ fn current_cap(agent: &Value, now: OffsetDateTime) -> bool {
     }
 }
 
+/// `working_unverified_since` as [`crate::state::Agent::working_unverified`]
+/// reads it: set in the row's current Working stretch, after its last event.
+fn working_unverified(agent: &Value) -> bool {
+    let at = |field: &str| {
+        str_of(agent, field).and_then(|value| {
+            OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339).ok()
+        })
+    };
+    at("working_unverified_since").is_some_and(|since| {
+        at("state_entered_at").is_none_or(|entered| since >= entered)
+            && at("last_event_at").is_none_or(|event| event <= since)
+    })
+}
+
 fn status_of(agent: &Value, coverage: &Coverage, now: OffsetDateTime) -> Status {
     let state = str_of(agent, "state").unwrap_or("");
     if matches!(state, "error" | "failed" | "idle") && current_cap(agent, now) {
@@ -398,6 +415,11 @@ fn status_of(agent: &Value, coverage: &Coverage, now: OffsetDateTime) -> Status 
         {
             return Status::Asked(question.to_owned());
         }
+    }
+    if state == "working" && working_unverified(agent) {
+        // tend no longer vouches for this Working (hours silent on a
+        // hookless pane): Unknown, never counted as working.
+        return Status::Other("unknown".to_owned());
     }
     match state {
         "error" | "failed" => Status::Error,

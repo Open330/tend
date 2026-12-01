@@ -593,6 +593,18 @@ pub(super) fn state_age_text(
     theme: WatchThemeSpec,
     spin: Spinner,
 ) -> Text<'static> {
+    // Working by its row, but tend no longer vouches for it: no spinner,
+    // dimmed, and named for what it is (`tend doctor --observe`).
+    if agent.working_unverified().is_some() {
+        let style = theme.dim_style();
+        return Text::from(Line::from(vec![
+            Span::styled(format!("{} ", crate::state_icon(AgentState::Idle)), style),
+            Span::styled(
+                format!("UNKN {}", relative_time(agent.last_activity_at, now)),
+                style,
+            ),
+        ]));
+    }
     let (symbol, style) = state_marker(agent.state, theme, spin);
     Text::from(Line::from(vec![
         Span::styled(format!("{symbol} "), style),

@@ -92,6 +92,9 @@ struct FleetWork: Identifiable, Sendable {
     /// a mark made on one version of the unit never covers a later one.
     var revision: String = ""
     var hasLocalRun = false
+    /// The host whose tendd holds the Work's record and Run, when known for
+    /// certain (`TendWorkGroup.ownerHost`). Finishing writes go only there.
+    var ownerHost: TendFleetHostIdentity? = nil
     /// The latest moment any of the unit's agents changed state: when a
     /// finished unit finished, whichever agent the card names.
     var lastChange: Date?
@@ -132,6 +135,17 @@ struct FleetWork: Identifiable, Sendable {
         return stages.compactMap(\.kind).filter { kind in
             seen.insert(TendAgentProgram(configValue: kind)?.rawValue ?? kind).inserted
         }
+    }
+
+    /// Where the Work's record may be: its owner when known, else each
+    /// host one of its own agents (not a helper) runs on. Ask them which
+    /// holds it (`task_finish` status) before sending a write anywhere.
+    var ownerCandidates: [TendFleetHostIdentity] {
+        if let ownerHost { return [ownerHost] }
+        var seen = Set<String>()
+        return agents.map(\.host)
+            .filter { seen.insert($0.alias).inserted }
+            .sorted { $0.alias < $1.alias }
     }
 
     /// The hosts behind `hostAliases`, one each, in the same order.
@@ -450,6 +464,7 @@ enum FleetBoard {
             handledLimit: group.participants.contains { isHandledLimit($0.agent, now: now) },
             revision: revision(agents: group.participants, run: group.pipelineRun),
             hasLocalRun: group.pipelineRun != nil,
+            ownerHost: group.ownerHost,
             lastChange: latestChange(group.participants),
             lastTurn: latestTurn(group.participants)
         )

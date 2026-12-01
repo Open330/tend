@@ -3393,6 +3393,7 @@ mod tests {
             last_event_at: None,
             last_response_at: None,
             awaiting_reply: None,
+            working_unverified_since: None,
         }
     }
 }

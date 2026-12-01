@@ -1026,3 +1026,89 @@ private func claimed(from session: String, label: String = "claude@%1") -> Strin
     #expect(counts.finishedEarlier == 3, "one Earlier row for older and stale alike")
     #expect(counts.count(.finished) == 1, "the header counts the main list only")
 }
+
+// MARK: - C5-C: finish row owner, state trust
+
+@Test func aWorkingRowTendNoLongerVouchesForIsUnknownNotWorking() throws {
+    let silent = try agent([
+        "state_entered_at": "2026-11-15T20:00:00Z",
+        "working_unverified_since": "2026-11-16T08:00:00Z",
+    ], id: "silent")
+    #expect(silent.isWorkingUnverified)
+    #expect(silent.status(at: .now) == .other("unknown"))
+    #expect(!silent.status(at: .now).needsAttention)
+    // A mark from an earlier stretch of Working, or one an event outran,
+    // is not read.
+    let reentered = try agent([
+        "state_entered_at": "2026-11-16T08:30:00Z",
+        "working_unverified_since": "2026-11-16T08:00:00Z",
+    ], id: "reentered")
+    #expect(reentered.status(at: .now) == .working)
+    let spoke = try agent([
+        "state_entered_at": "2026-11-15T20:00:00Z",
+        "working_unverified_since": "2026-11-16T08:00:00Z",
+        "last_event_at": "2026-11-16T08:10:00Z",
+    ], id: "spoke")
+    #expect(spoke.status(at: .now) == .working)
+    let idle = try agent(["state": "idle", "working_unverified_since": "2026-11-16T08:00:00Z"], id: "idle")
+    #expect(!idle.isWorkingUnverified)
+    // The unit is in progress, but its stage is not running.
+    let unit = try #require(FleetBoard.works(groups: [], agents: [TendHostedAgent(host: host, agent: silent, pane: nil)]).first)
+    #expect(unit.stages.first?.state == .waiting)
+    let group = TendWorkGroup(
+        identity: TendWorkIdentity(workspaceID: "ws", workID: "w"), pipelineRun: nil,
+        participants: [TendHostedAgent(host: host, agent: silent, pane: nil)]
+    )
+    #expect(group.workingCount == 0)
+}
+
+@Test func aLocalRunMakesThisMacTheOwnerEvenWithEveryPaneClosed() throws {
+    let local = TendFleetHostIdentity(alias: "mba", local: true, state: "online", mode: "control")
+    let group = TendWorkGroup(
+        identity: TendWorkIdentity(workspaceID: "ws", workID: "fleet-home"),
+        pipelineRun: try run(aliases: ["impl": "done"]),
+        participants: [],
+        ownerHost: local
+    )
+    let work = FleetBoard.work(for: group, now: .now)
+    #expect(work.ownerHost == local)
+    #expect(work.ownerCandidates == [local])
+}
+
+@Test func aWorkWithoutAKnownOwnerAsksItsOwnAgentsHostsNotItsHelpers() throws {
+    let other = TendFleetHostIdentity(alias: "studio", local: false, state: "online", mode: "control")
+    let mine = TendHostedAgent(host: host, agent: try agent([:], id: "impl"), pane: try pane("%1", alias: "impl"))
+    let theirs = TendHostedAgent(host: other, agent: try agent([:], id: "review"), pane: try pane("%2", alias: "review"))
+    let group = TendWorkGroup(
+        identity: TendWorkIdentity(workspaceID: "ws", workID: "fleet-home"),
+        pipelineRun: nil, participants: [mine, theirs]
+    )
+    var work = FleetBoard.work(for: group, now: .now)
+    #expect(work.ownerHost == nil)
+    #expect(work.ownerCandidates.map(\.alias) == ["mini", "studio"])
+    work.helpers = [TendHostedAgent(host: TendFleetHostIdentity(alias: "far", local: false, state: "online", mode: "control"),
+                                    agent: try agent([:], id: "helper"), pane: nil)]
+    #expect(work.ownerCandidates.map(\.alias) == ["mini", "studio"])
+}
+
+@Test func onlyASingleHostHoldingTheRecordIsWrittenTo() {
+    typealias Status = TaskFinishModel.OwnerStatus
+    let a = TendFleetHostIdentity(alias: "a", local: false, state: "online", mode: "control")
+    let b = TendFleetHostIdentity(alias: "b", local: false, state: "online", mode: "control")
+    // One holds the record; the other only runs a pane of the task.
+    var decision = TaskFinishModel.owner([(a, Status(accepted: true, owner: true)), (b, Status(accepted: false, owner: false))])
+    #expect(decision.owner == a)
+    #expect(decision.accepted)
+    // An older tendd says only `accepted`, which is about its own record.
+    decision = TaskFinishModel.owner([(a, Status(accepted: true, owner: nil)), (b, nil)])
+    #expect(decision.owner == a)
+    // Two hosts hold a record of that name: neither is written to.
+    decision = TaskFinishModel.owner([(a, Status(accepted: true, owner: true)), (b, Status(accepted: false, owner: true))])
+    #expect(decision.owner == nil)
+    #expect(!decision.accepted)
+    #expect(decision.ambiguous == ["a", "b"])
+    // Nobody answered: nothing is proved.
+    decision = TaskFinishModel.owner([(a, nil), (b, nil)])
+    #expect(decision.owner == nil)
+    #expect(decision.ambiguous.isEmpty)
+}

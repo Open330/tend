@@ -61,6 +61,18 @@ const SERVER_START_TIMEOUT: Duration = Duration::from_secs(10);
 /// invocation so the daemon and the user's interactive shell see byte-
 /// identical output. `en_US.UTF-8` is universally available on macOS;
 /// `C.UTF-8` would work on recent macOS too but is less portable.
+/// tmux's `#{pane_dead}`: `Some(false)` for `0` (alive), `Some(true)` for
+/// `1` (its process exited), and `None` for anything else, an empty or
+/// unknown value included: neither alive nor dead is proved.
+#[must_use]
+pub fn parse_pane_dead(value: &str) -> Option<bool> {
+    match value.trim() {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    }
+}
+
 pub fn tmux_command() -> Command {
     let mut cmd = Command::new(tmux_binary());
     cmd.env("LC_ALL", "en_US.UTF-8");
@@ -1498,6 +1510,15 @@ pub(crate) fn parse_pane_pid_map(stdout: &str) -> std::collections::HashMap<u32,
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pane_dead_is_known_only_for_zero_and_one() {
+        assert_eq!(super::parse_pane_dead("0"), Some(false));
+        assert_eq!(super::parse_pane_dead("1\n"), Some(true));
+        assert_eq!(super::parse_pane_dead(""), None);
+        assert_eq!(super::parse_pane_dead("2"), None);
+        assert_eq!(super::parse_pane_dead("#{pane_dead}"), None);
+    }
+
     use super::*;
 
     #[test]

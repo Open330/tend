@@ -4,6 +4,10 @@ struct TendWorkGroup: Identifiable, Equatable, Sendable {
     let identity: TendWorkIdentity
     let pipelineRun: TendPipelineRun?
     let participants: [TendHostedAgent]
+    /// The host whose tendd holds this Work's record and Run, when that is
+    /// known for certain: this Mac's, for a Run its own daemon lists. nil
+    /// when only pane stamps tie agents to the Work.
+    var ownerHost: TendFleetHostIdentity? = nil
 
     var id: TendWorkIdentity { identity }
     var workspaceID: String { identity.workspaceID }
@@ -39,7 +43,7 @@ struct TendWorkGroup: Identifiable, Equatable, Sendable {
 
     var workingCount: Int {
         participants.lazy.filter {
-            $0.agent.state == "working" || $0.agent.state == "starting"
+            ($0.agent.state == "working" && !$0.agent.isWorkingUnverified) || $0.agent.state == "starting"
         }.count
     }
 
@@ -225,6 +229,8 @@ extension TendExecutionSnapshot {
         }
         var assigned = Set<String>()
         var groups: [TendWorkGroup] = []
+        // `pipelineRuns` are this Mac's tendd's own: its host owns them.
+        let localHost = hosts.first(where: \.local)?.identity
 
         for run in pipelineRuns {
             let participants = visible.filter { participant in
@@ -246,7 +252,8 @@ extension TendExecutionSnapshot {
                 TendWorkGroup(
                     identity: run.identity,
                     pipelineRun: run,
-                    participants: participants.sorted(by: Self.participantComesBefore)
+                    participants: participants.sorted(by: Self.participantComesBefore),
+                    ownerHost: localHost
                 )
             )
         }

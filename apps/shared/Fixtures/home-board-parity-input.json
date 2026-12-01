@@ -54,6 +54,18 @@
                 "state": "stopped",
                 "last_prompt": "gone",
                 "state_entered_at": "2026-11-16T08:59:00Z"
+              },
+              {
+                "agent_session_id": "u",
+                "kind": "codex",
+                "pane": "%5",
+                "tmux_socket": "s",
+                "cwd": "/w/tend",
+                "state": "working",
+                "last_prompt": "Resume the migration",
+                "state_entered_at": "2026-11-15T20:00:00Z",
+                "last_activity_at": "2026-11-15T20:00:00Z",
+                "working_unverified_since": "2026-11-16T08:00:00Z"
               }
             ],
             "panes": [
@@ -93,6 +105,19 @@
                 "pane_index": "0",
                 "current_path": "/w/tend",
                 "current_command": "codex",
+                "session_id": "$1",
+                "title": ""
+              },
+              {
+                "pane_id": "%5",
+                "socket": "s",
+                "session": "w",
+                "window_id": "@1",
+                "window_index": "4",
+                "window_name": "a",
+                "pane_index": "4",
+                "current_path": "/w/tend",
+                "current_command": "claude",
                 "session_id": "$1",
                 "title": ""
               }

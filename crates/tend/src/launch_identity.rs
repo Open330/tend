@@ -651,7 +651,9 @@ pub struct PaneLaunch {
     pub workspace: String,
     pub work: String,
     pub pending: bool,
-    pub dead: bool,
+    /// `#{pane_dead}`: `Some(false)` alive, `Some(true)` exited, `None`
+    /// unknown (neither proved). Only a proved-alive pane binds.
+    pub dead: Option<bool>,
     pub pid: Option<u32>,
     pub server_start: Option<u64>,
 }
@@ -683,7 +685,7 @@ impl PaneMarks for SystemPaneMarks {
             workspace: fields[1].to_owned(),
             work: fields[2].to_owned(),
             pending: !fields[3].is_empty(),
-            dead: fields[4] != "0",
+            dead: crate::tmux::parse_pane_dead(fields[4]),
             pid: fields[5].parse().ok(),
             server_start: fields[6].parse().ok(),
         })
@@ -693,7 +695,7 @@ impl PaneMarks for SystemPaneMarks {
 fn live_launch(record: &LaunchRecord, mark: &PaneLaunch) -> bool {
     !record.failed
         && !mark.pending
-        && !mark.dead
+        && mark.dead == Some(false)
         && mark.launch_id == record.launch_id
         && record.work.as_ref().is_some_and(|work| {
             mark.workspace.eq_ignore_ascii_case(&work.workspace_id)
@@ -827,7 +829,7 @@ impl LaunchIdentities {
         let now = marks.read(&endpoint, pane)?;
         if now.launch_id != record.launch_id
             || now.pending
-            || now.dead
+            || now.dead != Some(false)
             || !now.workspace.eq_ignore_ascii_case(&work.workspace_id)
             || !now.work.eq_ignore_ascii_case(&work.work_id)
         {
@@ -940,7 +942,7 @@ mod tests {
             workspace: "web".into(),
             work: "TASK-1".into(),
             pending: false,
-            dead: false,
+            dead: Some(false),
             pid: None,
             server_start: None,
         }))
@@ -1134,8 +1136,12 @@ mod tests {
         placeholder.0.as_mut().unwrap().pending = true;
         assert!(bound_in(&identities, &bound_record(), &placeholder).is_none());
         let mut dead = runs(LAUNCH);
-        dead.0.as_mut().unwrap().dead = true;
+        dead.0.as_mut().unwrap().dead = Some(true);
         assert!(bound_in(&identities, &bound_record(), &dead).is_none());
+        // An empty or unexpected `#{pane_dead}` proves neither: no binding.
+        let mut unknown = runs(LAUNCH);
+        unknown.0.as_mut().unwrap().dead = None;
+        assert!(bound_in(&identities, &bound_record(), &unknown).is_none());
         let mut other = runs(LAUNCH);
         other.0.as_mut().unwrap().work = "TASK-2".into();
         assert!(bound_in(&identities, &bound_record(), &other).is_none());
