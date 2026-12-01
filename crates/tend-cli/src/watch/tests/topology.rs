@@ -1255,7 +1255,7 @@ fn latest_updates_reorder_windows_without_changing_selected_target() {
             .find(|target| match &target.key {
                 TopologyNodeKey::Window(key) => view == WatchView::Window && key.window_id == "@2",
                 TopologyNodeKey::Pane(key) => view == WatchView::Pane && key.pane_id == "%2",
-                TopologyNodeKey::Session(_) => false,
+                TopologyNodeKey::Session(_) | TopologyNodeKey::Paneless { .. } => false,
             })
             .unwrap()
             .key;
@@ -1468,6 +1468,7 @@ fn tree_search_and_attention_keep_matching_ancestors() {
         TopologyNodeKey::Session(key) => key.endpoint.socket == "default",
         TopologyNodeKey::Window(key) => key.session.endpoint.socket == "default",
         TopologyNodeKey::Pane(key) => key.window.session.endpoint.socket == "default",
+        TopologyNodeKey::Paneless { .. } => false,
     }));
 
     app.search_query.clear();
@@ -1577,7 +1578,9 @@ fn pane_duration_sort_uses_state_age_not_agent_lifetime() {
         .into_iter()
         .filter_map(|target| match target.key {
             TopologyNodeKey::Pane(key) => Some(key.pane_id),
-            TopologyNodeKey::Session(_) | TopologyNodeKey::Window(_) => None,
+            TopologyNodeKey::Session(_)
+            | TopologyNodeKey::Window(_)
+            | TopologyNodeKey::Paneless { .. } => None,
         })
         .collect::<Vec<_>>();
     assert_eq!(pane_ids, vec!["%2", "%1"]);
@@ -2110,7 +2113,7 @@ fn spawn_composer_only_edits_a_window_name_for_session_targets() {
 }
 
 #[test]
-fn agents_idle_over_a_day_fold_into_earlier_and_e_shows_them() {
+fn agents_idle_over_a_day_show_by_default_and_shift_e_toggles_the_fold() {
     let panes = vec![
         fake_topology_pane("default", "$1", "live", "@1", "LIVE", 0, "%1", 0),
         fake_topology_pane("default", "$1", "live", "@1", "LIVE", 0, "%2", 1),
@@ -2146,6 +2149,15 @@ fn agents_idle_over_a_day_fold_into_earlier_and_e_shows_them() {
             .map(|target| format!("{:?}", target.key))
             .collect()
     };
+    let shown = visible(&app);
+    assert_eq!(app.earlier_hidden(), 0);
+    assert!(shown.iter().any(|key| key.contains("$2")), "{shown:?}");
+    assert!(shown.iter().any(|key| key.contains("%2")), "{shown:?}");
+
+    handle_event(
+        Event::Key(KeyEvent::new(KeyCode::Char('E'), KeyModifiers::SHIFT)),
+        &mut app,
+    );
     let folded = visible(&app);
     assert_eq!(app.earlier_hidden(), 2);
     assert!(!folded.iter().any(|key| key.contains("$2")), "{folded:?}");
@@ -2175,4 +2187,63 @@ fn agents_idle_over_a_day_fold_into_earlier_and_e_shows_them() {
     app.search_query = "old".into();
     assert_eq!(app.earlier_hidden(), 0);
     assert!(visible(&app).iter().any(|key| key.contains("$2")));
+}
+
+#[test]
+fn shift_p_toggles_paneless_rows_across_layouts_without_a_daemon_refresh() {
+    let mut agent = topology_agent(
+        "detached-review",
+        "%2",
+        "default",
+        AgentState::Idle,
+        "old",
+        2,
+    );
+    agent.pane = None;
+    let key = TopologyNodeKey::Paneless {
+        kind: agent.kind,
+        session_id: agent.session_id.clone(),
+    };
+    let mut app = App::with_config(WatchConfig {
+        view: WatchView::Pane,
+        ..WatchConfig::default()
+    });
+    app.set_data(
+        vec![agent],
+        vec![fake_topology_pane(
+            "default", "$1", "live", "@1", "LIVE", 0, "%1", 0,
+        )],
+    );
+    let shown = |app: &App| app.tree_targets().iter().any(|target| target.key == key);
+    assert!(!shown(&app));
+    assert_eq!(app.paneless_hidden, 1);
+
+    app.apply_layout(WatchLayout::Work);
+    app.apply_view(WatchView::Window);
+    assert_eq!(app.paneless_hidden, 1);
+    let selected = app.selected_node_key();
+    handle_event(
+        Event::Key(KeyEvent::new(KeyCode::Char('P'), KeyModifiers::SHIFT)),
+        &mut app,
+    );
+    assert!(shown(&app));
+    assert_eq!(app.paneless_hidden, 0);
+    assert_eq!(app.selected_node_key(), selected);
+    app.apply_layout(WatchLayout::Tree);
+    assert!(shown(&app));
+
+    select_tree_key(&mut app, &key);
+    assert!(matches!(
+        handle_event(
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            &mut app
+        ),
+        Action::NotApplicable("attach: selected node has no pane")
+    ));
+    handle_event(
+        Event::Key(KeyEvent::new(KeyCode::Char('P'), KeyModifiers::SHIFT)),
+        &mut app,
+    );
+    assert!(!shown(&app));
+    assert_eq!(app.paneless_hidden, 1);
 }

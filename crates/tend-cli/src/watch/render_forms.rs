@@ -548,6 +548,7 @@ pub(super) fn render_spawn(f: &mut Frame, area: Rect, app: &App) {
         .title(Span::styled(
             match spawn.target.as_ref() {
                 Some(TopologyNodeKey::Session(_)) => " new window + first agent ",
+                Some(TopologyNodeKey::Paneless { .. }) => " new agent ",
                 Some(TopologyNodeKey::Window(_) | TopologyNodeKey::Pane(_)) => {
                     " new sibling agent pane "
                 }

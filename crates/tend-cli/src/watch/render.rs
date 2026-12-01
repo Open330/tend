@@ -25,6 +25,9 @@ pub(crate) fn render(f: &mut Frame, app: &mut App) {
     let tree_targets = tree_targets.as_deref();
     app.visible_spinner_active = if let Some(targets) = tree_targets {
         targets.iter().any(|target| {
+            if let Some(agent) = app.paneless_agent(&target.key) {
+                return matches!(agent.state, AgentState::Working | AgentState::Starting);
+            }
             app.topology.find(&target.key).is_some_and(|node| {
                 tree_node_states(node)
                     .into_iter()
@@ -744,7 +747,8 @@ fn render_body(f: &mut Frame, area: Rect, app: &mut App, tree_targets: Option<&[
                 }
                 TopologyNodeKey::Session(_)
                 | TopologyNodeKey::Window(_)
-                | TopologyNodeKey::Pane(_) => None,
+                | TopologyNodeKey::Pane(_)
+                | TopologyNodeKey::Paneless { .. } => None,
             }
         })
     } else {

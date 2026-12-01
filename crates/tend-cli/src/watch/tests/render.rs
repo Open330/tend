@@ -757,12 +757,8 @@ fn footer_shows_paneless_hidden_count() {
         .map(ratatui::buffer::Cell::symbol)
         .collect();
     assert!(
-        dump.contains("+2 paneless"),
+        dump.contains("P show 2 paneless"),
         "footer must surface the hidden paneless count",
-    );
-    assert!(
-        dump.contains("--include-paneless"),
-        "footer must hint at the override flag",
     );
 }
 

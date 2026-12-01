@@ -499,6 +499,14 @@ fn tree_node_age(
 const WINDOW_ACTIVITY_SUMMARY_LIMIT: usize = 2;
 const WINDOW_ACTIVITY_ITEM_CHARS: usize = 42;
 
+fn paneless_label(agent: &Agent) -> String {
+    format!(
+        "[paneless] {} {}",
+        agent_kind_short(agent.kind),
+        agent.session_id
+    )
+}
+
 fn topology_agent_summary(agent: &Agent, layout: WatchLayout) -> String {
     let raw = if layout == WatchLayout::Swarm {
         swarm_topology_agent_summary(agent)
@@ -790,6 +798,16 @@ pub(super) fn render_work_table(f: &mut Frame, area: Rect, app: &mut App, target
     let rows: Vec<Row> = targets
         .iter()
         .filter_map(|target| {
+            if let Some(agent) = app.paneless_agent(&target.key) {
+                return Some(Row::new(columns.iter().map(|column| match column {
+                    WorkTableColumn::State => Cell::from(Text::from(Line::from(
+                        state_summary_gutter_spans([agent.state], theme, spin),
+                    ))),
+                    WorkTableColumn::Work => Cell::from(paneless_label(agent)),
+                    WorkTableColumn::Cwd => Cell::from(agent.cwd.clone().unwrap_or_default()),
+                    _ => Cell::default(),
+                })));
+            }
             let node = app.topology.find(&target.key)?;
             let TopologyNodeRef::Window(window) = node else {
                 return None;
@@ -916,6 +934,20 @@ fn render_topology_table(
     let rows: Vec<Row> = targets
         .iter()
         .filter_map(|target| {
+            if let Some(agent) = app.paneless_agent(&target.key) {
+                return Some(Row::new(columns.iter().map(|column| match column {
+                    TopologyTableColumn::State => Cell::from(Text::from(Line::from(
+                        state_summary_gutter_spans([agent.state], theme, spin),
+                    ))),
+                    TopologyTableColumn::Node => Cell::from(paneless_label(agent)),
+                    TopologyTableColumn::Age => {
+                        Cell::from(relative_time(agent.state_entered_at, now))
+                    }
+                    TopologyTableColumn::Summary => {
+                        Cell::from(topology_agent_summary(agent, app.watch_cfg.layout))
+                    }
+                })));
+            }
             let node = app.topology.find(&target.key)?;
             let cells = columns
                 .iter()

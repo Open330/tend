@@ -738,6 +738,20 @@ impl App {
             .collect()
     }
 
+    fn cached_agents_for_rebuild(&self) -> Vec<Agent> {
+        let mut agents = self.current_agents();
+        if self.watch_cfg.hide_paneless {
+            agents.extend(
+                self.topology
+                    .unassigned_agents
+                    .iter()
+                    .filter(|agent| agent.pane.is_none() && agent.kind != AgentKind::Task)
+                    .cloned(),
+            );
+        }
+        agents
+    }
+
     /// Diff the current agent states against the previous snapshot and record a
     /// [`Pulse`] for any transition worth flashing (done / error), and append
     /// durable entries to the in-process event inbox. Disabling animation
@@ -969,9 +983,7 @@ impl App {
             return;
         }
         let selected = self.selection_identity_for_rebuild();
-        let paneless_hidden = self.paneless_hidden;
-        let paneless_attention = self.paneless_attention;
-        let agents = self.current_agents();
+        let agents = self.cached_agents_for_rebuild();
         let panes = self.panes.clone();
         let sessions = self.sessions.clone();
         let session_activity = self.session_activity.clone();
@@ -982,12 +994,6 @@ impl App {
         self.expanded_nodes.clear();
         self.tree_expansion_initialized = false;
         self.set_data_with_sessions(agents, panes, sessions, session_activity);
-        // Hidden paneless agents are not present in `current_agents()`, so a
-        // cache-only view rebuild cannot recount them. Preserve the counts
-        // until the next full daemon refresh supplies the complete agent set.
-        self.paneless_hidden = paneless_hidden;
-        self.paneless_attention = paneless_attention;
-
         if let Some(selected) = selected {
             self.restore_selection(Some(selected));
         }
@@ -1077,7 +1083,7 @@ impl App {
             self.previous_layout = self.watch_cfg.layout;
         }
         let selected = self.selection_identity_for_rebuild();
-        let agents = self.current_agents();
+        let agents = self.cached_agents_for_rebuild();
         let panes = self.panes.clone();
         let sessions = self.sessions.clone();
         let activity = self.session_activity.clone();
@@ -1181,6 +1187,7 @@ impl App {
             return;
         };
         match key {
+            TopologyNodeKey::Paneless { .. } => {}
             TopologyNodeKey::Session(session) => {
                 if matches!(self.watch_cfg.view, WatchView::Window | WatchView::Pane) {
                     self.expanded_nodes
@@ -1217,7 +1224,9 @@ impl App {
 
     pub(super) fn tree_targets(&self) -> Vec<TreeTarget> {
         if self.watch_cfg.layout == WatchLayout::Work {
-            return self.work_targets();
+            let mut targets = self.work_targets();
+            self.append_paneless_targets(&mut targets);
+            return targets;
         }
         let query = self.search_query.trim().to_lowercase();
         let filtering = !query.is_empty() || self.attention_only;
@@ -1324,7 +1333,46 @@ impl App {
                 }
             }
         }
+        self.append_paneless_targets(&mut targets);
         targets
+    }
+
+    fn append_paneless_targets(&self, targets: &mut Vec<TreeTarget>) {
+        if self.watch_cfg.hide_paneless {
+            return;
+        }
+        let query = self.search_query.trim().to_lowercase();
+        targets.extend(
+            self.topology
+                .unassigned_agents
+                .iter()
+                .filter(|agent| {
+                    agent.pane.is_none()
+                        && (!self.attention_only || agent_needs_attention(agent.state))
+                        && super::agent_matches_query(agent, &[], &query)
+                })
+                .map(|agent| TreeTarget {
+                    key: TopologyNodeKey::Paneless {
+                        kind: agent.kind,
+                        session_id: agent.session_id.clone(),
+                    },
+                    compacted_window: None,
+                    depth: 0,
+                    is_last_sibling: true,
+                    parent_is_last_sibling: true,
+                    has_children: false,
+                    expanded: false,
+                }),
+        );
+    }
+
+    pub(super) fn paneless_agent(&self, key: &TopologyNodeKey) -> Option<&Agent> {
+        let TopologyNodeKey::Paneless { kind, session_id } = key else {
+            return None;
+        };
+        self.topology.unassigned_agents.iter().find(|agent| {
+            agent.pane.is_none() && agent.kind == *kind && agent.session_id == *session_id
+        })
     }
 
     /// One row per Work, in the sibling order the tree would have used.
@@ -1452,7 +1500,10 @@ impl App {
             }
             TopologyNodeRef::Pane(pane) => (pane.node_key(), RenameLevel::Pane, pane.title.clone()),
         };
-        if !crate::mux_control::supported(key.endpoint().host) {
+        if !key
+            .endpoint()
+            .is_some_and(|endpoint| crate::mux_control::supported(endpoint.host))
+        {
             self.set_hint("rename is unavailable for this backend", HintLevel::Warn);
             return;
         }
@@ -1683,7 +1734,7 @@ impl App {
                     TopologyNodeKey::Window(window) => {
                         vec![TopologyNodeKey::Session(window.session.clone())]
                     }
-                    TopologyNodeKey::Session(_) => Vec::new(),
+                    TopologyNodeKey::Session(_) | TopologyNodeKey::Paneless { .. } => Vec::new(),
                 };
                 for ancestor in ancestors {
                     if let Some(index) =
@@ -2377,6 +2428,19 @@ impl App {
     pub(super) fn toggle_earlier(&mut self) {
         let selected = self.selected_identity();
         self.watch_cfg.show_earlier = !self.watch_cfg.show_earlier;
+        self.restore_selection(selected);
+    }
+
+    pub(super) fn toggle_paneless(&mut self) {
+        let selected = self.selection_identity_for_rebuild();
+        let agents = self.cached_agents_for_rebuild();
+        self.watch_cfg.hide_paneless = !self.watch_cfg.hide_paneless;
+        self.set_data_with_sessions(
+            agents,
+            self.panes.clone(),
+            self.sessions.clone(),
+            self.session_activity.clone(),
+        );
         self.restore_selection(selected);
     }
 
