@@ -50,6 +50,7 @@ impl CollaborationStore {
             || input.user_authorized
             || from.console
             || to.accepts_peer_work()
+            || self.has_live_pending_worker_grant(to).await
         {
             return None;
         }

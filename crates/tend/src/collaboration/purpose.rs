@@ -236,6 +236,36 @@ impl CollaborationStore {
             .find(|g| g.owns_session(participant))
             .is_some_and(|g| g.purpose == LaunchPurpose::Worker)
     }
+    /// An exact pending recipient may already have a worker launch grant
+    /// before its first hook. Ordinary worker wake still rechecks the full
+    /// pane and process binding in `enrich_launch_purposes`.
+    pub(super) async fn has_live_pending_worker_grant(&self, recipient: &Participant) -> bool {
+        if !is_pending_session(&recipient.agent_session_id) {
+            return false;
+        }
+        let fences: Vec<_> = self
+            .purposes
+            .read()
+            .await
+            .iter()
+            .filter(|grant| {
+                grant.consumed_by.is_none()
+                    && grant.purpose == LaunchPurpose::Worker
+                    && grant.room == recipient.room
+                    && grant.pane == recipient.pane
+                    && grant.socket == recipient.socket
+                    && grant.kind == recipient.agent_kind
+            })
+            .filter_map(|grant| grant.fence.clone())
+            .collect();
+        if fences.is_empty() {
+            return false;
+        }
+        tokio::task::spawn_blocking(move || fences.iter().any(ProcessFence::is_current))
+            .await
+            .unwrap_or(false)
+    }
+
     pub(super) async fn worker_launch_binding(&self, id: &str) -> Option<String> {
         self.purposes
             .read()
