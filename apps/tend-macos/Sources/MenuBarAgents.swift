@@ -65,15 +65,30 @@ struct TendMenuBarInputs: Equatable {
     let agents: [Agent]
     let unread: Set<TendWatchPaneIdentity>
     let connection: AppModel.ConnectionState
+    /// The usage chip as it would be drawn (nil when hidden).
+    let usage: TendMenuBarChip?
 
-    init(hosted: [TendHostedAgent], unread: Set<TendWatchPaneIdentity>, connection: AppModel.ConnectionState) {
-        agents = hosted.map { hosted in
+    init(hosted: [TendHostedAgent], unread: Set<TendWatchPaneIdentity>, connection: AppModel.ConnectionState,
+         usage: TendMenuBarChip? = nil) {
+        self.init(agents: Self.agents(hosted), unread: unread, connection: connection, usage: usage)
+    }
+
+    /// `agents` from `agents(_:)`, which an observer can keep while the
+    /// snapshot it came from is unchanged.
+    init(agents: [Agent], unread: Set<TendWatchPaneIdentity>, connection: AppModel.ConnectionState,
+         usage: TendMenuBarChip?) {
+        self.agents = agents
+        self.unread = unread
+        self.connection = connection
+        self.usage = usage
+    }
+
+    static func agents(_ hosted: [TendHostedAgent]) -> [Agent] {
+        hosted.map { hosted in
             let item = TendMenuBarAgent(hosted: hosted, unread: false)
             return Agent(id: item.id, stamp: TendUnreadRules.stamp(hosted.agent), status: item.status,
                          name: item.name, kind: hosted.agent.kind, host: hosted.host, pane: hosted.pane)
         }
-        self.unread = unread
-        self.connection = connection
     }
 }
 

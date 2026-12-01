@@ -619,6 +619,10 @@ pub(super) enum RequestBody {
     FleetSnapshot {
         #[serde(default)]
         selector: Option<String>,
+        /// Only these host aliases (`fleet_host_revisions_v1`); absent means
+        /// every selected host.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hosts: Option<Vec<String>>,
     },
     /// Long-lived notification stream for changes to the central Fleet cache.
     /// Payloads are deliberately tiny; clients fetch one coherent filtered
@@ -1350,6 +1354,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     "fleet_v1",
     "fleet_raw_capture_v1",
     "fleet_subscribe",
+    crate::fleet::FLEET_HOST_REVISIONS_CAPABILITY,
     "fleet_wait_reply",
     "collaboration_update",
     "collaboration_peer_recovery",
@@ -1623,6 +1628,9 @@ pub struct Response {
     pub config: Option<crate::config_file::ConfigDocument>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fleet: Option<FleetSnapshot>,
+    /// Content stamp of each host in `fleet` (`fleet_host_revisions_v1`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fleet_revisions: Option<std::collections::BTreeMap<String, u64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fleet_result: Option<FleetCommandResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1806,6 +1814,7 @@ impl Response {
             ask_providers: None,
             config: None,
             fleet: None,
+            fleet_revisions: None,
             fleet_result: None,
             pipeline_runs: None,
             pipeline_run: None,

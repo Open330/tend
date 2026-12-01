@@ -14,6 +14,17 @@ struct TendFleetHostDecodeCache {
     /// The hosts of a `fleet_snapshot` response, or nil when `response` is
     /// not a successful one in the expected shape.
     mutating func hosts(fromResponse response: Data) throws -> [TendFleetHost]? {
+        try decode(response, partial: false)?.hosts
+    }
+
+    /// The hosts of a `fleet_snapshot` response and their content stamps
+    /// (empty from a daemon without `fleet_host_revisions_v1`). `partial`: the
+    /// response carries only some hosts, so the cached bytes of the others
+    /// are kept for the next full read.
+    mutating func decode(
+        _ response: Data,
+        partial: Bool
+    ) throws -> (hosts: [TendFleetHost], revisions: [String: UInt64])? {
         guard let scan = TendFleetSnapshotScanner.scan(response) else { return nil }
         let decoder = JSONDecoder()
         // Everything but the hosts' contents is checked by the decoder the
@@ -24,6 +35,7 @@ struct TendFleetHostDecodeCache {
         envelope.append(response[scan.array.upperBound...])
         guard let checked = try? decoder.decode(TendIPCResponse.self, from: envelope),
               checked.ok, checked.fleet != nil else { return nil }
+        let revisions = checked.fleetRevisions ?? [:]
         let slices = scan.hosts
         var hosts: [TendFleetHost] = []
         var cached: [(bytes: Data, host: TendFleetHost)] = []
@@ -49,9 +61,14 @@ struct TendFleetHostDecodeCache {
             hosts.append(host)
             cached.append((bytes, host))
         }
-        previous = cached
+        if partial {
+            let replaced = Set(hosts.map(\.alias))
+            previous = previous.filter { !replaced.contains($0.host.alias) } + cached
+        } else {
+            previous = cached
+        }
         lastDecodedCount = decoded
-        return hosts
+        return (hosts, revisions)
     }
 
     mutating func reset() {
@@ -281,5 +298,24 @@ enum TendFleetSnapshotScanner {
             at += 1
             return true
         }
+    }
+}
+
+/// Folds a `fleet_snapshot` narrowed to some hosts into the Fleet on screen.
+enum TendFleetDelta {
+    enum Result: Equatable {
+        case merged([TendFleetHost])
+        /// A requested host is missing from the answer, or new to the
+        /// Fleet: only a whole read keeps membership and order right.
+        case needsFullRead
+    }
+
+    static func merge(_ read: [TendFleetHost], requested: [String], into current: [TendFleetHost]) -> Result {
+        let byAlias = Dictionary(read.map { ($0.alias, $0) }, uniquingKeysWith: { _, last in last })
+        guard requested.allSatisfy({ byAlias[$0] != nil }),
+              byAlias.keys.allSatisfy({ alias in current.contains { $0.alias == alias } }) else {
+            return .needsFullRead
+        }
+        return .merged(current.map { byAlias[$0.alias] ?? $0 })
     }
 }

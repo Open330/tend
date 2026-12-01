@@ -262,7 +262,12 @@ coalesce한 다음 coherent filtered snapshot을 한 번만 가져옵니다. ser
 먼저 stream을 설치하고 client는 직후 fresh snapshot을 가져와 시작 시점의 event 유실을
 막습니다. refresh는 75ms 동안 합치고 초당 최대 4번으로 제한합니다. 최신 daemon에서는
 15초의 느린 reconcile poll만 유지하고 `fleet_subscribe`가 없는 예전 daemon에서는 1초
-polling으로 fallback합니다. idle 화면은 초당 최대 한 번만 그리고 입력이나 상태 변경은
+polling으로 fallback합니다. `fleet_host_revisions_v1`을 지원하는 daemon은 공개되는 host 변경마다
+`content_revision`을 붙입니다(daemon당 카운터 하나, 시작 시각으로 시작하므로 재시작해도
+계속 커집니다). `fleet_snapshot`은 `hosts` 목록을 받고, snapshot과 같은 lock 아래에서 읽은
+host별 stamp를 `fleet_revisions`로 돌려줍니다. 같거나 더 새로운 stamp를 이미 가진 client는
+그 update를 건너뛰고, 아니면 그 host만 읽습니다. timestamp나 latency 같은 조용한 기록은
+stamp를 바꾸지 않지만, state나 error가 조용히 바뀌면 공개합니다. idle 화면은 초당 최대 한 번만 그리고 입력이나 상태 변경은
 즉시 반영합니다.
 
 local adapter는 Store transition을 직접 구독하고 `refresh_secs`마다 backend topology를
