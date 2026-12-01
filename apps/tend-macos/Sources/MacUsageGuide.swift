@@ -25,9 +25,8 @@ struct MacUsageGuide: Decodable, Sendable {
         let keywords: [String]
 
         var searchableText: String {
-            let practiceText = (practices ?? []).flatMap { [$0.scenario, $0.question, $0.explanation] + $0.options }
-            return ([title, summary] + keywords + sections.map(\.searchableText)
-                + practiceText + (links ?? []).map(\.label)).joined(separator: " ")
+            ([title, summary] + keywords + sections.map(\.searchableText)
+                + (practices ?? []).map(\.searchableText) + (links ?? []).map(\.label)).joined(separator: " ")
         }
     }
 
@@ -37,6 +36,10 @@ struct MacUsageGuide: Decodable, Sendable {
         let options: [String]
         let answer: Int
         let explanation: String
+
+        var searchableText: String {
+            ([scenario, question, explanation] + options).joined(separator: " ")
+        }
     }
 
     struct Resource: Decodable, Sendable {
@@ -46,41 +49,70 @@ struct MacUsageGuide: Decodable, Sendable {
 
     static let windowID = "mac-usage-guide"
 
-    func matching(_ query: String, alternate: Self? = nil) -> [Lesson] {
-        let tokens = Self.searchTokens(query)
-        guard !tokens.isEmpty else { return lessons }
-        return lessons.filter { lesson in
-            let translated = alternate?.lessons.first { $0.id == lesson.id }
-            let text = [lesson.searchableText, translated?.searchableText].compactMap { $0 }.joined(separator: " ")
-            return tokens.allSatisfy { text.localizedStandardContains($0) }
+    enum Destination: Hashable {
+        case topic
+        case section(Int)
+        case practice(Int)
+        case noResults
+    }
+
+    struct SearchResult: Identifiable {
+        let lesson: Lesson
+        let destination: Destination
+        var id: String { lesson.id }
+
+        var detail: String? {
+            switch destination {
+            case .section(let index): lesson.sections[index].title
+            case .practice(let index): lesson.practices?[index].question
+            default: nil
+            }
         }
     }
-    func matchingSection(in lesson: Lesson, query: String, alternate: Self? = nil) -> Int? {
+
+    func search(_ query: String, alternate: Self? = nil) -> [SearchResult] {
         let tokens = Self.searchTokens(query)
-        guard !tokens.isEmpty else { return nil }
-
+        guard !tokens.isEmpty else { return lessons.map { SearchResult(lesson: $0, destination: .topic) } }
         let queryWords = Set(tokens.map(Self.normalizedWord))
-        let translated = alternate?.lessons.first { $0.id == lesson.id }
-        var bestMatch: (index: Int, score: Int)?
-        for index in lesson.sections.indices {
-            var headings = lesson.sections[index].searchHeadings
-            var text = lesson.sections[index].searchableText
-            if let translated, translated.sections.indices.contains(index) {
-                let section = translated.sections[index]
-                headings += section.searchHeadings
-                text += " " + section.searchableText
-            }
-            guard tokens.allSatisfy({ text.localizedStandardContains($0) }) else { continue }
+        let phrase = " " + tokens.map(Self.normalizedWord).joined(separator: " ") + " "
 
-            let headingWords = Self.searchTokens(headings.joined(separator: " ")).map(Self.normalizedWord)
-            let bodyWords = Self.searchTokens(text).map(Self.normalizedWord)
-            // Prefer complete words, especially in titles or task-specific aliases.
-            let score = queryWords.intersection(headingWords).count + queryWords.intersection(bodyWords).count
-            if bestMatch.map({ score > $0.score }) ?? true {
-                bestMatch = (index, score)
-            }
+        func score(_ text: String, headings: String) -> Int? {
+            guard tokens.allSatisfy({ text.localizedStandardContains($0) }) else { return nil }
+            let words = Self.searchTokens(text).map(Self.normalizedWord)
+            let headingWords = Self.searchTokens(headings).map(Self.normalizedWord)
+            let normalizedText = " " + words.joined(separator: " ") + " "
+            let phraseBonus = normalizedText.contains(phrase) ? queryWords.count * 2 : 0
+            return 1 + phraseBonus + queryWords.intersection(words).count + queryWords.intersection(headingWords).count
         }
-        return bestMatch?.index
+
+        let results: [(result: SearchResult, score: Int)] = lessons.compactMap { lesson in
+            let translated = alternate?.lessons.first { $0.id == lesson.id }
+            var destination = Destination.topic
+            var bestScore = 0
+            for (index, section) in lesson.sections.enumerated() {
+                let other = translated?.sections.indices.contains(index) == true ? translated?.sections[index] : nil
+                let text = section.searchableText + " " + (other?.searchableText ?? "")
+                let headings = (section.searchHeadings + (other?.searchHeadings ?? [])).joined(separator: " ")
+                if let rank = score(text, headings: headings), rank > bestScore {
+                    destination = .section(index)
+                    bestScore = rank
+                }
+            }
+            let translatedPractices = translated?.practices ?? []
+            for (index, practice) in (lesson.practices ?? []).enumerated() {
+                let other = translatedPractices.indices.contains(index) ? translatedPractices[index] : nil
+                let text = practice.searchableText + " " + (other?.searchableText ?? "")
+                if let rank = score(text, headings: practice.question + " " + (other?.question ?? "")),
+                   rank > bestScore {
+                    destination = .practice(index)
+                    bestScore = rank
+                }
+            }
+            let text = lesson.searchableText + " " + (translated?.searchableText ?? "")
+            guard bestScore > 0 || tokens.allSatisfy({ text.localizedStandardContains($0) }) else { return nil }
+            return (SearchResult(lesson: lesson, destination: destination), bestScore)
+        }
+        return results.sorted { $0.score > $1.score }.map(\.result)
     }
 
     private static func normalizedWord(_ word: String) -> String {
@@ -116,8 +148,8 @@ struct MacUsageGuideView: View {
     @State private var selection: String?
     @State private var query = ""
     @FocusState private var searchFocused: Bool
-    @FocusState private var focusedHeading: Int?
-    @AccessibilityFocusState private var accessibleHeading: Int?
+    @FocusState private var focusedHeading: MacUsageGuide.Destination?
+    @AccessibilityFocusState private var accessibleHeading: MacUsageGuide.Destination?
 
     init(language: String = Bundle.main.preferredLocalizations.first ?? "en", initialTopic: String? = nil) {
         guide = try? MacUsageGuide.load(language: language)
@@ -125,12 +157,14 @@ struct MacUsageGuideView: View {
         _selection = State(initialValue: initialTopic)
     }
 
-    private var filtered: [MacUsageGuide.Lesson] {
-        guide?.matching(query, alternate: alternate) ?? []
+    private var results: [MacUsageGuide.SearchResult] {
+        guide?.search(query, alternate: alternate) ?? []
     }
 
     var body: some View {
         if let guide {
+            let hits = results
+            let selectedHit = hits.first { $0.id == selection }
             HSplitView {
                 VStack(alignment: .leading, spacing: 0) {
                     VStack(alignment: .leading, spacing: 6) {
@@ -149,10 +183,7 @@ struct MacUsageGuideView: View {
                                 .accessibilityLabel("Search the guide")
                                 .focused($searchFocused)
                                 .onSubmit {
-                                    guard let lesson = filtered.first(where: { $0.id == selection }),
-                                          let section = guide.matchingSection(in: lesson, query: query, alternate: alternate)
-                                    else { return }
-                                    focusSection(section)
+                                    focusDestination(selectedHit?.destination ?? .noResults)
                                 }
                             Text(verbatim: "⌘F")
                                 .font(.caption)
@@ -166,7 +197,8 @@ struct MacUsageGuideView: View {
                     .padding(12)
                     ScrollView {
                         VStack(spacing: 2) {
-                            ForEach(filtered) { lesson in
+                            ForEach(hits) { hit in
+                                let lesson = hit.lesson
                                 Button {
                                     selection = lesson.id
                                 } label: {
@@ -174,8 +206,8 @@ struct MacUsageGuideView: View {
                                         Text(verbatim: lesson.title)
                                             .foregroundStyle(.primary)
                                             .fontWeight(selection == lesson.id ? .semibold : .regular)
-                                        if let section = guide.matchingSection(in: lesson, query: query, alternate: alternate) {
-                                            Text(verbatim: lesson.sections[section].title)
+                                        if let detail = hit.detail {
+                                            Text(verbatim: detail)
                                                 .font(.caption)
                                                 .foregroundStyle(.secondary)
                                         }
@@ -197,38 +229,49 @@ struct MacUsageGuideView: View {
                         }
                         .padding(.horizontal, 8)
                     }
-                    if filtered.isEmpty {
-                        Text("No matching topics").foregroundStyle(.secondary).padding(12)
+                    if hits.isEmpty {
+                        Text("No matching topics")
+                            .foregroundStyle(.secondary)
+                            .padding(12)
+                            .focusable()
+                            .focused($focusedHeading, equals: .noResults)
+                            .accessibilityFocused($accessibleHeading, equals: .noResults)
                     }
                 }
                 .frame(minWidth: 195, idealWidth: 220, maxWidth: 255)
 
-                if let lesson = filtered.first(where: { $0.id == selection }) {
+                if let hit = selectedHit {
+                    let lesson = hit.lesson
                     ScrollViewReader { proxy in
-                        let section = guide.matchingSection(in: lesson, query: query, alternate: alternate)
                         ScrollView {
                             lessonContent(lesson, related: lesson.related.compactMap { id in
                                 guide.lessons.first { $0.id == id }
                             }, jumpToSection: {
-                                proxy.scrollTo($0, anchor: .top)
-                                focusSection($0)
+                                let destination = MacUsageGuide.Destination.section($0)
+                                proxy.scrollTo(destination, anchor: .top)
+                                focusDestination(destination)
                             })
                                 .frame(maxWidth: 660, alignment: .leading)
                                 .padding(28)
                                 .frame(maxWidth: .infinity, alignment: .top)
                         }
                         .onAppear {
-                            if let section { proxy.scrollTo(section, anchor: .top) }
+                            if hit.destination != .topic { proxy.scrollTo(hit.destination, anchor: .top) }
                         }
-                        .onChange(of: section) { section in
-                            proxy.scrollTo(section ?? -1, anchor: .top)
+                        .onChange(of: hit.destination) { destination in
+                            proxy.scrollTo(destination, anchor: .top)
+                        }
+                        .onChange(of: focusedHeading) { destination in
+                            if let destination, destination != .noResults {
+                                proxy.scrollTo(destination, anchor: .top)
+                            }
                         }
                     }
                     .id(lesson.id)
                     .frame(minWidth: 400)
                 } else {
                     VStack(alignment: .leading, spacing: 10) {
-                        if filtered.isEmpty {
+                        if hits.isEmpty {
                             Text("Try a screen name or a shorter search.")
                             Button("Clear search") { query = "" }
                         } else {
@@ -240,12 +283,18 @@ struct MacUsageGuideView: View {
                 }
             }
             .onAppear { selectAvailableLesson() }
-            .onChange(of: query) { _ in selectAvailableLesson() }
+            .onChange(of: query) { updated in
+                if updated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    selectAvailableLesson()
+                } else {
+                    selection = results.first?.id
+                }
+            }
             .onChange(of: selection) { id in
                 guard let window = NSApp.keyWindow else { return }
                 if let lesson = guide.lessons.first(where: { $0.id == id }) {
                     announceGuideMessage(in: window, String(localized: "Guide topic: \(lesson.title)"))
-                } else if filtered.isEmpty {
+                } else if hits.isEmpty {
                     announceGuideMessage(in: window, String(localized: "No matching topics"))
                 }
             }
@@ -260,8 +309,8 @@ struct MacUsageGuideView: View {
     }
 
     private func selectAvailableLesson() {
-        if !filtered.contains(where: { $0.id == selection }) {
-            selection = filtered.first?.id
+        if !results.contains(where: { $0.id == selection }) {
+            selection = results.first?.id
         }
     }
 
@@ -270,9 +319,9 @@ struct MacUsageGuideView: View {
         selection = id
     }
 
-    private func focusSection(_ index: Int) {
-        focusedHeading = index
-        accessibleHeading = index
+    private func focusDestination(_ destination: MacUsageGuide.Destination) {
+        focusedHeading = destination
+        accessibleHeading = destination
     }
 
     private func lessonContent(
@@ -284,7 +333,10 @@ struct MacUsageGuideView: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text(verbatim: lesson.title)
                     .font(TendType.page)
+                    .focusable()
+                    .focused($focusedHeading, equals: .topic)
                     .accessibilityAddTraits(.isHeader)
+                    .accessibilityFocused($accessibleHeading, equals: .topic)
                 Text(verbatim: lesson.summary)
                     .foregroundStyle(.secondary)
                 if lesson.id == "first-task", related.contains(where: { $0.id == "practice" }) {
@@ -303,23 +355,25 @@ struct MacUsageGuideView: View {
                     .menuStyle(.borderlessButton)
                 }
             }
-            .id(-1)
+            .id(MacUsageGuide.Destination.topic)
             ForEach(Array(lesson.sections.enumerated()), id: \.offset) { index, section in
                 VStack(alignment: .leading, spacing: 8) {
                     Text(verbatim: section.title)
                         .font(.headline)
                         .focusable()
-                        .focused($focusedHeading, equals: index)
+                        .focused($focusedHeading, equals: .section(index))
                         .accessibilityAddTraits(.isHeader)
-                        .accessibilityFocused($accessibleHeading, equals: index)
+                        .accessibilityFocused($accessibleHeading, equals: .section(index))
                     ForEach(section.paragraphs.indices, id: \.self) { index in
                         guideParagraph(section.paragraphs[index]).textSelection(.enabled)
                     }
                 }
-                .id(index)
+                .id(MacUsageGuide.Destination.section(index))
             }
             if let practices = lesson.practices {
-                MacGuidePracticeView(practices: practices)
+                MacGuidePracticeView(
+                    practices: practices, focusedHeading: $focusedHeading, accessibleHeading: $accessibleHeading
+                )
             }
             if !related.isEmpty {
                 Divider()
@@ -391,6 +445,8 @@ struct MacGuidePracticeProgress {
 
 private struct MacGuidePracticeView: View {
     let practices: [MacUsageGuide.Practice]
+    let focusedHeading: FocusState<MacUsageGuide.Destination?>.Binding
+    let accessibleHeading: AccessibilityFocusState<MacUsageGuide.Destination?>.Binding
     @State private var progress = MacGuidePracticeProgress()
 
     var body: some View {
@@ -399,7 +455,12 @@ private struct MacGuidePracticeView: View {
                 let practice = practices[index]
                 VStack(alignment: .leading, spacing: 9) {
                     Text(verbatim: practice.scenario).foregroundStyle(.secondary)
-                    Text(verbatim: practice.question).font(.headline).accessibilityAddTraits(.isHeader)
+                    Text(verbatim: practice.question)
+                        .font(.headline)
+                        .focusable()
+                        .focused(focusedHeading, equals: .practice(index))
+                        .accessibilityAddTraits(.isHeader)
+                        .accessibilityFocused(accessibleHeading, equals: .practice(index))
                     ForEach(practice.options.indices, id: \.self) { option in
                         Button {
                             progress.choose(option, for: index)
@@ -429,6 +490,7 @@ private struct MacGuidePracticeView: View {
                 }
                 .padding(14)
                 .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 9))
+                .id(MacUsageGuide.Destination.practice(index))
             }
             Button("Reset practice") {
                 progress.reset()

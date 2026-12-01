@@ -8703,6 +8703,16 @@
         }
       }
     },
+    "Configured launch arguments are unavailable. Check Agents settings and the provider approval policy before starting." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "설정된 실행 인자를 읽을 수 없습니다. 시작하기 전에 에이전트 설정과 프로바이더 승인 정책을 확인하세요."
+          }
+        }
+      }
+    },
     "Continue" : {
       "localizations" : {
         "ko" : {

@@ -96,6 +96,14 @@ struct NewAgentView: View {
                         Text("Turning this off bypasses approval prompts where supported. Configured provider options still apply.")
                             .font(TendType.meta)
                             .foregroundStyle(.secondary)
+                        if nativeProviderPermissions, launcher.launchSettings == nil {
+                            Label(
+                                "Configured launch arguments are unavailable. Check Agents settings and the provider approval policy before starting.",
+                                systemImage: "exclamationmark.triangle"
+                            )
+                            .font(TendType.meta)
+                            .foregroundStyle(.orange)
+                        }
                     }
                     Toggle("Override provider options for this launch", isOn: $overridesOptions)
                     if overridesOptions {
