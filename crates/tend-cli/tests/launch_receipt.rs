@@ -920,15 +920,16 @@ fn an_unverifiable_pending_pane_is_kept_and_a_dead_one_is_left_alone() {
         "-F",
         "#{pane_id}\t#{@tend_agent_work_id}",
     ]);
-    let ours: Vec<_> = agents
+    // Only the two left behind carry the Work: both kept, nothing started.
+    let mut ours: Vec<_> = agents
         .lines()
         .filter(|line| line.ends_with(&work))
+        .map(|line| line.split('\t').next().unwrap_or_default().to_owned())
         .collect();
-    assert_eq!(
-        ours,
-        vec![format!("{unknown}\t{work}")],
-        "kept, and nothing started: {agents}"
-    );
+    ours.sort();
+    let mut expected = vec![unknown.clone(), dead.clone()];
+    expected.sort();
+    assert_eq!(ours, expected, "kept, and nothing started: {agents}");
 
     // With the unverifiable pane gone, only the exited one is left.
     scratch.tmux(&["kill-pane", "-t", &unknown]);
