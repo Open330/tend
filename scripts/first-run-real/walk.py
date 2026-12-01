@@ -115,7 +115,7 @@ while time.time() < deadline:
         attached = True
         detour("Tend opened the waiting agent's pane in this terminal")
     if task is None:
-        m = re.search(r"(?:Started|Already running) task (\S+)", text)
+        m = re.search(r"(?:Started|Already running) task (?:\S+/)?(\S+)", text)
         if m:
             task = m.group(1)
     if workspace is None:

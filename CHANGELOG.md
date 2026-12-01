@@ -25,7 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not see a Codex task at all. Scripts get a warning with the command.
 - Create PR on a task whose changes are not committed says where they are
   and the command that commits them. `tend init` no longer marks a missing
-  `cargo` red for a release install.
+  `cargo` red for a release install. `tend new` prints the task as
+  `workspace/TASK-…`, the name `tend work pr` and `tend work cleanup` take.
 
 ### Added
 

@@ -126,9 +126,10 @@ pub(super) async fn run(
         } else {
             "Started"
         };
+        // The full name: `tend work pr` and `tend work cleanup` take it.
         println!(
             "{verb} task {} in {place} (pane {pane})",
-            task.identity.work_id
+            task.identity.key()
         );
         if task.needs_you {
             println!("The agent is waiting for you in pane {pane}.");
