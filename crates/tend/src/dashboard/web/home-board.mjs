@@ -303,7 +303,7 @@ function agentUnit(agent, host, lane, overrides = {}) {
     since: agent.state_entered_at || agent.last_activity_at || null,
     pane: agent.pane || null,
     socket: agent.tmux_socket || null,
-    agents: [{ kind: agent.kind, name: kindName(agent.kind), product: productOf(agent.kind), state: agent.state, host: host.alias, pane: host.local ? agent.pane || null : null, socket: host.local ? agent.tmux_socket || null : null, session: agent.agent_session_id || null, since: agent.state_entered_at || null, owner: `${kindName(agent.kind)} · ${host.alias}`, remote: !host.local, status: agent.awaiting_reply ? { key: "status", status: "asked" } : null }],
+    agents: [{ kind: agent.kind, name: kindName(agent.kind), product: productOf(agent.kind), state: agent.state, host: host.alias, pane: host.local ? agent.pane || null : null, socket: host.local ? agent.tmux_socket || null : null, session: agent.agent_session_id || null, targetPane: agent.pane || null, targetSocket: agent.tmux_socket || null, since: agent.state_entered_at || null, owner: `${kindName(agent.kind)} · ${host.alias}`, remote: !host.local, status: agent.awaiting_reply ? { key: "status", status: "asked" } : null }],
     ...overrides,
   };
 }
@@ -311,7 +311,7 @@ function agentUnit(agent, host, lane, overrides = {}) {
 /// A waiting agent from the queue (it stopped on a question in its pane).
 function waitingUnit(item, host, index) {
   const found = findAgent(index, host.alias, item.session_id, item.pane, item.tmux_socket);
-  const agent = found?.agent || { kind: item.agent_kind, pane: item.pane, tmux_socket: item.tmux_socket, state: item.state };
+  const agent = found?.agent || { kind: item.agent_kind, pane: item.pane, tmux_socket: item.tmux_socket, state: item.state, agent_session_id: item.session_id };
   const message = firstLine(item.message);
   return agentUnit(agent, host, "needsYou", {
     id: `${host.alias}:${item.session_id || item.pane || ""}`,
@@ -625,6 +625,8 @@ function serverAgent(ref) {
     needsAttention: ref?.needs_attention === true,
     pane: ref?.local ? ref?.pane || null : null,
     socket: ref?.local ? ref?.socket || null : null,
+    targetPane: ref?.pane || null,
+    targetSocket: ref?.socket || null,
     remote: !ref?.local,
   };
 }
@@ -864,6 +866,23 @@ export function replyTarget(unit) {
   else if (unit.lane === "finished" && (focus.state === "idle" || focus.state === "done")) kind = "sendBack";
   if (!kind) return null;
   return { kind, session: focus.session || null, state: focus.state || null, since: focus.since || null, owner: focus.owner || focus.name || focus.kind || "", pane: focus.pane, socket: focus.socket || null };
+}
+
+/// A terminal handoff can name a remote agent even when Home cannot act there.
+export function blockerHandoff(agent, { note = "", permission = false } = {}) {
+  if (!agent) return "inspectBlockedRun";
+  if (permission || note === "Provider permission requested"
+      || note.startsWith("Claude approval required:") || note.startsWith("codex permission:")) return "reviewAgentPermission";
+  if (note.startsWith("Open the agent to answer")) return "respondInAgent";
+  if (agent.status?.status === "limited") return "switchOrWait";
+  if (agent.state === "waiting_choice") return "chooseInAgent";
+  if (agent.state === "waiting_input" || agent.status?.status === "asked") return "answerAgentQuestion";
+  return "inspectBlockedAgent";
+}
+
+export function blockerTarget(...parts) {
+  const address = parts.filter(Boolean);
+  return address.length > 1 ? address.join(" · ") : null;
 }
 
 /// A draft's target is still the agent at the same question.

@@ -85,7 +85,11 @@ struct FleetQuickLookView: View {
         VStack(alignment: .leading, spacing: 14) {
             header
             if let hosted {
-                if ["waiting_input", "waiting_choice"].contains(hosted.agent.state), hosted.pane != nil {
+                let canControl = FleetBlockerAction.canControl(hosted, model: model)
+                let providerWait = FleetChoicePanel<EmptyView>.providerWait(hosted)
+                if (canControl || (hosted.host.local && providerWait)),
+                   ["waiting_input", "waiting_choice"].contains(hosted.agent.state),
+                   hosted.pane != nil || providerWait {
                     // The screen decides: option buttons or the answer field.
                     FleetChoicePanel(model: model, hosted: hosted) {
                         if showsReply, let work {
@@ -95,8 +99,14 @@ struct FleetQuickLookView: View {
                     summary(hosted)
                 } else {
                     summary(hosted)
-                    if showsReply, let work {
+                    if canControl, showsReply, let work {
                         FleetReplyField(work: work, draft: $draft, submit: submit)
+                    }
+                }
+                if hosted.agent.status.needsAttention {
+                    FleetBlockerAction(model: model, hosted: hosted) {
+                        dismiss()
+                        openFull($0)
                     }
                 }
             } else {
@@ -114,7 +124,7 @@ struct FleetQuickLookView: View {
                 Spacer()
                 Button("Close") { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                if let hosted {
+                if let hosted, !hosted.agent.status.needsAttention {
                     Button(hosted.pane == nil ? "Open Agent" : "Open Pane") {
                         dismiss()
                         openFull(hosted)

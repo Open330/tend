@@ -125,10 +125,19 @@ struct DecisionCard: View {
                 if case .result = decision.kind {
                     ResultChanges(decision: decision, autoLoad: autoLoadChanges)
                 }
-                if case .waiting(let entry) = decision.kind,
-                   decision.hostIsLocal, let approvals = entry.providerApprovals, !approvals.isEmpty {
-                    ForEach(approvals) { approval in
-                        ProviderApprovalCard(approval: approval)
+                if case .waiting(let entry) = decision.kind {
+                    let approvals = entry.providerApprovals ?? []
+                    if decision.hostIsLocal {
+                        ForEach(approvals) { approval in
+                            ProviderApprovalCard(approval: approval)
+                        }
+                    }
+                    if !decision.hostIsLocal || !model.operates || approvals.isEmpty
+                        || approvals.contains(where: { model.failures[$0.id] != nil }) {
+                        BlockerHandoffView(
+                            handoff: BlockerHandoff(state: entry.state, note: entry.message ?? "", permission: !approvals.isEmpty),
+                            address: BlockerHandoff.target(decision.host, entry.sessionID, entry.pane)
+                        )
                     }
                 } else if decision.decidable && decision.isStartItem && !model.operates {
                     // Retry, Edit draft and Discard operate the host: this
@@ -138,7 +147,7 @@ struct DecisionCard: View {
                         .foregroundStyle(TendInk.secondary)
                         .accessibilityIdentifier("askOperator")
                 } else if !decision.decidable {
-                    Label(notHere, systemImage: "desktopcomputer")
+                    Label(String(localized: "Decide this on \(decision.host)."), systemImage: "desktopcomputer")
                         .font(TendType.meta)
                         .foregroundStyle(TendInk.secondary)
                         .accessibilityIdentifier("notDecidable")
@@ -179,13 +188,6 @@ struct DecisionCard: View {
         .disabled(busy)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(focused ? "focusedCard" : "card")
-    }
-
-    private var notHere: String {
-        switch decision.kind {
-        case .waiting: String(localized: "Open the agent to answer")
-        default: String(localized: "Decide this on \(decision.host).")
-        }
     }
 
     /// The kind's icon and word, "Sending…" while a decision is in flight,

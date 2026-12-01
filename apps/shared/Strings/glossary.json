@@ -45,7 +45,16 @@
     { "id": "cause.paneGone", "en": "Pane gone", "ko": "페인 없음", "mac": "Pane gone", "ios": "Pane gone", "web": "causes.pane_gone" },
 
     { "id": "pane.open", "en": "Open Pane", "ko": "페인 열기", "mac": "Open Pane", "web": "openPane" },
-    { "id": "pane.answerIn", "en": "Answer in Pane", "ko": "페인에서 답하기", "mac": "Answer in Pane", "web": "answerInPane" },
+    { "id": "blocker.choice", "en": "Choose an option in the agent.", "ko": "에이전트에서 옵션을 선택하세요.", "mac": "Choose an option in the agent.", "web": "chooseInAgent", "ios": "Choose an option in the agent." },
+    { "id": "blocker.copyTarget", "en": "Copy Target", "ko": "대상 복사", "mac": "Copy Target", "web": "copyTarget", "ios": "Copy Target" },
+    { "id": "blocker.permission", "en": "Review the permission request in the agent.", "ko": "에이전트에서 권한 요청을 검토하세요.", "mac": "Review the permission request in the agent.", "web": "reviewAgentPermission", "ios": "Review the permission request in the agent." },
+    { "id": "blocker.respond", "en": "Respond to the prompt in the agent.", "ko": "에이전트에 표시된 요청에 응답하세요.", "mac": "Respond to the prompt in the agent.", "web": "respondInAgent", "ios": "Respond to the prompt in the agent." },
+    { "id": "blocker.answer", "en": "Answer the agent’s question.", "ko": "에이전트의 질문에 답하세요.", "mac": "Answer the agent’s question.", "web": "answerAgentQuestion", "ios": "Answer the agent’s question." },
+    { "id": "blocker.account", "en": "Switch accounts or wait for the limit to reset.", "ko": "계정을 바꾸거나 사용 한도가 초기화될 때까지 기다리세요.", "mac": "Switch accounts or wait for the limit to reset.", "web": "switchOrWait", "ios": "Switch accounts or wait for the limit to reset." },
+    { "id": "blocker.inspectAgent", "en": "Inspect the agent to see what blocked it.", "ko": "에이전트에서 무엇이 진행을 막고 있는지 확인하세요.", "mac": "Inspect the agent to see what blocked it.", "web": "inspectBlockedAgent", "ios": "Inspect the agent to see what blocked it." },
+    { "id": "blocker.inspectRun", "en": "Inspect the blocked run.", "ko": "진행이 막힌 실행을 확인하세요.", "mac": "Inspect the blocked run.", "web": "inspectBlockedRun", "ios": "Inspect the blocked run." },
+    { "id": "blocker.copied", "en": "Target Copied", "ko": "대상을 복사했습니다", "mac": "Target Copied", "web": "targetCopied", "ios": "Target Copied" },
+    { "id": "blocker.useTargetHost", "en": "Use Tend for Mac or a terminal on the target host.", "ko": "Mac용 Tend 또는 대상 호스트의 터미널을 사용하세요.", "web": "useTargetHost", "ios": "Use Tend for Mac or a terminal on the target host." },
 
     { "id": "host.online", "en": "Online", "ko": "온라인", "mac": "Online", "ios": "Online", "web": "hostStates.online" },
     { "id": "host.offline", "en": "Offline", "ko": "오프라인", "mac": "Offline", "ios": "Offline", "web": "hostStates.offline" },
