@@ -40,6 +40,7 @@ mod devices;
 pub(crate) mod home;
 #[cfg(feature = "dashboard")]
 mod oidc;
+#[cfg(feature = "dashboard")]
 pub(crate) mod older;
 #[cfg(feature = "dashboard")]
 pub mod operator;

@@ -2497,6 +2497,7 @@ pub fn host_from_snapshot(snapshot: &Value) -> BoardHost {
 
 #[cfg(feature = "dashboard")]
 mod later;
+#[cfg(feature = "dashboard")]
 pub(crate) use later::cards;
 #[cfg(feature = "dashboard")]
 pub use later::{turn_summary, LaterChoice, LaterRequest};
