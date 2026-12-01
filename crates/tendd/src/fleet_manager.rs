@@ -1111,6 +1111,7 @@ async fn collect_local_snapshot(
         panes,
         sessions,
         backends: local_backend_info(backends),
+        pipeline_runs: Vec::new(),
     }
 }
 
@@ -1689,6 +1690,7 @@ impl HostTask {
                     panes: Vec::new(),
                     sessions: Vec::new(),
                     backends: hello.backends.clone(),
+                    pipeline_runs: Vec::new(),
                 });
             })
             .await;
@@ -2849,6 +2851,7 @@ mod tests {
             panes: Vec::new(),
             sessions: Vec::new(),
             backends: Vec::new(),
+            pipeline_runs: Vec::new(),
         };
         let host = local_host(&cfg, NodeId::generate(), 9, remote, None);
         assert!(host.local);
@@ -2883,6 +2886,7 @@ mod tests {
                     panes: Vec::new(),
                     sessions: Vec::new(),
                     backends: Vec::new(),
+                    pipeline_runs: Vec::new(),
                 },
                 None,
             ))
@@ -3130,6 +3134,7 @@ mod tests {
             panes: Vec::new(),
             sessions: Vec::new(),
             backends: Vec::new(),
+            pipeline_runs: Vec::new(),
         };
         let stale_scan = tend::fleet::RemoteSnapshot {
             revision: 1,
@@ -3138,6 +3143,7 @@ mod tests {
             panes: Vec::new(),
             sessions: Vec::new(),
             backends: Vec::new(),
+            pipeline_runs: Vec::new(),
         };
 
         let merged = merge_remote_snapshot(Some(current), stale_scan);

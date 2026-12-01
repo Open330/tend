@@ -799,6 +799,14 @@ struct TendFleetHost: Decodable, Hashable, Identifiable, Sendable {
 struct TendRemoteSnapshot: Decodable, Hashable, Sendable {
     let agents: [TendAgent]
     let panes: [TendPaneInfo]
+    /// The host's own durable Runs: each names a Work whose record that
+    /// host's tendd holds. nil from an older relay.
+    var pipelineRuns: [TendPipelineRun]? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case agents, panes
+        case pipelineRuns = "pipeline_runs"
+    }
 }
 
 struct TendPaneCapture: Sendable {

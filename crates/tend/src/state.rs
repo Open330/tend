@@ -378,9 +378,15 @@ pub const WORKING_UNVERIFIED_CAPABILITY: &str = "working_unverified_v1";
 /// without output, before tend calls its state Unknown.
 pub const STALE_WORKING_AFTER: time::Duration = time::Duration::hours(3);
 
-/// A `Working` row the unverified sweep reads its pane's output time for
-/// ([`Store::unverified_working_candidates`]). Its keys fence the mark: a
-/// row that moved on since is left alone.
+/// When the unverified sweep starts sampling a silent row's pane, so the
+/// output evidence spans the whole [`STALE_WORKING_AFTER`] window by the
+/// time the event silence does.
+pub const UNVERIFIED_SAMPLE_AFTER: time::Duration = time::Duration::minutes(30);
+
+/// A `Working` row the unverified sweep samples pane output for
+/// ([`Store::unverified_working_candidates`]). Every field fences the
+/// mark: a row whose pane, server, state stretch or events moved on since
+/// it was read is left alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnverifiedCandidate {
     pub session_id: String,
@@ -388,24 +394,18 @@ pub struct UnverifiedCandidate {
     pub tmux_socket: Option<String>,
     pub state_entered_at: OffsetDateTime,
     pub last_event_at: Option<OffsetDateTime>,
-}
-
-impl UnverifiedCandidate {
-    fn matches(&self, agent: &Agent) -> bool {
-        agent.state == AgentState::Working
-            && agent.state_entered_at == self.state_entered_at
-            && agent.last_event_at == self.last_event_at
-            && agent.pane.as_deref() == Some(self.pane.as_str())
-    }
+    /// Since when neither an event nor a state change came.
+    pub quiet_since: OffsetDateTime,
+    /// The mark the row shows now ([`Agent::working_unverified`]).
+    pub marked: Option<OffsetDateTime>,
 }
 
 /// Whether `agent` is a row whose `Working` tend may stop vouching for:
-/// silent past `threshold` by events and by state changes, its state not
-/// set by a provider hook or record, in a plain tmux pane whose output
-/// time tmux can report.
+/// silent for `silent_for` by events and by state changes, its state not
+/// set by a provider hook or record, in a plain tmux pane.
 fn unverified_working_candidate(
     agent: &Agent,
-    threshold: time::Duration,
+    silent_for: time::Duration,
     now: OffsetDateTime,
 ) -> Option<UnverifiedCandidate> {
     use crate::provenance::StateSource;
@@ -415,7 +415,7 @@ fn unverified_working_candidate(
     let quiet_since = agent.last_event_at.map_or(agent.state_entered_at, |event| {
         event.max(agent.state_entered_at)
     });
-    if now - quiet_since < threshold {
+    if now - quiet_since < silent_for {
         return None;
     }
     if agent.state_source.is_some_and(|provenance| {
@@ -436,6 +436,8 @@ fn unverified_working_candidate(
         tmux_socket: agent.tmux_socket.clone(),
         state_entered_at: agent.state_entered_at,
         last_event_at: agent.last_event_at,
+        quiet_since,
+        marked: agent.working_unverified(),
     })
 }
 
@@ -2609,53 +2611,68 @@ impl Store {
         out
     }
 
-    /// The `Working` rows the unverified sweep should read pane output
-    /// for: those silent past `threshold` ([`unverified_working_candidate`]).
+    /// The `Working` rows the unverified sweep should sample pane output
+    /// for: those silent for [`UNVERIFIED_SAMPLE_AFTER`]
+    /// ([`unverified_working_candidate`]).
     pub async fn unverified_working_candidates(
         &self,
-        threshold: time::Duration,
         now: OffsetDateTime,
     ) -> Vec<UnverifiedCandidate> {
         self.agents
             .read()
             .await
             .values()
-            .filter_map(|agent| unverified_working_candidate(agent, threshold, now))
+            .filter_map(|agent| unverified_working_candidate(agent, UNVERIFIED_SAMPLE_AFTER, now))
             .collect()
     }
 
-    /// Mark the candidates whose pane printed nothing past `threshold`
-    /// (`last_output`, from tmux) as no longer vouched for, and clear the
-    /// mark on every other row. A candidate tmux could not answer for
-    /// (`None`), or one that moved on since it was read, keeps its mark
-    /// as it is until the next sweep. Returns the rows whose shown mark
-    /// changed.
+    /// Mark the candidates silent for `threshold` whose own pane has shown
+    /// the same output for as long (`output_since`: since when the sweep
+    /// has seen it unchanged) as no longer vouched for, and clear the mark
+    /// on every other row. Under the write lock each candidate is checked
+    /// again, its server included: one that moved on, or that is no longer
+    /// eligible, is left as it is. A candidate with no sample (`None`:
+    /// tmux could not say) keeps its mark. Returns the rows whose shown
+    /// mark changed.
     pub async fn settle_unverified_working(
         &self,
         observed: Vec<(UnverifiedCandidate, Option<OffsetDateTime>)>,
         threshold: time::Duration,
         now: OffsetDateTime,
     ) -> usize {
-        // tmux could not say for these: whatever they showed, they keep.
-        let unanswered: HashSet<String> = observed
-            .iter()
-            .filter(|(_, last_output)| last_output.is_none())
-            .map(|(candidate, _)| candidate.session_id.clone())
-            .collect();
-        let quiet: HashMap<String, UnverifiedCandidate> = observed
+        let observed: HashMap<String, (UnverifiedCandidate, Option<OffsetDateTime>)> = observed
             .into_iter()
-            .filter(|(_, last_output)| last_output.is_some_and(|at| now - at >= threshold))
-            .map(|(candidate, _)| (candidate.session_id.clone(), candidate))
+            .map(|(candidate, output_since)| {
+                (candidate.session_id.clone(), (candidate, output_since))
+            })
             .collect();
         let mut agents = self.agents.write().await;
         let mut changed = 0_usize;
         for agent in agents.values_mut() {
-            let next = match quiet.get(&agent.session_id) {
-                Some(candidate) if candidate.matches(agent) => {
-                    Some(agent.working_unverified().unwrap_or(now))
+            let next = match observed.get(&agent.session_id) {
+                Some((candidate, output_since)) => {
+                    let current = unverified_working_candidate(agent, UNVERIFIED_SAMPLE_AFTER, now);
+                    if current
+                        .as_ref()
+                        .map(|c| (&c.pane, &c.tmux_socket, c.state_entered_at, c.last_event_at))
+                        != Some((
+                            &candidate.pane,
+                            &candidate.tmux_socket,
+                            candidate.state_entered_at,
+                            candidate.last_event_at,
+                        ))
+                    {
+                        // Moved on, or another pane or server now: the
+                        // sample is not this row's. The next sweep decides.
+                        continue;
+                    }
+                    let Some(output_since) = output_since else {
+                        continue;
+                    };
+                    let quiet = now - candidate.quiet_since >= threshold
+                        && now - *output_since >= threshold;
+                    quiet.then(|| agent.working_unverified().unwrap_or(now))
                 }
-                Some(_) => continue,
-                None if unanswered.contains(&agent.session_id) => continue,
                 None => None,
             };
             if agent.working_unverified_since == next {
@@ -7156,28 +7173,29 @@ mod tests {
         hookless_working(&store, "quiet", "%1", 4).await;
         hookless_working(&store, "printing", "%2", 4).await;
         hookless_working(&store, "recent", "%3", 1).await;
-        let candidates = store
-            .unverified_working_candidates(STALE_WORKING_AFTER, now)
-            .await;
+        hookless_working(&store, "fresh", "%4", 0).await;
+        let candidates = store.unverified_working_candidates(now).await;
         let mut sessions: Vec<_> = candidates.iter().map(|c| c.session_id.clone()).collect();
         sessions.sort();
-        // An hour of silence is not enough to stop vouching.
-        assert_eq!(sessions, ["printing", "quiet"]);
-        let quiet_output = now - time::Duration::hours(5);
+        // Sampling starts after half an hour of silence.
+        assert_eq!(sessions, ["printing", "quiet", "recent"]);
+        let unchanged_for = |session: &str| match session {
+            "quiet" | "recent" => Some(now - time::Duration::hours(5)),
+            _ => Some(now - time::Duration::minutes(2)),
+        };
         let observed = candidates
             .into_iter()
             .map(|candidate| {
-                let output = (candidate.session_id == "quiet")
-                    .then_some(quiet_output)
-                    .or(Some(now - time::Duration::minutes(2)));
-                (candidate, output)
+                let since = unchanged_for(&candidate.session_id);
+                (candidate, since)
             })
             .collect();
         let mut rx = store.subscribe();
         let changed = store
             .settle_unverified_working(observed, STALE_WORKING_AFTER, now)
             .await;
-        assert_eq!(changed, 1, "only the pane that printed nothing");
+        // "recent" printed nothing, but its events are an hour old: kept.
+        assert_eq!(changed, 1, "only the row silent in events and output");
         let quiet = store.by_session("quiet").await.unwrap();
         assert_eq!(quiet.working_unverified(), Some(now));
         assert_eq!(quiet.state, AgentState::Working, "the state itself is kept");
@@ -7189,13 +7207,19 @@ mod tests {
             .unwrap()
             .working_unverified()
             .is_none());
+        assert!(store
+            .by_session("recent")
+            .await
+            .unwrap()
+            .working_unverified()
+            .is_none());
         // On the wire, for clients that count Working.
         let wire = serde_json::to_value(&quiet).unwrap();
         assert!(wire["working_unverified_since"].is_string());
 
         // One failed tmux read does not take the mark away.
         let again = store
-            .unverified_working_candidates(STALE_WORKING_AFTER, now)
+            .unverified_working_candidates(now)
             .await
             .into_iter()
             .filter(|candidate| candidate.session_id == "quiet")
@@ -7233,44 +7257,50 @@ mod tests {
     async fn the_unverified_mark_needs_a_hookless_tmux_row_that_has_not_moved_on() {
         let store = Store::shared();
         let now = OffsetDateTime::now_utc();
+        let long_quiet = Some(now - time::Duration::hours(5));
         hookless_working(&store, "hooked", "%1", 4).await;
         hookless_working(&store, "moved", "%2", 4).await;
+        hookless_working(&store, "remapped", "%3", 4).await;
         {
             let mut agents = store.agents.write().await;
             // A provider hook set this Working: tend has its word for it.
             agents.get_mut("hooked").unwrap().state_source = Some(
                 crate::provenance::StateProvenance::new(crate::provenance::StateSource::Hook, now),
             );
+            agents.get_mut("remapped").unwrap().tmux_socket = Some("/tmp/a".into());
         }
-        let candidates = store
-            .unverified_working_candidates(STALE_WORKING_AFTER, now)
-            .await;
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].session_id, "moved");
-        // The row moved on between the read and the mark: left alone.
+        let candidates = store.unverified_working_candidates(now).await;
+        let mut sessions: Vec<_> = candidates.iter().map(|c| c.session_id.clone()).collect();
+        sessions.sort();
+        assert_eq!(sessions, ["moved", "remapped"]);
         {
             let mut agents = store.agents.write().await;
+            // Moved on between the read and the mark.
             agents.get_mut("moved").unwrap().state_entered_at = now;
+            // Same numeric pane, another tmux server: the sample is not its.
+            agents.get_mut("remapped").unwrap().tmux_socket = Some("/tmp/b".into());
         }
-        let quiet = now - time::Duration::hours(5);
         let changed = store
             .settle_unverified_working(
-                candidates.into_iter().map(|c| (c, Some(quiet))).collect(),
+                candidates.into_iter().map(|c| (c, long_quiet)).collect(),
                 STALE_WORKING_AFTER,
                 now,
             )
             .await;
         assert_eq!(changed, 0);
-        // tmux could not say: never marked, and a mark already shown is
-        // kept rather than flapping on one failed read.
-        let candidates = store
-            .unverified_working_candidates(STALE_WORKING_AFTER, now + time::Duration::hours(4))
-            .await;
+        // A row that became hook-owned under the lock is not marked either.
+        let candidates: Vec<_> = store.unverified_working_candidates(now).await;
+        {
+            let mut agents = store.agents.write().await;
+            agents.get_mut("remapped").unwrap().state_source = Some(
+                crate::provenance::StateProvenance::new(crate::provenance::StateSource::Hook, now),
+            );
+        }
         let changed = store
             .settle_unverified_working(
-                candidates.into_iter().map(|c| (c, None)).collect(),
+                candidates.into_iter().map(|c| (c, long_quiet)).collect(),
                 STALE_WORKING_AFTER,
-                now + time::Duration::hours(4),
+                now,
             )
             .await;
         assert_eq!(changed, 0);

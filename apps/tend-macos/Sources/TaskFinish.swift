@@ -35,6 +35,9 @@ final class TaskFinishModel: ObservableObject {
         let accepted: Bool
         var owner: Bool?
         var holdsRecord: Bool { owner == true || accepted }
+        /// Said outright that it holds no record of this task. An older
+        /// tendd never says so, and silence never does.
+        var deniesRecord: Bool { owner == false && !accepted }
     }
 
     /// Ask each candidate host whether it holds the task's Work record, and
@@ -57,23 +60,49 @@ final class TaskFinishModel: ObservableObject {
         }
         guard !Task.isCancelled else { return }
         let decision = Self.owner(answers)
-        owner = decision.owner
+        adopt(owner: decision.owner)
         accepted = decision.accepted
         ambiguousOwners = decision.ambiguous
     }
 
-    /// The owner among the hosts' answers: exactly one host holding the
-    /// record. An unanswered host proves nothing either way.
+    /// A preview was made against one owner; when authority moves or is
+    /// lost, it and its outcome no longer apply.
+    private func adopt(owner next: TendFleetHostIdentity?) {
+        if next?.alias != owner?.alias || next == nil {
+            panel = nil
+            outcome = nil
+            openedURL = nil
+        }
+        owner = next
+    }
+
+    /// The owner among the hosts' answers: one host holding the record,
+    /// and every other candidate saying outright that it holds none. A
+    /// host that did not answer, or an older tendd that cannot say, could
+    /// hold one too, so then no host is the owner.
     nonisolated static func owner(
         _ answers: [(TendFleetHostIdentity, OwnerStatus?)]
     ) -> (owner: TendFleetHostIdentity?, accepted: Bool, ambiguous: [String]) {
         let holders = answers.compactMap { host, status in status.flatMap { $0.holdsRecord ? (host, $0) : nil } }
-        if holders.count == 1, let only = holders.first { return (only.0, only.1.accepted, []) }
+        let others = answers.filter { host, _ in !holders.contains { $0.0.alias == host.alias } }
+        if holders.count == 1, let only = holders.first, others.allSatisfy({ $0.1?.deniesRecord == true }) {
+            return (only.0, only.1.accepted, [])
+        }
         let ambiguous = holders.count > 1 && holders.contains { $0.1.accepted }
         return (nil, false, ambiguous ? holders.map(\.0.alias).sorted() : [])
     }
 
+    /// The host `check` last read, so a preview made against another one
+    /// is dropped.
+    private var checkedHost: String??
+
     func check(_ identity: TendWorkIdentity, host: String?, model: AppModel) async {
+        if let checkedHost, checkedHost != host {
+            panel = nil
+            outcome = nil
+            openedURL = nil
+        }
+        checkedHost = .some(host)
         if let host {
             struct Status: Decodable { let accepted: Bool }
             guard let status: Status = try? await model.client.taskFinish("status", identity: identity, host: host),

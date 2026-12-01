@@ -455,6 +455,12 @@ pub struct RemoteSnapshot {
     pub panes: Vec<PaneInfo>,
     pub sessions: Vec<SessionInfo>,
     pub backends: Vec<FleetBackendInfo>,
+    /// The host's own durable Runs: each names a
+    /// Work whose record that host's tendd holds, so a client knows the
+    /// owning host after every pane of the task is gone. Empty from an
+    /// older relay.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pipeline_runs: Vec<crate::pipeline_run::PipelineRun>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

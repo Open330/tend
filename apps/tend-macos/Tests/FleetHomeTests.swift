@@ -1035,21 +1035,21 @@ private func claimed(from session: String, label: String = "claude@%1") -> Strin
         "working_unverified_since": "2026-11-16T08:00:00Z",
     ], id: "silent")
     #expect(silent.isWorkingUnverified)
-    #expect(silent.status(at: .now) == .other("unknown"))
-    #expect(!silent.status(at: .now).needsAttention)
+    #expect(TendAgentStatus(agent: silent) == .other("unknown"))
+    #expect(!TendAgentStatus(agent: silent).needsAttention)
     // A mark from an earlier stretch of Working, or one an event outran,
     // is not read.
     let reentered = try agent([
         "state_entered_at": "2026-11-16T08:30:00Z",
         "working_unverified_since": "2026-11-16T08:00:00Z",
     ], id: "reentered")
-    #expect(reentered.status(at: .now) == .working)
+    #expect(TendAgentStatus(agent: reentered) == .working)
     let spoke = try agent([
         "state_entered_at": "2026-11-15T20:00:00Z",
         "working_unverified_since": "2026-11-16T08:00:00Z",
         "last_event_at": "2026-11-16T08:10:00Z",
     ], id: "spoke")
-    #expect(spoke.status(at: .now) == .working)
+    #expect(TendAgentStatus(agent: spoke) == .working)
     let idle = try agent(["state": "idle", "working_unverified_since": "2026-11-16T08:00:00Z"], id: "idle")
     #expect(!idle.isWorkingUnverified)
     // The unit is in progress, but its stage is not running.
@@ -1095,13 +1095,20 @@ private func claimed(from session: String, label: String = "claude@%1") -> Strin
     typealias Status = TaskFinishModel.OwnerStatus
     let a = TendFleetHostIdentity(alias: "a", local: false, state: "online", mode: "control")
     let b = TendFleetHostIdentity(alias: "b", local: false, state: "online", mode: "control")
-    // One holds the record; the other only runs a pane of the task.
+    // One holds the record; the other says outright it holds none.
     var decision = TaskFinishModel.owner([(a, Status(accepted: true, owner: true)), (b, Status(accepted: false, owner: false))])
     #expect(decision.owner == a)
     #expect(decision.accepted)
-    // An older tendd says only `accepted`, which is about its own record.
-    decision = TaskFinishModel.owner([(a, Status(accepted: true, owner: nil)), (b, nil)])
+    // The only candidate, an older tendd: `accepted` is about its own record.
+    decision = TaskFinishModel.owner([(a, Status(accepted: true, owner: nil))])
     #expect(decision.owner == a)
+    // A second candidate that did not answer could hold one too.
+    decision = TaskFinishModel.owner([(a, Status(accepted: true, owner: true)), (b, nil)])
+    #expect(decision.owner == nil)
+    #expect(!decision.accepted)
+    // Nor can an older tendd that only says it accepted nothing.
+    decision = TaskFinishModel.owner([(a, Status(accepted: true, owner: true)), (b, Status(accepted: false, owner: nil))])
+    #expect(decision.owner == nil)
     // Two hosts hold a record of that name: neither is written to.
     decision = TaskFinishModel.owner([(a, Status(accepted: true, owner: true)), (b, Status(accepted: false, owner: true))])
     #expect(decision.owner == nil)
@@ -1111,4 +1118,58 @@ private func claimed(from session: String, label: String = "claude@%1") -> Strin
     decision = TaskFinishModel.owner([(a, nil), (b, nil)])
     #expect(decision.owner == nil)
     #expect(decision.ambiguous.isEmpty)
+}
+
+private func fleetHost(_ alias: String, local: Bool = false, agents: [[String: Any]] = [], panes: [[String: Any]] = [],
+                       runs: [[String: Any]] = []) throws -> TendFleetHost {
+    var remote: [String: Any] = ["agents": agents, "panes": panes]
+    if !runs.isEmpty { remote["pipeline_runs"] = runs }
+    let object: [String: Any] = ["alias": alias, "local": local, "mode": "control", "state": "online", "remote": remote]
+    return try JSONDecoder().decode(TendFleetHost.self, from: JSONSerialization.data(withJSONObject: object))
+}
+
+private func fleetHomeRun() -> [String: Any] { [
+    "identity": ["workspace_id": "ws", "work_id": "fleet-home"], "pipeline": "implement-review",
+    "desired": [["alias": "impl", "program": "claude", "role": "Implement"]],
+    "cwd": "/w", "generation": 1, "aliases": [:] as [String: Any],
+] }
+
+@Test func aRemoteRunNamesItsHostTheOwnerWithEveryPaneClosedAndAHelperElsewhere() throws {
+    // jiun-mini's Run; its panes are gone. A helper on studio still carries
+    // the task's stamp.
+    let helperPane: [String: Any] = [
+        "pane_id": "%9", "session_id": "$1", "session": "s", "window_id": "@1", "window_name": "w",
+        "window_index": "0", "pane_index": "0", "current_command": "codex", "title": "",
+        "current_path": "/w", "workspace_id": "ws", "work_id": "fleet-home",
+    ]
+    let snapshot = TendExecutionSnapshot(hosts: [
+        try fleetHost("mac", local: true),
+        try fleetHost("jiun-mini", runs: [fleetHomeRun()]),
+        try fleetHost("studio", agents: [["kind": "codex", "agent_session_id": "helper", "pane": "%9", "state": "idle"]],
+                      panes: [helperPane]),
+    ])
+    let groups = snapshot.workGroups(pipelineRuns: [])
+    let group = try #require(groups.first { $0.identity == TendWorkIdentity(workspaceID: "ws", workID: "fleet-home") })
+    #expect(group.ownerHost?.alias == "jiun-mini")
+    #expect(group.participants.map(\.host.alias) == ["studio"])
+    #expect(groups.filter { $0.identity == group.identity }.count == 1)
+    let work = FleetBoard.work(for: group, now: .now)
+    #expect(work.ownerHost?.alias == "jiun-mini")
+    #expect(work.ownerCandidates.map(\.alias) == ["jiun-mini"])
+}
+
+@Test func aRunOfTheSameNameOnTwoHostsNamesNoOwner() throws {
+    let snapshot = TendExecutionSnapshot(hosts: [
+        try fleetHost("mac", local: true),
+        try fleetHost("jiun-mini", runs: [fleetHomeRun()]),
+    ])
+    let localRun = try run(aliases: ["impl": "done"])
+    let groups = snapshot.workGroups(pipelineRuns: [localRun])
+    #expect(groups.count == 1)
+    let group = try #require(groups.first)
+    #expect(group.ownerHost == nil)
+    #expect(group.runHosts.map(\.alias).sorted() == ["jiun-mini", "mac"])
+    let work = FleetBoard.work(for: group, now: .now)
+    // Both are asked; a write needs one holder and a denial from the other.
+    #expect(work.ownerCandidates.map(\.alias) == ["jiun-mini", "mac"])
 }

@@ -263,55 +263,104 @@ pub struct Reconciler<L: LivenessSource> {
     /// `tmux list-panes` under load must not stop every long-idle tmux agent.
     last_protected: std::sync::Mutex<HashMap<HostKind, Instant>>,
     agent_directory: Option<Arc<crate::agent_directory::AgentDirectory>>,
-    /// Reads when a candidate's pane last printed anything, for the
+    /// Reads a fingerprint of what a candidate's own pane shows, for the
     /// unverified-Working sweep ([`Self::with_pane_output_reader`]). `None`
     /// (default) leaves the sweep off.
     pane_output: Option<PaneOutputReader>,
     /// When the unverified-Working sweep last ran; it runs at most every
     /// [`UNVERIFIED_SWEEP_EVERY`].
     unverified_swept: std::sync::Mutex<Option<Instant>>,
+    /// Per sampled row: the pane it was read on, what it showed, and since
+    /// when the sweep has seen it unchanged.
+    pane_outputs: std::sync::Mutex<HashMap<String, PaneSample>>,
 }
 
-/// When a candidate's pane last printed anything; `None` when that is not
-/// known. Blocking: the sweep calls it off the runtime.
-pub type PaneOutputReader =
-    Arc<dyn Fn(&crate::state::UnverifiedCandidate) -> Option<time::OffsetDateTime> + Send + Sync>;
+/// What the unverified sweep last saw in a row's own pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PaneSample {
+    socket: Option<String>,
+    pane: String,
+    fingerprint: u64,
+    since: time::OffsetDateTime,
+}
 
-/// How often the unverified-Working sweep reads pane output.
+/// A fingerprint of what a candidate's own pane shows now; `None` when
+/// that is not known. Blocking: the sweep calls it off the runtime.
+pub type PaneOutputReader =
+    Arc<dyn Fn(&crate::state::UnverifiedCandidate) -> Option<u64> + Send + Sync>;
+
+/// How often the unverified-Working sweep samples pane output.
 const UNVERIFIED_SWEEP_EVERY: Duration = Duration::from_secs(60);
 
-/// tmux's last output time for the window the candidate's pane is in
-/// (`#{window_activity}`). Any pane of the window refreshes it, so a quiet
-/// answer proves the pane itself was quiet at least that long.
+/// A fingerprint of the candidate's own pane: its visible text and its
+/// scrollback length, both scoped to that pane (`capture-pane -t`,
+/// `#{history_size}`), so output in a sibling split never counts. `None`
+/// when tmux does not answer for exactly that pane.
 #[must_use]
-pub fn tmux_pane_last_output(
-    candidate: &crate::state::UnverifiedCandidate,
-) -> Option<time::OffsetDateTime> {
-    let output = crate::tmux::capture_control_on(
-        candidate.tmux_socket.as_deref(),
+pub fn tmux_pane_output_fingerprint(candidate: &crate::state::UnverifiedCandidate) -> Option<u64> {
+    let socket = candidate.tmux_socket.as_deref();
+    let pane = candidate.pane.as_str();
+    let meta = crate::tmux::capture_control_on(
+        socket,
         &[
             "display-message",
             "-p",
             "-t",
-            &candidate.pane,
-            "#{pane_id}\t#{window_activity}",
+            pane,
+            "#{pane_id}\t#{history_size}",
         ],
     )
     .ok()?;
-    parse_window_activity(&output, &candidate.pane)
+    let screen =
+        crate::tmux::capture_control_on(socket, &["capture-pane", "-p", "-t", pane]).ok()?;
+    pane_fingerprint(&meta, &screen, pane)
 }
 
-fn parse_window_activity(output: &str, pane: &str) -> Option<time::OffsetDateTime> {
-    let (answered, activity) = output.trim_end_matches(['\r', '\n']).split_once('\t')?;
+fn pane_fingerprint(meta: &str, screen: &str, pane: &str) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let (answered, history) = meta.trim_end_matches(['\r', '\n']).split_once('\t')?;
     if answered != pane {
         return None;
     }
-    let seconds: i64 = activity
-        .trim()
-        .parse()
-        .ok()
-        .filter(|seconds| *seconds > 0)?;
-    time::OffsetDateTime::from_unix_timestamp(seconds).ok()
+    let history: u64 = history.trim().parse().ok()?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    history.hash(&mut hasher);
+    screen.hash(&mut hasher);
+    Some(hasher.finish())
+}
+
+/// Since when `sample` has shown its pane unchanged, remembering it in
+/// `seen`. A row seen for the first time that already shows a mark (a
+/// daemon restart) keeps its window: its last known output is the mark's
+/// evidence until the pane changes.
+fn output_since(
+    seen: &mut HashMap<String, PaneSample>,
+    candidate: &crate::state::UnverifiedCandidate,
+    fingerprint: u64,
+    now: time::OffsetDateTime,
+    threshold: time::Duration,
+) -> time::OffsetDateTime {
+    let fresh = PaneSample {
+        socket: candidate.tmux_socket.clone(),
+        pane: candidate.pane.clone(),
+        fingerprint,
+        since: candidate.marked.map_or(now, |_| now - threshold),
+    };
+    let sample = seen
+        .entry(candidate.session_id.clone())
+        .and_modify(|known| {
+            if known.socket != fresh.socket
+                || known.pane != fresh.pane
+                || known.fingerprint != fingerprint
+            {
+                *known = PaneSample {
+                    since: now,
+                    ..fresh.clone()
+                };
+            }
+        })
+        .or_insert_with(|| fresh.clone());
+    sample.since
 }
 
 impl<L: LivenessSource> Reconciler<L> {
@@ -350,6 +399,7 @@ impl<L: LivenessSource> Reconciler<L> {
             native_sessions: None,
             pane_output: None,
             unverified_swept: std::sync::Mutex::new(None),
+            pane_outputs: std::sync::Mutex::new(HashMap::new()),
             last_protected: std::sync::Mutex::new(
                 kinds
                     .into_iter()
@@ -386,24 +436,38 @@ impl<L: LivenessSource> Reconciler<L> {
         }
         let threshold = crate::state::STALE_WORKING_AFTER;
         let now = time::OffsetDateTime::now_utc();
-        let candidates = self
-            .store
-            .unverified_working_candidates(threshold, now)
-            .await;
-        let observed = if candidates.is_empty() {
-            Vec::new()
-        } else {
-            tokio::task::spawn_blocking(move || {
-                candidates
-                    .into_iter()
-                    .map(|candidate| {
-                        let last_output = read(&candidate);
-                        (candidate, last_output)
-                    })
-                    .collect()
-            })
-            .await
-            .unwrap_or_default()
+        let candidates = self.store.unverified_working_candidates(now).await;
+        let sampled: Vec<(crate::state::UnverifiedCandidate, Option<u64>)> =
+            if candidates.is_empty() {
+                Vec::new()
+            } else {
+                tokio::task::spawn_blocking(move || {
+                    candidates
+                        .into_iter()
+                        .map(|candidate| {
+                            let fingerprint = read(&candidate);
+                            (candidate, fingerprint)
+                        })
+                        .collect()
+                })
+                .await
+                .unwrap_or_default()
+            };
+        let observed = {
+            let mut seen = self
+                .pane_outputs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            seen.retain(|session, _| sampled.iter().any(|(c, _)| &c.session_id == session));
+            sampled
+                .into_iter()
+                .map(|(candidate, fingerprint)| {
+                    let since = fingerprint.map(|fingerprint| {
+                        output_since(&mut seen, &candidate, fingerprint, now, threshold)
+                    });
+                    (candidate, since)
+                })
+                .collect()
         };
         let changed = self
             .store
@@ -1155,14 +1219,129 @@ mod tests {
     use super::*;
 
     #[test]
-    fn window_activity_is_read_only_for_the_pane_asked_about() {
-        let at = parse_window_activity("%7\t1700000000\n", "%7").unwrap();
-        assert_eq!(at.unix_timestamp(), 1_700_000_000);
-        assert!(parse_window_activity("%8\t1700000000\n", "%7").is_none());
-        assert!(parse_window_activity("%7\t\n", "%7").is_none());
-        assert!(parse_window_activity("%7\t0\n", "%7").is_none());
-        assert!(parse_window_activity("garbage", "%7").is_none());
+    fn a_pane_fingerprint_is_read_only_for_the_pane_asked_about() {
+        let one = pane_fingerprint("%7\t12\n", "screen", "%7").unwrap();
+        assert_eq!(pane_fingerprint("%7\t12\n", "screen", "%7"), Some(one));
+        assert_ne!(pane_fingerprint("%7\t13\n", "screen", "%7"), Some(one));
+        assert_ne!(pane_fingerprint("%7\t12\n", "screen!", "%7"), Some(one));
+        assert!(pane_fingerprint("%8\t12\n", "screen", "%7").is_none());
+        assert!(pane_fingerprint("%7\t\n", "screen", "%7").is_none());
+        assert!(pane_fingerprint("garbage", "screen", "%7").is_none());
     }
+
+    fn sample_candidate(
+        socket: &str,
+        pane: &str,
+        marked: bool,
+    ) -> crate::state::UnverifiedCandidate {
+        let at = datetime!(2026-12-01 00:00 UTC);
+        crate::state::UnverifiedCandidate {
+            session_id: "s".into(),
+            pane: pane.into(),
+            tmux_socket: Some(socket.into()),
+            state_entered_at: at,
+            last_event_at: None,
+            quiet_since: at,
+            marked: marked.then_some(at),
+        }
+    }
+
+    #[test]
+    fn output_is_quiet_only_while_the_same_pane_shows_the_same_thing() {
+        let threshold = crate::state::STALE_WORKING_AFTER;
+        let t0 = datetime!(2026-12-01 10:00 UTC);
+        let mut seen = HashMap::new();
+        let a = sample_candidate("/tmp/a", "%1", false);
+        assert_eq!(output_since(&mut seen, &a, 1, t0, threshold), t0);
+        let later = t0 + time::Duration::hours(4);
+        assert_eq!(output_since(&mut seen, &a, 1, later, threshold), t0);
+        // New output restarts the window.
+        assert_eq!(output_since(&mut seen, &a, 2, later, threshold), later);
+        // The same pane id on another server is another pane.
+        let b = sample_candidate("/tmp/b", "%1", false);
+        let next = later + time::Duration::minutes(1);
+        assert_eq!(output_since(&mut seen, &b, 2, next, threshold), next);
+        // A mark that survived a restart keeps its window until output.
+        let mut fresh = HashMap::new();
+        let marked = sample_candidate("/tmp/a", "%1", true);
+        assert_eq!(
+            output_since(&mut fresh, &marked, 9, t0, threshold),
+            t0 - threshold
+        );
+    }
+
+    /// Two panes side by side in one window of a private tmux server:
+    /// output in the sibling must not count as output in the quiet pane
+    /// (`#{window_activity}` would).
+    #[cfg(unix)]
+    #[test]
+    fn sibling_output_does_not_change_the_quiet_panes_fingerprint() {
+        // Only this private server, and its socket file, are removed.
+        struct Kill<'a>(&'a dyn Fn(&[&str]) -> String, String);
+        impl Drop for Kill<'_> {
+            fn drop(&mut self) {
+                (self.0)(&["kill-server"]);
+                if !self.1.is_empty() {
+                    let _ = std::fs::remove_file(&self.1);
+                }
+            }
+        }
+        let tmux = crate::tmux::tmux_binary();
+        if std::process::Command::new(tmux).arg("-V").output().is_err() {
+            return;
+        }
+        let label = format!("tend-unverified-{}", std::process::id());
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new(tmux)
+                .env_remove("TMUX")
+                .args(["-L", &label, "-f", "/dev/null"])
+                .args(args)
+                .output()
+                .expect("tmux runs");
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        run(&["new-session", "-d", "-s", "t", "-x", "80", "-y", "20", "sh"]);
+        let socket = run(&["display-message", "-p", "-t", "t:", "#{socket_path}"]);
+        let _kill = Kill(&run, socket.clone());
+        let quiet = run(&["display-message", "-p", "-t", "t:", "#{pane_id}"]);
+        let busy = run(&[
+            "split-window",
+            "-d",
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "-t",
+            "t:",
+            "sh",
+        ]);
+        assert!(quiet.starts_with('%') && busy.starts_with('%') && !socket.is_empty());
+        let candidate = |pane: &str| crate::state::UnverifiedCandidate {
+            pane: pane.into(),
+            ..sample_candidate(&socket, pane, false)
+        };
+        let settle = || std::thread::sleep(Duration::from_millis(300));
+        settle();
+        let before = tmux_pane_output_fingerprint(&candidate(&quiet)).expect("quiet pane reads");
+        let busy_before = tmux_pane_output_fingerprint(&candidate(&busy)).expect("busy pane reads");
+        run(&[
+            "send-keys",
+            "-t",
+            &busy,
+            "echo sibling-output-$((40+2))",
+            "Enter",
+        ]);
+        settle();
+        assert_eq!(
+            tmux_pane_output_fingerprint(&candidate(&quiet)),
+            Some(before),
+            "the sibling's output is not the quiet pane's"
+        );
+        assert_ne!(
+            tmux_pane_output_fingerprint(&candidate(&busy)),
+            Some(busy_before)
+        );
+    }
+
     use crate::event::{AgentEvent, AgentId, AgentKind};
     use crate::state::Store;
     use std::io::Write;

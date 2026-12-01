@@ -8,6 +8,9 @@ struct TendWorkGroup: Identifiable, Equatable, Sendable {
     /// known for certain: this Mac's, for a Run its own daemon lists. nil
     /// when only pane stamps tie agents to the Work.
     var ownerHost: TendFleetHostIdentity? = nil
+    /// Every host with a Run of this name, this Mac's included. More than
+    /// one: none is the owner, and each is asked.
+    var runHosts: [TendFleetHostIdentity] = []
 
     var id: TendWorkIdentity { identity }
     var workspaceID: String { identity.workspaceID }
@@ -254,6 +257,42 @@ extension TendExecutionSnapshot {
                     pipelineRun: run,
                     participants: participants.sorted(by: Self.participantComesBefore),
                     ownerHost: localHost
+                )
+            )
+        }
+        // Another host's own Runs: that host holds the Work's record, so it
+        // is the owner even after every pane of the task is gone. The
+        // task's agents on any host (helpers included) join it. A Run of
+        // the same name on two hosts names no owner; each is asked.
+        var runHosts: [TendWorkIdentity: [TendFleetHostIdentity]] = [:]
+        if let localHost {
+            for run in pipelineRuns { runHosts[run.identity, default: []].append(localHost) }
+        }
+        var remoteRuns: [TendWorkIdentity] = []
+        for host in hosts where !host.local {
+            for run in host.remote?.pipelineRuns ?? [] where !(runHosts[run.identity] ?? []).contains(host.identity) {
+                if runHosts[run.identity] == nil { remoteRuns.append(run.identity) }
+                runHosts[run.identity, default: []].append(host.identity)
+            }
+        }
+        for index in groups.indices {
+            let hosts = runHosts[groups[index].identity] ?? []
+            groups[index].runHosts = hosts
+            if hosts.count > 1 { groups[index].ownerHost = nil }
+        }
+        for identity in remoteRuns.sorted(by: { $0.id < $1.id }) {
+            let hosts = runHosts[identity] ?? []
+            let participants = visible.filter { participant in
+                !assigned.contains(participant.id) && participant.pane?.workIdentity == identity
+            }
+            assigned.formUnion(participants.map(\.id))
+            groups.append(
+                TendWorkGroup(
+                    identity: identity,
+                    pipelineRun: nil,
+                    participants: participants.sorted(by: Self.participantComesBefore),
+                    ownerHost: hosts.count == 1 ? hosts.first : nil,
+                    runHosts: hosts
                 )
             )
         }

@@ -943,6 +943,9 @@ async fn collect_snapshot(
         .snapshot()
         .await
         .context("reading local agent snapshot")?;
+    // The Runs this host owns; an older daemon without the read leaves
+    // them out rather than failing the snapshot.
+    let pipeline_runs = client.pipeline_runs().await.unwrap_or_default();
     let mut panes = Vec::new();
     for task in pane_tasks {
         panes.extend(task.await.context("pane scan task panicked")?);
@@ -958,6 +961,7 @@ async fn collect_snapshot(
         panes,
         sessions,
         backends: backend_info(backends),
+        pipeline_runs,
     })
 }
 

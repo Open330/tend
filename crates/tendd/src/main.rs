@@ -1808,7 +1808,9 @@ fn spawn_reconciler_task(
     .with_paneless_max_live(cfg.reconciler.paneless_max_live_rows)
     .with_codex_sessions_root(codex_sessions_root.clone())
     .with_copilot_home(copilot_home.clone())
-    .with_pane_output_reader(std::sync::Arc::new(tend::reconcile::tmux_pane_last_output))
+    .with_pane_output_reader(std::sync::Arc::new(
+        tend::reconcile::tmux_pane_output_fingerprint,
+    ))
     .with_agent_directory(agent_directory);
     let shutdown_rx = shutdown_tx.subscribe();
     let handle = tokio::spawn(runner.run(shutdown_rx));
