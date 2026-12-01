@@ -10,6 +10,7 @@ use std::fmt::Write as _;
 
 use tend::decision_queue::HumanRequestEntry;
 
+use crate::review_cmd::TurnFilter;
 use crate::status_handlers::{
     pane_display, relative_time, status_state_cell, status_state_label, status_text,
     status_tree_table, truncate_cell,
@@ -262,9 +263,9 @@ pub(crate) fn render_triage(
     let waiting: Vec<_> = triage
         .your_turn
         .iter()
+        .copied()
         .filter(|agent| active("session_id", &agent.session_id))
         .collect();
-    use crate::review_cmd::TurnFilter;
     let here = asks.len() + waiting.len() + reviews;
     let mut rows = 0;
     if here > 0 {
@@ -274,10 +275,8 @@ pub(crate) fn render_triage(
                 .copied()
                 .filter(|entry| TurnFilter::human(entry) == filter);
             let waiting = waiting.iter().copied().filter(|agent| {
-                TurnFilter::waiting(
-                    agent.state,
-                    decisions.approval_sessions.contains(&agent.session_id),
-                ) == filter
+                TurnFilter::waiting(decisions.approval_sessions.contains(&agent.session_id))
+                    == filter
             });
             let mut rows = asks
                 .map(|entry| {
@@ -297,7 +296,7 @@ pub(crate) fn render_triage(
                         )),
                     ]
                 })
-                .chain(waiting.map(|agent| agent_row(agent)))
+                .chain(waiting.map(&agent_row))
                 .peekable();
             if rows.peek().is_some() {
                 table.add_row(header(filter.label().into()));
@@ -312,7 +311,10 @@ pub(crate) fn render_triage(
                 theme.cell("review", TableTone::Header),
                 Cell::new(""),
                 Cell::new(truncate_cell(
-                    &format!("{reviews} · tend your-turn --filter results"),
+                    &format!(
+                        "{reviews} result{} to review: tend your-turn --filter results",
+                        plural(reviews)
+                    ),
                     prompt_width,
                 )),
             ]);

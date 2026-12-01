@@ -714,6 +714,24 @@ enum FleetTurnItem: Identifiable, Sendable {
         }
     }
 
+    func category(approvalSessions: [String: Set<String>]) -> TurnFilter {
+        switch self {
+        case .decision(let decision): decision.turnCategory
+        case .work(let work):
+            .waiting(hasApproval: (work.agents + work.helpers).contains {
+                approvalSessions[$0.host.alias]?.contains($0.agent.agentSessionID) == true
+            })
+        }
+    }
+
+    static func approvalSessions(queue: TendPendingQueue) -> Set<String> {
+        Set(queue.items.compactMap { item -> String? in
+            guard case .agentWaiting(let waiting) = item,
+                  waiting.providerApprovals?.isEmpty == false else { return nil }
+            return waiting.sessionID
+        })
+    }
+
     var isSystemAsk: Bool {
         if case .decision(let decision) = self { return decision.isSystemAsk }
         return false

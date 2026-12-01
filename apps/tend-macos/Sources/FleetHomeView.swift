@@ -318,12 +318,15 @@ struct FleetHomeView: View {
 
     // MARK: - Board
 
-    private var approvalSessions: Set<String> {
-        Set(decisionFeed.queue?.items.compactMap { item -> String? in
-            guard case .agentWaiting(let waiting) = item,
-                  waiting.providerApprovals?.isEmpty == false else { return nil }
-            return waiting.sessionID
-        } ?? [])
+    private var approvalSessions: [String: Set<String>] {
+        var sessions: [String: Set<String>] = [:]
+        if let queue = decisionFeed.queue {
+            sessions[homeBoard.localHostAlias] = FleetTurnItem.approvalSessions(queue: queue)
+        }
+        for (host, queue) in decisionFeed.remoteQueues {
+            sessions[host.alias] = FleetTurnItem.approvalSessions(queue: queue)
+        }
+        return sessions
     }
 
     /// The decisions Home shows under the same host and project filters as
@@ -698,7 +701,7 @@ struct FleetHomeView: View {
                             cardSpace: animatesMoves ? cardSpace : nil,
                             movedFrom: movedFrom,
                             layout: cardLayout,
-                            approvalSessions: lane == .needsYou ? approvalSessions : []
+                            approvalSessions: lane == .needsYou ? approvalSessions : [:]
                         )
                     }
                 }
@@ -780,7 +783,7 @@ struct FleetLaneColumn: View {
     var cardSpace: Namespace.ID?
     var movedFrom: [String: FleetLane] = [:]
     var layout: FleetCardLayout = .emphasis
-    var approvalSessions: Set<String> = []
+    var approvalSessions: [String: Set<String>] = [:]
     @State private var turnFilter: TurnFilter = .all
     @State private var showsEarlier = false
     @State private var showsProbable = false
@@ -844,16 +847,7 @@ struct FleetLaneColumn: View {
     }
 
     private func matches(_ item: FleetTurnItem) -> Bool {
-        switch item {
-        case .decision(let decision): turnFilter.includes(decision.turnCategory)
-        case .work(let work):
-            turnFilter.includes(.waiting(
-                state: work.focus?.agent.state,
-                hasApproval: (work.agents + work.helpers).contains {
-                    $0.host.local && approvalSessions.contains($0.agent.agentSessionID)
-                }
-            ))
-        }
+        turnFilter.includes(item.category(approvalSessions: approvalSessions))
     }
 
     private var empty: String {

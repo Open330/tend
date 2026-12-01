@@ -19,7 +19,9 @@ use crate::onboarding::{tr, Language, UiLanguage};
 pub(crate) const GROUPS: &[(&str, &[&str])] = &[
     (
         "Everyday",
-        &["new", "status", "watch", "attend", "review", "start"],
+        &[
+            "new", "status", "your-turn", "watch", "attend", "review", "start",
+        ],
     ),
     (
         "Other views",

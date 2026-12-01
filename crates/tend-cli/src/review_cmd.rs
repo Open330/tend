@@ -667,8 +667,8 @@ impl TurnFilter {
         }
     }
 
-    pub(crate) fn waiting(state: tend::AgentState, has_approval: bool) -> Self {
-        if has_approval || state == tend::AgentState::WaitingChoice {
+    pub(crate) fn waiting(has_approval: bool) -> Self {
+        if has_approval {
             Self::Approvals
         } else {
             Self::Questions
@@ -678,9 +678,7 @@ impl TurnFilter {
     fn matches(self, item: &PendingItem) -> bool {
         self == match item {
             PendingItem::HumanRequest(entry) => Self::human(entry),
-            PendingItem::AgentWaiting(agent) => {
-                Self::waiting(agent.state, !agent.provider_approvals.is_empty())
-            }
+            PendingItem::AgentWaiting(agent) => Self::waiting(!agent.provider_approvals.is_empty()),
             PendingItem::Review(_) => Self::Results,
         } && !matches!(item, PendingItem::HumanRequest(entry)
             if entry.unanswerable.is_some() || entry.attention.is_some_and(Attention::is_fyi))

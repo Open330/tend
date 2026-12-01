@@ -320,6 +320,7 @@ function waitingUnit(item, host, index) {
     pane: host.local ? item.pane || agent.pane || null : null,
     socket: host.local ? item.tmux_socket || agent.tmux_socket || null : null,
     providerApprovals: host.local ? item.provider_approvals || [] : [],
+    hasProviderApproval: Boolean(item.provider_approvals?.length),
     waiting: item.state || null,
     remote: !host.local,
   });
@@ -650,6 +651,7 @@ function serverUnit(item) {
     title: item.title,
     headline: item.headline,
     providerApprovals: item.provider_approvals || [],
+    hasProviderApproval: item.has_provider_approval === true || Boolean(item.scoped_waiting?.provider_approvals?.length),
     stages: (item.stages || []).map((stage) => ({ name: stage.name, owner: stage.owner, state: STAGE[stage.state] || "waiting", kind: stage.kind })),
     agentKind: focus?.kind || null,
     product: productOf(item.agent_kinds?.[0] || focus?.kind),
@@ -835,9 +837,7 @@ export function turnCategory(unit) {
     if (unit.decision === "review") return "results";
     return unit.action === "approval" ? "approvals" : "questions";
   }
-  // A legacy board can have a one-agent unit without an explicit focus.
-  const focus = unit.focus ?? (unit.agents?.length === 1 ? unit.agents[0] : null);
-  return unit.providerApprovals?.length || focus?.state === "waiting_choice" ? "approvals" : "questions";
+  return unit.hasProviderApproval || unit.providerApprovals?.length ? "approvals" : "questions";
 }
 
 /// Units Review lists (FleetReview.reviewQueue): finished, asked for by a

@@ -110,8 +110,8 @@ enum TurnFilter: String, CaseIterable, Identifiable {
         action == "approval" ? .approvals : .questions
     }
 
-    static func waiting(state: String?, hasApproval: Bool) -> Self {
-        hasApproval || state == "waiting_choice" ? .approvals : .questions
+    static func waiting(hasApproval: Bool) -> Self {
+        hasApproval ? .approvals : .questions
     }
 }
 

@@ -44,7 +44,7 @@ struct PendingDecision: Identifiable, Hashable, Sendable {
         case .question(let entry): .question(action: entry.action)
         case .result: .results
         case .waiting(let entry):
-            .waiting(state: entry.state, hasApproval: entry.providerApprovals?.isEmpty == false)
+            .waiting(hasApproval: entry.providerApprovals?.isEmpty == false)
         }
     }
 
