@@ -1,0 +1,471 @@
+{
+  "introduction": "Choose a topic or press ⌘F to search for an action, a screen, or a symptom. Press Return to focus the selected search result.",
+  "lessons": [
+    {
+      "id": "first-task",
+      "title": "Start your first task",
+      "summary": "For a first session or a small project. Choose a safe folder, start an agent, and know where its work will appear.",
+      "sections": [
+        {
+          "title": "Choose a starting point",
+          "paragraphs": [
+            "Open **Explore** to follow an agent that is already running. Choose **Start task** for a task you want to track on Home. For a local agent without tmux, follow the separate native terminal path below. The **Welcome Guide** links here. Its separate first-agent launch can use tmux and may bypass provider approvals. Use the tracked or native exercise below to check approval settings before launching.",
+            "A project groups tasks. A task keeps the same identity across runs. A run is one execution attempt, with its own host and terminal. CLI means command-line tool, tendd is Tend's background service, and a checkout is the folder Git uses for a version of the project."
+          ]
+        },
+        {
+          "title": "Try it with a disposable project",
+          "paragraphs": [
+            "Use a folder with a harmless README. To create one in a shell without touching an existing project, run `practice_dir=\"$(mktemp -d \"$HOME/tend-guide.XXXXXX\")\" && cd \"$practice_dir\" && printf \"%s\\n\" \"# Tend practice\" \"This sample prints a greeting.\" > README.md`. If setup fails, stop. Run `pwd` and confirm it shows the newly created practice directory. To try a separate worktree there, run `git -C \"$practice_dir\" init && git -C \"$practice_dir\" add README.md && git -C \"$practice_dir\" commit -m \"Add practice README\"`. If the first commit fails, use the existing folder for this exercise.",
+            "1. Open **Home › Start task** (⌥⌘N). Pick an agent CLI and a throwaway project folder. If you have no CLI, use the provider install commands in **Install an agent CLI**. A tracked task needs tmux and a compatible tendd. Use **Install tmux** if offered. If the card displays a command and Homebrew is missing, install Homebrew from brew.sh, then review and run the displayed tmux command. For a sign-in blocker, run the provider command shown and finish signing in. Return to **Start task** and choose **Check Again** where offered.",
+            "If the card asks you to trust the folder, approve only a folder you checked. Choose **Answer it in the agent's tab** to continue preparing your task. After you start the task in step 4, read and answer the trust prompt in the opened agent tab.",
+            "2. Use an editable request such as “Read the README, summarize what this project does, and suggest one test to run. Leave the files untouched.” This is an instruction to the agent. Its provider and permission settings determine what it can actually access.",
+            "3. Check the destination. **Use this checkout** puts changes in that folder. **Use a separate worktree** gives the task its own Git checkout when offered. Your existing uncommitted changes stay in the original checkout. If the folder is already in use, prefer a separate checkout. Sharing requires **Use this checkout for both tasks** after you verify both tasks can safely use the folder. Only approve a permission prompt for a folder you intended to use.",
+            "4. Leave **Run unattended** off for this exercise. Tend remembers it for the project, and enabling it tells Tend to add approval-bypass flags where supported. With it off, the provider’s own policy and configured launch options can still allow bypass. This composer starts tracked tasks on this Mac. Inspect its launch arguments in **Tend › Settings › Agents**. If Tend cannot read the connected daemon’s settings, resolve that before starting. For a remote launch, choose **Task options › Use a team or route** and read the team lesson’s permissions and host checks. Check the provider’s own approval policy if it has one. Start only after confirming it retains the approvals you expect. Click **Start** or press ⌘Return after checking the draft and folder."
+          ]
+        },
+        {
+          "title": "Continue without tmux",
+          "paragraphs": [
+            "Choose **Run a plain agent from Explore** if the tracked form offers it. In the workbench, open **More Actions (…) › Add agent…** (⌥⇧⌘T). Under **Where**, choose **Host**, then the alias ending in **(this Mac)** if a host picker is present. Choose **Tend terminal**, then pick the CLI and a disposable project folder with a README. If the native placement or **Keep provider approval settings** is missing, stop before launch. You can instead start the provider CLI from a local shell using its own approval settings.",
+            "Keep **Keep provider approval settings** on and leave **Override provider options for this launch** off for this exercise. Tend uses the provider’s configured approval policy and options. Look at the command under the agent picker for explicit bypass options, and approve only requests you understand. If Tend says the configured arguments are unavailable, or you cannot verify them from the preview, check **Tend › Settings › Agents** and the provider’s own approval policy. Stop before launching if you still cannot confirm the approvals you expect. Use the same README request in the optional first prompt, or leave it empty to type later. Choose **Start Agent**, then find the summary and proposed test in the new native tab.",
+            "If the tab stays closed, open **Shells**, clear its search, and open the newly created session for the CLI you chose. If startup reports a preserved session, open the session named in the error. Check any sign-in or folder-trust prompt. Verify whether the first request arrived before typing it again. If there is no session, read the launch error and check the connection before starting another agent. Use **Start task** when you want Home to track the work."
+          ]
+        },
+        {
+          "title": "What success looks like",
+          "paragraphs": [
+            "Look for the task in **Home › In progress**. Tend tries to open the agent tab while the pane starts. If it stays closed, find the new task’s agent in **Explore** and open its pane, especially if it is waiting for folder trust. Open the task or its agent to inspect the result. If it asks a question, look under **Home › Your turn**. If **Start task** is disabled on Home, check that tendd is connected first. If the composer is open, resolve the blocker it shows and recheck the folder. If the agent finishes quickly, look in **Recent activity**. To answer a trust prompt from Explore, verify the pane and folder, then select **Click to Type** if offered. The preview starts read-only.",
+            "If the pane is active but Home never shows its questions or results, check event observation on the host before starting a duplicate. Run `tend doctor --observe` to see whether Tend observes the pane. If it reports missing hooks, ask the host operator to run the relevant provider setup through `tend init`, then recheck observation. An active pane can still be read in Explore while tracking is repaired."
+          ]
+        }
+      ],
+      "links": [
+        {
+          "label": "Try tmux in a browser without opening a real terminal",
+          "url": "https://open330.github.io/tend/learn/?track=basics"
+        }
+      ],
+      "keywords": [
+        "new agent Tend terminal",
+        "folder trust",
+        "missing tmux",
+        "sign in"
+      ],
+      "related": [
+        "practice",
+        "troubleshoot"
+      ]
+    },
+    {
+      "id": "practice",
+      "title": "Practice three decisions",
+      "summary": "Read a sample question, approval, and result. Try an answer and compare it with the suggested reasoning.",
+      "sections": [
+        {
+          "title": "Practice mode",
+          "paragraphs": [
+            "These are fictional examples. Choosing an option only reveals feedback in this guide. The exercise never starts an agent, opens a terminal, sends a reply, or records a decision. Reset clears your choices."
+          ]
+        }
+      ],
+      "practices": [
+        {
+          "scenario": "Question · An explicit Question card asks whether the settings page should keep its old keyboard shortcut.",
+          "question": "What happens when you choose Keep it on this explicit request card?",
+          "options": [
+            "The answer is sent immediately.",
+            "The answer is drafted; I can edit it and choose Send.",
+            "The task is closed."
+          ],
+          "answer": 1,
+          "explanation": "On the explicit Question card, the option fills a draft. **Send** submits it. A single-select **Choice on screen** is different: the choice is submitted to the live pane when you select it. Read the prompt and confirm the destination before choosing."
+        },
+        {
+          "scenario": "Approval · The provider prompt asks permission to run a command that changes files. The displayed path is a different checkout.",
+          "question": "What is the first thing you should do?",
+          "options": [
+            "Approve because the agent is waiting.",
+            "Mark the task reviewed.",
+            "Check the exact command and path before deciding."
+          ],
+          "answer": 2,
+          "explanation": "Inspect the exact command and path. If a **Permission requested** panel is available, expand the tool details and use **Allow once** or **Deny** only after deciding. If those controls are unavailable, use **Open Pane** and confirm the destination before **Click to Type**, or use **Open Agent** if the local agent has no pane. If the card offers **Copy Target**, use its host, socket, and pane to locate the exact prompt from a terminal on that host. Stop if you cannot identify the destination."
+        },
+        {
+          "scenario": "Result · The agent reports that its tests passed. Tend's visible checks cover the referenced revision, but no test result is displayed; the task required a failing-case test.",
+          "question": "What should you do before accepting?",
+          "options": [
+            "Inspect the revision and ask for the missing test evidence if needed.",
+            "Accept because Tend found the revision.",
+            "Move the request to Messages."
+          ],
+          "answer": 0,
+          "explanation": "A verified revision tells you which code to inspect. Check whether the required test exists and what ran; return the result with a specific request if evidence is missing."
+        }
+      ],
+      "keywords": [
+        "offline practice safe review",
+        "keyboard shortcut"
+      ],
+      "related": [
+        "decisions",
+        "explore"
+      ]
+    },
+    {
+      "id": "decisions",
+      "title": "Triage and review results",
+      "summary": "For designers, planners, and anyone returning to a project. Find the decision, inspect evidence, and leave a clear handoff.",
+      "sections": [
+        {
+          "title": "Pick the right queue",
+          "paragraphs": [
+            "**Home › Your turn** groups **Questions**, **Approvals**, and **Results**. Answer questions, inspect the exact request before giving approval, and review results against their evidence. **Messages** tracks commands and replies, including past requests. A cancelled request's original text is history. You can also open **Home › Review** and look for **Decisions** above the ordinary results when requests are pending. The badge on Home's Review button only counts ordinary results, so use **Your turn** to check for explicit requests even without a badge.",
+            "On an explicit **Question** card, choose an option to fill a draft. Use **Answer…** if there are no options or **Other…** to write your own answer. Check the draft and choose **Send** in the composer.",
+            "On a live **Choice on screen**, a single-select option submits immediately. For multi-select, make all your choices and use **Send selections**. Where free text is offered, enter it and choose **Answer**. If Tend reports that the question changed, reread the current options before replying. Use **Use for This Question** only after verifying that your earlier draft answers the new question. Otherwise choose **Discard**.",
+            "A supported local **Permission requested** card shows the tool and request details with **Allow once** and **Deny**. If those controls are unavailable, use **Open Pane** and confirm the destination before **Click to Type**, or use **Open Agent** if the local agent has no pane. If the card offers **Copy Target**, use its host, socket, and pane to locate the exact prompt from a terminal on that host. Stop if you cannot identify the destination."
+          ]
+        },
+        {
+          "title": "Review a result",
+          "paragraphs": [
+            "1. Open the result and check the asker and host. Before using a revision, confirm the repository or checkout matches the task. Read the ask, recommendation, and evidence separately. A test claim from the agent and a Tend verification check answer different questions. If a check is missing or failed, inspect the artifact or ask for the missing evidence. A green test evidence chip can still be the asker’s declaration. Ask for the exact command and its output for the revision you are reviewing.",
+            "2. For a local review, select an enabled revision chip to open **Changes**. When a chip cannot open the revision, activate it to read the reason in an evidence popover. If the revision is remote, use the owning host. If **Changes** opens but cannot load the checkout or revision, read the error in Changes. Ask the author for the full path and revision, or inspect the artifact on its host.",
+            "A remote review that shows **Open Review in Browser** opens the Dashboard. If it asks you to sign in, finish signing in and check the selected host and review. If the item is gone, look at the host queue or Review history. If there is no browser button and the card says **Decide this on [host]**, open Tend on the named host.",
+            "On a headless host, an authorized operator can use `tend review queue` to find the item and `tend review show REVIEW_ID` to read it. After verifying the result and intended host, use `tend review accept REVIEW_ID` to accept an ordinary review or `tend review return REVIEW_ID --note \"Describe the change and how to verify it\"` to request changes. If acceptance requires a named decision option, use the host’s review interface to select it. Run `tend review history` on the owning host to confirm the recorded action.",
+            "3. For an explicit review request with named choices, select the intended option first. Confirm **Accept with: [choice]** in the composer, then choose **Accept result** there to record the pick. The card’s separate **Accept result** button accepts without the choice. Acceptance can close the task if this is its newest eligible result. To request changes, choose **Return for changes**, write a specific change and check such as “Show the empty state at 800 pt and verify the keyboard path,” and submit with **Return for changes** in the composer. Open **Review › History** to verify the entry and any recorded choice. For a remote decision, check the owning host’s history. The app can show some remote closures, so a missing entry here does not tell you whether a remote action was recorded."
+          ]
+        },
+        {
+          "title": "Find and reply to ordinary results",
+          "paragraphs": [
+            "For ordinary results, **Home › Review** (⇧⌘R) shows finished results requested by a person that still need review. The range starts at **24 hours** and remembers your choice. Choose **All** for older results or **History** for a recorded decision. An older daemon can leave only a local Mark reviewed state, so a hidden result may have no History entry. In **Home › Recent activity**, choose **Show N reviewed** and open the task card. For a finished task triggered by a peer or automation, open its card on Home instead.",
+            "To reply to one result directly, switch to **Cards** or **List**. In List, select the result in the left column. Choose **Send feedback**, check the target and the draft, and send when the agent is at its prompt. If it is away, use **Open** where available. To record a review, choose **Mark reviewed**."
+          ]
+        },
+        {
+          "title": "Draft and send multiple replies",
+          "paragraphs": [
+            "In the Review mode picker, select **Digest** and use the checkboxes and **Reply to 1…** or the button for the selected count. Enter a reply and choose **Draft Messages**. Only selected results whose agents can receive a reply are included. If none can receive one, **Draft Messages** is disabled. Inspect the agents or use Cards or List when one is ready. Draft Messages sends the reply and included result context to the configured Ask provider for a read-only turn and may incur usage charges. **Summarize** sends context from the whole current review queue, including rows you left unchecked.",
+            "Inspect and edit each draft, then choose **Send 1** or the shown count. This sends to the included agents. If sending fails, first open the target pane and check whether the message arrived. After fixing the cause, close and reopen the reply sheet for any result that still needs a reply. Previously sent replies may have reached their agents. Use Cards or List for direct replies if the provider is unavailable or if you cannot share the work context. These Review actions use the connected daemon’s local Ask provider. Shared Global Ask may use a coordinator instead. An API key stored only in the Mac Keychain for Global Ask may be unavailable for Review."
+          ]
+        },
+        {
+          "title": "Use notifications when you are away",
+          "paragraphs": [
+            "Open **Tend › Settings › Notifications**. If macOS has yet to ask, choose **Allow Notifications…**. If it has blocked Tend, use **Open System Settings** and allow Tend in Notifications. Return to Tend and reopen **Settings › Notifications** if the toggles still appear disabled. Then turn on **Notify when an agent needs you** or **Notify when an agent finishes a turn** as needed. The app can skip a pane you are already viewing or repeated alerts for the same agent within 30 seconds.",
+            "For an agent notification, **Open** brings up the target pane and **Mark as Read** clears its unread indicator. Where available, **Reply…** sends the entered text to the live agent in the background. Use **Open** to inspect the current agent and prompt before replying from Tend. A notification can outlive the prompt that raised it. Click the body of a human decision notification to open the request in **Your turn**.",
+            "If you miss a notification, use Your turn and Review history on the owning host to find the request or decision. The reference below covers queue categories, evidence, and the full CLI commands."
+          ]
+        },
+        {
+          "title": "After acceptance",
+          "paragraphs": [
+            "If the task shows **Create PR…** or **Clean up…**, read the preview first and verify the listed branch, agents, and worktree. A preview does not run the action. Dirty worktrees need attention before removal."
+          ]
+        }
+      ],
+      "links": [
+        {
+          "label": "Review queue and decision history (reference)",
+          "url": "https://github.com/Open330/tend/blob/main/docs/REVIEW.md"
+        }
+      ],
+      "keywords": [
+        "Return for changes",
+        "review history",
+        "missing result"
+      ],
+      "related": [
+        "practice",
+        "troubleshoot"
+      ]
+    },
+    {
+      "id": "explore",
+      "title": "Find an existing agent",
+      "summary": "Identify the right host and pane, then choose whether to watch or type.",
+      "sections": [
+        {
+          "title": "Read the hierarchy",
+          "paragraphs": [
+            "In **Explore**, identify the host (computer), session (group of windows), window, and pane (terminal surface). A task is the work being tracked on Home. These names tell you where the agent runs. If two panes show the same agent alias, check the host and project or session before opening one. If Explore is showing status groups or a flat list, use **Explore options (…) › Group › Host tree** first."
+          ]
+        },
+        {
+          "title": "Switch from preview to input",
+          "paragraphs": [
+            "Open the pane and use **Live Pane** to read the screen. To type, match the host, session, window, and pane ID in the header before choosing **Click to Type** if offered. In tmux, attaching temporarily zooms the pane and sizes it to the Live Pane. On an observe-only host, the preview can be available while control is disabled. Choose **Stop** in the Live Pane header when you finish typing. Tend requests detachment and restoration of the tmux settings. If it reports an error or the pane stays zoomed, confirm the target and try Stop again while the attachment remains open. If Stop is gone and the original tmux window still has the wrong zoom or size, inspect it on that host and ask its operator to restore the layout. The agent keeps running.",
+            "A host can run more than one tmux server. If two panes still look identical, leave the view read-only and ask the host operator to identify the correct server or socket before using **Click to Type** or sending a prompt."
+          ]
+        },
+        {
+          "title": "Try a read-only visit",
+          "paragraphs": [
+            "Expand the host and session in Explore, then the window if shown. A session with just one window can show its panes directly. Pick a known agent and write down its host, session, window, and pane ID. Confirm the same details in the pane header. Opening a preview does not start another agent. If you cannot find the host, check Home's host count and the connection state before changing filters. If Explore says **No matching panes**, clear its sidebar search and set **Filter by status** to **All**.",
+            "During this exercise, leave **Send a prompt to this agent/pane** empty. Where the host allows control, **Send** or Return in that field submits to the live pane even while its screen is in preview mode."
+          ]
+        }
+      ],
+      "links": [
+        {
+          "label": "Simulated tmux workspace navigation",
+          "url": "https://open330.github.io/tend/learn/?track=workspace"
+        },
+        {
+          "label": "Simulated terminal inspection",
+          "url": "https://open330.github.io/tend/learn/?track=inspect"
+        }
+      ],
+      "keywords": [
+        "attach",
+        "detach",
+        "No matching panes",
+        "read only"
+      ],
+      "related": [
+        "shell-files",
+        "troubleshoot"
+      ]
+    },
+    {
+      "id": "team",
+      "title": "Plan a team handoff",
+      "summary": "For a lead or pair. Preview who works where and what must be true before the next stage starts.",
+      "sections": [
+        {
+          "title": "Start with a testable task",
+          "paragraphs": [
+            "For example, “Implement the settings empty state and attach a capture. Review it at narrow window widths and check keyboard access.” Say what files or artifacts should exist, which checkout is in scope, and what counts as done."
+          ]
+        },
+        {
+          "title": "Build the plan",
+          "paragraphs": [
+            "1. Open **Start task › Task options › Use a team or route**. Enter the example above in **Task request**, adapted for your disposable project. Select a compatible host. Leave **Project folder** blank if the matching route supplies its own location, especially a Git worktree route. Choose a folder for routes that do not supply one. For a remote host, your Mac's tendd must support remote Work commands and the remote tend must support `work options`. If the host picker is absent, only this Mac is eligible. If the remote host is missing, check whether it is disabled or observe-only with the host operator. Ask for control access only when needed.",
+            "2. In **Team**, if you see preset cards instead of a pipeline picker, use **Install** on **pair** when you have permission to change the host’s configuration. Otherwise choose a host with a pipeline already installed or ask its operator. Then choose **Team › Pipeline**, or select **Route default** and enter a matching **Task ID** under **More options**. If the host has a rule beginning with `^billing-`, try a fresh ID such as `billing-demo-yourname-01`. Use a new Task ID for the exercise. Reusing an existing Task ID with a request can reset pipeline participant progress and send the request to existing panes. Confirm that you intend to continue that task before either Start or Launch now. Choose a pipeline explicitly if the matched rule supplies none. **Build Plan** requires an installed pipeline.",
+            "Before building, check **External issue** and the route summary below it. An explicit issue takes precedence over **Task ID** when matching the route. Check the route summary, pipeline, and project. The host checks the displayed route against its own match before planning on supported versions. If they differ, ask its operator to confirm the route and repository before trying again. For this practice leave the issue blank to skip ticket lookup. Some configured lookups can use a billed provider turn even in Plan only.",
+            "When an uncached issue matches a configured source, Build Plan can run a billed ticket resolver without a separate approval prompt. The resolver uses `[ticket].permission_mode`. Its default is `bypass`, which can let the CLI run commands and edit files without asking. Confirm the host policy with its operator before using an issue. Leave **External issue** blank if you only want to inspect the pipeline.",
+            "Installing a preset changes the selected host’s configuration. It also adds a catch-all route if no routes exist. If you lack permission, choose a configured host or ask its operator.",
+            "3. For practice with a worktree route, ask the host operator which disposable repository and branch the route will use for your task ID before clicking **Build Plan**. The **Project folder** field must stay blank for that route. If you cannot verify both, switch to a host and ID that match no worktree route. When that route supplies no directory, choose a disposable **Project folder** and an installed pipeline.",
+            "4. Enable **More options › Plan only — do not create agents** and choose **Build Plan**. The preview can create a worktree, but it starts no agents. Read **Host** and **Directory** in the plan. A local plan shows **This Mac**. Follow the dependency diagram under **Team** for stage order. In the plan, read each agent’s action and use **Show prompt** where offered. If the form or host options changed, inspect the refreshed route and build again. Older tend or tendd versions can show a plan without enabling **Launch now**.",
+            "The plan exercise is complete when you can name the destination host and directory, identify the first stage and its dependent stage, and explain which actions the plan lists. You can close the preview at this point."
+          ]
+        },
+        {
+          "title": "Before launching",
+          "paragraphs": [
+            "First verify the host, checkout, and agent programs. New pipeline agents of supported types can run commands and edit files without approval prompts. This includes Claude and Codex and still applies when **External issue** is blank. When you intend to start the agents, keep **Plan only** enabled and choose **Launch now**. That button checks the plan and starts the agents. With Plan only off, the form’s **Start** button starts directly.",
+            "For the built-in **pair**, verify that both the Claude CLI (implementer) and the Codex CLI (reviewer) are available and signed in on the selected host.",
+            "For a worktree, compare the planned **Directory** with the expected repository on the selected host. Run `git -C \"<directory>\" rev-parse --path-format=absolute --git-common-dir` once with the planned directory and once with the route’s repository. The two paths should match. Check the planned checkout’s branch with `git -C \"<directory>\" branch --show-current`. If either result differs from the route values or you cannot inspect the host, stop at the preview and ask the operator.",
+            "If the preview says **Nothing would change**, the existing Work window already matches this pipeline and there is nothing to launch. If the preview asks for up-to-date tend and tendd, ask the host operator to update them and rebuild the plan.",
+            "Launch checks the host’s Work configuration, resolved pipeline and request, directory, provisioning command, and ticket contents from the plan. Another lookup can run first under the host’s ticket permissions and incur a charge. Launch reconciles against live agent state, which may differ from the preview. A provisioning command that changes the target path can run before Tend detects the mismatch and stops the agents from starting.",
+            "For a route with a `prepare` command, inspect **Provisioning command** and **Directory** before launching. When the target directory is missing, launch can run that command on the selected host. The preview displays the command without running it. If Build Plan fails, save the error, check the selected host, and build a new plan before retrying. A worktree may already exist. Ask the host operator to confirm its path and status before removing it.",
+            "If an actual launch fails, inspect the existing task card, **Stages**, and live panes on the selected host before retrying. An earlier agent may already be running or may have received the request. Check the directory and any provisioning effects too. Reusing the same ID and request can reset stage progress and send the prompt again. If you cannot confirm what started, ask the host operator before taking another launch action."
+          ]
+        },
+        {
+          "title": "Worked handoff",
+          "paragraphs": [
+            "The implementer creates and tests the empty state, then hands off a revision and capture. Ask the reviewer to check that exact revision, report defects with reproduction steps, and file a result with a decision if one is needed. Bare `tend work done` advances the pipeline. To file a result from its pane, the agent can use `tend work done --summary \"Reviewed the change\" --commit ACTUAL_SHA --decision-needed \"Choose a rollout scope\" --option \"Pilot\" --option \"All users\"` with the real commit and its findings. Add real evidence such as a passing test with `--evidence \"test-pass:COMMAND_THAT_PASSED\"`. Choose Pilot or All users to open the composer, then choose **Accept result** there to record the selection. Use the separate **Return for changes** action if the work needs revision. Look for the request in **Your turn** and its disposition in **Review › History**. If no result was filed, open the reviewer’s pane and ask for the revision and evidence. If a stage is waiting, inspect its prerequisite before re-running it. For example, if review depends on implementation, the reviewer waits until that prerequisite is met. A **Keep @… as is** row keeps the existing agent. Check its state before deciding what to do. It may already be idle or done. You can close the preview without launching.",
+            "After launch, open the task card on **Home** and look for **Stages** in the card’s detail panel. **Task details** in that panel opens the full task view, where **Overview › Collaborators** shows participants. In the built-in pair, the implementer must run `tend work done` from its own pane after finishing and verifying the change. If the reviewer still waits, inspect the implementer’s stage, pane, and result before attempting another launch."
+          ]
+        }
+      ],
+      "links": [
+        {
+          "label": "Pipeline stages, routing, and configuration (reference)",
+          "url": "https://github.com/Open330/tend/blob/main/docs/PIPELINE.md"
+        }
+      ],
+      "keywords": [
+        "Build Plan",
+        "dry run",
+        "Use a team or route"
+      ],
+      "related": [
+        "decisions",
+        "troubleshoot"
+      ]
+    },
+    {
+      "id": "ask",
+      "title": "Ask across your work",
+      "summary": "Use Global Ask to retrieve context, then verify the answer before acting.",
+      "sections": [
+        {
+          "title": "Know where a question goes",
+          "paragraphs": [
+            "**Ask › Global Ask** sends a question to the selected provider. It is separate from answering a live agent in **Your turn** or opening a terminal. For example, ask which tasks were recently blocked and then check the named task or host in Home."
+          ]
+        },
+        {
+          "title": "Check provider and access",
+          "paragraphs": [
+            "If Ask shows shared history from the coordinator, its configuration and permissions live on that coordinator. An entry Mac with orchestration enabled and a remote coordinator forwards Global Ask there. Ask the coordinator operator to enable Ask and set its mode on that host. Editing Raw TOML or reloading the entry Mac only changes their local daemon.",
+            "For a local Global Ask setup, check the host’s permission policy before enabling or sending a question in **Tend › Settings › Advanced › Edit Raw TOML…**. Look for `permission_mode` in `[ask]`. If omitted, the default is `bypass`. Claude and Codex can run commands and edit files in that mode without approval prompts. For read-only inspection with Claude or Codex, have the host operator set `permission_mode = \"plan\"` and save. If Ask is already enabled with a default local config, save work in native shells before using **Tend › Settings › Advanced › Reload tendd…**. The raw editor’s **Reload** rereads the file. Daemon reload ends its native shells. tmux sessions remain running.",
+            "For a local daemon using a custom config, open **Tend › Settings › Advanced › Edit Raw TOML…** first and verify which file the connected daemon reports. Its operator can set `enabled = true` in `[ask]`, set the intended permission mode, and restart it with the same config and socket. Save work in native shells before a restart. The in-app **Enable & Reload** action writes the default config and can start the bundled daemon with its own settings. Use the operator’s custom restart procedure for this branch.",
+            "For a standard local setup, **Setup required** means Global Ask needs enabling. Save any work in Tend's native shells before selecting **Enable & Reload**. Tend may replace the daemon immediately when it sees no active shell. Replacing the running daemon ends the native shells it owns. tmux sessions stay running. If you cancel the replacement, the grant stays saved. When ready, choose **Reload tendd** and confirm **Replace Daemon** if prompted.",
+            "When the composer appears, choose the provider. The mode label describes Claude and Codex CLIs. Antigravity CLI uses plan mode independently. The provider may require CLI sign-in or an API key and may bill for usage. Keep credentials out of prompts. Use provider sign-in or **Tend › Settings › Ask** to manage them. Share confidential content only if the selected provider and your organization's policy allow it.",
+            "For shared Global Ask, ask the coordinator operator to install and sign in to the CLI on the coordinator or configure the API provider there. The entry Mac’s CLI login opens on the entry Mac, and its list can disable a CLI that is absent locally even if it is present on the coordinator. To verify the provider, open Tend on the coordinator if available or ask its operator to confirm readiness there before sending workspace context.",
+            "For local Global Ask, if a CLI is installed but signed out, use **Tend › Settings › Ask › Log In…** on that provider’s row and finish signing in in its shell. For a configured API provider, open **Edit…**, enter its **API key**, and choose **Save**. If the provider has no row, use **Add Provider…** on a compatible daemon. When you return to Global Ask, select the provider once it becomes available.",
+            "If you changed the local mode for Claude or Codex, once the composer appears, reopen **Edit Raw TOML…** through **Tend › Settings › Advanced** and use the editor’s **Reload** to check the connected daemon’s reported configuration path. A custom config may differ after replacement. Confirm the daemon reloaded successfully and that the reread finishes without an error. Check the intended file and `[ask]`. For a read-only question with Claude or Codex CLI on a local or shared host, verify **Claude/Codex permission mode: plan** above the composer before sending. If that status is unavailable or differs, ask the operator to check the running configuration. With checked Send, missing runtime status can prevent submission. After status returns, confirm the provider and the active conversation, then choose **Send**. Tend checks the daemon, provider, and conversation before queuing."
+          ]
+        },
+        {
+          "title": "Choose an exercise for your provider",
+          "paragraphs": [
+            "Open the speech-bubble menu, labeled **Conversations** or the active conversation’s title, and choose **New Conversation** after choosing the provider. Wait for the empty conversation before typing. Submit with **Send** or ⌘Return.",
+            "**Use supplied sample text.** OpenAI and Anthropic API providers receive the supplied thread, including prior turns if you continue one. Try a non-sensitive example such as “A checklist needs an owner and a deadline. Suggest the next action.” Check that the suggestion addresses both the owner and the deadline.",
+            "**Check a live queue.** If your provider can read the Tend workspace, try “Which tasks are currently waiting for my decision?” Find the named task and host in **Home › Your turn**. For a resolved request, check the owning host’s **Review › History**. If you cannot verify a task, ask for its ID or check the queue directly."
+          ]
+        },
+        {
+          "title": "Continue or investigate",
+          "paragraphs": [
+            "Select an existing conversation to continue its context. If a reply names a project, verify it in **Home** or **Explore** before acting. For a disabled input or error, check the status bar connection, Ask setup, and provider readiness. Retry after resolving the cause. For a disabled **Send** button after setup, enter a nonblank question and wait for any active request to finish. If Tend is waiting for runtime status, check the connection and the configured Ask host. Wait for the status to return before sending. If Tend asks for an update, update the daemon serving Ask. For shared Ask, have its operator update the coordinator. After installing a CLI, use **Tend › Settings › Ask › Re-check CLIs**. Use **Reload tendd PATH…** only if the daemon needs the changed PATH too, and read its confirmation before replacing the daemon.",
+            "If the connection drops during Send, reopen the same provider and conversation after reconnecting. Check whether the question already appears as pending, answered, or failed before submitting it again. Retrying a question already delivered can make another billable call."
+          ]
+        }
+      ],
+      "links": [
+        {
+          "label": "Mac providers and API keys (reference)",
+          "url": "https://github.com/Open330/tend/blob/main/docs/MACOS.md#headless-providers-and-api-keys"
+        }
+      ],
+      "keywords": [
+        "credential",
+        "API key",
+        "can't send",
+        "setup required"
+      ],
+      "related": [
+        "troubleshoot",
+        "decisions"
+      ]
+    },
+    {
+      "id": "shell-files",
+      "title": "Use Shells and Files safely",
+      "summary": "Understand what survives closing a tab and how to find an exact artifact.",
+      "sections": [
+        {
+          "title": "Practice a local shell",
+          "paragraphs": [
+            "Open **Shells** and use **New Shell** if the list is empty, or the sidebar’s **+** (**New native shell**) if it has entries. At the prompt, type `pwd` and press Return to print the current folder. **New shell on a fleet host** (the network menu) opens a remote shell on the selected fleet host. Check its destination before typing."
+          ]
+        },
+        {
+          "title": "Detach or end the process",
+          "paragraphs": [
+            "Close the tab (⌘W) and look for **Running · Detached** in Shells once its last attached view closes. Reopen the same row to reconnect. To stop the shell and commands running in it, choose the row’s **Shell actions (…) › End Shell…** and confirm. Only end a shell whose commands you intend to stop. If the row is missing, clear the sidebar search and choose **Filter by status › All**."
+          ],
+          "keywords": [
+            "shell disappeared",
+            "셸이 사라졌어요",
+            "세션을 찾을 수 없어요"
+          ]
+        },
+        {
+          "title": "Inspect the exact file",
+          "paragraphs": [
+            "Open **Files** and choose **This Mac** or a reachable registered host with an SSH target. Remote browsing needs batch SSH authentication for that target and Python 3 on the remote host. For dotfiles, use **File browsing options (…) › Show Hidden Files**. Select a row to inspect the full filename even when the tree truncates it. If you already know the path, choose **Go to Folder…** (⇧⌘G) and enter the file’s parent folder on the selected host. Use Tab to complete the path and Return to open the folder, then select the file.",
+            "Try selecting a known README in a project you can read. A supported file opens a read-only preview. Use **Copy Path** in the row's context menu to verify the path, and check the host before sharing the artifact or using it as evidence.",
+            "With focus in the file tree, use the arrow keys or type the start of the filename to select the README and Return to open and keep the preview. If Tend says **Preview unavailable**, read the error and verify the file and host. For a remote file, check its SSH target before choosing **Retry**.",
+            "An interactive remote shell can work even when Files cannot connect. From the Mac running Tend, replace SSH_TARGET with the configured target and check `ssh -o BatchMode=yes -- SSH_TARGET python3 --version`. If SSH reports **Permission denied**, ask the host operator to check batch authentication. If Python is missing, ask them to make Python 3 available. After fixing the cause, choose **Refresh files** if the error is in the file tree, or **Retry** if a preview is already open.",
+            "For more keyboard commands, press ⌘/ to open the in-app shortcut list. The linked file reference explains supported preview types and remote browsing."
+          ],
+          "keywords": [
+            "SSH permission denied",
+            "SSH 권한 거부",
+            "file preview unavailable"
+          ]
+        }
+      ],
+      "links": [
+        {
+          "label": "Supported artifact previews and file navigation (reference)",
+          "url": "https://github.com/Open330/tend/blob/main/docs/MACOS.md#files-and-artifact-previews"
+        }
+      ],
+      "keywords": [
+        "reconnect shell",
+        "lost terminal",
+        "truncated filename",
+        "SSH permission denied",
+        "shell disappeared",
+        "셸이 사라졌어요",
+        "SSH 권한 거부"
+      ],
+      "related": [
+        "explore",
+        "troubleshoot"
+      ]
+    },
+    {
+      "id": "troubleshoot",
+      "title": "When something is missing",
+      "summary": "Find the first check for a disabled button, empty list, or missing review before resetting anything.",
+      "sections": [
+        {
+          "title": "Disconnected tendd or missing host",
+          "paragraphs": [
+            "Read the bottom status bar and **Home › Hosts**. The app connects to tendd, the background service that stores work state and owns native shell processes. A missing host or partial queue can hide work. If the status bar says **Disconnected**, click **Retry**. For **tendd upgrade required**, save work in native shells, choose **Use Bundled tendd**, and read the daemon replacement confirmation. Check registration and refresh hosts in **Tend › Settings › Fleet › Hosts** before treating the queue as empty.",
+            "If **Your turn** says **Some decisions could not be read, so there may be more**, check the owning host’s queue after checking connections and filters. The visible queue may be incomplete.",
+            "When connected, open the funnel menu on Home and choose **Clear Filters** when offered. With a filter active, the menu shows the selected host or project instead of **Filter**. Under **Your turn**, switch to **All** or the relevant category.",
+            "Before registering a host, ask its operator to confirm compatible Tend versions, a running tendd for the intended user, and non-interactive SSH with trusted host keys. For a default installation with tend on the remote PATH, replace SSH_TARGET and run `ssh -T -o BatchMode=yes -- SSH_TARGET tend relay --stdio`. A working relay prints a JSON hello and waits. Press Control-C to stop the probe. It can create the user’s Tend node identity on first use. If registration uses a custom executable or socket, have the operator test that exact runtime. A relay hello alone does not verify the intended daemon.",
+            "If a host listed in Explore is offline, check that host’s connection. To add a new host you can access, use **Explore › Explore options (…) › Register SSH Host**. Enter an **Alias** and an **SSH target** such as a target from your SSH configuration. **Observe only** is the default. Leave the replacement toggle off unless you intend to replace that alias.",
+            "Save work in native shells before choosing **Register**. This writes the inventory and requests a tendd restart, which can end its native shells. Even if restarting fails, the entry can be saved. Verify the alias and connection state in **Tend › Settings › Fleet › Hosts** before retrying. If the alias is missing after a registration, use **Settings › Advanced › Edit Raw TOML…** to verify the config path of the connected daemon. Check the inventory for that alias before registering again. If the alias is saved in the intended file but still missing from Hosts, the restart may have failed. Save native-shell work. With the standard local config, use **Tend › Settings › Advanced › Reload tendd…**. For a custom config, ask its operator to restart with the same file and socket. Refresh the host list afterwards.",
+            "For a missing ordinary result in **Review**, check its time range. Choose **All** in the Review header. If it was already decided, check **History**. For **No matching panes** in Explore, clear the sidebar search and set its status filter to **All**."
+          ]
+        },
+        {
+          "title": "Can't start or type",
+          "paragraphs": [
+            "If **Start task** is disabled on Home, check the status bar for a tendd connection first. Wait for a task launch already in progress to finish. If the composer opens, read the blocker displayed next to its action. Confirm the CLI is installed on the selected host, provider sign-in, and folder trust. For a fleet or route blocker, choose **Use a team or route** when offered and verify the host and routing choice. For **Live Pane** input, verify the pane and choose **Click to Type** if offered. Observe-only hosts can show a read-only preview.",
+            "If the checkout preview reports a configuration error, open **Tend › Settings › Advanced › Edit Raw TOML…** to check that the connected daemon reports a readable config at the expected path. If it reports that configuration editing is unsupported, update tendd before retrying. Use **Check Again** after fixing the cause.",
+            "If the error says Tend saved a task before launch failed, fix the blocker and retry from the same draft, folder, and checkout while the app remains open. Tend remembers the saved ID for that app session. After a relaunch, find the already-saved task on Home before starting another from the same draft. If you cannot find it, verify the host and clear filters before recreating it.",
+            "If a task was saved without a pane, check **Home › Your turn** for its failed-start card. After fixing the blocker, select **Retry**, check the filled draft, and choose **Send**. Retry replays the saved request and its **Run unattended** choice. It can reuse a surviving pane. If it starts a fresh agent, the host’s current provider options apply. Confirm the effective approvals before submitting. If you need to change the settings, submit **Edit draft** to return to drafts, and **Discard** closes it after you submit with **Send**. If a card points to a different host, submit there. Check the original task card and pane before another start.",
+            "If the failed-start card never appears, check the original task or draft and its host. The card depends on collaboration and a recorded failure. Ask the host operator to verify that state if you cannot find the task before deciding whether to start again."
+          ],
+          "keywords": [
+            "retry failed start",
+            "시작 실패 재시도"
+          ]
+        },
+        {
+          "title": "Can't decide or send",
+          "paragraphs": [
+            "A browser review may require operator access. After signing in, check the host and item and use the host queue or history if the item no longer needs action. In **Messages**, a cancelled item has no response to send. In **Ask**, check for **Setup required**, then provider readiness and the daemon connection.",
+            "For a failed, blocked, or declined command with no reply, check **Messages › Needs Action**. If a reply was recorded, use **Replies**. Open the command and read the reason and any reply already recorded before retrying. **Needs Action** is no longer waiting for a reply."
+          ]
+        },
+        {
+          "title": "Report with context",
+          "paragraphs": [
+            "Include the app version, host alias (redact if needed), screen, exact action, expected result, and visible error or state. Capture only the relevant UI and remove tokens, private paths, and prompts. Keep your session running while gathering information unless you intend to end it."
+          ]
+        }
+      ],
+      "links": [
+        {
+          "label": "Mac reference and keyboard navigation",
+          "url": "https://github.com/Open330/tend/blob/main/docs/MACOS.md#keyboard-navigation"
+        }
+      ],
+      "keywords": [
+        "result not visible",
+        "where is my result",
+        "no matching panes",
+        "missing review"
+      ],
+      "related": [
+        "first-task",
+        "team",
+        "ask"
+      ]
+    }
+  ]
+}

@@ -19,6 +19,7 @@ struct NewAgentView: View {
     @State private var prompt = ""
     @State private var name = ""
     @State private var role = ""
+    @State private var nativeProviderPermissions = true
     @State private var overridesOptions = false
     @State private var optionsText = ""
     @State private var makeDefault = false
@@ -69,9 +70,14 @@ struct NewAgentView: View {
         sessions.first { $0.id == windowSessionID } ?? sessions.first
     }
 
+    private var explicitOptions: [String]? {
+        guard overridesOptions else { return nil }
+        let options = TendAgentLaunchOptionsText.split(optionsText)
+        return options.isEmpty ? nil : options
+    }
+
     private var effectiveOptions: [String] {
-        if overridesOptions { return TendAgentLaunchOptionsText.split(optionsText) }
-        return launcher.launchSettings?.effectiveOptions(program: program.rawValue, override: nil) ?? []
+        explicitOptions ?? launcher.launchSettings?.effectiveOptions(program: program.rawValue, override: nil) ?? []
     }
 
     var body: some View {
@@ -90,6 +96,20 @@ struct NewAgentView: View {
                         logo: { $0.logo }
                     )
                     programCaption
+                    if placement == .native {
+                        Toggle("Keep provider approval settings", isOn: $nativeProviderPermissions)
+                        Text("Turning this off bypasses approval prompts where supported. Configured provider options still apply.")
+                            .font(TendType.meta)
+                            .foregroundStyle(.secondary)
+                        if nativeProviderPermissions, launcher.launchSettings == nil {
+                            Label(
+                                "Configured launch arguments are unavailable. Check Agents settings and the provider approval policy before starting.",
+                                systemImage: "exclamationmark.triangle"
+                            )
+                            .font(TendType.meta)
+                            .foregroundStyle(.orange)
+                        }
+                    }
                     Toggle("Override provider options for this launch", isOn: $overridesOptions)
                     if overridesOptions {
                         TextField("For example --model opus", text: $optionsText)
@@ -407,7 +427,7 @@ struct NewAgentView: View {
 
     private func submit() {
         guard canStart else { return }
-        let options = overridesOptions ? TendAgentLaunchOptionsText.split(optionsText) : nil
+        let options = explicitOptions
         if makeDefault {
             TendAgentLaunchDefaults(program: program, placement: placement, options: options)
                 .save(to: launcher.defaults)
@@ -422,6 +442,7 @@ struct NewAgentView: View {
         let name = name
         let role = role
         let direction = guide?.direction
+        let providerPermissions = placement == .native && nativeProviderPermissions
         Task {
             let environment = placement == .native ? await model.nativeAgentEnvironment() : [:]
             let request = TendAgentStartRequest.make(
@@ -436,7 +457,8 @@ struct NewAgentView: View {
                 role: role,
                 options: options,
                 guideDirection: direction,
-                environment: environment
+                environment: environment,
+                providerPermissions: providerPermissions
             )
             if await model.startAgent(request) == nil {
                 launcher.isPresenting = false

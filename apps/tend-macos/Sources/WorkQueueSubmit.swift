@@ -39,7 +39,7 @@ struct WorkQueueForm: Equatable, Sendable {
         let prompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { return .noPrompt }
         let routeKey = routeKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        let route = options?.route(matching: routeKey)
+        let route = options?.route(matching: routeKey, externalIssue: external)
 
         let typedWorkspace = workspace.trimmingCharacters(in: .whitespacesAndNewlines)
         let routeWorkspace = route?.workspace?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -53,7 +53,7 @@ struct WorkQueueForm: Equatable, Sendable {
 
         let explicitPipeline = pipeline.trimmingCharacters(in: .whitespacesAndNewlines)
         let pipeline: String? = explicitPipeline.isEmpty
-            ? options?.defaultPipeline(for: routeKey)?.name
+            ? options?.defaultPipeline(for: routeKey, externalIssue: external)?.name
             : explicitPipeline
 
         let typedFolder = folder.trimmingCharacters(in: .whitespacesAndNewlines)

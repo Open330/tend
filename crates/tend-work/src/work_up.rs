@@ -66,9 +66,9 @@ pub struct UpArgs {
     /// it from the instruction.
     #[arg(long)]
     pub context: Option<String>,
-    /// Resolve and diff, then print what would happen and create nothing.
-    /// Ticket lookup still runs on a cache miss, and that is a billed agent
-    /// turn; `--no-ticket` skips it entirely.
+    /// Preview the pipeline without starting agents.
+    /// Planning may create a configured Git worktree. An uncached ticket
+    /// lookup may be billed. Use `--no-ticket` to skip lookup.
     #[arg(long)]
     pub dry_run: bool,
     /// Start only a Work that does not exist yet: refuse, before anything
@@ -84,6 +84,15 @@ pub struct UpArgs {
     /// (the Work queue mints ids, so it keeps the name routed by).
     #[arg(long, hide = true)]
     pub route_key: Option<String>,
+    /// Refuse a plan or launch if its host configuration changed.
+    #[arg(long, hide = true)]
+    pub plan_config_revision: Option<String>,
+    /// Refuse launch if its resolved directory or provisioning changed.
+    #[arg(long, hide = true)]
+    pub plan_directory_revision: Option<String>,
+    /// Route pattern shown in the reviewed form. Empty means no route matched.
+    #[arg(long, hide = true)]
+    pub plan_route: Option<String>,
     /// Skip external issue lookup and launch on the Work id alone.
     #[arg(long)]
     pub no_ticket: bool,
@@ -152,6 +161,11 @@ pub struct UpResult {
     pub pipeline: String,
     pub cwd: PathBuf,
     pub dry_run: bool,
+    /// The rendered provisioning command disclosed in a dry run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prepare_command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_directory_revision: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ticket: Option<Ticket>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -194,6 +208,8 @@ pub struct Resolved {
     pub workspace: String,
     pub pipeline: String,
     pub cwd: PathBuf,
+    pub prepare_command: Option<String>,
+    pub plan_directory_revision: Option<String>,
     pub ticket: Option<Ticket>,
     pub worktree: Option<WorktreePlan>,
     pub created_worktree: bool,
@@ -829,6 +845,8 @@ fn finish(
         pipeline: resolved.pipeline,
         cwd: resolved.cwd,
         dry_run,
+        prepare_command: resolved.prepare_command,
+        plan_directory_revision: resolved.plan_directory_revision,
         ticket: resolved.ticket,
         worktree: resolved.worktree,
         created_worktree: resolved.created_worktree,
@@ -852,6 +870,16 @@ pub async fn resolve(
     config: &Config,
     client: Option<&tend::ipc::Client>,
 ) -> Result<Resolved> {
+    if let Some(expected) = &args.plan_config_revision {
+        let boot_id = match client {
+            Some(client) => client.hello(Duration::from_secs(2)).await?.boot_id,
+            None => None,
+        };
+        let actual = tend::work_control::work_plan_config_revision(config, boot_id.as_deref())?;
+        if *expected != actual {
+            bail!("Work configuration changed. Build a new plan before launching.");
+        }
+    }
     let states = agent_states(client).await;
     let work = crate::tmux_work::normalize_work_id(&args.work)?;
     let id = work.to_ascii_lowercase();
@@ -886,13 +914,32 @@ pub async fn resolve(
         .map(str::trim)
         .filter(|value| !value.is_empty());
     let route_selector = explicit_external.or(route_key).unwrap_or(&work);
-    let route = match pipeline::select_route(&config.route, route_selector)? {
+    let matched_route = pipeline::select_route(&config.route, route_selector)?;
+    let actual_pattern = matched_route.map_or("", |route| route.pattern.as_str());
+    if args
+        .plan_route
+        .as_ref()
+        .is_some_and(|expected| expected != actual_pattern)
+    {
+        bail!("The host matched a different route. Check the task ID and route with its operator before building another plan.");
+    }
+    let route = match matched_route {
         Some(route) => route,
         None if args.pipeline.is_some() => &fallback,
         None => {
             return Err(pipeline::PipelineError::NoRoute(work.clone()).into());
         }
     };
+
+    let name = args
+        .pipeline
+        .as_deref()
+        .or(route.pipeline.as_deref())
+        .ok_or_else(|| anyhow::Error::from(pipeline::PipelineError::NoPipeline(work.clone())))?
+        .to_string();
+    let spec = config.pipeline.get(&name).ok_or_else(|| {
+        anyhow::Error::from(pipeline::PipelineError::UnknownPipeline(name.clone()))
+    })?;
 
     // Ask for the request first: it is free, and it is the last thing the
     // operator can change once money starts moving.
@@ -937,8 +984,23 @@ pub async fn resolve(
         },
     };
     let existing = crate::tmux_work::find_work_in(&work, workspace_hint.as_deref())?;
+    let plan_inputs = PlanInputs {
+        pipeline: &name,
+        workspace: workspace_hint
+            .as_deref()
+            .or_else(|| existing.as_ref().map(|work| work.workspace.as_str())),
+        request: request.as_ref(),
+        request_from_plan: args.body_from_plan,
+        ticket: ticket.as_ref(),
+    };
 
-    let (cwd, worktree, created_worktree) = resolve_cwd(args, route, &vars, existing.as_ref())?;
+    let WorkDirectory {
+        cwd,
+        worktree,
+        created_worktree,
+        prepare_command,
+        plan_directory_revision,
+    } = resolve_cwd(args, route, &vars, existing.as_ref(), &plan_inputs)?;
     vars.set_opt("cwd", cwd.to_str());
 
     let workspace = match (workspace_hint, &existing) {
@@ -948,15 +1010,6 @@ pub async fn resolve(
     };
     vars.set_opt("workspace", Some(&workspace));
 
-    let name = args
-        .pipeline
-        .as_deref()
-        .or(route.pipeline.as_deref())
-        .ok_or_else(|| anyhow::Error::from(pipeline::PipelineError::NoPipeline(work.clone())))?
-        .to_string();
-    let spec = config.pipeline.get(&name).ok_or_else(|| {
-        anyhow::Error::from(pipeline::PipelineError::UnknownPipeline(name.clone()))
-    })?;
     let mut desired = pipeline::desired_agents(&name, spec, &vars)?;
     resolve_launch_options(&mut desired, config);
     let durable_run = match client {
@@ -972,6 +1025,8 @@ pub async fn resolve(
         workspace,
         pipeline: name,
         cwd,
+        prepare_command,
+        plan_directory_revision,
         ticket,
         worktree,
         created_worktree,
@@ -1013,17 +1068,97 @@ fn cwd_is_pinned(args: &UpArgs, route: &tend::config::RouteConfig) -> bool {
     args.cwd.is_some() || route.cwd.is_some() || route.worktree.is_some()
 }
 
+#[derive(Debug, Default)]
+struct WorkDirectory {
+    cwd: PathBuf,
+    worktree: Option<WorktreePlan>,
+    created_worktree: bool,
+    prepare_command: Option<String>,
+    plan_directory_revision: Option<String>,
+}
+
+// Saved task data can fill in fields the launcher left blank. Compare
+// the resolved values so a concurrent edit cannot silently change a plan.
+#[derive(Default, Serialize)]
+struct PlanInputs<'a> {
+    pipeline: &'a str,
+    workspace: Option<&'a str>,
+    request: Option<&'a ComposedRequest>,
+    request_from_plan: bool,
+    ticket: Option<&'a Ticket>,
+}
+
+// Resolve symlinks in the existing part of a proposed path. A preparation
+// command can legitimately target a leaf that has not been created yet.
+fn canonical_plan_path(path: &Path) -> Result<PathBuf> {
+    match tend::paths::canonicalize(path) {
+        Ok(path) => Ok(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if std::fs::symlink_metadata(path).is_ok() {
+                return Err(error).with_context(|| format!("resolve plan path {}", path.display()));
+            }
+            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+                return Err(error).with_context(|| format!("resolve plan path {}", path.display()));
+            };
+            let parent = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            Ok(canonical_plan_path(parent)?.join(name))
+        }
+        Err(error) => Err(error).with_context(|| format!("resolve plan path {}", path.display())),
+    }
+}
+
+fn check_plan_directory(
+    args: &UpArgs,
+    path: &Path,
+    worktree: Option<&WorktreePlan>,
+    prepare: Option<&str>,
+    inputs: &PlanInputs<'_>,
+) -> Result<Option<String>> {
+    if !args.dry_run && args.plan_directory_revision.is_none() {
+        return Ok(None);
+    }
+    let path = canonical_plan_path(path)?;
+    let worktree = worktree
+        .map(|plan| {
+            Ok::<_, anyhow::Error>(WorktreePlan {
+                repo: canonical_plan_path(&plan.repo)?,
+                path: path.clone(),
+                ..plan.clone()
+            })
+        })
+        .transpose()?;
+    let revision = tend::work_control::work_plan_directory_revision(
+        &path,
+        worktree.as_ref(),
+        prepare,
+        inputs,
+    )?;
+    if args
+        .plan_directory_revision
+        .as_ref()
+        .is_some_and(|expected| *expected != revision)
+    {
+        bail!("Resolved task inputs, directory or provisioning changed. Build a new plan before launching.");
+    }
+    Ok(Some(revision))
+}
+
 fn resolve_cwd(
     args: &UpArgs,
     route: &tend::config::RouteConfig,
     vars: &Vars,
     existing: Option<&crate::tmux_work::WorkInfo>,
-) -> Result<(PathBuf, Option<WorktreePlan>, bool)> {
+    inputs: &PlanInputs<'_>,
+) -> Result<WorkDirectory> {
     if route.worktree.is_some() && route.prepare.is_some() {
         bail!("route sets both `worktree` and `prepare`; pick whichever owns provisioning");
     }
     if let Some(command) = route.prepare.as_deref() {
-        return prepared_cwd(args, route, vars, existing, command);
+        return prepared_cwd(args, route, vars, existing, command, inputs);
     }
     if let Some(config) = &route.worktree {
         if args.cwd.is_some() {
@@ -1032,6 +1167,8 @@ fn resolve_cwd(
             );
         }
         let plan = pipeline::worktree_plan(config, vars, &|value| expand_tilde(value));
+        let plan_directory_revision =
+            check_plan_directory(args, &plan.path, Some(&plan), None, inputs)?;
         let origin = tend::worktree_receipt::ReceiptOrigin::Work {
             workspace: args.workspace.clone(),
             work: args.work.clone(),
@@ -1039,7 +1176,16 @@ fn resolve_cwd(
         let created = ensure_worktree(&plan, origin)?;
         let cwd = tend::paths::canonicalize(&plan.path)
             .with_context(|| format!("resolve worktree {}", plan.path.display()))?;
-        return Ok((cwd, Some(plan), created));
+        if args.plan_directory_revision.is_some() {
+            check_plan_directory(args, &cwd, Some(&plan), None, inputs)?;
+        }
+        return Ok(WorkDirectory {
+            cwd,
+            worktree: Some(plan),
+            created_worktree: created,
+            prepare_command: None,
+            plan_directory_revision,
+        });
     }
     let source = match (&args.cwd, route.cwd.as_deref()) {
         (Some(cwd), _) => cwd.clone(),
@@ -1064,7 +1210,12 @@ fn resolve_cwd(
     if !cwd.is_dir() {
         bail!("cwd is not a directory: {}", cwd.display());
     }
-    Ok((cwd, None, false))
+    let plan_directory_revision = check_plan_directory(args, &cwd, None, None, inputs)?;
+    Ok(WorkDirectory {
+        cwd,
+        plan_directory_revision,
+        ..WorkDirectory::default()
+    })
 }
 
 /// Provision through the route's `prepare` command, then work in `cwd`.
@@ -1078,10 +1229,15 @@ fn prepared_cwd(
     vars: &Vars,
     existing: Option<&crate::tmux_work::WorkInfo>,
     command: &str,
-) -> Result<(PathBuf, Option<WorktreePlan>, bool)> {
+    inputs: &PlanInputs<'_>,
+) -> Result<WorkDirectory> {
     if let Some(existing) = existing {
         // Already provisioned; adopt what it recorded.
-        return Ok((existing.cwd.clone(), None, false));
+        return Ok(WorkDirectory {
+            cwd: existing.cwd.clone(),
+            plan_directory_revision: check_plan_directory(args, &existing.cwd, None, None, inputs)?,
+            ..WorkDirectory::default()
+        });
     }
     let command = vars.render(command);
     if command.contains("{{") {
@@ -1092,15 +1248,28 @@ fn prepared_cwd(
         (None, Some(template)) => PathBuf::from(expand_tilde(&vars.render(template))),
         (None, None) => bail!("route uses `prepare`; set `cwd` so tend knows where it lands"),
     };
+    let plan_directory_revision =
+        check_plan_directory(args, &target, None, Some(&command), inputs)?;
     if args.dry_run {
-        println!("would run: {command}");
-        // Nothing exists yet, so canonicalize would fail. Report the
-        // intended path rather than inventing one.
-        return Ok((target, None, false));
+        if args.json {
+            eprintln!("would run: {command}");
+        } else {
+            println!("would run: {command}");
+        }
+        return Ok(WorkDirectory {
+            cwd: canonical_plan_path(&target)?,
+            prepare_command: Some(command),
+            plan_directory_revision,
+            ..WorkDirectory::default()
+        });
     }
     if !target.exists() {
-        println!("preparing: {command}");
-        run_prepare(&command)?;
+        if args.json {
+            eprintln!("preparing: {command}");
+        } else {
+            println!("preparing: {command}");
+        }
+        run_prepare(&command, args.json)?;
     }
     let cwd = tend::paths::canonicalize(&target).with_context(|| {
         format!(
@@ -1108,14 +1277,26 @@ fn prepared_cwd(
             target.display()
         )
     })?;
-    Ok((cwd, None, true))
+    if args.plan_directory_revision.is_some() {
+        check_plan_directory(args, &cwd, None, Some(&command), inputs)?;
+    }
+    Ok(WorkDirectory {
+        cwd,
+        created_worktree: true,
+        plan_directory_revision,
+        ..WorkDirectory::default()
+    })
 }
 
-fn run_prepare(command: &str) -> Result<()> {
+fn run_prepare(command: &str, json: bool) -> Result<()> {
     // `sh -c` on Unix, PowerShell on Windows: a route's `prepare` is written
     // for the shell of the host it runs on. Inside tendd the subprocess scope
     // closes its stdin, pins `TEND_SOCKET` and holds it to the deadline.
-    let status = crate::subprocess::status(&mut tend::shell::script_command(command))
+    let mut process = tend::shell::script_command(command);
+    if json {
+        process.stdout(std::process::Stdio::null());
+    }
+    let status = crate::subprocess::status(&mut process)
         .with_context(|| format!("running prepare: {command}"))?;
     if !status.success() {
         bail!("prepare command failed ({status}): {command}");
@@ -1256,6 +1437,27 @@ fn ensure_worktree(
                 plan.path.display()
             );
         }
+        let repo_common_dir = git_common_directory(&plan.repo)?;
+        let worktree_common_dir = git_common_directory(&plan.path)?;
+        if repo_common_dir != worktree_common_dir {
+            bail!(
+                "{} belongs to a different repository than {}",
+                plan.path.display(),
+                plan.repo.display()
+            );
+        }
+        let branch = git(
+            &plan.path,
+            &["symbolic-ref".into(), "--quiet".into(), "HEAD".into()],
+        )
+        .with_context(|| format!("verify the branch in {}", plan.path.display()))?;
+        if branch.trim() != format!("refs/heads/{}", plan.branch) {
+            bail!(
+                "{} is not on the expected branch {}",
+                plan.path.display(),
+                plan.branch
+            );
+        }
         return Ok(false);
     }
     if !plan.repo.join(".git").exists() {
@@ -1309,6 +1511,13 @@ fn ensure_worktree(
         }
     }
     Ok(true)
+}
+
+fn git_common_directory(repo: &Path) -> Result<PathBuf> {
+    let common = git(repo, &["rev-parse".into(), "--git-common-dir".into()])?;
+    let path = repo.join(common.trim_end_matches(['\r', '\n']));
+    tend::paths::canonicalize(&path)
+        .with_context(|| format!("resolve git metadata {}", path.display()))
 }
 
 fn branch_exists(repo: &Path, branch: &str) -> bool {
@@ -1923,6 +2132,8 @@ mod done_view_tests {
             pipeline: "pair".into(),
             cwd: std::path::PathBuf::from("/repo"),
             dry_run: false,
+            prepare_command: None,
+            plan_directory_revision: None,
             ticket: None,
             worktree: None,
             created_worktree: false,
@@ -2126,7 +2337,7 @@ pub fn print_result(result: &UpResult) {
         );
     }
     if result.dry_run {
-        println!("\ndry run: nothing was created. Re-run without --dry-run to apply.");
+        println!("\ndry run: no agents started. Re-run without --dry-run to apply.");
     } else if result.plan.converged() && result.launched.is_empty() {
         println!("\nalready converged: every pipeline agent has a pane.");
     }
@@ -2178,6 +2389,9 @@ mod tests {
             new_only: true,
             queue_lease: None,
             route_key: None,
+            plan_config_revision: Some("a".repeat(64)),
+            plan_directory_revision: Some("b".repeat(64)),
+            plan_route: Some("^ENG-".into()),
             host: None,
         };
         let args = parse_up_argv(&request.arguments()).unwrap();
@@ -2189,6 +2403,12 @@ mod tests {
         assert_eq!(args.skill.as_deref(), Some("/fix"));
         assert_eq!(args.body.as_deref(), Some("make CI green"));
         assert_eq!(args.context.as_deref(), Some("flaky since #500"));
+        assert_eq!(args.plan_route, request.plan_route);
+        assert_eq!(args.plan_config_revision, request.plan_config_revision);
+        assert_eq!(
+            args.plan_directory_revision,
+            request.plan_directory_revision
+        );
         assert!(args.json && args.yes && args.dry_run && !args.no_ticket);
         assert!(args.new_only);
         assert!(
@@ -2199,12 +2419,86 @@ mod tests {
         let bare = tend::work_control::WorkUpRequest {
             external: None,
             dry_run: false,
+            plan_route: Some(String::new()),
             ..request
         };
         let args = parse_up_argv(&bare.arguments()).unwrap();
         assert!(args.no_ticket, "no external reference means a local Work");
         assert!(!args.dry_run);
+        assert_eq!(args.plan_route.as_deref(), Some(""));
         assert!(parse_up_argv(&["work".into(), "down".into()]).is_err());
+    }
+
+    #[tokio::test]
+    async fn changed_worktree_settings_reject_a_reviewed_plan_before_resolution() {
+        use tend::config::{RouteConfig, WorktreeConfig};
+
+        let mut config = Config::default();
+        config.route.push(RouteConfig {
+            pattern: ".*".into(),
+            worktree: Some(WorktreeConfig {
+                repo: "/original".into(),
+                ..WorktreeConfig::default()
+            }),
+            ..RouteConfig::default()
+        });
+        let mut args = up_args(None);
+        args.plan_config_revision =
+            Some(tend::work_control::work_plan_config_revision(&config, None).unwrap());
+        config.route[0].worktree.as_mut().unwrap().repo = "/changed".into();
+
+        let Err(error) = resolve(&args, &config, None).await else {
+            panic!("a stale plan was accepted");
+        };
+        assert!(error.to_string().contains("Work configuration changed"));
+    }
+
+    #[tokio::test]
+    async fn a_route_different_from_the_form_is_rejected_before_provisioning() {
+        let mut config = Config::default();
+        config.route.push(tend::config::RouteConfig {
+            pattern: "(?-i)^ENG-".into(),
+            ..Default::default()
+        });
+        let mut args = up_args(None);
+        args.plan_route = Some(String::new());
+        let Err(error) = resolve(&args, &config, None).await else {
+            panic!("a different route was accepted");
+        };
+        assert!(error.to_string().contains("matched a different route"));
+    }
+
+    #[test]
+    fn a_worktree_path_cannot_reuse_an_unrelated_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let other = dir.path().join("other");
+        for path in [&repo, &other] {
+            std::fs::create_dir(path).unwrap();
+            git(path, &["init".into(), "--initial-branch=task".into()]).unwrap();
+        }
+        let plan = WorktreePlan {
+            repo,
+            path: other,
+            branch: "task".into(),
+            base: None,
+        };
+        let origin = tend::worktree_receipt::ReceiptOrigin::Work {
+            workspace: None,
+            work: "ENG-1".into(),
+        };
+        assert!(ensure_worktree(&plan, origin)
+            .unwrap_err()
+            .to_string()
+            .contains("different repository"));
+    }
+
+    #[test]
+    fn the_same_config_on_a_different_host_has_a_different_plan_revision() {
+        let config = Config::default();
+        let revision =
+            |host| tend::work_control::work_plan_config_revision(&config, Some(host)).unwrap();
+        assert_ne!(revision("original-host"), revision("replacement-host"));
     }
 
     fn up_args(cwd: Option<&str>) -> UpArgs {
@@ -2224,6 +2518,9 @@ mod tests {
             new_only: false,
             queue_lease: None,
             route_key: None,
+            plan_config_revision: None,
+            plan_directory_revision: None,
+            plan_route: None,
             show_prompts: false,
             yes: false,
             no_ticket: true,
@@ -2232,6 +2529,100 @@ mod tests {
             acceptance: Vec::new(),
             checks: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_prepare_preview_discloses_the_rendered_command_without_running_it() {
+        let mut args = up_args(None);
+        args.dry_run = true;
+        args.json = true;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("work");
+        let route = tend::config::RouteConfig {
+            cwd: Some(target.to_string_lossy().into_owned()),
+            prepare: Some("echo {{work}}".into()),
+            ..tend::config::RouteConfig::default()
+        };
+        let resolved = resolve_cwd(
+            &args,
+            &route,
+            &Vars::new().set("work", "sample"),
+            None,
+            &PlanInputs::default(),
+        )
+        .unwrap();
+        assert_eq!(resolved.cwd, canonical_plan_path(&target).unwrap());
+        assert_eq!(resolved.prepare_command.as_deref(), Some("echo sample"));
+        assert!(!resolved.cwd.exists());
+
+        args.dry_run = false;
+        args.plan_directory_revision = resolved.plan_directory_revision;
+        assert!(args.plan_directory_revision.is_some());
+        let error = resolve_cwd(
+            &args,
+            &route,
+            &Vars::new().set("work", "changed"),
+            None,
+            &PlanInputs::default(),
+        )
+        .expect_err("a different rendered command must fail before provisioning");
+        assert!(error
+            .to_string()
+            .contains("Resolved task inputs, directory or provisioning changed"));
+        assert!(!target.exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_retargeted_symlink_makes_the_plan_stale() {
+        let temp = tempfile::tempdir().unwrap();
+        let original = temp.path().join("original");
+        let different = temp.path().join("different");
+        std::fs::create_dir_all(&original).unwrap();
+        std::fs::create_dir_all(&different).unwrap();
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink(&original, &link).unwrap();
+        let target = link.join("provisioned");
+        let mut args = up_args(None);
+        args.dry_run = true;
+        args.plan_directory_revision = check_plan_directory(
+            &args,
+            &target,
+            None,
+            Some("echo sample"),
+            &PlanInputs::default(),
+        )
+        .unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&different, &link).unwrap();
+        args.dry_run = false;
+        assert!(check_plan_directory(
+            &args,
+            &target,
+            None,
+            Some("echo sample"),
+            &PlanInputs::default()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_saved_plan_pipeline_change_is_rejected_even_when_the_directory_matches() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut args = up_args(None);
+        args.dry_run = true;
+        let inputs = PlanInputs {
+            pipeline: "pair",
+            ..PlanInputs::default()
+        };
+        args.plan_directory_revision =
+            check_plan_directory(&args, temp.path(), None, None, &inputs).unwrap();
+        args.dry_run = false;
+        let changed = PlanInputs {
+            pipeline: "triad",
+            ..inputs
+        };
+        assert!(check_plan_directory(&args, temp.path(), None, None, &changed).is_err());
     }
 
     #[test]
@@ -2245,9 +2636,15 @@ mod tests {
             }),
             ..tend::config::RouteConfig::default()
         };
-        let error = resolve_cwd(&up_args(None), &both, &Vars::new(), None)
-            .unwrap_err()
-            .to_string();
+        let error = resolve_cwd(
+            &up_args(None),
+            &both,
+            &Vars::new(),
+            None,
+            &PlanInputs::default(),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
             error.contains("pick whichever owns provisioning"),
             "{error}"
@@ -2262,9 +2659,15 @@ mod tests {
             prepare: Some("echo hi".into()),
             ..tend::config::RouteConfig::default()
         };
-        let error = resolve_cwd(&up_args(None), &route, &Vars::new(), None)
-            .unwrap_err()
-            .to_string();
+        let error = resolve_cwd(
+            &up_args(None),
+            &route,
+            &Vars::new(),
+            None,
+            &PlanInputs::default(),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(error.contains("set `cwd`"), "{error}");
     }
 
@@ -2279,7 +2682,7 @@ mod tests {
             ..up_args(None)
         };
         let plain = tend::config::RouteConfig::default();
-        let error = resolve_cwd(&queued, &plain, &Vars::new(), None)
+        let error = resolve_cwd(&queued, &plain, &Vars::new(), None, &PlanInputs::default())
             .unwrap_err()
             .to_string();
         assert!(
@@ -2287,15 +2690,32 @@ mod tests {
             "{error}"
         );
         // An ordinary `work up` keeps its fallback.
-        assert!(resolve_cwd(&up_args(None), &plain, &Vars::new(), None).is_ok());
+        assert!(resolve_cwd(
+            &up_args(None),
+            &plain,
+            &Vars::new(),
+            None,
+            &PlanInputs::default()
+        )
+        .is_ok());
         // A route that names the directory still works for the queue.
         let dir = tempfile::tempdir().unwrap();
         let with_cwd = tend::config::RouteConfig {
             cwd: Some(dir.path().display().to_string()),
             ..tend::config::RouteConfig::default()
         };
-        let (cwd, _, _) = resolve_cwd(&queued, &with_cwd, &Vars::new(), None).unwrap();
-        assert_eq!(cwd, tend::paths::canonicalize(dir.path()).unwrap());
+        let directory = resolve_cwd(
+            &queued,
+            &with_cwd,
+            &Vars::new(),
+            None,
+            &PlanInputs::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            directory.cwd,
+            tend::paths::canonicalize(dir.path()).unwrap()
+        );
     }
 
     #[test]
@@ -2308,7 +2728,7 @@ mod tests {
             ..tend::config::RouteConfig::default()
         };
         let vars = Vars::new().set("id", "eng-1");
-        let error = resolve_cwd(&up_args(None), &route, &vars, None)
+        let error = resolve_cwd(&up_args(None), &route, &vars, None, &PlanInputs::default())
             .unwrap_err()
             .to_string();
         assert!(error.contains("unresolved placeholders"), "{error}");
@@ -2336,11 +2756,17 @@ mod tests {
             external_item: None,
             agents: Vec::new(),
         };
-        let (cwd, worktree, created) =
-            resolve_cwd(&up_args(None), &route, &Vars::new(), Some(&existing)).expect("adopts");
-        assert_eq!(cwd, PathBuf::from("/tmp/already-here"));
-        assert!(worktree.is_none());
-        assert!(!created);
+        let directory = resolve_cwd(
+            &up_args(None),
+            &route,
+            &Vars::new(),
+            Some(&existing),
+            &PlanInputs::default(),
+        )
+        .expect("adopts");
+        assert_eq!(directory.cwd, PathBuf::from("/tmp/already-here"));
+        assert!(directory.worktree.is_none() && directory.prepare_command.is_none());
+        assert!(!directory.created_worktree);
     }
 
     #[test]

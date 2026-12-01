@@ -113,6 +113,18 @@ struct TendAskView: View {
                 Divider()
 
                 VStack(alignment: .leading, spacing: 7) {
+                    HStack {
+                        if let mode = model.askPermissionMode, model.isConnected {
+                            Text("Claude/Codex permission mode: \(mode)")
+                        } else {
+                            Text("Claude/Codex permission mode unavailable")
+                        }
+                        Spacer()
+                        MacUsageGuideButton(title: "Global Ask help", topic: "ask")
+                            .buttonStyle(.link)
+                    }
+                    .font(TendType.detail)
+                    .foregroundStyle(.secondary)
                     AskComposerEditor(
                         text: $prompt,
                         placeholder: "Ask about work across your hosts…"
@@ -166,18 +178,29 @@ struct TendAskView: View {
             .font(.headline)
             Text(model.askConfigurationPendingReload
                  ? "The grant is saved. Reload tendd to apply it; tmux sessions will remain running."
-                 : "Tend will run the selected provider CLI headlessly. Provider usage may be billed to your account.")
+                 : "Tend can run a provider CLI in the background. Provider usage may be billed to your account.")
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 8) {
-                Button {
-                    Task { await model.enableAsk() }
-                } label: {
-                    Text(model.askConfigurationPendingReload ? "Reload tendd" : "Enable & Reload")
+            Text("Claude and Codex can run commands and edit files. Global Ask’s default bypass mode skips approvals. Check Global Ask help for where to review the permission setting.")
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            MacUsageGuideButton(title: "Global Ask help", topic: "ask")
+                .buttonStyle(.link)
+            if model.askUsesSnapshots {
+                Text("Shared Global Ask is configured on the coordinator. Ask its operator to enable it there.")
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                HStack(spacing: 8) {
+                    Button {
+                        Task { await model.enableAsk() }
+                    } label: {
+                        Text(model.askConfigurationPendingReload ? "Reload tendd" : "Enable & Reload")
+                    }
+                    .buttonStyle(.tendPrimary)
+                    .disabled(!model.isConnected || model.isEnablingAsk)
+                    if model.isEnablingAsk { ProgressView().controlSize(.small) }
                 }
-                .buttonStyle(.tendPrimary)
-                .disabled(!model.isConnected || model.isEnablingAsk)
-                if model.isEnablingAsk { ProgressView().controlSize(.small) }
             }
             if let error = model.askError {
                 Text(error).foregroundStyle(.red)
@@ -324,6 +347,13 @@ struct TendAskView: View {
                 .font(TendType.detail)
                 .foregroundStyle(.red)
                 .lineLimit(2)
+        } else if model.askNeedsRuntimeStatus {
+            Text(model.askHostNeedsUpdate
+                 ? "Update the host serving Global Ask to use checked sends."
+                 : "Waiting for Global Ask’s runtime status. Check the connection and try again.")
+                .font(TendType.detail)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         } else {
             Text("⌘↩ Send")
                 .font(TendType.detail)
@@ -341,6 +371,7 @@ struct TendAskView: View {
         .help("Continue this conversation with the selected provider (⌘↩)")
         .disabled(
             model.isSendingAsk
+                || model.askNeedsRuntimeStatus
                 || model.askEnabled == false
                 || !model.isConnected
                 || prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -358,8 +389,10 @@ struct TendAskView: View {
 
     private func send() {
         let submitted = prompt
+        let provider = agent
+        let conversationID = activeConversation?.id
         Task {
-            if await model.sendAsk(prompt: submitted, agent: agent) {
+            if await model.sendAsk(prompt: submitted, agent: provider, conversationID: conversationID) {
                 prompt = ""
             }
         }

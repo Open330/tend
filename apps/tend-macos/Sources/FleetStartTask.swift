@@ -114,7 +114,7 @@ struct FleetStartTaskBox: View {
     /// start exactly.
     @State private var preview: TendTaskStart.Preview?
     @State private var previewedFor: FleetTaskPreviewKey?
-    @State private var previewFailed = false
+    @State private var previewFailure: String?
     /// Bumped to look again (a refused start, Check Again).
     @State private var previewRefresh = 0
     /// False from the moment a new look starts until it lands: Start never
@@ -266,6 +266,8 @@ struct FleetStartTaskBox: View {
                         .disabled(launcher.isStarting || !isConnected)
                 }
                 HStack {
+                    MacUsageGuideButton(title: "First task help", topic: "first-task")
+                        .buttonStyle(.link)
                     Spacer()
                     Button("Cancel") { isPresented = false }
                         .disabled(launcher.isStarting)
@@ -545,9 +547,9 @@ struct FleetStartTaskBox: View {
                         }
                     }
                 }
-            } else if previewFailed {
+            } else if let previewFailure {
                 HStack(alignment: .firstTextBaseline, spacing: TendSpace.s) {
-                    Text("Tend could not read this folder. Check that tendd is running and the bundled tend is up to date.")
+                    Text(verbatim: previewFailure)
                         .font(TendType.detail)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -582,17 +584,25 @@ struct FleetStartTaskBox: View {
         guard startsTask, folderExists, isConnected else { return }
         try? await Task.sleep(for: .milliseconds(400))
         guard !Task.isCancelled, key == previewKey else { return }
-        let found = await model.previewTask(TendTaskStart.Request(
-            prompt: key.prompt, folder: key.folder, agent: selectedProgram,
-            workID: resumingWorkID
-        ))
+        let found: TendTaskStart.Preview?
+        let failure: String?
+        do {
+            found = try await model.previewTask(TendTaskStart.Request(
+                prompt: key.prompt, folder: key.folder, agent: selectedProgram,
+                workID: resumingWorkID
+            ))
+            failure = nil
+        } catch {
+            found = nil
+            failure = error.localizedDescription
+        }
         // An answer for another folder, draft or checkout choice is dropped:
         // the look for the current one is on its way.
         guard !Task.isCancelled, key == previewKey, mode == checkout else { return }
         let sameFolder = previewedFor?.folder == key.folder
         preview = found
         previewedFor = found == nil ? nil : key
-        previewFailed = found == nil
+        previewFailure = failure
         previewIsFresh = found != nil
         // A new folder brings back its own remembered choice.
         if !sameFolder {

@@ -93,6 +93,12 @@ pub enum AskError {
     EmptyPrompt,
     #[error("this conversation is still answering; wait for the current reply or start a new conversation")]
     ConversationBusy,
+    #[error("The Global Ask daemon changed. Check the provider and permission mode before sending again.")]
+    RuntimeChanged,
+    #[error("The selected Global Ask provider changed. Check it before sending again.")]
+    ProviderChanged,
+    #[error("The active Global Ask conversation changed. Check it before sending again.")]
+    ConversationChanged,
     #[error("ask conversation {0:?} was not found")]
     ConversationNotFound(String),
     #[error("ask provider {0:?} is not configured; `tend ask providers` lists the ones that are")]
@@ -368,6 +374,7 @@ impl AskSnapshot {
 
 /// Durable ask history plus the id of the conversation still in progress.
 pub struct AskStore {
+    runtime_id: uuid::Uuid,
     registry: std::sync::RwLock<Option<crate::state::SharedStore>>,
     opts: AskOptions,
     entries: RwLock<Vec<AskEntry>>,
@@ -433,6 +440,7 @@ impl AskStore {
             threads: RwLock::new(std::collections::HashMap::new()),
             agent: RwLock::new(agent),
             providers: RwLock::new(providers),
+            runtime_id: uuid::Uuid::new_v4(),
             registry: std::sync::RwLock::new(None),
             write_lock: Mutex::new(()),
             changes,
@@ -473,6 +481,7 @@ impl AskStore {
             threads: RwLock::new(snapshot.threads),
             agent: RwLock::new(agent),
             providers: RwLock::new(providers),
+            runtime_id: uuid::Uuid::new_v4(),
             registry: std::sync::RwLock::new(None),
             write_lock: Mutex::new(()),
             changes,
@@ -487,6 +496,16 @@ impl AskStore {
     #[must_use]
     pub fn enabled(&self) -> bool {
         self.opts.enabled
+    }
+
+    #[must_use]
+    pub fn permission_mode(&self) -> AskPermissionMode {
+        self.opts.permission_mode
+    }
+
+    #[must_use]
+    pub fn runtime_id(&self) -> uuid::Uuid {
+        self.runtime_id
     }
 
     pub fn subscribe(&self) -> watch::Receiver<u64> {
@@ -847,7 +866,23 @@ impl AskStore {
         prompt: &str,
         credential: Option<AskCredential>,
     ) -> Result<AskEntry, AskError> {
-        self.ask_with_credential_mode(prompt, credential, false)
+        self.ask_with_credential_mode(prompt, credential, false, None)
+            .await
+    }
+
+    /// Queue against the daemon and provider displayed by the client.
+    pub async fn ask_checked(
+        self: &Arc<Self>,
+        prompt: &str,
+        credential: Option<AskCredential>,
+        runtime_id: uuid::Uuid,
+        provider: &str,
+        conversation_id: Option<&str>,
+    ) -> Result<AskEntry, AskError> {
+        if self.runtime_id != runtime_id {
+            return Err(AskError::RuntimeChanged);
+        }
+        self.ask_with_credential_mode(prompt, credential, false, Some((provider, conversation_id)))
             .await
     }
 
@@ -859,7 +894,7 @@ impl AskStore {
         prompt: &str,
         credential: Option<AskCredential>,
     ) -> Result<AskEntry, AskError> {
-        self.ask_with_credential_mode(prompt, credential, true)
+        self.ask_with_credential_mode(prompt, credential, true, None)
             .await
     }
 
@@ -869,6 +904,7 @@ impl AskStore {
         prompt: &str,
         credential: Option<AskCredential>,
         new_conversation: bool,
+        expected: Option<(&str, Option<&str>)>,
     ) -> Result<AskEntry, AskError> {
         if !self.opts.enabled {
             return Err(AskError::Disabled);
@@ -877,14 +913,23 @@ impl AskStore {
         if prompt.is_empty() {
             return Err(AskError::EmptyPrompt);
         }
+        let write_guard = self.write_lock.lock().await;
         let selected = self.agent.read().await.clone();
+        if let Some((provider, conversation_id)) = expected {
+            if provider != selected {
+                return Err(AskError::ProviderChanged);
+            }
+            let active = self.active_conversation_for(provider).await;
+            if active.as_ref().map(|conversation| conversation.id.as_str()) != conversation_id {
+                return Err(AskError::ConversationChanged);
+            }
+        }
         let instances = self.instances().await;
         let Some(provider) = find_instance(&instances, &selected).cloned() else {
             return Err(unsupported_agent(&selected, &*self.providers.read().await));
         };
         let credential_key = take_credential(&instances, &provider, credential)?;
 
-        let write_guard = self.write_lock.lock().await;
         let conversation = if new_conversation {
             self.create_conversation(&provider.id).await
         } else {
@@ -3064,6 +3109,21 @@ fn atomic_write(path: &Path, text: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn checked_send_refuses_a_different_active_conversation_before_queuing() {
+        let store = AskStore::in_memory(AskOptions {
+            enabled: true,
+            ..AskOptions::default()
+        });
+        store.reset_thread().await;
+        let error = store
+            .ask_checked("Check the status", None, store.runtime_id(), "claude", None)
+            .await
+            .expect_err("the unchecked active thread must not receive the prompt");
+        assert!(matches!(error, AskError::ConversationChanged));
+        assert!(store.list().await.is_empty());
+    }
 
     /// `ids`, then the `apple` built-in, which closes every built-in list.
     fn with_host_builtins(ids: &[&'static str]) -> Vec<&'static str> {

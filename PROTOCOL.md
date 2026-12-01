@@ -277,6 +277,16 @@ every other operation and in replies from a relay that predates the
 operation. Clients normally reach it through [`work_command`](#work-control-work_up-work_up_status-work_command)
 and `work_up` with a `host` rather than dispatching it themselves.
 
+#### Checked Global Ask sends
+
+`ask_status` can carry the serving daemon’s `ask_permission_mode` and
+`ask_runtime_id`. A client can send `ask_send_checked` with the
+`runtime_id`, `provider`, `conversation_id`, `prompt`, and optional `credential`
+to verify the serving daemon, selected provider, and active conversation before
+queuing. A null conversation ID expects no conversation for that provider. Shared
+Ask forwards this request to the coordinator. Servers without the new
+request kind reject it before starting a question.
+
 #### Work control: `work_up`, `work_up_status`, `work_command`
 
 Advertised by `work_control_v1` (`work_up`/`work_up_status`) and
@@ -310,6 +320,19 @@ through untouched.
   "work_operation": { "operation_id": "native-work-1", "state": "running",
                       "work": "W-7", "message": "Starting configured Work pipeline…" } }
 ```
+
+With `work_plan_config_revision_v1`, a client can pass the optional
+`plan_config_revision` from the target host's `work options --json` in
+both the preview and its launch request. It is a fingerprint of the Work
+configuration, including full route provisioning settings and the target
+daemon’s boot identity. The executor
+checks it against the configuration it will use before resolving the
+request. The preview also returns `plan_directory_revision`. Include
+that value in the launch request to verify its rendered directory,
+worktree, preparation command, resolved task inputs and ticket before provisioning. A client should
+build a new plan after a mismatch. `plan_route` optionally checks the
+route pattern the client displayed before any ticket lookup or
+provisioning. An empty pattern value denotes an unmatched task.
 
 `work_up_status` answers with the same `work_operation` object; once `state`
 is `succeeded` its `result` holds the CLI's `--json` document, and on
@@ -497,6 +520,7 @@ Capability tags currently advertised:
 | `collaboration_wait` | server accepts event-driven bounded waits for durable request completion. |
 | `collaboration_peek` | exact participant-authorized read without acknowledging a reply; used for incremental progress. |
 | `work_control_v1` | server accepts `work_up` / `work_up_status`. |
+| `work_plan_config_revision_v1` | accepts `plan_config_revision` on `work_up` and verifies the Work configuration before resolution. |
 | `work_command_v1` | server accepts `work_command` and the `host` field on `work_up`. |
 | `restart`        | server accepts `restart` and can re-exec itself in place. |
 | `daemon_boot_id_v1` | `hello` carries `boot_id`, a random per-process daemon identity. |

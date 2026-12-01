@@ -213,6 +213,7 @@ struct TendSidebar: View {
                                 .menuIndicator(.hidden)
                                 .fixedSize()
                                 .frame(width: 20, height: 20)
+                                .accessibilityLabel("Filter by status")
                                 .help("Filter by status")
                             }
                             .onChange(of: focusRequest) { _ in filterFocused = true }
@@ -288,6 +289,7 @@ struct TendSidebar: View {
                 }
                 .buttonStyle(.tendIcon)
                 .disabled(!model.isConnected || model.isCreatingSession)
+                .accessibilityLabel("New native shell")
                 .help("New native shell")
                 Menu {
                     if model.remoteShellHosts.isEmpty {
@@ -309,6 +311,7 @@ struct TendSidebar: View {
                 .fixedSize()
                 .frame(width: 22, height: 22)
                 .disabled(!model.isConnected || isOpeningRemoteShell)
+                .accessibilityLabel("New shell on a fleet host")
                 .help("New shell on a fleet host")
                 TendModuleMenu(
                     context: .app,
@@ -328,6 +331,8 @@ struct TendSidebar: View {
                     } label: {
                         Label("Register SSH Host", systemImage: "plus")
                     }
+                    Divider()
+                    MacUsageGuideButton(title: "Explore help", topic: "explore")
                     Divider()
                     Picker("Group", selection: $exploreGrouping) {
                         ForEach(ExploreGrouping.allCases) { grouping in
@@ -351,6 +356,7 @@ struct TendSidebar: View {
                 .menuIndicator(.hidden)
                 .fixedSize()
                 .frame(width: 22, height: 22)
+                .accessibilityLabel("Explore options")
                 .help("Group by \(exploreGrouping.title.lowercased()), ordered by \(exploreSort.title.lowercased())")
             }
         }

@@ -850,6 +850,9 @@ async fn run_and_record(
         new_only: true,
         queue_lease: None,
         route_key: None,
+        plan_config_revision: None,
+        plan_directory_revision: None,
+        plan_route: None,
         host: (!target.local).then(|| target.alias.clone()),
     };
     let outcome = match &state.device_work_up {
