@@ -229,6 +229,7 @@ pub(super) async fn main(args: Args) -> Result<()> {
             selector,
             include_paneless,
             all,
+            fold_earlier,
             view,
             layout,
             collab_layout,
@@ -241,7 +242,9 @@ pub(super) async fn main(args: Args) -> Result<()> {
             caller_pane,
         } => {
             let mut cfg = cfg;
-            cfg.watch.show_earlier = all;
+            if all || fold_earlier {
+                cfg.watch.show_earlier = all;
+            }
             if let Some(board_sort) = board_sort {
                 cfg.watch.board_sort = board_sort;
             }

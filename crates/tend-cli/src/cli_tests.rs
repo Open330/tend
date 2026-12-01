@@ -1248,6 +1248,25 @@ pub(crate) fn pane(id: &str, session: &str) -> tend::tmux::PaneInfo {
 }
 
 #[test]
+fn watch_accepts_either_earlier_override() {
+    for (flag, expected) in [
+        ("--all", (true, false)),
+        ("-a", (true, false)),
+        ("--fold-earlier", (false, true)),
+    ] {
+        let args = Args::try_parse_from(["tend", "watch", flag]).unwrap();
+        let Some(Cmd::Watch {
+            all, fold_earlier, ..
+        }) = args.cmd
+        else {
+            panic!("expected watch");
+        };
+        assert_eq!((all, fold_earlier), expected);
+    }
+    assert!(Args::try_parse_from(["tend", "watch", "--fold-earlier", "--all"]).is_err());
+}
+
+#[test]
 fn watch_sort_cli_aliases_parse_to_expected_keys() {
     for (raw, expected) in [
         ("name", vec![WatchSortKey::Name, WatchSortKey::Activity]),

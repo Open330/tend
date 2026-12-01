@@ -555,9 +555,25 @@ pub(super) fn render_topology_inspector(
     tree_targets: &[TreeTarget],
     theme: WatchThemeSpec,
 ) {
-    let Some(node) = selected_tree_target_from(app, tree_targets)
-        .and_then(|target| app.topology.find(&target.key))
-    else {
+    let Some(target) = selected_tree_target_from(app, tree_targets) else {
+        return;
+    };
+    if let Some(agent) = app.paneless_agent(&target.key) {
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(theme.border_style())
+            .border_type(theme.border_type)
+            .title(format!(" Inspector · {} ", agent_kind_short(agent.kind)));
+        let lines = vec![
+            Line::from("No tmux pane · attach unavailable"),
+            Line::from(format!("{} · {}", agent.state, agent.session_id)),
+            Line::from(agent.cwd.clone().unwrap_or_default()),
+            Line::from(inspector_agent_summary(agent)),
+        ];
+        f.render_widget(Paragraph::new(lines).block(block), area);
+        return;
+    }
+    let Some(node) = app.topology.find(&target.key) else {
         return;
     };
     let now = OffsetDateTime::now_utc();

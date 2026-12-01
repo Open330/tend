@@ -506,7 +506,7 @@ the tour. `--print` emits the same sixteen-step workflow without starting tmux.
 | Command | Purpose |
 | --- | --- |
 | `tend status [--all\|--flat\|--json] [-v]` | What needs you: your turn (decisions and agents waiting on you), working agents, and one `Idle (N): … today · Earlier (M)` line for the rest (Earlier = idle over a day, as on Home). A prompt that is tend's own delivery marker reads as the task's title or sender. `--all`: every agent as a session / window / pane tree; `--flat`: one row per agent; `--json`: the versioned snapshot, unchanged. `-v` shows prompts as delivered and lists where each row's state came from (`hook`, `provider_record`, `~screen`, `~timing`, …; `~` marks a heuristic). |
-| `tend watch [--view session\|window\|pane] [--all]` | Live workspace → work → agent TUI picker/dashboard. Agents idle over a day fold into the footer's `Earlier (N)`; `E` (or `--all`) lists them, and a search always looks through everything. |
+| `tend watch [--view session\|window\|pane] [--fold-earlier]` | Live workspace → work → agent TUI picker/dashboard. Older sessions and their agents appear by default. Shift+E toggles the age fold, and Shift+P toggles agents without panes. |
 | `tend dashboard [--since today]` | The watch Work board: per-agent and Work-wide prompt/interrupt, messages and mailbox as an agent, collaboration counts, and an ACT/WACT summary. |
 | `tend attend [--cycle] [--list]` | Focus or list agents needing attention. |
 | `tend status-line [--pane %N]` | tmux status-line output. |

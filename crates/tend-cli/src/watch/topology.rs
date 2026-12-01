@@ -41,6 +41,7 @@ pub(super) fn topology_key_label(key: &TopologyNodeKey) -> String {
             window.session.session_id,
             window.window_id
         ),
+        TopologyNodeKey::Paneless { kind, session_id } => format!("{kind} {session_id}"),
         TopologyNodeKey::Pane(pane) => format!(
             "{}:{} session {} window {} pane {}",
             pane.window.session.endpoint.host,
@@ -64,7 +65,7 @@ pub(super) fn default_tree_expanded(key: &TopologyNodeKey, view: WatchView) -> b
 
 fn topology_parent_key(key: &TopologyNodeKey) -> Option<TopologyNodeKey> {
     match key {
-        TopologyNodeKey::Session(_) => None,
+        TopologyNodeKey::Session(_) | TopologyNodeKey::Paneless { .. } => None,
         TopologyNodeKey::Window(key) => Some(TopologyNodeKey::Session(key.session.clone())),
         TopologyNodeKey::Pane(key) => Some(TopologyNodeKey::Window(key.window.clone())),
     }

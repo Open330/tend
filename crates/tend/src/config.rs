@@ -2459,7 +2459,7 @@ pub struct WatchConfig {
     /// to from the picker — Enter is a no-op — so they default to hidden
     /// to keep the row list focused on actionable targets. The footer
     /// surfaces a `+N paneless` count so they remain discoverable, and
-    /// `tend watch --include-paneless` reveals them for one invocation.
+    /// Shift+P toggles them, and `--include-paneless` starts with them shown.
     /// Set `false` here to flip the default the other way.
     #[serde(default = "default_true")]
     pub hide_paneless: bool,
@@ -2472,10 +2472,10 @@ pub struct WatchConfig {
     pub spinner: bool,
     /// Behaviour of the `p` preview overlay. See [`PreviewConfig`].
     pub preview: PreviewConfig,
-    /// List agents idle for over a day instead of folding them into the
-    /// footer's `Earlier (N)`: `tend watch --all`, or `E` at runtime. Per
-    /// invocation only, never read from or written to the config file.
-    #[serde(skip)]
+    /// Show agents idle for over a day in the local watch topology.
+    /// Use `--fold-earlier` or `--all` to override this for one invocation.
+    /// Shift+E toggles the fold at runtime.
+    #[serde(default = "default_true")]
     pub show_earlier: bool,
 }
 
@@ -2726,7 +2726,7 @@ impl Default for WatchConfig {
             hide_paneless: true,
             spinner: true,
             preview: PreviewConfig::default(),
-            show_earlier: false,
+            show_earlier: true,
         }
     }
 }
@@ -3681,6 +3681,24 @@ sort = ["activity", "act", "latest", "st", "dur", "duration"]
         assert_eq!(WatchView::default(), WatchView::Window);
         let cfg: Config = toml::from_str("[watch]\n").unwrap();
         assert_eq!(cfg.watch.view, WatchView::Window);
+    }
+
+    #[test]
+    fn watch_shows_earlier_by_default_and_preserves_explicit_values() {
+        assert!(Config::default().watch.show_earlier);
+        assert!(
+            toml::from_str::<Config>("[watch]")
+                .unwrap()
+                .watch
+                .show_earlier
+        );
+        for show_earlier in [false, true] {
+            let source = format!("[watch]\nshow_earlier = {show_earlier}");
+            let config: Config = toml::from_str(&source).unwrap();
+            assert_eq!(config.watch.show_earlier, show_earlier);
+            let saved = toml::to_string(&config.watch).unwrap();
+            assert!(saved.contains(&format!("show_earlier = {show_earlier}")));
+        }
     }
 
     #[test]

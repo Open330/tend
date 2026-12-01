@@ -954,6 +954,12 @@ fn handle_event_on_any_screen(ev: Event, app: &mut App) -> Action {
             Action::None
         }
         KeyCode::Char('W') if app.browse_keys_active() => Action::SetLayout(app.next_work_layout()),
+        KeyCode::Char('P')
+            if app.watch_cfg.screen == WatchScreen::Topology && app.browse_keys_active() =>
+        {
+            app.toggle_paneless();
+            Action::None
+        }
         KeyCode::Char('E') if app.browse_keys_active() => {
             toggle_earlier(app);
             Action::None
@@ -1242,7 +1248,10 @@ pub(super) fn rename_label(raw: &str, level: RenameLevel) -> std::result::Result
 /// sets the pane *title* — the string watch already displays for a pane, and the
 /// only per-pane label tmux persists.
 pub(super) fn apply_rename(rename: &RenameComposer) -> std::result::Result<String, String> {
-    let endpoint = rename.key.endpoint();
+    let endpoint = rename
+        .key
+        .endpoint()
+        .ok_or("rename needs a multiplexer row")?;
     let name = match rename.level {
         RenameLevel::Window => {
             crate::tmux_work::normalize_window_name(&rename.input).map_err(|e| e.to_string())?
@@ -1253,6 +1262,9 @@ pub(super) fn apply_rename(rename: &RenameComposer) -> std::result::Result<Strin
         crate::mux_control::run(endpoint, args)
     };
     match (&rename.key, rename.level) {
+        (TopologyNodeKey::Paneless { .. }, _) => {
+            return Err("rename needs a multiplexer row".into())
+        }
         (TopologyNodeKey::Session(session), _) => {
             run(&["rename-session", "-t", &session.session_id, &name])?;
         }

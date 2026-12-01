@@ -237,7 +237,7 @@ multi-node Fleet TUI 동작:
 - `--view`, `--layout tree|swarm|work`, `--sort`, `--theme`은 native watch와 같은 값을
   사용합니다. `focus` 확장은 선택한 view 깊이를 지키고, `manual`은 구조 키로만
   바뀌며, 전역 `J`/`K` 이동은 대상의 ancestor만 엽니다.
-- 기본 설정이 숨기는 pane 없는 agent는 `--include-paneless`로 표시할 수 있습니다.
+- Shift+P로 pane이 없는 agent를 표시하거나 숨깁니다. `--include-paneless`를 지정하면 표시한 채 시작합니다.
   별도 행과 Inspector로 상태를 볼 수 있지만 pane 대상 attach/capture/message는
   의도적으로 비활성화됩니다.
 

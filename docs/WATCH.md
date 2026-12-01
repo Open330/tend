@@ -15,6 +15,7 @@ tend watch
 tend watch --layout work
 tend watch --view pane
 tend watch --include-paneless
+tend watch --fold-earlier
 ```
 
 The default `view = "window"` groups tmux panes by window and labels each
@@ -81,7 +82,8 @@ children keep their aggregate state markers.
 | `Alt-I` | Toggle the persistent wide-screen inspector. |
 | `Alt-E` | Open the completion/error/attention event inbox. |
 | `Alt-A` | Toggle attention-only filtering. |
-| `E` | Show or fold agents idle over a day (the footer's `Earlier (N)`; `--all` starts shown). |
+| Shift+E | Fold or show agents idle over a day. |
+| Shift+P | Show or hide agents without panes. |
 | `[` / `]` | In preview, show the previous / next agent in the selected work. |
 | `c` | In preview, toggle content. |
 | `f` | Toggle popup/fullscreen preview. |
@@ -170,13 +172,16 @@ and returns to browsing. Search and the `Alt-A` attention-only filter compose.
 With no query, `Esc` disables attention-only mode before a subsequent `Esc`
 quits.
 
-Agents idle (or stopped) for over a day fold out of the tree by default, the
-same one-day cut as Home's Earlier row and `tend status`. A session or window
-folds when every agent in it is Earlier; panes without an agent never fold, and
-an agent waiting on you never does. The footer counts what is folded as
-`Earlier (N)`; `E` or `:earlier` lists them, `tend watch --all` starts with
-them listed, and any search looks through everything. The sidebar keeps the
-whole tree.
+Agents idle or stopped for over a day appear in the tree by default. Use
+`--fold-earlier` to start with the age fold enabled, or set
+`[watch] show_earlier = false` in your config. `--all` overrides the setting
+and starts with older agents shown. Shift+E and `:earlier` toggle the fold
+during the current invocation. A search looks through older sessions even
+when the fold is enabled.
+
+Agents without a pane are hidden by default. Shift+P toggles their visibility
+during the current invocation, and `--include-paneless` starts with them
+shown. These agents have no pane to attach to.
 
 In work view, the selected work window's child agents appear automatically, but
 `↑`/`↓` (and `j`/`k` while browsing) skip them and continue moving between

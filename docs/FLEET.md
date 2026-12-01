@@ -244,8 +244,8 @@ The multi-node Fleet TUI uses the same focused navigation conventions:
   as native watch. `focus` expansion follows the selected view depth,
   `manual` changes only through structural keys, and global `J`/`K` jumps
   reveal only the target's ancestors.
-- `--include-paneless` exposes agents hidden by the default setting as explicit
-  rows with inspectors; pane-only attach/capture/message actions stay disabled.
+- Shift+P shows or hides agents without panes. `--include-paneless` starts with
+  them shown. These rows have inspectors, and pane actions are unavailable.
 
 Session inspectors roll up their windows and panes. A selected window fetches
 its panes on demand and renders their actual tmux split geometry. Captures are

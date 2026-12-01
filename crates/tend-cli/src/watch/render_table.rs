@@ -321,7 +321,7 @@ pub(super) fn render_empty_table(f: &mut Frame, area: Rect, app: &App, theme: Wa
                 .add_modifier(Modifier::BOLD),
         )));
         lines.push(Line::from(Span::styled(
-            "Run `tend watch --include-paneless` to list them.",
+            "Press P to list them.",
             theme.dim_style(),
         )));
     } else if app.paneless_hidden > 0 {
@@ -334,7 +334,7 @@ pub(super) fn render_empty_table(f: &mut Frame, area: Rect, app: &App, theme: Wa
             Style::default().add_modifier(Modifier::BOLD),
         )));
         lines.push(Line::from(Span::styled(
-            "Run `tend watch --include-paneless` to list them.",
+            "Press P to list them.",
             theme.dim_style(),
         )));
     } else {

@@ -357,18 +357,15 @@ enum Cmd {
         /// Kubernetes-style host label selector used with `--fleet`.
         #[arg(short = 'l', long = "selector", requires = "fleet")]
         selector: Option<String>,
-        /// Show agents that have no tmux pane attached. Default behavior
-        /// (governed by `[watch] hide_paneless = true`) hides them
-        /// because Enter on the picker can't attach to them anyway —
-        /// the footer surfaces a count instead. This flag flips the
-        /// filter off for one invocation, e.g. when debugging a
-        /// detached SDK session.
+        /// Start with agents without a pane shown. Shift+P toggles them at runtime.
         #[arg(long)]
         include_paneless: bool,
-        /// List agents idle for over a day too. By default they fold into
-        /// the footer's `Earlier (N)`; `E` toggles it at runtime.
+        /// Show agents idle for over a day in local watch (the default).
         #[arg(short, long)]
         all: bool,
+        /// Fold agents idle for over a day in local watch. Shift+E toggles the fold.
+        #[arg(long, conflicts_with = "all")]
+        fold_earlier: bool,
         /// Default expansion depth: session, window (default), or pane.
         #[arg(long, value_enum)]
         view: Option<WatchViewArg>,
