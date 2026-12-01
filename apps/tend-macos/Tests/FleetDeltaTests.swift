@@ -96,6 +96,28 @@ private func update(_ host: String, stamp: UInt64?, resync: Bool? = nil) throws 
         #expect(model.fleetUpdateNeedsRead(try update("local", stamp: nil)), "an unstamped update")
     }
 
+    @Test func aFailedReadCommitsNoStamp() async throws {
+        let model = model()
+        model.fleetStreamConnected(deltas: true)
+        model.adoptFleetRevisionsForTesting(["local": 10, "rtzr": 20])
+        #expect(model.fleetUpdateNeedsRead(try update("rtzr", stamp: 21)))
+        // The read fails (no daemon behind this socket): stamp 21 is not on
+        // screen, so the same update still needs a read.
+        await model.refreshFleetForTesting()
+        #expect(model.fleetUpdateNeedsRead(try update("rtzr", stamp: 21)))
+        #expect(!model.fleetUpdateNeedsRead(try update("rtzr", stamp: 20)))
+    }
+
+    @Test func anOpenAskStreamWithAFailedReadStillReconciles() async {
+        let model = model()
+        model.askStreamForTesting(ready: true, dirty: false)
+        #expect(model.streamedReadsForTesting.ask, "caught up: the stream carries Ask")
+        model.askStreamForTesting(ready: true, dirty: true)
+        // The stream asked for a read and it failed; no further event comes.
+        await model.refreshAskForTesting()
+        #expect(!model.streamedReadsForTesting.ask, "reconciliation keeps reading until one succeeds")
+    }
+
     @Test func aDaemonWithoutStampsAlwaysReads() throws {
         let model = model()
         model.fleetStreamConnected(deltas: false)
@@ -103,6 +125,41 @@ private func update(_ host: String, stamp: UInt64?, resync: Bool? = nil) throws 
         #expect(model.fleetUpdateNeedsRead(try update("rtzr", stamp: 20)))
         #expect(!model.fleetDeltasLive)
     }
+}
+
+@Test func stampsAreHeldOnlyOnceTheReadIsApplied() throws {
+    var stamps = TendFleetStamps()
+    stamps.connected(deltas: true)
+    let first = stamps.take()
+    #expect(first?.full == true, "a whole read after the ack")
+    stamps.committed(full: true, revisions: ["a": 5, "b": 7])
+    let none = stamps.take()
+    #expect(none == nil)
+
+    let moved = stamps.needsRead(try update("a", stamp: 6))
+    #expect(moved)
+    let taken = stamps.take()
+    let read = try #require(taken)
+    #expect(!read.full && read.hosts == ["a"])
+    // A later update for the same host while the read is out: kept.
+    let later = stamps.needsRead(try update("a", stamp: 8))
+    #expect(later)
+    stamps.failed(read)
+    let retry = stamps.take()
+    #expect(retry?.hosts == ["a"], "the failed read is read again")
+    stamps.committed(full: false, revisions: ["a": 8])
+    let current = stamps.needsRead(try update("a", stamp: 8))
+    #expect(!current)
+    let nothing = stamps.take()
+    #expect(nothing == nil)
+
+    // A failed whole read is a whole read again.
+    stamps.needFullRead()
+    let wholeTaken = stamps.take()
+    let whole = try #require(wholeTaken)
+    stamps.failed(whole)
+    let again = stamps.take()
+    #expect(again?.full == true)
 }
 
 @Test func onlyReconciliationSkipsStreamedReads() {

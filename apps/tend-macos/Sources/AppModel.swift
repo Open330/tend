@@ -296,17 +296,12 @@ final class AppModel: ObservableObject {
     private var askRefreshPending = false
     private var pipelineRefreshPending = false
     private var lastFleetRefresh = Date.distantPast
-    /// Content stamp of each host as last read (`fleet_host_revisions_v1`).
-    /// An update at or below it is already on screen.
-    private var fleetHostRevisions: [String: UInt64] = [:]
-    /// Hosts to read on their own, with the newest stamp each update named.
-    private var pendingFleetHosts: [String: UInt64] = [:]
-    /// The next Fleet read must be the whole snapshot (lag, an older
-    /// daemon, a host this app does not hold yet).
-    private var fleetFullReadPending = false
+    /// Per-host content stamps on screen and still to read
+    /// (`fleet_host_revisions_v1`).
+    private var fleetStamps = TendFleetStamps()
     /// The live Fleet stream carries per-host stamps, so single hosts can be
     /// read and reconciliation can leave the Fleet to it.
-    private(set) var fleetDeltasLive = false
+    var fleetDeltasLive: Bool { fleetStamps.deltas }
     /// A Fleet read failed since the last full one: reconciliation repairs.
     private var fleetStale = false
     private var lastFullFleetRead = Date.distantPast
@@ -315,8 +310,12 @@ final class AppModel: ObservableObject {
     static let fleetSafetyRead: TimeInterval = 300
     private var askStream = TendStreamLiveness()
     private var pipelineStream = TendStreamLiveness()
-    private var askStreamLive: Bool { askStream.live }
-    private var pipelineStreamLive: Bool { pipelineStream.live }
+    /// Set when the stream asks for a read, cleared only when one succeeds:
+    /// reconciliation keeps reading until then, even with the stream open.
+    private var askDirty = false
+    private var pipelineDirty = false
+    private var askStreamLive: Bool { askStream.live && !askDirty }
+    private var pipelineStreamLive: Bool { pipelineStream.live && !pipelineDirty }
     private var pendingInboxHosts = Set<String>()
     /// How many mailbox reads have started, so Home can tell a read that
     /// began after an answer from one that began before it.
@@ -434,6 +433,8 @@ final class AppModel: ObservableObject {
         resetFleetDeltas()
         askStream.reset()
         pipelineStream.reset()
+        askDirty = false
+        pipelineDirty = false
         pendingInboxHosts.removeAll()
         inboxReadTokens.removeAll()
         connectionGeneration &+= 1
@@ -679,6 +680,11 @@ final class AppModel: ObservableObject {
                 if executionChanged { executionSnapshot = listedExecution.snapshot }
                 adoptFullFleetRead(revisions: listedExecution.revisions)
             }
+            // Caught up, unless a stream-asked read is still to run (its
+            // failure must keep reconciliation reading).
+            if listedAskEntries != nil, listedAskConversations != nil,
+               !askRefreshPending, askEventRefreshTask == nil { askDirty = false }
+            if sortedRuns != nil, !pipelineRefreshPending, pipelineEventRefreshTask == nil { pipelineDirty = false }
             if runsChanged || executionChanged || Date().timeIntervalSince(projectionBuiltAt) >= 15 {
                 await rebuildWorkspaceProjections()
             }
@@ -877,6 +883,17 @@ final class AppModel: ObservableObject {
 
     func setConnectedForTesting() { connectionState = .connected }
     func adoptFleetRevisionsForTesting(_ revisions: [String: UInt64]) { adoptFullFleetRead(revisions: revisions) }
+    /// Which reads a reconciliation turn would leave to live streams.
+    var streamedReadsForTesting: TendStreamedReads {
+        TendStreamedReads(light: true, fleet: fleetDeltasLive, ask: askStreamLive, pipeline: pipelineStreamLive)
+    }
+    func refreshAskForTesting() async { await refreshAskState(ifGeneration: connectionGeneration) }
+    func refreshFleetForTesting() async { await refreshFleetState(ifGeneration: connectionGeneration) }
+    func askStreamForTesting(ready: Bool, dirty: Bool) {
+        let attempt = askStream.opened()
+        if ready { _ = askStream.ready(attempt) }
+        askDirty = dirty
+    }
     func markReconciledForTesting(at date: Date) { lastReconciliation = date }
 
     private var isDisconnected: Bool {
@@ -951,6 +968,7 @@ final class AppModel: ObservableObject {
 
     private func scheduleAskRefresh(ifGeneration generation: UInt64) {
         askRefreshPending = true
+        askDirty = true
         guard askEventRefreshTask == nil else { return }
         askEventRefreshTask = Task { [weak self] in
             guard let self else { return }
@@ -967,6 +985,7 @@ final class AppModel: ObservableObject {
 
     private func schedulePipelineRefresh(ifGeneration generation: UInt64) {
         pipelineRefreshPending = true
+        pipelineDirty = true
         guard pipelineEventRefreshTask == nil else { return }
         pipelineEventRefreshTask = Task { [weak self] in
             guard let self else { return }
@@ -987,6 +1006,8 @@ final class AppModel: ObservableObject {
             async let conversationsRequest = client.listAskConversations()
             let (entries, conversations) = try await (entriesRequest, conversationsRequest)
             guard connectionGeneration == generation else { return }
+            // A failed read leaves it dirty, so reconciliation reads it.
+            if !askRefreshPending { askDirty = false }
             if askEntries != entries { askEntries = entries }
             if askConversations != conversations.conversations {
                 askConversations = conversations.conversations
@@ -1011,7 +1032,9 @@ final class AppModel: ObservableObject {
                 }
                 return $0.identity.workID < $1.identity.workID
             }
-            guard connectionGeneration == generation, pipelineRuns != listedRuns else { return }
+            guard connectionGeneration == generation else { return }
+            if !pipelineRefreshPending { pipelineDirty = false }
+            guard pipelineRuns != listedRuns else { return }
             pipelineRuns = listedRuns
             await rebuildWorkspaceProjections()
             guard connectionGeneration == generation else { return }
@@ -1070,51 +1093,26 @@ final class AppModel: ObservableObject {
     }
 
     private func resetFleetDeltas() {
-        fleetDeltasLive = false
-        fleetHostRevisions.removeAll()
-        pendingFleetHosts.removeAll()
+        fleetStamps.reset()
     }
 
     /// A Fleet stream was acknowledged: read the whole Fleet once, then
     /// follow single hosts when the daemon stamps them.
     func fleetStreamConnected(deltas: Bool) {
-        resetFleetDeltas()
-        fleetDeltasLive = deltas
-        fleetFullReadPending = true
+        fleetStamps.connected(deltas: deltas)
     }
 
     /// Whether a (non-mailbox) Fleet update needs a read; notes what to read.
     func fleetUpdateNeedsRead(_ update: TendFleetUpdate) -> Bool {
-        guard fleetDeltasLive, update.resync != true, let stamp = update.contentRevision else {
-            fleetFullReadPending = true
-            return true
-        }
-        if let known = fleetHostRevisions[update.host], known >= stamp {
-            TendPerf.count("fleet.event.current")
-            return false
-        }
-        pendingFleetHosts[update.host] = max(pendingFleetHosts[update.host] ?? 0, stamp)
-        return true
+        let needs = fleetStamps.needsRead(update)
+        if !needs { TendPerf.count("fleet.event.current") }
+        return needs
     }
 
     private func adoptFullFleetRead(revisions: [String: UInt64]) {
-        fleetHostRevisions = revisions
+        fleetStamps.committed(full: true, revisions: revisions)
         lastFullFleetRead = Date()
         fleetStale = false
-    }
-
-    /// What a Fleet-event read covers: the whole Fleet, the hosts whose
-    /// stamp is still ahead of what is on screen, or nothing.
-    private func takeFleetRead() -> (full: Bool, hosts: [String]) {
-        defer { pendingFleetHosts.removeAll() }
-        if fleetFullReadPending || !fleetDeltasLive {
-            fleetFullReadPending = false
-            return (true, [])
-        }
-        let hosts = pendingFleetHosts.filter { alias, stamp in
-            (fleetHostRevisions[alias] ?? 0) < stamp
-        }.keys.sorted()
-        return (false, hosts)
     }
 
     private func refreshFleetState(ifGeneration generation: UInt64) async {
@@ -1124,8 +1122,7 @@ final class AppModel: ObservableObject {
             try? await Task.sleep(for: .milliseconds(100))
             return
         }
-        let read = takeFleetRead()
-        guard read.full || !read.hosts.isEmpty else {
+        guard let read = fleetStamps.take() else {
             TendPerf.count("fleet.read.skipped")
             return
         }
@@ -1134,6 +1131,10 @@ final class AppModel: ObservableObject {
             lastFleetRefresh = Date()
             releaseRefreshSlot()
         }
+        // Until every read below succeeded and its result is applied, what
+        // this read covers is not on screen.
+        var applied = false
+        defer { if !applied { fleetStamps.failed(read) } }
         do {
             // Native sessions live on this Mac's daemon: a remote host's
             // change cannot move them.
@@ -1141,30 +1142,27 @@ final class AppModel: ObservableObject {
                 executionSnapshot.hosts.first { $0.alias == alias }?.local ?? true
             }
             async let sessionsRequest: [TendSession]? = readsSessions ? client.listSessions() : nil
-            let listedExecution: TendExecutionSnapshot?
+            let listedHosts: [TendFleetHost]
+            let revisions: [String: UInt64]
             if read.full {
                 TendPerf.count("fleet.read.full")
                 let state = try await client.fleetState()
-                guard connectionGeneration == generation else { return }
-                adoptFullFleetRead(revisions: state.revisions)
-                listedExecution = state.snapshot
+                listedHosts = state.snapshot.hosts
+                revisions = state.revisions
             } else {
                 TendPerf.count("fleet.read.hosts")
                 guard let partial = try await client.fleetHosts(read.hosts) else {
-                    fleetFullReadPending = true
+                    fleetStamps.needFullRead()
                     fleetRefreshPending = true
                     return
                 }
-                guard connectionGeneration == generation else { return }
                 switch TendFleetDelta.merge(partial.hosts, requested: read.hosts, into: executionSnapshot.hosts) {
                 case .merged(let hosts):
-                    for (alias, stamp) in partial.revisions {
-                        fleetHostRevisions[alias] = max(fleetHostRevisions[alias] ?? 0, stamp)
-                    }
-                    listedExecution = hosts == executionSnapshot.hosts ? nil : TendExecutionSnapshot(hosts: hosts)
+                    listedHosts = hosts
+                    revisions = partial.revisions
                 case .needsFullRead:
                     // A host arrived or left: the whole Fleet, in order.
-                    fleetFullReadPending = true
+                    fleetStamps.needFullRead()
                     fleetRefreshPending = true
                     return
                 }
@@ -1180,11 +1178,18 @@ final class AppModel: ObservableObject {
                 sessionsChanged = sessions != sortedSessions
                 if sessionsChanged { sessions = sortedSessions }
             }
-            let executionChanged = listedExecution.map { !executionSnapshot.hasSameSource(as: $0) } ?? false
-            if executionChanged, let listedExecution {
-                executionSnapshot = listedExecution
-                await rebuildWorkspaceProjections()
+            let executionChanged = listedHosts != executionSnapshot.hosts
+            if executionChanged {
+                executionSnapshot = TendExecutionSnapshot(hosts: listedHosts)
             }
+            // The snapshot and the stamps it was read at go on screen together.
+            applied = true
+            if read.full {
+                adoptFullFleetRead(revisions: revisions)
+            } else {
+                fleetStamps.committed(full: false, revisions: revisions)
+            }
+            if executionChanged { await rebuildWorkspaceProjections() }
             guard connectionGeneration == generation else { return }
             if sessionsChanged || executionChanged {
                 reconcileWatchSelection()

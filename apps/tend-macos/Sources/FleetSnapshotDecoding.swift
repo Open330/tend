@@ -319,3 +319,82 @@ enum TendFleetDelta {
         return .merged(current.map { byAlias[$0.alias] ?? $0 })
     }
 }
+
+/// Which Fleet hosts are on screen at which content stamp, and what the next
+/// read must cover. A stamp counts as held only once every read of its
+/// refresh succeeded and the result was applied (`committed`); a failed read
+/// puts what it covered back (`failed`).
+struct TendFleetStamps {
+    struct Read: Equatable {
+        /// The whole Fleet, in order.
+        let full: Bool
+        let hosts: [String]
+        /// The newest stamp each host's updates named, to restore on failure.
+        fileprivate let stamps: [String: UInt64]
+    }
+
+    /// The live stream stamps its updates, so single hosts can be read.
+    private(set) var deltas = false
+    private(set) var held: [String: UInt64] = [:]
+    private var pending: [String: UInt64] = [:]
+    private var fullPending = false
+
+    mutating func reset() {
+        deltas = false
+        held.removeAll()
+        pending.removeAll()
+    }
+
+    /// A stream was acknowledged: one whole read, then single hosts when
+    /// the daemon stamps them.
+    mutating func connected(deltas: Bool) {
+        reset()
+        self.deltas = deltas
+        fullPending = true
+    }
+
+    mutating func needFullRead() {
+        fullPending = true
+    }
+
+    /// Whether a (non-mailbox) update needs a read; notes what to read.
+    mutating func needsRead(_ update: TendFleetUpdate) -> Bool {
+        guard deltas, update.resync != true, let stamp = update.contentRevision else {
+            fullPending = true
+            return true
+        }
+        if let known = held[update.host], known >= stamp { return false }
+        pending[update.host] = max(pending[update.host] ?? 0, stamp)
+        return true
+    }
+
+    /// What the next read covers, or nil when everything asked for is held.
+    mutating func take() -> Read? {
+        defer { pending.removeAll() }
+        if fullPending || !deltas {
+            fullPending = false
+            return Read(full: true, hosts: [], stamps: [:])
+        }
+        let ahead = pending.filter { alias, stamp in (held[alias] ?? 0) < stamp }
+        guard !ahead.isEmpty else { return nil }
+        return Read(full: false, hosts: ahead.keys.sorted(), stamps: ahead)
+    }
+
+    /// Every read of a refresh succeeded and its result is applied.
+    mutating func committed(full: Bool, revisions: [String: UInt64]) {
+        if full {
+            held = revisions
+        } else {
+            for (alias, stamp) in revisions { held[alias] = max(held[alias] ?? 0, stamp) }
+        }
+    }
+
+    /// A read failed or was dropped: what it covered is read again.
+    mutating func failed(_ read: Read) {
+        if read.full {
+            fullPending = true
+        } else {
+            for (alias, stamp) in read.stamps { pending[alias] = max(pending[alias] ?? 0, stamp) }
+        }
+    }
+}
