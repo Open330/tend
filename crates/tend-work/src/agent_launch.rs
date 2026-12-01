@@ -2160,12 +2160,19 @@ fn await_ready(
     // A worker launched without a prompt gets its task typed in later, and
     // only once its pane is proven ready: it stays strict.
     let worker = request.purpose == tend::collaboration::LaunchPurpose::Worker && !prompted;
+    let mode = if prompted {
+        crate::worker_startup::Mode::Prompted
+    } else if worker || request.bypass_permissions {
+        crate::worker_startup::Mode::Prepare
+    } else {
+        crate::worker_startup::Mode::Probe
+    };
     let watched = crate::worker_startup::watch_launch(
         pane,
         cwd,
         launch_id,
         request.bypass_permissions,
-        prompted,
+        mode,
         starts_fresh(request.agent, &request.options),
         watch_budget(facts.deadline),
     );
