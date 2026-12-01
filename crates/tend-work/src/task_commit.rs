@@ -518,6 +518,8 @@ mod tests {
         run(&repo, &["init", "-q", "-b", "main"]);
         run(&repo, &["config", "user.name", "t"]);
         run(&repo, &["config", "user.email", "t@t"]);
+        // A signing setup on the host would make commit-tree prompt.
+        run(&repo, &["config", "commit.gpgsign", "false"]);
         for name in ["a.txt", "mine.txt", "gone.txt", "keep.txt"] {
             std::fs::write(repo.join(name), "one\n").unwrap();
         }

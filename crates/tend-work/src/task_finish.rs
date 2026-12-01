@@ -1771,6 +1771,7 @@ mod tests {
         run(&repo, &["init", "-q", "-b", "main"]);
         run(&repo, &["config", "user.email", "t@t"]);
         run(&repo, &["config", "user.name", "t"]);
+        run(&repo, &["config", "commit.gpgsign", "false"]);
         std::fs::write(repo.join("greet.txt"), "hi\n").unwrap();
         run(&repo, &["add", "."]);
         run(&repo, &["commit", "-qm", "start"]);
