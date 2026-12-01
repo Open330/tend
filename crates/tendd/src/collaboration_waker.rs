@@ -989,12 +989,10 @@ async fn protected_review_ready(
                     .is_some_and(|source| source.source.is_deterministic())
                 && !tend::decision_queue::agent_needs_person(agent)
         });
-    if recipient.draining
-        || !idle
-        || tend::collaboration::protected_review::agent_owned_launch(recipient)
-            .await
-            .as_deref()
-            != Some(launch_id)
+    if tend::collaboration::protected_review::agent_owned_launch(recipient)
+        .await
+        .as_deref()
+        != Some(launch_id)
     {
         if let Err(error) = collaboration
             .hold_protected_review(request_id, recipient)
@@ -1005,9 +1003,10 @@ async fn protected_review_ready(
         return false;
     }
 
-    collaboration
-        .protected_review_still_queued(request_id, recipient, launch_id)
-        .await
+    idle && !recipient.draining
+        && collaboration
+            .protected_review_still_queued(request_id, recipient, launch_id)
+            .await
 }
 
 /// False when `request` is a scheduled re-delivery whose recipient has moved

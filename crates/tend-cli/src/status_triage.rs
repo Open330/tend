@@ -314,6 +314,8 @@ pub(crate) fn render_triage(
         let _ = writeln!(out, "{table}");
     } else if local_partial {
         out.push_str("Some local decisions could not be read.\n");
+    } else if local_turn == 0 {
+        out.push_str("Nothing needs you here and no local agents are working.\n");
     }
     if let Some(counts) = counts {
         for (key, label) in [

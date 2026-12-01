@@ -17,15 +17,17 @@ use std::fmt::Write as _;
 pub(crate) const GROUPS: &[(&str, &[&str])] = &[
     (
         "Everyday",
-        &["start", "status", "watch", "attend", "review", "peer"],
+        &["start", "new", "status", "watch", "attend", "review"],
     ),
     (
         "Other views",
-        &["new", "agents", "dashboard", "peek", "sidebar", "recap"],
+        &["agents", "dashboard", "peek", "sidebar", "recap"],
     ),
     (
         "Collaborate",
-        &["peers", "workers", "msg", "identity", "ask", "skill"],
+        &[
+            "peer", "peers", "workers", "msg", "identity", "ask", "skill",
+        ],
     ),
     (
         "Work & layout",
