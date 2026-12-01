@@ -1676,6 +1676,9 @@ extension AppModel {
     fileprivate func checkKept(supported: Bool, session mine: UUID) async {
         guard let client, session == mine, keptChecked != mine, loadKept() != nil else { return }
         keptChecked = mine
+        for entry in kept where entry.startRecovery == true {
+            settleKept(entry, nil)
+        }
         for entry in kept {
             var receipt: DecisionReceipt?
             if supported {
@@ -1721,7 +1724,9 @@ extension AppModel {
     }
 
     func recoveryNeedsCheck(_ card: String) -> Bool {
-        keptNotices.contains { $0.id == card && $0.kept.startRecovery == true && ($0.recheck || $0.ok) }
+        !submitsDecisions || keptNotices.contains {
+            $0.id == card && $0.kept.startRecovery == true && ($0.recheck || $0.ok)
+        }
     }
 
     func recheckRecovery(_ notice: KeptNotice) async {

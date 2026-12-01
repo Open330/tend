@@ -14,8 +14,8 @@
 //!   submit receipts say it.
 //! - `pending`: nothing is recorded yet and the item is still the
 //!   `generation` the client read: the person may send it again.
-//! - `changed`: nothing is recorded yet, but the item changed since
-//!   (`generation` is the current one): read it before sending.
+//! - `changed`: the checked generation is stale (`generation` is the current
+//!   one): read it before sending.
 //! - `gone`: the item is no longer there, or closed without an answer.
 //! - `unknown`: the owning Fleet daemon could not confirm the decision.
 //!
@@ -245,6 +245,7 @@ async fn review_remote(
     ok(result
         .ok()
         .and_then(|result| result.review_submission_check)
+        .filter(|receipt| receipt["state"] != "recorded" || receipt["submission"] == mine.key)
         .unwrap_or_else(|| json!({ "state": "unknown" })))
 }
 

@@ -37,9 +37,9 @@ final class KeptDecisionTests: XCTestCase {
     private static let recorded = #"{"request_id":"r1","status":"completed","receipt":{"state":"recorded","submission":"$SUBMISSION"}}"#
     private static let drop = StubProtocol.Reply(status: 0, body: "", drop: true)
 
-    private func pair(device id: String = "dev_1", features: String = KeptDecisionTests.device) {
+    private func pair(device id: String = "dev_1", features: String = KeptDecisionTests.device, scope: DeviceScope = .decide) {
         let origin = try! ServerOrigin(parsing: "https://tend.test")
-        CredentialStore.save(Pairing(origin: origin, device: PairedDevice(id: id, name: "phone"), token: "tdv_x"))
+        CredentialStore.save(Pairing(origin: origin, device: PairedDevice(id: id, name: "phone"), token: "tdv_x", scope: scope))
         StubProtocol.on("/api/device", .init(status: 200, body: features))
         StubProtocol.on("/api/decisions", .init(status: 200, body: Self.queue))
         StubProtocol.on("/api/decisions/history", .init(status: 200, body: #"{"hosts":[]}"#))
@@ -124,7 +124,8 @@ final class KeptDecisionTests: XCTestCase {
         let queue = Self.queue
             .replacingOccurrences(of: #""local":true"#, with: #""local":false,"recovers_starts":true"#)
             .replacingOccurrences(of: "s1", with: PendingDecision.startFailedSession)
-        pair(features: operate)
+        pair(features: operate, scope: .operate)
+        StubProtocol.on("/api/device/fleet", .init(status: 200, body: #"{"hosts":[]}"#))
         StubProtocol.on("/api/decisions", .init(status: 200, body: queue))
         StubProtocol.on(Self.path, Self.drop)
         let model = await launch()

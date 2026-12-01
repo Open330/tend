@@ -214,13 +214,13 @@ def pair(port, scope):
     return post(port, "/auth/devices/token", {"device_code": asked["device_code"]}, None, 201)["token"]
 
 
-def review_receipt(port, review, key):
+def review_receipt(port, review, key, token=KEY):
     return post(port, "/api/decisions/submissions", {
         "kind": "review", "id": review, "host": "owner", "submission": key, "generation": 1,
-    })["receipt"]
+    }, token)["receipt"]
 
 
-def recover_start(a, b, port, dropped):
+def recover_start(a, b, port, dropped, decide, operate):
     launched = b.root / "launched"
     executable(b.bin / "claude", f"""#!/bin/sh
 if [ "$1" = --version ]; then
@@ -249,8 +249,6 @@ exec sleep 300
         item = next(item for item in queue["items"] if item.get("work_id") == work)
         return identity, item["request_id"], item["generation"]
 
-    decide = pair(port, "decide")
-    operate = pair(port, "operate")
     _, request_id, generation = failed("TASK-RETRY")
     key = str(uuid.uuid4())
     path = f"/api/decisions/requests/{request_id}"
@@ -339,7 +337,8 @@ token = "{KEY}"
             return any(row["alias"] == "owner" and row["state"] == "online" for row in hosts)
 
         wait_for(online, "B's relay")
-        recover_start(a, b, port, dropped)
+        decide = pair(port, "decide")
+        recover_start(a, b, port, dropped, decide, pair(port, "operate"))
         path = f"/api/decisions/reviews/{review}"
         key = str(uuid.uuid4())
         accept = {"host": "owner", "disposition": "accepted", "submission": key, "generation": 1}
@@ -351,6 +350,7 @@ token = "{KEY}"
         assert receipt == {"state": "recorded", "submission": key}, receipt
         assert post(port, path, accept)["receipt"] == receipt
         assert review_receipt(port, review, str(uuid.uuid4()))["state"] == "recorded_earlier"
+        assert review_receipt(port, review, key, decide)["state"] == "answered_elsewhere"
         assert post(port, "/api/decisions/submissions", {
             "kind": "review", "id": review, "host": "owner", "submission": key, "generation": 2,
         })["receipt"]["state"] == "changed"

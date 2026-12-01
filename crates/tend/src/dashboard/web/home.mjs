@@ -202,7 +202,10 @@ function openKept(access) {
   if (!identity || identity === state.kept.identity) return;
   state.kept = { identity };
   state.notices = [];
-  for (const entry of loadPending(storage(), identity)) checkKept(entry);
+  for (const entry of loadPending(storage(), identity)) {
+    if (entry.startRecovery) settleKept(entry, null);
+    checkKept(entry);
+  }
 }
 
 /// Whether `entry` is still what is kept for its card (here or by another
@@ -948,7 +951,7 @@ function answering(unit, surface = "board") {
     return [row];
   }
   if (unit.remote && unit.startRecovery) {
-    if (!canAllowProviderPermission()) return [el("div", "flag", S.needsOperator)];
+    if (!canOperate()) return [el("div", "flag", S.needsOperator)];
     if (state.notices.some((notice) => notice.card === key && (notice.recheck || notice.ok))) return nodes;
     const path = `/api/decisions/requests/${encodeURIComponent(unit.id)}`;
     const row = el("div", "row");
@@ -1171,7 +1174,7 @@ function decidedCard(unit) {
   return card;
 }
 
-function canAllowProviderPermission() {
+function canOperate() {
   return canDecide() && (canWrite() || state.data.decisions?.can_allow_provider_permissions === true);
 }
 
@@ -1202,7 +1205,7 @@ function permissionCards(unit) {
       }
     };
     if (!state.results.get(key)?.ok && canDecide()) {
-      if (canAllowProviderPermission()) {
+      if (canOperate()) {
         actions.append(button(S.allowOnce, () => submit("allow_once"), "btn primary"));
       }
       actions.append(button(S.denyPermission, () => submit("deny"), "btn"));
@@ -2665,7 +2668,7 @@ function renderInspector() {
   if (reply) now.append(reply);
   const result = resultLine(key);
   if (result) now.append(result);
-  const inlinePermission = permission && canAllowProviderPermission()
+  const inlinePermission = permission && canOperate()
     && unit.providerApprovals.every((item) => state.results.get(`provider-permission:${item.id}`)?.ok !== false);
   if (unit.lane === "needsYou" && !target && !inlinePermission) {
     now.append(blockerAction(unit, focus, { note: text || "", permission }));
