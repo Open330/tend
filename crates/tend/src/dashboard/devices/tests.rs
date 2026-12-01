@@ -62,7 +62,7 @@ async fn pairing_qr_is_operator_only_and_encodes_a_bare_https_address() {
     let (status, qr) = call(&app, "POST", path, Some(TOKEN), Some(body)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(qr["address"], origin);
-    let width = qr["width"].as_u64().unwrap() as usize;
+    let width = usize::try_from(qr["width"].as_u64().unwrap()).unwrap();
     assert_eq!(qr["modules"].as_array().unwrap().len(), width * width);
 
     for invalid in [

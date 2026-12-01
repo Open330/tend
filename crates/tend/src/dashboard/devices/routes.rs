@@ -4,6 +4,7 @@
 //! | --- | --- | --- |
 //! | `POST /auth/devices/request` | a device | a device code (secret) and a user code (shown) |
 //! | `POST /auth/devices/token` | the device holding the device code | pending, or its token once approved |
+//! | `POST /api/devices/pairing-qr` | operator | the QR matrix for a dashboard HTTPS origin |
 //! | `POST /api/devices/lookup` | operator | the request with this user code, granting nothing |
 //! | `POST /api/devices/approve` | operator | approve the request with this user code, granting a scope up to what it asked |
 //! | `GET /api/devices` | operator | paired devices |
