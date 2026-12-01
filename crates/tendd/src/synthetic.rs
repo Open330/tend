@@ -102,6 +102,19 @@ fn in_startup_window(owner: &Agent, now: OffsetDateTime) -> bool {
     owner.state == AgentState::Idle && now - owner.started_at < STARTUP_ATTENTION_WINDOW
 }
 
+/// A row can spend arbitrarily long on known setup menus. Its next menu or
+/// composer is still observable until a real provider event takes over.
+pub fn awaiting_provider_setup(owner: &Agent) -> bool {
+    matches!(
+        owner.kind,
+        tend::AgentKind::Codex | tend::AgentKind::ClaudeCode
+    ) && owner.state == AgentState::WaitingInput
+        && owner
+            .last_notification
+            .as_deref()
+            .is_some_and(|message| message.ends_with(tend::worker_startup::STARTUP_ANSWER_ACTION))
+}
+
 /// Classify `occupants` (as returned by `Store::by_pane`) into the update the
 /// producer is allowed to make.
 ///
@@ -115,7 +128,10 @@ pub fn pane_ownership(occupants: &[Agent], now: OffsetDateTime) -> PaneOwnership
     let Some(owner) = occupants.iter().find(|a| occupant_is_authoritative(a)) else {
         return PaneOwnership::Free;
     };
-    if owner.kind.hooks_report_attention() && !in_startup_window(owner, now) {
+    if owner.kind.hooks_report_attention()
+        && !in_startup_window(owner, now)
+        && !awaiting_provider_setup(owner)
+    {
         return PaneOwnership::Hooked;
     }
     PaneOwnership::AttentionBlind {

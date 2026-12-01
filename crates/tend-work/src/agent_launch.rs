@@ -2228,7 +2228,7 @@ fn await_ready(
             } else {
                 "did not start"
             };
-            let message = if reason.ends_with(" — open the agent to answer") {
+            let message = if reason.ends_with(tend::worker_startup::STARTUP_ANSWER_ACTION) {
                 reason.clone()
             } else {
                 format!("{label}: {reason}")

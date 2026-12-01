@@ -6,7 +6,7 @@ use futures_util::{stream::FuturesUnordered, SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
-    path::{Path, PathBuf},
+    path::Path,
     process::Stdio,
     time::Duration,
 };
@@ -30,39 +30,12 @@ fn command(words: &[String]) -> Result<Command> {
     Ok(cmd)
 }
 
-/// Inspect only the launched process and its own Codex descendants. A
-/// profile shim or npm's Node launcher can be the direct child.
-fn local_rollout(root: u32) -> Option<(String, PathBuf)> {
-    let start = tend::agent_conversation::process_start(root)?;
-    let is_codex =
-        |command: &str| tend::discovery::classify_command(command) == Some(AgentKind::Codex);
-    let argv = tend::process_snapshot::process_argv(root)?;
-    let pid = if argv.first().is_some_and(|command| is_codex(command)) {
-        root
-    } else {
-        let table = tend::process_snapshot::read_current_process_table();
-        let mut candidates: Vec<_> = table
-            .descendants(root, 4, 32)
-            .into_iter()
-            .filter(|process| is_codex(&process.comm))
-            .collect();
-        candidates.sort_unstable_by_key(|process| process.depth);
-        match candidates.as_slice() {
-            [first, second, ..] if first.depth == second.depth => return None,
-            [first, ..] => first.pid,
-            [] => return None,
-        }
-    };
-    let rollout = tend::agent_conversation::codex_open_rollout(pid)?;
-    (tend::agent_conversation::process_start(root).as_ref() == Some(&start)).then_some(rollout)
-}
-
 async fn observe_local(client: &Client, pid: u32, started: time::OffsetDateTime) {
     let mut last = None;
     let mut thread = None;
     loop {
         let rollout = tokio::task::spawn_blocking(move || {
-            let (id, path) = local_rollout(pid)?;
+            let (id, path) = tend::agent_conversation::codex_open_rollout_for_launch(pid)?;
             Some((id, codex_rollout::latest_status(&path)))
         })
         .await

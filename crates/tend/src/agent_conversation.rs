@@ -326,6 +326,32 @@ pub fn codex_open_rollout(pid: u32) -> Option<(String, PathBuf)> {
     }
 }
 
+/// Inspect only the launched process and its own Codex descendants. A
+/// profile shim or npm's Node launcher can be the direct child.
+pub fn codex_open_rollout_for_launch(root: u32) -> Option<(String, PathBuf)> {
+    let start = process_start(root)?;
+    let is_codex = |command: &str| {
+        crate::discovery::classify_command(command) == Some(crate::AgentKind::Codex)
+    };
+    let argv = crate::process_snapshot::process_argv(root)?;
+    let pid = if argv.first().is_some_and(|command| is_codex(command)) {
+        root
+    } else {
+        let mut candidates: Vec<_> = crate::process_tree::read_descendants(root)
+            .into_iter()
+            .filter(|process| is_codex(&process.comm))
+            .collect();
+        candidates.sort_unstable_by_key(|process| process.depth);
+        match candidates.as_slice() {
+            [first, second, ..] if first.depth == second.depth => return None,
+            [first, ..] => first.pid,
+            [] => return None,
+        }
+    };
+    let rollout = codex_open_rollout(pid)?;
+    (process_start(root).as_ref() == Some(&start)).then_some(rollout)
+}
+
 fn inspect_codex_rollout(pid: u32) -> (Conversation, Option<PathBuf>) {
     let before = process_start(pid);
     if before.is_none() {
@@ -1000,9 +1026,14 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
             seen = codex_conversation(child.id());
         }
+        let open = codex_open_rollout(child.id());
         let _ = child.kill();
         let _ = child.wait();
         assert_eq!(seen, Conversation::Verified(B.into()));
+        assert_eq!(
+            open.map(|(id, opened)| (id, opened.canonicalize().unwrap())),
+            Some((B.into(), path.canonicalize().unwrap()))
+        );
     }
 
     #[test]

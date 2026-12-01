@@ -78,6 +78,9 @@ fn normalize_capture(screen: String) -> String {
     screen
 }
 
+/// The action appended to a recognized provider setup menu.
+pub const STARTUP_ANSWER_ACTION: &str = " — open the agent to answer";
+
 /// Deterministic provider startup menus, with the action shown on Your turn.
 pub fn operator_startup_prompt(kind: AgentKind, screen: &str) -> Option<&'static str> {
     match kind {
