@@ -12,7 +12,6 @@
 //! and nothing else the person staged moves.
 
 use std::collections::BTreeSet;
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -466,13 +465,13 @@ fn commit_with(
         }
         for (path, after) in &committed {
             match after {
-                Some((mode, oid)) => built.git(
+                Some((file_mode, blob)) => built.git(
                     &root,
                     &[
                         "update-index",
                         "--add",
                         "--cacheinfo",
-                        &format!("{mode},{oid},{path}"),
+                        &format!("{file_mode},{blob},{path}"),
                     ],
                 )?,
                 None => built.git(&root, &["update-index", "--force-remove", "--", path])?,
