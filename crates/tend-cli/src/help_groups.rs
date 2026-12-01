@@ -5,10 +5,9 @@
 //! built from [`GROUPS`]; a test fails when a visible subcommand is missing
 //! from it, so new commands cannot silently drop out of the help.
 //!
-//! The default help is the everyday set. Labs (frozen tools) and Work
-//! authoring are hidden from it and listed by `--help --all`
-//! ([`ADVANCED`], [`ADVANCED_WORK`]); every name still parses, so scripts
-//! keep working.
+//! The default help shows the Everyday group. `--help --all` adds the other
+//! groups and Labs; `tend work --help --all` includes Work authoring. All
+//! command names still parse.
 
 use clap::Command;
 use std::ffi::OsString;
@@ -18,25 +17,15 @@ use std::fmt::Write as _;
 pub(crate) const GROUPS: &[(&str, &[&str])] = &[
     (
         "Everyday",
-        &[
-            "start",
-            "new",
-            "status",
-            "agents",
-            "watch",
-            "dashboard",
-            "attend",
-            "review",
-            "peek",
-            "sidebar",
-            "recap",
-        ],
+        &["start", "status", "watch", "attend", "review", "peer"],
+    ),
+    (
+        "Other views",
+        &["new", "agents", "dashboard", "peek", "sidebar", "recap"],
     ),
     (
         "Collaborate",
-        &[
-            "peer", "peers", "workers", "msg", "identity", "ask", "skill",
-        ],
+        &["peers", "workers", "msg", "identity", "ask", "skill"],
     ),
     (
         "Work & layout",
@@ -119,7 +108,7 @@ pub(crate) fn with_advanced(mut command: Command, all: bool) -> Command {
 /// `all` adds the [`ADVANCED`] groups; otherwise a last line says how to
 /// see them.
 pub(crate) fn grouped_commands(command: &Command, all: bool) -> String {
-    let groups: Vec<&(&str, &[&str])> = GROUPS
+    let groups: Vec<&(&str, &[&str])> = (if all { GROUPS } else { &GROUPS[..1] })
         .iter()
         .chain(if all { ADVANCED } else { &[] })
         .collect();
@@ -143,10 +132,7 @@ pub(crate) fn grouped_commands(command: &Command, all: bool) -> String {
         out.push('\n');
     }
     if !all {
-        out.push_str(
-            "More: `tend --help --all` also lists Labs (stats, timeline);\n\
-             `tend work --help --all` lists Work authoring (pipeline, route, preset, compose).\n\n",
-        );
+        out.push_str("Run `tend --help --all` for all commands.\n\n");
     }
     out
 }
@@ -253,12 +239,21 @@ mod tests {
         assert!(!everyday.contains("  stats"), "{everyday}");
         assert!(!everyday.contains("  timeline"), "{everyday}");
         assert!(everyday.contains("--help --all"));
+        assert_eq!(
+            everyday
+                .lines()
+                .filter(|line| line.starts_with("  "))
+                .count(),
+            6
+        );
+        assert!(!everyday.contains("  doctor"));
 
         let all = with_advanced(crate::Args::command(), true);
         let listed = grouped_commands(&all, true);
         assert!(
             listed.contains("Labs:") && listed.contains("  stats") && listed.contains("  timeline")
         );
+        assert!(listed.contains("  doctor"));
         assert!(!all.find_subcommand("stats").expect("stats").is_hide_set());
         let work = all.find_subcommand("work").expect("work");
         for name in ADVANCED_WORK {

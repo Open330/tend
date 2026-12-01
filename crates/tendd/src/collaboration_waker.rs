@@ -254,6 +254,24 @@ async fn wake_idle_collaboration_peers_with_inflight(
 
     let mut ready_pending = std::collections::HashMap::new();
     for request in requests {
+        use tend::collaboration::protected_review::Route;
+        if matches!(request.protected_review, Some(Route::Notice { .. })) {
+            let wake_key = collaboration_wake_key(&request.to);
+            if !wake_inflight.contains(&wake_key)
+                && Box::pin(send_mailbox_wake(
+                    collaboration,
+                    &request.to,
+                    &request,
+                    &request.protected_review_prompt(),
+                    backends,
+                    store,
+                ))
+                .await
+            {
+                wake_inflight.insert(wake_key);
+            }
+            continue;
+        }
         let Some(recipient) =
             ready_collaboration_recipient(&participants, &agents, &panes, &request)
         else {
@@ -851,6 +869,46 @@ async fn send_mailbox_wake(
     let agents = store.by_pane(&recipient.pane).await;
     if !redelivery_still_due(collaboration, &agents, recipient, request).await {
         return false;
+    }
+    if let Some(tend::collaboration::protected_review::Route::Notice { launch_id }) =
+        &request.protected_review
+    {
+        let idle = tend::prompt_delivery::idle_gate(
+            &recipient.pane,
+            &agents,
+            recipient.socket.as_deref(),
+            None,
+        )
+        .is_ok()
+            && agents.iter().any(|agent| {
+                agent.session_id == recipient.agent_session_id
+                    && agent.state == tend::AgentState::Idle
+                    && agent
+                        .state_source
+                        .is_some_and(|source| source.source.is_deterministic())
+                    && !tend::decision_queue::agent_needs_person(agent)
+            });
+        if recipient.draining
+            || !idle
+            || tend::collaboration::protected_review::agent_owned_launch(recipient)
+                .await
+                .as_ref()
+                != Some(launch_id)
+        {
+            if let Err(error) = collaboration
+                .hold_protected_review(&request.id, recipient)
+                .await
+            {
+                tracing::warn!(request_id = request.id, %error, "could not record review handoff");
+            }
+            return false;
+        }
+        if !collaboration
+            .protected_review_still_queued(&request.id, recipient, launch_id)
+            .await
+        {
+            return false;
+        }
     }
     // Final transport decision under the pane guard: the recipient's own
     // hook may have been offered this request since the scan.

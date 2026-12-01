@@ -24,7 +24,7 @@ use tokio::time::timeout;
 
 use crate::doctor_report::{tilde, Level, Report};
 
-mod observe;
+pub(super) mod observe;
 pub(crate) use observe::run as run_observe;
 
 use crate::init::files::{

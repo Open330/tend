@@ -5386,7 +5386,8 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let response = body_json(response).await;
-        assert_eq!(response["pagination"]["total"], 3);
+        // The two held reviews in this room each create a handoff.
+        assert_eq!(response["pagination"]["total"], 5);
     }
 
     #[tokio::test]

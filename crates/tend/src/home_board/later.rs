@@ -366,22 +366,40 @@ pub fn turn_summary(board: &Value, details: bool) -> Value {
             })
         })
         .collect::<serde_json::Map<_, _>>();
+    let hosts = board["hosts"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let has_remote_hosts = hosts.iter().any(|host| host["local"] == false);
+    let local_partial = local.is_none_or(|alias| {
+        board["decision_hosts"].as_array().is_none_or(|sections| {
+            !sections.iter().any(|host| host["alias"] == alias)
+                || sections
+                    .iter()
+                    .any(|host| host["alias"] == alias && incomplete_decision_host(host))
+        })
+    });
     let partial_hosts: Vec<_> = board["decision_hosts"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|host| {
-            host["truncated"] == true
-                || host["covers"]
-                    .as_array()
-                    .is_none_or(|covers| covers.len() < 3)
-                || host["unavailable"]
-                    .as_array()
-                    .is_some_and(|reasons| !reasons.is_empty())
-        })
+        .filter(|host| incomplete_decision_host(host))
         .filter_map(|host| str_of(host, "alias"))
         .collect();
-    json!({ "counts": board["counts"], "cards": cards, "partial_hosts": partial_hosts })
+    json!({
+        "counts": board["counts"], "cards": cards, "partial_hosts": partial_hosts,
+        "has_remote_hosts": has_remote_hosts, "local_partial": local_partial,
+    })
+}
+
+fn incomplete_decision_host(host: &Value) -> bool {
+    host["truncated"] == true
+        || host["covers"]
+            .as_array()
+            .is_none_or(|covers| covers.len() < 3)
+        || host["unavailable"]
+            .as_array()
+            .is_some_and(|reasons| !reasons.is_empty())
 }
 
 #[cfg(test)]

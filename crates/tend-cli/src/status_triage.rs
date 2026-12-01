@@ -92,6 +92,7 @@ pub(crate) struct Decisions {
     pub(crate) fyi: usize,
     pub(crate) unavailable: Vec<String>,
     pub(crate) board: Option<serde_json::Value>,
+    pub(crate) unobserved: usize,
 }
 
 impl From<crate::attend::PendingDecisions> for Decisions {
@@ -108,7 +109,7 @@ impl From<crate::attend::PendingDecisions> for Decisions {
             reviews: pending.reviews,
             fyi: pending.fyi,
             unavailable: pending.unavailable,
-            board: None,
+            ..Self::default()
         }
     }
 }
@@ -238,15 +239,19 @@ pub(crate) fn render_triage(
                 .count()
         },
     );
-    let your_turn = counts
-        .and_then(|counts| counts["your_turn"].as_u64())
-        .and_then(|count| usize::try_from(count).ok())
-        .unwrap_or(triage.your_turn.len() + decisions.asks.len() + reviews);
-    // Something could not be read, so the count is a floor, not a total.
-    let partial = counts.map_or_else(
-        || decisions.more || !decisions.unavailable.is_empty(),
-        |counts| counts["coverage"] == "partial",
-    );
+    let fallback_turn = triage.your_turn.len() + decisions.asks.len() + reviews;
+    let local_turn = cards.map_or(fallback_turn, |cards| {
+        cards
+            .values()
+            .filter(|card| card["local"] == true && card["counted"] == true)
+            .count()
+    });
+    let local_partial = decisions
+        .board
+        .as_ref()
+        .and_then(|board| board["local_partial"].as_bool())
+        .unwrap_or_else(|| decisions.more || !decisions.unavailable.is_empty());
+    let suffix = if local_partial { "+" } else { "" };
     let asks: Vec<_> = decisions
         .asks
         .iter()
@@ -258,12 +263,8 @@ pub(crate) fn render_triage(
         .filter(|agent| active("session_id", &agent.session_id))
         .collect();
     let here = asks.len() + waiting.len() + reviews;
-    let suffix = if partial { "+" } else { "" };
     let mut rows = 0;
     if here > 0 {
-        if counts.is_none() {
-            table.add_row(header(format!("Your turn ({your_turn}{suffix})")));
-        }
         for entry in asks {
             table.add_row(vec![
                 Cell::new(truncate_cell(
@@ -308,24 +309,11 @@ pub(crate) fn render_triage(
         rows += 1;
     }
 
-    let mut out = String::new();
-    if counts.is_some() {
-        let _ = writeln!(
-            out,
-            "Your turn ({your_turn}{suffix} across fleet · {here} here)"
-        );
-    }
+    let mut out = format!("Your turn ({local_turn}{suffix})\n");
     if rows > 0 {
         let _ = writeln!(out, "{table}");
-    } else if counts.is_some() {
-        // The fleet heading already conveys whether more may be waiting.
-    } else if partial {
-        out.push_str(
-            "Nothing listed needs you, but not every source could be read (below), so this may \
-             not be everything.\n",
-        );
-    } else {
-        out.push_str("Nothing needs you and nothing is working.\n");
+    } else if local_partial {
+        out.push_str("Some local decisions could not be read.\n");
     }
     if let Some(counts) = counts {
         for (key, label) in [
@@ -339,7 +327,29 @@ pub(crate) fn render_triage(
             }
         }
     }
-    push_footer(&mut out, &triage, decisions, your_turn > 0);
+    push_footer(&mut out, &triage, decisions, local_turn > 0);
+    if decisions.unobserved > 0 {
+        let n = decisions.unobserved;
+        let _ = writeln!(
+            out,
+            "{n} pane{} unobserved — tend doctor --observe",
+            plural(n)
+        );
+    }
+    if let Some(board) = decisions
+        .board
+        .as_ref()
+        .filter(|board| board["has_remote_hosts"] == true)
+    {
+        if let Some(total) = board["counts"]["your_turn"].as_u64() {
+            let suffix = if board["counts"]["coverage"] == "partial" {
+                "+"
+            } else {
+                ""
+            };
+            let _ = writeln!(out, "Fleet Your turn ({total}{suffix})");
+        }
+    }
     out.trim_end().to_string()
 }
 
@@ -499,7 +509,7 @@ mod tests {
             out.contains("Idle (2): 1 today · Earlier (1)"),
             "one fold line: {out}"
         );
-        assert!(!out.contains("Your turn"), "{out}");
+        assert_eq!(out.lines().next(), Some("Your turn (0)"));
 
         let raw = render_triage(
             &agents,
@@ -572,6 +582,42 @@ mod tests {
     }
 
     #[test]
+    fn local_turn_leads_and_only_a_configured_fleet_gets_a_total() {
+        let board = serde_json::json!({
+            "counts": {"your_turn": 3, "coverage": "partial"},
+            "cards": {
+                "local": {"local": true, "counted": true},
+                "deferred": {"local": true, "counted": false},
+                "remote": {"local": false, "counted": true}
+            },
+            "has_remote_hosts": true,
+            "local_partial": false
+        });
+        let mut decisions = Decisions {
+            board: Some(board),
+            unobserved: 2,
+            ..Decisions::default()
+        };
+        let render = |decisions: &Decisions| {
+            render_triage(
+                &[],
+                &[],
+                decisions,
+                OffsetDateTime::now_utc(),
+                CliTheme::plain(),
+                120,
+                false,
+            )
+        };
+        let out = render(&decisions);
+        assert_eq!(out.lines().next(), Some("Your turn (1)"));
+        assert_eq!(out.lines().last(), Some("Fleet Your turn (3+)"));
+        assert!(out.contains("2 panes unobserved — tend doctor --observe"));
+        decisions.board.as_mut().unwrap()["has_remote_hosts"] = serde_json::json!(false);
+        assert!(!render(&decisions).contains("Fleet Your turn"));
+    }
+
+    #[test]
     fn reviews_alone_are_your_turn_and_an_unread_source_is_no_all_clear() {
         let now = OffsetDateTime::now_utc();
         let render = |decisions: &Decisions| {
@@ -591,7 +637,10 @@ mod tests {
         };
         let out = render(&unread);
         assert!(!out.contains("Nothing needs you and"), "{out}");
-        assert!(out.contains("may not be everything"), "{out}");
+        assert!(
+            out.contains("Some local decisions could not be read."),
+            "{out}"
+        );
         assert!(out.contains("unavailable: decision queue"), "{out}");
     }
 }

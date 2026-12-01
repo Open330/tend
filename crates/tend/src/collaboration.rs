@@ -927,6 +927,9 @@ pub struct CollaborationRequest {
         with = "time::serde::rfc3339::option"
     )]
     pub wake_prompt_observed_at: Option<OffsetDateTime>,
+    /// Set by tendd for a review addressed to a protected recipient.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected_review: Option<protected_review::Route>,
     /// Set when tendd successfully injects a short reply notification. A
     /// sender that reads the result first also sets this to suppress a later
     /// redundant wake. The reply body itself remains in the mailbox.
@@ -3351,6 +3354,7 @@ impl CollaborationStore {
             ));
         }
         reject_blank_withdrawals(&input.withdraw_reply_wakes)?;
+        let review_route = self.protected_review_route(&from, &to, &input).await;
         let _transaction = self.transaction_lock.lock().await;
         let now = OffsetDateTime::now_utc();
         let id = dispatch_request_id(&input, now)?;
@@ -3436,7 +3440,7 @@ impl CollaborationStore {
                 ..Default::default()
             }
         });
-        let request = CollaborationRequest {
+        let mut request = CollaborationRequest {
             sender_follow,
             attempt: input.task_contract.as_ref().map(TaskContract::attempt),
             task_contract: input.task_contract,
@@ -3489,6 +3493,7 @@ impl CollaborationStore {
             wake_delivery: None,
             notified_at: None,
             wake_prompt_observed_at: None,
+            protected_review: None,
             reply_notified_at: None,
             reply_read_at: None,
             // An FYI owes its sender nothing: Seen closes it without a wake.
@@ -3498,6 +3503,7 @@ impl CollaborationStore {
             }),
             reply: None,
         };
+        request.protected_review = review_route;
         let mut stage_ids = request
             .withdrew_reply_wakes
             .iter()
@@ -3551,6 +3557,9 @@ impl CollaborationStore {
                 requests.insert(record.id.clone(), record.clone());
             }
             requests.insert(request.id.clone(), request.clone());
+            if request.review_held() {
+                changed.push(protected_review::handoff(&request, now));
+            }
             changed.push(request.clone());
             changed
         };
@@ -4652,6 +4661,7 @@ impl CollaborationStore {
             .values()
             .filter(|request| {
                 !request.to.console
+                    && !request.review_held()
                     && ((request.notified_at.is_none()
                     // Finish an already reserved delivery even after an upgrade.
                     && (request.should_notify() || request.wake_delivery.is_some())
@@ -4683,11 +4693,14 @@ impl CollaborationStore {
     /// Human attention has its own delivery queue; never wake a pane for it.
     pub async fn pending_human_notifications(&self) -> Vec<CollaborationRequest> {
         let _transaction = self.transaction_lock.lock().await;
-        self.requests
-            .read()
-            .await
+        let requests = self.requests.read().await;
+        requests
             .values()
-            .filter(|request| request.needs_human_response() && request.notified_at.is_none())
+            .filter(|request| {
+                request.needs_human_response()
+                    && request.notified_at.is_none()
+                    && protected_review::handoff_pending(&requests, request)
+            })
             .cloned()
             .collect()
     }
@@ -4707,6 +4720,7 @@ impl CollaborationStore {
                     && request.claimed_at.is_none()
                     && request.notified_at.is_none()
                     && request.wake_delivery.is_none()
+                    && request.protected_review.is_none()
                     && !request.to.console
             })
             .cloned()
@@ -4739,6 +4753,7 @@ impl CollaborationStore {
                 || request.claimed_at.is_some()
                 || request.notified_at.is_some()
                 || request.wake_delivery.is_some()
+                || request.protected_review.is_some()
                 || !request.to.same_endpoint(from)
                 || to.console
             {
@@ -7882,6 +7897,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_held_review_has_one_card_until_explicit_acceptance() {
+        let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+        let sender = participant("%1", "sender");
+        let mut recipient = participant("%2", "detached-primary");
+        recipient.launch_purpose = LaunchPurpose::Primary;
+        let request = mailbox
+            .create(
+                sender,
+                recipient.clone(),
+                NewRequest {
+                    kind: RequestKind::Review,
+                    body: "Please review the draft.".into(),
+                    ..NewRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(request.review_held());
+        assert!(mailbox.pending_unnotified().await.is_empty());
+        let cards = mailbox
+            .open_human_requests_folded(10)
+            .await
+            .unwrap()
+            .requests;
+        assert_eq!(cards.len(), 1);
+        assert_eq!(
+            cards[0].parent_request_id.as_deref(),
+            Some(request.id.as_str())
+        );
+        assert!(cards[0]
+            .body
+            .contains(&format!("tend msg accept {}", request.id)));
+        assert!(mailbox.claim_for(&recipient).await.unwrap().is_empty());
+        assert_eq!(
+            mailbox
+                .claim_by_id(&recipient, &request.id)
+                .await
+                .unwrap()
+                .body,
+            request.body
+        );
+        assert!(mailbox
+            .open_human_requests_folded(10)
+            .await
+            .unwrap()
+            .requests
+            .is_empty());
+    }
+
+    #[tokio::test]
     async fn limited_inbox_batches_preserve_primary_protection_and_progress() {
         let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
         let mut recipient = participant("%2", "primary");
@@ -10720,6 +10786,7 @@ mod tests {
 
 #[cfg(test)]
 mod database_tests;
+pub mod protected_review;
 #[cfg(test)]
 mod purpose_promote_tests;
 #[cfg(test)]

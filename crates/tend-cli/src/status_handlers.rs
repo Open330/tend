@@ -50,15 +50,20 @@ pub(super) async fn cmd_status(
     let sources =
         verbose.then(|| render_state_sources(&agents, &tend::tmux::canonical_panes(&panes), now));
     if !all && !flat {
-        let (pending, turn) =
-            tokio::join!(crate::attend::pending_decisions(client), client.home_turn());
+        let panes = tend::tmux::canonical_panes(&panes);
+        let (pending, turn, unobserved) = tokio::join!(
+            crate::attend::pending_decisions(client),
+            client.home_turn(),
+            crate::doctor::observe::unobserved_panes(&panes, &agents, now),
+        );
         let mut decisions: crate::status_triage::Decisions = pending.into();
         decisions.board = turn.ok();
+        decisions.unobserved = unobserved;
         println!(
             "{}",
             crate::status_triage::render_triage(
                 &agents,
-                &tend::tmux::canonical_panes(&panes),
+                &panes,
                 &decisions,
                 now,
                 theme,

@@ -969,7 +969,7 @@ fn tool_definitions(config: &tend::config::Config) -> Vec<Value> {
         }),
         json!({
             "name": "tend_call_peer",
-            "description": "Send one durable request to another agent; the reply returns to you. Default: Tend selects a healthy same-window worker for target (or creates one with configured permissions), expands an optional /skill, and returns at once. Defaults to review + read_only; execute=true only on the user's explicit authorization. context_bound=true when that exact conversation is required. For an existing reply use tend_inbox(view=report).",
+            "description": "Send one durable request to another agent; the reply returns to you. Default: Tend selects a healthy same-window worker for target (or creates one with configured permissions), expands an optional /skill, and returns at once. Defaults to review + read_only; execute=true only on the user's explicit authorization. An explicit intent=review to a pane keeps that exact reviewer. context_bound=true when another request needs that exact conversation. For an existing reply use tend_inbox(view=report).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2780,13 +2780,15 @@ fn peer_worker_route(
         .get("context_bound")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let exact_review = args["intent"] == "review"
+        && is_pane_selector(target.trim().strip_prefix("pane:").unwrap_or(target.trim()));
     // The user asked for this exact session: deliver there, not to a worker.
     let user_authorized = args
         .get("user_authorized")
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let mut worker_program = None;
-    if !context_bound && !user_authorized {
+    if !context_bound && !user_authorized && !exact_review {
         if let Some(primary) = selection
             .as_ref()
             .and_then(|selected| selected.peer.as_ref())
@@ -3059,7 +3061,15 @@ pub(crate) async fn call_peer(
         }
     }
 
-    if let Some(selected) = &selection {
+    if let Some(selected) = selection.as_ref().filter(|selected| {
+        // An exact protected review uses a mailbox-only handoff. Do not
+        // probe its composer with the worker launch readiness flow.
+        kind != RequestKind::Review
+            || selected
+                .peer
+                .as_ref()
+                .is_none_or(Participant::accepts_peer_work)
+    }) {
         let host = tend::backend::pane_id_host_kind(&selected.pane);
         if let Some(host) = host.filter(|host| crate::mux_control::supported(*host)) {
             let socket = selected
@@ -3184,7 +3194,18 @@ pub(crate) async fn call_peer(
         "kind": kind,
         "work_mode": work_mode,
     });
-    if !sent.bypasses_primary_protection() && !sent.to.accepts_peer_work() {
+    if sent.review_held() {
+        common["final_reply_received"] = json!(false);
+        common["reason"] = json!("held");
+        common["delivery_state"] = json!("held");
+        common["route"] = json!("your_turn");
+        common["next_step"] = json!(sent.review_handoff_instruction());
+        return json_result(&common);
+    }
+    if sent.protected_review.is_some() {
+        common["route"] = json!("review_notice");
+        common["delivery_state"] = json!("queued");
+    } else if !sent.bypasses_primary_protection() && !sent.to.accepts_peer_work() {
         common["final_reply_received"] = json!(false);
         common["reason"] = json!("deferred_primary");
         common["next_step"] = json!("Target is a protected human session. Use a worker; explicit by-id acceptance remains available on the target.");
@@ -7315,6 +7336,18 @@ mod tests {
         assert_eq!(cli[0].to.pane, "%2");
         assert!(cli[0].to.accepts_peer_work());
         assert_eq!(cli[0].work_mode, tend::collaboration::WorkMode::ReadOnly);
+        let exact_review = json!({"jsonrpc":"2.0", "id":1,"method":"tools/call",
+            "params":{"name":"tend_call_peer","arguments":{
+                "target":"%3", "intent":"review", "body":"Exact protected review", "wait":false
+            },"_meta":{"threadId":"slot-sender"}}});
+        let response = dispatch(&client, &exact_review).await.unwrap();
+        assert!(response["result"].get("isError").is_none(), "{response}");
+        let receipt: Value =
+            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(receipt["delivery_state"], "held");
+        assert_eq!(receipt["route"], "your_turn");
+        assert_eq!(receipt["selected_peer"]["pane"], "%3");
         // A context-bound call stays with the exact session it selected,
         // and a path cannot name one.
         let bound = |target: &str| {
@@ -8528,6 +8561,23 @@ mod tests {
                 assert_eq!(selection.unwrap().pane, "%2");
                 assert!(program.is_none());
             }
+        }
+    }
+
+    #[test]
+    fn an_explicit_pane_review_keeps_the_protected_recipient() {
+        let caller = peer_participant(AgentKind::ClaudeCode, "%1", AgentState::Idle);
+        let mut primary = peer_participant(AgentKind::Codex, "%2", AgentState::Idle);
+        primary.launch_purpose = tend::collaboration::LaunchPurpose::Primary;
+        let worker = peer_participant(AgentKind::Codex, "%3", AgentState::Idle);
+        let room = peer_room(caller, vec![primary, worker]);
+        for target in ["%2", "pane:%2"] {
+            let (selection, program) =
+                peer_worker_route(&room, target, &json!({"intent": "review"})).unwrap();
+            let selected = selection.unwrap();
+            assert_eq!(selected.pane, "%2");
+            assert!(!selected.peer.unwrap().accepts_peer_work());
+            assert!(program.is_none());
         }
     }
 
