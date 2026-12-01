@@ -69,7 +69,7 @@ final class FYITests: XCTestCase {
         XCTAssertEqual(model.fyi.compactMap(\.requestID), ["told", "far_told"])
         XCTAssertEqual(model.fyiCount, 2)
 
-        let told = model.fyi[0]
+        let told = try XCTUnwrap(model.fyi.element(at: 0), "model.fyi has no item 0")
         let done = await model.seen(told)
         XCTAssertTrue(done)
         // This host's own: no host field.
@@ -81,7 +81,7 @@ final class FYITests: XCTestCase {
         XCTAssertTrue(model.seenHeld.isEmpty, "the read no longer lists it: nothing is held")
 
         // Another Fleet host's FYI names that host.
-        _ = await model.seen(model.fyi[0])
+        _ = try await model.seen(XCTUnwrap(model.fyi.element(at: 0), "model.fyi has no item 0"))
         XCTAssertEqual(try sent("/api/decisions/seen"), ["request_id": "far_told", "host": "far"])
     }
 
@@ -93,7 +93,7 @@ final class FYITests: XCTestCase {
         StubProtocol.on("/api/decisions/seen", .init(status: 200, body: Self.seenOutcome))
         let model = await operateModel()
         await model.refresh()
-        let done = await model.seen(model.fyi[0])
+        let done = try await model.seen(XCTUnwrap(model.fyi.element(at: 0), "model.fyi has no item 0"))
         XCTAssertTrue(done)
         XCTAssertTrue(model.fyi.isEmpty)
         XCTAssertEqual(model.fyiCount, 0)
@@ -143,7 +143,7 @@ final class FYITests: XCTestCase {
         XCTAssertEqual(model.badgeCount, 2)
         XCTAssertEqual(model.fyi.compactMap(\.requestID), ["told"])
         XCTAssertEqual(model.fyiCount, 1)
-        let done = await model.seen(model.fyi[0])
+        let done = try await model.seen(XCTUnwrap(model.fyi.element(at: 0), "model.fyi has no item 0"))
         XCTAssertTrue(done)
         XCTAssertEqual(try sent("/api/decisions/seen"), ["request_id": "told"])
 
