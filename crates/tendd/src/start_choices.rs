@@ -195,7 +195,7 @@ mod tests {
             .unwrap()
             .requests
             .into_iter()
-            .filter(|request| request.needs_human_response())
+            .filter(tend::collaboration::CollaborationRequest::needs_human_response)
             .collect::<Vec<_>>();
         assert_eq!(open.len(), 1, "the card stays: {open:?}");
         assert_ne!(open[0].id, item.id);
