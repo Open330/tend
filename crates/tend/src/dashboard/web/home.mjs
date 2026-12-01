@@ -547,11 +547,16 @@ function taskPath(task, what) {
 /// ("pr") or Clean up ("cleanup") on an accepted task.
 async function finishStep(unit, kind, token = null) {
   const entry = { ...(state.finish.get(unit.id) || {}), kind, busy: true, error: null };
-  if (!token) entry.result = null;
+  if (!token) {
+    entry.preview = null;
+    entry.result = null;
+  }
   state.finish.set(unit.id, entry);
   render();
   try {
-    const answer = await write(taskPath(unit.task, kind), token ? { token } : { dry_run: true });
+    const body = token ? { token } : { dry_run: true };
+    if (unit.remote) body.host = unit.host;
+    const answer = await write(taskPath(unit.task, kind), body);
     if (token) {
       entry.preview = null;
       entry.result = answer;
@@ -560,7 +565,9 @@ async function finishStep(unit, kind, token = null) {
     }
   } catch (error) {
     if (error.auth) return lostAccess(error);
-    entry.error = error.message;
+    const receipt = error.payload?.receipt;
+    if (token && receipt?.state !== "pending") entry.preview = null;
+    entry.error = token && error.status === 0 ? S.finishUnconfirmed(unit.host) : error.message;
   } finally {
     entry.busy = false;
     render();
@@ -621,6 +628,7 @@ function finishActions(unit) {
   box.append(row);
   if (entry.preview) {
     const panel = el("div", "finish-preview");
+    panel.append(el("div", null, S.finishOn(unit.host)));
     for (const line of finishLines(entry.kind, entry.preview)) panel.append(el("div", null, line));
     const actions = el("div", "row end");
     actions.append(button(S.cancel, () => {
@@ -1065,8 +1073,11 @@ function decidedCard(unit) {
   inset.append(outcome);
   if (unit.taskLeftOpen) inset.append(el("div", "task-note", S.taskLeftOpen(unit.taskLeftOpen)));
   card.append(inset);
-  // Create PR and Clean up, on this host's task only, for an operator.
-  if (unit.task && !unit.remote && !state.readOnly) card.append(finishActions(unit));
+  if (unit.task) {
+    card.append(unit.canFinishTask && !state.readOnly
+      ? finishActions(unit)
+      : el("p", "task-note", S.askFinishOperator(unit.host)));
+  }
   card.append(metaLine("finished", [
     icon(unit.decision === "question" ? "question" : "checklist"),
     unit.by ? el("span", "who", S.by(unit.by)) : null,

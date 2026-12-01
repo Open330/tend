@@ -2,8 +2,7 @@
 //! same under `/api/device/` (a phone paired with `operate`): Create PR and
 //! Clean up on an accepted task (C2-C). `{"dry_run": true}` answers the
 //! preview with its `token`; `{"token": "…"}` does what that preview said,
-//! re-checked when it runs (`tend_work::task_finish`). This host's tasks
-//! only.
+//! re-checked when it runs (`tend_work::task_finish`). Fleet tasks are relayed to the owning daemon.
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -13,7 +12,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::server::AppState;
-use crate::task_control::FinishAction;
+use crate::task_control::{self, FinishAction, FinishRequest};
 use crate::work::WorkIdentity;
 
 /// Runs one finish action; tests replace the real one.
@@ -35,6 +34,8 @@ pub(in crate::dashboard) struct FinishBody {
     dry_run: bool,
     #[serde(default)]
     token: Option<String>,
+    #[serde(default)]
+    host: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -78,43 +79,64 @@ async fn handle(
         (Kind::Cleanup, true) => FinishAction::CleanupPreview,
         (Kind::Cleanup, false) => FinishAction::Cleanup,
     };
-    let identity = WorkIdentity::new(workspace, work);
-    let token = if body.dry_run { None } else { body.token };
-    let result = match &state.task_finish {
-        Some(run) => run(action, identity.clone(), token).await,
-        None => {
-            crate::task_control::finish(
-                action,
-                &identity,
-                token.as_deref(),
-                state.tend_socket.as_deref(),
-            )
-            .await
+    let request = FinishRequest {
+        action,
+        identity: WorkIdentity::new(workspace, work),
+        token: body.token.filter(|_| !body.dry_run),
+    };
+    let host = body.host.as_deref();
+    let result = match (host, &state.task_finish) {
+        (Some(host), _) => {
+            task_control::finish_remote(state.fleet.as_ref(), host, request.clone()).await
+        }
+        (None, Some(run)) => {
+            match run(action, request.identity.clone(), request.token.clone()).await {
+                Ok(value) => value,
+                Err(error) => task_control::finish_failure(&request, "local", "refused", error),
+            }
+        }
+        (None, None) => {
+            let socket = state
+                .tend_socket
+                .clone()
+                .unwrap_or_else(crate::paths::default_socket);
+            match crate::ipc::Client::new(socket)
+                .task_finish(&request, None)
+                .await
+            {
+                Ok(answer) => answer,
+                Err(error) => task_control::finish_failure(
+                    &request,
+                    "local",
+                    "unknown",
+                    format!("{error}. Check the task before trying again."),
+                ),
+            }
         }
     };
-    // A preview changes nothing and is not worth a ledger line; a push, a
-    // PR and closed panes are.
     if !body.dry_run {
         super::decisions::audit(
             state.decision_audit.as_ref(),
             json!({
                 "at": time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).ok(),
                 "by": by, "account": account, "action": match kind { Kind::Pr => "task_pr", Kind::Cleanup => "task_cleanup" },
-                "workspace": identity.workspace_id, "work": identity.work_id,
-                "outcome": result.as_ref().map_or_else(Clone::clone, |_| "done".to_owned()),
+                "workspace": request.identity.workspace_id, "work": request.identity.work_id, "host": host,
+                "outcome": result["receipt"]["state"].as_str().unwrap_or("done"),
+                "error": result.get("error"),
             }),
         )
         .await;
     }
-    match result {
-        Ok(value) => Json(value).into_response(),
-        Err(message) => {
-            let status = if message.contains("changed since you looked") {
-                StatusCode::CONFLICT
-            } else {
-                StatusCode::UNPROCESSABLE_ENTITY
-            };
-            (status, Json(json!({ "error": message }))).into_response()
+    let status = match result["receipt"]["state"].as_str() {
+        Some("pending" | "unknown") => StatusCode::SERVICE_UNAVAILABLE,
+        _ if result["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("changed since you looked")) =>
+        {
+            StatusCode::CONFLICT
         }
-    }
+        _ if result.get("error").is_some() => StatusCode::UNPROCESSABLE_ENTITY,
+        _ => StatusCode::OK,
+    };
+    (status, Json(result)).into_response()
 }

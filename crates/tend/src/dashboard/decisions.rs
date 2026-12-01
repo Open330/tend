@@ -378,7 +378,12 @@ async fn remote_history(
 ) -> serde_json::Value {
     use crate::fleet::{FleetHostState, FleetOperation};
     let empty = || crate::decision_queue::assemble_history(Vec::new(), &[], limit);
-    let section = |history: crate::decision_queue::DecisionHistory, unavailable: Vec<String>| json!({ "alias": host.alias, "local": false, "unavailable": unavailable, "history": history });
+    let can_finish_tasks = host.mode == crate::fleet::HostAccessMode::Control
+        && host
+            .capabilities
+            .iter()
+            .any(|capability| capability == crate::task_control::FINISH_CAPABILITY);
+    let section = |history: crate::decision_queue::DecisionHistory, unavailable: Vec<String>| json!({ "alias": host.alias, "local": false, "can_finish_tasks": can_finish_tasks, "unavailable": unavailable, "history": history });
     if !matches!(
         host.state,
         FleetHostState::Online | FleetHostState::Degraded

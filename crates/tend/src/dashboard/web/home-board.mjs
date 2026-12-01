@@ -367,6 +367,7 @@ function decidedUnit(item, host, now) {
     // An accepted result that closed its task (`work_accept_done_v1`):
     // the task, for Create PR and Clean up; or why the task stayed open.
     task: taskOf(item),
+    canFinishTask: host.local === true || host.can_finish_tasks === true,
     taskLeftOpen: item.kind === "review" && item.work_close?.state === "left_open" ? String(item.work_close.reason || "") : null,
     // A person closed it from Can't be answered: why (the asker's cause).
     closure: item.kind === "human_answer" && item.closure ? { cause: String(item.closure.cause || ""), surface: item.closure.surface || null, by: item.closure.by || "person" } : null,

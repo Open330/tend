@@ -475,10 +475,14 @@ struct HostHistory: Decodable, Hashable, Sendable, Identifiable {
     let local: Bool
     let unavailable: [String]
     let history: TendDecisionHistory
+    let canFinishTasks: Bool
 
     var id: String { alias }
 
-    enum CodingKeys: String, CodingKey { case alias, local, unavailable, history }
+    enum CodingKeys: String, CodingKey {
+        case alias, local, unavailable, history
+        case canFinishTasks = "can_finish_tasks"
+    }
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -486,6 +490,7 @@ struct HostHistory: Decodable, Hashable, Sendable, Identifiable {
         local = (try? values.decodeIfPresent(Bool.self, forKey: .local)) ?? false
         unavailable = (try? values.decodeIfPresent([String].self, forKey: .unavailable)) ?? []
         history = try values.decode(TendDecisionHistory.self, forKey: .history)
+        canFinishTasks = try values.decodeIfPresent(Bool.self, forKey: .canFinishTasks) ?? local
     }
 }
 
@@ -526,8 +531,8 @@ struct DashboardClient: Sendable {
         return URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
     }()
 
-    private func send(_ method: String, _ path: String, body: [String: Any]? = nil, authorized: Bool, via: String? = nil) async throws -> (Int, Data) {
-        var request = URLRequest(url: origin.endpoint(path))
+    private func send(_ method: String, _ path: String, body: [String: Any]? = nil, authorized: Bool, via: String? = nil, timeout: TimeInterval = 30) async throws -> (Int, Data) {
+        var request = URLRequest(url: origin.endpoint(path), timeoutInterval: timeout)
         request.httpMethod = method
         // Recorded in the decision's audit line on the host.
         if let via { request.setValue(via, forHTTPHeaderField: "X-Tend-Via") }
@@ -736,11 +741,15 @@ struct DashboardClient: Sendable {
     /// Clean up on an accepted task, previewed without a token and done with
     /// the preview's. 409 means the task changed since the preview; 403 that
     /// this device only decides.
-    func taskFinish<Value: Decodable>(_ command: String, workspace: String, work: String, token: String?) async throws -> Value {
-        let body: [String: Any] = token.map { ["token": $0] } ?? ["dry_run": true]
+    func taskFinish<Value: Decodable>(_ command: String, workspace: String, work: String, host: String?, token: String?) async throws -> Value {
+        var body: [String: Any] = token.map { ["token": $0] } ?? ["dry_run": true]
+        if let host { body["host"] = host }
         let path = "/api/device/tasks/\(Self.segment(workspace))/\(Self.segment(work))/\(command)"
-        let (status, data) = try await send("POST", path, body: body, authorized: true)
+        let (status, data) = try await send("POST", path, body: body, authorized: true, timeout: 145)
         if status == 403 { throw DashboardError.notAllowed }
+        if (200..<300).contains(status) || [409, 422, 503].contains(status) {
+            if let failure = try? JSONDecoder().decode(TendTaskFinish.Failure.self, from: data) { throw failure }
+        }
         try check(status, data)
         return try decode(Value.self, data)
     }

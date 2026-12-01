@@ -72,6 +72,7 @@ jobs:
       # workspace packages and cargo test won't build them otherwise.
       - run: cargo build --workspace --bins --locked
       - run: cargo test --workspace --locked
+      - run: python3 scripts/task-finish-fleet-check.py target/debug/tend target/debug/tendd
 
   js-test:
     name: dashboard JS tests

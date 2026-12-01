@@ -330,8 +330,7 @@ struct TaskResultSection: View {
     /// Reads each reported result's changes on its host; nil shows none.
     var model: AppModel? = nil
     /// Create PR and Clean up once the task's result is accepted (C2-C),
-    /// given the task's open results as a refresh key; nil for a task not
-    /// on this Mac.
+    /// given the task's open results as a refresh key.
     var finish: ((String) -> TaskFinishRow)? = nil
     @StateObject private var summary = TaskChangesSummaryModel()
     @StateObject private var record = TaskRecordModel()

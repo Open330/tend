@@ -510,6 +510,14 @@ impl LocalTask {
                     .map(FleetCommandResult::review_evidence_diff)
                     .map_err(|error| error.to_string())
             }
+            FleetOperation::TaskFinish { request, target } => {
+                audit_operation(LOCAL_HOST_ALIAS, "task_finish", 0);
+                self.client
+                    .task_finish(&request, Some(&target))
+                    .await
+                    .map(FleetCommandResult::task_finish)
+                    .map_err(|error| error.to_string())
+            }
             FleetOperation::ReviewDispose { dispose } => {
                 audit_operation(LOCAL_HOST_ALIAS, "review_dispose", 0);
                 self.client
@@ -797,6 +805,7 @@ fn decision_queue_refusal(
     operation: &FleetOperation,
 ) -> Option<String> {
     let (capability, what) = match operation {
+        FleetOperation::TaskFinish { .. } => (tend::task_control::FINISH_CAPABILITY, "task finish"),
         FleetOperation::DecisionQueue { .. } => (FLEET_DECISION_QUEUE_CAPABILITY, "queue"),
         FleetOperation::ReviewEvidenceDiff { .. } => {
             (tend::review_evidence::CAPABILITY, "review evidence diff")
@@ -938,6 +947,9 @@ fn relay_timeout(configured: Duration, operation: &FleetOperation) -> Duration {
     match operation {
         FleetOperation::WorktreeInventory | FleetOperation::ServerInventory => {
             configured.max(tend::worktree_inventory::SCAN_BUDGET + slack)
+        }
+        FleetOperation::TaskFinish { .. } => {
+            configured.max(tend::task_control::FINISH_LIMITS.timeout + slack)
         }
         FleetOperation::WorktreeChange { .. } => {
             configured.max(tend::worktree_change::CHANGE_BUDGET + slack)
@@ -1415,6 +1427,10 @@ impl HostTask {
                                 desired = true;
                                 let _ = command.reply.send(Ok(FleetCommandResult::accepted("connecting")));
                             }
+                            FleetOperation::TaskFinish { request, .. } => {
+                                let answer = tend::task_control::finish_offline(&request, &self.alias);
+                                let _ = command.reply.send(Ok(FleetCommandResult::task_finish(answer)));
+                            }
                             _ => {
                                 let _ = command.reply.send(Err(format!(
                                     "host '{}' is disconnected; run `tend fleet connect {}` first",
@@ -1472,6 +1488,10 @@ impl HostTask {
                         }
                         FleetOperation::Connect | FleetOperation::Refresh => {
                             let _ = command.reply.send(Ok(FleetCommandResult::accepted("reconnecting")));
+                        }
+                        FleetOperation::TaskFinish { request, .. } => {
+                            let answer = tend::task_control::finish_offline(&request, &self.alias);
+                            let _ = command.reply.send(Ok(FleetCommandResult::task_finish(answer)));
                         }
                         _ => {
                             let _ = command.reply.send(Err("host is offline; command was not sent".into()));
@@ -1971,6 +1991,21 @@ impl HostTask {
                                 PendingRequest::new(PendingReply::Command(command.reply), command_timeout),
                             );
                             RelayRequest::ReviewEvidenceDiff { request_id: id, review_id }
+                        }
+                        FleetOperation::TaskFinish { request, target } => {
+                            if target != connected.hello.node_id {
+                                let result = tend::task_control::finish_failure(
+                                    &request, &self.alias, "refused", "This is not the task's owning host.",
+                                );
+                                let _ = command.reply.send(Ok(FleetCommandResult::task_finish(result)));
+                                continue;
+                            }
+                            audit_operation(&self.alias, "task_finish", 0);
+                            pending.insert(
+                                id.clone(),
+                                PendingRequest::new(PendingReply::Command(command.reply), command_timeout),
+                            );
+                            RelayRequest::TaskFinish { request_id: id, request, target }
                         }
                         FleetOperation::ReviewDispose { dispose } => {
                             audit_operation(&self.alias, "review_dispose", 0);

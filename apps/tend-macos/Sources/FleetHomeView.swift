@@ -1142,11 +1142,14 @@ private struct FleetWorkInspector: View {
     let decisionCard: (FleetDecision) -> FleetDecisionCard
     let viewChanges: ((TaskStart?) -> Void)?
 
-    /// Create PR and Clean up, for a task on this Mac (C2-C).
+    /// Helpers can be on other hosts. The task's own agents identify where
+    /// to look for the accepted result.
     private var finishRow: ((String) -> TaskFinishRow)? {
-        guard case .work(let identity) = work.source,
-              work.hosts.isEmpty || work.hosts.contains(where: \.local) else { return nil }
-        return { [model] refresh in TaskFinishRow(identity: identity, model: model, refresh: refresh) }
+        guard case .work(let identity) = work.source else { return nil }
+        let hosts = work.agents.map(\.host)
+        guard Set(hosts.map(\.alias)).count <= 1 else { return nil }
+        let host = hosts.first
+        return { [model] refresh in TaskFinishRow(identity: identity, model: model, refresh: refresh, host: host) }
     }
 
     var body: some View {

@@ -1,4 +1,4 @@
-// After Accept closed a task on this host (C2-C): Create PR from the task's
+// After Accept closed a task: Create PR from the task's
 // own branch, and Clean up the agents and the worktree tend made for it.
 // Each shows what it will do first and does only that, re-checked on the
 // host when it runs (`POST /api/device/tasks/…/pr|cleanup`).
@@ -25,37 +25,15 @@ struct TaskFinishSheet: View {
                         .font(TendType.body)
                         .foregroundStyle(TendInk.secondary)
                         .lineLimit(3)
-                }
-                Section {
-                    Button(String(localized: "Create PR…")) { Task { await previewPR() } }
-                        .disabled(busy)
-                    if let pr {
-                        Text(TendTaskFinish.prLine(pr)).font(TendType.body)
-                        if pr.uncommitted, pr.enabled {
-                            Text("Uncommitted changes are not in the pull request.")
-                                .font(TendType.meta)
-                                .foregroundStyle(.orange)
-                        }
-                        if let existing = pr.existingURL.flatMap(URL.init(string:)) {
-                            Link(String(localized: "Open Pull Request"), destination: existing)
-                        } else if pr.enabled {
-                            Button(String(localized: "Create PR")) { Task { await createPR(pr) } }
-                                .disabled(busy)
-                        }
+                    if model.canFinishTasks && task.hostCanFinish {
+                        Text("Runs on \(task.host)").font(TendType.meta)
+                    } else {
+                        Text("Ask an operator on \(task.host) to finish this task.")
+                            .font(TendType.body)
                     }
                 }
-                Section {
-                    Button(String(localized: "Clean up…")) { Task { await previewCleanup() } }
-                        .disabled(busy)
-                    if let cleanup {
-                        ForEach(TendTaskFinish.cleanupLines(cleanup), id: \.self) { line in
-                            Text(line).font(TendType.body)
-                        }
-                        if !cleanup.nothing {
-                            Button(String(localized: "Clean up"), role: .destructive) { Task { await clean(cleanup) } }
-                                .disabled(busy)
-                        }
-                    }
+                if model.canFinishTasks && task.hostCanFinish {
+                    finishSections
                 }
                 if outcome != nil || problem != nil {
                     Section {
@@ -78,6 +56,41 @@ struct TaskFinishSheet: View {
         }
     }
 
+    @ViewBuilder
+    private var finishSections: some View {
+        Section {
+            Button(String(localized: "Create PR…")) { Task { await previewPR() } }
+                .disabled(busy)
+            if let pr {
+                Text(TendTaskFinish.prLine(pr)).font(TendType.body)
+                if pr.uncommitted, pr.enabled {
+                    Text("Uncommitted changes are not in the pull request.")
+                        .font(TendType.meta)
+                        .foregroundStyle(.orange)
+                }
+                if let existing = pr.existingURL.flatMap(URL.init(string:)) {
+                    Link(String(localized: "Open Pull Request"), destination: existing)
+                } else if pr.enabled {
+                    Button(String(localized: "Create PR")) { Task { await createPR(pr) } }
+                        .disabled(busy)
+                }
+            }
+        }
+        Section {
+            Button(String(localized: "Clean up…")) { Task { await previewCleanup() } }
+                .disabled(busy)
+            if let cleanup {
+                ForEach(TendTaskFinish.cleanupLines(cleanup), id: \.self) { line in
+                    Text(line).font(TendType.body)
+                }
+                if !cleanup.nothing {
+                    Button(String(localized: "Clean up"), role: .destructive) { Task { await clean(cleanup) } }
+                        .disabled(busy)
+                }
+            }
+        }
+    }
+
     private func run<Value: Decodable>(_ command: String, token: String?) async -> Value? {
         busy = true
         problem = nil
@@ -85,7 +98,16 @@ struct TaskFinishSheet: View {
         do {
             return try await model.taskFinish(command, task, token: token)
         } catch {
-            problem = error.localizedDescription
+            let failure = error as? TendTaskFinish.Failure
+            if let token, failure?.receipt?.state != "pending" {
+                if pr?.token == token { pr = nil }
+                if cleanup?.token == token { cleanup = nil }
+            }
+            if token != nil, case DashboardError.transport = error {
+                problem = String(localized: "Check the task on \(task.host) before trying again. Tend could not confirm the outcome.")
+            } else {
+                problem = error.localizedDescription
+            }
             return nil
         }
     }

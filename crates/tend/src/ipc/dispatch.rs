@@ -384,6 +384,7 @@ async fn route(
         | RequestBody::WorkUpStatus { .. }
         | RequestBody::WorkCommand { .. }
         | RequestBody::AgentStart { .. }
+        | RequestBody::TaskFinish { .. }
         | RequestBody::TaskPreview { .. }
         | RequestBody::TaskStartNeedsDaemon
         | RequestBody::TaskStart { .. }

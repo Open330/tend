@@ -467,6 +467,14 @@ pub(super) enum RequestBody {
     },
     /// Whether this caller must let the daemon mint the checkout before starting.
     TaskStartNeedsDaemon,
+    /// Preview or complete a finished task on its owning host.
+    TaskFinish {
+        request: crate::task_control::FinishRequest,
+        #[serde(default)]
+        host: Option<String>,
+        #[serde(default)]
+        target: Option<crate::NodeId>,
+    },
     /// Start a task with one agent through `tend new --json`
     /// (`task_start_v1`). This host only; bounded to 90 s.
     TaskStart {
@@ -1372,6 +1380,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     "agent_start_v1", // WS-B: new agent
     "agent_start_provider_permissions_v1",
     crate::task_control::CAPABILITY,
+    crate::task_control::FINISH_CAPABILITY,
     crate::task_control::CHECKOUT_DECLARER_CAPABILITY,
     "mux_snapshot_v1", // WS-F: snapshot
     "mux_snapshot_plan_v1",
@@ -1678,6 +1687,8 @@ pub struct Response {
     /// is one. Set together with `ok: false` and `error`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_start_error: Option<crate::task_control::TaskStartFailure>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_finish: Option<serde_json::Value>,
     /// `work_hold_v1`: the granted hold's id.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub work_hold: Option<String>,
@@ -1810,6 +1821,7 @@ impl Response {
             task_preview: None,
             task_start_needs_daemon: None,
             task_start: None,
+            task_finish: None,
             task_start_error: None,
             work_hold: None,
             mux_snapshot: None,

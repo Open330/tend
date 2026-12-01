@@ -5,6 +5,23 @@
 import Foundation
 
 enum TendTaskFinish {
+    struct Receipt: Decodable, Equatable, Sendable {
+        let state: String
+        let host: String
+    }
+
+    struct Failure: Decodable, LocalizedError, Sendable {
+        let error: String
+        let receipt: Receipt?
+        var errorDescription: String? { error }
+    }
+
+    static func decode<Value: Decodable>(_ type: Value.Type, from data: Data) throws -> Value {
+        let decoder = JSONDecoder()
+        if let failure = try? decoder.decode(Failure.self, from: data) { throw failure }
+        return try decoder.decode(Value.self, from: data)
+    }
+
     struct PRPreview: Decodable, Equatable, Sendable {
         let enabled: Bool
         let reason: String?
@@ -30,9 +47,10 @@ enum TendTaskFinish {
         let url: String
         let created: Bool
         let linkWarning: String?
+        var receipt: Receipt?
 
         enum CodingKeys: String, CodingKey {
-            case url, created
+            case url, created, receipt
             case linkWarning = "link_warning"
         }
     }
@@ -69,9 +87,10 @@ enum TendTaskFinish {
         let skipped: [[String]]
         let removedWorktree: String?
         let worktreeKept: String?
+        var receipt: Receipt?
 
         enum CodingKeys: String, CodingKey {
-            case closed, skipped
+            case closed, skipped, receipt
             case removedWorktree = "removed_worktree"
             case worktreeKept = "worktree_kept"
         }

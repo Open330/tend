@@ -40,6 +40,28 @@ impl Client {
         self.task_call("task_start", request).await
     }
 
+    /// Run a finish action through this daemon. The relay pins its node.
+    pub async fn task_finish(
+        &self,
+        request: &crate::task_control::FinishRequest,
+        target: Option<&crate::NodeId>,
+    ) -> Result<serde_json::Value, RuntimeError> {
+        let req = serde_json::json!({
+            "protocol": PROTOCOL_VERSION,
+            "kind": "task_finish",
+            "request": request,
+            "target": target,
+        });
+        let response = self
+            .call_with_timeout(&req, crate::task_control::FINISH_CLIENT_TIMEOUT)
+            .await?;
+        serde_json::from_value::<serde_json::Map<String, serde_json::Value>>(
+            response["task_finish"].clone(),
+        )
+        .map(serde_json::Value::Object)
+        .map_err(RuntimeError::Json)
+    }
+
     async fn task_call(
         &self,
         kind: &str,

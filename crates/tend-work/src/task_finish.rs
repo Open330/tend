@@ -65,6 +65,8 @@ pub struct PrPreview {
     pub title: String,
     /// Pass back with the action; a different plan is refused.
     pub token: String,
+    #[serde(skip)]
+    fence: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -126,15 +128,12 @@ pub struct CleanupPreview {
     /// Nothing to close or remove.
     pub nothing: bool,
     pub token: String,
-    /// What the token is fenced on ([`cleanup_fence`]).
+    /// What the token is fenced on ([`finish_fence`]).
     #[serde(skip)]
     fence: String,
     /// The id of the receipt that marks the worktree ("" without one).
     #[serde(skip)]
     receipt: String,
-    /// The accepted result the fence is on.
-    #[serde(skip)]
-    accepted: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -171,7 +170,7 @@ async fn pr_preview_with(
     identity: &WorkIdentity,
     tools: &Tools,
 ) -> Result<PrPreview> {
-    let record = record(client, identity).await?;
+    let (fence, blocked, record) = finish_fence(client, identity).await?;
     let checkout = record.plan.as_ref().and_then(|plan| plan.checkout.clone());
     let title = pr_title(&record);
     let mut preview = PrPreview {
@@ -192,16 +191,19 @@ async fn pr_preview_with(
         existing_url: None,
         title,
         token: String::new(),
+        fence,
     };
     let checkout = checkout.as_ref();
-    let result = checkout
+    let result = blocked.map_or(Ok(()), |reason| Err(reason.to_owned()))
+        .and_then(|()| checkout
         .ok_or_else(|| "This task has no checkout record; Create PR works on tasks started with Start a task or `tend new`.".to_owned())
-        .and_then(|checkout| inspect_pr(checkout, tools, &mut preview));
+        .and_then(|checkout| inspect_pr(checkout, tools, &mut preview)));
     match result {
         Ok(()) => preview.enabled = true,
         Err(reason) => preview.reason = Some(reason),
     }
     preview.token = token(&[
+        &preview.fence,
         &preview.enabled.to_string(),
         &opt_path(preview.path.as_deref()),
         preview.branch.as_deref().unwrap_or(""),
@@ -352,6 +354,9 @@ async fn pr_create_with(
     tools: &Tools,
 ) -> Result<PrCreated> {
     let preview = pr_preview_with(client, identity, tools).await?;
+    if preview.token != token {
+        bail!("The task changed since you looked; check again.");
+    }
     if !preview.enabled {
         bail!(
             "{}",
@@ -360,12 +365,22 @@ async fn pr_create_with(
                 .unwrap_or_else(|| "Create PR is not available".into())
         );
     }
-    if preview.token != token {
-        bail!("The task changed since you looked; check again.");
-    }
-    if let Some(url) = preview.existing_url {
+    let hold = take_finish_hold(client, identity, &preview.fence).await?;
+    let result = pr_create_held(client, identity, tools, &preview, &hold).await;
+    let _ = client.work_release(identity, &hold).await;
+    result
+}
+
+async fn pr_create_held(
+    client: &Client,
+    identity: &WorkIdentity,
+    tools: &Tools,
+    preview: &PrPreview,
+    hold: &str,
+) -> Result<PrCreated> {
+    if let Some(url) = &preview.existing_url {
         return Ok(PrCreated {
-            url,
+            url: url.clone(),
             created: false,
             link_warning: None,
         });
@@ -384,7 +399,17 @@ async fn pr_create_with(
     // name: an edit of the remote after the preview cannot move the push.
     // The URL resolves to itself (checked again here, just before), so no
     // `insteadOf` rewrites it either. Never forced.
-    if !resolves_to_itself(path, push_url) {
+    let record = record(client, identity).await?;
+    let body = pr_body(&record, identity);
+    fence_holds(client, identity, &preview.fence)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    renew(client, identity, hold)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    if git_line(path, &["rev-parse", "HEAD"]).as_deref() != Some(head)
+        || !resolves_to_itself(path, push_url)
+    {
         bail!("The task changed since you looked; check again.");
     }
     let refspec = format!("{head}:refs/heads/{branch}");
@@ -400,8 +425,6 @@ async fn pr_create_with(
             scrub(&format!("{error:#}"), push_url)
         );
     }
-    let record = record(client, identity).await?;
-    let body = pr_body(&record, identity);
     let output = run(
         &tools.gh,
         &[
@@ -420,7 +443,9 @@ async fn pr_create_with(
         ],
         path,
     )
-    .context("gh pr create")?;
+    .with_context(|| {
+        format!("Pushed {branch}, but GitHub did not confirm that the pull request opened")
+    })?;
     let url = output
         .lines()
         .map(str::trim)
@@ -473,7 +498,7 @@ async fn link_pr(
 /// The task record or the tmux layout cannot be read.
 #[allow(clippy::too_many_lines)] // the fence, the panes and the worktree: one plan, one token
 pub async fn cleanup_preview(client: &Client, identity: &WorkIdentity) -> Result<CleanupPreview> {
-    let (fence, blocked, record) = cleanup_fence(client, identity).await?;
+    let (fence, blocked, record) = finish_fence(client, identity).await?;
     if let Some(reason) = blocked {
         return Ok(CleanupPreview {
             workspace_id: identity.workspace_id.clone(),
@@ -484,7 +509,6 @@ pub async fn cleanup_preview(client: &Client, identity: &WorkIdentity) -> Result
             worktree: None,
             nothing: true,
             token: token(&[&fence, "blocked"]),
-            accepted: fence.split('|').next().unwrap_or_default().to_owned(),
             fence,
             receipt: String::new(),
         });
@@ -534,9 +558,18 @@ pub async fn cleanup_preview(client: &Client, identity: &WorkIdentity) -> Result
         .map_or((None, String::new()), |(tree, receipt)| {
             (Some(tree), receipt)
         });
-    let nothing = close.is_empty() && worktree.as_ref().is_none_or(|tree| !tree.remove);
+    let reason = match worktree
+        .as_ref()
+        .filter(|tree| !receipt.is_empty() && tree.path.is_absolute())
+    {
+        Some(tree) => live_worktree_blocker(client, &tree.path).await?,
+        None => None,
+    };
+    let nothing =
+        reason.is_some() || (close.is_empty() && worktree.as_ref().is_none_or(|tree| !tree.remove));
     let token = token(&[
         &fence,
+        reason.as_deref().unwrap_or(""),
         &close
             .iter()
             .map(|pane| format!("{}={}", pane.pane, pane.incarnation))
@@ -549,23 +582,22 @@ pub async fn cleanup_preview(client: &Client, identity: &WorkIdentity) -> Result
     Ok(CleanupPreview {
         workspace_id: identity.workspace_id.clone(),
         work_id: identity.work_id.clone(),
-        reason: None,
+        reason,
         close,
         keep_panes,
         worktree,
         nothing,
         token,
-        accepted: fence.split('|').next().unwrap_or_default().to_owned(),
         fence,
         receipt,
     })
 }
 
-/// What Clean up is fenced on: the task's newest result is the accepted
+/// What finishing is fenced on: the task's newest result is the accepted
 /// one that closed it, of the task's current run, and the task is still
 /// done. Returns the fence (to bind a token to and check again before each
-/// destructive step), why Clean up is refused if it is, and the record.
-async fn cleanup_fence(
+/// destructive step), why finishing is refused, and the record.
+async fn finish_fence(
     client: &Client,
     identity: &WorkIdentity,
 ) -> Result<(String, Option<&'static str>, WorkRecord)> {
@@ -595,17 +627,21 @@ async fn cleanup_fence(
     };
     let run = show.run.as_ref().map(|run| run.generation);
     let blocked = match accepted {
-        None => Some("Clean up is for a task whose newest result you accepted; this one has none, or a newer result."),
+        None => Some("Finish a task after accepting its newest result."),
         Some(_) if record.metadata.stage != tend::work::WorkStage::Done => {
-            Some("This task was reopened since its result was accepted, so Clean up leaves it alone.")
+            Some("This task was reopened since its result was accepted.")
         }
-        Some(item) if run.is_some() && generation(item) != run => {
-            Some("A newer run of this task started after the accepted result, so Clean up leaves it alone.")
+        Some(item) if generation(item) != run => {
+            Some("A newer run of this task started after the accepted result.")
         }
         Some(_) => None,
     };
     let fence = [
         accepted.map(|item| item.id.clone()).unwrap_or_default(),
+        accepted
+            .map(|item| item.generation.to_string())
+            .unwrap_or_default(),
+        identity.key(),
         run.map(|run| run.to_string()).unwrap_or_default(),
         client.socket().display().to_string(),
     ]
@@ -615,10 +651,10 @@ async fn cleanup_fence(
 
 /// Whether the fence still holds now, else why not.
 async fn fence_holds(client: &Client, identity: &WorkIdentity, fence: &str) -> Result<(), String> {
-    match cleanup_fence(client, identity).await {
+    match finish_fence(client, identity).await {
         Ok((now, None, _)) if now == fence => Ok(()),
         Ok((_, Some(reason), _)) => Err(reason.to_owned()),
-        Ok(_) => Err("The task changed during Clean up; check again.".into()),
+        Ok(_) => Err("The task changed since you looked; check again.".into()),
         Err(error) => Err(format!("{error:#}")),
     }
 }
@@ -670,6 +706,27 @@ fn inspect_worktree(
         },
         receipt,
     )
+}
+
+async fn live_worktree_blocker(client: &Client, root: &Path) -> Result<Option<String>> {
+    let agents = client
+        .snapshot()
+        .await
+        .context("check the worktree for live agents")?;
+    Ok(agents.iter().find_map(|agent| {
+        let cwd = agent
+            .cwd
+            .as_deref()
+            .and_then(|cwd| tend::paths::canonicalize(Path::new(cwd)).ok());
+        (agent.state != tend::AgentState::Stopped
+            && !agent
+                .session_id
+                .starts_with(tend::state::SYNTHETIC_SESSION_PREFIX)
+            && cwd.is_some_and(|cwd| cwd.starts_with(root)))
+        .then(|| {
+            "A live agent still holds this worktree. Close the agent before cleaning up.".to_owned()
+        })
+    }))
 }
 
 /// Why the worktree at `root` must stay, if it must.
@@ -726,7 +783,27 @@ pub async fn cleanup(client: &Client, identity: &WorkIdentity, token: &str) -> R
     if let Some(reason) = preview.reason {
         bail!("{reason}");
     }
-    // tendd checks the fence and holds the task while Clean up acts: no
+    let hold = take_finish_hold(client, identity, &preview.fence).await?;
+    if let Some(tree) = preview
+        .worktree
+        .as_ref()
+        .filter(|_| !preview.receipt.is_empty())
+    {
+        match live_worktree_blocker(client, &tree.path).await {
+            Ok(None) => {}
+            blocked => {
+                let _ = client.work_release(identity, &hold).await;
+                bail!("{}", blocked?.unwrap_or_default());
+            }
+        }
+    }
+    let done = clean_held(client, identity, &preview, &hold).await;
+    let _ = client.work_release(identity, &hold).await;
+    Ok(done)
+}
+
+async fn take_finish_hold(client: &Client, identity: &WorkIdentity, fence: &str) -> Result<String> {
+    // Tendd holds the task while the action runs: no
     // reopen and no new Run until it is released (or lapses).
     if !client
         .hello(std::time::Duration::from_secs(3))
@@ -739,17 +816,20 @@ pub async fn cleanup(client: &Client, identity: &WorkIdentity, token: &str) -> R
         })
     {
         bail!(
-            "this tendd cannot hold a task for Clean up ({}); update tend",
+            "this tendd cannot hold a task while finishing ({}); update tend",
             tend::work_hold::CAPABILITY
         );
     }
+    let accepted = fence.split('|').next().unwrap_or_default();
     let hold = client
-        .work_hold(identity, &preview.accepted, tend::work_hold::MAX_HOLD)
+        .work_hold(identity, accepted, tend::work_hold::MAX_HOLD)
         .await
         .map_err(|error| anyhow::anyhow!("{error}"))?;
-    let done = clean_held(client, identity, &preview, &hold).await;
-    let _ = client.work_release(identity, &hold).await;
-    Ok(done)
+    if let Err(error) = fence_holds(client, identity, fence).await {
+        let _ = client.work_release(identity, &hold).await;
+        bail!("{error}");
+    }
+    Ok(hold)
 }
 
 /// The destructive steps, under tendd's hold, each fenced again.
@@ -818,7 +898,11 @@ async fn clean_held(
         };
         // Last before the removal, as before a kill.
         let blocker = match blocker {
-            None => renew(client, identity, hold).await.err(),
+            None => match live_worktree_blocker(client, &tree.path).await {
+                Ok(None) => renew(client, identity, hold).await.err(),
+                Ok(Some(reason)) => Some(reason),
+                Err(error) => Some(format!("{error:#}")),
+            },
             blocker => blocker,
         };
         match blocker {
@@ -1175,6 +1259,7 @@ mod tests {
             existing_url: None,
             title: String::new(),
             token: String::new(),
+            fence: String::new(),
         };
         let tools = Tools { gh: "false".into() };
         // "Use this checkout" on main: main is the person's, not the task's.
@@ -1339,6 +1424,51 @@ mod tests {
         );
     }
 
+    async fn accept_task(client: &Client, identity: &WorkIdentity) {
+        use tend::review::{ActorKind, DispositionKind, NewReview, ReviewActor, ReviewTarget};
+        client
+            .work_edit(
+                identity,
+                &tend::work::WorkEdit {
+                    stage: Some(tend::work::WorkStage::Review),
+                    ..tend::work::WorkEdit::default()
+                },
+            )
+            .await
+            .unwrap();
+        let item = client
+            .review_create(&NewReview {
+                target: ReviewTarget::Work {
+                    workspace: identity.workspace_id.clone(),
+                    work: identity.work_id.clone(),
+                    alias: None,
+                    pipeline_generation: None,
+                },
+                summary: "Fixed".into(),
+                anchor: None,
+                idempotency_key: None,
+                requested_by: ReviewActor {
+                    kind: ActorKind::Agent,
+                    label: None,
+                },
+                decision: None,
+            })
+            .await
+            .unwrap();
+        client
+            .review_dispose(
+                &item.id,
+                DispositionKind::Accepted,
+                &ReviewActor {
+                    kind: ActorKind::User,
+                    label: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
     /// The whole Create PR: a task on its own branch, a remote whose fetch
     /// URL is GitHub's and whose push URL is a scratch bare repository, and
     /// a `gh` that records what it was asked. Preview, refuse a stale token,
@@ -1468,6 +1598,8 @@ mod tests {
             )
             .await
             .unwrap();
+
+        accept_task(&client, &identity).await;
 
         let preview = pr_preview_with(&client, &identity, &tools).await.unwrap();
         assert!(preview.enabled, "{:?}", preview.reason);

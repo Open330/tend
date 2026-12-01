@@ -250,6 +250,22 @@ impl WorkUpManager {
         }
     }
 
+    pub(super) async fn finish(
+        &self,
+        request: &crate::task_control::FinishRequest,
+        target: Option<&crate::NodeId>,
+    ) -> serde_json::Value {
+        let Ok(_permit) = self.commands.try_acquire() else {
+            return crate::task_control::finish_failure(
+                request,
+                "local",
+                "pending",
+                "This host is busy. Try again in a moment.",
+            );
+        };
+        crate::task_control::finish_owned(request, target, &self.socket_path).await
+    }
+
     /// `tend new --json` (`--dry-run` for a preview) on this host, sharing
     /// the `work_command` concurrency cap. Another host is refused: v1 of
     /// the Task contract starts tasks where the daemon runs.

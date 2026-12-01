@@ -43,6 +43,9 @@ pub(super) async fn handle(
                 FleetOperation::ReviewEvidenceDiff { .. } => Some(
                     "open review evidence through the dedicated review evidence request".into(),
                 ),
+                FleetOperation::TaskFinish { .. } => {
+                    Some("finish tasks through the dedicated task_finish request".into())
+                }
                 FleetOperation::ReviewDispose { .. } | FleetOperation::DecisionAnswer { .. } => {
                     Some(
                         "review decisions over Fleet are taken from the dashboard's Needs you page"
