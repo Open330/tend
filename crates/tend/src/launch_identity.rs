@@ -1361,7 +1361,16 @@ mod tests {
             .unwrap(),
             1
         );
-        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
+        let retained: std::collections::BTreeSet<_> = std::fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(
+            retained,
+            [".temporary.tmp", ".update.lock", "unknown.json"]
+                .map(str::to_owned)
+                .into()
+        );
     }
     #[test]
     fn receipt_tab_fields_degrade_without_losing_the_created_pane() {
