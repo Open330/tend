@@ -1074,7 +1074,8 @@ function decidedCard(unit) {
   card.append(el("div", "e-title", tx(unit.title)));
   const inset = el("div", "inset");
   const outcome = el("div", "outcome");
-  outcome.append(icon(unit.outcome === "accepted" || unit.outcome === "answered" ? "check" : "turn"), el("span", null, outcomeText(unit)));
+  const positive = ["accepted", "answered", "reviewed"].includes(unit.outcome);
+  outcome.append(icon(positive ? "check" : "turn"), el("span", null, outcomeText(unit)));
   inset.append(outcome);
   if (unit.taskLeftOpen) inset.append(el("div", "task-note", S.taskLeftOpen(unit.taskLeftOpen)));
   card.append(inset);

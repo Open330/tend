@@ -135,9 +135,8 @@ struct LaterOptions: View {
     }
 }
 
-/// A unit's card, opening what it is: one agent on its own opens that
-/// agent (its latest result and recent output), as the Mac's inspector
-/// does; a Work with stages or helpers opens the unit.
+/// A managed task opens its task page. A standalone agent opens its own
+/// latest result and recent output.
 struct UnitLink: View {
     let unit: BoardUnit
     @Environment(AppModel.self) private var model
@@ -145,7 +144,8 @@ struct UnitLink: View {
     var body: some View {
         VStack(alignment: .trailing, spacing: 6) {
             Group {
-                if unit.agents.count == 1, unit.helpers.isEmpty, unit.stages.count <= 1,
+                if unit.source?.kind != "work", !unit.id.hasPrefix("work:"),
+                   unit.agents.count == 1, unit.helpers.isEmpty, unit.stages.count <= 1,
                    let agent = model.laneAgent(unit.agents[0]) {
                     NavigationLink(value: agent) { WorkCard(unit: unit) }
                 } else {
@@ -161,7 +161,7 @@ struct UnitLink: View {
     }
 }
 
-/// Looks Good on a finished unit (the Mac's and the web's): sets the
+/// Mark reviewed on a finished unit sets the
 /// result aside until it changes again. Shown only where it can be
 /// recorded: a device that reads the board, a finished unit not yet set
 /// aside, with the key of the result shown.

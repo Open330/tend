@@ -1103,7 +1103,7 @@ test("a task's page shows its result with what it changed, read from the host th
   };
   const review = (id, target, summary) => ({
     type: "decision", id: `review:${id}`, host: "mba", local: true, actionable: true, since: recent,
-    entry: { kind: "review", id, summary, requested_at: recent, target },
+    entry: { kind: "review", id, summary, requested_at: recent, target, anchor: "pr:https://github.com/Open330/tend/pull/37" },
   });
   serverBoard = {
     hosts: [{ alias: "mba", local: true, state: "online" }],
@@ -1129,6 +1129,11 @@ test("a task's page shows its result with what it changed, read from the host th
   evidenceReads.length = 0;
   await home.refresh();
   const inspector = () => document.getElementById("inspector");
+  const pending = find(lanes(), (n) => n.dataset?.id === "rv_task");
+  assert.ok(find(pending, (n) => n.tag === "button" && n.text.trim() === "Review changes"));
+  assert.ok(find(pending, (n) => n.tag === "button" && n.text.trim() === "Accept result"));
+  assert.ok(find(pending, (n) => n.tag === "button" && n.text.trim() === "Return for changes"));
+  assert.deepEqual(evidenceReads, [], "the board reads diffs on demand");
   find(lanes(), (n) => n.dataset?.id === "work:tend/TASK-FIX-1").click();
   await settle();
   assert.match(inspector().text, /Result/);
@@ -1139,6 +1144,7 @@ test("a task's page shows its result with what it changed, read from the host th
   assert.match(inspector().text, /5 files · \+9 −1/, "the totals count every file, listed or not");
   assert.match(inspector().text, /On mba at bbbbbbbbbbbb/);
   assert.match(inspector().text, /Checkout · tend-task/);
+  assert.match(inspector().text, /Open330\/tend#37/, "legacy PR evidence is beside the decision");
   assert.match(inspector().text, /1 path changed before the task started/);
   assert.doesNotMatch(inspector().text, /src\/login\.rs/, "files wait for Review changes");
   find(inspector(), (n) => n.tag === "button" && n.text.includes("Review changes")).click();
