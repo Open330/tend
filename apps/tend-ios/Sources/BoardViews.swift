@@ -503,7 +503,7 @@ struct WorkDetailView: View {
         } else {
             ScrollView {
                 if model.operates {
-                    Empty(text: String(localized: "This work is not on the board any more."))
+                    Empty(text: String(localized: "This task is no longer on the board."))
                 } else {
                     DecideOnlyNotice()
                 }
@@ -517,6 +517,11 @@ struct WorkDetailView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 VStack(alignment: .leading, spacing: 6) {
+                    if u.source?.kind == "work", let project = u.source?.workspace {
+                        Text("Project · \(project)")
+                            .font(TendType.meta)
+                            .foregroundStyle(TendInk.secondary)
+                    }
                     Text(verbatim: u.titleText)
                         .font(.title2.weight(.semibold))
                         .fixedSize(horizontal: false, vertical: true)
@@ -529,7 +534,7 @@ struct WorkDetailView: View {
                                 .font(TendType.meta)
                                 .foregroundStyle(TendInk.secondary)
                         }
-                        if let repo = u.repo {
+                        if u.source?.kind != "work", let repo = u.repo {
                             Text(verbatim: repo).font(TendType.meta).foregroundStyle(TendInk.secondary)
                         }
                         Spacer(minLength: 4)
@@ -537,6 +542,31 @@ struct WorkDetailView: View {
                             Text(time, format: .relative(presentation: .numeric, unitsStyle: .abbreviated))
                                 .font(TendType.meta).monospacedDigit().foregroundStyle(TendInk.tertiary)
                         }
+                    }
+                }
+                ForEach(Array(u.runs.enumerated()), id: \.offset) { _, run in
+                    DetailSection(title: run.generation.map { String(localized: "Run · \($0)") } ?? String(localized: "Run")) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            LabeledContent {
+                                Text(verbatim: run.host)
+                            } label: { Text("Host") }
+                            if let checkout = run.checkout {
+                                LabeledContent {
+                                    Text(verbatim: checkout).textSelection(.enabled)
+                                } label: { Text("Checkout") }
+                            }
+                            if let branch = run.branch {
+                                LabeledContent {
+                                    Text(verbatim: branch).textSelection(.enabled)
+                                } label: { Text("Branch") }
+                            }
+                            if !run.terminals.isEmpty {
+                                LabeledContent {
+                                    Text(verbatim: run.terminals.joined(separator: ", ")).textSelection(.enabled)
+                                } label: { Text("Terminal") }
+                            }
+                        }
+                        .font(TendType.meta)
                     }
                 }
                 // Only on the unit the board lists now, finished with the

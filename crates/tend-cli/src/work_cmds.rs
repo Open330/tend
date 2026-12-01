@@ -37,11 +37,11 @@ pub struct WorkDoneArgs {
 
 #[derive(Debug, clap::Args)]
 pub struct WorkListArgs {
-    /// Limit work windows to one managed workspace.
-    #[arg(long)]
+    /// Limit Runs to one project.
+    #[arg(long, visible_alias = "project")]
     pub workspace: Option<String>,
-    /// List Work records at this stage instead of live windows: `queued` is
-    /// the backlog of planned Work; also `in_progress`, `review`, `done`, `auto`.
+    /// List tasks at a saved stage. Use `planned` (also `queued`),
+    /// `in_progress`, `review`, `done`, or `auto`.
     #[arg(long, value_parser = crate::work_backlog::parse_stage)]
     pub stage: Option<tend::work::WorkStage>,
     /// Emit JSON.
@@ -222,11 +222,11 @@ fn work_list_table(
     // The column only earns its width when something is actually staged.
     let show_stage = staged.iter().chain(&run_stages).any(Option::is_some);
 
-    let mut header = vec!["WORK", "WORKSPACE", "GEN", "ALIASES", "DONE"];
+    let mut header = vec!["TASK", "PROJECT", "RUN", "ALIASES", "DONE"];
     if show_stage {
         header.push("STAGE");
     }
-    header.push("CWD");
+    header.push("CHECKOUT");
 
     let mut table = Table::new();
     table
@@ -342,6 +342,19 @@ fn show_json(work: Option<&WorkInfo>, show: &tend::ipc::WorkShow) -> serde_json:
 /// (what was asked, done and decided), which outlives the window.
 pub async fn run_work_show(args: WorkShowArgs, client: &tend::ipc::Client) -> Result<()> {
     let work = find_work_in(&args.work, args.workspace.as_deref())?;
+    let host = if args.json {
+        String::new()
+    } else {
+        client
+            .fleet_snapshot(None)
+            .await
+            .ok()
+            .and_then(|fleet| fleet.hosts.into_iter().find(|host| host.local))
+            .map_or_else(
+                || tend::fleet::LOCAL_HOST_ALIAS.to_owned(),
+                |host| host.alias,
+            )
+    };
     let supported = crate::work_backlog::backlog_supported(client).await;
     let identity = if let Some(work) = &work {
         Some(tend::work::WorkIdentity::new(&work.workspace, &work.work))
@@ -375,7 +388,12 @@ pub async fn run_work_show(args: WorkShowArgs, client: &tend::ipc::Client) -> Re
         } else {
             print!(
                 "{}",
-                crate::work_backlog::render_show(&show, time::OffsetDateTime::now_utc())
+                crate::work_backlog::render_show(
+                    &show,
+                    &host,
+                    false,
+                    time::OffsetDateTime::now_utc()
+                )
             );
         }
         return Ok(());
@@ -388,45 +406,66 @@ pub async fn run_work_show(args: WorkShowArgs, client: &tend::ipc::Client) -> Re
     } else if args.json {
         println!("{}", serde_json::to_string_pretty(&work)?);
     } else {
-        let records = work_annotations();
-        println!(
-            "{}  workspace={}  session={}  window={}  cwd={}{}",
-            work.work,
-            work.workspace,
-            work.session,
-            work.window,
-            work.cwd.display(),
-            stage_suffix(&work, &records)
-        );
-        for agent in &work.agents {
-            println!(
-                "  {}  {}{}{}{}",
-                agent.pane,
-                agent.agent,
-                agent
-                    .alias
-                    .as_deref()
-                    .map_or_else(String::new, |alias| format!(" alias={alias}")),
-                agent
-                    .role
-                    .as_deref()
-                    .map_or_else(String::new, |role| format!(" role={role}")),
-                agent
-                    .task
-                    .as_deref()
-                    .map_or_else(String::new, |task| format!(" task={task}"))
-            );
-        }
+        print_live_run(&work, show.as_ref(), &host);
     }
     if !args.json {
         if let Some(show) = &show {
-            let record = crate::work_backlog::render_show(show, time::OffsetDateTime::now_utc());
+            let record = crate::work_backlog::render_show(
+                show,
+                &host,
+                true,
+                time::OffsetDateTime::now_utc(),
+            );
             if !record.is_empty() {
                 print!("\n{record}");
             }
         }
     }
     Ok(())
+}
+
+fn print_live_run(work: &WorkInfo, show: Option<&tend::ipc::WorkShow>, host: &str) {
+    let records = work_annotations();
+    println!("Project · {}", work.workspace);
+    println!("Task · {}{}", work.work, stage_suffix(work, &records));
+    let generation = show
+        .and_then(|show| show.run.as_ref())
+        .map(|run| run.generation);
+    if let Some(generation) = generation {
+        println!("Run · {generation}");
+    } else {
+        println!("Run");
+    }
+    println!("  Host      {host}");
+    println!("  Checkout  {}", work.cwd.display());
+    let checkout = show
+        .and_then(|show| show.record.as_ref())
+        .and_then(|record| record.plan.as_ref())
+        .and_then(|plan| plan.checkout.as_ref())
+        .filter(|checkout| Path::new(&checkout.path) == work.cwd);
+    if let Some(branch) = checkout.and_then(|checkout| checkout.branch.as_deref()) {
+        println!("  Branch    {branch}");
+    }
+    println!("  Terminal  {}:{}", work.session, work.window);
+    for agent in &work.agents {
+        println!(
+            "  {}  {}{}{}{}",
+            agent.pane,
+            agent.agent,
+            agent
+                .alias
+                .as_deref()
+                .map_or_else(String::new, |alias| format!(" alias={alias}")),
+            agent
+                .role
+                .as_deref()
+                .map_or_else(String::new, |role| format!(" role={role}")),
+            agent
+                .task
+                .as_deref()
+                .map_or_else(String::new, |task| format!(" task={task}"))
+        );
+    }
 }
 
 #[cfg(test)]

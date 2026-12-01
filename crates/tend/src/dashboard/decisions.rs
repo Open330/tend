@@ -1161,9 +1161,9 @@ pub(super) async fn answer_handler(
         Err(response) => return *response,
     };
     let device = device.map(|device| device.0);
-    decision_submit::detached(answer_decide(
+    decision_submit::detached(Box::pin(answer_decide(
         state, headers, device, id, answer, submission, by, account,
-    ))
+    )))
     .await
 }
 

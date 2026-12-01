@@ -253,7 +253,8 @@ struct FleetHomeView: View {
         // Planned Work counts too: a project with only a plan can be picked.
         let planned = backlogFeed.shown(on: all)
         let hosts = Array(Set(all.flatMap(\.hostAliases) + (planned.isEmpty ? [] : [homeBoard.localHostAlias]))).sorted()
-        let projects = Array(Set(all.compactMap(\.repo) + planned.compactMap(\.project))).sorted()
+        let projects = Set(all.compactMap(\.project) + planned.map(\.project)
+            + decisionFeed.decisions(model).compactMap(\.project)).sorted()
         let active = hostFilter != nil || projectFilter != nil
         return Menu {
             Picker("Host", selection: $hostFilter) {
@@ -355,7 +356,7 @@ struct FleetHomeView: View {
         // or asker; the feed caches the merge itself.
         decisionFeed.decisions(model).filter { decision in
             (hostFilter == nil || decision.host.alias == hostFilter)
-                && (projectFilter == nil || decision.repo == projectFilter)
+                && (projectFilter == nil || decision.project == projectFilter)
         }
     }
 
@@ -392,7 +393,7 @@ struct FleetHomeView: View {
     }
 
     /// Planned Work under the same filters as the cards: this Mac's backlog,
-    /// by the project its plan starts in.
+    /// by its project.
     private var backlog: [TendWorkRecord] {
         guard hostFilter == nil || hostFilter == homeBoard.localHostAlias else { return [] }
         return backlogFeed.shown(on: allWorks).filter { record in
@@ -1184,6 +1185,11 @@ private struct FleetWorkInspector: View {
     let decisionCard: (FleetDecision) -> FleetDecisionCard
     let viewChanges: ((TaskStart?) -> Void)?
 
+    private var workGroup: TendWorkGroup? {
+        guard case .work(let identity) = work.source else { return nil }
+        return model.workGroups.first { $0.identity == identity }
+    }
+
     /// Helpers can be on other hosts. The task's own agents identify where
     /// to look for the accepted result.
     private var finishRow: ((String) -> TaskFinishRow)? {
@@ -1201,9 +1207,15 @@ private struct FleetWorkInspector: View {
                     Text(work.title)
                         .font(TendType.page)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text([work.repo, work.hostAliases.joined(separator: ", ")].compactMap { $0 }.joined(separator: " · "))
-                        .font(TendType.meta)
-                        .foregroundStyle(.secondary)
+                    if case .work(let identity) = work.source {
+                        Text("Project · \(identity.workspaceID)")
+                            .font(TendType.meta)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text([work.repo, work.hostAliases.joined(separator: ", ")].compactMap { $0 }.joined(separator: " · "))
+                            .font(TendType.meta)
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 Spacer(minLength: 4)
                 Button(action: close) {
@@ -1234,6 +1246,7 @@ private struct FleetWorkInspector: View {
                         card: decisionCard,
                         viewChanges: viewChanges,
                         model: model,
+                        runGroup: workGroup,
                         finish: finishRow
                     )
                     section("Stages") {
@@ -1339,7 +1352,7 @@ private struct FleetWorkInspector: View {
                         .buttonStyle(FleetBoard.reply(for: work) == nil ? .tendPrimary : .tendSecondary)
                 }
                 if case .work(let identity) = work.source {
-                    Button("Work Details") { openWork(identity) }
+                    Button("Task details") { openWork(identity) }
                         .buttonStyle(.tendSecondary)
                 }
                 if FleetBoard.choosesInPane(work), work.focus.map({

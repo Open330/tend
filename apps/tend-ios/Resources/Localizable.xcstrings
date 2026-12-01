@@ -111,6 +111,26 @@
         }
       }
     },
+    "Branch": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "브랜치"
+          }
+        }
+      }
+    },
+    "Checkout": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "체크아웃"
+          }
+        }
+      }
+    },
     "Clean up": {
       "localizations": {
         "ko": {
@@ -221,6 +241,16 @@
         }
       }
     },
+    "Explore": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "탐색"
+          }
+        }
+      }
+    },
     "Keeps %@: tend did not start it.": {
       "localizations": {
         "ko": {
@@ -291,6 +321,16 @@
         }
       }
     },
+    "May already have been sent — check the agent": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이미 전송되었을 수 있습니다. 에이전트를 확인하세요"
+          }
+        }
+      }
+    },
     "Needs account (%lld)" : {
       "localizations" : {
         "ko" : {
@@ -327,6 +367,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "%@에 등록된 프로젝트 폴더가 없습니다."
+          }
+        }
+      }
+    },
+    "Nothing scheduled.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "예약된 항목이 없습니다."
           }
         }
       }
@@ -437,6 +487,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "기한 경과/미룬 항목 (%lld)"
+          }
+        }
+      }
+    },
+    "Paused: tendd could not save the queue": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "일시 정지: tendd가 대기열을 저장하지 못했습니다"
+          }
+        }
+      }
+    },
+    "Project · %@": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "프로젝트 · %@"
           }
         }
       }
@@ -567,6 +637,46 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "연결 QR 코드 스캔"
+          }
+        }
+      }
+    },
+    "Run": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "실행"
+          }
+        }
+      }
+    },
+    "Run · %llu": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "실행 · %llu"
+          }
+        }
+      }
+    },
+    "Scheduled to start": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "시작 예약됨"
+          }
+        }
+      }
+    },
+    "Sending": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "보내는 중"
           }
         }
       }
@@ -3201,6 +3311,16 @@
         }
       }
     },
+    "Start manually": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "수동으로 시작"
+          }
+        }
+      }
+    },
     "Start Work": {
       "localizations": {
         "ko": {
@@ -3301,6 +3421,16 @@
         }
       }
     },
+    "Starts automatically": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "자동으로 시작"
+          }
+        }
+      }
+    },
     "Still pending — not confirmed yet. Your draft is kept; send it again to retry.": {
       "localizations": {
         "ko": {
@@ -3337,6 +3467,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "대상을 복사했습니다"
+          }
+        }
+      }
+    },
+    "Task": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "작업"
           }
         }
       }
@@ -3397,6 +3537,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Tend가 이 결정이 전달됐는지 확인하지 못했습니다. Tend를 열어 확인하세요."
+          }
+        }
+      }
+    },
+    "Terminal": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "터미널"
           }
         }
       }
@@ -3741,6 +3891,16 @@
         }
       }
     },
+    "This task is no longer on the board.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이 작업이 보드에서 사라졌습니다."
+          }
+        }
+      }
+    },
     "This work is not on the board any more.": {
       "localizations": {
         "ko": {
@@ -3961,6 +4121,26 @@
         }
       }
     },
+    "Waiting behind an earlier item for the same agent": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "같은 에이전트에 예약된 앞선 항목을 기다리는 중"
+          }
+        }
+      }
+    },
+    "Waiting for a free slot: too many agents are busy": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "빈 자리 대기 중: 너무 많은 에이전트가 실행 중입니다"
+          }
+        }
+      }
+    },
     "Waiting for approval · expires %@": {
       "localizations": {
         "ko": {
@@ -4011,6 +4191,26 @@
         }
       }
     },
+    "Waiting for the agent to finish its turn": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "에이전트가 차례를 마치기를 기다리는 중"
+          }
+        }
+      }
+    },
+    "Waiting for the scheduler": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "스케줄러를 기다리는 중"
+          }
+        }
+      }
+    },
     "Waiting in its pane": {
       "localizations": {
         "ko": {
@@ -4041,6 +4241,96 @@
         }
       }
     },
+    "Waiting: an earlier queued prompt to this agent has not been picked up": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "대기 중: 이 에이전트가 앞서 예약된 프롬프트를 아직 받지 않았습니다"
+          }
+        }
+      }
+    },
+    "Waiting: another scheduled task is starting": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "대기 중: 예약된 다른 작업이 시작 중입니다"
+          }
+        }
+      }
+    },
+    "Waiting: the agent is at its usage limit": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "대기 중: 에이전트가 사용량 한도에 도달했습니다"
+          }
+        }
+      }
+    },
+    "Waiting: the agent is not running": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "대기 중: 에이전트가 실행 중이 아닙니다"
+          }
+        }
+      }
+    },
+    "Waiting: the agent needs you first": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "대기 중: 에이전트가 응답을 기다리고 있습니다"
+          }
+        }
+      }
+    },
+    "Waiting: the agent shows an error": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "대기 중: 에이전트에 오류가 발생했습니다"
+          }
+        }
+      }
+    },
+    "Waiting: the agent shows in more than one pane": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "대기 중: 에이전트가 여러 페인에 표시됩니다"
+          }
+        }
+      }
+    },
+    "Waiting: the agent's input is paused": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "대기 중: 에이전트 입력이 일시 정지되었습니다"
+          }
+        }
+      }
+    },
+    "Waiting: the task has several agents; name one": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "대기 중: 작업에 에이전트가 여러 개 있습니다. 하나를 지정하세요"
+          }
+        }
+      }
+    },
     "Waits for your answer in its pane.": {
       "localizations": {
         "ko": {
@@ -4057,6 +4347,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "답을 기다립니다. 열어서 질문을 확인하세요."
+          }
+        }
+      }
+    },
+    "Watch": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "모니터링"
           }
         }
       }
@@ -4107,6 +4407,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "수정할 위치"
+          }
+        }
+      }
+    },
+    "Will try again shortly": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "곧 다시 시도합니다"
           }
         }
       }

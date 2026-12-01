@@ -194,7 +194,7 @@ private func message(host: TendFleetHostIdentity, id: String, created: String, s
         ])
         #expect(attached[0].askerCwd == "/src/tend")
         #expect(attached[0].askerAgentID == "mac:\(agent.id)")
-        #expect(attached[0].repo == "tend")
+        #expect(attached[0].project == "tend")
     }
 
     @Test func aQuestionWhoseAskerItsHostDoesNotListIsFlaggedOnlyAfterAGrace() throws {

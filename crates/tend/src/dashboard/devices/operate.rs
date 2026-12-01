@@ -890,6 +890,7 @@ const UNIT_FIELDS: &[&str] = &[
     "deferred_until",
     "id",
     "source",
+    "runs",
     "title",
     "repo",
     "lane",
@@ -1120,6 +1121,9 @@ pub(super) fn device_board(board: &Value, history: Option<&Value>) -> Value {
         // counts every finished unit.
         "reviewed_marks": board.get("reviewed_marks"),
     });
+    if let Some(scheduled) = board.get("scheduled") {
+        projected["scheduled"] = bounded_tree(scheduled);
+    }
     for name in ["deferred", "needs_account"] {
         if board["lanes"].get(name).is_some() {
             projected["lanes"][name] = lane(name);

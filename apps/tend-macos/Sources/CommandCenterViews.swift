@@ -455,7 +455,7 @@ struct WorkCommandCenterView: View {
             Button {
                 model.select(.watch)
             } label: {
-                Label("Live Watch", systemImage: "waveform.path.ecg.rectangle")
+                Label("Watch", systemImage: "waveform.path.ecg.rectangle")
             }
             .buttonStyle(.tendSecondary)
             Button {

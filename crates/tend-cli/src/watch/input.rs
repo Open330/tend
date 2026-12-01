@@ -193,7 +193,7 @@ const COMMAND_SPECS: &[CommandSpec] = &[
     },
     CommandSpec {
         command: "message",
-        description: "message selected room peer",
+        description: "message agent",
     },
     CommandSpec {
         command: "mailbox",

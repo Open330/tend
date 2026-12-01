@@ -789,7 +789,7 @@ fn the_work_table_mirrors_the_work_list_columns() {
         .iter()
         .map(ratatui::buffer::Cell::symbol)
         .collect();
-    for column in ["WORK", "WORKSPACE", "GEN", "ALIASES", "DONE", "CWD"] {
+    for column in ["TASK", "PROJECT", "RUN", "ALIASES", "DONE", "CHECKOUT"] {
         assert!(painted.contains(column), "missing {column} in {painted}");
     }
     assert!(painted.contains("AUTH"), "{painted}");

@@ -352,7 +352,29 @@ pub(crate) fn render_triage(
             }
         }
     }
-    push_footer(&mut out, &triage, decisions, local_turn > 0);
+    let idle_sessions = if triage.earlier > 0 && !panes.is_empty() {
+        let topology = crate::status_handlers::status_json(
+            agents,
+            crate::status_handlers::topology_inputs(panes.to_vec()),
+            now,
+        );
+        topology
+            .sessions
+            .iter()
+            .filter(|session| {
+                let mut agents = session
+                    .windows
+                    .iter()
+                    .flat_map(|window| &window.panes)
+                    .filter_map(|pane| pane.agent.as_ref())
+                    .peekable();
+                agents.peek().is_some() && agents.all(|agent| is_earlier(agent, now))
+            })
+            .count()
+    } else {
+        0
+    };
+    push_footer(&mut out, &triage, idle_sessions, decisions, local_turn > 0);
     if decisions.unobserved > 0 {
         let n = decisions.unobserved;
         let _ = writeln!(
@@ -410,15 +432,39 @@ pub(crate) fn folded_cards(board: &serde_json::Value) -> String {
     out
 }
 
+pub(crate) fn idle_session_label(count: usize) -> String {
+    format!("{count} more session{} idle > 1 day", plural(count))
+}
+
 /// The lines under the table: the idle fold, FYIs, how to answer, and any
 /// source that could not be read.
-fn push_footer(out: &mut String, triage: &Triage<'_>, decisions: &Decisions, your_turn: bool) {
+fn push_footer(
+    out: &mut String,
+    triage: &Triage<'_>,
+    idle_sessions: usize,
+    decisions: &Decisions,
+    your_turn: bool,
+) {
     let idle = triage.idle_today + triage.earlier;
     if idle > 0 {
+        let hint = if idle_sessions == 0 {
+            " — `tend status --all` lists every agent"
+        } else {
+            ""
+        };
         let _ = writeln!(
             out,
-            "Idle ({idle}): {} today · Earlier ({}) — `tend status --all` lists every agent",
-            triage.idle_today, triage.earlier
+            "Idle ({idle}): {} today · {} agent{} idle > 1 day{hint}",
+            triage.idle_today,
+            triage.earlier,
+            plural(triage.earlier)
+        );
+    }
+    if idle_sessions > 0 {
+        let _ = writeln!(
+            out,
+            "{} — `tend status --all` to show",
+            idle_session_label(idle_sessions)
         );
     }
     if decisions.fyi > 0 {
@@ -448,6 +494,26 @@ mod tests {
         agent.last_activity_at = now - idle_for;
         agent.state_entered_at = now - idle_for;
         agent
+    }
+
+    #[test]
+    fn default_status_names_the_folded_terminal_sessions() {
+        let now = OffsetDateTime::now_utc();
+        let old = agent("old", AgentState::Idle, Duration::days(3), "done");
+        let panes = [crate::tests::pane("%1", "old-project")];
+        let output = render_triage(
+            &[old],
+            &panes,
+            &Decisions::default(),
+            now,
+            CliTheme::plain(),
+            100,
+            false,
+        );
+        assert!(
+            output.contains("1 more session idle > 1 day — `tend status --all` to show"),
+            "{output}"
+        );
     }
 
     #[test]
@@ -531,7 +597,7 @@ mod tests {
         assert!(!out.contains("[tend:"), "markers stay out: {out}");
         assert!(out.contains("↳ Task from codex@%146"), "{out}");
         assert!(
-            out.contains("Idle (2): 1 today · Earlier (1)"),
+            out.contains("Idle (2): 1 today · 1 agent idle > 1 day"),
             "one fold line: {out}"
         );
         assert_eq!(out.lines().next(), Some("Your turn (0)"));

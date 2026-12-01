@@ -110,7 +110,7 @@ private final class QueueDaemon: @unchecked Sendable {
         let newWork = try #require(byID["q-1"])
         #expect(newWork.statusText == "Waiting")
         #expect(newWork.detailText == "Waiting for a free slot: too many agents are busy")
-        #expect(newWork.targetText == "New Work · csv-export · tend · implement-review")
+        #expect(newWork.targetText == "New task · csv-export · tend · implement-review")
 
         let agent = try #require(byID["q-3"])
         #expect(agent.detailText == "Waiting behind an earlier item for the same agent")
@@ -131,7 +131,7 @@ private final class QueueDaemon: @unchecked Sendable {
 
         #expect(TendQueueItem.Wait.agentBusy.text == "Waiting for the agent to finish its turn")
         #expect(TendQueueItem.Wait.storeUnsaved.text == "Paused: tendd could not save the queue")
-        #expect(TendQueueItem.FailReason.identityInUse.text == "That Work ID is already in use")
+        #expect(TendQueueItem.FailReason.identityInUse.text == "That task ID is already in use")
 
         let starting = TendQueueItem(id: "x", prompt: "p", target: .newWork(work: nil, workspace: nil, cwd: nil, pipeline: nil), state: .dispatching)
         #expect(starting.statusText == "Starting")

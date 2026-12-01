@@ -193,6 +193,26 @@ impl Client {
         serde_json::from_value(resp["room"].clone()).map_err(RuntimeError::Json)
     }
 
+    /// Resolve the equivalent send's current recipient without creating a request.
+    pub async fn collaboration_preview_recipient(
+        &self,
+        origin: &CollaborationOrigin,
+        target: &str,
+    ) -> Result<collaboration::Participant, RuntimeError> {
+        let response = self
+            .call_checked(&serde_json::json!({
+                "protocol": PROTOCOL_VERSION,
+                "kind": "collaboration_context",
+                "origin": origin,
+                "preview_target": target,
+            }))
+            .await?;
+        let value = response.get("resolved_recipient").ok_or_else(|| {
+            RuntimeError::Daemon("this tendd does not support recipient previews".into())
+        })?;
+        serde_json::from_value(value.clone()).map_err(RuntimeError::Json)
+    }
+
     /// Ask the room's arbiter for a handle for `pane`.
     ///
     /// `Ok(None)` covers every "carry on without a name" case — no free name,

@@ -53,7 +53,7 @@ private func hasValue(_ localization: Any?) -> Bool {
     #expect(Bundle.main.localizations.contains("en"))
     let korean = try localizedBundle("ko")
     #expect(NSLocalizedString("Start Work", bundle: korean, comment: "") == "Work 시작")
-    #expect(NSLocalizedString("Open Live Watch", bundle: korean, comment: "") == "Live Watch 열기")
+    #expect(NSLocalizedString("Open Watch", bundle: korean, comment: "") == "모니터링 열기")
     #expect(NSLocalizedString("Refresh", bundle: korean, comment: "") == "새로 고침")
 }
 

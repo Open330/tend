@@ -1520,7 +1520,8 @@ function renderBacklog(records) {
     if (record.priority != null) top.append(el("span", "pill", `P${record.priority}`));
     card.append(top);
     if (record.line) card.append(el("div", "headline", record.line));
-    card.append(el("div", "meta", [record.workspace, record.pipeline, record.external].filter(Boolean).join(" · ")));
+    const project = record.workspace ? `${S.projectLabel} · ${record.workspace}` : null;
+    card.append(el("div", "meta", [project, record.pipeline, record.external].filter(Boolean).join(" · ")));
     if (canWrite() && state.data.access?.capabilities?.work_start) {
       const row = el("div", "row");
       const start = button(S.start, async () => {
@@ -1546,6 +1547,25 @@ function renderBacklog(records) {
     }
     const line = resultLine(key);
     if (line) card.append(line);
+    body.append(card);
+  }
+  section.append(head, body);
+  return section;
+}
+
+function renderScheduled(records) {
+  const section = el("section", `lane scheduled ${state.layout}`);
+  section.setAttribute("aria-label", S.scheduled);
+  const head = el("header", "lane-head");
+  head.append(el("h2", null, S.scheduled), el("span", "count", String(records.length)),
+    el("span", "sub", S.scheduledSub));
+  const body = el("div", "lane-body");
+  for (const record of records) {
+    const card = el("article", "card");
+    const detail = record.state === "waiting"
+      ? S.scheduleWait[record.wait] || S.scheduleState.waiting
+      : S.scheduleState[record.state] || S.scheduleState.waiting;
+    card.append(el("div", "e-title", record.title || record.id), el("div", "meta", detail));
     body.append(card);
   }
   section.append(head, body);
@@ -2538,7 +2558,12 @@ function renderInspector() {
   if (unit.type === "decided") return renderDecidedDetail(box, unit);
   const head = el("div", "ins-head");
   const titles = el("div", "titles");
-  titles.append(el("h2", null, tx(unit.title)), el("div", "sub", [unit.project, unit.host].filter(Boolean).join(" · ")));
+  if (unit.source?.kind === "work") {
+    titles.append(el("div", "sub", `${S.projectLabel} · ${unit.source.workspace}`),
+      el("h2", null, tx(unit.title)));
+  } else {
+    titles.append(el("h2", null, tx(unit.title)), el("div", "sub", [unit.project, unit.host].filter(Boolean).join(" · ")));
+  }
   if (unit.lane === "finished") {
     titles.append(el("div", "sub", [S.statusFinished, unit.reviewed ? S.reviewed : null].filter(Boolean).join(" · ")));
   }
@@ -2585,6 +2610,18 @@ function renderInspector() {
     if (line) now.append(line);
   }
   body.append(now);
+  for (const run of unit.runs || []) {
+    const section = el("section");
+    const heading = run.generation == null ? S.runLabel : `${S.runLabel} · ${run.generation}`;
+    section.append(el("div", "section-label", heading));
+    const details = el("dl", "run-details");
+    for (const [label, value] of [[S.hostLabel, run.host], [S.checkoutLabel, run.checkout],
+      [S.branchLabel, run.branch], [S.terminalLabel, run.terminals?.join(", ")]]) {
+      if (value) details.append(el("dt", null, label), el("dd", null, value));
+    }
+    section.append(details);
+    body.append(section);
+  }
   const steer = steerComposer(unit);
   if (steer) body.append(steer);
 
@@ -2861,13 +2898,17 @@ function render() {
   $("empty-start-hint").hidden = canWrite() && Boolean(state.data.access?.capabilities?.work_start);
   lanes.hidden = nothing;
   const columns = LANES.map((lane) => renderLane(lane, board.lanes[lane]));
+  if (board.scheduled?.length) columns.unshift(renderScheduled(board.scheduled));
   if (board.backlog?.length) columns.unshift(renderBacklog(board.backlog));
   lanes.replaceChildren(...columns);
-  lanes.classList.toggle("with-backlog", Boolean(board.backlog?.length));
+  lanes.classList.toggle("with-backlog", Boolean(board.backlog?.length || board.scheduled?.length));
   // The phone reaches the backlog through its own segment.
   $("seg-backlog-tab").hidden = !board.backlog?.length;
   $("seg-backlog").textContent = board.backlog?.length ? String(board.backlog.length) : "";
-  if (state.lane === "backlog" && !board.backlog?.length) state.lane = "needsYou";
+  $("seg-scheduled-tab").hidden = !board.scheduled?.length;
+  $("seg-scheduled").textContent = board.scheduled?.length ? String(board.scheduled.length) : "";
+  if ((state.lane === "backlog" && !board.backlog?.length)
+      || (state.lane === "scheduled" && !board.scheduled?.length)) state.lane = "needsYou";
   renderReviewButton(board);
   $("board").dataset.lane = state.lane;
   for (const option of document.querySelectorAll("#layout-toggle button")) {
@@ -2901,6 +2942,7 @@ function renderReadOnlyHome() {
   $("inspector").replaceChildren();
   $("inspector").hidden = true;
   $("seg-backlog-tab").hidden = true;
+  $("seg-scheduled-tab").hidden = true;
   $("rail-explore").hidden = !state.data.access;
   $("rail-settings").hidden = !state.data.access;
   renderOperatorNotice();

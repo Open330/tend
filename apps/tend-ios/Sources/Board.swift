@@ -179,6 +179,14 @@ struct LaterCard: Identifiable, Hashable, Sendable {
     let revision: String
 }
 
+struct BoardRun: Decodable, Hashable, Sendable {
+    let host: String
+    let generation: UInt64?
+    let checkout: String?
+    let branch: String?
+    let terminals: [String]
+}
+
 struct BoardUnit: Decodable, Hashable, Sendable, Identifiable {
     let id: String
     let later: LaterCard?
@@ -215,9 +223,10 @@ struct BoardUnit: Decodable, Hashable, Sendable, Identifiable {
     /// The Work it is (`source`); nil from an older tendd, or one this app
     /// cannot read: then only its agents' own decisions are its own.
     let source: BoardSource?
+    let runs: [BoardRun]
 
     enum CodingKeys: String, CodingKey {
-        case id, lane, title, headline, stages, repo, agents, helpers, focus, since, recent, reviewed, source, authority
+        case id, lane, title, headline, stages, repo, agents, helpers, focus, since, recent, reviewed, source, authority, runs
         case laterRevision = "later_revision"
         case providerApprovals = "provider_approvals"
         case hasProviderApproval = "has_provider_approval"
@@ -277,12 +286,13 @@ struct BoardUnit: Decodable, Hashable, Sendable, Identifiable {
         requestedByPerson = flag(.requestedByPerson)
         reviewKey = ((try? values.decodeIfPresent(String.self, forKey: .reviewKey)) ?? nil).flatMap { $0.isEmpty ? nil : $0 }
         source = (try? values.decodeIfPresent(BoardSource.self, forKey: .source)) ?? nil
+        runs = (try? values.decode([TendLenient<BoardRun>].self, forKey: .runs))?.compactMap(\.value) ?? []
     }
 
     /// The title in words; a key this app does not know falls back to the
     /// focus agent's name.
     var titleText: String {
-        title.words.nonEmpty ?? focus?.label ?? String(localized: "Work")
+        title.words.nonEmpty ?? focus?.label ?? String(localized: "Task")
     }
 
     var headlineText: String? { headline?.words.nonEmpty }
@@ -523,6 +533,22 @@ struct BoardCounts: Decodable, Hashable, Sendable {
     }
 }
 
+struct ScheduledStart: Decodable, Hashable, Identifiable, Sendable {
+    let id: String
+    let title: String
+    let state: String
+    let wait: String?
+
+    var detail: String {
+        switch state {
+        case "starting": String(localized: "Starting")
+        case "sending": String(localized: "Sending")
+        case "uncertain": String(localized: "May already have been sent — check the agent")
+        default: wait.map { ScheduledStartWait(rawValue: $0).text } ?? String(localized: "Waiting for the scheduler")
+        }
+    }
+}
+
 /// `GET /api/device/home`.
 struct DeviceHome: Decodable, Hashable, Sendable {
     let hosts: [BoardHost]
@@ -530,6 +556,7 @@ struct DeviceHome: Decodable, Hashable, Sendable {
     /// Each lane's groups, in the daemon's order.
     private(set) var lanes: [Lane: [BoardGroup]]
     let backlog: [BacklogRecord]
+    let scheduled: [ScheduledStart]
     /// Board entries this app could not read, per lane.
     let undecoded: [Lane: Int]
     /// Whether every host's queue coverage was read: false when the board
@@ -545,7 +572,7 @@ struct DeviceHome: Decodable, Hashable, Sendable {
     let needsAccount: [BoardItem]
 
     enum CodingKeys: String, CodingKey {
-        case hosts, lanes, backlog, counts
+        case hosts, lanes, backlog, scheduled, counts
         case decisionHosts = "decision_hosts"
         case reviewedMarks = "reviewed_marks"
     }
@@ -633,6 +660,7 @@ struct DeviceHome: Decodable, Hashable, Sendable {
         // No host's queue at all says nothing about what is waiting.
         coverageKnown = coverage.map { !$0.isEmpty && $0.count == readHosts.count } ?? false
         backlog = ((try? values.decodeIfPresent([TendLenient<BacklogRecord>].self, forKey: .backlog)) ?? nil)?.compactMap(\.value) ?? []
+        scheduled = (try? values.decode([TendLenient<ScheduledStart>].self, forKey: .scheduled))?.compactMap(\.value) ?? []
         counts = (try? values.decodeIfPresent(BoardCounts.self, forKey: .counts)) ?? nil
         reviewedMarks = (try? values.decodeIfPresent(Bool.self, forKey: .reviewedMarks)) ?? nil ?? false
         // The lanes are the board: without them this is not a board.
@@ -765,6 +793,7 @@ struct DeviceHome: Decodable, Hashable, Sendable {
     func count(_ lane: Lane) -> Int {
         switch lane {
         case .backlog: backlog.count
+        case .scheduled: scheduled.count
         case .yourTurn: counts?.yourTurn ?? (listedCount(.yourTurn) + older.count)
         case .inProgress: counts?.inProgress ?? listedCount(.inProgress)
         // Finished's header counts only its main list (COUNTS.md).

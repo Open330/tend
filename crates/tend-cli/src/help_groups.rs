@@ -32,7 +32,7 @@ pub(crate) const GROUPS: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "Work & layout",
+        "Tasks & layout",
         &[
             "work",
             "workspace",
@@ -74,11 +74,11 @@ pub(crate) fn take_help_all(argv: Vec<OsString>) -> (Vec<OsString>, bool) {
         .iter()
         .any(|arg| arg == "-h" || arg == "--help" || arg == "help");
     let pure = rest.iter().all(|arg| {
-        ["--all", "-h", "--help", "help", "work"]
+        ["--all", "-h", "--help", "help", "work", "task"]
             .iter()
             .any(|word| arg == word)
     });
-    if count("--all") != 1 || !help || !pure || count("work") > 1 {
+    if count("--all") != 1 || !help || !pure || count("work") + count("task") > 1 {
         return (argv, false);
     }
     (

@@ -409,6 +409,17 @@ stays unbound and collaboration tools report that rather than borrow another
 pane's identity. Start such a Codex with `codex --no-daemon` to keep its pane.
 Running `tend mcp` processes keep their old code until the app-server restarts.
 
+## Message agent and Delegate to worker
+
+Use `tend msg send @alias --preview` to see the current mailbox recipient.
+Then use `tend msg send @alias "Your message"` to reach that agent.
+
+Use `tend delegate codex --preview` to see the selected agent or proposed new
+worker. Then use `tend delegate codex "Review the change"` to delegate the
+request. `tend peer` remains available. Use exact pane IDs, role selectors and
+project/task/role paths for advanced targeting. The send resolves the target
+again against the live room.
+
 ## Quiet progress and actionable notifications
 
 A one-way `notice` (`expects_reply=false`) is stored in the mailbox without

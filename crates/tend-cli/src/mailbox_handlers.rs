@@ -72,6 +72,20 @@ pub(super) fn collaboration_mailbox(value: &str) -> Result<RequestMailbox> {
     }
 }
 
+pub(super) fn recipient_label(recipient: &tend::collaboration::Participant) -> String {
+    let name = recipient.alias.as_ref().map_or_else(
+        || recipient.agent_kind.to_string(),
+        |alias| format!("@{alias}"),
+    );
+    let room = &recipient.room;
+    format!(
+        "{name} · {} · {}/{}",
+        room.host,
+        room.socket.as_deref().unwrap_or("default"),
+        recipient.pane
+    )
+}
+
 pub(super) async fn cmd_peers(client: &Client, json: bool) -> Result<()> {
     let room = client
         .collaboration_context(&collaboration_origin(client).await?)
@@ -418,6 +432,7 @@ pub(super) async fn cmd_msg(client: &Client, action: MsgCmd) -> Result<()> {
         MsgCmd::Send {
             target,
             body,
+            preview,
             task_contract,
             supersedes,
             human_action,
@@ -439,6 +454,21 @@ pub(super) async fn cmd_msg(client: &Client, action: MsgCmd) -> Result<()> {
             json,
             full,
         } => {
+            if preview && target.eq_ignore_ascii_case("human") {
+                anyhow::bail!("Use `tend msg attention` to ask the operator. Recipient preview is for agents.");
+            }
+            if preview {
+                let recipient = client
+                    .collaboration_preview_recipient(&origin, &target)
+                    .await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&recipient)?);
+                } else {
+                    println!("Message agent → {}", recipient_label(&recipient));
+                }
+                return Ok(());
+            }
+            let body = body.context("message body is required")?;
             if user_authorized {
                 require_capability(
                     client,

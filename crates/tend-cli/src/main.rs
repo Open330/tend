@@ -154,7 +154,7 @@ enum Cmd {
     /// What needs you, what is working, and one line for the rest.
     ///
     /// Lists your turn (decisions and agents waiting on you) and working
-    /// agents; idle agents fold into one `Idle (N): … · Earlier (M)` line.
+    /// agents, plus counts of idle agents and sessions idle > 1 day.
     /// `--all` shows every agent in the session / window / pane tree.
     Status {
         /// One-shot visual theme override.
@@ -212,9 +212,10 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Send a peer request through dedicated workers, creating one when needed.
+    /// Delegate to worker. Tend can create a worker when needed.
+    #[command(visible_alias = "delegate")]
     Peer(peer_cli::Args),
-    /// Durable request/reply messaging with agents in the current tmux window.
+    /// Message agent through the durable request/reply mailbox.
     #[command(visible_alias = "messages")]
     Msg {
         #[command(subcommand)]
@@ -291,12 +292,14 @@ enum Cmd {
         #[command(subcommand)]
         action: WindowCmd,
     },
-    /// Manage Tend Work and its current tmux Run window.
+    /// Manage tasks and their Runs.
+    #[command(visible_alias = "task")]
     Work {
         #[command(subcommand)]
         action: WorkCmd,
     },
-    /// Manage workspace/project tmux sessions.
+    /// Manage the terminal sessions that host a project's task Runs.
+    #[command(visible_alias = "project")]
     Workspace {
         #[command(subcommand)]
         action: WorkspaceCmd,
@@ -317,8 +320,8 @@ enum Cmd {
     /// Labs: listed by `tend --help --all`.
     #[command(hide = true)]
     Timeline(timeline::Args),
-    /// The Work board: `tend watch` opened on its board screen, tracking Work,
-    /// Runs, external issues, agents and their collaboration.
+    /// Open Home to see tasks, Runs, and work that needs your attention.
+    #[command(visible_alias = "home")]
     Dashboard(dashboard_cmd::Args),
     /// Former name of `tend stats activity`.
     #[command(hide = true)]
@@ -348,7 +351,8 @@ enum Cmd {
     Peek(peek::Args),
     /// Persistent left/right agent tree, with sidebar-aware focus zoom.
     Sidebar(sidebar::Args),
-    /// Fullscreen nested session/window/pane topology of tracked agents.
+    /// Open Explore in its live Watch layout.
+    #[command(visible_alias = "explore")]
     Watch {
         /// Open watch in a popup on the current tmux or rmux server.
         #[arg(long)]
@@ -627,11 +631,18 @@ enum MsgCmd {
         #[arg(long, requires = "json")]
         full: bool,
     },
-    /// Send to `peer`, `%N`, `@alias`, `role:<role>`, or a
-    /// `workspace/work/role[@alias]` path.
+    /// Message agent by @alias, or use `peer` for the room's sole worker.
+    ///
+    /// Advanced targeting accepts an exact pane (%N), role:<role>, or
+    /// a project/task/role[@alias] path.
+    #[command(visible_alias = "agent")]
     Send {
         target: String,
-        body: String,
+        #[arg(required_unless_present = "preview")]
+        body: Option<String>,
+        /// Show the resolved recipient without sending a message.
+        #[arg(long)]
+        preview: bool,
         /// Typed v1 task contract JSON file (requires a supporting daemon).
         #[arg(long)]
         task_contract: Option<PathBuf>,
@@ -1043,12 +1054,10 @@ enum WorkCmd {
     /// external issue, route the Work, and create missing agent sessions.
     /// Re-running converges instead of duplicating.
     Up(work_up::UpArgs),
-    /// Queue a prompt for an agent once it is free, or a new Work for when
-    /// fewer agents are busy. tendd sends each item at most once on its own.
+    /// Scheduled to start. Sends prompts and starts tasks when capacity is available.
     #[command(subcommand)]
     Queue(work_queue_cmd::QueueCmd),
-    /// Add or edit a planned Work in the backlog without launching it.
-    /// `tend work up WORK` later starts it from the plan.
+    /// Add or edit a Planned task. Start it manually with `tend task up TASK`.
     Plan(work_backlog::PlanArgs),
     /// Attach a GitHub issue/PR or Linear issue to a Work record, read from
     /// the tracker without an agent turn.
@@ -1057,9 +1066,9 @@ enum WorkCmd {
     Refresh(work_external::RefreshArgs),
     /// Create a work window with its first agent, or add an agent when it exists.
     Start(agent_launch::WorkStartArgs),
-    /// List tend-managed work windows.
+    /// List tasks with their current Runs.
     List(work_cmds::WorkListArgs),
-    /// Show one work window and its agent panes.
+    /// Show a task, its Run and its results.
     Show(tmux_work::WorkShowArgs),
     /// Report that this agent finished its part of the work, which opens
     /// any `after` edge waiting on it. Run it from the agent's own pane.
@@ -1096,9 +1105,9 @@ enum WorkCmd {
 
 #[derive(Debug, Subcommand)]
 enum WorkspaceCmd {
-    /// List tend-managed workspace sessions.
+    /// List project sessions.
     List(tmux_work::WorkspaceListArgs),
-    /// Show one workspace session with its work windows.
+    /// Show a project session and its task Runs.
     Show(tmux_work::WorkspaceShowArgs),
     /// Close a workspace session, including every work and agent.
     Close(tmux_work::WorkspaceCloseArgs),

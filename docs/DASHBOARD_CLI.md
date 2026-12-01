@@ -1,11 +1,12 @@
-# CLI dashboard
+# Home and Explore in the CLI
 
-`tend dashboard` opens `tend watch` on its **Work board** screen — the same
-screen as `Alt-3` / `:screen board` / `tend watch --screen board`. It reads the
-canonical `WorkSnapshot` the web dashboard uses: persisted Work, its external
-issue, every Run and the agents in it. See [WATCH.md](WATCH.md#screens) for the
-board itself; this page covers the command and what changed when it replaced
-the earlier card console.
+`tend home` opens **Home**. The `tend dashboard` shortcut, `Alt-3` and
+`tend watch --screen board` still open the same task board. Home reads the same
+`WorkSnapshot` as the web dashboard, with saved tasks, linked issues, Runs and
+their agents.
+
+`tend explore` opens **Watch** within **Explore**. `tend watch` opens the
+same screen. [Watch layouts and keys](WATCH.md#screens)
 
 ## Open
 

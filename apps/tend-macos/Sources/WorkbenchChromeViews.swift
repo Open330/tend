@@ -225,7 +225,7 @@ struct WorkspaceTabBar: View {
         case .workBoard:
             String(localized: "Home")
         case .watch:
-            String(localized: "Live Watch")
+            String(localized: "Watch")
         case .inbox:
             String(localized: "Messages")
         case .ask:

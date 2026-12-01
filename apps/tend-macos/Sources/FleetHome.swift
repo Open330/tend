@@ -72,6 +72,10 @@ struct FleetWork: Identifiable, Sendable {
     let title: String
     /// The last path component of the working directory.
     let repo: String?
+    var project: String? {
+        if case .work(let identity) = source { return identity.workspaceID }
+        return repo
+    }
     var lane: FleetLane
     let stages: [FleetWorkStage]
     /// One line: the question for the person, or what is happening now.
@@ -709,8 +713,8 @@ enum FleetTurnItem: Identifiable, Sendable {
 
     var repo: String? {
         switch self {
-        case .decision(let decision): decision.repo
-        case .work(let work): work.repo
+        case .decision(let decision): decision.project
+        case .work(let work): work.project
         }
     }
 
@@ -824,7 +828,7 @@ extension FleetBoard {
     /// is, so the lane's order (the longest wait, the latest change) still
     /// decides which project comes first.
     static func byProject(_ works: [FleetWork]) -> [FleetProjectGroup] {
-        grouped(works, by: \.repo).map { FleetProjectGroup(project: $0.project, works: $0.items) }
+        grouped(works, by: \.project).map { FleetProjectGroup(project: $0.project, works: $0.items) }
     }
 
     /// Your turn's entries grouped by project the same way.
@@ -916,7 +920,7 @@ extension FleetBoard {
     static func filter(_ works: [FleetWork], host: String?, project: String?) -> [FleetWork] {
         works.filter { work in
             (host == nil || work.hostAliases.contains(host!))
-                && (project == nil || work.repo == project)
+                && (project == nil || work.project == project)
         }
     }
 }

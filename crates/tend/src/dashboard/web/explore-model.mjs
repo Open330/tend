@@ -65,11 +65,24 @@ export function paneRows(fleet, attention = null) {
   const rows = [];
   for (const host of Array.isArray(fleet?.hosts) ? fleet.hosts : []) {
     const remote = host.remote || {};
-    const agents = Array.isArray(remote.agents) ? remote.agents.filter((a) => a.pane && a.state !== "stopped") : [];
-    const byPane = new Map();
-    for (const agent of agents) byPane.set(`${agent.tmux_socket || ""}\u0000${agent.pane}`, agent);
+    const agents = Array.isArray(remote.agents) ? remote.agents.filter((agent) => agent.pane) : [];
+    const live = new Map();
+    const stopped = new Map();
+    for (const agent of agents) {
+      const byPane = agent.state === "stopped" ? stopped : live;
+      byPane.set(`${agent.tmux_socket || ""}\u0000${agent.pane}`, agent);
+    }
     for (const pane of Array.isArray(remote.panes) ? remote.panes : []) {
-      const agent = byPane.get(`${pane.socket || ""}\u0000${pane.pane_id}`) || agents.find((a) => a.pane === pane.pane_id && !a.tmux_socket) || null;
+      const key = `${pane.socket || ""}\u0000${pane.pane_id}`;
+      const unbound = `\u0000${pane.pane_id}`;
+      const agent = live.get(key)
+        || agents.find((a) => a.pane === pane.pane_id && !a.tmux_socket && a.state !== "stopped")
+        || null;
+      // Stopped agents still count toward the CLI fold, but Explore keeps
+      // drawing those panes as shells.
+      const sessionAgent = agent || stopped.get(key) || stopped.get(unbound);
+      const idleSince = (sessionAgent?.state === "idle" || sessionAgent?.state === "stopped")
+        && !sessionAgent.awaiting_reply ? sessionAgent.last_activity_at : null;
       const status = statusOf(agent);
       rows.push({
         id: `${host.alias}:${pane.socket || ""}:${pane.pane_id}`,
@@ -113,6 +126,8 @@ export function paneRows(fleet, attention = null) {
             }
           : null,
         status,
+        hasSessionAgent: Boolean(sessionAgent),
+        idleSince,
         group: groupOf(status),
         attention: agent ? needsAttention(status, attention, `${host.alias}\u0000${agent.agent_session_id || ""}`, agent) : false,
         since: agent?.state_entered_at || agent?.last_activity_at || null,
@@ -241,7 +256,7 @@ export const PINNED_ATTENTION_LIMIT = 5;
 /// `&wsocket=`) narrows it to that workspace's session; `empty` is then
 /// "noWorkspace" when no live session matches, so a stale link never
 /// silently shows everything.
-export function exploreSections(fleet, { show = "all", query = "", grouping = "host", sort = DEFAULT_EXPLORE_SORT, attention = null, workspace = null } = {}) {
+export function exploreSections(fleet, { show = "all", query = "", grouping = "host", sort = DEFAULT_EXPLORE_SORT, attention = null, workspace = null, now = Date.now() } = {}) {
   sort = exploreSortOf(sort);
   const all = paneRows(fleet, attention);
   const every = workspace?.workspace ? all.filter((row) => inWorkspace(row, workspace)) : all;
@@ -252,7 +267,17 @@ export function exploreSections(fleet, { show = "all", query = "", grouping = "h
     .sort((a, b) => comparePanes(a, b, sort));
   const filtering = Boolean(query) || show !== "all" || Boolean(workspace?.workspace);
   const empty = all.length === 0 ? "none" : every.length === 0 ? "noWorkspace" : rows.length === 0 ? "noMatch" : null;
-  const base = { total: rows.length, all: every.length, filtering, empty, sort };
+  const sessions = new Map();
+  if (!filtering) {
+    for (const row of rows) {
+      if (!row.hasSessionAgent) continue;
+      const key = JSON.stringify([row.host, row.socket, row.sessionId || row.session]);
+      const idle = now - Date.parse(row.idleSince) > 24 * 60 * 60 * 1000;
+      sessions.set(key, (sessions.get(key) ?? true) && idle);
+    }
+  }
+  const earlierSessions = [...sessions.values()].filter(Boolean).length;
+  const base = { total: rows.length, all: every.length, filtering, empty, sort, earlierSessions };
   const hosts = Array.isArray(fleet?.hosts) ? fleet.hosts : [];
   if (grouping === "status") {
     return {

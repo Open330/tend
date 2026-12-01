@@ -80,10 +80,14 @@ function hostsOf(fleet) {
 function agentsOf(host) {
   const agents = Array.isArray(host?.remote?.agents) ? host.remote.agents : [];
   const panes = Array.isArray(host?.remote?.panes) ? host.remote.panes : [];
-  const pathOf = new Map(panes.map((pane) => [`${pane.socket || ""}\u0000${pane.pane_id}`, pane.current_path]));
+  const byPane = new Map(panes.map((pane) => [`${pane.socket || ""}\u0000${pane.pane_id}`, pane]));
   return agents
     .filter((agent) => !isPaneless(agent) && agent.state !== "stopped")
-    .map((agent) => ({ ...agent, project_path: pathOf.get(`${agent.tmux_socket || ""}\u0000${agent.pane}`) || agent.cwd || null }));
+    .map((agent) => {
+      const pane = byPane.get(`${agent.tmux_socket || ""}\u0000${agent.pane}`);
+      return { ...agent, project_path: pane?.current_path || agent.cwd || null,
+        project_workspace: pane?.work_id && pane.workspace_id || null };
+    });
 }
 
 /// Which product an agent is, for its mark: the logos Tend for Mac ships.
@@ -238,7 +242,7 @@ function decisionUnit(item, host, index) {
       title: needed || String(item.body || ""),
       detail: needed ? String(item.body || "") : "",
       since: item.created_at || null,
-      project: system ? TEND_PROJECT : repoOf(found?.agent?.cwd),
+      project: system ? TEND_PROJECT : (item.work_id && item.workspace_id) || found?.agent?.project_workspace || repoOf(found?.agent?.cwd),
       pane: remote ? null : item.from_pane || null,
       socket: remote ? null : found?.agent?.tmux_socket || null,
       agentKind: found?.agent?.kind || null,
@@ -273,7 +277,7 @@ function decisionUnit(item, host, index) {
       title: needed || String(item.summary || ""),
       detail: needed ? String(item.summary || "") : "",
       since: item.requested_at || null,
-      project: repoOf(found?.agent?.cwd) || (target.kind === "work" ? String(target.workspace || "") : ""),
+      project: (target.kind === "work" && target.workspace) || found?.agent?.project_workspace || repoOf(found?.agent?.cwd),
       generation: Number.isInteger(item.generation) ? item.generation : null,
       askerSession: target.session_id || null,
       work: target.work ? { workspace: target.workspace || null, work: String(target.work) } : null,
@@ -299,7 +303,7 @@ function agentUnit(agent, host, lane, overrides = {}) {
     stages: [{ name: kindName(agent.kind), state: stage }],
     agentKind: agent.kind || null,
     product: productOf(agent.kind),
-    project: repoOf(agent.project_path || agent.cwd),
+    project: agent.project_workspace || repoOf(agent.project_path || agent.cwd),
     since: agent.state_entered_at || agent.last_activity_at || null,
     pane: agent.pane || null,
     socket: agent.tmux_socket || null,
@@ -377,7 +381,7 @@ function decidedUnit(item, host, now) {
     note: item.kind === "review" ? firstLine(disposition.note) : firstLine(item.answer),
     by: disposition?.by?.label || null,
     since: (item.kind === "review" ? disposition.at : item.answered_at) || null,
-    project: "",
+    project: item.target?.workspace || item.workspace_id || "",
     // An accepted result that closed its task (`work_accept_done_v1`):
     // the task, for Create PR and Clean up; or why the task stayed open.
     task: taskOf(item),
@@ -642,6 +646,7 @@ function serverUnit(item) {
     lane,
     id: item.id,
     source: item.source || null,
+    runs: Array.isArray(item.runs) ? item.runs : [],
     laterID: item.authority || item.id,
     laterRevision: item.later_revision,
     focus: focus ? serverAgent(focus) : null,
@@ -656,7 +661,7 @@ function serverUnit(item) {
     agentKind: focus?.kind || null,
     product: productOf(item.agent_kinds?.[0] || focus?.kind),
     products: [...new Set((item.agent_kinds || []).map(productOf).filter(Boolean))],
-    project: item.repo || "",
+    project: item.project || item.source?.workspace || item.repo || "",
     since: item.shown_time || item.since || null,
     pane: focus?.local ? focus.pane || null : null,
     socket: focus?.local ? focus.socket || null : null,
@@ -699,7 +704,7 @@ function serverDecision(item, sections) {
     laterRevision: item.later_revision,
     older: item.older === true,
     overdue: item.overdue === true,
-    project: item.system ? TEND_PROJECT : item.repo || "",
+    project: item.system ? TEND_PROJECT : item.project || unit.project || item.repo || "",
     actionable: item.actionable !== false,
     system: item.system === true,
     pane: asker ? asker.pane : unit.pane,
@@ -813,8 +818,12 @@ export function fromServerBoard(server, { history = null, filter = {}, now = Dat
   }
   const reviewedCount = result.finished.folds.reviewed.length;
   const counts = server?.counts || {};
+  const scheduled = Array.isArray(server?.scheduled) ? server.scheduled : [];
+  const local = (server?.hosts || []).find((host) => host.local);
   return {
     server: true,
+    scheduled: scheduled.filter((item) => (!filter.host || filter.host === local?.alias)
+      && (!filter.project || item.project === filter.project)),
     lanes: result,
     // The badge: Your turn as tendd counts it, never narrowed by a filter.
     yourTurn: Number.isInteger(counts.your_turn) ? counts.your_turn : lanes.needsYou.filter((u) => !u.unanswerable).length,
@@ -825,9 +834,10 @@ export function fromServerBoard(server, { history = null, filter = {}, now = Dat
     agentCount: Number(server?.agent_count) || 0,
     // Hosts registered in observe mode: nothing is sent to their agents.
     observeHosts: sections.filter((s) => !s.local && s.control === false).map((s) => s.alias),
-    backlog: (Array.isArray(server?.backlog) ? server.backlog : []).filter((b) => !filter.project || b.project === filter.project),
+    backlog: (Array.isArray(server?.backlog) ? server.backlog : []).filter((item) =>
+      (!filter.host || filter.host === local?.alias) && (!filter.project || item.project === filter.project)),
     reviewedCount,
-    empty: LANES.every((lane) => lanes[lane].length === 0) && !fyi.length && !deferred.length && !account.length && !(server?.backlog || []).length,
+    empty: LANES.every((lane) => lanes[lane].length === 0) && !fyi.length && !deferred.length && !account.length && !(server?.backlog || []).length && !scheduled.length,
   };
 }
 

@@ -321,7 +321,7 @@ struct TendSidebar: View {
                     Button {
                         model.select(.watch)
                     } label: {
-                        Label("Open Live Watch", systemImage: "rectangle.on.rectangle")
+                        Label("Open Watch", systemImage: "rectangle.on.rectangle")
                     }
                     Button {
                         model.presentHostRegistration()
@@ -791,6 +791,19 @@ struct TendSidebar: View {
         }
     }
 
+    private var earlierWatchSessions: Int {
+        guard filterText.isEmpty, statusScope == .all else { return 0 }
+        let cutoff = Date().addingTimeInterval(-24 * 60 * 60)
+        return model.executionSnapshot.watchHosts.flatMap(\.sessions).count { session in
+            let agents = session.windows.flatMap(\.panes).compactMap(\.agent)
+            return !agents.isEmpty && agents.allSatisfy { agent in
+                guard agent.state == "idle" || agent.state == "stopped", agent.awaitingReply == nil,
+                      let lastActivity = agent.lastActivityAt.flatMap(TendUsageTimestamp.parse) else { return false }
+                return lastActivity < cutoff
+            }
+        }
+    }
+
     @ViewBuilder
     private func shellActions(for session: TendSession) -> some View {
         Button(session.attachedClients == 0 ? "Reconnect to Shell" : "Open Shell") {
@@ -803,6 +816,13 @@ struct TendSidebar: View {
 
     @ViewBuilder
     private var watchContextualRows: some View {
+        let earlier = earlierWatchSessions
+        if earlier > 0 {
+            Text(earlier == 1 ? String(localized: "\(earlier) session idle > 1 day") : String(localized: "\(earlier) sessions idle > 1 day"))
+                .font(TendType.meta)
+                .foregroundStyle(.secondary)
+                .help("Shift+E toggles idle sessions in CLI Watch.")
+        }
         if model.executionSnapshot.watchHosts.allSatisfy({ $0.paneCount == 0 }) {
             Section("Execution topology") {
                 ExploreEmptyState(model: model)
@@ -1199,7 +1219,7 @@ private struct NativeWatchRow: View {
                 .foregroundStyle(attentionCount > 0 ? Color.orange : Color.accentColor)
                 .frame(width: 18)
             VStack(alignment: .leading, spacing: 2) {
-                Text("Live Watch")
+                Text("Watch")
                 Text("\(hostCount) hosts · \(paneCount) panes")
                     .font(TendType.meta)
                     .foregroundStyle(.secondary)

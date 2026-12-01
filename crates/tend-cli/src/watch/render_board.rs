@@ -19,7 +19,8 @@ fn board_block(
     theme: WatchThemeSpec,
 ) -> Block<'static> {
     use std::fmt::Write as _;
-    let mut title = format!(" Board · {works} Works · {waiting} need you ");
+    let task_label = if works == 1 { "task" } else { "tasks" };
+    let mut title = format!(" Home · {works} {task_label} · {waiting} need you ");
     // Totals describe the rows on screen; executions no Work claims are said
     // apart so the board never reads as everything that is running.
     if app.board.unlinked() > 0 {

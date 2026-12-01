@@ -240,6 +240,7 @@ final class TaskRecordModel: ObservableObject {
     }
 
     @Published private(set) var start: Start = .pending
+    @Published private(set) var checkout: TendTaskCheckout?
     @Published private(set) var evidence: [TendEvidence] = []
     /// Pull requests on screen when a read began, kept until it lands: an
     /// accepted result leaves the queue before its record is read again.
@@ -251,6 +252,7 @@ final class TaskRecordModel: ObservableObject {
         guard identity != self.identity || again else { return }
         if identity != self.identity {
             start = identity == nil ? .none : .pending
+            checkout = nil
             evidence = []
             held = []
         }
@@ -265,9 +267,11 @@ final class TaskRecordModel: ObservableObject {
         Task {
             let next: Start
             var reviews: [TendReviewItem]?
+            var observedCheckout: TendTaskCheckout?
             do {
                 if let read = try await client.workRecordShow(identity) {
                     let checkout = read.record?.plan?.checkout
+                    observedCheckout = checkout
                     if read.record?.plan?.checkoutUnreadable == true {
                         next = .unreadable(String(localized: "This task's start record can't be used"))
                     } else if let checkout, checkout.startSnapshot != nil {
@@ -287,6 +291,7 @@ final class TaskRecordModel: ObservableObject {
             }
             guard self.token == token else { return }
             if start != next { start = next }
+            if checkout != observedCheckout { checkout = observedCheckout }
             // Only a read with its review list replaces what is known, and
             // only then do the links held across it go.
             if let reviews {
@@ -294,6 +299,67 @@ final class TaskRecordModel: ObservableObject {
                 if evidence != fresh { evidence = fresh }
                 held = []
             }
+        }
+    }
+}
+
+/// The execution details for each window that participates in the task.
+private struct TaskRunSection: View {
+    let group: TendWorkGroup
+    let localHost: String
+    let checkout: TendTaskCheckout?
+
+    private struct Window: Hashable {
+        let host: String
+        let local: Bool
+        var socket: String? = nil
+        var session: String? = nil
+        var window: String? = nil
+    }
+
+    var body: some View {
+        let live = Dictionary(grouping: group.participants) { agent in
+            Window(host: agent.host.alias, local: agent.host.local, socket: agent.pane?.endpointSocket,
+                   session: agent.pane?.stableSessionID, window: agent.pane?.stableWindowID)
+        }
+        let matching = live.keys.filter { key in
+            key.local && key.window != nil && key.window == group.pipelineRun?.windowID
+        }
+        let durable = group.pipelineRun.map { run in
+            matching.count == 1 ? matching[0] : Window(host: localHost, local: true, window: run.windowID)
+        }
+        let windows = Set(live.keys).union(durable.map { [$0] } ?? []).sorted {
+            ($0.host, $0.socket ?? "", $0.session ?? "", $0.window ?? "")
+                < ($1.host, $1.socket ?? "", $1.session ?? "", $1.window ?? "")
+        }
+        ForEach(windows, id: \.self) { window in
+            let run = window == durable ? group.pipelineRun : nil
+            let agents = live[window] ?? []
+            let terminals = Set(agents.compactMap { agent -> String? in
+                guard let pane = agent.pane, !pane.session.isEmpty,
+                      !pane.windowIndex.isEmpty, !pane.paneIndex.isEmpty else { return nil }
+                return "\(pane.session):\(pane.windowIndex).\(pane.paneIndex)"
+            }).sorted()
+            let path = ([run?.cwd] + agents.map { $0.pane?.currentPath ?? $0.agent.cwd })
+                .compactMap { $0 }.first { !$0.isEmpty }
+            let branch = window.local && path == checkout?.path ? checkout?.branch : nil
+            TaskSection(title: run.map { LocalizedStringKey("Run · \($0.generation)") } ?? "Run") {
+                VStack(alignment: .leading, spacing: 6) {
+                    detail("Host", window.host)
+                    if let path { detail("Checkout", path) }
+                    if let branch { detail("Branch", branch) }
+                    if !terminals.isEmpty { detail("Terminal", terminals.joined(separator: ", ")) }
+                }
+                .font(TendType.meta)
+            }
+        }
+    }
+
+    private func detail(_ label: LocalizedStringKey, _ value: String) -> some View {
+        LabeledContent {
+            Text(verbatim: value).textSelection(.enabled)
+        } label: {
+            Text(label)
         }
     }
 }
@@ -329,6 +395,7 @@ struct TaskResultSection: View {
     let viewChanges: ((TaskStart?) -> Void)?
     /// Reads each reported result's changes on its host; nil shows none.
     var model: AppModel? = nil
+    var runGroup: TendWorkGroup? = nil
     /// Create PR and Clean up once the task's result is accepted (C2-C),
     /// given the task's open results as a refresh key.
     var finish: ((String) -> TaskFinishRow)? = nil
@@ -362,6 +429,9 @@ struct TaskResultSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
+            if let runGroup, let model {
+                TaskRunSection(group: runGroup, localHost: model.localHostAlias, checkout: record.checkout)
+            }
             if !questions.isEmpty {
                 TaskSection(title: "Your turn") {
                     VStack(alignment: .leading, spacing: 8) {

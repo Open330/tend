@@ -86,6 +86,19 @@ pub(super) async fn cmd_status(
     // The same session / window / pane tree `status --json` and `watch`
     // show, built from every host's panes (grouped `~view~` sessions fold
     // onto their base). Row inputs are grouped by host like `--json`.
+    let topology = tend::TopologySnapshot::build(now, topology_inputs(panes), agents);
+    println!(
+        "{}",
+        render_status_tree(&topology, now, theme, terminal_width())
+    );
+    if let Some(sources) = sources {
+        println!("{sources}");
+    }
+    print_folded_cards(client).await;
+    Ok(())
+}
+
+pub(super) fn topology_inputs(panes: Vec<tend::tmux::PaneInfo>) -> Vec<tend::TopologyInput> {
     let mut by_host: std::collections::BTreeMap<
         String,
         (tend::HostKind, Vec<tend::tmux::PaneInfo>),
@@ -98,20 +111,10 @@ pub(super) async fn cmd_status(
             .1
             .push(pane);
     }
-    let inputs = by_host
+    by_host
         .into_values()
         .map(|(host, panes)| tend::TopologyInput::new(host, panes))
-        .collect();
-    let topology = tend::TopologySnapshot::build(now, inputs, agents);
-    println!(
-        "{}",
-        render_status_tree(&topology, now, theme, terminal_width())
-    );
-    if let Some(sources) = sources {
-        println!("{sources}");
-    }
-    print_folded_cards(client).await;
-    Ok(())
+        .collect()
 }
 
 async fn print_folded_cards(client: &Client) {

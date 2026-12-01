@@ -282,7 +282,7 @@ struct TendApp: App {
                 Button("Start task") { model.presentStartTask() }
                     .keyboardShortcut("n", modifiers: [.command, .option])
                     .disabled(!commandState.isConnected || commandState.isStartingWork)
-                Button("Open Live Watch") { model.select(.watch) }
+                Button("Open Watch") { model.select(.watch) }
                     .keyboardShortcut("w", modifiers: [.command, .control])
                 // ⌘T opens a terminal tab in every terminal and agent
                 // workbench (Terminal, Ghostty, iTerm, Orca).

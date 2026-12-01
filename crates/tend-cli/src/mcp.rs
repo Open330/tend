@@ -2819,6 +2819,73 @@ fn peer_worker_route(
     Ok((selection, worker_program))
 }
 
+/// Read-only CLI preview. Reuse normal routing, including primary-to-worker
+/// substitution, but leave worker acquisition and delivery to the send.
+pub(crate) async fn preview_peer(
+    client: &Client,
+    args: &Value,
+    config: &tend::config::Config,
+) -> std::result::Result<String, String> {
+    let (kind, _) = peer_call_contract(args).map_err(str::to_owned)?;
+    let origin = resolve_collaboration_origin(client).await?;
+    let room = client
+        .collaboration_context(&origin)
+        .await
+        .map_err(|e| e.to_string())?;
+    let target = review_provider_target(
+        args["target"].as_str().unwrap_or("auto"),
+        kind,
+        room.current.agent_kind,
+    );
+    let resolve = |target: String| {
+        let origin = &origin;
+        async move {
+            client
+                .collaboration_preview_recipient(origin, &target)
+                .await
+                .map(|recipient| crate::mailbox_handlers::recipient_label(&recipient))
+                .map_err(|error| error.to_string())
+        }
+    };
+    if tend::collaboration::parse_slot_path(target).is_some() {
+        if args["context_bound"] == true {
+            return Err("context_bound requires an exact pane or alias".into());
+        }
+        return resolve(target.to_owned()).await;
+    }
+    let (selection, worker_program) = peer_worker_route(&room, target, args)?;
+    if let Some(selection) = selection {
+        let logical = args["context_bound"] != true
+            && args["user_authorized"] != true
+            && worker_program.is_none()
+            && names_a_slot(target);
+        if logical {
+            if let Ok(description) = resolve(target.to_owned()).await {
+                return Ok(description);
+            }
+        }
+        return resolve(format!("pane:{}", selection.pane)).await;
+    }
+    let spawn_target = match worker_program {
+        Some(program) => program.label(),
+        None => target,
+    };
+    let program = peer_spawn_program(args, &room.current, spawn_target, &config.mcp.guide)?;
+    if !args
+        .get("spawn_if_missing")
+        .and_then(Value::as_bool)
+        .unwrap_or(config.collaboration.auto_spawn_workers)
+    {
+        return Err(format!(
+            "No eligible {target} worker is available and automatic creation is disabled."
+        ));
+    }
+    Ok(format!(
+        "new {} worker if no existing worker becomes available",
+        program.label()
+    ))
+}
+
 /// Whether `target` names a collaboration slot (`@alias`, `alias:`,
 /// `role:`, or a `workspace/work/role` path) rather than a pane, a provider
 /// (`@codex`) or the reserved `@peer` routing words.
@@ -7274,6 +7341,24 @@ mod tests {
             )
             .await
             .unwrap();
+        let direct = client
+            .collaboration_preview_recipient(&origin, "%3")
+            .await
+            .unwrap();
+        assert_eq!(direct.agent_session_id, "slot-primary");
+        let delegated = preview_peer(
+            &client,
+            &json!({"target":"%3","intent":"question","spawn_if_missing":false}),
+            &tend::config::Config::default(),
+        )
+        .await
+        .unwrap();
+        assert!(delegated.ends_with("/%2"), "{delegated}");
+        assert!(client
+            .collaboration_list(&origin, RequestMailbox::Sent)
+            .await
+            .unwrap()
+            .is_empty());
         let tool = |target: &str| {
             json!({"jsonrpc":"2.0", "id":1,"method":"tools/call",
             "params":{"name":"tend_call_peer","arguments":{
@@ -7311,7 +7396,8 @@ mod tests {
             &tend::config::Config::default(),
             crate::peer_cli::Args {
                 target: "%3".into(),
-                body: "CLI worker routing regression".into(),
+                body: Some("CLI worker routing regression".into()),
+                preview: false,
                 intent: "question".into(),
                 execute: false,
                 context_bound: false,
