@@ -563,19 +563,23 @@ async fn close_older(
     }
     let items: Vec<_> = preview
         .hosts
-        .into_iter()
+        .iter()
         .flat_map(|host| {
             host.items
-                .into_iter()
+                .iter()
                 .filter(|entry| entry.status == Status::Eligible)
                 .map(move |entry| Target {
                     host: host.host.clone(),
-                    item: entry.item,
+                    item: entry.item.clone(),
                 })
         })
         .collect();
     if preview_only || items.is_empty() {
-        return Ok(());
+        return if from_file {
+            emit_older(&preview, json)
+        } else {
+            Ok(())
+        };
     }
     if !from_file {
         if json || !std::io::stdin().is_terminal() {
@@ -589,7 +593,25 @@ async fn close_older(
             return Ok(());
         }
     }
-    let outcome = client.home_older(&Request::Confirm { items }).await?;
+    let confirmed = client.home_older(&Request::Confirm { items }).await?;
+    let mut hosts: std::collections::BTreeMap<_, Vec<_>> = confirmed
+        .hosts
+        .into_iter()
+        .map(|host| (host.host, host.items))
+        .collect();
+    for host in preview.hosts {
+        hosts.entry(host.host).or_default().extend(
+            host.items
+                .into_iter()
+                .filter(|receipt| receipt.status == Status::Kept),
+        );
+    }
+    let outcome = Outcome::new(
+        hosts
+            .into_iter()
+            .map(|(host, items)| tend::collaboration::older::HostReceipt { host, items })
+            .collect(),
+    );
     emit_older(&outcome, json)
 }
 
@@ -600,7 +622,19 @@ fn emit_older(outcome: &tend::collaboration::older::Outcome, json: bool) -> Resu
         return Ok(());
     }
     for host in &outcome.hosts {
-        println!("{}", host.host);
+        let mut categories = std::collections::BTreeMap::new();
+        for receipt in &host.items {
+            *categories.entry(receipt.item.kind).or_insert(0) += 1;
+        }
+        let counts = categories
+            .into_iter()
+            .map(|(kind, n)| format!("{} ({n})", kind.label()))
+            .collect::<Vec<_>>();
+        println!(
+            "{} · {}",
+            tend::fleet::sanitize_terminal_text(&host.host),
+            counts.join(" · ")
+        );
         for receipt in &host.items {
             let status = match receipt.status {
                 Status::Eligible => "eligible",
@@ -613,11 +647,11 @@ fn emit_older(outcome: &tend::collaboration::older::Outcome, json: bool) -> Resu
                 .as_deref()
                 .or(receipt.title.as_deref())
                 .unwrap_or("");
-            println!(
-                "  {}  {}  {status}  {detail}",
-                receipt.item.kind.label(),
-                receipt.item.id
-            );
+            let detail =
+                tend::fleet::sanitize_terminal_text(detail).replace(['\n', '\r', '\t'], " ");
+            let id = tend::fleet::sanitize_terminal_text(&receipt.item.id)
+                .replace(['\n', '\r', '\t'], " ");
+            println!("  {}  {id}  {status}  {detail}", receipt.item.kind.label());
         }
     }
     println!(

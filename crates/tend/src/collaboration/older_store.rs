@@ -89,22 +89,7 @@ impl CollaborationStore {
                 ));
                 continue;
             }
-            let mut receipt = older::Receipt {
-                item,
-                status: older::Status::Eligible,
-                title: Some(
-                    request
-                        .decision
-                        .as_ref()
-                        .and_then(|decision| decision.needed.as_deref())
-                        .filter(|text| !text.trim().is_empty())
-                        .unwrap_or(&request.body)
-                        .chars()
-                        .take(240)
-                        .collect(),
-                ),
-                reason: None,
-            };
+            let mut receipt = eligible_receipt(item, request);
             if action.confirm
                 && ((kind == older::Kind::Fyi && request.seen.is_some())
                     || request
@@ -150,6 +135,21 @@ impl CollaborationStore {
             self.publish_change();
         }
         Ok(receipts)
+    }
+}
+
+fn eligible_receipt(item: older::Fence, request: &CollaborationRequest) -> older::Receipt {
+    let title = request
+        .decision
+        .as_ref()
+        .and_then(|decision| decision.needed.as_deref())
+        .filter(|text| !text.trim().is_empty())
+        .unwrap_or(&request.body);
+    older::Receipt {
+        item,
+        status: older::Status::Eligible,
+        title: Some(older::preview_title(title)),
+        reason: None,
     }
 }
 

@@ -3062,7 +3062,7 @@ function render() {
   // "No tasks yet" also promises a started agent shows up here: only
   // with an agent inventory read: the board or the Fleet snapshot (a
   // queue-only read keeps the plain lanes).
-  const nothing = board.empty && quiet && !board.partial && Boolean(state.data.decisions || state.data.server) && Boolean(state.data.server || state.data.fleet) && historyComplete(state.data.history, (state.data.server?.hosts || state.data.fleet?.hosts || []).map((host) => host.alias)) && !board.reviewedCount;
+  const nothing = board.empty && !state.olderBatch && quiet && !board.partial && Boolean(state.data.decisions || state.data.server) && Boolean(state.data.server || state.data.fleet) && historyComplete(state.data.history, (state.data.server?.hosts || state.data.fleet?.hosts || []).map((host) => host.alias)) && !board.reviewedCount;
   $("empty-board").hidden = !nothing;
   $("empty-start-hint").hidden = canWrite() && Boolean(state.data.access?.capabilities?.work_start);
   lanes.hidden = nothing;
@@ -3434,6 +3434,12 @@ function revealLinkedItem() {
   if (!id || state.revealed === link || !state.board) return;
   const unit = findUnit(id, host);
   if (!unit || unit.lane !== "needsYou") {
+    const other = findIn(currentBoard({ filtered: false }), id, host);
+    if (other?.lane === "needsYou" && state.board.turnTargeting && !state.allTurns && !other.mine) {
+      state.allTurns = true;
+      render();
+      return;
+    }
     const review = reviewReturnTarget(homeReturnPath(window.location.hash));
     if (!review || !(state.data.server || state.data.decisions)) return;
     if ((state.filter.host || state.filter.project)

@@ -7,7 +7,6 @@ pub const CAPABILITY: &str = "decision_older_v1";
 pub const MIN_AGE: Duration = Duration::hours(72);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Fence {
     pub id: String,
     pub kind: Kind,
@@ -139,6 +138,11 @@ pub(crate) fn is_old(at: OffsetDateTime, now: OffsetDateTime) -> bool {
     now - at >= MIN_AGE
 }
 
+pub(super) fn preview_title(value: &str) -> String {
+    let text = crate::fleet::sanitize_terminal_text(value);
+    text.chars().take(240).collect::<String>()
+}
+
 /// Non-blocking results from standalone sessions. Work and delegated
 /// results have their own acceptance/finish workflow, even without options.
 pub(crate) fn non_blocking_result(item: &crate::review::ReviewItem) -> bool {
@@ -244,7 +248,7 @@ async fn review_result(
     Receipt {
         item,
         status,
-        title: Some(result.summary.chars().take(240).collect()),
+        title: Some(preview_title(&result.summary)),
         reason: None,
     }
 }

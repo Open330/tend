@@ -1825,3 +1825,51 @@ test("remote Retry reconciles its lost response before offering another action",
     await home.refresh();
   }
 });
+
+test("Bulk Older confirms only eligible generations and reports kept items separately", async () => {
+  const question = (id, body, mine) => ({
+    type: "decision", host: "mba", local: true, older: true, mine,
+    entry: { kind: "human_request", request_id: id, body, generation: 7 },
+  });
+  status.home = 200;
+  serverBoard = {
+    turn_targeting: true,
+    bulk_older: true,
+    counts: { your_turn: 2 },
+    lanes: { needs_you: { groups: [{ items: [
+      question("older-gone", "Old eligible question", true),
+      question("older-live", "Old live question", false),
+    ] }] } },
+  };
+  await home.refresh();
+  const lanes = document.getElementById("lanes");
+  const press = (text) => {
+    const control = find(lanes, (n) => n.tag === "button" && n.text.trim() === text);
+    assert.ok(control, text);
+    control.click();
+  };
+  press("All (2)");
+  press("Older (2)");
+  const eligible = { id: "older-gone", generation: 7, kind: "question", title: "Old eligible question" };
+  postPlan.push({ status: 200, body: { kept: 1, hosts: [{ host: "mba", items: [
+    { ...eligible, status: "eligible" },
+    { id: "older-live", generation: 7, kind: "question", status: "kept", reason: "asker is still live" },
+  ] }] } });
+  press("Close up to 2…");
+  await settle();
+  assert.deepEqual(JSON.parse(posts.at(-1).init.body), {
+    action: "preview", selection: [{ host: "mba", id: "older-gone" }, { host: "mba", id: "older-live" }],
+  });
+  assert.match(lanes.text, /1 will be kept/);
+  postPlan.push({ status: 200, body: { kept: 0, removed: 1, unconfirmed: 0, hosts: [
+    { host: "mba", items: [{ ...eligible, status: "removed" }] },
+  ] } });
+  press("Close or mark reviewed (1)");
+  await settle();
+  assert.deepEqual(JSON.parse(posts.at(-1).init.body), {
+    action: "confirm", items: [{ host: "mba", item: { id: "older-gone", kind: "question", generation: 7 } }],
+  });
+  assert.match(lanes.text, /1 removed · 1 kept/);
+  status.home = 404;
+  serverBoard = null;
+});

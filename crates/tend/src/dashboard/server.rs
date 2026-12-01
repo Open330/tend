@@ -3807,6 +3807,78 @@ mod tests {
     /// console question answered over Fleet, and every way a remote answer
     /// is refused before anything is sent.
     #[tokio::test]
+    async fn bulk_older_reports_the_owner_and_keeps_unreachable_items() {
+        use crate::collaboration::older::{Outcome, Receipt, Status};
+        use crate::fleet::{
+            FleetCommandResult, FleetHostState, HostAccessMode, FLEET_DECISION_OLDER_CAPABILITY,
+        };
+
+        let store = Arc::new(crate::fleet::FleetStore::new());
+        for (alias, state, mode) in [
+            ("owner", FleetHostState::Online, HostAccessMode::Control),
+            ("offline", FleetHostState::Offline, HostAccessMode::Control),
+            ("observe", FleetHostState::Online, HostAccessMode::Observe),
+        ] {
+            let mut host = fleet_host(alias, "test");
+            host.state = state;
+            host.mode = mode;
+            host.capabilities
+                .push(FLEET_DECISION_OLDER_CAPABILITY.into());
+            store.upsert_host(host).await;
+        }
+        let (fleet, mut commands) = FleetRuntime::new(store);
+        let listener = tokio::spawn(async move {
+            let command = commands.recv().await.unwrap();
+            assert_eq!(command.host, "owner");
+            let FleetOperation::DecisionOlder { action } = command.operation else {
+                panic!("expected Older on the owning host");
+            };
+            assert!(action.confirm);
+            assert_eq!(action.items.len(), 1);
+            assert_eq!(action.items[0].generation, 8);
+            let mut receipt = Receipt::kept(action.items[0].clone(), "fixture");
+            receipt.status = Status::Removed;
+            receipt.reason = None;
+            command
+                .reply
+                .send(Ok(FleetCommandResult::decision_older(vec![receipt])))
+                .unwrap();
+        });
+        let app = router(state_with_token("older-test").with_fleet(Some(fleet)));
+        let body = json!({
+            "action": "confirm", "items": [
+                {"host": "owner", "item": {"id": "question-a", "kind": "question", "generation": 8}},
+                {"host": "offline", "item": {"id": "question-b", "kind": "question", "generation": 2}},
+                {"host": "observe", "item": {"id": "question-c", "kind": "question", "generation": 0}}
+            ]
+        });
+        let request = |authenticated| {
+            let request = Request::post("/api/decisions/older")
+                .header(header::CONTENT_TYPE, "application/json");
+            let request = if authenticated {
+                request.header(header::AUTHORIZATION, "Bearer older-test")
+            } else {
+                request
+            };
+            request.body(Body::from(body.to_string())).unwrap()
+        };
+        let anonymous = app.clone().oneshot(request(false)).await.unwrap();
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+        let response = app.oneshot(request(true)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let outcome: Outcome = serde_json::from_value(body_json(response).await).unwrap();
+        assert_eq!(
+            (outcome.removed, outcome.kept, outcome.unconfirmed),
+            (1, 2, 0)
+        );
+        assert_eq!(
+            outcome.hosts[0].items[0].reason.as_deref(),
+            Some("host is unreachable")
+        );
+        listener.await.unwrap();
+    }
+
+    #[tokio::test]
     #[allow(clippy::too_many_lines)] // one fake Fleet, every host kind
     async fn the_decision_queue_covers_fleet_hosts_and_answers_only_their_console() {
         use crate::collaboration::{HumanAction, NewRequest};
