@@ -323,6 +323,13 @@ async fn review_dispose(
     }
     let may_close = disposition == crate::review::DispositionKind::Accepted
         && by.kind == crate::review::ActorKind::User;
+    if may_close {
+        if let Ok(item) = ctx.reviews.get(id.clone()).await {
+            if item.is_open() && crate::turn_result::stale(&ctx.store, &item).await {
+                return Response::err(crate::turn_result::STALE);
+            }
+        }
+    }
     let decided = match submitted {
         // The keyed path (`decision_submission_v1`), under the same rules.
         Some((generation, submission)) => {

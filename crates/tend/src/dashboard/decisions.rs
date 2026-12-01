@@ -734,6 +734,12 @@ async fn review_local(
             "that option is not one this item offers".into(),
         );
     }
+    if decision.disposition == crate::review::DispositionKind::Accepted
+        && item.is_open()
+        && crate::turn_result::stale(&state.store, &item).await
+    {
+        return review_failure(StatusCode::CONFLICT, crate::turn_result::STALE.into());
+    }
     let actor = crate::review::ReviewActor {
         kind: crate::review::ActorKind::User,
         label: Some(by.to_owned()),

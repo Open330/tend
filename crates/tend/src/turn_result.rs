@@ -137,6 +137,38 @@ pub async fn file(
     Some(item)
 }
 
+/// Shown when a person accepts a turn result its agent has moved past.
+pub const STALE: &str =
+    "this result is out of date: the agent started another turn; accept its next result";
+
+/// Whether accepting `item` would accept a turn its agent has moved past: a
+/// turn result whose session has a prompt newer than the turn's end, or is
+/// working again. Every Accept path checks it before the store records the
+/// acceptance, so a stale card never closes a task that is running, however
+/// late the withdrawal runs.
+pub async fn stale(store: &SharedStore, item: &ReviewItem) -> bool {
+    let Some((session, ended)) = item
+        .idempotency_key
+        .as_deref()
+        .and_then(|key| key.strip_prefix(KEY_PREFIX))
+        .and_then(|rest| rest.rsplit_once(':'))
+        .and_then(|(session, ended)| Some((session.to_owned(), ended.parse::<i128>().ok()?)))
+    else {
+        return false;
+    };
+    store
+        .snapshot()
+        .await
+        .into_iter()
+        .find(|row| row.session_id == session)
+        .is_some_and(|row| {
+            row.state == AgentState::Working
+                || row
+                    .last_prompt_at
+                    .is_some_and(|prompt| prompt.unix_timestamp_nanos() > ended)
+        })
+}
+
 /// The agent is still on the turn `agent` ended: no newer prompt since.
 async fn current(store: &SharedStore, agent: &Agent) -> bool {
     store
@@ -507,6 +539,46 @@ mod tests {
         )
         .await;
         assert!(ended(&mut transitions).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_result_the_agent_moved_past_is_stale_until_withdrawn_or_not() {
+        // The turn ends and its result is filed; the withdrawal of the next
+        // prompt is paused (never run here). Accept must still see it stale.
+        let store = Store::shared();
+        let mut transitions = store.subscribe();
+        turn(&store, Some("I created greeting.txt.")).await;
+        let agent = ended(&mut transitions).expect("the turn ended");
+        let reviews = ReviewStore::in_memory();
+        let mut new = result_on_work(
+            Some(key(&agent.session_id, agent.state_entered_at)),
+            ActorKind::Agent,
+        );
+        new.target = ReviewTarget::Work {
+            workspace: "greet".into(),
+            work: "TASK-1".into(),
+            alias: None,
+            pipeline_generation: None,
+        };
+        let item = reviews.create(new).await.unwrap();
+        assert!(
+            !stale(&store, &item).await,
+            "the current turn's result is acceptable"
+        );
+        store
+            .apply(&AgentEvent::PromptSubmitted {
+                id: id(),
+                prompt: "now commit it".into(),
+                at: OffsetDateTime::now_utc(),
+            })
+            .await;
+        assert!(stale(&store, &item).await, "a newer prompt makes it stale");
+        // An explicit result is never judged by turn.
+        let own = reviews
+            .create(result_on_work(None, ActorKind::Agent))
+            .await
+            .unwrap();
+        assert!(!stale(&store, &own).await);
     }
 
     #[test]
