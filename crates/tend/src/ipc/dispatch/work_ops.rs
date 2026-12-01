@@ -118,7 +118,7 @@ async fn work_up(
     };
     let response = {
         *kind = "work_up";
-        match work_up.start(request).await {
+        match work_up.start(*request).await {
             Ok(operation) => Response::with_work_operation(operation),
             Err(error) => Response::err(error),
         }

@@ -133,6 +133,9 @@ fn request(host: Option<&str>) -> WorkUpRequest {
         new_only: false,
         queue_lease: None,
         route_key: None,
+        plan_config_revision: None,
+        plan_directory_revision: None,
+        plan_route: None,
         host: host.map(str::to_string),
     }
 }

@@ -1600,6 +1600,8 @@ struct FleetEmptyBoard: View {
             VStack(alignment: .leading, spacing: TendSpace.xl) {
                 Text("No tasks yet")
                     .font(TendType.page)
+                MacUsageGuideButton()
+                    .buttonStyle(.link)
                 if showSessions {
                     FleetExistingSessions(model: model)
                     Button("Take the tour") {

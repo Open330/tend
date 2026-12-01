@@ -125,6 +125,7 @@ struct FleetChoicePanel<Fallback: View>: View {
                                 if dialog.isMultipleSelection {
                                     Image(systemName: multiSelection.contains(option.number) ? "checkmark.square.fill" : "square")
                                         .foregroundStyle(multiSelection.contains(option.number) ? Color.accentColor : Color.secondary)
+                                        .accessibilityHidden(true)
                                 }
                                 Text("\(option.number)")
                                     .font(TendType.label.weight(.semibold).monospacedDigit())
@@ -149,6 +150,7 @@ struct FleetChoicePanel<Fallback: View>: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityAddTraits(dialog.isMultipleSelection && multiSelection.contains(option.number) ? .isSelected : [])
                         .background((dialog.isMultipleSelection && multiSelection.contains(option.number) ? Color.accentColor : Color.secondary).opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                         .disabled(sending)
                     }

@@ -158,6 +158,9 @@ fn new_work(work: &str) -> QueueTarget {
             new_only: false,
             queue_lease: None,
             route_key: None,
+            plan_config_revision: None,
+            plan_directory_revision: None,
+            plan_route: None,
             host: None,
         }),
     }

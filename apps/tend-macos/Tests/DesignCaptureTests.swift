@@ -497,3 +497,39 @@ private final class OffscreenWindow {
         return rep
     }
 }
+
+@MainActor
+@Suite(.serialized)
+struct MacUsageGuideRenderTests {
+    @Test func guideCanLayOutAtMinimumWidthInBothLanguages() async throws {
+        for language in ["en", "ko"] {
+            let guide = try MacUsageGuide.load(language: language)
+            let first = try #require(guide.lessons.first)
+            let practice = try #require(guide.lessons.first { $0.id == "practice" })
+            let output = environment["TEND_MAC_GUIDE_RENDER_DIR"]
+            let topics = output == nil ? [first.id, practice.id] : guide.lessons.map(\.id)
+            var pages = [Data]()
+            for topic in topics {
+                let scheme: ColorScheme = language == "ko" ? .dark : .light
+                let window = OffscreenWindow(
+                    MacUsageGuideView(language: language, initialTopic: topic)
+                        .environment(\.locale, Locale(identifier: language)),
+                    scheme: scheme, size: CGSize(width: 700, height: 530)
+                )
+                defer { window.close() }
+                try await window.settle(seconds: 0.3)
+                let image = try #require(window.image())
+                #expect(image.pixelsWide >= 700)
+                #expect(image.pixelsHigh >= 530)
+                let png = try #require(image.representation(using: .png, properties: [:]))
+                pages.append(png)
+                if let output {
+                    let directory = URL(fileURLWithPath: output)
+                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                    try png.write(to: directory.appendingPathComponent("\(language)-\(topic).png"))
+                }
+            }
+            #expect(pages[0] != pages[1])
+        }
+    }
+}

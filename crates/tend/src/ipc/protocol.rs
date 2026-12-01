@@ -419,7 +419,8 @@ pub(super) enum RequestBody {
     /// operation. The initial call returns immediately; native clients poll
     /// `work_up_status` so a ticket lookup never freezes their state stream.
     WorkUp {
-        request: WorkUpRequest,
+        // Keep Work launch options out of the request enum’s inline size.
+        request: Box<WorkUpRequest>,
     },
     WorkUpStatus {
         operation_id: String,
@@ -790,6 +791,17 @@ pub(super) enum RequestBody {
         /// Ask store never persists it.
         #[serde(default)]
         credential: Option<AskCredential>,
+    },
+    /// Queue a turn only on the daemon, provider, and conversation confirmed by the client.
+    /// A separate kind prevents older servers from ignoring the check.
+    AskSendChecked {
+        prompt: String,
+        #[serde(default)]
+        credential: Option<AskCredential>,
+        runtime_id: uuid::Uuid,
+        provider: String,
+        #[serde(default)]
+        conversation_id: Option<String>,
     },
     /// Queue the first turn of a fresh conversation atomically. This is a
     /// distinct request kind so an older daemon rejects it instead of
@@ -1398,6 +1410,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     crate::pipeline_run::PIPELINE_QUEUE_LEASE_CAPABILITY,
     "pipeline_subscribe",
     "work_control_v1",
+    "work_plan_config_revision_v1",
     "work_command_v1",
     "agent_start_v1", // WS-B: new agent
     "agent_start_provider_permissions_v1",
@@ -1415,6 +1428,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     "ask_status_v1",
     "ask_conversations_v1",
     "ask_send_new_v1",
+    "ask_checked_send_v1",
     "ask_subscribe",
     "ask_providers_v1",
     "ask_agy_v1",
@@ -1629,6 +1643,10 @@ pub struct Response {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask_enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask_permission_mode: Option<crate::config::AskPermissionMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask_runtime_id: Option<uuid::Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ask_providers: Option<Vec<AskProviderInfo>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config: Option<crate::config_file::ConfigDocument>,
@@ -1818,6 +1836,8 @@ impl Response {
             ask_conversation: None,
             ask_agent: None,
             ask_enabled: None,
+            ask_permission_mode: None,
+            ask_runtime_id: None,
             ask_providers: None,
             config: None,
             fleet: None,
@@ -2074,9 +2094,15 @@ impl Response {
         r.ask_entries = Some(entries);
         r
     }
-    pub(super) fn with_ask_status(enabled: bool) -> Self {
+    pub(super) fn with_ask_status(
+        enabled: bool,
+        permission_mode: crate::config::AskPermissionMode,
+        runtime_id: uuid::Uuid,
+    ) -> Self {
         let mut response = Self::ok();
         response.ask_enabled = Some(enabled);
+        response.ask_permission_mode = Some(permission_mode);
+        response.ask_runtime_id = Some(runtime_id);
         response
     }
     pub(super) fn with_ask_agent(agent: String) -> Self {

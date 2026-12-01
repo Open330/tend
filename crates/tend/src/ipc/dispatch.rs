@@ -191,7 +191,8 @@ pub(super) async fn handle(
                 if streams::takes_over(&req.body) {
                     return streams::takeover(&ctx, conn, writer, started, req.body).await;
                 }
-                match route(&ctx, &mut conn, &mut turn, req.body).await? {
+                // Keep the routing future out of every connection’s stack frame.
+                match Box::pin(route(&ctx, &mut conn, &mut turn, req.body)).await? {
                     Flow::Respond(response) => response,
                     Flow::Close => return Ok(()),
                 }
@@ -409,6 +410,7 @@ async fn route(
         body @ (RequestBody::AskOneShot { .. }
         | RequestBody::AskSend { .. }
         | RequestBody::AskSendNew { .. }
+        | RequestBody::AskSendChecked { .. }
         | RequestBody::AskStatus { .. }
         | RequestBody::AskList { .. }
         | RequestBody::AskConversationList { .. }

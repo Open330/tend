@@ -45,7 +45,11 @@ struct ArtifactFileSidebar: View {
                     Button("Use Active Work Folder") { if let directory = model.activeFileDirectory { model.fileRoot = directory } }
                     Divider()
                     Toggle("Show Hidden Files", isOn: $showHidden)
-                } label: { Image(systemName: "ellipsis") }.menuStyle(.borderlessButton).fixedSize()
+                } label: { Image(systemName: "ellipsis") }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .accessibilityLabel("File browsing options")
+                    .help("File browsing options")
             }.padding(.horizontal, 12).padding(.vertical, 9)
             Button { showLocation = true } label: {
                 HStack(spacing: 6) {

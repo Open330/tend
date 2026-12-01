@@ -138,6 +138,8 @@ struct FleetReviewView: View {
             }
             .buttonStyle(.tendGhost)
             .help("What you already decided, newest first")
+            MacUsageGuideButton(title: "Review help", topic: "decisions")
+                .buttonStyle(.link)
             Button("Done") { dismiss() }
                 .keyboardShortcut(.cancelAction)
         }
@@ -743,6 +745,7 @@ private struct FleetReviewDigest: View {
                 ))
                 .toggleStyle(.checkbox)
                 .labelsHidden()
+                .accessibilityLabel(Text(verbatim: work.title))
                 .help("Select to reply to several at once")
                 VStack(alignment: .leading, spacing: 2) {
                     Text(work.title)

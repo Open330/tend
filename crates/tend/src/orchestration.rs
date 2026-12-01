@@ -375,6 +375,7 @@ pub fn shared_ask_kind(kind: &str) -> bool {
         kind,
         "ask_send"
             | "ask_send_new"
+            | "ask_send_checked"
             | "ask_status"
             | "ask_list"
             | "ask_conversation_list"

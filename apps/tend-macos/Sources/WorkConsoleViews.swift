@@ -14,6 +14,10 @@ struct WorkStartView: View {
     @State private var skill = ""
     @State private var context = ""
     @State private var dryRun = false
+    @State private var plannedRequest: TendWorkStartRequest?
+    @State private var plannedConfigRevision: String?
+    @State private var plannedRoute: String?
+    @State private var planRefreshNotice: String?
     @State private var host = ""
     @AppStorage("nativeWorkDirectory") private var cwd = ""
     @State private var remoteFolder = ""
@@ -47,14 +51,14 @@ struct WorkStartView: View {
     }
 
     private var matchedRoute: TendWorkOptions.Route? {
-        options?.route(matching: effectiveWork)
+        options?.route(matching: TendWorkOptions.normalizedTaskID(effectiveWork), externalIssue: external)
     }
 
     /// The pipeline the launch would use: the explicit choice, else the
     /// matching route's pipeline.
     private var effectivePipeline: TendWorkOptions.Pipeline? {
         guard let options else { return nil }
-        if pipeline.isEmpty { return options.defaultPipeline(for: effectiveWork) }
+        if pipeline.isEmpty { return matchedRoute?.pipeline.flatMap(options.pipeline(named:)) }
         return options.pipeline(named: pipeline)
     }
 
@@ -129,8 +133,9 @@ struct WorkStartView: View {
                     Toggle("Use a team or route", isOn: $model.workStartUsesTeam)
                         .disabled(model.isStartingWork || submitter.isBusy)
                 }
-                Section {
+                Section("Task request") {
                     TextEditor(text: $taskBody)
+                        .accessibilityLabel("Task request")
                         .font(TendType.body)
                         .frame(minHeight: 120)
                         .overlay(alignment: .topLeading) {
@@ -166,13 +171,27 @@ struct WorkStartView: View {
 
                 Section("Team") {
                     pipelineSection
+                    Text("New pipeline agents can run commands and edit files without approval prompts. Check the agents and checkout before launching.")
+                        .font(TendType.detail)
+                        .foregroundStyle(.secondary)
+                    MacUsageGuideButton(title: "Team planning help", topic: "team")
+                        .buttonStyle(.link)
                 }
 
                 if let plan = model.workStartPlan {
                     Section("Plan") {
-                        WorkPlanView(result: plan) {
-                            dryRun = false
-                            submit()
+                        if plannedRequest == startRequest(dryRun: true) {
+                            WorkPlanView(
+                                result: plan,
+                                host: isLocalHost ? nil : host,
+                                allowsLaunch: plannedConfigRevision != nil && plan.planDirectoryRevision != nil
+                            ) {
+                                submit(launchingPlan: true)
+                            }
+                            .disabled(submitter.isBusy || model.isStartingWork)
+                        } else {
+                            Text("The task inputs changed. Build a new plan before launching from the preview.")
+                                .foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -180,7 +199,13 @@ struct WorkStartView: View {
                 Section {
                     DisclosureGroup("More options", isExpanded: $showsMore) {
                         TextField("Task ID", text: $work, prompt: Text(WorkStartID.make(task: taskBody, at: startedAt, suffix: idSuffix)))
+                        TextField("External issue, for example ENG-1234 (optional)", text: $external)
                         routeSummary
+                        if !external.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Text("A matching ticket lookup can call a billed provider using the host’s ticket permissions, even in Plan only. Leave External issue blank to skip lookup.")
+                                .font(TendType.detail)
+                                .foregroundStyle(.secondary)
+                        }
                         HStack {
                             TextField("Project (optional)", text: $workspace)
                             if !workspaceSuggestions.isEmpty {
@@ -196,15 +221,26 @@ struct WorkStartView: View {
                                 .help("Use the route's project or an existing session")
                             }
                         }
-                        TextField("External issue, for example ENG-1234 (optional)", text: $external)
                         skillField
                         TextField("Additional context (optional)", text: $context)
                         Toggle("Plan only — do not create agents", isOn: $dryRun)
+                        if dryRun && matchedRoute?.worktree == true {
+                            Text("Building this plan may create the route’s Git worktree. It does not start agents.")
+                                .font(TendType.detail)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
             }
             .formStyle(.grouped)
 
+            if let planRefreshNotice {
+                Text(planRefreshNotice)
+                    .font(TendType.detail)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 16)
+            }
             if let error = model.workStartError {
                 VStack(alignment: .leading, spacing: 8) {
                     Label(error, systemImage: "exclamationmark.triangle.fill")
@@ -338,7 +374,9 @@ struct WorkStartView: View {
 
     @ViewBuilder
     private var routeSummary: some View {
-        if let options, !work.trimmingCharacters(in: .whitespaces).isEmpty {
+        if let options, ![taskBody, work, external].allSatisfy({
+            $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }) {
             if let route = matchedRoute {
                 Label {
                     Text(routeDescription(route))
@@ -351,7 +389,7 @@ struct WorkStartView: View {
             } else if options.pipelines.isEmpty {
                 EmptyView()
             } else {
-                Label("No route matches this Work id; choose a pipeline below.", systemImage: "arrow.triangle.branch")
+                Label("No route matches these inputs. Choose a pipeline in Team.", systemImage: "arrow.triangle.branch")
                     .font(TendType.detail)
                     .foregroundStyle(.orange)
             }
@@ -364,7 +402,7 @@ struct WorkStartView: View {
             parts.append(String(localized: "pipeline \(name)"))
         }
         if let workspace = route.workspace, !workspace.isEmpty {
-            parts.append(String(localized: "workspace \(workspace)"))
+            parts.append(String(localized: "project \(workspace)"))
         }
         if route.worktree {
             parts.append(String(localized: "own git worktree"))
@@ -523,8 +561,11 @@ struct WorkStartView: View {
         }
     }
 
-    private func submit() {
-        let request = TendWorkStartRequest(
+    private func startRequest(
+        dryRun: Bool, planConfigRevision: String? = nil, planDirectoryRevision: String? = nil,
+        planRoute: String? = nil
+    ) -> TendWorkStartRequest {
+        TendWorkStartRequest(
             work: effectiveWork,
             workspace: workspace,
             pipeline: pipeline,
@@ -534,16 +575,60 @@ struct WorkStartView: View {
             body: taskBody,
             context: context,
             dryRun: dryRun,
+            planConfigRevision: planConfigRevision,
+            planDirectoryRevision: planDirectoryRevision,
+            planRoute: planRoute,
             host: isLocalHost ? nil : host
         )
+    }
+
+    private func submit(launchingPlan: Bool = false) {
         guard canSubmit else { return }
+        let previewRequest = startRequest(dryRun: true)
+        let directoryRevision = launchingPlan ? model.workStartPlan?.planDirectoryRevision : nil
+        guard !launchingPlan || (plannedRequest == previewRequest && plannedConfigRevision != nil && directoryRevision != nil)
+        else { return }
+        let buildsPlan = dryRun && !launchingPlan
+        let previousRevision = plannedConfigRevision
+        let displayedRevision = options?.planConfigRevision
+        let displayedRoute = matchedRoute?.match ?? ""
+        let previousRoute = plannedRoute
         Task {
             let started = await submitter.start(busy: model.isStartingWork) {
-                await model.startWork(request)
+                var revision = launchingPlan ? previousRevision : nil
+                if buildsPlan, await model.client.supports(TendIPCClient.workPlanConfigRevisionCapability) {
+                    guard let fresh = await model.loadWorkOptions(host: previewRequest.host) else {
+                        planRefreshNotice = String(localized: "Could not refresh the host’s Work options. Check its connection and try again.")
+                        return false
+                    }
+                    guard fresh.planConfigRevision == displayedRevision else {
+                        planRefreshNotice = String(localized: "The host’s Work options changed. Review the route and choose Build Plan again.")
+                        plannedRequest = nil
+                        return false
+                    }
+                    revision = fresh.planConfigRevision
+                }
+                guard previewRequest == startRequest(dryRun: true) else { return false }
+                planRefreshNotice = nil
+                plannedRequest = buildsPlan ? previewRequest : nil
+                plannedConfigRevision = buildsPlan ? revision : nil
+                let route: String? = if launchingPlan {
+                    previousRoute
+                } else if buildsPlan && revision != nil {
+                    displayedRoute
+                } else {
+                    nil
+                }
+                plannedRoute = buildsPlan ? route : nil
+                let request = startRequest(
+                    dryRun: buildsPlan, planConfigRevision: revision, planDirectoryRevision: directoryRevision,
+                    planRoute: route
+                )
+                return await model.startWork(request)
             }
             if started {
                 taskBody = FleetStartTask.draftAfterStart(
-                    current: taskBody, submitted: (request.body ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    current: taskBody, submitted: (previewRequest.body ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 )
                 isPresented = false
             }
@@ -621,6 +706,7 @@ private struct FleetPaneWorkspace: View {
     let pane: TendWatchPane
     @ObservedObject var model: AppModel
     @State private var attachedSessionID: String?
+    @State private var stoppingPanelSession = false
     /// The in-flight panel attach, so closing the panel can cancel it.
     @State private var attachTask: Task<Void, Never>?
     @State private var module: PaneModule = .overview
@@ -750,9 +836,18 @@ private struct FleetPaneWorkspace: View {
     private func stopPanelAttach() {
         attachTask?.cancel()
         attachTask = nil
-        guard let sessionID = attachedSessionID else { return }
-        attachedSessionID = nil
-        Self.terminatePanelSession(sessionID, model: model)
+        guard let sessionID = attachedSessionID, !stoppingPanelSession else { return }
+        stoppingPanelSession = true
+        Task {
+            defer { stoppingPanelSession = false }
+            do {
+                try await model.client.terminateSession(id: sessionID)
+                if attachedSessionID == sessionID { attachedSessionID = nil }
+            } catch {
+                model.reportAgentActionError(String(localized: "Could not detach Live Pane: \(error.localizedDescription)"))
+            }
+            await model.refresh()
+        }
     }
 
     private static func terminatePanelSession(_ sessionID: String, model: AppModel) {

@@ -52,6 +52,7 @@ extension AppModel {
         agentLauncher.error = error
         agentLauncher.status = nil
         agentLauncher.focus = agentLaunchFocus()
+        agentLauncher.launchSettings = nil
         agentLauncher.isPresenting = true
         Task { [weak self] in
             await self?.loadAgentLaunchSettings()
@@ -142,7 +143,9 @@ extension AppModel {
             shell: shell,
             appVersion: appVersion
         )
-        environment["PATH"] = await InstalledTools.searchDirectories().joined(separator: ":")
+        let directories = await InstalledTools.searchDirectories()
+        let helpers = Self.bundledTendCLI().map { [$0.deletingLastPathComponent().path] } ?? []
+        environment["PATH"] = (helpers + directories).joined(separator: ":")
         return environment.filter { TendAgentStartRequest.nativeEnvironmentKeys.contains($0.key) }
     }
 
@@ -246,8 +249,15 @@ extension AppModel {
             if await client.supports(capability) {
                 result = try await client.makeAgentStartClient().start(request)
             } else if request.hostAlias == nil {
+                let arguments: [String]
+                if request.providerPermissions {
+                    let config = try await client.readDaemonConfig()
+                    arguments = ["--config", config.path] + request.cliArguments()
+                } else {
+                    arguments = request.cliArguments()
+                }
                 result = try await Self.startAgentWithBundledCLI(
-                    arguments: request.cliArguments(),
+                    arguments: arguments,
                     socketPath: client.socketPath,
                     environment: request.environment
                 )

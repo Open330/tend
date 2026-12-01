@@ -458,6 +458,9 @@ async fn resolve_target(
                     new_only: true,
                     queue_lease: None,
                     route_key,
+                    plan_config_revision: None,
+                    plan_directory_revision: None,
+                    plan_route: None,
                     host: None,
                 }),
             })

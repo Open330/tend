@@ -130,3 +130,81 @@ private func release(_ version: String, highlights count: Int = 1) -> TendWhatsN
         #expect(catalog.contains { $0.keys == entry.keys && $0.title == entry.title })
     }
 }
+
+// MARK: - Mac Usage Guide
+
+@Test func macUsageGuideShipsBothLanguagesWithMatchingTopicsAndPractices() throws {
+    let english = try MacUsageGuide.load(language: "en-US")
+    let korean = try MacUsageGuide.load(language: "ko-KR")
+    let expected = ["first-task", "practice", "decisions", "explore", "team", "ask", "shell-files", "troubleshoot"]
+    #expect(english.lessons.map(\.id) == expected)
+    #expect(korean.lessons.map(\.id) == expected)
+    #expect(english.introduction != korean.introduction)
+    for (source, translated) in zip(english.lessons, korean.lessons) {
+        #expect(source.title != translated.title)
+        #expect(source.sections.map { $0.paragraphs.count } == translated.sections.map { $0.paragraphs.count })
+        let translatedReferences = translated.links?.map { resource in
+            resource.url.absoluteString.replacingOccurrences(of: ".ko.md", with: ".md")
+        }
+        #expect(source.links?.map { $0.url.absoluteString } == translatedReferences)
+        #expect(source.related == translated.related)
+        #expect(source.related.allSatisfy { expected.contains($0) && $0 != source.id })
+        #expect(source.practices?.map(\.answer) == translated.practices?.map(\.answer))
+        for lesson in [source, translated] {
+            #expect(!lesson.sections.isEmpty)
+            #expect(lesson.sections.allSatisfy { !$0.title.isEmpty && !$0.paragraphs.isEmpty })
+            for practice in lesson.practices ?? [] {
+                #expect(practice.options.indices.contains(practice.answer))
+                #expect(practice.options.count == 3)
+                #expect(!practice.explanation.isEmpty)
+            }
+        }
+    }
+    #expect(english.lessons.first { $0.id == "practice" }?.practices?.count == 3)
+}
+
+@Test func macUsageGuideSearchFindsMultiWordAndKoreanQueries() throws {
+    let english = try MacUsageGuide.load(language: "en")
+    let korean = try MacUsageGuide.load(language: "ko")
+    #expect(english.search("detached   pwd").map(\.id) == ["shell-files"])
+    #expect(korean.search("페인 미리보기").contains { $0.id == "explore" })
+    #expect(english.search("   ").count == english.lessons.count)
+    #expect(english.search("unfindable-term").isEmpty)
+    #expect(english.search("keyboard shortcut?").first?.destination == .practice(0))
+    #expect(english.search("“No matching panes”").contains { $0.id == "explore" })
+    #expect(korean.search("단축키").contains { $0.id == "practice" })
+    #expect(korean.search("클릭해서 입력").contains { $0.id == "explore" })
+    #expect(korean.search("결과가 안 보여요?").contains { $0.id == "troubleshoot" })
+    #expect(korean.search("Build Plan", alternate: english).contains { $0.id == "team" })
+    #expect(korean.search("플랜 Build", alternate: english).contains { $0.id == "team" })
+
+    let files = try #require(korean.search("Preview unavailable", alternate: english).first)
+    #expect(files.id == "shell-files")
+    #expect(files.destination == .section(2))
+    #expect(files.detail == "정확한 산출물 확인")
+    #expect(korean.search("셸이 사라졌어요", alternate: english).first?.destination == .section(1))
+    #expect(english.search("retry failed start").first?.destination == .section(1))
+    #expect(english.search("detached pwd").first?.destination == .topic)
+}
+
+@Test func macUsageGuideFormatsKoreanControlsBeforeParticles() {
+    let text = MacGuideInlineText.format("**탐색**을 열고 `pwd`를 입력합니다.")
+    #expect(String(text.characters) == "탐색을 열고 pwd를 입력합니다.")
+    #expect(text.runs.contains { $0.inlinePresentationIntent == .stronglyEmphasized })
+    #expect(text.runs.contains { $0.inlinePresentationIntent == .code })
+}
+
+
+@Test func macUsageGuidePracticeRetriesAndResetsChoices() {
+    var progress = MacGuidePracticeProgress()
+    #expect(progress.isEmpty)
+    progress.choose(0, for: 0)
+    progress.choose(2, for: 1)
+    progress.choose(1, for: 0)
+    #expect(progress[0] == 1)
+    #expect(progress[1] == 2)
+    #expect(progress[2] == nil)
+    progress.reset()
+    #expect(progress.isEmpty)
+    #expect(progress[0] == nil)
+}

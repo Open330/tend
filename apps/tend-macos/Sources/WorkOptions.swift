@@ -139,6 +139,7 @@ struct TendWorkOptions: Decodable, Equatable, Sendable {
     }
 
     let configPath: String?
+    let planConfigRevision: String?
     let configured: Bool
     let routes: [Route]
     let pipelines: [Pipeline]
@@ -149,11 +150,13 @@ struct TendWorkOptions: Decodable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case configured, routes, pipelines, skills, presets
         case configPath = "config_path"
+        case planConfigRevision = "plan_config_revision"
         case ticketAgent = "ticket_agent"
     }
 
     init(
         configPath: String? = nil,
+        planConfigRevision: String? = nil,
         configured: Bool = false,
         routes: [Route] = [],
         pipelines: [Pipeline] = [],
@@ -162,6 +165,7 @@ struct TendWorkOptions: Decodable, Equatable, Sendable {
         ticketAgent: String? = nil
     ) {
         self.configPath = configPath
+        self.planConfigRevision = planConfigRevision
         self.configured = configured
         self.routes = routes
         self.pipelines = pipelines
@@ -173,6 +177,7 @@ struct TendWorkOptions: Decodable, Equatable, Sendable {
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         configPath = try values.decodeIfPresent(String.self, forKey: .configPath)
+        planConfigRevision = try values.decodeIfPresent(String.self, forKey: .planConfigRevision)
         let pipelines = try values.decodeIfPresent([Pipeline].self, forKey: .pipelines) ?? []
         self.pipelines = pipelines
         configured = try values.decodeIfPresent(Bool.self, forKey: .configured) ?? !pipelines.isEmpty
@@ -186,12 +191,21 @@ struct TendWorkOptions: Decodable, Equatable, Sendable {
         try JSONDecoder().decode(TendWorkOptions.self, from: data)
     }
 
-    /// The route `tend work up` would pick for `workID`: first match wins,
-    /// matched case-insensitively as a search (the CLI's regex semantics).
+    /// Work IDs are normalized by `tend work up`. Queue route keys and
+    /// external issue keys retain their original case.
+    static func normalizedTaskID(_ id: String) -> String {
+        let uppercased = id.utf8.map { byte in (97...122).contains(byte) ? byte - 32 : byte }
+        return String(decoding: uppercased, as: UTF8.self)
+    }
+
+    /// The route `tend work up` would pick: an explicit issue takes priority
+    /// over the work ID, then the first matching rule wins.
+    /// Patterns are matched case-insensitively as a search.
     /// A route with an empty pattern never matches, and a pattern that does
     /// not compile is skipped here (the CLI refuses the whole config).
-    func route(matching workID: String) -> Route? {
-        let candidate = workID.trimmingCharacters(in: .whitespacesAndNewlines)
+    func route(matching workID: String, externalIssue: String = "") -> Route? {
+        let issue = externalIssue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidate = issue.isEmpty ? workID.trimmingCharacters(in: .whitespacesAndNewlines) : issue
         guard !candidate.isEmpty else { return nil }
         return routes.first { route in
             if route.match.isEmpty { return false }
@@ -210,8 +224,8 @@ struct TendWorkOptions: Decodable, Equatable, Sendable {
 
     /// The pipeline that would staff `workID` when the operator leaves the
     /// pipeline choice on "route default".
-    func defaultPipeline(for workID: String) -> Pipeline? {
-        route(matching: workID)?.pipeline.flatMap(pipeline(named:))
+    func defaultPipeline(for workID: String, externalIssue: String = "") -> Pipeline? {
+        route(matching: workID, externalIssue: externalIssue)?.pipeline.flatMap(pipeline(named:))
     }
 }
 

@@ -152,6 +152,9 @@ struct TendWorkStartRequest: Hashable, Sendable {
     let body: String?
     let context: String?
     let dryRun: Bool
+    let planConfigRevision: String?
+    let planDirectoryRevision: String?
+    let planRoute: String?
     /// Fleet host alias to run `tend work up` on; nil is the local host.
     let host: String?
 
@@ -165,6 +168,9 @@ struct TendWorkStartRequest: Hashable, Sendable {
         body: String?,
         context: String?,
         dryRun: Bool,
+        planConfigRevision: String? = nil,
+        planDirectoryRevision: String? = nil,
+        planRoute: String? = nil,
         host: String? = nil
     ) {
         self.work = work
@@ -176,6 +182,9 @@ struct TendWorkStartRequest: Hashable, Sendable {
         self.body = body
         self.context = context
         self.dryRun = dryRun
+        self.planConfigRevision = planConfigRevision
+        self.planDirectoryRevision = planDirectoryRevision
+        self.planRoute = planRoute
         self.host = host
     }
 }
@@ -238,12 +247,16 @@ struct TendWorkStartResult: Decodable, Equatable, Sendable {
     let pipeline: String?
     let cwd: String?
     let dryRun: Bool?
+    let prepareCommand: String?
+    let planDirectoryRevision: String?
     let layout: String?
     let plan: TendWorkPlan?
 
     enum CodingKeys: String, CodingKey {
         case work, workspace, pipeline, cwd, layout, plan
         case dryRun = "dry_run"
+        case prepareCommand = "prepare_command"
+        case planDirectoryRevision = "plan_directory_revision"
     }
 }
 
@@ -1043,6 +1056,12 @@ struct FleetTurnSummary: Decodable, Equatable, Sendable {
 
 /// One reply line. Internal, not private, so `TendIPCFixtureTests` can decode
 /// the daemon's golden replies with exactly this type.
+struct TendAskRuntimeStatus: Sendable {
+    let enabled: Bool
+    let permissionMode: String?
+    let runtimeID: UUID?
+}
+
 struct TendIPCResponse: Decodable, Sendable {
     let ok: Bool
     let error: String?
@@ -1073,6 +1092,8 @@ struct TendIPCResponse: Decodable, Sendable {
     let askConversation: TendAskConversation?
     let askAgent: String?
     let askEnabled: Bool?
+    let askPermissionMode: String?
+    let askRuntimeID: UUID?
     let askProviders: [TendAskProvider]?
     let workCommand: TendWorkCommandOutput?
     let turnEvidence: TendTurnEvidence?
@@ -1125,6 +1146,8 @@ struct TendIPCResponse: Decodable, Sendable {
         case askConversation = "ask_conversation"
         case askAgent = "ask_agent"
         case askEnabled = "ask_enabled"
+        case askPermissionMode = "ask_permission_mode"
+        case askRuntimeID = "ask_runtime_id"
         case askProviders = "ask_providers"
         case swapAccounts = "swap_accounts"
     }
@@ -1278,8 +1301,10 @@ actor TendIPCClient {
     static let byteSafeCapability = "session_bytes_v1"
     static let attachmentIdentityCapability = "session_attachment_identity_v1"
     static let workControlCapability = "work_control_v1"
+    static let workPlanConfigRevisionCapability = "work_plan_config_revision_v1"
     static let workCommandCapability = "work_command_v1"
     static let askCredentialCapability = "ask_one_turn_credential_v1"
+    static let askCheckedSendCapability = "ask_checked_send_v1"
     static let askConversationCapability = "ask_conversations_v1"
     static let askProvidersCapability = "ask_providers_v1"
     static let askAGYCapability = "ask_agy_v1"
@@ -1423,6 +1448,9 @@ actor TendIPCClient {
         Self.put(request.body, key: "body", in: &workRequest)
         Self.put(request.context, key: "context", in: &workRequest)
         Self.put(request.host, key: "host", in: &workRequest)
+        Self.put(request.planConfigRevision, key: "plan_config_revision", in: &workRequest)
+        Self.put(request.planDirectoryRevision, key: "plan_directory_revision", in: &workRequest)
+        if let route = request.planRoute { workRequest["plan_route"] = route }
         let response = try await call([
             "protocol": Self.protocolVersion,
             "kind": "work_up",
@@ -2122,7 +2150,7 @@ actor TendIPCClient {
         return conversation
     }
 
-    func askStatus() async throws -> Bool {
+    func askStatus() async throws -> TendAskRuntimeStatus {
         let response = try await call([
             "protocol": Self.protocolVersion,
             "kind": "ask_status",
@@ -2130,7 +2158,9 @@ actor TendIPCClient {
         guard let enabled = response.askEnabled else {
             throw TendIPCError.missingField("ask_enabled")
         }
-        return enabled
+        return TendAskRuntimeStatus(
+            enabled: enabled, permissionMode: response.askPermissionMode, runtimeID: response.askRuntimeID
+        )
     }
 
     func selectedAskAgent() async throws -> String {
@@ -2264,13 +2294,22 @@ actor TendIPCClient {
     func sendAsk(
         _ prompt: String,
         agent: String? = nil,
-        apiKey: String? = nil
+        apiKey: String? = nil,
+        runtimeID: UUID? = nil,
+        conversationID: String? = nil
     ) async throws -> TendAskEntry {
         var request: [String: Any] = [
             "protocol": Self.protocolVersion,
             "kind": "ask_send",
             "prompt": prompt,
         ]
+        if let runtimeID {
+            guard let agent else { throw TendIPCError.missingField("provider") }
+            request["kind"] = "ask_send_checked"
+            request["runtime_id"] = runtimeID.uuidString
+            request["provider"] = agent
+            request["conversation_id"] = conversationID as Any? ?? NSNull()
+        }
         if let agent, let apiKey, !apiKey.isEmpty {
             guard capabilities.contains(Self.askCredentialCapability) else {
                 throw TendIPCError.server(

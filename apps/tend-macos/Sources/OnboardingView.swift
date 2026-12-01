@@ -55,6 +55,7 @@ private struct OnboardingWelcomeGuideMenuItem: View {
             openWindow(id: OnboardingPreferences.windowID)
             NSApp.activate(ignoringOtherApps: true)
         }
+        MacUsageGuideButton()
         Button("What's New in Tend") {
             openWindow(id: OnboardingPreferences.whatsNewWindowID)
             NSApp.activate(ignoringOtherApps: true)
@@ -1313,7 +1314,9 @@ private struct OnboardingDonePage: View {
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            Label("Show this guide again from Help › Welcome Guide.", systemImage: "questionmark.circle")
+            MacUsageGuideButton()
+                .buttonStyle(.link)
+            Label("Reopen the Mac guide from Help › Mac Usage Guide.", systemImage: "questionmark.circle")
                 .font(TendType.detail)
                 .foregroundStyle(.secondary)
             Spacer(minLength: 0)

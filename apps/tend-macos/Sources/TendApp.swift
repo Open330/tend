@@ -242,6 +242,15 @@ struct TendApp: App {
         .defaultPosition(.center)
         .windowResizability(.contentSize)
 
+        Window("Mac Usage Guide", id: MacUsageGuide.windowID) {
+            MacUsageGuideView()
+                .frame(minWidth: 700, minHeight: 450)
+                .preferredColorScheme(preferredColorScheme)
+        }
+        .defaultSize(width: 860, height: 650)
+        .windowResizability(.contentMinSize)
+        .commandsRemoved()
+
         // After an upgrade: the release's highlights instead of the full
         // guide; also under Help › What's New in Tend.
         Window("What's New in Tend", id: OnboardingPreferences.whatsNewWindowID) {

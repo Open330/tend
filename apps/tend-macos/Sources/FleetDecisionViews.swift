@@ -942,15 +942,16 @@ enum FleetEvidenceAction: Equatable, Sendable {
     }
 }
 
-/// The evidence as small chips; a chip that opens something is a button.
+/// Evidence chips open the artifact or explain why it cannot be opened here.
 struct FleetEvidenceChips: View {
     let decision: FleetDecision
     let openRevision: (FleetRevisionTarget) -> Void
+    @State private var detailIndex: Int?
 
     var body: some View {
         PipelineFlowLayout(spacing: 5) {
-            ForEach(Array(decision.evidence.enumerated()), id: \.offset) { _, evidence in
-                chip(evidence, action: FleetEvidenceAction.of(evidence, decision: decision))
+            ForEach(Array(decision.evidence.enumerated()), id: \.offset) { index, evidence in
+                chip(evidence, action: FleetEvidenceAction.of(evidence, decision: decision), index: index)
             }
         }
     }
@@ -967,7 +968,7 @@ struct FleetEvidenceChips: View {
     }
 
     @ViewBuilder
-    private func chip(_ evidence: TendEvidence, action: FleetEvidenceAction) -> some View {
+    private func chip(_ evidence: TendEvidence, action: FleetEvidenceAction, index: Int) -> some View {
         let label = Label {
             Text(verbatim: evidence.label)
                 .lineLimit(1)
@@ -982,10 +983,28 @@ struct FleetEvidenceChips: View {
         .padding(.vertical, 2)
         switch action {
         case .unavailable(let reason):
-            label
-                .foregroundStyle(tint(evidence) == .accentColor ? Color.secondary : tint(evidence))
-                .background(Color.secondary.opacity(0.1), in: Capsule())
-                .help(reason)
+            Button {
+                detailIndex = index
+            } label: {
+                label
+                    .foregroundStyle(tint(evidence) == .accentColor ? Color.secondary : tint(evidence))
+                    .background(Color.secondary.opacity(0.1), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .help(reason)
+            .accessibilityHint("Show evidence details")
+            .popover(isPresented: Binding(
+                get: { detailIndex == index },
+                set: { if !$0, detailIndex == index { detailIndex = nil } }
+            )) {
+                ScrollView {
+                    Text(verbatim: reason)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(12)
+                }
+                .frame(minWidth: 320, maxWidth: 320, idealHeight: 110, maxHeight: 220)
+            }
         case .changes(let target):
             Button { openRevision(target) } label: {
                 label.background(Color.accentColor.opacity(0.12), in: Capsule())

@@ -5,6 +5,20 @@ does not make the app process the owner of shells or agents: `tendd` owns each
 PTY and its retained output, while libghostty parses and renders the byte stream
 and encodes user input.
 
+## Mac Usage Guide
+
+Open **Help › Mac Usage Guide…** at any time, or use the link on an empty
+Home or at the end of Welcome Guide. The English and Korean guide is bundled
+with the app and works offline. Search by action or symptom, or choose a topic.
+Start with **Start your first task**, then try the three fictional decisions.
+The practice uses only local guide state, and its Reset button clears the choices.
+
+Use the other topics to review results, inspect an existing agent, plan a team
+handoff, use Global Ask, reconnect to a shell, inspect an artifact, or diagnose
+missing controls. Resource links open separate online references. The
+[public browser exercises](https://open330.github.io/tend/learn/) simulate tmux
+and do not control the Mac app.
+
 ## Current product slice
 
 - launches the bundled `tendd` when no compatible daemon is reachable;

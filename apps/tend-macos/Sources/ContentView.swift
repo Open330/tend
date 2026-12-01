@@ -232,6 +232,7 @@ struct ContentView: View, @MainActor Equatable {
             .menuIndicator(.hidden)
             .fixedSize()
             .frame(width: 22, height: 22)
+            .accessibilityLabel("More Actions")
             .help("More Actions")
         }
         .buttonStyle(.tendIcon)
