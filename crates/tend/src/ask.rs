@@ -3107,6 +3107,8 @@ fn atomic_write(path: &Path, text: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use tempfile::tempdir;
 
     #[tokio::test]
     async fn checked_send_refuses_a_different_active_conversation_before_queuing() {
@@ -3122,9 +3124,6 @@ mod tests {
         assert!(matches!(error, AskError::ConversationChanged));
         assert!(store.list().await.is_empty());
     }
-
-    use super::*;
-    use tempfile::tempdir;
 
     /// `ids`, then the `apple` built-in, which closes every built-in list.
     fn with_host_builtins(ids: &[&'static str]) -> Vec<&'static str> {

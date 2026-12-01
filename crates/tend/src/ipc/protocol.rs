@@ -419,7 +419,8 @@ pub(super) enum RequestBody {
     /// operation. The initial call returns immediately; native clients poll
     /// `work_up_status` so a ticket lookup never freezes their state stream.
     WorkUp {
-        request: WorkUpRequest,
+        // Keep Work launch options out of the request enum’s inline size.
+        request: Box<WorkUpRequest>,
     },
     WorkUpStatus {
         operation_id: String,
@@ -791,7 +792,7 @@ pub(super) enum RequestBody {
         #[serde(default)]
         credential: Option<AskCredential>,
     },
-    /// Queue a turn only on the daemon and provider confirmed by the client.
+    /// Queue a turn only on the daemon, provider, and conversation confirmed by the client.
     /// A separate kind prevents older servers from ignoring the check.
     AskSendChecked {
         prompt: String,
