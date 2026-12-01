@@ -38,6 +38,8 @@ pub enum DiffStatus {
     Available {
         base_revision: String,
         revision: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkout_name: Option<String>,
         summary: DiffSummary,
         files: Vec<DiffFile>,
         files_omitted: usize,
@@ -394,6 +396,10 @@ async fn compare(
     Ok(DiffStatus::Available {
         base_revision,
         revision,
+        checkout_name: Path::new(&checkout.path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned),
         summary,
         files,
         files_omitted,
@@ -781,6 +787,7 @@ mod tests {
         let DiffStatus::Available {
             base_revision,
             revision: served,
+            checkout_name,
             summary,
             files,
             files_omitted,
@@ -793,6 +800,10 @@ mod tests {
         };
         assert_eq!(base_revision, base);
         assert_eq!(served, revision);
+        assert_eq!(
+            checkout_name.as_deref(),
+            path.file_name().and_then(|name| name.to_str())
+        );
         assert_eq!(summary.files, FILE_LIMIT + 4);
         assert_eq!(summary.added, (FILE_LIMIT + PATCH_BYTES / 4) as u64);
         assert_eq!(summary.deleted, 1);

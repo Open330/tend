@@ -178,14 +178,19 @@ export function evidenceChip(item) {
   }
 }
 
-function decisionFields(decision, verification) {
+function decisionFields(decision, verification, anchor) {
   const checks = checksOf(verification);
   const evidence = Array.isArray(decision?.evidence) ? decision.evidence : [];
+  // Older reviews can carry a PR link as an anchor instead of typed evidence.
+  const anchorURL = typeof anchor === "string" ? safeHref(anchor.trim().replace(/^pr\s*:\s*/, "")) : null;
+  const withAnchor = anchorURL && !evidence.some((item) => item?.kind === "pull_request" && safeHref(item.url) === anchorURL)
+    ? [...evidence, { kind: "pull_request", url: anchorURL }]
+    : evidence;
   return {
     checks,
     options: Array.isArray(decision?.options) ? decision.options.map(String) : [],
     recommendation: decision?.recommendation ? String(decision.recommendation) : null,
-    evidence: evidence
+    evidence: withAnchor
       .filter((item) => !(checks && item?.kind === "test" && item.verified === true))
       .map(evidenceChip)
       .filter(Boolean),
@@ -274,7 +279,7 @@ function decisionUnit(item, host, index) {
       work: target.work ? { workspace: target.workspace || null, work: String(target.work) } : null,
       // Another host's diff is read only under control mode.
       control,
-      ...decisionFields(item.decision, item.verification),
+      ...decisionFields(item.decision, item.verification, item.anchor),
     };
   }
   return null;
@@ -354,7 +359,11 @@ function decidedUnit(item, host, now) {
     };
   }
   const disposition = item.kind === "review" ? item.disposition || {} : null;
-  const outcome = item.kind === "review" ? disposition.kind || "decided" : item.status === "completed" ? "answered" : item.status || "answered";
+  const homeKey = typeof item.idempotency_key === "string" ? item.idempotency_key : "";
+  const homeOutcome = homeKey.startsWith("home:") ? "reviewed"
+    : homeKey.startsWith("home-sendback:") ? "feedbackSent"
+    : homeKey.startsWith("home-answer:") ? "answered" : null;
+  const outcome = item.kind === "review" ? homeOutcome || disposition.kind || "decided" : item.status === "completed" ? "answered" : item.status || "answered";
   return {
     type: "decided",
     lane: "finished",

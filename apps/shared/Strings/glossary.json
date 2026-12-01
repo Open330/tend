@@ -8,23 +8,24 @@
     { "id": "user.yourTurn", "en": "Your turn", "ko": "내 차례", "internal": ["needs you", "attention", "decision queue", "review request"], "notes": "Everything waiting on the person: a question, an error, a result to accept." },
     { "id": "user.askForFeedback", "en": "Ask for feedback", "ko": "의견 요청", "internal": ["peer review", "peer request", "tend peer"], "notes": "Another agent looks at the work." },
     { "id": "user.acceptResult", "en": "Accept result", "ko": "결과 수락", "internal": ["review request", "tend review", "decision"], "notes": "The person decides a result an agent reported." },
-    { "id": "user.viewChanges", "en": "View changes", "ko": "변경 사항 보기", "internal": ["Changes", "diff", "review (Git)"], "notes": "The Git diff of what changed." }
+    { "id": "user.reviewChanges", "en": "Review changes", "ko": "변경 사항 검토", "internal": ["Changes", "diff", "review (Git)"], "notes": "The Git diff of what changed." }
   ],
   "terms": [
     { "id": "lane.yourTurn", "en": "Your turn", "ko": "내 차례", "mac": "Your turn", "ios": "Your turn", "web": "yourTurn" },
     { "id": "lane.inProgress", "en": "In progress", "ko": "진행 중", "mac": "In progress", "ios": "In progress", "web": "inProgress" },
-    { "id": "lane.finished", "en": "Finished", "ko": "완료", "mac": "Finished", "ios": "Finished", "web": "finished" },
+    { "id": "lane.recentActivity", "en": "Recent activity", "ko": "최근 활동", "mac": "Recent activity", "ios": "Recent activity", "web": "finished" },
     { "id": "lane.backlog", "en": "Backlog", "ko": "백로그", "mac": "Backlog", "ios": "Backlog" },
     { "id": "status.working", "en": "Working", "ko": "작업 중", "mac": "Working", "ios": "Working", "web": "statusWorking" },
     { "id": "status.yourTurn", "en": "Your turn", "ko": "내 차례", "web": "statusYourTurn" },
-    { "id": "status.finished", "en": "Finished", "ko": "완료", "web": "statusFinished" },
+    { "id": "status.finished", "en": "Finished", "ko": "완료", "mac": "Finished", "ios": "Finished", "web": "statusFinished" },
     { "id": "now.needsDecision", "en": "Needs your decision", "ko": "결정이 필요합니다", "mac": "Needs your decision", "ios": "Needs your decision", "web": "needsDecision" },
 
     { "id": "review.accept", "en": "Accept result", "ko": "결과 수락", "mac": "Accept result", "ios": "Accept result", "web": "accept" },
-    { "id": "review.returnEllipsis", "en": "Return…", "ko": "돌려보내기…", "mac": "Return…", "ios": "Return…", "web": "returnEllipsis" },
-    { "id": "review.return", "en": "Return", "ko": "돌려보내기", "mac": "Return", "ios": "Return", "web": "returnVerb" },
-    { "id": "unit.looksGood", "en": "Looks Good", "ko": "확인 완료", "mac": "Looks Good", "web": "looksGood" },
-    { "id": "unit.sendBack", "en": "Send Back", "ko": "다시 시키기", "mac": "Send Back", "web": "sendBack" },
+    { "id": "review.return", "en": "Return for changes", "ko": "수정 요청", "mac": "Return for changes", "ios": "Return for changes", "web": "returnForChanges" },
+    { "id": "review.acknowledge", "en": "Mark reviewed", "ko": "검토 완료로 표시", "mac": "Mark reviewed", "ios": "Mark reviewed", "web": "markReviewed" },
+    { "id": "review.diff", "en": "Review changes", "ko": "변경 사항 검토", "mac": "Review changes", "ios": "Review changes", "web": "reviewChanges" },
+    { "id": "status.reviewed", "en": "Reviewed", "ko": "검토 완료", "mac": "Reviewed", "ios": "Reviewed", "web": "reviewed" },
+    { "id": "unit.sendFeedback", "en": "Send feedback", "ko": "피드백 보내기", "mac": "Send feedback", "web": "sendFeedback" },
 
     { "id": "question.declineEllipsis", "en": "Decline…", "ko": "거절…", "mac": "Decline…", "ios": "Decline…" },
     { "id": "question.decline", "en": "Decline", "ko": "거절", "mac": "Decline", "ios": "Decline", "web": "decline" },

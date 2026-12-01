@@ -458,7 +458,7 @@ function canWrite() {
   return operatorAccess(state.data.access);
 }
 
-// Looks Good marks a finished unit of the daemon's board. Where /api/access
+// Mark reviewed marks a finished unit of the daemon's board. Where /api/access
 // answers, it takes write authority; where it is not forwarded (the Windows
 // app's proxy forwards the board and this mark, nothing else of the
 // operator's), the board read itself is the proof: tendd serves it only to
@@ -723,7 +723,7 @@ function composer(unit) {
     row.append(cancel, primary);
   } else {
     // Return: the note is optional.
-    primary = button(S.returnVerb, () => {
+    primary = button(S.returnForChanges, () => {
       const body = { disposition: "returned" };
       if (area.value.trim()) body.note = area.value;
       decide(unit, reviewPath, body, S.returned);
@@ -912,7 +912,7 @@ function answering(unit, surface = "board") {
     const row = el("div", "row");
     row.append(
       button(S.accept, () => decide(unit, `/api/decisions/reviews/${encodeURIComponent(unit.id)}`, { disposition: "accepted" }, S.accepted), "btn"),
-      button(S.returnEllipsis, () => open(unit, "return", null, null), "btn ghost"),
+      button(S.returnForChanges, () => open(unit, "return", null, null), "btn ghost"),
     );
     nodes.push(row);
   }
@@ -930,13 +930,14 @@ function decisionMenu(unit) {
 /// A question or a result to review. `emphasis`: the status-emphasis card
 /// (FleetDecisionCard.emphasisBody); otherwise the plain card the details
 /// panel shows.
-function decisionCard(unit, emphasis = state.layout === "emphasis", surface = "board") {
+function decisionCard(unit, emphasis = state.layout === "emphasis", surface = "board", autoLoadChanges = false) {
   const key = cardKey(unit);
   const busy = state.busy.has(key);
   const card = el("article", `card decision${emphasis ? " emphasis needsYou" : ""}${busy ? " busy" : ""}`);
   card.dataset.id = unit.id;
   card.dataset.host = unit.host;
   const question = unit.decision === "question";
+  const changes = unit.decision === "review" ? resultChanges(unit, autoLoadChanges) : null;
   if (emphasis) {
     const head = el("div", "e-kind");
     head.append(icon(question ? "question-fill" : "checklist"), el("span", "kind", kindWord(unit)));
@@ -946,7 +947,9 @@ function decisionCard(unit, emphasis = state.layout === "emphasis", surface = "b
     card.append(head, el("div", "e-title", tx(unit.title)));
     const inset = el("div", "inset");
     if (unit.checks) inset.append(checksBox(unit.checks));
-    inset.append(...account(unit), ...answering(unit, surface));
+    inset.append(...account(unit));
+    if (changes) inset.append(changes);
+    inset.append(...answering(unit, surface));
     card.append(inset);
     const result = resultLine(key);
     if (result) card.append(result);
@@ -967,7 +970,9 @@ function decisionCard(unit, emphasis = state.layout === "emphasis", surface = "b
   if (menu) head.append(menu);
   card.append(head);
   if (unit.checks) card.append(checksBox(unit.checks));
-  card.append(el("div", "d-title", tx(unit.title)), ...account(unit), ...answering(unit, surface));
+  card.append(el("div", "d-title", tx(unit.title)), ...account(unit));
+  if (changes) card.append(changes);
+  card.append(...answering(unit, surface));
   const result = resultLine(key);
   if (result) card.append(result);
   return card;
@@ -1069,7 +1074,8 @@ function decidedCard(unit) {
   card.append(el("div", "e-title", tx(unit.title)));
   const inset = el("div", "inset");
   const outcome = el("div", "outcome");
-  outcome.append(icon(unit.outcome === "accepted" || unit.outcome === "answered" ? "check" : "turn"), el("span", null, outcomeText(unit)));
+  const positive = ["accepted", "answered", "reviewed"].includes(unit.outcome);
+  outcome.append(icon(positive ? "check" : "turn"), el("span", null, outcomeText(unit)));
   inset.append(outcome);
   if (unit.taskLeftOpen) inset.append(el("div", "task-note", S.taskLeftOpen(unit.taskLeftOpen)));
   card.append(inset);
@@ -1688,7 +1694,7 @@ function reviewBlock(title, ...content) {
   return block;
 }
 
-/// Looks Good, Later, Send Back and Open, with their keys
+/// Mark reviewed, Later, Send Back and Open, with their keys
 /// (FleetReviewButtons), and the reply when Send Back is open.
 function reviewButtons(unit) {
   const key = `reviewed:${unit.id}`;
@@ -1700,7 +1706,7 @@ function reviewButtons(unit) {
   };
   row.append(hint(button(S.rvLater, () => reviewActions.later(unit), "btn", "clock"), "H"));
   if (canWrite()) {
-    const back = hint(button(S.sendBack, () => {
+    const back = hint(button(S.sendFeedback, () => {
       state.review.sendingBack = !state.review.sendingBack;
       renderReviewSheet();
     }, "btn", "uturn"), "R");
@@ -1715,7 +1721,7 @@ function reviewButtons(unit) {
   }
   row.append(el("span", "spacer"));
   if (canMarkReviewed()) {
-    const good = hint(button(S.looksGood, () => reviewActions.looksGood(unit), "btn primary", "check"), "E");
+    const good = hint(button(S.markReviewed, () => reviewActions.looksGood(unit), "btn primary", "check"), "E");
     good.disabled = state.busy.has(key);
     row.append(good);
   }
@@ -1846,7 +1852,7 @@ function reviewDigest(queue) {
         renderReviewSheet();
       }, "btn ghost small"),
       el("span", "spacer"),
-      button(S.rvMarkSelected, () => {
+      button(S.markReviewed, () => {
         state.review.checked = new Set();
         checked.forEach(reviewActions.looksGood);
       }, "btn primary small"),
@@ -1879,8 +1885,8 @@ function digestRow(unit) {
   line.append(text, el("span", "when", when(unit.since)));
   if (canMarkReviewed()) {
     const good = button("", () => reviewActions.looksGood(unit), "btn ghost icon-only", "check");
-    good.title = S.looksGood;
-    good.setAttribute("aria-label", `${S.looksGood}: ${tx(unit.title)}`);
+    good.title = S.markReviewed;
+    good.setAttribute("aria-label", `${S.markReviewed}: ${tx(unit.title)}`);
     good.disabled = state.busy.has(key);
     line.append(good);
   }
@@ -1905,7 +1911,7 @@ function digestRow(unit) {
   return row;
 }
 
-/// The review keys (FleetReviewKey): E or L Looks Good, H Later, J/K next
+/// The review keys (FleetReviewKey): E or L Mark reviewed, H Later, J/K next
 /// and previous, R Send Back, O or Return Open; the arrows and Space do the
 /// same. Typing in a field and modified keys are left alone.
 function reviewKey(event) {
@@ -2136,7 +2142,7 @@ function replyComposer(unit, key, target) {
     area.maxLength = 16384;
     area.placeholder = target.kind === "answer" ? S.yourAnswer : S.nextInstruction;
     area.value = draft?.text || "";
-    const send = button(target.kind === "answer" ? S.answerVerb : S.sendBack, () => sendToPane(target, area.value, key, unit.id), "btn primary");
+    const send = button(target.kind === "answer" ? S.answerVerb : S.sendFeedback, () => sendToPane(target, area.value, key, unit.id), "btn primary");
     // A draft being sent is frozen (FleetReplyDraft.pending).
     area.disabled = state.busy.has(key);
     const sync = () => (send.disabled = !area.value.trim() || state.busy.has(key));
@@ -2298,16 +2304,16 @@ function evidenceAllowed(unit) {
 const evidenceBoxes = new Map();
 
 function refillEvidence(key) {
-  for (const [box, unit] of evidenceBoxes.get(key) || []) fillChanges(box, unit);
+  for (const [box, { unit, autoLoad }] of evidenceBoxes.get(key) || []) fillChanges(box, unit, autoLoad);
 }
 
-async function loadEvidence(unit) {
+async function loadEvidence(unit, openIn = null) {
   const key = evidenceKey(unit);
   const entry = state.evidence.get(key);
   if (entry?.loading || entry?.data) return;
   const epoch = state.accessEpoch;
   const token = {};
-  state.evidence.set(key, { loading: true, token, open: entry?.open || false });
+  state.evidence.set(key, { loading: true, token, openIn: openIn ?? entry?.openIn ?? null });
   refillEvidence(key);
   const host = unit.remote ? `?host=${encodeURIComponent(unit.host)}` : "";
   let next;
@@ -2328,7 +2334,7 @@ async function loadEvidence(unit) {
     state.evidence.delete(key);
     return refillEvidence(key);
   }
-  state.evidence.set(key, { ...next, open: state.evidence.get(key)?.open || false });
+  state.evidence.set(key, { ...next, openIn: state.evidence.get(key)?.openIn ?? null });
   refillEvidence(key);
 }
 
@@ -2352,17 +2358,17 @@ function retryEvidence(unit) {
 /// What a reported result changed, from the host that holds it: a summary
 /// line with where it was read, then on request the files and the patch.
 /// Paths and the patch are text, never markup.
-export function resultChanges(unit) {
+export function resultChanges(unit, autoLoad = true) {
   const box = el("div", "result-changes");
   const key = evidenceKey(unit);
   if (!evidenceBoxes.has(key)) evidenceBoxes.set(key, new Map());
-  evidenceBoxes.get(key).set(box, unit);
-  fillChanges(box, unit);
-  if (!state.evidence.has(key) && evidenceAllowed(unit)) queueMicrotask(() => loadEvidence(unit));
+  evidenceBoxes.get(key).set(box, { unit, autoLoad });
+  fillChanges(box, unit, autoLoad);
+  if (autoLoad && !state.evidence.has(key) && evidenceAllowed(unit)) queueMicrotask(() => loadEvidence(unit));
   return box;
 }
 
-function fillChanges(box, unit) {
+function fillChanges(box, unit, autoLoad) {
   const key = evidenceKey(unit);
   if (!evidenceAllowed(unit)) {
     state.evidence.delete(key);
@@ -2370,7 +2376,12 @@ function fillChanges(box, unit) {
     return;
   }
   const entry = state.evidence.get(key);
+  const surface = autoLoad ? "detail" : "board";
   const retry = () => button(S.tryAgain, () => retryEvidence(unit), "btn small ghost");
+  if (!entry && !autoLoad) {
+    box.replaceChildren(button(S.reviewChanges, () => loadEvidence(unit, surface), "btn small", "diff"));
+    return;
+  }
   if (!entry || entry.loading) {
     box.replaceChildren(el("div", "sub", S.readingChanges));
     return;
@@ -2394,13 +2405,15 @@ function fillChanges(box, unit) {
   const line = el("div", "row");
   line.append(icon("diff"), el("span", "summary", S.changesSummary(summary.files || 0, summary.added || 0, summary.deleted || 0)));
   if (summary.binary) line.append(el("span", "sub", S.changesBinary(summary.binary)));
-  line.append(button(entry.open ? S.hideChanges : S.viewChanges, () => {
-    entry.open = !entry.open;
+  const open = entry.openIn === surface;
+  line.append(button(open ? S.hideChanges : S.reviewChanges, () => {
+    entry.openIn = open ? null : surface;
     refillEvidence(key);
   }, "btn small"));
   nodes.push(line, el("div", "sub", S.changesSource(String(data.host || unit.host), String(data.revision || "").slice(0, 12))));
+  if (data.checkout_name) nodes.push(el("div", "sub", S.reviewCheckout(String(data.checkout_name))));
   if (data.private_paths_omitted) nodes.push(el("div", "sub", S.changesPrivateOmitted(data.private_paths_omitted)));
-  if (entry.open) {
+  if (open) {
     const files = el("ul", "change-files");
     for (const file of data.files || []) {
       const row = el("li");
@@ -2435,6 +2448,9 @@ function renderInspector() {
   const head = el("div", "ins-head");
   const titles = el("div", "titles");
   titles.append(el("h2", null, tx(unit.title)), el("div", "sub", [unit.project, unit.host].filter(Boolean).join(" · ")));
+  if (unit.lane === "finished") {
+    titles.append(el("div", "sub", [S.statusFinished, unit.reviewed ? S.reviewed : null].filter(Boolean).join(" · ")));
+  }
   const close = button("", () => select(null), "btn icon-only", "xmark");
   close.setAttribute("aria-label", S.close);
   head.append(titles, close);
@@ -2464,12 +2480,12 @@ function renderInspector() {
     row.append(open);
     now.append(row);
   }
-  // Looks Good: the review mark the Mac records, for a finished unit the
+  // Mark reviewed: the review mark the Mac records, for a finished unit the
   // daemon's board knows.
   if (state.board?.server && unit.lane === "finished" && !unit.reviewed && canMarkReviewed()) {
     const row = el("div", "row end");
     const key = `reviewed:${unit.id}`;
-    row.append(button(S.looksGood, () => markReviewed(unit, key), "btn ghost", "check"));
+    row.append(button(S.markReviewed, () => markReviewed(unit, key), "btn ghost", "check"));
     const line = resultLine(key);
     now.append(row);
     if (line) now.append(line);
@@ -2485,8 +2501,7 @@ function renderInspector() {
     const result = el("section");
     result.append(el("div", "section-label", S.result));
     for (const decision of mine) {
-      result.append(decisionCard(decision, false, "task"));
-      if (decision.decision === "review") result.append(resultChanges(decision));
+      result.append(decisionCard(decision, false, "task", true));
     }
     body.append(result);
   }
@@ -2552,8 +2567,7 @@ function renderDecisionDetail(box, unit) {
   close.setAttribute("aria-label", S.close);
   head.append(close);
   const body = el("div", "ins-body divided");
-  body.append(decisionCard(unit, false));
-  if (unit.decision === "review") body.append(resultChanges(unit));
+  body.append(decisionCard(unit, false, "board", true));
   box.replaceChildren(head, body);
 }
 

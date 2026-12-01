@@ -1,4 +1,4 @@
-// Home: Tend for Mac's three lanes (Your turn, In progress, Finished).
+// Home: Tend for Mac's three lanes (Your turn, In progress, Recent activity).
 //
 // iPad shows them side by side as the Mac does. iPhone shows a lane strip
 // with all three lanes and their counts, always on screen, over the list of
@@ -196,7 +196,7 @@ struct LaneStrip: View {
                     }
                     Text(lane.title)
                         .font(TendType.meta.weight(.semibold))
-                        .lineLimit(1)
+                        .lineLimit(2, reservesSpace: true)
                         .minimumScaleFactor(0.8)
                 }
                 .foregroundStyle(selected ? Color.primary : TendInk.secondary)
