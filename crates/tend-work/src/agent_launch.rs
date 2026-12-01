@@ -1632,6 +1632,14 @@ fn start_once(
     // Tend generated the id (rather than taking the caller's) only when it
     // appended `--session-id <id>` itself.
     let session_generated = request.options.len() == options_given + 2;
+    let PreparedLaunch {
+        cwd,
+        workspace,
+        work,
+        created_workspace,
+        created_work,
+        adopted_session,
+    } = prepare_launch(&mut request)?;
     let archive = if let Some(directory) = archive {
         match tend::launch_identity::prepare(
             &directory,
@@ -1641,6 +1649,12 @@ fn start_once(
                 expected_session: expected_session.clone(),
                 wrapper_forks: routed.as_ref().is_some_and(std::result::Result::is_ok),
                 no_exec: cfg!(windows),
+                // Bound before the provider runs: a result its session files
+                // before the pane marks are read still names this Work.
+                work: workspace
+                    .as_deref()
+                    .zip(work.as_deref())
+                    .map(|(workspace, work)| tend::work::WorkIdentity::new(workspace, work)),
                 ..Default::default()
             },
         ) {
@@ -1662,14 +1676,6 @@ fn start_once(
         eprintln!("warning: no launch archive directory; launch identity unavailable");
         None
     };
-    let PreparedLaunch {
-        cwd,
-        workspace,
-        work,
-        created_workspace,
-        created_work,
-        adopted_session,
-    } = prepare_launch(&mut request)?;
     let prompt = request
         .prompt
         .as_deref()
@@ -1697,7 +1703,10 @@ fn start_once(
     let command = tend::shell::Dialect::native()
         .exec_line_with_env(&launch.argv(), &launch_env)
         .map_err(anyhow::Error::msg)?;
-    let args = tmux_args(&request, &cwd, &command)?;
+    // The surface is created holding a placeholder, and the provider only
+    // replaces it once every mark is written: nothing the agent does, however
+    // fast, can see its pane without its Work.
+    let args = tmux_args(&request, &cwd, hold_command())?;
     // Routing (an `aas` query, Codex hook-trust prep) can take seconds:
     // never create what this start has no time left to watch.
     if deadline.saturating_duration_since(std::time::Instant::now()) < RELAUNCH_FLOOR / 2 {
@@ -1792,13 +1801,6 @@ fn start_once(
     .ok()
     .and_then(|mut command| crate::subprocess::status(&mut command).ok())
     .is_some_and(|status| status.success());
-    if let Some(directory) = &archive {
-        if let Err(error) = tend::launch_identity::complete(directory, receipt.clone()) {
-            // Provenance failure must not skip worker stamps or ordinary registration
-            // after the physical create has already succeeded.
-            eprintln!("warning: cannot archive launch receipt: {error}");
-        }
-    }
 
     if request.purpose == tend::collaboration::LaunchPurpose::Worker {
         // Launching was persisted before creation. A crash in the small
@@ -1889,14 +1891,36 @@ fn start_once(
         )
     })();
     if let Err(error) = mark {
-        if pane_gone(&pane) {
-            return Err(not_started(
-                format!("did not start: the agent exited as it started (its pane closed before tend could record it): {error:#}"),
-                None,
-            ));
-        }
+        // Only the placeholder ran: closing it leaves nothing behind.
         crate::tmux_work::cleanup_pane(&pane);
-        return Err(error).context("record tend tmux metadata");
+        if let Some(directory) = &archive {
+            let _ = tend::launch_identity::failed(directory, &launch_id);
+        }
+        return Err(not_started(
+            format!("did not start: tend could not record the new pane: {error:#}"),
+            None,
+        ));
+    }
+    // Every mark is written; only now does the provider run, in the same pane.
+    if let Err(error) = run_provider(&pane, &cwd, &command) {
+        crate::tmux_work::cleanup_pane(&pane);
+        if let Some(directory) = &archive {
+            let _ = tend::launch_identity::failed(directory, &launch_id);
+        }
+        return Err(not_started(
+            format!("did not start: tend could not run the agent in its new pane: {error:#}"),
+            None,
+        ));
+    }
+    // The provider is a new process in the same pane: its receipt names it,
+    // not the placeholder it replaced.
+    receipt.process = pane_pid(&pane).and_then(tend::launch_identity::ProcessKey::read);
+    if let Some(directory) = &archive {
+        if let Err(error) = tend::launch_identity::complete(directory, receipt.clone()) {
+            // Provenance failure must not skip worker stamps or ordinary registration
+            // after the physical create has already succeeded.
+            eprintln!("warning: cannot archive launch receipt: {error}");
+        }
     }
     if let Some(title) =
         crate::surface_names::agent_pane_title(request.alias.as_deref(), request.role.as_deref())
@@ -1963,6 +1987,25 @@ fn start_once(
         prompt_supplied: prompt.is_some(),
         account: routed.as_ref().map(tend::swap_api::report),
     })))
+}
+
+/// What a new surface runs until its marks are written: nothing, quietly.
+/// Bounded, so a start that dies in between cannot leave it forever.
+fn hold_command() -> &'static str {
+    match tend::shell::Dialect::native() {
+        tend::shell::Dialect::Posix => "exec sleep 3600",
+        tend::shell::Dialect::PowerShell => "Start-Sleep -Seconds 3600",
+    }
+}
+
+/// Replace the placeholder in `pane` with the provider's launch line.
+fn run_provider(pane: &str, cwd: &Path, command: &str) -> Result<()> {
+    let cwd = cwd
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("cwd is not valid UTF-8: {}", cwd.display()))?;
+    crate::mux_control::Control::Ambient
+        .run(&["respawn-pane", "-k", "-c", cwd, "-t", pane, command])
+        .context("respawn the pane with the agent")
 }
 
 /// What [`await_ready`] found.

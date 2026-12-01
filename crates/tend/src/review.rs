@@ -267,6 +267,10 @@ pub struct ReviewItem {
     /// records the acceptance, then `done` or `left_open` with the reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_close: Option<WorkClose>,
+    /// Filed on a session, recorded on the Work that session's own launch
+    /// was started for (set by tendd, never by a client).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_by_launch: Option<Box<crate::launch_identity::LaunchBinding>>,
 }
 
 /// A closure not finished yet ([`ReviewStore::pending_work_closes`]).
@@ -564,9 +568,26 @@ impl ReviewStore {
         new: NewReview,
         verification: Option<crate::work_verify::Verification>,
     ) -> Result<ReviewItem, ReviewError> {
+        self.create_bound(new, verification, None).await
+    }
+
+    /// [`Self::create_verified`], recording that tendd moved the item from
+    /// its session to the Work the session's launch was started for.
+    pub async fn create_bound(
+        &self,
+        new: NewReview,
+        verification: Option<crate::work_verify::Verification>,
+        binding: Option<crate::launch_identity::LaunchBinding>,
+    ) -> Result<ReviewItem, ReviewError> {
         new.validate()?;
         self.with(move |connection| {
-            create(connection, new, verification, OffsetDateTime::now_utc())
+            create(
+                connection,
+                new,
+                verification,
+                binding,
+                OffsetDateTime::now_utc(),
+            )
         })
         .await
     }
@@ -1228,6 +1249,7 @@ fn create(
     connection: &mut Connection,
     new: NewReview,
     verification: Option<crate::work_verify::Verification>,
+    binding: Option<crate::launch_identity::LaunchBinding>,
     now: OffsetDateTime,
 ) -> Result<ReviewItem, ReviewError> {
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1272,6 +1294,7 @@ fn create(
             .and_then(crate::decision::Decision::into_option),
         disposition: None,
         work_close: None,
+        bound_by_launch: binding.map(Box::new),
     };
     tx.execute(
         "INSERT INTO review_items
@@ -1353,6 +1376,7 @@ fn record(
                 .and_then(crate::decision::Decision::into_option),
             disposition: None,
             work_close: None,
+            bound_by_launch: None,
         };
         tx.execute(
             "INSERT INTO review_items

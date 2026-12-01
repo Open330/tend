@@ -178,6 +178,16 @@ pub(super) enum RequestBody {
         #[serde(default)]
         include_closures: bool,
     },
+    /// A task that did not start before its agent had a pane
+    /// (`start_failed_card_v1`): open, or refresh, its Your turn item
+    /// (Retry, Edit draft, Discard). Refused from an agent's pane.
+    StartFailed {
+        report: Box<collaboration::start_failed::StartFailureReport>,
+    },
+    /// The task's agent started: close its open "did not start" item.
+    StartSettled {
+        identity: crate::work::WorkIdentity,
+    },
     /// Close the human items tendd opened itself that can no longer matter
     /// (`system_ask_cleanup_v1`): merged duplicates, ones whose original
     /// request moved on, and stale ones nobody is left to act on. Without
@@ -1352,6 +1362,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     "home_turn_v1",
     crate::decision_queue::DECISION_HISTORY_CLOSURES_CAPABILITY,
     collaboration::system_asks::SYSTEM_ASK_CLEANUP_CAPABILITY,
+    collaboration::start_failed::START_FAILED_CAPABILITY,
     collaboration::subject_check::SUBJECT_CHECK_CAPABILITY,
     collaboration::subject_check::DECISION_VIA_FLEET_CAPABILITY,
     collaboration::subject_check::DECISION_ON_HOST_CAPABILITY,

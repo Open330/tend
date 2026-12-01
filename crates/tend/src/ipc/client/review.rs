@@ -630,3 +630,32 @@ impl Client {
         field(&self.call_checked(&req).await?, "decision_seen")
     }
 }
+
+impl Client {
+    /// Open the Your turn item for a task that did not start
+    /// (`start_failed_card_v1`).
+    pub async fn start_failed(
+        &self,
+        report: &crate::collaboration::start_failed::StartFailureReport,
+    ) -> Result<(), RuntimeError> {
+        let req = serde_json::json!({
+            "protocol": PROTOCOL_VERSION,
+            "kind": "start_failed",
+            "report": report,
+        });
+        self.call_checked(&req).await.map(|_| ())
+    }
+
+    /// The task's agent started: close its "did not start" item.
+    pub async fn start_settled(
+        &self,
+        identity: &crate::work::WorkIdentity,
+    ) -> Result<(), RuntimeError> {
+        let req = serde_json::json!({
+            "protocol": PROTOCOL_VERSION,
+            "kind": "start_settled",
+            "identity": identity,
+        });
+        self.call_checked(&req).await.map(|_| ())
+    }
+}

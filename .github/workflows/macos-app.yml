@@ -16,6 +16,7 @@ on:
       - ".github/workflows/macos-app.yml"
       - "scripts/first-run-gate/**"
       - "crates/tend-work/src/task_start.rs"
+      - "crates/tend-work/src/agent_launch.rs"
       - "crates/tend/src/tmux/mod.rs"
   pull_request:
     branches: [main]
@@ -28,6 +29,7 @@ on:
       - ".github/workflows/macos-app.yml"
       - "scripts/first-run-gate/**"
       - "crates/tend-work/src/task_start.rs"
+      - "crates/tend-work/src/agent_launch.rs"
       - "crates/tend/src/tmux/mod.rs"
   # Run on main by hand to seed the shared libghostty and Rust caches.
   workflow_dispatch:

@@ -710,6 +710,7 @@ mod tests {
                 submission: None,
             }),
             work_close: None,
+            bound_by_launch: None,
         }
     }
 

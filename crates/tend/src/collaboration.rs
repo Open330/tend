@@ -10727,6 +10727,7 @@ mod recipient_slot_tests;
 mod recovery;
 mod retirement;
 pub mod sender_follow;
+pub mod start_failed;
 pub mod subject_check;
 pub mod system_asks;
 pub mod wake_retry;

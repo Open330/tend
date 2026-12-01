@@ -2583,6 +2583,7 @@ async fn decision_history_lists_tends_closures_only_when_asked() {
     closed.system_ask = Some(SystemAskState {
         subject_session: "a".into(),
         covers: Vec::new(),
+        start: None,
         closed: Some(SystemAskClosure {
             reason: SystemAskCloseReason::Stale,
             at: time::OffsetDateTime::now_utc(),

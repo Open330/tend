@@ -98,6 +98,10 @@ pub struct LaunchRecord {
     pub failed: bool,
     #[serde(default)]
     pub receipt: Option<LaunchReceipt>,
+    /// The Work this launch starts the agent for, recorded before the
+    /// provider runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<crate::work::WorkIdentity>,
     #[serde(flatten)]
     pub creation: BTreeMap<String, serde_json::Value>,
 }
@@ -525,6 +529,63 @@ impl LaunchIdentities {
     }
 }
 
+/// Why a result its session filed belongs to a Work: the launch that
+/// started the session was recorded, before the provider ran, as that
+/// Work's start.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchBinding {
+    pub launch_id: String,
+    /// The session the result named.
+    pub session_id: String,
+    pub work: crate::work::WorkIdentity,
+}
+
+impl LaunchIdentities {
+    /// The Work `session`'s own launch was recorded for, only when the
+    /// launch record proves it: the session reported that launch id, Tend
+    /// generated the session id for it, the launch did not fail, its receipt
+    /// (once written) names the pane the session runs in, and that pane has
+    /// no other launch claiming it. Anything less binds nothing.
+    pub fn bound_work(&self, session: &str, directory: &Path) -> Option<LaunchBinding> {
+        let claim = self.claims.get(session).filter(|claim| !claim.conflict)?;
+        let pane = claim.id.pane.as_deref()?;
+        let sharing = self
+            .claims
+            .values()
+            .filter(|other| {
+                other.id.pane.as_deref() == Some(pane)
+                    && other.id.tmux_socket == claim.id.tmux_socket
+            })
+            .count();
+        if sharing != 1 {
+            return None;
+        }
+        let record = read_archive(directory, &claim.launch_id)?;
+        if record.failed || record.expected_session.as_deref() != Some(session) {
+            return None;
+        }
+        if let Some(receipt) = &record.receipt {
+            let receipt_pane = receipt.pane.strip_prefix("rmux:").unwrap_or(&receipt.pane);
+            let claim_pane = pane.strip_prefix("rmux:").unwrap_or(pane);
+            if receipt.launch_id != record.launch_id || receipt_pane != claim_pane {
+                return None;
+            }
+            if let (Some(actual), Some(expected)) =
+                (claim.id.tmux_socket.as_deref(), receipt.endpoint.as_deref())
+            {
+                if !crate::backend::pane_endpoints_match(Some(pane), actual, expected) {
+                    return None;
+                }
+            }
+        }
+        Some(LaunchBinding {
+            launch_id: record.launch_id,
+            session_id: session.to_owned(),
+            work: record.work?,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,6 +655,77 @@ mod tests {
         fn conversation(&self, _: u32) -> Conversation {
             Conversation::Verified(self.session.clone())
         }
+    }
+    fn bound_record() -> LaunchRecord {
+        LaunchRecord {
+            work: Some(crate::work::WorkIdentity::new("web", "TASK-1")),
+            ..record()
+        }
+    }
+    fn bound(identities: &LaunchIdentities, record: &LaunchRecord) -> Option<LaunchBinding> {
+        let dir = tempfile::tempdir().unwrap();
+        prepare(dir.path(), record).unwrap();
+        identities.bound_work(SESSION, dir.path())
+    }
+    #[test]
+    fn a_session_result_binds_to_its_launchs_work_only_on_the_records_proof() {
+        let mut identities = LaunchIdentities::default();
+        identities.observe(&id(SESSION), LAUNCH, false);
+        let binding = bound(&identities, &bound_record()).expect("proved");
+        assert_eq!(
+            binding.work,
+            crate::work::WorkIdentity::new("web", "TASK-1")
+        );
+        assert_eq!(binding.launch_id, LAUNCH);
+        assert_eq!(binding.session_id, SESSION);
+        // Before the receipt is written the launch id and the session Tend
+        // generated for it still prove it.
+        let pending = LaunchRecord {
+            receipt: None,
+            ..bound_record()
+        };
+        assert!(bound(&identities, &pending).is_some());
+
+        // A launch with no Work, a failed launch, or another session.
+        assert!(bound(&identities, &record()).is_none());
+        let failed = LaunchRecord {
+            failed: true,
+            ..bound_record()
+        };
+        assert!(bound(&identities, &failed).is_none());
+        let other_session = LaunchRecord {
+            expected_session: Some("someone-else".into()),
+            ..bound_record()
+        };
+        assert!(bound(&identities, &other_session).is_none());
+        let not_generated = LaunchRecord {
+            expected_session: None,
+            ..bound_record()
+        };
+        assert!(bound(&identities, &not_generated).is_none());
+    }
+    #[test]
+    fn a_reused_or_shared_pane_binds_nothing() {
+        let mut identities = LaunchIdentities::default();
+        identities.observe(&id(SESSION), LAUNCH, false);
+        // The receipt names another pane: this session is not that launch's.
+        let mut moved = bound_record();
+        moved.receipt.as_mut().unwrap().pane = "%9".into();
+        assert!(bound(&identities, &moved).is_none());
+        // Two launches claim the pane (a reused pane with a stale session
+        // still filing): neither is bound.
+        identities.observe(
+            &id("a-stale-session"),
+            "9b2f4c1e-6a7d-4b8e-9f00-112233445566",
+            false,
+        );
+        assert!(bound(&identities, &bound_record()).is_none());
+        // Its claim gone, the current launch binds again.
+        identities.remove("a-stale-session");
+        assert!(bound(&identities, &bound_record()).is_some());
+        // Two launch ids for one session: a conflicting claim binds nothing.
+        identities.observe(&id(SESSION), "9b2f4c1e-6a7d-4b8e-9f00-112233445566", false);
+        assert!(bound(&identities, &bound_record()).is_none());
     }
     #[test]
     fn proof_requires_exact_process_server_pane_and_conversation() {

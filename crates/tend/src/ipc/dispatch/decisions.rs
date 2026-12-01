@@ -150,17 +150,39 @@ pub(super) async fn handle(
             }
         }
 
+        RequestBody::StartFailed { report } => {
+            *kind = "start_failed";
+            // The item's Retry replays the start it carries: only the
+            // person's own tools (the CLI, the app, the dashboard) file it.
+            if let Some(error) = refuse_agent_caller(ctx, conn, "Start failed").await {
+                return Ok(Flow::Respond(Response::err(error)));
+            }
+            match ctx.collaboration.report_start_failure(*report).await {
+                Ok(_) => Response::ok(),
+                Err(error) => Response::err(error.to_string()),
+            }
+        }
+        RequestBody::StartSettled { identity } => {
+            *kind = "start_settled";
+            match ctx.collaboration.settle_start(&identity).await {
+                Ok(_) => Response::ok(),
+                Err(error) => Response::err(error.to_string()),
+            }
+        }
         // Every way a result enters the store: an agent's result on a Work
         // with declared checks is verified by tend first, and a failure
         // keeps it from the person.
         RequestBody::ReviewCreate { mut review } => {
             let caller_is_agent = caller_is_agent(ctx, conn).await;
             *kind = "review_create";
+            let binding = Box::pin(bind_to_launch_work(ctx, &mut review)).await;
             match Box::pin(verify_result(ctx, &mut review, caller_is_agent)).await {
-                Ok(verification) => match reviews.create_verified(*review, verification).await {
-                    Ok(item) => Response::with_review_item(item),
-                    Err(error) => Response::err(error.to_string()),
-                },
+                Ok(verification) => {
+                    match reviews.create_bound(*review, verification, binding).await {
+                        Ok(item) => Response::with_review_item(item),
+                        Err(error) => Response::err(error.to_string()),
+                    }
+                }
                 Err(refusal) => Response::err(refusal),
             }
         }
@@ -577,6 +599,34 @@ async fn send_on_host(ctx: &ServerCtx, host: &str, body: RequestBody) -> Respons
 /// Run the declared checks of the Work an agent's result belongs to, and
 /// put their outcome on the record. Any client claim that tend ran its
 /// evidence is cleared, verified or not.
+/// A result filed on a session that tendd launched for a Work, before the
+/// agent could read its pane's marks, belongs to that Work: accepting it
+/// must close the task. Moved only on the launch record's proof
+/// ([`crate::launch_identity::LaunchIdentities::bound_work`]), and recorded
+/// on the item.
+async fn bind_to_launch_work(
+    ctx: &ServerCtx,
+    review: &mut crate::review::NewReview,
+) -> Option<crate::launch_identity::LaunchBinding> {
+    let crate::review::ReviewTarget::Session { session_id, .. } = &review.target else {
+        return None;
+    };
+    let binding = ctx.store.launch_bound_work(session_id).await?;
+    tracing::info!(
+        session = binding.session_id,
+        launch_id = binding.launch_id,
+        work = binding.work.key(),
+        "result filed on a session moved to the Work its launch was started for",
+    );
+    review.target = crate::review::ReviewTarget::Work {
+        workspace: binding.work.workspace_id.clone(),
+        work: binding.work.work_id.clone(),
+        alias: None,
+        pipeline_generation: None,
+    };
+    Some(binding)
+}
+
 async fn verify_result(
     ctx: &ServerCtx,
     review: &mut crate::review::NewReview,

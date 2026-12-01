@@ -219,8 +219,61 @@ pub async fn preview(
 /// The per-checkout lock is held from the busy check through the launch, so
 /// a second start in the same checkout (or a retry of the same id) sees the
 /// first one's agent.
-#[allow(clippy::too_many_lines)] // lock, replay, busy check, provision, save, launch: one admission
+///
+/// A saved task whose agent never got a pane is put in the person's turn
+/// (Retry, Edit draft, Discard: `start_failed_card_v1`); a start that runs
+/// its agent closes that item.
 pub async fn start(
+    request: TaskStartRequest,
+    client: &Client,
+    config: &Config,
+) -> Result<TaskStartResult, Box<TaskStartFailure>> {
+    let replay = request.clone();
+    let result = admit(request, client, config).await;
+    match &result {
+        Ok(started) => {
+            let _ = client.start_settled(&started.identity).await;
+        }
+        Err(failed) => {
+            if let (Some(identity), None) = (&failed.identity, &failed.pane) {
+                if let Err(error) = client
+                    .start_failed(&failure_report(identity, &replay, &failed.message))
+                    .await
+                {
+                    tracing::debug!(%error, "could not put the failed start in the person's turn");
+                }
+            }
+        }
+    }
+    result
+}
+
+/// What tendd keeps to offer Retry: the same request, pinned to the saved
+/// task's id, with nothing that would refuse a replay later.
+fn failure_report(
+    identity: &WorkIdentity,
+    request: &TaskStartRequest,
+    message: &str,
+) -> tend::collaboration::start_failed::StartFailureReport {
+    let replay = TaskStartRequest {
+        work_id: Some(identity.work_id.clone()),
+        expect_head: None,
+        ..request.clone()
+    };
+    let title = clean_prompt(&request.prompt)
+        .lines()
+        .next()
+        .map(|line| line.chars().take(60).collect::<String>());
+    tend::collaboration::start_failed::StartFailureReport {
+        identity: identity.clone(),
+        title,
+        message: message.to_owned(),
+        request: serde_json::to_value(replay).unwrap_or_default(),
+    }
+}
+
+#[allow(clippy::too_many_lines)] // lock, replay, busy check, provision, save, launch: one admission
+async fn admit(
     request: TaskStartRequest,
     client: &Client,
     config: &Config,

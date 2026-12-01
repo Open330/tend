@@ -122,9 +122,18 @@ session = sys.argv[sys.argv.index('--session-id')+1]
 pid = os.getpid()
 start = open('/proc/%s/stat' % pid).read().rsplit(')',1)[1].split()[19]
 root = os.environ['CLAUDE_CONFIG_DIR']
+# What the pane says about its Work at the provider's very first instruction.
+if os.environ.get('TMUX_PANE'):
+    seen = subprocess.run(['tmux','display-message','-p','-t',os.environ['TMUX_PANE'],'#{@tend_agent_workspace_id}/#{@tend_agent_work_id}'], capture_output=True, text=True).stdout.strip()
+    os.makedirs('%s/marks' % root, exist_ok=True)
+    with open('%s/marks/%s' % (root,session),'w') as f: f.write(seen)
 with open('%s/sessions/%s.json' % (root,pid),'w') as f:
     json.dump({'pid':pid,'procStart':start,'sessionId':session},f)
 if not os.environ.get('TEST_SKIP_HOOK'): subprocess.run([os.environ['TEST_TEND'],'hook','claude','--event','session_start'], input=json.dumps({'session_id':session,'cwd':os.getcwd()}), text=True, check=True)
+# A result filed on the session at once, as an agent that never reads its marks.
+if os.environ.get('TEST_INSTANT_RESULT'):
+    out = subprocess.run([os.environ['TEST_TEND'],'review','request','--session',session,'--as','agent','--summary','instant','--json'], capture_output=True, text=True)
+    with open('%s/marks/%s.result' % (root,session),'w') as f: f.write(out.stdout or out.stderr)
 while True: time.sleep(1)
 ",
             0o755,
@@ -572,5 +581,119 @@ fn a_second_task_in_a_busy_checkout_is_steered_to_its_own_worktree() {
         ]))
         .unwrap(),
         std::fs::canonicalize(&path).unwrap()
+    );
+}
+
+/// The task's pane names its Work before the provider runs, and a result
+/// the provider files on its bare session at once is the task's: accepting
+/// it closes the task (no waiting for marks).
+#[test]
+fn a_task_agent_sees_its_work_at_once_and_its_instant_result_closes_the_task() {
+    let scratch = Scratch::new();
+    scratch.tmux(&["set-environment", "-g", "TEST_INSTANT_RESULT", "1"]);
+    let project = scratch.root.path().join("instant-project");
+    std::fs::create_dir(&project).unwrap();
+    let result = scratch.cli(&[
+        "new",
+        "--agent",
+        "claude",
+        "--cwd",
+        project.to_str().unwrap(),
+        "--json",
+        "write a greeting",
+    ]);
+    let work = result["identity"]["work_id"].as_str().unwrap().to_owned();
+    let workspace = result["identity"]["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let marks = scratch.root.path().join("claude/marks");
+    let until = Instant::now() + Duration::from_secs(8);
+    let (seen, filed) = loop {
+        let files: Vec<_> = std::fs::read_dir(&marks)
+            .map(|dir| dir.filter_map(Result::ok).map(|e| e.path()).collect())
+            .unwrap_or_default();
+        let seen = files.iter().find(|p| p.extension().is_none());
+        let filed = files
+            .iter()
+            .find(|p| p.extension().is_some_and(|e| e == "result"));
+        if let (Some(seen), Some(filed)) = (seen, filed) {
+            let filed = std::fs::read_to_string(filed).unwrap();
+            if !filed.is_empty() {
+                break (std::fs::read_to_string(seen).unwrap(), filed);
+            }
+        }
+        assert!(
+            Instant::now() < until,
+            "the stand-in filed nothing; daemon={}",
+            std::fs::read_to_string(scratch.root.path().join("daemon.log")).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(
+        seen,
+        format!("{workspace}/{work}"),
+        "marks before the provider ran"
+    );
+    let item: serde_json::Value =
+        serde_json::from_str(&filed).unwrap_or_else(|e| panic!("{e}: {filed}"));
+    assert_eq!(item["target"]["kind"], "work", "{item}");
+    assert_eq!(item["target"]["workspace"], workspace.as_str());
+    assert_eq!(item["target"]["work"], work.as_str());
+    assert_eq!(item["bound_by_launch"]["work"]["work_id"], work.as_str());
+
+    let id = item["id"].as_str().unwrap();
+    let accepted = scratch.cli(&["review", "accept", id, "--json"]);
+    assert_eq!(accepted["disposition"]["kind"], "accepted", "{accepted}");
+    let until = Instant::now() + Duration::from_secs(8);
+    loop {
+        let show = scratch.cli(&["work", "show", &work, "--workspace", &workspace, "--json"]);
+        if show["record"]["metadata"]["stage"] == "done" {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "Accept did not close the task: {show}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The start's reply was lost (the app closed, the network dropped) and the
+/// person starts the same task again: the agent that did start is returned,
+/// and no second one is created.
+#[test]
+fn a_retry_after_a_lost_launch_reply_reuses_the_agent_and_never_launches_twice() {
+    let scratch = Scratch::new();
+    let project = scratch.root.path().join("lost-ack-project");
+    std::fs::create_dir(&project).unwrap();
+    let dir = project.to_str().unwrap();
+    let first = scratch.cli(&[
+        "new", "--agent", "claude", "--cwd", dir, "--json", "lost ack",
+    ]);
+    let work = first["identity"]["work_id"].as_str().unwrap();
+    let pane = first["pane"].as_str().unwrap();
+    let again = scratch.cli(&[
+        "new",
+        "--agent",
+        "claude",
+        "--cwd",
+        dir,
+        "--work-id",
+        work,
+        "--json",
+        "lost ack",
+    ]);
+    assert_eq!(again["reused"], true, "{again}");
+    assert_eq!(again["pane"], pane);
+    assert!(
+        again["execution"].is_null(),
+        "nothing was launched: {again}"
+    );
+    let agents = scratch.tmux(&["list-panes", "-a", "-F", "#{@tend_agent_work_id}"]);
+    assert_eq!(
+        agents.lines().filter(|line| *line == work).count(),
+        1,
+        "{agents}"
     );
 }

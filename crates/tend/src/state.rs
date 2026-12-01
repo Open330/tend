@@ -2493,6 +2493,31 @@ impl Store {
         }
     }
 
+    /// The Work `session`'s recorded launch started it for
+    /// ([`crate::launch_identity::LaunchIdentities::bound_work`]).
+    pub async fn launch_bound_work(
+        &self,
+        session: &str,
+    ) -> Option<crate::launch_identity::LaunchBinding> {
+        let live = self
+            .agents
+            .read()
+            .await
+            .get(session)
+            .is_some_and(|agent| agent.state != AgentState::Stopped);
+        if !live {
+            return None;
+        }
+        let identities = self.launch_identities.lock().unwrap().clone();
+        let session = session.to_owned();
+        tokio::task::spawn_blocking(move || {
+            identities.bound_work(&session, &crate::launch_identity::archive_directory()?)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     /// Launch claims remain protected even if their receipt no longer matches a row.
     pub fn protected_launch_archives(&self) -> std::collections::BTreeSet<String> {
         self.launch_identities.lock().unwrap().protected_launches()

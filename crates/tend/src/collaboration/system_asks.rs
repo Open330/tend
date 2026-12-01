@@ -87,6 +87,10 @@ pub struct SystemAskState {
     /// Set when tendd closed the item without an answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed: Option<SystemAskClosure>,
+    /// The start attempt a "did not start" item is about
+    /// (`start_failed.rs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<Box<super::start_failed::StartAttempt>>,
 }
 
 /// The audit record of a system ask closed without an answer.
