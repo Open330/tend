@@ -70,6 +70,9 @@ struct DesignCaptureTests {
             try await capture(WorkTemplatesSheet(model: model).environmentObject(model),
                               name: "work-templates", scheme: scheme, size: CGSize(width: 960, height: 720))
             try await automation(model, scheme: scheme)
+            // The fixture board has active tasks, so capture its empty content directly.
+            try await capture(FleetEmptyBoard(model: model, showSessions: true).environmentObject(model),
+                              name: "home-empty", scheme: scheme, size: CGSize(width: 1280, height: 800))
             try await capture(WhatsNewView(), name: "whats-new", scheme: scheme, size: CGSize(width: 560, height: 520), fit: true)
         }
 

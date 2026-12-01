@@ -267,6 +267,7 @@ struct WorkStartView: View {
             .padding(16)
         }
         .frame(width: 620, height: 640)
+        .interactiveDismissDisabled(submitter.isBusy)
         .task {
             let client = model.client
             queueSupported = await client.supports(tendWorkQueueCapability)

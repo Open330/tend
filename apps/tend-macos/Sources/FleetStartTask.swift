@@ -92,6 +92,7 @@ struct FleetStartTaskBox: View {
     @Binding var isPresented: Bool
     private var isConnected: Bool { model.isConnected }
     @FocusState private var promptFocused: Bool
+    @State private var showsOptions = false
     @AppStorage(TendPreferences.workDirectoryKey) private var workDirectory = ""
     private var folder: String { launcher.taskDraftFolder }
     @State private var program: TendAgentProgram?
@@ -257,15 +258,14 @@ struct FleetStartTaskBox: View {
     private var quickTask: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: TendSpace.l) {
-                HStack {
-                    Text("Start task")
-                        .font(TendType.page)
-                    Spacer()
-                    Button("Task options") { model.presentWorkStart() }
+                Text("Start task")
+                    .font(TendType.page)
+                taskBox
+                DisclosureGroup("Task options", isExpanded: $showsOptions) {
+                    Button("Use a team or route") { model.presentWorkStart() }
                         .buttonStyle(.tendSecondary)
                         .disabled(launcher.isStarting || !isConnected)
                 }
-                taskBox
                 HStack {
                     Spacer()
                     Button("Cancel") { isPresented = false }
@@ -513,8 +513,7 @@ struct FleetStartTaskBox: View {
                         }
                     }
                 )
-                // The group is "Where to edit"; each choice keeps its own
-                // name (VoiceOver read both as "Where it runs").
+                // Keep each choice's accessibility name inside the group.
                 .accessibilityElement(children: .contain)
                 .accessibilityLabel(Text("Where to edit"))
                 Text(verbatim: TendTaskStart.note(choice: effectiveCheckout, preview: preview))

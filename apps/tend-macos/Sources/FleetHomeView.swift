@@ -1518,7 +1518,7 @@ private struct FleetHostsPopover: View {
     }
 }
 
-private struct FleetEmptyBoard: View {
+struct FleetEmptyBoard: View {
     @ObservedObject var model: AppModel
     let showSessions: Bool
     @Environment(\.openWindow) private var openWindow
@@ -1530,9 +1530,12 @@ private struct FleetEmptyBoard: View {
                     .font(TendType.page)
                 if showSessions {
                     FleetExistingSessions(model: model)
-                }
-                Button("Take the tour") { openWindow(id: OnboardingPreferences.windowID) }
+                    Button("Take the tour") {
+                        openWindow(id: OnboardingPreferences.windowID)
+                        NSApp.activate(ignoringOtherApps: true)
+                    }
                     .buttonStyle(.link)
+                }
             }
             .frame(maxWidth: 620, alignment: .leading)
             .padding(32)

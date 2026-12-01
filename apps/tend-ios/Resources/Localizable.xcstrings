@@ -2931,6 +2931,16 @@
         }
       }
     },
+    "Start task" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "작업 시작"
+          }
+        }
+      }
+    },
     "Start Work": {
       "localizations": {
         "ko": {
@@ -2967,16 +2977,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "%@에서 프로젝트의 에이전트를 시작하면 이곳에 해당 폴더가 표시됩니다."
-          }
-        }
-      }
-    },
-    "Start task": {
-      "localizations": {
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "작업 시작"
           }
         }
       }
@@ -3561,12 +3561,12 @@
         }
       }
     },
-    "Use a team or route": {
-      "localizations": {
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "팀 또는 라우트 사용"
+    "Use a team or route" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "팀 또는 라우트 사용"
           }
         }
       }
