@@ -1,31 +1,33 @@
 #!/usr/bin/env bash
-# A real first task, timed, from a fresh profile, with your own provider
-# sign-ins from aas. Runs on a Mac or Linux host with tmux, git, curl,
-# python3, claude and/or codex, and aas. Never on a machine someone is using:
+# A real first task, timed, from a fresh profile, with real providers.
+# Runs on a Mac or Linux host with tmux, git, curl, python3 and claude
+# and/or codex. Never on a machine someone is using:
 # it starts its own tendd and tmux servers (isolated, removed at the end).
 #
 #   scripts/first-run-real/run.sh [--tag vX.Y.Z | --bin DIR]
-#       --claude ACCOUNT --codex ACCOUNT [--agents "claude codex"] [--keep] OUT
+#       --claude-token-file FILE --codex-auth FILE [--agents "claude codex"] [--keep] OUT
 #
-# Accounts are aas names (`aas list`). Pick ones no running agent uses: a
-# Codex copy that refreshes its sign-in rotates the token (cleanup.sh copies
-# the new one back). Nothing is uploaded; Create PR uses a stand-in gh and
-# a bare repository in the fresh home.
+# Sign in with dedicated test accounts with a spend cap, not your own: a
+# Claude long-lived token (`claude setup-token`) and a Codex auth.json. They
+# are read, never written (a Codex refresh is reported at cleanup). Nothing
+# is uploaded; Create PR uses a stand-in gh and a bare repository.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TAG=latest BIN= CLAUDE= CODEX= AGENTS="claude codex" KEEP=
 while [ $# -gt 1 ]; do
   case "$1" in
     --tag) TAG=$2; shift 2 ;; --bin) BIN=$(cd "$2" && pwd); shift 2 ;;
-    --claude) CLAUDE=$2; shift 2 ;; --codex) CODEX=$2; shift 2 ;;
+    --claude-token-file) CLAUDE=$2; shift 2 ;; --codex-auth) CODEX=$2; shift 2 ;;
     --agents) AGENTS=$2; shift 2 ;; --keep) KEEP=1; shift ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
 done
 OUT=$(mkdir -p "${1:?usage: run.sh [options] OUT}" && cd "$1" && pwd)
-"$HERE/prepare.sh" "${CLAUDE:?--claude ACCOUNT}" "${CODEX:?--codex ACCOUNT}"
+FRR=$("$HERE/prepare.sh" "${CLAUDE:?--claude-token-file FILE}" "${CODEX:?--codex-auth FILE}" | tail -1)
+export FRR
 . "$HERE/env.sh"
-[ "$KEEP" ] || trap '"$HERE/cleanup.sh"' EXIT
+echo "scratch root: $FRR"
+if [ "$KEEP" ]; then echo "kept: remove with $HERE/cleanup.sh $FRR"; else trap '"$HERE/cleanup.sh" "$FRR"' EXIT; fi
 
 # Install, timed: the release archive for this platform (what the README's
 # "More install options" describe), or binaries you built.
@@ -44,9 +46,8 @@ else
     && install -m 0755 "$a/tend" "$a/tendd" "$HOME/.local/bin/")
 fi
 t1=$(python3 -c 'import time;print(time.time())')
-printf '{"install_seconds": %s, "source": "%s", "version": "%s", "accounts": "%s"}\n' \
-  "$(python3 -c "print(round($t1-$t0,1))")" "${BIN:-$TAG}" "$(tend --version)" \
-  "$(tr '\n' ' ' < "$FRR/accounts")" > "$OUT/install.json"
+printf '{"install_seconds": %s, "source": "%s", "version": "%s"}\n' \
+  "$(python3 -c "print(round($t1-$t0,1))")" "${BIN:-$TAG}" "$(tend --version)" > "$OUT/install.json"
 cat "$OUT/install.json"
 
 # The person's terminal: a tmux server Tend cannot see (outside its

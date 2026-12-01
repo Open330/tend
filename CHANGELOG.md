@@ -19,12 +19,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--dangerously-skip-permissions`.
 - From a plain terminal, `tend` and `tend new` open the agent's pane when a
   first-run or trust dialog is waiting, instead of printing a pane id with
-  no way to reach it (a script gets the `tmux attach` command).
+  no way to reach it (a script gets the command that reaches it).
 - `tend new` sets up the agent's hooks first (the same preview and
   confirmation as `tend`) when they are missing; without them Tend could
   not see a Codex task at all. Scripts get a warning with the command.
 - Create PR on a task whose changes are not committed says where they are
-  and the command that commits them. `tend init` no longer marks a missing
+  and how to commit just the task's files. `tend init` no longer marks a missing
   `cargo` red for a release install. `tend new` prints the task as
   `workspace/TASK-…`, the name `tend work pr` and `tend work cleanup` take.
 

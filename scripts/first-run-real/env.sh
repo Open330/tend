@@ -1,6 +1,7 @@
-# Source me: a fresh, isolated newcomer profile under $FRR (default /tmp/frr).
-# Nothing here touches the owner's HOME, tmux servers, tendd or launchd.
-: "${FRR:=/tmp/frr}"
+# Source me with FRR set to the scratch root prepare.sh made: a fresh,
+# isolated newcomer profile. Nothing here touches the user's HOME, tmux
+# servers, tendd or launchd.
+: "${FRR:?FRR must name the scratch root prepare.sh created}"
 export FRR
 export REAL_HOME="${REAL_HOME:-$HOME}"
 export HOME="$FRR/home"

@@ -1,27 +1,32 @@
 #!/usr/bin/env bash
-# Remove the fresh profile and everything it started, by socket and path
-# only. A Codex sign-in that refreshed during the run goes back to the aas
-# profile it came from (the copy's refresh token replaced the original's).
+# Remove one scratch root and exactly what it started:
+#   cleanup.sh FRR
+# Each tmux server by its own socket, tendd by the pid holding its socket,
+# and any leftover only when its environment shows HOME is this root's home.
+# The provider credentials it was given are never written.
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+FRR=$(cd "${1:?usage: cleanup.sh FRR}" 2>/dev/null && pwd -P) || { echo "no scratch root at $1"; exit 0; }
+case "$FRR" in /private/tmp/frr.*|/tmp/frr.*) ;; *) echo "refusing: $FRR is not a scratch root" >&2; exit 1 ;; esac
+[ -s "$FRR/.frr-owner" ] || { echo "refusing: $FRR has no owner marker" >&2; exit 1; }
+export FRR
 . "$HERE/env.sh"
-[ -d "$FRR" ] || { echo "nothing at $FRR"; exit 0; }
-case "$FRR" in /tmp/*|/private/tmp/*) ;; *) echo "refusing to clean $FRR" >&2; exit 1 ;; esac
+tendd_pid=$(lsof -t "$FRR/run/tend.sock" 2>/dev/null | head -1)
 for sock in "$FRR"/t/tmux-*/* "$FRR/term.sock"; do
   [ -S "$sock" ] && tmux -S "$sock" kill-server 2>/dev/null
 done
-for pid in $(pgrep -f "$FRR/" 2>/dev/null); do kill "$pid" 2>/dev/null; done
+[ -n "$tendd_pid" ] && kill "$tendd_pid" 2>/dev/null
 sleep 1
-for pid in $(pgrep -f "$FRR/" 2>/dev/null); do kill -9 "$pid" 2>/dev/null; done
-if [ -s "$FRR/codex-source" ] && [ -s "$HOME/.codex/auth.json" ]; then
-  src=$(cat "$FRR/codex-source")
-  now=$(shasum -a 256 "$HOME/.codex/auth.json" | cut -d' ' -f1)
-  if [ "$now" != "$(cat "$FRR/codex-auth.sha")" ] && python3 -c 'import json,sys;json.load(open(sys.argv[1]))' "$HOME/.codex/auth.json" 2>/dev/null; then
-    cp "$HOME/.codex/auth.json" "$src/auth.json.frr-new" && mv "$src/auth.json.frr-new" "$src/auth.json"
-    echo "Codex sign-in refreshed during the run: copied back to its aas profile"
-  fi
+owned() { ps eww -o command= -p "$1" 2>/dev/null | grep -q " HOME=$FRR/home "; }
+for pid in $(pgrep -f "$FRR/" 2>/dev/null); do
+  owned "$pid" && kill "$pid" 2>/dev/null
+done
+sleep 1
+for pid in $(pgrep -f "$FRR/" 2>/dev/null); do
+  owned "$pid" && kill -9 "$pid" 2>/dev/null
+done
+if [ -s "$HOME/.codex/auth.json" ] && [ "$(shasum -a 256 "$HOME/.codex/auth.json" | cut -d' ' -f1)" != "$(cat "$FRR/codex-auth.sha")" ]; then
+  echo "note: Codex refreshed its sign-in during the run; the auth.json you gave may need signing in again" >&2
 fi
 rm -rf "$FRR"
-left=$(pgrep -fl "$FRR/" 2>/dev/null)
-[ -n "$left" ] && echo "still running: $left" >&2
 echo "removed $FRR"

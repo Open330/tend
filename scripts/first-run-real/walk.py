@@ -158,13 +158,13 @@ if code != 0 or "done" not in text:
 mark("accepted")
 target = f"{workspace}/{task}"
 code, text = tend("work", "pr", target, "--dry-run")
-fix = re.search(r"`(git -C .+? commit -m )\"…\"`", text) or re.search(r"Commit the changes first", text)
+fix = re.search(r"not committed on|Commit the changes first", text)
 if fix:
-    # What the refusal says to do; an older build names no command.
+    # What the refusal says to do: stage the task's own file and commit.
     detour("Create PR: commit the agent's uncommitted changes first")
     tree = next((r.get("cwd") for r in (tend_json("work", "list") or {}).get("works", [])
                  if r.get("work") == task), None) or str(project)
-    subprocess.run(f"git -C '{tree}' add -A && git -C '{tree}' commit -qm 'Add a greeting'",
+    subprocess.run(f"git -C '{tree}' add greeting.txt && git -C '{tree}' commit -qm 'Add a greeting'",
                    shell=True, check=False)
     code, text = tend("work", "pr", target, "--dry-run")
 token = re.search(r"--expect (\S+)", text)

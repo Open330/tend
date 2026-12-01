@@ -592,6 +592,54 @@ impl ReviewStore {
         .await
     }
 
+    /// File a task agent's turn result, in one transaction with the checks
+    /// that make it stale: nothing is filed when the Work already has this
+    /// or a later turn's result, a result the agent filed itself since the
+    /// turn began, or an acceptance since then. Older open turn results are
+    /// withdrawn in the same transaction.
+    pub async fn create_turn_result(
+        &self,
+        new: NewReview,
+        verification: Option<crate::work_verify::Verification>,
+        binding: Option<crate::launch_identity::LaunchBinding>,
+        claim: TurnClaim,
+    ) -> Result<Option<ReviewItem>, ReviewError> {
+        new.validate()?;
+        self.with(move |connection| {
+            create_turn_result(
+                connection,
+                new,
+                verification,
+                binding,
+                &claim,
+                OffsetDateTime::now_utc(),
+            )
+        })
+        .await
+    }
+
+    /// Withdraw the open turn results (keys under `prefix`) on `keep`'s
+    /// Work, other than `keep`, in one transaction.
+    pub async fn withdraw_turn_results(
+        &self,
+        keep: ReviewItem,
+        prefix: &'static str,
+        by: ReviewActor,
+        note: String,
+    ) -> Result<(), ReviewError> {
+        self.with(move |connection| {
+            withdraw_turn_results(
+                connection,
+                &keep,
+                prefix,
+                &by,
+                &note,
+                OffsetDateTime::now_utc(),
+            )
+        })
+        .await
+    }
+
     pub async fn get(&self, id: String) -> Result<ReviewItem, ReviewError> {
         self.with(move |connection| load(connection, &id)?.ok_or(ReviewError::NotFound(id)))
             .await
@@ -1273,6 +1321,18 @@ fn create(
             return Ok(item);
         }
     }
+    let item = insert(&tx, new, verification, binding, now)?;
+    tx.commit()?;
+    Ok(item)
+}
+
+fn insert(
+    tx: &rusqlite::Transaction<'_>,
+    new: NewReview,
+    verification: Option<crate::work_verify::Verification>,
+    binding: Option<crate::launch_identity::LaunchBinding>,
+    now: OffsetDateTime,
+) -> Result<ReviewItem, ReviewError> {
     let target_key = new.target.key();
     let previous: i64 = tx.query_row(
         "SELECT COALESCE(MAX(generation), 0) FROM review_items WHERE target_key = ?1",
@@ -1313,8 +1373,139 @@ fn create(
         "INSERT INTO review_events (item_id, at_ns, event, actor_kind) VALUES (?1, ?2, 'requested', ?3)",
         params![item.id, nanos(now), item.requested_by.kind.as_str()],
     )?;
-    tx.commit()?;
     Ok(item)
+}
+
+/// What a turn result's transaction holds it to ([`crate::turn_result`]).
+#[derive(Debug, Clone)]
+pub struct TurnClaim {
+    /// When the turn's prompt was submitted.
+    pub began: OffsetDateTime,
+    /// The idempotency-key prefix every turn result carries.
+    pub prefix: &'static str,
+    /// Orders turn results: a later turn's key sorts after.
+    pub ended: i128,
+}
+
+fn turn_end(item: &ReviewItem, prefix: &str) -> Option<i128> {
+    item.idempotency_key
+        .as_deref()?
+        .strip_prefix(prefix)?
+        .rsplit(':')
+        .next()?
+        .parse()
+        .ok()
+}
+
+fn work_items(
+    tx: &rusqlite::Transaction<'_>,
+    workspace: &str,
+    work: &str,
+) -> Result<Vec<ReviewItem>, ReviewError> {
+    let prefix = work_key_prefix(workspace, work)?;
+    let mut statement =
+        tx.prepare("SELECT body FROM review_items WHERE substr(target_key, 1, length(?1)) = ?1")?;
+    let rows = statement.query_map(params![prefix], |row| row.get::<_, String>(0))?;
+    rows.map(|body| Ok(serde_json::from_str(&body?)?)).collect()
+}
+
+/// Withdraw `items` in `tx` (open ones only), as tend.
+fn withdraw_in(
+    tx: &rusqlite::Transaction<'_>,
+    items: impl IntoIterator<Item = ReviewItem>,
+    by: &ReviewActor,
+    note: &str,
+    now: OffsetDateTime,
+) -> Result<(), ReviewError> {
+    for mut item in items.into_iter().filter(ReviewItem::is_open) {
+        item.disposition = Some(ReviewDisposition {
+            kind: DispositionKind::Withdrawn,
+            by: by.clone(),
+            at: now,
+            note: Some(note.to_owned()),
+            submission: None,
+        });
+        tx.execute(
+            "UPDATE review_items SET disposed_at_ns = ?2, body = ?3 WHERE id = ?1",
+            params![item.id, nanos(now), serde_json::to_string(&item)?],
+        )?;
+        tx.execute(
+            "INSERT INTO review_events (item_id, at_ns, event, actor_kind) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                item.id,
+                nanos(now),
+                DispositionKind::Withdrawn.as_str(),
+                by.kind.as_str()
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// [`ReviewStore::create_turn_result`] in one transaction.
+fn create_turn_result(
+    connection: &mut Connection,
+    new: NewReview,
+    verification: Option<crate::work_verify::Verification>,
+    binding: Option<crate::launch_identity::LaunchBinding>,
+    claim: &TurnClaim,
+    now: OffsetDateTime,
+) -> Result<Option<ReviewItem>, ReviewError> {
+    let ReviewTarget::Work {
+        workspace, work, ..
+    } = &new.target
+    else {
+        return Ok(None);
+    };
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    refuse_if_held(&new.target)?;
+    let items = work_items(&tx, workspace, work)?;
+    let superseded = items.iter().any(|item| match turn_end(item, claim.prefix) {
+        // A result of this turn or a later one is already there.
+        Some(ended) => ended >= claim.ended,
+        // The agent reported its own result since the turn began, or the
+        // person accepted one (the Work closed or is closing).
+        None => item.requested_at >= claim.began,
+    }) || items.iter().any(|item| {
+        item.disposition
+            .as_ref()
+            .is_some_and(|d| d.kind == DispositionKind::Accepted && d.at >= claim.began)
+    });
+    if superseded {
+        return Ok(None);
+    }
+    let by = new.requested_by.clone();
+    let item = insert(&tx, new, verification, binding, now)?;
+    let older = items
+        .into_iter()
+        .filter(|old| turn_end(old, claim.prefix).is_some());
+    withdraw_in(&tx, older, &by, "replaced by the agent's next turn", now)?;
+    tx.commit()?;
+    Ok(Some(item))
+}
+
+/// [`ReviewStore::withdraw_turn_results`] in one transaction.
+fn withdraw_turn_results(
+    connection: &mut Connection,
+    keep: &ReviewItem,
+    prefix: &str,
+    by: &ReviewActor,
+    note: &str,
+    now: OffsetDateTime,
+) -> Result<(), ReviewError> {
+    let ReviewTarget::Work {
+        workspace, work, ..
+    } = &keep.target
+    else {
+        return Ok(());
+    };
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let open = work_items(&tx, workspace, work)?
+        .into_iter()
+        .filter(|item| item.id != keep.id && turn_end(item, prefix).is_some());
+    withdraw_in(&tx, open, by, note, now)?;
+    tx.commit()?;
+    Ok(())
 }
 
 fn record(

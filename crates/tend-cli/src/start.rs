@@ -225,11 +225,30 @@ pub(crate) fn go_to_waiting_pane(pane: &str) {
     }
 }
 
-/// The command that reaches `pane` from this terminal.
+/// The command that reaches `pane` from this terminal: tmux's own for a
+/// tmux pane (`%N`), otherwise `tend watch`, which jumps on every backend.
 pub(crate) fn route_to_pane(pane: &str) -> String {
-    if std::env::var_os("TMUX").is_some() {
-        format!("tmux switch-client -t {pane}")
-    } else {
-        format!("tmux attach -t {pane}")
+    route_for(pane, std::env::var_os("TMUX").is_some())
+}
+
+fn route_for(pane: &str, inside_tmux: bool) -> String {
+    let tmux_pane = pane
+        .strip_prefix('%')
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    match (tmux_pane, inside_tmux) {
+        (true, true) => format!("tmux switch-client -t {pane}"),
+        (true, false) => format!("tmux attach -t {pane}"),
+        (false, _) => format!("tend watch (select {pane}, then Enter)"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_route_names_the_backend_that_reaches_the_pane() {
+        assert_eq!(super::route_for("%3", false), "tmux attach -t %3");
+        assert_eq!(super::route_for("%3", true), "tmux switch-client -t %3");
+        assert!(super::route_for("rmux:%3", false).starts_with("tend watch"));
+        assert!(super::route_for("herdr:w1:p2", false).starts_with("tend watch"));
     }
 }
