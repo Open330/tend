@@ -290,13 +290,19 @@ fn apply(
         if targeted {
             // The owner profile owns this daemon's console. A device
             // expressly scoped to decide sees cards it can decide here.
-            let targeted_here = if decide_only {
-                card["entry"]["from_session_id"]
-                    != crate::collaboration::start_failed::START_FAILED_SESSION
+            let mine = if card["type"] != "decision" {
+                // The local owner's own waiting pane can be opened here.
+                !decide_only && card["focus"]["local"] == true
             } else {
-                card["local"] == true
+                let in_scope = if decide_only {
+                    card["entry"]["from_session_id"]
+                        != crate::collaboration::start_failed::START_FAILED_SESSION
+                } else {
+                    card["local"] == true
+                };
+                in_scope && card["actionable"] == true
             };
-            card["mine"] = json!(targeted_here && card["actionable"] == true);
+            card["mine"] = json!(mine);
         }
         if let Some(mark) = active_mark(marks, &card, now) {
             card["deferred_until"] = json!(format_time(

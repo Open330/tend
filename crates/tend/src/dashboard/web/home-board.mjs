@@ -651,6 +651,7 @@ function serverUnit(item) {
     runs: Array.isArray(item.runs) ? item.runs : [],
     laterID: item.authority || item.id,
     laterRevision: item.later_revision,
+    mine: item.mine === true,
     focus: focus ? serverAgent(focus) : null,
     host: focus?.host || item.host_aliases?.[0] || item.agents?.[0]?.host || "",
     hosts: item.host_aliases || [],

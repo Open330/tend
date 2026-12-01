@@ -233,9 +233,10 @@ struct BoardUnit: Decodable, Hashable, Sendable, Identifiable {
     /// cannot read: then only its agents' own decisions are its own.
     let source: BoardSource?
     let runs: [BoardRun]
+    let mine: Bool
 
     enum CodingKeys: String, CodingKey {
-        case id, lane, title, headline, stages, repo, agents, helpers, focus, since, recent, reviewed, source, authority, runs
+        case id, lane, title, headline, stages, repo, agents, helpers, focus, since, recent, reviewed, source, authority, runs, mine
         case laterRevision = "later_revision"
         case providerApprovals = "provider_approvals"
         case hasProviderApproval = "has_provider_approval"
@@ -272,6 +273,7 @@ struct BoardUnit: Decodable, Hashable, Sendable, Identifiable {
         case "finished": .finished
         default: .inProgress
         }
+        mine = flag(.mine)
         title = (try? values.decodeIfPresent(BoardText.self, forKey: .title)) ?? nil ?? .plain("")
         headline = (try? values.decodeIfPresent(BoardText.self, forKey: .headline)) ?? nil
         stages = ((try? values.decodeIfPresent([TendLenient<BoardStage>].self, forKey: .stages)) ?? nil)?.compactMap(\.value) ?? []
@@ -459,8 +461,10 @@ enum BoardItem: Hashable, Sendable, Identifiable {
     case decision(PendingDecision)
 
     var mine: Bool {
-        if case .decision(let decision) = self { return decision.mine }
-        return false
+        switch self {
+        case .unit(let unit): unit.mine
+        case .decision(let decision): decision.mine
+        }
     }
 
     var turnCategory: TurnFilter {

@@ -915,6 +915,7 @@ const UNIT_FIELDS: &[&str] = &[
     // back so a mark never accepts a result that changed since.
     "review_key",
     "requested_by_person",
+    "mine",
 ];
 
 /// An agent reference's fields a device reads.
