@@ -58,7 +58,29 @@ struct TaskReceipt {
     reused: bool,
 }
 
-pub(super) async fn run(args: Args, client: &Client, config: &Config) -> Result<()> {
+pub(super) async fn run(
+    args: Args,
+    client: &Client,
+    config: &Config,
+    socket: &std::path::Path,
+    config_path: Option<PathBuf>,
+) -> Result<()> {
+    if !args.dry_run {
+        if !ensure_hooks(&args, config, socket, config_path.clone()).await? {
+            return Ok(());
+        }
+        // A first `tend new` starts Tend's daemon as `tend` does, rather
+        // than failing with "daemon not reachable".
+        if !crate::daemon::socket_responding(socket) {
+            crate::daemon::run(
+                crate::daemon::Action::Start { quiet: true },
+                client,
+                socket,
+                config_path.as_deref(),
+            )
+            .await?;
+        }
+    }
     let request = TaskStartRequest {
         prompt: args.prompt,
         selected: args.cwd.map_or_else(std::env::current_dir, Ok)?,
@@ -104,15 +126,46 @@ pub(super) async fn run(args: Args, client: &Client, config: &Config) -> Result<
         } else {
             "Started"
         };
+        // The full name: `tend work pr` and `tend work cleanup` take it.
         println!(
             "{verb} task {} in {place} (pane {pane})",
-            task.identity.work_id
+            task.identity.key()
         );
         if task.needs_you {
             println!("The agent is waiting for you in pane {pane}.");
+            if task.pane.is_some() {
+                crate::start::go_to_waiting_pane(pane);
+            }
         }
     }
     Ok(())
+}
+
+/// The agent's hooks are how its questions and its result reach Your turn.
+/// Without them, set them up first as `tend` does (preview, confirm);
+/// declining cancels the start. A script is told, and starts anyway.
+async fn ensure_hooks(
+    args: &Args,
+    config: &Config,
+    socket: &std::path::Path,
+    config_path: Option<PathBuf>,
+) -> Result<bool> {
+    let Ok(program) = task_start::resolve_agent(args.agent, config) else {
+        return Ok(true);
+    };
+    let component = crate::start::hook_component(program);
+    if !crate::init::would_change(component, socket) {
+        return Ok(true);
+    }
+    if args.json || !crate::start::interactive() {
+        eprintln!(
+            "tend: {} hooks are not set up, so Tend will not see this agent's questions or result. \
+             Set them up with `tend init --component {component}`.",
+            program.label()
+        );
+        return Ok(true);
+    }
+    crate::start::configure_agent(program, socket, config_path).await
 }
 
 async fn needs_daemon(client: &Client) -> Result<bool> {

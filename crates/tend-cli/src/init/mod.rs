@@ -126,6 +126,16 @@ fn pin_tend_socket_live(socket: &std::path::Path) {
 }
 
 /// Whether setup completed (including an already configured installation).
+/// Whether wiring `component` would change anything on disk (an agent's
+/// hooks not set up yet).
+pub(crate) fn would_change(component: &str, socket: &std::path::Path) -> bool {
+    let Some(component) = Component::parse(component) else {
+        return false;
+    };
+    plan::build(Direction::Install, &[component], &Detection::run(), socket)
+        .is_ok_and(|plan| plan.has_changes())
+}
+
 pub(crate) async fn run_for_start(
     args: Args,
     socket: PathBuf,

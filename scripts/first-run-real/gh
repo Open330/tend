@@ -1,0 +1,11 @@
+#!/bin/sh
+# Stand-in gh for the Create PR step only: records its arguments and answers
+# `pr create` / `pr list` the way gh does.
+log="${FRR:-/tmp/frr}/log/gh.log"
+echo "$(date +%T) $*" >> "$log"
+case "$1 $2" in
+  'pr create') touch "$log.made"; echo "https://github.com/first-run/greet/pull/1" ;;
+  'pr list') [ -f "$log.made" ] && echo "https://github.com/first-run/greet/pull/1" ;;
+  'auth status') echo "Logged in to github.com as first-run" ;;
+esac
+exit 0

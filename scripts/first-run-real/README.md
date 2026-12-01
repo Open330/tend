@@ -1,0 +1,31 @@
+# First run with real providers
+
+Times one real first task from a fresh profile to Accept, Create PR and
+Clean up, with real Claude Code and Codex. The CI first-run gate
+(`scripts/first-run-gate`) uses a stand-in agent; this one shows what a
+real provider does on the way.
+
+```bash
+scripts/first-run-real/run.sh --claude-token-file T --codex-auth A OUT
+scripts/first-run-real/run.sh --bin target/debug --claude-token-file T --codex-auth A OUT
+```
+
+- **Sign-in:** dedicated test accounts with a spend cap, not your own. `T`
+  holds a Claude long-lived token (`claude setup-token`), `A` a Codex
+  `auth.json`. Both are read, never written; if Codex refreshes its sign-in
+  during the run, cleanup says so. Sign-in time is not measured.
+- **Isolation:** run it on a host nobody is using. Each run gets a new root
+  (`mktemp -d /tmp/frr.XXXXXX`) with its own HOME, XDG dirs, `tendd` socket
+  and tmux servers. Shims refuse `launchctl`, `brew`, `open`, `osascript`
+  and `aas`, so `tend init` cannot touch the host's services.
+- **Cleanup:** at the end (`--keep` leaves it; then `cleanup.sh ROOT`). It
+  stops each tmux server by its socket, `tendd` by the pid holding its
+  socket, and anything else only when its environment shows the root's
+  HOME. A root without the owner marker prepare.sh wrote is refused.
+- **Create PR** pushes to a bare repository in the fresh home and calls a
+  stand-in `gh`. Nothing is uploaded.
+- `walk.py` types into a plain terminal the way a person does and answers
+  each dialog it meets (Tend's setup preview, the provider's first-run and
+  trust prompts). Each answer is a detour in `OUT/<agent>/result.json`, with
+  the phase times: started, first prompt, first result, accepted, PR,
+  cleaned up.

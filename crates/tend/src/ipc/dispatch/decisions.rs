@@ -178,7 +178,16 @@ pub(super) async fn handle(
             let binding = Box::pin(bind_to_launch_work(ctx, &mut review)).await;
             match Box::pin(verify_result(ctx, &mut review, caller_is_agent)).await {
                 Ok(verification) => {
-                    match reviews.create_bound(*review, verification, binding).await {
+                    match reviews
+                        .create_superseding(
+                            *review,
+                            verification,
+                            binding,
+                            crate::turn_result::KEY_PREFIX,
+                            crate::turn_result::OWN_RESULT_NOTE.into(),
+                        )
+                        .await
+                    {
                         Ok(item) => Response::with_review_item(item),
                         Err(error) => Response::err(error.to_string()),
                     }
@@ -314,18 +323,38 @@ async fn review_dispose(
     }
     let may_close = disposition == crate::review::DispositionKind::Accepted
         && by.kind == crate::review::ActorKind::User;
-    let decided = match submitted {
-        // The keyed path (`decision_submission_v1`), under the same rules.
-        Some((generation, submission)) => {
-            ctx.reviews
-                .dispose_submitted(id, disposition, by, note, generation, submission, may_close)
-                .await
+    // A person's Accept of a turn result its agent moved past is refused, in
+    // step with the agent's prompts (`turn_result::accept_fenced`).
+    let open_item = if may_close {
+        ctx.reviews
+            .get(id.clone())
+            .await
+            .ok()
+            .filter(crate::review::ReviewItem::is_open)
+    } else {
+        None
+    };
+    let record = async {
+        match submitted {
+            // The keyed path (`decision_submission_v1`), under the same rules.
+            Some((generation, submission)) => {
+                ctx.reviews
+                    .dispose_submitted(id, disposition, by, note, generation, submission, may_close)
+                    .await
+            }
+            None => {
+                ctx.reviews
+                    .dispose_closing(id, disposition, by, note, false, may_close)
+                    .await
+            }
         }
-        None => {
-            ctx.reviews
-                .dispose_closing(id, disposition, by, note, false, may_close)
-                .await
-        }
+    };
+    let decided = match open_item {
+        Some(item) => match crate::turn_result::accept_fenced(&ctx.store, &item, record).await {
+            Ok(decided) => decided,
+            Err(stale) => return Response::err(stale),
+        },
+        None => record.await,
     };
     match decided {
         Ok((item, _)) => Response::with_review_item(

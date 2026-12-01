@@ -3977,6 +3977,117 @@ async fn seen_is_the_persons_alone_and_clears_only_an_fyi() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // one scenario, end to end
+async fn accepting_a_turn_result_the_agent_moved_past_leaves_the_task_open() {
+    use crate::review::{ActorKind, DispositionKind, NewReview, ReviewActor, ReviewTarget};
+    use crate::work::{WorkEdit, WorkIdentity, WorkStage};
+    let dir = tempdir().unwrap();
+    let sock = dir.path().join("tend-stale-turn.sock");
+    let work_store = Arc::new(tokio::sync::Mutex::new(
+        crate::dashboard::work_store::WorkStore::load(Some(dir.path().join("work.json"))),
+    ));
+    let store = Store::shared();
+    let server = Server::new(sock.clone(), store.clone()).with_work_store(work_store.clone());
+    let (tx, rx) = broadcast::channel(1);
+    let handle = tokio::spawn(async move { server.run(rx).await.unwrap() });
+    wait_for_socket(&sock).await;
+    let client = Client::new(sock);
+    let id = WorkIdentity::new("app", "TASK-8");
+    client
+        .work_edit(
+            &id,
+            &WorkEdit {
+                title: Some("Write a greeting".into()),
+                stage: Some(WorkStage::InProgress),
+                ..WorkEdit::default()
+            },
+        )
+        .await
+        .unwrap();
+    let agent = AgentId {
+        kind: AgentKind::ClaudeCode,
+        session_id: "c2d8ad39-2210-40c0-b748-37d23103c115".into(),
+        surface: None,
+        pane: Some("%4".into()),
+        tmux_socket: Some("/nonexistent/stale-turn/default".into()),
+        cwd: None,
+    };
+    let now = time::OffsetDateTime::now_utc();
+    store
+        .apply(&AgentEvent::PromptSubmitted {
+            id: agent.clone(),
+            prompt: "Write a greeting in greeting.txt".into(),
+            at: now,
+        })
+        .await;
+    store
+        .apply(&AgentEvent::TurnStopped {
+            id: agent.clone(),
+            response: Some("I created greeting.txt.".into()),
+            recap: None,
+            ai_title: None,
+            idle_confirmed: false,
+            at: now,
+        })
+        .await;
+    let ended = store
+        .snapshot()
+        .await
+        .into_iter()
+        .find(|row| row.session_id == agent.session_id)
+        .unwrap()
+        .state_entered_at;
+    let item = client
+        .review_create(&NewReview {
+            target: ReviewTarget::Work {
+                workspace: "app".into(),
+                work: "TASK-8".into(),
+                alias: None,
+                pipeline_generation: None,
+            },
+            summary: "I created greeting.txt.".into(),
+            anchor: None,
+            idempotency_key: Some(format!(
+                "{}{}:{}",
+                crate::turn_result::KEY_PREFIX,
+                agent.session_id,
+                ended.unix_timestamp_nanos()
+            )),
+            requested_by: ReviewActor {
+                kind: ActorKind::Agent,
+                label: Some("task agent (turn ended)".into()),
+            },
+            decision: None,
+        })
+        .await
+        .unwrap();
+    // The person prompts again; the withdrawal is paused (no tendd task
+    // runs here), so the old card is still open and still the newest.
+    store
+        .apply(&AgentEvent::PromptSubmitted {
+            id: agent.clone(),
+            prompt: "now commit it".into(),
+            at: time::OffsetDateTime::now_utc(),
+        })
+        .await;
+    let user = ReviewActor {
+        kind: ActorKind::User,
+        label: Some("mac".into()),
+    };
+    let refused = client
+        .review_dispose(&item.id, DispositionKind::Accepted, &user, None)
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("out of date"), "{refused}");
+    assert_eq!(
+        work_store.lock().await.get(&id).unwrap().metadata.stage,
+        WorkStage::InProgress
+    );
+    let _ = tx.send(());
+    handle.await.unwrap();
+}
+
+#[tokio::test]
 async fn accepting_a_tasks_newest_result_over_ipc_closes_the_task() {
     use crate::review::WorkCloseState;
     use crate::review::{ActorKind, DispositionKind, NewReview, ReviewActor, ReviewTarget};

@@ -125,6 +125,7 @@ pub mod work_control;
 // WS-F: snapshot
 pub mod listener_inventory;
 pub mod mux_snapshot_control;
+pub mod turn_result;
 pub mod work_accept;
 pub mod work_complete;
 pub mod work_hold;

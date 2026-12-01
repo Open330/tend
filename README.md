@@ -64,8 +64,9 @@ tend           # see the agents you already run, start one here, or try the demo
 `tend` opens watch directly when agents are already tracked. Otherwise,
 choose an installed agent to start in the current folder, view existing
 terminals, or try the demo. Starting an agent previews and backs up the
-hook/tmux changes; cancelling setup also cancels the launch. MCP is not
-required. The terminal tools need tmux 3.x (or herdr) on macOS or Linux, or
+hook/tmux changes; cancelling setup also cancels the launch. The agent
+keeps its own permission prompts, and when its first-run or trust question
+is waiting, Tend opens its pane in this terminal. MCP is not required. The terminal tools need tmux 3.x (or herdr) on macOS or Linux, or
 rmux on Windows 11; see [Platforms](#platforms).
 
 `tend onboard --quick` is a three-step practice run: open watch, inspect the

@@ -707,6 +707,28 @@ fn with_audit((status, body): (StatusCode, serde_json::Value)) -> ReviewResult {
     (status, outcome, body)
 }
 
+/// An unkeyed decision made against another generation of `item`. An item's
+/// generation never changes: checking it before recording is exact.
+fn generation_changed(
+    item: &crate::review::ReviewItem,
+    decision: &ReviewDecision,
+    note: Option<&str>,
+) -> Option<ReviewResult> {
+    let decided = item.decided_as(decision.disposition, note);
+    decision
+        .generation
+        .is_some_and(|seen| !decided && seen != item.generation)
+        .then(|| {
+            with_audit((
+                StatusCode::CONFLICT,
+                json!({
+                    "error": format!("review {} is generation {}", item.id, item.generation),
+                    "receipt": decision_submit::changed(item.generation),
+                }),
+            ))
+        })
+}
+
 /// A review item filed on this host, decided in its store.
 async fn review_local(
     state: &AppState,
@@ -739,39 +761,43 @@ async fn review_local(
         label: Some(by.to_owned()),
     };
     // Checked and recorded in the store's own transaction.
-    let result = if let Some(submission) = mine {
-        state
-            .reviews
-            .dispose_submitted(
-                id.to_owned(),
-                decision.disposition,
-                actor,
-                note,
-                decision.generation,
-                submission.clone(),
-                true,
-            )
-            .await
-    } else {
-        // An item's generation never changes: checking it first is exact.
-        let decided = item.decided_as(decision.disposition, note.as_deref());
-        if decision
-            .generation
-            .is_some_and(|seen| !decided && seen != item.generation)
-        {
-            return with_audit((
-                StatusCode::CONFLICT,
-                json!({
-                    "error": format!("review {id} is generation {}", item.generation),
-                    "receipt": decision_submit::changed(item.generation),
-                }),
-            ));
+    if mine.is_none() {
+        if let Some(changed) = generation_changed(&item, decision, note.as_deref()) {
+            return changed;
         }
-        state
-            .reviews
-            .dispose_exact(id.to_owned(), decision.disposition, actor, note)
-            .await
+    }
+    let record = async {
+        if let Some(submission) = mine {
+            state
+                .reviews
+                .dispose_submitted(
+                    id.to_owned(),
+                    decision.disposition,
+                    actor,
+                    note,
+                    decision.generation,
+                    submission.clone(),
+                    true,
+                )
+                .await
+        } else {
+            state
+                .reviews
+                .dispose_exact(id.to_owned(), decision.disposition, actor, note)
+                .await
+        }
     };
+    // A person's Accept of a turn result its agent moved past is refused, in
+    // step with the agent's prompts (`turn_result::accept_fenced`).
+    let result =
+        if decision.disposition == crate::review::DispositionKind::Accepted && item.is_open() {
+            match crate::turn_result::accept_fenced(&state.store, &item, record).await {
+                Ok(result) => result,
+                Err(refusal) => return review_failure(StatusCode::CONFLICT, refusal.into()),
+            }
+        } else {
+            record.await
+        };
     let result = settle_accepted(state, result).await;
     match result {
         Ok((item, replay)) => (

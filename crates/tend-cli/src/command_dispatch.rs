@@ -125,7 +125,9 @@ pub(super) async fn main() -> Result<()> {
     let invalidation_client = Client::new(socket.clone());
     let result = match cmd {
         Cmd::Start => start::run(&client, cfg, socket, config_path).await,
-        Cmd::New(args) => crate::task_start::run(args, &client, &cfg).await,
+        Cmd::New(args) => {
+            crate::task_start::run(args, &client, &cfg, &socket, config_path.clone()).await
+        }
         Cmd::AgentView(AgentViewCmd::Agents(_)) => {
             println!(
                 "{}",

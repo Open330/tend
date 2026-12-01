@@ -352,9 +352,7 @@ fn inspect_pr(
     })?;
     preview.repo = Some(repo.clone());
     if preview.commits == 0 {
-        return Err(format!(
-            "There are no commits on {branch} since the task started. Commit the changes first."
-        ));
+        return Err(no_commits(&branch, &checkout.path, preview.uncommitted));
     }
     if !command_ok(&tools.gh, &["--version"], &path) {
         return Err(
@@ -371,6 +369,24 @@ fn inspect_pr(
     )
     .filter(|url| url.starts_with("https://"));
     Ok(())
+}
+
+/// Why Create PR has nothing to push. A real agent often leaves its edits
+/// uncommitted ("I haven't committed it"): then say how to commit them.
+fn no_commits(branch: &str, path: &str, uncommitted: bool) -> String {
+    if !uncommitted {
+        return format!(
+            "There are no commits on {branch} since the task started. Commit the changes first."
+        );
+    }
+    // Never `add -A`: in "Use this checkout" the folder can hold the
+    // person's own unrelated edits.
+    let dir = tend::work_control::shell_quote(path);
+    format!(
+        "The task's changes are not committed on {branch} yet. Ask the agent to commit them, \
+         or look at `git -C {dir} status`, stage the task's own files with `git -C {dir} add <path>…` \
+         and commit, then Create PR again."
+    )
 }
 
 /// Push the task's branch and open the PR the preview described.
@@ -1274,6 +1290,15 @@ fn run(program: &str, args: &[&str], dir: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uncommitted_changes_say_how_to_commit_them() {
+        let message = no_commits("task/t-1", "/tmp/a b", true);
+        assert!(message.contains("not committed on task/t-1"));
+        assert!(message.contains("git -C '/tmp/a b' status"));
+        assert!(!message.contains("add -A"));
+        assert!(no_commits("task/t-1", "/tmp/a", false).contains("Commit the changes first"));
+    }
 
     #[test]
     fn remote_urls_name_the_repository_gh_takes() {
