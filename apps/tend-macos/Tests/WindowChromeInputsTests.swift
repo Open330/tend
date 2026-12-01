@@ -80,7 +80,7 @@ private func host(_ alias: String, local: Bool = false, activity: String = "2026
         chrome.setVisible(true, reader: reader)
         let tabsA = NSObject()
         chrome.setOpenTabs([.workBoard, .inbox], window: ObjectIdentifier(tabsA))
-        #expect(chrome.tabStrip.value[.inbox]?.title == String(localized: "Inbox"))
+        #expect(chrome.tabStrip.value[.inbox]?.title == String(localized: "Messages"))
         #expect(chrome.tabStrip.value[.ask] == nil)
         let tabs = Publishes(chrome.tabStrip)
         chrome.refresh()
