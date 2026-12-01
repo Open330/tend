@@ -650,11 +650,13 @@ impl Client {
     pub async fn start_settled(
         &self,
         identity: &crate::work::WorkIdentity,
+        attempt: Option<u64>,
     ) -> Result<(), RuntimeError> {
         let req = serde_json::json!({
             "protocol": PROTOCOL_VERSION,
             "kind": "start_settled",
             "identity": identity,
+            "attempt": attempt,
         });
         self.call_checked(&req).await.map(|_| ())
     }

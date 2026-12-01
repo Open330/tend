@@ -6008,6 +6008,7 @@ mod tests {
             title: None,
             message: "no pane".into(),
             request: json!({"prompt": "x", "selected": "/tmp", "work_id": work}),
+            attempt: None,
         };
         let answer = |id: String, token: String| {
             let app = app.clone();

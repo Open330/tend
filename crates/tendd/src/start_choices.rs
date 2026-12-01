@@ -109,7 +109,7 @@ enum Outcome {
 /// against the attempt as it stands now.
 async fn carry_out(
     task: &StartChoiceTask,
-    collaboration: &CollaborationStore,
+    collaboration: &Arc<CollaborationStore>,
     client: &Client,
     config: &Config,
 ) -> Outcome {
@@ -132,15 +132,32 @@ async fn carry_out(
             // Success closes the item and a failure opens the next
             // generation, both inside `task_start::start`; the replay
             // reuses an agent that did start.
-            let outcome = task_start::start(request, client, config).await;
+            // Checked again once the start holds the checkout's lock, and
+            // every report it makes is for this generation only.
+            let fence = {
+                let collaboration = collaboration.clone();
+                let item = task.item_id.clone();
+                task_start::AttemptFence {
+                    generation: attempt.generation,
+                    current: Arc::new(move || {
+                        let collaboration = collaboration.clone();
+                        let item = item.clone();
+                        Box::pin(async move {
+                            collaboration.current_start_choice(&item).await.is_some()
+                        })
+                    }),
+                }
+            };
+            let outcome = task_start::start_fenced(request, client, config, Some(fence)).await;
             return match outcome {
                 Ok(_) => Outcome::Started,
+                Err(failed) if failed.superseded => Outcome::Superseded,
                 Err(failed) => {
                     // Not started and no pane: the item stays in the
                     // person's turn, whether or not the start could say so
                     // itself (it could not reach tendd, or the host).
                     if failed.pane.is_none() {
-                        reopen(task, collaboration, &failed.message).await;
+                        reopen(&attempt, collaboration, &failed.message).await;
                     }
                     Outcome::NotStarted
                 }
@@ -193,16 +210,22 @@ async fn carry_out(
     }
 }
 
-/// Put the attempt back in the person's turn with why the Retry did not start.
-async fn reopen(task: &StartChoiceTask, collaboration: &CollaborationStore, message: &str) {
+/// Put the attempt back in the person's turn with why the Retry did not
+/// start, while it is still the attempt being retried.
+async fn reopen(
+    attempt: &tend::collaboration::start_failed::StartAttempt,
+    collaboration: &CollaborationStore,
+    message: &str,
+) {
     let report = tend::collaboration::start_failed::StartFailureReport {
-        identity: task.attempt.identity.clone(),
+        identity: attempt.identity.clone(),
         title: None,
         message: message.to_owned(),
-        request: task.attempt.request.clone(),
+        request: attempt.request.clone(),
+        attempt: Some(attempt.generation),
     };
     if let Err(error) = collaboration.report_start_failure(report).await {
-        tracing::warn!(%error, work = task.attempt.identity.key(), "could not reopen a start item");
+        tracing::warn!(%error, work = attempt.identity.key(), "could not reopen a start item");
     }
 }
 
@@ -233,6 +256,7 @@ mod tests {
                 title: None,
                 message: "tmux is gone".into(),
                 request: serde_json::to_value(&request).unwrap(),
+                attempt: None,
             })
             .await
             .unwrap();
@@ -306,6 +330,7 @@ mod tests {
                 title: None,
                 message: "no pane".into(),
                 request: serde_json::to_value(&request).unwrap(),
+                attempt: None,
             })
             .await
             .unwrap();
@@ -340,7 +365,7 @@ mod tests {
             let (collaboration, task) = taken(answer, selected.path()).await;
             assert_eq!(
                 collaboration
-                    .settle_start(&task.attempt.identity)
+                    .settle_start(&task.attempt.identity, None)
                     .await
                     .unwrap(),
                 1
@@ -362,10 +387,69 @@ mod tests {
                 title: None,
                 message: "failed again".into(),
                 request: task.attempt.request.clone(),
+                attempt: None,
             })
             .await
             .unwrap();
         let outcome = carry_out(&task, &collaboration, &client, &Config::default()).await;
         assert_eq!(outcome, Outcome::Superseded);
+    }
+
+    /// The order that matters: the old Retry passes its first check, then
+    /// waits behind another start of the checkout; that start runs the
+    /// task's agent meanwhile. Under the lock the Retry finds its attempt
+    /// gone, starts nothing and reports nothing.
+    #[tokio::test]
+    async fn a_retry_waiting_behind_a_newer_start_admits_and_reports_nothing() {
+        let selected = tempfile::tempdir().unwrap();
+        let client = Client::new(selected.path().join("no-daemon.sock"));
+        let (collaboration, task) = taken(RETRY, selected.path()).await;
+        assert!(collaboration
+            .current_start_choice(&task.item_id)
+            .await
+            .is_some());
+        // The newer start holds the checkout.
+        let held = {
+            let found = tend_work::task_checkout::inspect(selected.path()).unwrap();
+            tend_work::task_checkout::lock(&found).unwrap()
+        };
+        let retry = {
+            let collaboration = collaboration.clone();
+            let task = task.clone();
+            let client = client.clone();
+            tokio::spawn(async move {
+                carry_out(&task, &collaboration, &client, &Config::default()).await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!retry.is_finished(), "the Retry waits for the checkout");
+        // It ran the agent, and said so.
+        collaboration
+            .settle_start(&task.attempt.identity, None)
+            .await
+            .unwrap();
+        drop(held);
+        assert_eq!(retry.await.unwrap(), Outcome::Superseded);
+        // Nothing reopened.
+        assert!(collaboration
+            .take_start_choices(true)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            collaboration
+                .report_start_failure(StartFailureReport {
+                    identity: task.attempt.identity.clone(),
+                    title: None,
+                    message: "a late report from the old Retry".into(),
+                    request: task.attempt.request.clone(),
+                    attempt: Some(task.attempt.generation),
+                })
+                .await
+                .unwrap()
+                .id,
+            task.item_id,
+            "a late failure of a settled attempt changes nothing"
+        );
     }
 }

@@ -125,6 +125,13 @@ struct DecisionCard: View {
                     ForEach(approvals) { approval in
                         ProviderApprovalCard(approval: approval)
                     }
+                } else if decision.decidable && decision.isStartItem && !model.operates {
+                    // Retry, Edit draft and Discard operate the host: this
+                    // device only decides.
+                    Label(String(localized: "Ask an operator"), systemImage: "person.badge.key")
+                        .font(TendType.meta)
+                        .foregroundStyle(TendInk.secondary)
+                        .accessibilityIdentifier("askOperator")
                 } else if !decision.decidable {
                     Label(notHere, systemImage: "desktopcomputer")
                         .font(TendType.meta)

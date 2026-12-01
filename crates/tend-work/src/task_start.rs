@@ -144,6 +144,23 @@ pub struct TaskStartFailure {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pane: Option<String>,
     pub message: String,
+    /// A fenced start ([`AttemptFence`]) found its attempt replaced before
+    /// it admitted anything: nothing was started or reported.
+    #[serde(skip)]
+    pub superseded: bool,
+}
+
+/// What a Retry from a "did not start" item carries into the start: the
+/// attempt's generation, and whether that attempt is still current. Checked
+/// again once the checkout's start lock is held, and every report the start
+/// makes names that generation, so a start that waited behind another one
+/// never acts or reports for an attempt that has moved on.
+#[derive(Clone)]
+pub struct AttemptFence {
+    pub generation: u64,
+    pub current: std::sync::Arc<
+        dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> + Send + Sync,
+    >,
 }
 
 impl std::fmt::Display for TaskStartFailure {
@@ -161,6 +178,7 @@ impl TaskStartFailure {
             checkout: None,
             pane: None,
             message: format!("{error:#}"),
+            superseded: false,
         })
     }
 }
@@ -228,18 +246,29 @@ pub async fn start(
     client: &Client,
     config: &Config,
 ) -> Result<TaskStartResult, Box<TaskStartFailure>> {
+    start_fenced(request, client, config, None).await
+}
+
+/// [`start`] for one attempt of a "did not start" item ([`AttemptFence`]).
+pub async fn start_fenced(
+    request: TaskStartRequest,
+    client: &Client,
+    config: &Config,
+    fence: Option<AttemptFence>,
+) -> Result<TaskStartResult, Box<TaskStartFailure>> {
     let replay = request.clone();
-    let result = admit(request, client, config).await;
+    let attempt = fence.as_ref().map(|fence| fence.generation);
+    let result = admit(request, client, config, fence.as_ref()).await;
     match &result {
         Ok(started) => {
-            let _ = client.start_settled(&started.identity).await;
+            let _ = client.start_settled(&started.identity, attempt).await;
         }
+        Err(failed) if failed.superseded => {}
         Err(failed) => {
             if let (Some(identity), None) = (&failed.identity, &failed.pane) {
-                if let Err(error) = client
-                    .start_failed(&failure_report(identity, &replay, &failed.message))
-                    .await
-                {
+                let mut report = failure_report(identity, &replay, &failed.message);
+                report.attempt = attempt;
+                if let Err(error) = client.start_failed(&report).await {
                     tracing::debug!(%error, "could not put the failed start in the person's turn");
                 }
             }
@@ -269,6 +298,7 @@ fn failure_report(
         title,
         message: message.to_owned(),
         request: serde_json::to_value(replay).unwrap_or_default(),
+        attempt: None,
     }
 }
 
@@ -277,6 +307,7 @@ async fn admit(
     request: TaskStartRequest,
     client: &Client,
     config: &Config,
+    fence: Option<&AttemptFence>,
 ) -> Result<TaskStartResult, Box<TaskStartFailure>> {
     let plain = |error: anyhow::Error| TaskStartFailure::plain(&error);
     let prompt = clean_prompt(&request.prompt);
@@ -298,6 +329,17 @@ async fn admit(
             .and_then(|result| result)
             .map_err(plain)?
     };
+    // Waited behind another start of this checkout: the attempt this one is
+    // for may have started, or failed again, meanwhile.
+    if let Some(fence) = fence {
+        if !(fence.current)().await {
+            let mut superseded = plain(anyhow::anyhow!(
+                "this attempt was replaced by a newer start of the task; nothing was started"
+            ));
+            superseded.superseded = true;
+            return Err(superseded);
+        }
+    }
     let records = client
         .work_backlog(None)
         .await
@@ -446,18 +488,30 @@ async fn replay(
             identity.work_id
         )));
     };
-    // A start that died between marking its pane and running the provider
-    // left the placeholder: it is no agent. Close exactly those before
-    // looking (this start holds the checkout's lock, so none is in flight).
-    for pane in tmux_work::abandoned_placeholders(&identity.workspace_id, &identity.work_id)
+    // A start that died between marking its pane and recording its
+    // provider left the pane pending. Still the placeholder: no agent, close
+    // it. Its provider already replaced the placeholder (only the record was
+    // lost): that is the agent, found below, never a second one. This start
+    // holds the checkout's lock, so none of them is in flight.
+    for pending in tmux_work::pending_panes(&identity.workspace_id, &identity.work_id)
         .map_err(|e| failure(&identity, &checkout, &e))?
     {
-        tracing::info!(
-            pane,
-            work = identity.key(),
-            "closing a placeholder its start left behind"
-        );
-        tmux_work::cleanup_pane(&pane);
+        if pending.placeholder {
+            tracing::info!(
+                pane = pending.pane,
+                work = identity.key(),
+                "closing a placeholder its start left behind"
+            );
+            tmux_work::cleanup_pane(&pending.pane);
+        } else {
+            tracing::info!(
+                pane = pending.pane,
+                work = identity.key(),
+                "recording an agent its start did not finish recording"
+            );
+            tmux_work::clear_pending(&pending.pane)
+                .map_err(|e| failure(&identity, &checkout, &e))?;
+        }
     }
     if let Some(pane) = live_pane(&identity).map_err(|e| failure(&identity, &checkout, &e))? {
         let needs_you = waiting_on_you(client, &pane).await;
@@ -646,6 +700,7 @@ fn failure(
         checkout: Some(checkout.clone()),
         pane: None,
         message: format!("{error:#}"),
+        superseded: false,
     })
 }
 

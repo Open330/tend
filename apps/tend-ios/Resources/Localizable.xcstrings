@@ -875,6 +875,16 @@
         }
       }
     },
+    "Ask an operator": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "운영 권한이 있는 사람에게 요청하세요"
+          }
+        }
+      }
+    },
     "Ask for hosts and new work?": {
       "localizations": {
         "ko": {

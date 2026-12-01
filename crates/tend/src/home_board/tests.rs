@@ -850,3 +850,29 @@ fn an_fyi_is_listed_apart_and_never_counted_as_your_turn() {
     // The FYI changes nothing about how much was read.
     assert_eq!(counts["coverage"], "complete");
 }
+
+/// A "did not start" item's answers operate its own host: decidable there,
+/// a handoff on every other host's board (`start_failed_card_v1`).
+#[test]
+fn a_start_that_did_not_start_is_decided_on_its_own_host() {
+    let start = |id: &str| {
+        json!({"kind": "human_request", "request_id": id, "body": "did not start", "created_at": at(30),
+               "from_session_id": crate::collaboration::start_failed::START_FAILED_SESSION})
+    };
+    let decisions = vec![
+        json!({"alias": "mba", "local": true, "control": true, "decides_reviews": true,
+               "queue": {"items": [start("here")]}}),
+        json!({"alias": "mini", "local": false, "control": true, "decides_reviews": true,
+               "queue": {"items": [start("there"),
+                   {"kind": "human_request", "request_id": "ask", "body": "which?", "created_at": at(20), "from_session_id": "a"}]}}),
+    ];
+    let b = board(BoardInput {
+        hosts: vec![host("mba", true, vec![], vec![])],
+        decisions,
+        ..Default::default()
+    });
+    // All three are the person's turn; the other host's start item is not
+    // decidable from here, its ordinary question is.
+    assert_eq!(b["counts"]["your_turn"], 3, "{}", b["counts"]);
+    assert_eq!(b["counts"]["actionable"], 2, "{}", b["counts"]);
+}

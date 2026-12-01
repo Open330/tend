@@ -733,3 +733,25 @@ private func fyiMessage(host: TendFleetHostIdentity, id: String, fyi: Bool) thro
         #expect(rows[1].said == "Yes")
     }
 }
+
+/// A "did not start" item's answers operate its own host (`start_failed_card_v1`):
+/// decided on this Mac when the host is this one, a handoff for another host's.
+@Test func aStartThatDidNotStartIsDecidedOnItsOwnHost() throws {
+    let json = """
+    {"items":[{"kind":"human_request","request_id":"req_s","body":"The task did not start",
+      "decision":{"options":["Retry","Edit draft","Discard"]},
+      "from_session_id":"tend:start-failed","from_pane":"tend-start","from_alias":"Tend start",
+      "created_at":"2026-12-01T01:00:00Z"}]}
+    """
+    let queue = try JSONDecoder().decode(TendPendingQueue.self, from: Data(json.utf8))
+    guard case .humanRequest(let entry) = try #require(queue.items.first) else {
+        Issue.record("expected a question")
+        return
+    }
+    let here = FleetDecision(humanRequest: entry, host: local)
+    #expect(!here.observeOnly)
+    #expect(here.options == ["Retry", "Edit draft", "Discard"])
+    let there = FleetDecision(humanRequest: entry, host: remote)
+    #expect(there.observeOnly, "another host's start item is decided there")
+    #expect(there.decidedElsewhere)
+}

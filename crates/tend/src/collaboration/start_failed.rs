@@ -49,6 +49,10 @@ pub struct StartFailureReport {
     pub message: String,
     /// The start request that replays this exact task (its `work_id` set).
     pub request: serde_json::Value,
+    /// The generation a Retry was for: the report then counts only while
+    /// that attempt is still the one being retried.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u64>,
 }
 
 /// The durable start attempt an item is about.
@@ -241,6 +245,20 @@ impl super::CollaborationStore {
             .collect();
         items.sort_by_key(|item| attempt_of(item).map_or(0, |attempt| attempt.generation));
         let latest = items.last().cloned();
+        // A Retry's failure, reported late: only while its attempt is the
+        // newest and still being retried. A start that ran its agent since,
+        // or a newer failure, has moved the item on.
+        if let Some(generation) = report.attempt {
+            let retrying = latest.as_ref().and_then(attempt_of).is_some_and(|attempt| {
+                attempt.generation == generation
+                    && attempt.taken.as_ref().is_some_and(|taken| !taken.done)
+            });
+            if !retrying {
+                if let Some(latest) = latest {
+                    return Ok(latest);
+                }
+            }
+        }
         let mut rows = Vec::new();
         let open = latest
             .as_ref()
@@ -298,8 +316,14 @@ impl super::CollaborationStore {
     }
 
     /// The Work started: close its open item and finish a taken Retry.
-    /// Returns how many items changed.
-    pub async fn settle_start(&self, identity: &WorkIdentity) -> Result<usize, CollaborationError> {
+    /// From a Retry (`attempt`), only that generation's items: an item a
+    /// later failure opened is left for the person. Returns how many items
+    /// changed.
+    pub async fn settle_start(
+        &self,
+        identity: &WorkIdentity,
+        attempt: Option<u64>,
+    ) -> Result<usize, CollaborationError> {
         self.ensure_enabled()?;
         let _transaction = self.transaction_lock.lock().await;
         let now = OffsetDateTime::now_utc();
@@ -309,6 +333,11 @@ impl super::CollaborationStore {
             .await
             .values()
             .filter(|request| same_work(request, identity))
+            .filter(|request| {
+                attempt.is_none_or(|generation| {
+                    attempt_of(request).is_some_and(|a| a.generation == generation)
+                })
+            })
             .filter_map(|request| {
                 if request.needs_human_response() && request.reply.is_none() {
                     return Some(cancelled(request.clone(), now));
@@ -479,6 +508,7 @@ mod tests {
             message: message.into(),
             request: serde_json::json!({"prompt": "Fix login", "selected": "/tmp/web",
                 "work_id": "TASK-FIX-LOGIN-1A2B3C4D"}),
+            attempt: None,
         }
     }
 
@@ -595,11 +625,11 @@ mod tests {
         assert!(store.take_start_choices(false).await.unwrap().is_empty());
 
         // The task started some other way (the backlog, the CLI).
-        assert_eq!(store.settle_start(&work()).await.unwrap(), 1);
+        assert_eq!(store.settle_start(&work(), None).await.unwrap(), 1);
         assert!(open_items(&store).await.is_empty());
         let closed = store.requests.read().await[&second.id].clone();
         assert_eq!(closed.status, RequestStatus::Cancelled);
-        assert_eq!(store.settle_start(&work()).await.unwrap(), 0);
+        assert_eq!(store.settle_start(&work(), None).await.unwrap(), 0);
     }
 
     #[tokio::test]
@@ -625,5 +655,38 @@ mod tests {
         );
         assert_eq!(StartChoice::from_answer(" discard. "), StartChoice::Discard);
         assert_eq!(StartChoice::from_answer("3"), StartChoice::Discard);
+    }
+
+    #[tokio::test]
+    async fn late_reports_change_only_the_attempt_they_are_for() {
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let first = store.report_start_failure(report("no pane")).await.unwrap();
+        answer(&store, &first.id, RETRY).await;
+        store.take_start_choices(false).await.unwrap();
+        // Generation 1's Retry is in flight; a newer failure opens generation 2.
+        let second = store
+            .report_start_failure(StartFailureReport {
+                attempt: Some(1),
+                ..report("failed again")
+            })
+            .await
+            .unwrap();
+        assert_eq!(attempt_of(&second).unwrap().generation, 2);
+        // A late failure for generation 1 is not generation 2's.
+        let late = store
+            .report_start_failure(StartFailureReport {
+                attempt: Some(1),
+                ..report("late")
+            })
+            .await
+            .unwrap();
+        assert_eq!(late.id, second.id);
+        assert!(!late.body.contains("late"), "generation 2 is unchanged");
+        // A late success for generation 1 leaves generation 2's card open.
+        assert_eq!(store.settle_start(&work(), Some(1)).await.unwrap(), 0);
+        assert_eq!(open_items(&store).await.len(), 1);
+        // Generation 2's own success closes it.
+        assert_eq!(store.settle_start(&work(), Some(2)).await.unwrap(), 1);
+        assert!(open_items(&store).await.is_empty());
     }
 }

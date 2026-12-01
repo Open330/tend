@@ -2007,10 +2007,18 @@ pub fn all_pane_paths() -> Result<Vec<(String, String, PathBuf)>> {
 }
 
 /// Close one pane. Errors when tmux refuses.
-/// Panes a start for this Work created and marked but never handed to its
-/// provider (the start died between): each still runs exactly the
-/// placeholder it was created with.
-pub fn abandoned_placeholders(workspace: &str, work: &str) -> Result<Vec<String>> {
+/// A pane a start for this Work marked pending and never cleared: the start
+/// died, or lost its answer, between creating the pane and recording that
+/// its provider runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingPane {
+    pub pane: String,
+    /// Still exactly the placeholder it was created with: no provider ran.
+    pub placeholder: bool,
+}
+
+/// This Work's panes still marked pending ([`PendingPane`]).
+pub fn pending_panes(workspace: &str, work: &str) -> Result<Vec<PendingPane>> {
     let hold = crate::agent_launch::hold_command();
     let panes = tmux_output_allow_no_server(&[
         "list-panes",
@@ -2025,11 +2033,19 @@ pub fn abandoned_placeholders(workspace: &str, work: &str) -> Result<Vec<String>
             (fields.len() == 5
                 && !fields[1].trim().is_empty()
                 && fields[2].eq_ignore_ascii_case(workspace)
-                && fields[3].eq_ignore_ascii_case(work)
-                && fields[4].trim().trim_matches('"') == hold)
-                .then(|| fields[0].to_owned())
+                && fields[3].eq_ignore_ascii_case(work))
+            .then(|| PendingPane {
+                pane: fields[0].to_owned(),
+                placeholder: fields[4].trim().trim_matches('"') == hold,
+            })
         })
         .collect())
+}
+
+/// The provider runs in `pane`; only its pending mark was not cleared.
+pub fn clear_pending(pane: &str) -> Result<()> {
+    validate_pane_id(pane)?;
+    tmux_status(&["set-option", "-pu", "-t", pane, PANE_PENDING_OPTION])
 }
 
 pub fn kill_pane(pane: &str) -> Result<()> {

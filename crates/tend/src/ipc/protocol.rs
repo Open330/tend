@@ -187,6 +187,9 @@ pub(super) enum RequestBody {
     /// The task's agent started: close its open "did not start" item.
     StartSettled {
         identity: crate::work::WorkIdentity,
+        /// From a Retry: the generation it was for.
+        #[serde(default)]
+        attempt: Option<u64>,
     },
     /// Close the human items tendd opened itself that can no longer matter
     /// (`system_ask_cleanup_v1`): merged duplicates, ones whose original

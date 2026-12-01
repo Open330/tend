@@ -779,3 +779,62 @@ fn a_start_interrupted_before_its_provider_ran_is_started_again_not_reused() {
     ]);
     assert!(pending.is_empty(), "the new agent's pane is not pending");
 }
+
+/// A start ran its provider and then lost the step that records it (the
+/// launcher stopped between the respawn and clearing the pending mark):
+/// that provider is the task's agent. Starting the task again reuses it and
+/// never starts a second one.
+#[test]
+fn a_start_interrupted_after_its_provider_ran_is_reused_not_doubled() {
+    let scratch = Scratch::new();
+    let project = scratch.root.path().join("half-recorded-project");
+    std::fs::create_dir(&project).unwrap();
+    let dir = project.to_str().unwrap();
+    let first = scratch.cli(&[
+        "new",
+        "--agent",
+        "claude",
+        "--cwd",
+        dir,
+        "--json",
+        "half recorded",
+    ]);
+    let work = first["identity"]["work_id"].as_str().unwrap().to_owned();
+    let agent = first["pane"].as_str().unwrap().to_owned();
+    // The provider runs; only the pending mark is left.
+    scratch.tmux(&[
+        "set-option",
+        "-p",
+        "-t",
+        &agent,
+        "@tend_launch_pending",
+        "ca58dbee-96bd-46e0-9090-fc1ede12e009",
+    ]);
+    let again = scratch.cli(&[
+        "new",
+        "--agent",
+        "claude",
+        "--cwd",
+        dir,
+        "--work-id",
+        &work,
+        "--json",
+        "half recorded",
+    ]);
+    assert_eq!(again["reused"], true, "{again}");
+    assert_eq!(again["pane"], agent.as_str());
+    let agents = scratch.tmux(&["list-panes", "-a", "-F", "#{@tend_agent_work_id}"]);
+    assert_eq!(
+        agents.lines().filter(|line| *line == work).count(),
+        1,
+        "{agents}"
+    );
+    let pending = scratch.tmux(&[
+        "display-message",
+        "-p",
+        "-t",
+        &agent,
+        "#{@tend_launch_pending}",
+    ]);
+    assert!(pending.is_empty(), "recorded as the agent now");
+}

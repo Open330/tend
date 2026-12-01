@@ -162,9 +162,9 @@ pub(super) async fn handle(
                 Err(error) => Response::err(error.to_string()),
             }
         }
-        RequestBody::StartSettled { identity } => {
+        RequestBody::StartSettled { identity, attempt } => {
             *kind = "start_settled";
-            match ctx.collaboration.settle_start(&identity).await {
+            match ctx.collaboration.settle_start(&identity, attempt).await {
                 Ok(_) => Response::ok(),
                 Err(error) => Response::err(error.to_string()),
             }
