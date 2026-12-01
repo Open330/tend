@@ -661,6 +661,7 @@ mod tests {
             wake_delivery: None,
             notified_at: None,
             wake_prompt_observed_at: None,
+            protected_review: None,
             reply_notified_at: None,
             reply_read_at: None,
             reply_wake: None,

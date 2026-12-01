@@ -478,6 +478,14 @@ Keep the backend prefix returned by Tend. Requests are also pinned to the
 target's current agent session, so a new process reusing that pane cannot
 inherit old work.
 
+An explicit pane review, such as `tend peer %12 --intent review "Review PR #42"`,
+stays with that pane. Tend can wake a protected reviewer with a one-line
+`tend msg accept` command when the pane was launched by Tend on behalf of
+an agent, still belongs to that launch, is idle, and has no attached client
+viewing its window. The configured wake policy applies. Otherwise a held
+receipt points the sender to a Your turn card on the recipient host. The
+recipient can accept the original review by ID from its pane.
+
 `session:<agent session id>` addresses one exact agent session wherever it
 runs (in this room, or any room with `scope = "host"`). If that session is gone
 the send fails rather than reaching whoever holds its pane now. An origin may

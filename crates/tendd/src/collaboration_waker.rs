@@ -254,6 +254,24 @@ async fn wake_idle_collaboration_peers_with_inflight(
 
     let mut ready_pending = std::collections::HashMap::new();
     for request in requests {
+        use tend::collaboration::protected_review::Route;
+        if matches!(request.protected_review, Some(Route::Notice { .. })) {
+            let wake_key = collaboration_wake_key(&request.to);
+            if !wake_inflight.contains(&wake_key)
+                && Box::pin(send_mailbox_wake(
+                    collaboration,
+                    &request.to,
+                    &request,
+                    &request.protected_review_prompt(),
+                    backends,
+                    store,
+                ))
+                .await
+            {
+                wake_inflight.insert(wake_key);
+            }
+            continue;
+        }
         let Some(recipient) =
             ready_collaboration_recipient(&participants, &agents, &panes, &request)
         else {
@@ -284,32 +302,16 @@ async fn wake_idle_collaboration_peers_with_inflight(
         if wake_inflight.contains(&wake_key) {
             continue;
         }
-        let quiet = collaboration.quiet_notices_waiting(recipient).await;
-        let direct_wake = direct_collaboration_wake(wake_payload, &request);
-        if direct_wake && direct_wake_body_is_terminal_safe(&request.body) {
-            // Boxed: keeps the waker pass's future small.
-            if Box::pin(deliver_full_collaboration_request(
-                collaboration,
-                recipient,
-                &request,
-                backends,
-                quiet,
-                wake_payload,
-            ))
-            .await
-            {
-                wake_inflight.insert(wake_key);
-            }
-            continue;
-        }
-        if direct_wake {
-            tracing::debug!(
-                request_id = request.id,
-                "direct wake body contains terminal control characters; using mailbox notice",
-            );
-        }
-        let prompt = with_quiet_notices(mailbox_collaboration_request_prompt(&request), quiet);
-        if send_mailbox_wake(collaboration, recipient, &request, &prompt, backends, store).await {
+        if Box::pin(deliver_collaboration_request(
+            collaboration,
+            recipient,
+            &request,
+            backends,
+            store,
+            wake_payload,
+        ))
+        .await
+        {
             wake_inflight.insert(wake_key);
         }
     }
@@ -325,6 +327,38 @@ async fn wake_idle_collaboration_peers_with_inflight(
         store,
     )
     .await;
+}
+
+/// Deliver the configured payload for an ordinary worker or console request.
+async fn deliver_collaboration_request(
+    collaboration: &Arc<CollaborationStore>,
+    recipient: &tend::collaboration::Participant,
+    request: &CollaborationRequest,
+    backends: &[tend::SharedBackend],
+    store: &tend::Store,
+    wake_payload: CollaborationWakePayload,
+) -> bool {
+    let quiet = collaboration.quiet_notices_waiting(recipient).await;
+    let direct_wake = direct_collaboration_wake(wake_payload, request);
+    if direct_wake && direct_wake_body_is_terminal_safe(&request.body) {
+        return deliver_full_collaboration_request(
+            collaboration,
+            recipient,
+            request,
+            backends,
+            quiet,
+            wake_payload,
+        )
+        .await;
+    }
+    if direct_wake {
+        tracing::debug!(
+            request_id = request.id,
+            "direct wake body contains terminal control characters; using mailbox notice",
+        );
+    }
+    let prompt = with_quiet_notices(mailbox_collaboration_request_prompt(request), quiet);
+    send_mailbox_wake(collaboration, recipient, request, &prompt, backends, store).await
 }
 
 /// An unresolved stop pauses Tend input to its pane id; release the ones
@@ -852,6 +886,21 @@ async fn send_mailbox_wake(
     if !redelivery_still_due(collaboration, &agents, recipient, request).await {
         return false;
     }
+    if let Some(tend::collaboration::protected_review::Route::Notice { launch_id }) =
+        &request.protected_review
+    {
+        if !Box::pin(protected_review_ready(
+            collaboration,
+            &agents,
+            recipient,
+            &request.id,
+            launch_id,
+        ))
+        .await
+        {
+            return false;
+        }
+    }
     // Final transport decision under the pane guard: the recipient's own
     // hook may have been offered this request since the scan.
     let reserved_at = match collaboration.reserve_typed_wake(&request.id).await {
@@ -915,6 +964,49 @@ async fn send_mailbox_wake(
         }
     }
     submitted
+}
+
+/// Recheck the pinned reviewer and its pane under the input lock.
+async fn protected_review_ready(
+    collaboration: &CollaborationStore,
+    agents: &[tend::state::Agent],
+    recipient: &tend::collaboration::Participant,
+    request_id: &str,
+    launch_id: &str,
+) -> bool {
+    let idle = tend::prompt_delivery::idle_gate(
+        &recipient.pane,
+        agents,
+        recipient.socket.as_deref(),
+        None,
+    )
+    .is_ok()
+        && agents.iter().any(|agent| {
+            agent.session_id == recipient.agent_session_id
+                && agent.state == tend::AgentState::Idle
+                && agent
+                    .state_source
+                    .is_some_and(|source| source.source.is_deterministic())
+                && !tend::decision_queue::agent_needs_person(agent)
+        });
+    if tend::collaboration::protected_review::agent_owned_launch(recipient)
+        .await
+        .as_deref()
+        != Some(launch_id)
+    {
+        if let Err(error) = collaboration
+            .hold_protected_review(request_id, recipient)
+            .await
+        {
+            tracing::warn!(%error, "could not record review handoff");
+        }
+        return false;
+    }
+
+    idle && !recipient.draining
+        && collaboration
+            .protected_review_still_queued(request_id, recipient, launch_id)
+            .await
 }
 
 /// False when `request` is a scheduled re-delivery whose recipient has moved

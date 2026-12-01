@@ -1138,6 +1138,7 @@ fn render_cleanup(cleanup: &SystemAskCleanup, now: OffsetDateTime) -> String {
         let kind = match ask.kind {
             SystemAskKind::Recovery => "recovery",
             SystemAskKind::ReplyWake => "reply",
+            SystemAskKind::ReviewHandoff => "review handoff",
         };
         let why = match (ask.reason, &ask.into) {
             (SystemAskCloseReason::Collapsed, Some(into)) => format!("merged into {into}"),

@@ -38,6 +38,8 @@ pub struct LaunchReceipt {
     pub endpoint: Option<String>,
     #[serde(default)]
     pub process: Option<ProcessKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_process: Option<crate::collaboration::ProcessFence>,
     #[serde(default)]
     pub server: Option<ProcessKey>,
     #[serde(default)]
@@ -73,6 +75,7 @@ impl LaunchReceipt {
             process: fields_valid
                 .then(|| fields[1].parse().ok().and_then(ProcessKey::read))
                 .flatten(),
+            pane_process: None,
             server: fields_valid
                 .then(|| fields[2].parse().ok().and_then(ProcessKey::read))
                 .flatten(),
@@ -709,6 +712,7 @@ mod tests {
                 pane: "%4".into(),
                 endpoint: Some("/tmp/scratch/default".into()),
                 process: Some(key(100)),
+                pane_process: None,
                 server: Some(key(200)),
                 server_start_time: Some(12),
                 marked: true,

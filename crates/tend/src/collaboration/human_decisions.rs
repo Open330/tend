@@ -25,7 +25,10 @@ impl CollaborationStore {
         let requests = self.requests.read().await;
         let mut open: Vec<&CollaborationRequest> = requests
             .values()
-            .filter(|request| request.needs_human_response())
+            .filter(|request| {
+                request.needs_human_response()
+                    && super::protected_review::handoff_pending(&requests, request)
+            })
             .collect();
         // Agents' questions before tendd's own items, so a page cut by
         // `limit` drops recovery notices first, never an agent's question.

@@ -192,6 +192,7 @@ pub(super) fn gone_sender_action(
     action.to = Participant::console(parent.from.room.clone());
     action.initiator = None;
     action.provenance = None;
+    action.protected_review = None;
     action.parent_request_id = Some(parent.id.clone());
     action.kind = RequestKind::Question;
     action.work_mode = WorkMode::ReadOnly;

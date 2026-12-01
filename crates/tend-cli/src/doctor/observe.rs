@@ -313,6 +313,29 @@ pub(super) fn orphan_records(panes: &[PaneInfo], agents: &[Agent]) -> usize {
         .count()
 }
 
+async fn discover_panes(panes: &[PaneInfo]) -> HashMap<PaneIdentity, AgentKind> {
+    let panes = panes.to_vec();
+    tokio::task::spawn_blocking(move || tend::discovery::discover_from_panes(&panes))
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|found| (identity(&found.pane), found.kind))
+        .collect()
+}
+
+/// Count the same unobserved agent panes shown by doctor.
+pub(crate) async fn unobserved_panes(
+    panes: &[PaneInfo],
+    agents: &[Agent],
+    now: OffsetDateTime,
+) -> usize {
+    let discovered = discover_panes(panes).await;
+    classify(panes, agents, &discovered, &[], false, now)
+        .into_iter()
+        .filter(|row| matches!(row.observation, Observation::Unobserved { .. }))
+        .count()
+}
+
 /// Classify every pane. `discovered` maps a pane to the agent its process
 /// tree runs now.
 pub(super) fn classify(
@@ -632,15 +655,7 @@ pub(crate) async fn run(
         return Ok(());
     };
     let panes = tend::tmux::canonical_panes(&crate::all_panes().await);
-    let discovered = {
-        let panes = panes.clone();
-        tokio::task::spawn_blocking(move || tend::discovery::discover_from_panes(&panes))
-            .await
-            .unwrap_or_default()
-    }
-    .into_iter()
-    .map(|found| (identity(&found.pane), found.kind))
-    .collect::<HashMap<_, _>>();
+    let discovered = discover_panes(&panes).await;
     let hooks = provider_hooks();
     let codex_trust = super::check_codex_hook_trust(config).await;
     let trust_warn = matches!(

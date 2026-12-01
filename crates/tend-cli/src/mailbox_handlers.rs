@@ -1073,6 +1073,17 @@ pub(super) fn print_collaboration_receipt(
     }
     match request.status {
         RequestStatus::Cancelled => println!("cancelled  {}", request.id),
+        RequestStatus::Queued if request.review_held() => println!(
+            "held  {}  to {}  ({})",
+            request.id,
+            request.to.label(),
+            request.review_handoff_instruction()
+        ),
+        RequestStatus::Queued if request.protected_review.is_some() => println!(
+            "queued  {}  to {}  (mailbox notice)",
+            request.id,
+            request.to.label()
+        ),
         RequestStatus::Queued
             if !request.bypasses_primary_protection() && !request.to.accepts_peer_work() =>
         {
