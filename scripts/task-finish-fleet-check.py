@@ -94,6 +94,9 @@ class Host:
             "identity": IDENTITY, "action": action, "token": token,
         })["task_finish"]
 
+    def tmux(self, *args):
+        return subprocess.check_output(self.mux + list(args), env=self.env, text=True, timeout=10).strip()
+
     def close(self):
         if self.process:
             stop(self.process)
@@ -139,12 +142,36 @@ def seed(host):
     return tree, remote, head, review["id"]
 
 
+def idle_task_pane(host, tree):
+    window, pane = host.tmux("new-window", "-d", "-P", "-F", "#{window_id} #{pane_id}",
+                             "-t", "fixture:", "-c", str(tree), "sleep 300").split()
+    host.tmux("set-option", "-t", "fixture", "@tend_workspace_id", IDENTITY["workspace_id"])
+    for option, value in (("work_id", IDENTITY["work_id"]), ("managed_work", "1"),
+                          ("work_cwd", str(tree))):
+        host.tmux("set-option", "-w", "-t", window, f"@tend_{option}", value)
+    for option, value in (("managed_agent", "1"), ("agent", "claude"),
+                          ("agent_workspace_id", IDENTITY["workspace_id"]),
+                          ("agent_work_id", IDENTITY["work_id"])):
+        host.tmux("set-option", "-p", "-t", pane, f"@tend_{option}", value)
+    agent = {"kind": "claude_code", "agent_session_id": "fixture-idle",
+             "pane": pane, "tmux_socket": host.env["TEND_TMUX_SOCKET"], "cwd": str(tree)}
+    for event in ("started", "turn_stopped"):
+        host.ipc("ingest", event={"id": agent, "type": event, "idle_confirmed": True,
+                                  "at": datetime.datetime.now(datetime.UTC).isoformat()})
+    return pane
+
+
 def test(root):
     a, b = Host(root / "a"), Host(root / "b")
     github_calls = b.root / "github-calls"
+    github_failure = b.root / "github-failure"
     executable(b.bin / "gh", f"""#!/bin/sh
 case "$1 $2" in
-  'pr create') echo created >> {shlex.quote(str(github_calls))}
+  'pr create') if [ -f {shlex.quote(str(github_failure))} ]; then
+                 echo 'Fixture PR creation failed' >&2
+                 exit 1
+               fi
+               echo created >> {shlex.quote(str(github_calls))}
                echo https://github.com/fixture/app/pull/1 ;;
 esac
 """)
@@ -193,6 +220,11 @@ token = "{KEY}"
         assert (preview["branch"], preview["remote"], preview["remote_url"]) == ("task/fleet", "origin", str(remote))
         wrong = a.finish(None, "pr", preview["token"])
         assert wrong["receipt"]["state"] == "refused", wrong
+        other_node = next(row["node_id"] for row in a.ipc("fleet_snapshot")["fleet"]["hosts"] if row["local"])
+        wrong_target = b.ipc("task_finish", target=other_node, request={
+            "identity": IDENTITY, "action": "pr", "token": preview["token"],
+        })["task_finish"]
+        assert wrong_target["receipt"]["state"] == "refused" and "owning host" in wrong_target["error"], wrong_target
         stale = a.finish("owner", "pr", preview["token"] + "0")
         assert stale["receipt"]["state"] == "refused", stale
         assert not github_calls.exists()
@@ -205,19 +237,27 @@ token = "{KEY}"
         assert not github_calls.exists()
         a.ipc("fleet_command", host="owner", operation={"kind": "connect"})
         wait_for(online, "B reconnected")
+        github_failure.touch()
+        partial = a.finish("owner", "pr", preview["token"])
+        assert partial["receipt"]["state"] == "partial" and "Pushed task/fleet" in partial["error"], partial
+        assert git(b, remote, "rev-parse", "refs/heads/task/fleet") == head
+        assert not github_calls.exists()
+        github_failure.unlink()
+        preview = a.finish("owner", "pr_preview")
         created = a.finish("owner", "pr", preview["token"])
         assert created["receipt"]["state"] == "done" and created["receipt"]["host"] == "owner", created
         assert git(b, remote, "rev-parse", "refs/heads/task/fleet") == head
         assert github_calls.read_text().splitlines() == ["created"]
 
+        pane = idle_task_pane(b, tree)
         cleanup = a.finish("owner", "cleanup_preview")
-        assert cleanup["worktree"]["remove"], cleanup
+        assert cleanup["worktree"]["remove"] and [owned["pane"] for owned in cleanup["close"]] == [pane], cleanup
         agent = subprocess.Popen(["sleep", "60"], cwd=tree, env=b.env)
         try:
             b.ipc("register", name="live worker", pid=agent.pid, cwd=str(tree))
             refused = a.finish("owner", "cleanup", cleanup["token"])
             assert refused["receipt"]["state"] == "refused", refused
-            assert tree.is_dir()
+            assert tree.is_dir() and pane in b.tmux("list-panes", "-a", "-F", "#{pane_id}").splitlines()
             blocked = a.finish("owner", "cleanup_preview")
             assert "live agent" in blocked["reason"], blocked
         finally:
@@ -231,7 +271,8 @@ token = "{KEY}"
         cleaned = a.finish("owner", "cleanup", cleanup["token"])
         assert cleaned["receipt"]["state"] == "done" and cleaned["receipt"]["host"] == "owner", cleaned
         assert cleaned["removed_worktree"] == str(tree) and not tree.exists(), cleaned
-        print("Remote Accept, PR, and Clean up passed. Wrong-host, stale, offline and live-agent cases passed.")
+        assert cleaned["closed"] == [pane] and pane not in b.tmux("list-panes", "-a", "-F", "#{pane_id}").splitlines()
+        print("Remote Accept, PR, and Clean up passed, including wrong-host, stale, offline, partial-push, and live-agent cases.")
     except Exception:
         for host in (a, b):
             log = host.root / "daemon.log"

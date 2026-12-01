@@ -79,6 +79,25 @@ pub struct PrCreated {
     pub link_warning: Option<String>,
 }
 
+/// The branch was pushed, but there is no confirmed pull request URL.
+#[derive(Debug)]
+pub struct PrAfterPush {
+    branch: String,
+    detail: String,
+}
+
+impl std::fmt::Display for PrAfterPush {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            out,
+            "Pushed {}, but GitHub did not confirm that the pull request opened: {}",
+            self.branch, self.detail
+        )
+    }
+}
+
+impl std::error::Error for PrAfterPush {}
+
 /// One agent pane tend launched for the task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OwnedPane {
@@ -95,6 +114,22 @@ impl OwnedPane {
         let socket = self.incarnation.split('\t').next().unwrap_or_default();
         format!("{socket}:{}", self.pane)
     }
+
+    fn matches_agent(&self, agent: &tend::Agent) -> bool {
+        let socket = self.incarnation.split('\t').next().unwrap_or_default();
+        matches_agent_pane(agent, socket, &self.pane)
+    }
+}
+
+fn matches_agent_pane(agent: &tend::Agent, socket: &str, pane: &str) -> bool {
+    agent.pane.as_deref() == Some(pane)
+        && agent.tmux_socket.as_deref().is_some_and(|endpoint| {
+            endpoint == socket || endpoint == tend::tmux::socket_short_name(socket)
+        })
+}
+
+fn idle_pane_will_close(agent: &tend::Agent, closing: &[OwnedPane]) -> bool {
+    agent.state == tend::AgentState::Idle && closing.iter().any(|pane| pane.matches_agent(agent))
 }
 
 /// The task's worktree and whether Clean up removes it.
@@ -425,6 +460,10 @@ async fn pr_create_held(
             scrub(&format!("{error:#}"), push_url)
         );
     }
+    let after_push = |detail| PrAfterPush {
+        branch: branch.to_owned(),
+        detail,
+    };
     let output = run(
         &tools.gh,
         &[
@@ -443,15 +482,13 @@ async fn pr_create_held(
         ],
         path,
     )
-    .with_context(|| {
-        format!("Pushed {branch}, but GitHub did not confirm that the pull request opened")
-    })?;
+    .map_err(|error| after_push(format!("{error:#}")))?;
     let url = output
         .lines()
         .map(str::trim)
         .rfind(|line| line.starts_with("https://"))
         .map(str::to_owned)
-        .with_context(|| format!("gh pr create printed no PR URL: {}", output.trim()))?;
+        .ok_or_else(|| after_push("gh pr create returned no pull request URL".into()))?;
     let link_warning = link_pr(client, identity, repo, &url, &preview.title)
         .await
         .err()
@@ -522,6 +559,15 @@ pub async fn cleanup_preview(client: &Client, identity: &WorkIdentity) -> Result
             work.agents
                 .iter()
                 .filter_map(|agent| {
+                    if !crate::tmux_work::owned_agent_pane(
+                        &agent.pane,
+                        &identity.workspace_id,
+                        &identity.work_id,
+                    )
+                    .ok()?
+                    {
+                        return None;
+                    }
                     Some(OwnedPane {
                         pane: agent.pane.clone(),
                         agent: agent.agent.clone(),
@@ -567,6 +613,7 @@ pub async fn cleanup_preview(client: &Client, identity: &WorkIdentity) -> Result
                 client,
                 &tree.path,
                 everywhere.as_deref().unwrap_or_default(),
+                |agent| idle_pane_will_close(agent, &close),
             )
             .await?
         }
@@ -719,6 +766,7 @@ async fn live_worktree_blocker(
     client: &Client,
     root: &Path,
     panes: &[(String, PathBuf)],
+    ignore: impl Fn(&tend::Agent) -> bool,
 ) -> Result<Option<String>> {
     let agents = client
         .snapshot()
@@ -727,7 +775,7 @@ async fn live_worktree_blocker(
     let inside =
         |path: &Path| tend::paths::canonicalize(path).is_ok_and(|path| path.starts_with(root));
     let live = agents.iter().any(|agent| {
-        if agent.state == tend::AgentState::Stopped {
+        if agent.state == tend::AgentState::Stopped || ignore(agent) {
             return false;
         }
         agent
@@ -738,10 +786,8 @@ async fn live_worktree_blocker(
                 panes.iter().any(|(key, cwd)| {
                     key.rsplit_once(':').is_some_and(|(socket, pane)| {
                         pane == agent_pane
-                            && agent.tmux_socket.as_deref().is_none_or(|endpoint| {
-                                endpoint == socket
-                                    || endpoint == tend::tmux::socket_short_name(socket)
-                            })
+                            && (agent.tmux_socket.is_none()
+                                || matches_agent_pane(agent, socket, pane))
                     }) && inside(cwd)
                 })
             })
@@ -812,7 +858,13 @@ pub async fn cleanup(client: &Client, identity: &WorkIdentity, token: &str) -> R
         .filter(|_| !preview.receipt.is_empty())
     {
         let panes = crate::tmux_work::panes_on_every_server();
-        match live_worktree_blocker(client, &tree.path, panes.as_deref().unwrap_or_default()).await
+        match live_worktree_blocker(
+            client,
+            &tree.path,
+            panes.as_deref().unwrap_or_default(),
+            |agent| idle_pane_will_close(agent, &preview.close),
+        )
+        .await
         {
             Ok(None) => {}
             blocked => {
@@ -863,49 +915,20 @@ async fn clean_held(
     preview: &CleanupPreview,
     hold: &str,
 ) -> CleanupDone {
-    let preview = preview.clone();
     let mut done = CleanupDone::default();
+    let mut closed_panes = Vec::new();
     for owned in &preview.close {
-        // The fence holds through every destructive step.
-        if let Err(why) = fence_holds(client, identity, &preview.fence).await {
-            done.skipped.push((owned.pane.clone(), why));
-            continue;
-        }
-        // Ownership and incarnation are checked again right before the pane
-        // closes: the same server, the same process, still this task's.
-        let same = crate::tmux_work::pane_incarnation(&owned.pane)
-            .is_ok_and(|now| now == owned.incarnation);
-        let mine = if same {
-            crate::tmux_work::owned_agent_pane(
-                &owned.pane,
-                &identity.workspace_id,
-                &identity.work_id,
-            )
-        } else {
-            Ok(false)
-        };
-        // Last before the kill: tendd renews its hold (false once released
-        // or lapsed), so the kill starts with the whole window ahead of it.
-        let mine = match (mine, renew(client, identity, hold).await) {
-            (Ok(true), Err(why)) => Err(anyhow::anyhow!(why)),
-            (mine, _) => mine,
-        };
-        match mine {
-            Ok(true) => match crate::tmux_work::kill_pane(&owned.pane) {
-                Ok(()) => done.closed.push(owned.pane.clone()),
-                Err(error) => done
-                    .skipped
-                    .push((owned.pane.clone(), format!("{error:#}"))),
-            },
-            Ok(false) => done
-                .skipped
-                .push((owned.pane.clone(), "no longer this task's agent".into())),
+        match close_owned_pane(client, identity, preview, hold, owned).await {
+            Ok(()) => {
+                done.closed.push(owned.pane.clone());
+                closed_panes.push(owned);
+            }
             Err(error) => done
                 .skipped
                 .push((owned.pane.clone(), format!("{error:#}"))),
         }
     }
-    if let Some(tree) = preview.worktree.filter(|tree| tree.remove) {
+    if let Some(tree) = preview.worktree.as_ref().filter(|tree| tree.remove) {
         // The fence, dirtiness, the receipt (the same one) and the panes in
         // it, checked again now.
         let panes = crate::tmux_work::panes_on_every_server();
@@ -926,6 +949,14 @@ async fn clean_held(
                 client,
                 &tree.path,
                 panes.as_deref().unwrap_or_default(),
+                |agent| {
+                    closed_panes.iter().any(|pane| {
+                        pane.matches_agent(agent)
+                            && !panes.as_ref().is_ok_and(|panes| {
+                                panes.iter().any(|(key, _)| *key == pane.server_key())
+                            })
+                    })
+                },
             )
             .await
             {
@@ -938,12 +969,53 @@ async fn clean_held(
         match blocker {
             Some(reason) => done.worktree_kept = Some(reason),
             None => match remove_worktree(&tree.path, identity, &preview.receipt) {
-                Ok(()) => done.removed_worktree = Some(tree.path),
+                Ok(()) => done.removed_worktree = Some(tree.path.clone()),
                 Err(error) => done.worktree_kept = Some(format!("{error:#}")),
             },
         }
     }
     done
+}
+
+async fn close_owned_pane(
+    client: &Client,
+    identity: &WorkIdentity,
+    preview: &CleanupPreview,
+    hold: &str,
+    owned: &OwnedPane,
+) -> Result<()> {
+    fence_holds(client, identity, &preview.fence)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    let agents = client
+        .snapshot()
+        .await
+        .context("recheck the agent before closing its pane")?;
+    if agents.iter().any(|agent| {
+        owned.matches_agent(agent)
+            && !matches!(
+                agent.state,
+                tend::AgentState::Idle | tend::AgentState::Stopped
+            )
+    }) {
+        bail!("The agent is active again.");
+    }
+    renew(client, identity, hold)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    // Recheck the same server, process and owner immediately before closing.
+    let same =
+        crate::tmux_work::pane_incarnation(&owned.pane).is_ok_and(|now| now == owned.incarnation);
+    if !same
+        || !crate::tmux_work::owned_agent_pane(
+            &owned.pane,
+            &identity.workspace_id,
+            &identity.work_id,
+        )?
+    {
+        bail!("no longer this task's agent");
+    }
+    crate::tmux_work::kill_pane(&owned.pane)
 }
 
 fn remove_worktree(root: &Path, identity: &WorkIdentity, expected: &str) -> Result<()> {

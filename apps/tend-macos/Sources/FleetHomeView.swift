@@ -1147,7 +1147,7 @@ private struct FleetWorkInspector: View {
     private var finishRow: ((String) -> TaskFinishRow)? {
         guard case .work(let identity) = work.source else { return nil }
         let hosts = work.agents.map(\.host)
-        guard Set(hosts.map(\.alias)).count <= 1 else { return nil }
+        guard Set(hosts.map(\.alias)).count == 1 || (hosts.isEmpty && work.hasLocalRun) else { return nil }
         let host = hosts.first
         return { [model] refresh in TaskFinishRow(identity: identity, model: model, refresh: refresh, host: host) }
     }

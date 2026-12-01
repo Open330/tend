@@ -328,6 +328,8 @@ fn valid_inner_token(token: &str) -> bool {
     !token.is_empty() && token.len() <= 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+// This binds a preview to its destination. Authority comes from operate
+// scope, and the owning command still checks its inner run/checkout token.
 fn scoped_finish_token(
     request: &FinishRequest,
     node: &crate::NodeId,
@@ -395,18 +397,7 @@ pub(crate) async fn finish_owned(
         );
     }
     if request.action == FinishAction::Status {
-        return match crate::ipc::Client::new(socket.to_path_buf())
-            .work_record_show_newest(&request.identity, Some(1))
-            .await
-        {
-            Ok(show) => serde_json::json!({
-                "accepted": show.record.is_some_and(|record| record.metadata.stage == crate::work::WorkStage::Done)
-                    && show.reviews.last().is_some_and(|item| item.disposition.as_ref()
-                        .is_some_and(|disposition| disposition.kind == crate::review::DispositionKind::Accepted)
-                        && item.work_close.as_ref().is_some_and(|close| close.state == crate::review::WorkCloseState::Done)),
-            }),
-            Err(err) => finish_failure(request, host, "refused", err.to_string()),
-        };
+        return finish_status(request, host, socket).await;
     }
     let inner = if request.action.confirms() {
         let Some(inner) = unwrap_finish_token(request, &node, boot) else {
@@ -447,6 +438,11 @@ pub(crate) async fn finish_owned(
             );
         }
     };
+    if request.action == FinishAction::Pr {
+        if let Some(error) = partial_pr_error(&output) {
+            return finish_failure(request, host, "partial", error);
+        }
+    }
     match parse_output(&output) {
         Ok(mut answer) => {
             if request.action.confirms() {
@@ -467,6 +463,43 @@ pub(crate) async fn finish_owned(
         }
         Err(error) => finish_failure(request, host, "refused", error.message),
     }
+}
+
+async fn finish_status(
+    request: &FinishRequest,
+    host: &str,
+    socket: &std::path::Path,
+) -> serde_json::Value {
+    use crate::review::{DispositionKind, ReviewTarget, WorkCloseState};
+
+    let show = match crate::ipc::Client::new(socket.to_path_buf())
+        .work_record_show_newest(&request.identity, Some(1))
+        .await
+    {
+        Ok(show) => show,
+        Err(error) => return finish_failure(request, host, "refused", error.to_string()),
+    };
+    let run = show.run.as_ref().map(|run| run.generation);
+    let accepted = show.record.is_some_and(|record| record.metadata.stage == crate::work::WorkStage::Done)
+        && show.reviews.last().is_some_and(|item| {
+            matches!(&item.target, ReviewTarget::Work { pipeline_generation, .. } if *pipeline_generation == run)
+                && item.disposition.as_ref().is_some_and(|disposition| disposition.kind == DispositionKind::Accepted)
+                && item.work_close.as_ref().is_some_and(|close| close.state == WorkCloseState::Done)
+        });
+    serde_json::json!({ "accepted": accepted })
+}
+
+// The CLI returns a structured error when the branch reached its remote
+// before the subsequent GitHub operation failed.
+fn partial_pr_error(output: &WorkCommandOutput) -> Option<String> {
+    if output.exit_code == 0 {
+        return None;
+    }
+    let reply: serde_json::Value = serde_json::from_str(output.stdout.trim()).ok()?;
+    if reply["receipt"]["state"] != "partial" {
+        return None;
+    }
+    reply["error"].as_str().map(str::to_owned)
 }
 
 /// The controller knows the action never reached the owning daemon.
