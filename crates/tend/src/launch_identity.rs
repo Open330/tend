@@ -75,14 +75,7 @@ impl LaunchReceipt {
             process: fields_valid
                 .then(|| fields[1].parse().ok().and_then(ProcessKey::read))
                 .flatten(),
-            pane_process: fields_valid
-                .then(|| {
-                    fields[1]
-                        .parse()
-                        .ok()
-                        .and_then(crate::collaboration::ProcessFence::capture)
-                })
-                .flatten(),
+            pane_process: None,
             server: fields_valid
                 .then(|| fields[2].parse().ok().and_then(ProcessKey::read))
                 .flatten(),
