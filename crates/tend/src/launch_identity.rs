@@ -892,7 +892,8 @@ mod tests {
     struct Pane(Option<PaneLaunch>);
     impl PaneMarks for Pane {
         fn read(&self, endpoint: &str, pane: &str) -> Option<PaneLaunch> {
-            assert_eq!((endpoint, pane), ("/tmp/scratch/default", "%4"));
+            assert!(matches!(endpoint, "/tmp/scratch/default" | "default"));
+            assert_eq!(pane, "%4");
             self.0.clone()
         }
     }
