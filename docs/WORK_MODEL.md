@@ -119,6 +119,18 @@ the record and complete the alias as one tendd operation, so the checks run
 once, and a crash between the two halves is finished when tendd next starts:
 a filed result is never left with its alias still open.
 
+A task's own agent (`tend new`, Start a task) does not have to report at
+all. When its provider's hook ends a turn (Working → Idle, with a response),
+and the launch record proves the session is the one Tend started for that
+Work (the session id Tend generated, the pane still running that launch),
+tendd files the turn's response on the Work as the agent's result
+(`turn-result:` idempotency keys, requested by "task agent (turn ended)").
+Declared checks gate it like any agent result. It is not filed when the
+Work is done, when the agent filed its own result during that turn, or for
+a pipeline alias (those report with `tend work done`); a newer turn
+withdraws the older turn result that is still open. A Codex task is not
+covered yet: Tend cannot name a Codex session, so its launch proves none.
+
 The filed record keeps tend's results apart from the agent's account
 (`verification` on the review item), and every surface shows them first:
 `tend review queue` prefixes the item with `[3/3 checks passed]`, and

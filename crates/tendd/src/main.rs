@@ -50,6 +50,7 @@ mod swap_runner;
 #[cfg(not(feature = "aas"))]
 #[path = "swap_runner_off.rs"]
 mod swap_runner;
+mod turn_results;
 use swap_runner::{open_swap_service, run_swap_operation, DaemonSwap};
 mod agent_start_in_process;
 mod fleet_manager;
@@ -511,6 +512,12 @@ async fn run() -> Result<()> {
         backends.clone(),
         &shutdown_tx,
     );
+    let turn_result_handle = turn_results::spawn_turn_result_task(
+        store.clone(),
+        reviews.clone(),
+        work_store.clone(),
+        &shutdown_tx,
+    );
     let start_choice_handle = start_choices::spawn_start_choice_task(
         &cfg,
         collaboration.clone(),
@@ -817,6 +824,7 @@ async fn run() -> Result<()> {
     await_shutdown_task("activity compaction", activity_compaction_handle).await;
     await_shutdown_task("collaboration waker", collaboration_waker_handle).await;
     await_shutdown_task("start answers", start_choice_handle).await;
+    await_shutdown_task("turn results", Some(turn_result_handle)).await;
     await_shutdown_task("automation", Some(automation_handle)).await;
     await_shutdown_task("pipeline reconciler", Some(pipeline_reconciler_handle)).await;
     await_shutdown_task("pipeline state projection", Some(pipeline_state_handle)).await;
