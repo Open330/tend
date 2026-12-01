@@ -1862,6 +1862,28 @@ fn bare_cli_and_explicit_start_share_the_entry_point() {
 }
 
 #[test]
+fn your_turn_filters_keep_the_legacy_queue_and_messages_commands() {
+    for filter in ["questions", "approvals", "results"] {
+        for command in [&["your-turn"][..], &["review", "queue"][..]] {
+            let args = ["tend"]
+                .into_iter()
+                .chain(command.iter().copied())
+                .chain(["--filter", filter, "--json"]);
+            assert!(Args::try_parse_from(args).is_ok());
+        }
+    }
+    for command in ["msg", "messages"] {
+        let parsed = Args::try_parse_from(["tend", command, "list", "--mailbox", "sent"]).unwrap();
+        assert!(matches!(
+            parsed.cmd,
+            Some(Cmd::Msg {
+                action: MsgCmd::List { .. }
+            })
+        ));
+    }
+}
+
+#[test]
 fn fleet_attach_accepts_app_fit_mode() {
     assert!(Args::try_parse_from([
             "tend",

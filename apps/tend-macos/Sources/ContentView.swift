@@ -329,7 +329,7 @@ struct ContentView: View, @MainActor Equatable {
         if case .workBoard? = selection {
             // Equatable: Home's state wrappers would otherwise make SwiftUI
             // treat it as changed each time this view redraws.
-            FleetHomeView(model: model, homeBoard: model.homeBoard)
+            FleetHomeView(model: model, homeBoard: model.homeBoard, pendingMessageID: model.pendingYourTurnMessageID)
                 .equatable()
         } else {
             TendEditorDetail(
@@ -768,7 +768,7 @@ private struct TendEditorDetail: View {
             ArtifactPreviewView(location: location, model: model, isFocused: groupID == tabs.focusedGroupID, openFile: openFile)
                 .id(location)
         case .workBoard:
-            FleetHomeView(model: model, homeBoard: model.homeBoard)
+            FleetHomeView(model: model, homeBoard: model.homeBoard, pendingMessageID: model.pendingYourTurnMessageID)
                 .equatable()
         case .watch:
             NativeWatchView(model: model)

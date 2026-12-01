@@ -36,7 +36,7 @@ enum TendSidebarMode: String, CaseIterable, Identifiable {
         switch self {
         case .work: String(localized: "Work")
         case .watch: String(localized: "Explore")
-        case .inbox: String(localized: "Inbox")
+        case .inbox: String(localized: "Messages")
         case .ask: String(localized: "Ask")
         case .shells: String(localized: "Shells")
         case .files: String(localized: "Files")
@@ -48,7 +48,7 @@ enum TendSidebarMode: String, CaseIterable, Identifiable {
         switch self {
         case .work: String(localized: "Filter work")
         case .watch: String(localized: "Filter Explore")
-        case .inbox: String(localized: "Filter inbox")
+        case .inbox: String(localized: "Filter messages")
         case .ask: String(localized: "Filter conversations")
         case .shells: String(localized: "Filter shells")
         case .files: String(localized: "Filter files")
@@ -245,7 +245,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var askError: String?
     @Published private(set) var askSettingsStatus: String?
     @Published private(set) var askSettingsError: String?
-    @Published var pendingOperatorMessageID: String?
+    @Published var pendingYourTurnMessageID: String?
     @Published private(set) var operatorMessages: [TendOperatorMessage] = []
     @Published private(set) var mailboxRevisions: [String: UInt64] = [:]
     @Published private(set) var isRefreshingInbox = false

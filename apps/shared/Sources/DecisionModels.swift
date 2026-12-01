@@ -90,6 +90,31 @@ struct TendSeenOutcome: Decodable, Hashable, Sendable {
     }
 }
 
+enum TurnFilter: String, CaseIterable, Identifiable {
+    case all, questions, approvals, results
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .all: String(localized: "All")
+        case .questions: String(localized: "Questions")
+        case .approvals: String(localized: "Approvals")
+        case .results: String(localized: "Results")
+        }
+    }
+
+    func includes(_ category: Self) -> Bool { self == .all || self == category }
+
+    static func question(action: String?) -> Self {
+        action == "approval" ? .approvals : .questions
+    }
+
+    static func waiting(state: String?, hasApproval: Bool) -> Self {
+        hasApproval || state == "waiting_choice" ? .approvals : .questions
+    }
+}
+
 /// What the asker wants decided and why (`review_decision_v1`,
 /// `collaboration_human_decision_v1`). Every field is optional on the wire.
 struct TendDecision: Decodable, Hashable, Sendable {

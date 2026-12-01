@@ -829,6 +829,17 @@ export function fromServerBoard(server, { history = null, filter = {}, now = Dat
   };
 }
 
+/// The filter category for one item already on Your turn.
+export function turnCategory(unit) {
+  if (unit.type === "decision") {
+    if (unit.decision === "review") return "results";
+    return unit.action === "approval" ? "approvals" : "questions";
+  }
+  // A legacy board can have a one-agent unit without an explicit focus.
+  const focus = unit.focus ?? (unit.agents?.length === 1 ? unit.agents[0] : null);
+  return unit.providerApprovals?.length || focus?.state === "waiting_choice" ? "approvals" : "questions";
+}
+
 /// Units Review lists (FleetReview.reviewQueue): finished, asked for by a
 /// person, not yet marked, changed since the scope's start; newest first.
 export function reviewQueue(board, scope = "day", now = Date.now()) {

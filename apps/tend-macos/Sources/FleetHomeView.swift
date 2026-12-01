@@ -6,6 +6,7 @@ struct FleetHomeView: View {
     /// it shows. Read the model's other state in actions, not in `body`.
     let model: AppModel
     @ObservedObject var homeBoard: FleetHomeBoard
+    private let pendingMessageID: String?
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var selectedID: String?
@@ -48,9 +49,10 @@ struct FleetHomeView: View {
     /// `presentsReview` opens with the Review sheet up: for the off-screen
     /// design capture, which cannot press the toolbar button.
     /// `selecting` opens with that unit's inspector up, for the same capture.
-    init(model: AppModel, homeBoard: FleetHomeBoard, presentsReview: Bool = false, selecting: String? = nil) {
+    init(model: AppModel, homeBoard: FleetHomeBoard, presentsReview: Bool = false, selecting: String? = nil, pendingMessageID: String? = nil) {
         self.model = model
         self.homeBoard = homeBoard
+        self.pendingMessageID = pendingMessageID
         _decisionFeed = ObservedObject(wrappedValue: homeBoard.decisionFeed)
         _showsReview = State(initialValue: presentsReview)
         _selectedID = State(initialValue: selecting)
@@ -316,6 +318,18 @@ struct FleetHomeView: View {
 
     // MARK: - Board
 
+    private var approvalSessions: [String: Set<String>] {
+        var sessions: [String: Set<String>] = [:]
+        let local = decisionFeed.queue.map { [(alias: homeBoard.localHostAlias, queue: $0)] } ?? []
+        let remote = decisionFeed.remoteQueues.map { (alias: $0.host.alias, queue: $0.queue) }
+        for (alias, queue) in local + remote {
+            for case .agentWaiting(let waiting) in queue.items where waiting.providerApprovals?.isEmpty == false {
+                sessions[alias, default: []].insert(waiting.sessionID)
+            }
+        }
+        return sessions
+    }
+
     /// The decisions Home shows under the same host and project filters as
     /// the cards: Your turn's, without FYIs and questions nobody can answer.
     private var decisions: [FleetDecision] {
@@ -468,6 +482,15 @@ struct FleetHomeView: View {
         // cards answer it in place.
         .onChange(of: cardLayout) { layout in
             if layout == .emphasis, selectedID?.hasPrefix("decision:") == true { selectedID = nil }
+        }
+        .task(id: pendingMessageID) {
+            guard let pendingMessageID else { return }
+            hostFilter = nil
+            projectFilter = nil
+            selectedID = "decision:human:\(pendingMessageID)"
+            if model.pendingYourTurnMessageID == pendingMessageID {
+                model.pendingYourTurnMessageID = nil
+            }
         }
         .onExitCommand { selectedID = nil }
         // Display filters hide units; they are not gone. Prune review marks
@@ -678,7 +701,8 @@ struct FleetHomeView: View {
                             showsReviewed: $showsReviewed,
                             cardSpace: animatesMoves ? cardSpace : nil,
                             movedFrom: movedFrom,
-                            layout: cardLayout
+                            layout: cardLayout,
+                            approvalSessions: lane == .needsYou ? approvalSessions : [:]
                         )
                     }
                 }
@@ -723,7 +747,7 @@ extension FleetHomeView: @MainActor Equatable {
     /// cannot compare the `@StateObject`/`@AppStorage` wrappers and
     /// re-evaluates Home whenever ContentView redraws (every model publish).
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.model === rhs.model && lhs.homeBoard === rhs.homeBoard
+        lhs.model === rhs.model && lhs.homeBoard === rhs.homeBoard && lhs.pendingMessageID == rhs.pendingMessageID
     }
 }
 
@@ -760,6 +784,8 @@ struct FleetLaneColumn: View {
     var cardSpace: Namespace.ID?
     var movedFrom: [String: FleetLane] = [:]
     var layout: FleetCardLayout = .emphasis
+    var approvalSessions: [String: Set<String>] = [:]
+    @State private var turnFilter: TurnFilter = .all
     @State private var showsEarlier = false
     @State private var showsProbable = false
     @State private var showsEmpty = false
@@ -821,6 +847,19 @@ struct FleetLaneColumn: View {
         }
     }
 
+    private func matches(_ item: FleetTurnItem) -> Bool {
+        switch item {
+        case .decision(let decision): turnFilter.includes(decision.turnCategory)
+        case .work(let work):
+            turnFilter.includes(.waiting(
+                state: work.focus?.agent.state,
+                hasApproval: work.focus.map {
+                    approvalSessions[$0.host.alias]?.contains($0.agent.agentSessionID) == true
+                } ?? false
+            ))
+        }
+    }
+
     private var empty: String {
         switch lane {
         case .needsYou: String(localized: "Nothing needs you right now.")
@@ -854,6 +893,15 @@ struct FleetLaneColumn: View {
             .padding(.horizontal, 12)
             .padding(.top, 10)
             .padding(.bottom, 8)
+            if lane == .needsYou {
+                Picker("Your turn", selection: $turnFilter) {
+                    ForEach(TurnFilter.allCases) { filter in Text(filter.title).tag(filter) }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .padding(.horizontal, 10)
+                .padding(.bottom, 6)
+            }
             ScrollView {
                 LazyVStack(spacing: layout == .compact ? 2 : 8) {
                     if let decisionProblem {
@@ -874,10 +922,24 @@ struct FleetLaneColumn: View {
                     if lane == .needsYou {
                         // Decisions and waiting units in one list, the
                         // longest wait first.
+                        let olderAsks = self.olderAsks.filter { matches(.decision($0)) }
+                        let overdue = self.overdue.filter { matches(.decision($0)) }
+                        let deferred = self.deferred.filter(matches)
+                        let account = self.account.filter { matches(.work($0)) }
                         let olderIDs = Set(olderAsks.map(\.id))
-                        let groups = FleetBoard.byProject(FleetBoard.yourTurn(
+                        let items = FleetBoard.yourTurn(
                             works: shown, decisions: decisionCard == nil ? [] : decisions.filter { !olderIDs.contains($0.id) }
-                        ))
+                        ).filter(matches)
+                        let groups = FleetBoard.byProject(items)
+                        if turnFilter != .all && items.isEmpty && olderAsks.isEmpty
+                            && overdue.isEmpty && deferred.isEmpty && account.isEmpty
+                            && !(works.isEmpty && decisions.isEmpty && self.deferred.isEmpty && self.account.isEmpty) {
+                            Text("No matching decisions")
+                                .font(TendType.detail)
+                                .foregroundStyle(TendInk.secondary(colorScheme))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 24)
+                        }
                         ForEach(groups) { group in
                             if groups.count > 1 {
                                 FleetProjectHeader(project: group.project, count: group.items.count, isSystem: group.isSystem)
@@ -908,8 +970,10 @@ struct FleetLaneColumn: View {
                                 ForEach(account) { turnCard(.work($0)) }
                             }
                         }
-                        if let fyi { fyi }
-                        if let cantAnswer { cantAnswer }
+                        if turnFilter == .all {
+                            if let fyi { fyi }
+                            if let cantAnswer { cantAnswer }
+                        }
                     } else {
                         let groups = FleetBoard.byProject(shown)
                         ForEach(groups) { group in

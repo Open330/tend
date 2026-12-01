@@ -39,6 +39,15 @@ struct PendingDecision: Identifiable, Hashable, Sendable {
         }
     }
 
+    var turnCategory: TurnFilter {
+        switch kind {
+        case .question(let entry): .question(action: entry.action)
+        case .result: .results
+        case .waiting(let entry):
+            .waiting(state: entry.state, hasApproval: entry.providerApprovals?.isEmpty == false)
+        }
+    }
+
     var isQuestion: Bool { if case .question = kind { true } else { false } }
 
     /// tendd's "did not start" items (`start_failed_card_v1`).

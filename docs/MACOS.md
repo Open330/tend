@@ -84,10 +84,10 @@ The native workspace follows two proven desktop navigation patterns:
   is not shown when the backlog is empty or the daemon has none.
 - Below Home, VS Code's Activity Bar pattern switches one contextual sidebar
   at a time while the editor area remains stable. Tend applies that to
-  **Explore**, **Inbox**, **Ask**, **Shells**, and **Files**, with a filter scoped
-  to the active context. Explore owns topology and host registration; Inbox owns the
-  operator's sent commands, durable replies, and agents that require operator
-  attention; Ask owns Global Ask conversations, which are questions to a
+  **Explore**, **Messages**, **Ask**, **Shells**, and **Files**. Explore owns topology
+  and host registration. Messages holds the operator's sent commands and durable
+  replies. Home’s **Your turn** has **Questions**, **Approvals**, and **Results**
+  filters. Ask owns Global Ask conversations, which are questions to a
   provider rather than requests from an agent. Explore already uses hosts as its
   roots, so it does not duplicate them in a separate Hosts activity.
 - Lens separates resource navigation from contextual details and supports
@@ -113,7 +113,7 @@ The detail area is deliberately task-oriented:
   replies. The small session cards lead with the most urgent/current outcome
   and open this report instead of truncating a multi-agent window into two
   indistinguishable pane rows.
-- **Inbox** is an operator queue rather than another agent list. It reads the
+- **Messages** reads the
   console's sent mailbox once per reachable host, deduplicates requests,
   and exposes waiting, replied, and unread states. Opening a command returns
   to its exact agent pane; reading a reply uses the durable collaboration get
@@ -220,7 +220,7 @@ and code blocks only as presentation intents that SwiftUI `Text` ignores, so
 Tend rebuilds those block boundaries before display: `TendMarkdownText` keeps
 a single line-limited `Text` for cards and inspectors, and
 `ReadableMarkdownContent` renders full block layouts (including pipe tables)
-for the Inbox and Ask conversations. The user-facing vocabulary is **Hosts**;
+for Messages and Ask conversations. The user-facing vocabulary is **Hosts**;
 `fleet` survives only in protocol and type names.
 
 Selecting a new item opens it as a replaceable preview tab. Pinning preserves
@@ -228,9 +228,8 @@ the tab while another Work, Agent, Host, or Shell is inspected. `Command-Shift-P
 opens the workspace command palette, and each sidebar context supports text and
 status filters (`All`, `Attention`, `Active`); in Ask, Active is a
 conversation still being answered and Attention one whose last turn failed.
-Every attention count reads one summary (`TendAttentionSummary`). The Inbox
-badge and the menu bar show what needs the
-person — agents that need them, peers' requests for a decision, and unread
+Every attention count reads one summary (`TendAttentionSummary`). The Messages
+badge counts unread replies. The menu bar shows what needs the person — agents that need them, peers' requests for a decision, and unread
 replies — even when another context is selected; commands still waiting on an
 agent are listed but not counted. Explore's badge counts unread panes, the
 Dock both (each once), and the Ask badge questions still being answered. Editor tab
@@ -528,7 +527,7 @@ The workbench's **Navigate** and **Editor** menus list the available shortcuts:
 | `⌘\` | Split the active editor to the right |
 | `⌘⌥Enter` | Keep the preview editor open (pin) |
 | `⌘W` | Close the editor, without terminating its session |
-| `⌘⇧1` / `⌘⇧2` / `⌘⇧3` | Open Home / Ask / Inbox |
+| `⌘⇧1` / `⌘⇧2` / `⌘⇧3` | Open Home / Ask / Messages |
 | `⌘⇧F` | Focus the sidebar filter |
 | `⌘Enter` | Send from the focused pane/work prompt composer |
 
@@ -768,8 +767,8 @@ information. These requests do not fabricate a waiting agent state. The app
 reads the human incoming queue as well as operator-sent requests from every
 registered Fleet host, including hosts with no remaining terminal panes.
 
-They appear in Work Attention, Inbox > Needs Action, and the Dock badge. A
-notification opens the exact host/request in Inbox, where Respond records a
+They appear in Home’s **Your turn** and the Dock badge. A notification
+opens the exact host/request on Home, where the decision card records a
 human reply through the existing durable collaboration protocol. There is no
 notification action that blindly types an approval into the terminal. Reading,
 opening or dismissing the banner does not resolve the request. Each Mac keeps

@@ -336,12 +336,7 @@ enum Action {
     /// blocked in their pane, open review items, then the items tend opened
     /// itself (peer recovery, replies for a gone sender), oldest first in
     /// each.
-    Queue {
-        #[arg(long, default_value_t = 50)]
-        limit: usize,
-        #[arg(long)]
-        json: bool,
-    },
+    Queue(QueueArgs),
     /// What was decided: review dispositions, answered human requests and
     /// the items tend closed itself, newest first, with their notes,
     /// answers and reasons.
@@ -504,18 +499,7 @@ pub(crate) async fn run(args: Args, client: &Client) -> Result<()> {
             }
             Ok(())
         }
-        Action::Queue { limit, json } => {
-            require_queue_capability(client).await?;
-            let queue = client
-                .decision_queue(&tend::decision_queue::operator_origin(), limit)
-                .await?;
-            if json {
-                println!("{}", serde_json::to_string(&queue)?);
-            } else {
-                print!("{}", render_queue(&queue, OffsetDateTime::now_utc()));
-            }
-            Ok(())
-        }
+        Action::Queue(args) => show_queue(client, args).await,
         Action::History {
             limit,
             json,
@@ -645,6 +629,102 @@ pub(crate) fn render_human_request(entry: &HumanRequestEntry, now: OffsetDateTim
         }
     }
     line
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum TurnFilter {
+    Questions,
+    Approvals,
+    Results,
+}
+
+pub(crate) fn turn_title() -> &'static str {
+    use crate::onboarding::{Language, UiLanguage};
+    match Language::Auto.resolve() {
+        UiLanguage::En => "Your turn",
+        UiLanguage::Ko => "내 차례",
+    }
+}
+
+impl TurnFilter {
+    pub(crate) fn label(self) -> &'static str {
+        use crate::onboarding::{Language, UiLanguage};
+        match (self, Language::Auto.resolve()) {
+            (Self::Questions, UiLanguage::En) => "Questions",
+            (Self::Questions, UiLanguage::Ko) => "질문",
+            (Self::Approvals, UiLanguage::En) => "Approvals",
+            (Self::Approvals, UiLanguage::Ko) => "승인",
+            (Self::Results, UiLanguage::En) => "Results",
+            (Self::Results, UiLanguage::Ko) => "결과",
+        }
+    }
+
+    pub(crate) fn human(entry: &HumanRequestEntry) -> Self {
+        if entry.action == Some(tend::collaboration::HumanAction::Approval) {
+            Self::Approvals
+        } else {
+            Self::Questions
+        }
+    }
+
+    pub(crate) fn waiting(state: tend::AgentState, has_approval: bool) -> Self {
+        if has_approval || state == tend::AgentState::WaitingChoice {
+            Self::Approvals
+        } else {
+            Self::Questions
+        }
+    }
+
+    fn matches(self, item: &PendingItem) -> bool {
+        self == match item {
+            PendingItem::HumanRequest(entry) => Self::human(entry),
+            PendingItem::AgentWaiting(agent) => {
+                Self::waiting(agent.state, !agent.provider_approvals.is_empty())
+            }
+            PendingItem::Review(_) => Self::Results,
+        } && !matches!(item, PendingItem::HumanRequest(entry)
+            if entry.unanswerable.is_some() || entry.attention.is_some_and(Attention::is_fyi))
+    }
+}
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct QueueArgs {
+    #[arg(long, default_value_t = 50)]
+    limit: usize,
+    #[arg(long)]
+    json: bool,
+    /// Show only questions, approvals, or results.
+    #[arg(long, value_enum)]
+    filter: Option<TurnFilter>,
+}
+
+pub(crate) async fn show_queue(client: &Client, args: QueueArgs) -> Result<()> {
+    require_queue_capability(client).await?;
+    let fetch_limit = if args.filter.is_some() {
+        tend::decision_queue::MAX_QUEUE_LIMIT
+    } else {
+        args.limit
+    };
+    let mut queue = client
+        .decision_queue(&tend::decision_queue::operator_origin(), fetch_limit)
+        .await?;
+    if let Some(filter) = args.filter {
+        queue.items.retain(|item| filter.matches(item));
+        let limit = args.limit.clamp(1, tend::decision_queue::MAX_QUEUE_LIMIT);
+        queue.truncated |= queue.items.len() > limit;
+        queue.items.truncate(limit);
+        queue.unanswerable_count = 0;
+    }
+    if args.json {
+        println!("{}", serde_json::to_string(&queue)?);
+    } else {
+        println!("{}", turn_title());
+        if let Some(filter) = args.filter {
+            println!("{}", filter.label());
+        }
+        print!("{}", render_queue(&queue, OffsetDateTime::now_utc()));
+    }
+    Ok(())
 }
 
 fn render_queue(queue: &PendingQueue, now: OffsetDateTime) -> String {

@@ -5,7 +5,7 @@
 // Windows app, in which case the page never sees it) or the OIDC operator
 // session cookie. Everything an agent wrote is set with textContent only.
 
-import { blockerHandoff, blockerTarget, boardAttention, buildBoard, byProject, digest, fromServerBoard, historyComplete, hostHue, keepPayload, LANES, productOf, replyTarget, reviewQueue, sameTarget, seenPayload, TEND_PROJECT, withLater } from "./home-board.mjs";
+import { blockerHandoff, blockerTarget, boardAttention, buildBoard, byProject, digest, fromServerBoard, historyComplete, hostHue, keepPayload, LANES, productOf, replyTarget, reviewQueue, sameTarget, seenPayload, TEND_PROJECT, turnCategory, withLater } from "./home-board.mjs";
 import { languageOf, relativeTime, stringsFor, textOf } from "./home-strings.mjs";
 import { itemHash, linkedHostOf, linkedItemOf, safeHref } from "./needs-model.mjs";
 import { mountExplore } from "./explore.mjs";
@@ -38,6 +38,7 @@ const state = {
   readOnly: false,
   selected: null,
   lane: "needsYou",
+  turnFilter: "all",
   layout: "emphasis",
   /// Which page of the shell is showing: home, explore or settings.
   route: "home",
@@ -1203,6 +1204,41 @@ function noteText(note) {
   return String(note.text || "");
 }
 
+function turnFilterControls() {
+  const controls = el("div", "seg turn-filters");
+  controls.setAttribute("role", "group");
+  controls.setAttribute("aria-label", S.yourTurn);
+  for (const [filter, label] of [
+    ["all", S.scopeAll], ["questions", S.questions], ["approvals", S.approvals], ["results", S.results],
+  ]) {
+    const option = button(label, () => {
+      state.turnFilter = filter;
+      const selected = findSelected(state.selected);
+      if (selected?.lane === "needsYou" && filter !== "all" && turnCategory(selected) !== filter) state.selected = null;
+      render();
+      document.querySelector(`.turn-filters [data-turn-filter="${filter}"]`)?.focus();
+    });
+    option.dataset.turnFilter = filter;
+    option.setAttribute("aria-pressed", String(state.turnFilter === filter));
+    controls.append(option);
+  }
+  return controls;
+}
+
+function filterTurnLane(data) {
+  const matching = (units) => units?.filter((unit) => turnCategory(unit) === state.turnFilter);
+  return {
+    ...data,
+    groups: data.groups.map((group) => ({ ...group, units: matching(group.units) })).filter((group) => group.units.length),
+    older: matching(data.older),
+    overdue: matching(data.overdue),
+    deferred: matching(data.deferred),
+    account: matching(data.account),
+    cantAnswer: null,
+    fyi: null,
+  };
+}
+
 function renderLane(lane, data) {
   const [title, sub, empty] = LANE_WORDS[lane];
   // Anything to show, folded or not: Finished's count is its main list
@@ -1214,6 +1250,8 @@ function renderLane(lane, data) {
   const head = el("header", "lane-head");
   const count = laneCountText(lane, data);
   head.append(el("h2", null, S[title]), el("span", "count", count), el("span", "sub", S[sub]));
+  const filtered = lane === "needsYou" && state.turnFilter !== "all";
+  if (filtered) data = filterTurnLane(data);
   const body = el("div", "lane-body");
   const error = state.errors[lane === "needsYou" ? "decisions" : lane === "running" ? "fleet" : "history"];
   if (error) {
@@ -1230,6 +1268,9 @@ function renderLane(lane, data) {
     line.append(el("span", null, noteText(note)));
     body.append(line);
   }
+  if (filtered && !data.groups.length && ![data.older, data.overdue, data.deferred, data.account].some((units) => units?.length)) {
+    body.append(el("div", "lane-empty", S.noMatchingDecisions));
+  }
   const several = data.groups.length > 1;
   for (const group of data.groups) {
     if (several) {
@@ -1241,11 +1282,11 @@ function renderLane(lane, data) {
     for (const unit of group.units) body.append(unitCard(unit));
   }
   // "Nothing needs you" only when every queue was read whole.
-  if (!any && !error && !(lane === "needsYou" && state.board?.partial)) body.append(el("div", "lane-empty", S[empty]));
+  if (!filtered && !any && !error && !(lane === "needsYou" && state.board?.partial)) body.append(el("div", "lane-empty", S[empty]));
   // The group, or only what the last Close all did once it emptied the
   // group: that report stays until the person dismisses it.
   if (data.cantAnswer?.count) body.append(cantAnswerSection(data.cantAnswer));
-  else if (state.results.has(CANT_ANSWER_KEY)) body.append(cantAnswerReport());
+  else if (lane === "needsYou" && !filtered && state.results.has(CANT_ANSWER_KEY)) body.append(cantAnswerReport());
   const fyi = lane === "needsYou" ? fyiSection(data.fyi) : null;
   if (fyi) body.append(fyi);
   const fold = (list, open, show, hide, toggle, count = list?.length) => {
@@ -1296,7 +1337,9 @@ function renderLane(lane, data) {
       render();
     }, "btn ghost small fold"));
   }
-  section.append(head, body);
+  section.append(head);
+  if (lane === "needsYou") section.append(turnFilterControls());
+  section.append(body);
   return section;
 }
 
@@ -1514,7 +1557,7 @@ function renderBacklog(records) {
 const SCOPES = [["today", "scopeToday"], ["day", "scopeDay"], ["week", "scopeWeek"], ["all", "scopeAll"]];
 /// Three ways through the same results (FleetReviewMode); the Mac's
 /// default is the digest.
-const REVIEW_MODES = [["digest", "rvModeDigest", "list"], ["cards", "rvModeCards", "stack"], ["inbox", "rvModeInbox", "tray"]];
+const REVIEW_MODES = [["digest", "rvModeDigest", "list"], ["cards", "rvModeCards", "stack"], ["inbox", "rvModeList", "tray"]];
 const REVIEW_MODE_KEY = "tend.home.review.mode";
 
 /// Review counts every finished result, whatever Home's host and project
@@ -3175,6 +3218,8 @@ function revealLinkedItem() {
   const unit = findUnit(id, host);
   if (!unit || unit.lane !== "needsYou") return;
   state.revealed = link;
+  const resetFilter = state.turnFilter !== "all";
+  state.turnFilter = "all";
   state.lane = "needsYou";
   $("board").dataset.lane = "needsYou";
   for (const tab of document.querySelectorAll("#segments button")) tab.setAttribute("aria-selected", String(tab.dataset.lane === "needsYou"));
@@ -3185,6 +3230,8 @@ function revealLinkedItem() {
     render();
   } else if (state.layout === "compact") {
     state.selected = selectionKey(unit);
+    render();
+  } else if (resetFilter) {
     render();
   }
   const node = [...document.querySelectorAll(".lane.needsYou [data-id]")].find((n) => n.dataset.id === id && (!host || n.dataset.host === host));

@@ -436,6 +436,13 @@ enum BoardItem: Hashable, Sendable, Identifiable {
     case unit(BoardUnit)
     case decision(PendingDecision)
 
+    var turnCategory: TurnFilter {
+        switch self {
+        case .unit(let unit): .waiting(state: unit.focus?.state, hasApproval: !unit.providerApprovals.isEmpty)
+        case .decision(let decision): decision.turnCategory
+        }
+    }
+
     var later: LaterCard? {
         switch self {
         case .unit(let unit): unit.later

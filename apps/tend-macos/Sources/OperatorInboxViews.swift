@@ -1,4 +1,4 @@
-// Inbox: commands sent to agents, peers' requests, and collaboration.
+// Messages: commands sent to agents and their replies.
 import AppKit
 import SwiftUI
 
@@ -27,8 +27,12 @@ struct TendOperatorInboxView: View {
     @State private var compactShowingDetail = false
     @State private var showingHostFailureDetails = false
 
+    private var messages: [TendOperatorMessage] {
+        model.operatorMessages.filter { !$0.isHumanRequest }
+    }
+
     private var visibleMessages: [TendOperatorMessage] {
-        let filtered = model.operatorMessages.filter { message in
+        let filtered = messages.filter { message in
             // Waiting shows only requests the agent can still answer; a
             // blocked/declined/failed request without a reply is an operator
             // decision and lives under Needs Action instead.
@@ -63,15 +67,15 @@ struct TendOperatorInboxView: View {
 
 
     private var unreadReplies: Int {
-        model.operatorMessages.lazy.filter(\.hasUnreadReply).count
+        messages.lazy.filter(\.hasUnreadReply).count
     }
 
     private var waitingReplies: Int {
-        model.operatorMessages.lazy.filter(\.isAwaitingAgentReply).count
+        messages.lazy.filter(\.isAwaitingAgentReply).count
     }
 
     private var humanDecisions: Int {
-        model.operatorMessages.lazy.filter(\.needsHumanDecision).count
+        messages.lazy.filter(\.needsHumanDecision).count
     }
 
     private var selectedMessage: TendOperatorMessage? {
@@ -81,7 +85,7 @@ struct TendOperatorInboxView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                Label("Operator Inbox", systemImage: "tray.full")
+                Label("Messages", systemImage: "tray.full")
                     .font(.headline)
                 inboxMetric(Text("\(unreadReplies) New"), unreadReplies, color: .orange)
                 inboxMetric(Text("\(waitingReplies) Waiting"), waitingReplies, color: .blue)
@@ -131,7 +135,6 @@ struct TendOperatorInboxView: View {
             reconcileMessageSelection()
         }
         .onChange(of: visibleMessages.map(\.id)) { _ in reconcileMessageSelection() }
-        .onChange(of: model.pendingOperatorMessageID) { _ in reconcileMessageSelection() }
         .onChange(of: scope) { _ in
             if !visibleMessages.contains(where: { $0.id == selectedMessageID }) {
                 compactShowingDetail = false
@@ -210,7 +213,7 @@ struct TendOperatorInboxView: View {
                         Button {
                             compactShowingDetail = false
                         } label: {
-                            Label("Inbox", systemImage: "chevron.left")
+                            Label("Messages", systemImage: "chevron.left")
                         }
                         .buttonStyle(.tendGhost)
                         Spacer()
@@ -244,7 +247,7 @@ struct TendOperatorInboxView: View {
 
             if visibleMessages.isEmpty {
                 ConsoleUnavailableView(
-                    title: model.operatorMessages.isEmpty ? LocalizedStringKey("No commands sent yet") : LocalizedStringKey("No matching commands"),
+                    title: messages.isEmpty ? LocalizedStringKey("No commands sent yet") : LocalizedStringKey("No matching commands"),
                     systemImage: "paperplane",
                     description: "Use Collaborate on an agent pane. Its reply will appear here without reopening that pane."
                 )
@@ -290,15 +293,6 @@ struct TendOperatorInboxView: View {
     }
 
     private func reconcileMessageSelection() {
-        if let pending = model.pendingOperatorMessageID,
-           model.operatorMessages.contains(where: { $0.id == pending }) {
-            scope = .all
-            search = ""
-            selectedMessageID = pending
-            compactShowingDetail = true
-            model.pendingOperatorMessageID = nil
-            return
-        }
         if let selectedMessageID,
            visibleMessages.contains(where: { $0.id == selectedMessageID }) {
             return
@@ -308,7 +302,7 @@ struct TendOperatorInboxView: View {
 
     private var inboxScopePicker: some View {
         TendSegmented(selection: $scope, options: Array(Scope.allCases)) { Text($0.title) }
-            .accessibilityLabel("Inbox scope")
+            .accessibilityLabel("Messages")
     }
 
     private var inboxSearchField: some View {

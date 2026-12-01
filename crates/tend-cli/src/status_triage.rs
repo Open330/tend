@@ -89,6 +89,7 @@ pub(crate) struct Decisions {
     /// More asks than were read.
     pub(crate) more: bool,
     pub(crate) reviews: u64,
+    pub(crate) approval_sessions: std::collections::HashSet<String>,
     pub(crate) fyi: usize,
     pub(crate) unavailable: Vec<String>,
     pub(crate) board: Option<serde_json::Value>,
@@ -107,6 +108,7 @@ impl From<crate::attend::PendingDecisions> for Decisions {
                 .collect(),
             more: pending.more_human,
             reviews: pending.reviews,
+            approval_sessions: pending.approval_sessions,
             fyi: pending.fyi,
             unavailable: pending.unavailable,
             ..Self::default()
@@ -262,39 +264,55 @@ pub(crate) fn render_triage(
         .iter()
         .filter(|agent| active("session_id", &agent.session_id))
         .collect();
+    use crate::review_cmd::TurnFilter;
     let here = asks.len() + waiting.len() + reviews;
     let mut rows = 0;
     if here > 0 {
-        for entry in asks {
-            table.add_row(vec![
-                Cell::new(truncate_cell(
-                    &format!("{} · ask", crate::review_cmd::asker(entry)),
-                    name_width,
-                )),
-                theme.cell("decide", TableTone::Header),
-                theme.right_cell(
-                    truncate_cell(&relative_time(now, entry.created_at), 7),
-                    TableTone::Dim,
-                ),
-                Cell::new(truncate_cell(
-                    crate::review_cmd::first_line(&entry.body),
-                    prompt_width,
-                )),
-            ]);
-        }
-        for agent in waiting {
-            table.add_row(agent_row(agent));
+        for filter in [TurnFilter::Questions, TurnFilter::Approvals] {
+            let asks = asks
+                .iter()
+                .copied()
+                .filter(|entry| TurnFilter::human(entry) == filter);
+            let waiting = waiting.iter().copied().filter(|agent| {
+                TurnFilter::waiting(
+                    agent.state,
+                    decisions.approval_sessions.contains(&agent.session_id),
+                ) == filter
+            });
+            let mut rows = asks
+                .map(|entry| {
+                    vec![
+                        Cell::new(truncate_cell(
+                            &format!("{} · ask", crate::review_cmd::asker(entry)),
+                            name_width,
+                        )),
+                        theme.cell("decide", TableTone::Header),
+                        theme.right_cell(
+                            truncate_cell(&relative_time(now, entry.created_at), 7),
+                            TableTone::Dim,
+                        ),
+                        Cell::new(truncate_cell(
+                            crate::review_cmd::first_line(&entry.body),
+                            prompt_width,
+                        )),
+                    ]
+                })
+                .chain(waiting.map(|agent| agent_row(agent)))
+                .peekable();
+            if rows.peek().is_some() {
+                table.add_row(header(filter.label().into()));
+                for row in rows {
+                    table.add_row(row);
+                }
+            }
         }
         if reviews > 0 {
             table.add_row(vec![
-                Cell::new(truncate_cell("review queue", name_width)),
+                Cell::new(truncate_cell(TurnFilter::Results.label(), name_width)),
                 theme.cell("review", TableTone::Header),
                 Cell::new(""),
                 Cell::new(truncate_cell(
-                    &format!(
-                        "{reviews} result{} to review: tend review queue",
-                        plural(reviews)
-                    ),
+                    &format!("{reviews} · tend your-turn --filter results"),
                     prompt_width,
                 )),
             ]);
@@ -309,7 +327,10 @@ pub(crate) fn render_triage(
         rows += 1;
     }
 
-    let mut out = format!("Your turn ({local_turn}{suffix})\n");
+    let mut out = format!(
+        "{} ({local_turn}{suffix})\n",
+        crate::review_cmd::turn_title()
+    );
     if rows > 0 {
         let _ = writeln!(out, "{table}");
     } else if local_partial {
@@ -401,7 +422,7 @@ fn push_footer(out: &mut String, triage: &Triage<'_>, decisions: &Decisions, you
     if decisions.fyi > 0 {
         let _ = writeln!(
             out,
-            "{} FYI{} (not your turn): tend review queue",
+            "{} FYI{} (not your turn): tend your-turn",
             decisions.fyi,
             plural(decisions.fyi)
         );
@@ -579,7 +600,7 @@ mod tests {
         assert!(out.contains("Ship v0.10.44?"), "{out}");
         assert!(!out.contains("more detail"), "{out}");
         assert!(out.contains("? Claude needs your permission"), "{out}");
-        assert!(out.contains("2 results to review"), "{out}");
+        assert!(out.contains("tend your-turn --filter results"), "{out}");
         assert!(out.contains("1 FYI (not your turn)"), "{out}");
     }
 

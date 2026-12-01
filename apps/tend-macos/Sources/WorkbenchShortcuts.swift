@@ -110,7 +110,7 @@ enum TendShortcutCatalog {
                 Entry(keys: "⇧⌘F", title: String(localized: "Focus Side Bar Filter")),
                 Entry(keys: "⇧⌘1", title: String(localized: "Open Home")),
                 Entry(keys: "⇧⌘2", title: String(localized: "Open Ask")),
-                Entry(keys: "⇧⌘3", title: String(localized: "Open Inbox")),
+                Entry(keys: "⇧⌘3", title: String(localized: "Open Messages")),
                 Entry(keys: "⌃⌘W", title: String(localized: "Open Live Watch")),
                 Entry(keys: "⇧⌘W", title: String(localized: "Close Window")),
                 Entry(keys: "⌘O", title: String(localized: "Open File or Folder")),

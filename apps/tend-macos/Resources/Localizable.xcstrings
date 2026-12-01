@@ -101,6 +101,16 @@
         }
       }
     },
+    "Approvals" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "승인"
+          }
+        }
+      }
+    },
     "Checkout · %@" : {
       "localizations" : {
         "ko" : {
@@ -221,6 +231,16 @@
         }
       }
     },
+    "Filter messages" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "메시지 필터"
+          }
+        }
+      }
+    },
     "Hide changes" : {
       "localizations" : {
         "ko" : {
@@ -311,6 +331,16 @@
         }
       }
     },
+    "List" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "목록"
+          }
+        }
+      }
+    },
     "Mark all" : {
       "localizations" : {
         "ko" : {
@@ -351,12 +381,32 @@
         }
       }
     },
+    "Messages" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "메시지"
+          }
+        }
+      }
+    },
     "Needs account (%lld)" : {
       "localizations" : {
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "계정 확인 필요 (%lld)"
+          }
+        }
+      }
+    },
+    "No matching decisions" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "일치하는 결정 없음"
           }
         }
       }
@@ -407,6 +457,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "한 시간"
+          }
+        }
+      }
+    },
+    "Open Messages" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "메시지 열기"
           }
         }
       }
@@ -471,6 +531,16 @@
         }
       }
     },
+    "Questions" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "질문"
+          }
+        }
+      }
+    },
     "Recent activity" : {
       "localizations" : {
         "ko" : {
@@ -487,6 +557,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "worktree %1$@을(를) 지웁니다. 브랜치 %2$@와 커밋은 남습니다."
+          }
+        }
+      }
+    },
+    "Results" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "결과"
           }
         }
       }
