@@ -1315,10 +1315,21 @@ fn parse_args() -> Args {
     stats::check_flag_placement(&mut command, &matches).unwrap_or_else(|error| error.exit());
     Args::from_arg_matches(&matches).unwrap_or_else(|error| error.exit())
 }
-#[allow(clippy::large_futures)] // delegates the existing command future without changing its allocation
-#[tokio::main]
-async fn main() -> Result<()> {
-    command_dispatch::main().await
+fn main() -> Result<()> {
+    let args = parse_args();
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    if matches!(args.cmd, Some(Cmd::Mcp)) {
+        // One `tend mcp` lives beside every agent for the agent's whole
+        // life, mostly waiting on stdin: two workers serve it, not one per
+        // core (each idle worker still costs a stack and, on glibc, a
+        // malloc arena).
+        runtime.worker_threads(2);
+    }
+    let runtime = runtime
+        .enable_all()
+        .build()
+        .context("starting the async runtime")?;
+    runtime.block_on(Box::pin(command_dispatch::main(args)))
 }
 
 #[cfg(test)]
