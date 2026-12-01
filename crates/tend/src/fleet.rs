@@ -1293,7 +1293,7 @@ pub struct FleetCommandResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_close_unanswerable: Option<Box<crate::collaboration::subject_check::CloseOutcome>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub decision_older: Option<Vec<crate::collaboration::older::Receipt>>,
+    pub decision_older: Option<Box<[crate::collaboration::older::Receipt]>>,
     /// What `decision_seen` recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_seen: Option<Box<crate::collaboration::fyi::SeenOutcome>>,
@@ -1396,7 +1396,7 @@ impl FleetCommandResult {
     #[must_use]
     pub fn decision_older(receipts: Vec<crate::collaboration::older::Receipt>) -> Self {
         Self {
-            decision_older: Some(receipts),
+            decision_older: Some(receipts.into_boxed_slice()),
             ..Self::accepted("Older batch")
         }
     }

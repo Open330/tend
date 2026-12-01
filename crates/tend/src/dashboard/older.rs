@@ -296,6 +296,7 @@ async fn on_host(
         Ok(result) if result.accepted => result
             .decision_older
             .filter(|receipts| exact_receipts(&action, receipts))
+            .map(<[_]>::into_vec)
             .unwrap_or_else(|| {
                 failure(
                     "host did not account for the listed questions",

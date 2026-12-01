@@ -89,6 +89,72 @@ fn decision_audit(body: &RequestBody) -> Option<CollaborationAuditContext> {
     }
 }
 
+// Keep Older out of the shared decisions dispatch frame. Its two reply
+// payloads stay boxed in Response so their size does not tax other requests.
+pub(super) async fn older(
+    ctx: &ServerCtx,
+    conn: &mut Conn,
+    turn: &mut Turn,
+    body: RequestBody,
+) -> Result<Flow, RuntimeError> {
+    let response = match body {
+        #[cfg(feature = "dashboard")]
+        RequestBody::HomeOlder { request, surface } => {
+            turn.kind = "home_older";
+            if let Some(error) = refuse_agent_caller(ctx, conn, "Bulk Older").await {
+                return Ok(Flow::Respond(Response::err(error)));
+            }
+            if !matches!(surface.as_str(), "mac" | "cli") {
+                return Ok(Flow::Respond(Response::err("invalid Bulk Older surface")));
+            }
+            match &ctx.home_state {
+                Some(state) => match Box::pin(crate::dashboard::older::run(
+                    state,
+                    &crate::dashboard::older::Operator {
+                        profile: "owner",
+                        decide_only: false,
+                        actor: "owner",
+                        credential: "local_socket",
+                        surface: &surface,
+                    },
+                    request,
+                ))
+                .await
+                {
+                    Ok(outcome) => Response {
+                        home_older: Some(Box::new(outcome)),
+                        ..Response::ok()
+                    },
+                    Err(error) => Response::err(error),
+                },
+                None => Response::err("Home is not available"),
+            }
+        }
+        RequestBody::DecisionOlder { action } => {
+            turn.kind = "decision_older";
+            if let Some(error) = refuse_agent_caller(ctx, conn, "Bulk Older").await {
+                return Ok(Flow::Respond(Response::err(error)));
+            }
+            match Box::pin(collaboration::older::on_host(
+                &ctx.collaboration,
+                &ctx.store,
+                &ctx.reviews,
+                action,
+            ))
+            .await
+            {
+                Ok(receipts) => Response {
+                    decision_older: Some(receipts.into_boxed_slice()),
+                    ..Response::ok()
+                },
+                Err(error) => Response::err(error),
+            }
+        }
+        other => unreachable!("dispatch routed {other:?} to Older"),
+    };
+    Ok(Flow::Respond(response))
+}
+
 #[allow(clippy::too_many_lines)] // one arm per decision request; each delegates
 pub(super) async fn handle(
     ctx: &ServerCtx,
@@ -114,58 +180,6 @@ pub(super) async fn handle(
     let kind = &mut turn.kind;
     let pending_audit = &mut turn.pending_audit;
     let response = match body {
-        #[cfg(feature = "dashboard")]
-        RequestBody::HomeOlder { request, surface } => {
-            *kind = "home_older";
-            if let Some(error) = refuse_agent_caller(ctx, conn, "Bulk Older").await {
-                return Ok(Flow::Respond(Response::err(error)));
-            }
-            if !matches!(surface.as_str(), "mac" | "cli") {
-                return Ok(Flow::Respond(Response::err("invalid Bulk Older surface")));
-            }
-            match &ctx.home_state {
-                Some(state) => match Box::pin(crate::dashboard::older::run(
-                    state,
-                    &crate::dashboard::older::Operator {
-                        profile: "owner",
-                        decide_only: false,
-                        actor: "owner",
-                        credential: "local_socket",
-                        surface: &surface,
-                    },
-                    request,
-                ))
-                .await
-                {
-                    Ok(outcome) => Response {
-                        home_older: Some(outcome),
-                        ..Response::ok()
-                    },
-                    Err(error) => Response::err(error),
-                },
-                None => Response::err("Home is not available"),
-            }
-        }
-        RequestBody::DecisionOlder { action } => {
-            *kind = "decision_older";
-            if let Some(error) = refuse_agent_caller(ctx, conn, "Bulk Older").await {
-                return Ok(Flow::Respond(Response::err(error)));
-            }
-            match Box::pin(collaboration::older::on_host(
-                collaboration,
-                store,
-                reviews,
-                action,
-            ))
-            .await
-            {
-                Ok(receipts) => Response {
-                    decision_older: Some(receipts),
-                    ..Response::ok()
-                },
-                Err(error) => Response::err(error),
-            }
-        }
         #[cfg(feature = "dashboard")]
         RequestBody::HomeTurn { details } => {
             *kind = "home_turn";

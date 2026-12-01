@@ -1716,9 +1716,9 @@ pub struct Response {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub home_turn: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub home_older: Option<collaboration::older::Outcome>,
+    pub home_older: Option<Box<collaboration::older::Outcome>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub decision_older: Option<Vec<collaboration::older::Receipt>>,
+    pub decision_older: Option<Box<[collaboration::older::Receipt]>>,
     /// `decision_queue_v1`: past decisions, newest first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_history: Option<Box<crate::decision_queue::DecisionHistory>>,

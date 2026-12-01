@@ -1118,8 +1118,6 @@ pub(super) fn device_board(board: &Value, history: Option<&Value>) -> Value {
         },
         "decided": decided,
         "decision_hosts": board.get("decision_hosts").map(bounded_tree),
-        "turn_targeting": board.get("turn_targeting"),
-        "bulk_older": board.get("bulk_older"),
         "agent_count": board.get("agent_count"),
         // Numbers only (apps/shared/Design/COUNTS.md): the lanes above may
         // be cut to fit, these never are.
@@ -1128,6 +1126,11 @@ pub(super) fn device_board(board: &Value, history: Option<&Value>) -> Value {
         // counts every finished unit.
         "reviewed_marks": board.get("reviewed_marks"),
     });
+    for capability in ["turn_targeting", "bulk_older"] {
+        if let Some(value) = board.get(capability) {
+            projected[capability] = value.clone();
+        }
+    }
     if let Some(scheduled) = board.get("scheduled") {
         projected["scheduled"] = bounded_tree(scheduled);
     }
