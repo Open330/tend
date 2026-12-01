@@ -454,6 +454,7 @@ pub(crate) async fn finish_owned(
         Ok(mut answer) => {
             if request.action.confirms() {
                 let partial = answer["worktree_kept"].is_string()
+                    || answer["index_warning"].is_string()
                     || answer["skipped"]
                         .as_array()
                         .is_some_and(|skipped| !skipped.is_empty());

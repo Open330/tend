@@ -62,7 +62,7 @@ final class TaskFinishModel: ObservableObject {
             let done: TendTaskFinish.CommitDone = try await model.client.taskFinish("commit", identity: identity, host: host, token: offer.token)
             loading = false
             await preview("pr", identity, host: host, model: model)
-            outcome = String(localized: "Committed \(done.files) files on \(done.branch).")
+            outcome = done.outcome
         } catch let refusal as TendTaskFinish.Failure {
             loading = false
             failure = refusal.localizedDescription

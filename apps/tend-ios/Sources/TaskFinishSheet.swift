@@ -151,7 +151,7 @@ struct TaskFinishSheet: View {
     private func commit(_ offer: TendTaskFinish.CommitOffer) async {
         guard let done: TendTaskFinish.CommitDone = await run("commit", token: offer.token) else { return }
         await previewPR()
-        outcome = String(localized: "Committed \(done.files) files on \(done.branch).")
+        outcome = done.outcome
     }
 
     private func previewCleanup() async {

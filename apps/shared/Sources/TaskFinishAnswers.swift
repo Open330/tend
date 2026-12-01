@@ -76,7 +76,20 @@ enum TendTaskFinish {
         let commit: String
         let branch: String
         let files: Int
+        /// Committed, but Git's index was not refreshed: what to do.
+        let indexWarning: String?
         var receipt: Receipt?
+
+        enum CodingKeys: String, CodingKey {
+            case commit, branch, files, receipt
+            case indexWarning = "index_warning"
+        }
+
+        /// What happened, in words.
+        var outcome: String {
+            let done = String(localized: "Committed \(files) files on \(branch).")
+            return indexWarning.map { "\(done) \($0)" } ?? done
+        }
     }
 
     struct PRCreated: Decodable, Equatable, Sendable {

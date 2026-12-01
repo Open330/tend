@@ -53,6 +53,63 @@ pub struct CommitPlan {
 
 pub(crate) const BEFORE_START: &str = "It already had changes when the task started.";
 pub(crate) const NOT_FROM_TASK: &str = "The task did not change it.";
+pub(crate) const PARTLY_STAGED: &str =
+    "Its staged version differs from the file; stage or unstage it in Git first.";
+
+/// Tracked paths whose staged version differs both from `HEAD` and from the
+/// file on disk: committing the file would drop what was staged.
+fn partly_staged(root: &Path) -> Result<BTreeSet<String>> {
+    let names = |args: &[&str]| -> Result<BTreeSet<String>> {
+        Ok(git::git(root, args)?
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned)
+            .collect())
+    };
+    let staged = names(&[
+        "diff",
+        "--cached",
+        "--name-only",
+        "--no-renames",
+        "-z",
+        "HEAD",
+        "--",
+    ])?;
+    let unstaged = names(&["diff", "--name-only", "--no-renames", "-z", "--"])?;
+    Ok(staged.intersection(&unstaged).cloned().collect())
+}
+
+/// `(mode, oid)` of `path` in a tree, or in the real index (`tree` None).
+fn entry(root: &Path, tree: Option<&str>, path: &str) -> Result<Option<(String, String)>> {
+    let out = match tree {
+        Some(tree) => git::git(root, ["ls-tree", "-z", "--full-tree", tree, "--", path])?,
+        None => git::git(
+            root,
+            [
+                "ls-files",
+                "-s",
+                "-z",
+                "--full-name",
+                "--",
+                &format!(":(top,literal){path}"),
+            ],
+        )?,
+    };
+    let out = out.trim_end_matches('\0');
+    let Some((meta, listed)) = out.split_once('\t') else {
+        return Ok(None);
+    };
+    if listed != path {
+        bail!("could not read {path} from Git");
+    }
+    let fields: Vec<&str> = meta.split(' ').collect();
+    // ls-tree: mode type oid; ls-files -s: mode oid stage.
+    let (mode, oid) = match (tree, fields.as_slice()) {
+        (Some(_), [mode, _, oid]) | (None, [mode, oid, "0"]) => (*mode, *oid),
+        _ => bail!("{path} is not a plain entry in Git's index"),
+    };
+    Ok(Some((mode.to_owned(), oid.to_owned())))
+}
 
 fn full_oid(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -194,10 +251,16 @@ pub fn plan(checkout: &WorkCheckout, head: &str, message: &str) -> Result<Option
             .map(|(_, path)| path)
             .collect()
     };
+    let partly = partly_staged(&root)?;
     let mut files = Vec::new();
     let mut left_out = Vec::new();
     for (status, path) in uncommitted {
-        if before_start.contains(&path) {
+        if partly.contains(&path) && !before_start.contains(&path) {
+            left_out.push(LeftOut {
+                path,
+                reason: PARTLY_STAGED,
+            });
+        } else if before_start.contains(&path) {
             left_out.push(LeftOut {
                 path,
                 reason: BEFORE_START,
@@ -236,19 +299,47 @@ pub fn plan(checkout: &WorkCheckout, head: &str, message: &str) -> Result<Option
     }))
 }
 
+/// A commit "Commit them" made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Committed {
+    pub commit: String,
+    /// The commit is on the branch, but Git's index was not refreshed for
+    /// the committed files: why, and what the person sees.
+    pub index_warning: Option<String>,
+}
+
 /// Record `plan` as a commit on `branch` in `checkout`, only while the
-/// branch is still at the plan's parent. The real index then takes the
-/// committed paths' new state; the working tree is not touched. Returns
-/// the commit.
+/// checkout is still on `branch` at the plan's parent and the person staged
+/// nothing new for the committed paths. The real index then takes the
+/// committed paths from the new commit; the working tree is not touched.
 ///
 /// # Errors
-/// The branch moved, Git has no author identity, or Git fails.
-pub fn commit(checkout: &WorkCheckout, branch: &str, plan: &CommitPlan) -> Result<String> {
+/// The checkout moved or was staged since the preview, Git has no author
+/// identity, or Git fails before the branch moved.
+pub fn commit(checkout: &WorkCheckout, branch: &str, plan: &CommitPlan) -> Result<Committed> {
     if plan.files.is_empty() || plan.tree.is_empty() {
         bail!("Nothing of the task's is left to commit.");
     }
     let root = git::toplevel(Path::new(&checkout.path))
         .context("the task's folder is not a Git checkout")?;
+    let changed = || anyhow::anyhow!("The task's checkout changed since you looked; check again.");
+    let on = git::git(&root, ["symbolic-ref", "--quiet", "HEAD"]).map_err(|_| changed())?;
+    let head =
+        git::git(&root, ["rev-parse", "--verify", "HEAD^{commit}"]).map_err(|_| changed())?;
+    if on.trim() != format!("refs/heads/{branch}") || head.trim() != plan.parent {
+        return Err(changed());
+    }
+    // What the person has staged for these paths must still be the
+    // branch's version or exactly what is committed: anything else was
+    // staged on purpose, and the index refresh would drop it.
+    for file in &plan.files {
+        let staged = entry(&root, None, &file.path)?;
+        if staged != entry(&root, Some(&plan.parent), &file.path)?
+            && staged != entry(&root, Some(&plan.tree), &file.path)?
+        {
+            bail!("{} was staged since you looked; check again.", file.path);
+        }
+    }
     let made = git::git(
         &root,
         [
@@ -285,20 +376,34 @@ pub fn commit(checkout: &WorkCheckout, branch: &str, plan: &CommitPlan) -> Resul
         ],
     )
     .map_err(|_| anyhow::anyhow!("The task's branch moved since you looked; check again."))?;
-    // The index follows the committed paths only, so they do not read as
-    // staged reversals; whatever else the person staged stays staged.
+    // The index takes the committed paths from the new commit (named, not
+    // HEAD), so they do not read as staged reversals; whatever else the
+    // person staged stays staged. The commit stands either way.
+    let mut index_warning = None;
     for chunk in plan.files.chunks(200) {
-        let mut args: Vec<std::ffi::OsString> = vec!["reset".into(), "-q".into(), "--".into()];
+        let mut args: Vec<std::ffi::OsString> = vec![
+            "reset".into(),
+            "-q".into(),
+            made.clone().into(),
+            "--".into(),
+        ];
         args.extend(
             chunk
                 .iter()
-                .map(|file| OsStr::new(&format!(":(literal){}", file.path)).to_owned()),
+                .map(|file| OsStr::new(&format!(":(top,literal){}", file.path)).to_owned()),
         );
-        git::git(&root, &args).context(
-            "Committed, but Git's index was not refreshed for the committed files; `git status` shows them as staged",
-        )?;
+        if let Err(error) = git::git(&root, &args) {
+            index_warning = Some(format!(
+                "Committed {}, but Git's index was not refreshed for the committed files, so `git status` may show them as staged ({error:#}). `git reset -q -- <path>` fixes it.",
+                &made[..made.len().min(12)]
+            ));
+            break;
+        }
     }
-    Ok(made)
+    Ok(Committed {
+        commit: made,
+        index_warning,
+    })
 }
 
 #[cfg(test)]
@@ -389,6 +494,8 @@ mod tests {
         // one shown.
         std::fs::write(repo.join("a.txt"), "three\n").unwrap();
         let made = commit(&checkout, "main", &plan).unwrap();
+        assert!(made.index_warning.is_none(), "{made:?}");
+        let made = made.commit;
         assert_eq!(run(&repo, &["rev-parse", "HEAD"]), made);
         assert_eq!(
             run(&repo, &["log", "-1", "--format=%s"]),
@@ -420,6 +527,50 @@ mod tests {
     fn plan_again(checkout: &WorkCheckout, repo: &Path) -> CommitPlan {
         let head = run(repo, &["rev-parse", "HEAD"]);
         plan(checkout, &head, "again").unwrap().unwrap()
+    }
+
+    /// A file staged as one version and edited to another stays out: the
+    /// commit would drop the staged version. Staging after the look, or a
+    /// checkout that moved, refuses; a failed index refresh after the commit
+    /// says so and keeps the commit.
+    #[test]
+    fn staged_versions_are_never_dropped_and_a_moved_checkout_refuses() {
+        let (_dir, repo, checkout) = started();
+        std::fs::write(repo.join("a.txt"), "staged\n").unwrap();
+        run(&repo, &["add", "a.txt"]);
+        std::fs::write(repo.join("a.txt"), "working\n").unwrap();
+        std::fs::write(repo.join("keep.txt"), "two\n").unwrap();
+        let head = run(&repo, &["rev-parse", "HEAD"]);
+        let planned = plan(&checkout, &head, "t").unwrap().unwrap();
+        let files: Vec<_> = planned.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(files, ["keep.txt"]);
+        assert!(planned.left_out.contains(&LeftOut {
+            path: "a.txt".into(),
+            reason: PARTLY_STAGED
+        }));
+        // Staged after the look: refused, the staged version kept.
+        std::fs::write(repo.join("keep.txt"), "three\n").unwrap();
+        run(&repo, &["add", "keep.txt"]);
+        std::fs::write(repo.join("keep.txt"), "two\n").unwrap();
+        assert!(commit(&checkout, "main", &planned).is_err());
+        assert_eq!(run(&repo, &["rev-parse", "HEAD"]), head);
+        assert_eq!(run(&repo, &["show", ":keep.txt"]), "three");
+        run(&repo, &["reset", "-q", "--", "keep.txt"]);
+        // The checkout moved to another branch: refused.
+        let planned = plan(&checkout, &head, "t").unwrap().unwrap();
+        run(&repo, &["checkout", "-q", "-b", "other"]);
+        assert!(commit(&checkout, "main", &planned).is_err());
+        assert_eq!(run(&repo, &["rev-parse", "main"]), head);
+        run(&repo, &["checkout", "-q", "main"]);
+        // The index is locked after the look: the commit stands, and says
+        // the index was not refreshed.
+        let lock =
+            PathBuf::from(run(&repo, &["rev-parse", "--absolute-git-dir"])).join("index.lock");
+        std::fs::write(&lock, "").unwrap();
+        let made = commit(&checkout, "main", &planned).unwrap();
+        std::fs::remove_file(&lock).unwrap();
+        assert_eq!(run(&repo, &["rev-parse", "main"]), made.commit);
+        assert!(made.index_warning.unwrap().contains("not refreshed"));
     }
 
     #[test]

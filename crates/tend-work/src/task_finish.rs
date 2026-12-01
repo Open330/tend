@@ -89,6 +89,9 @@ pub struct CommitDone {
     pub commit: String,
     pub branch: String,
     pub files: usize,
+    /// Committed, but Git's index was not refreshed: what to do.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -513,11 +516,12 @@ async fn pr_commit_with(
         renew(client, identity, &hold)
             .await
             .map_err(anyhow::Error::msg)?;
-        let commit = task_commit::commit(&checkout, &branch, &offer.plan)?;
+        let made = task_commit::commit(&checkout, &branch, &offer.plan)?;
         Ok(CommitDone {
-            commit,
+            commit: made.commit,
             branch: branch.clone(),
             files: offer.plan.files.len(),
+            index_warning: made.index_warning,
         })
     }
     .await;
