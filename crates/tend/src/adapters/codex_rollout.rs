@@ -245,7 +245,7 @@ pub struct Reading {
 /// Read and fold the tail of `path`. `None` only when the file cannot be
 /// opened or sought; an empty or unparsable tail is an empty [`Reading`].
 pub fn read_tail(path: &Path) -> Option<Reading> {
-    let file = crate::agent_conversation::open_regular(path)?;
+    let file = File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
     read_tail_from(file, len)
 }

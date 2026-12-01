@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 use tend::{
-    adapters::{codex_rollout, hook::HookPlace},
+    adapters::hook::HookPlace,
     ipc::Client,
     provider_approval::{Choice, OPEN_AGENT},
     AgentEvent, AgentId, AgentKind,
@@ -30,53 +30,49 @@ fn command(words: &[String]) -> Result<Command> {
     Ok(cmd)
 }
 
+async fn record_thread(client: &Client, launch_id: &str, session: &str) -> std::io::Result<()> {
+    let id = agent_id(session);
+    let launch = launch_id.to_owned();
+    tokio::task::spawn_blocking({
+        let id = id.clone();
+        move || tend::launch_identity::record_codex_thread(&id, &launch)
+    })
+    .await??;
+    // The private server's hooks can arrive without a pane. Attach the
+    // exact thread without changing the hook-reported turn state.
+    let event = AgentEvent::Heartbeat {
+        id,
+        model: None,
+        context_used_pct: None,
+        cost_usd: None,
+        rate_limit_5h_pct: None,
+        rate_limit_7d_pct: None,
+        rate_limit_5h_resets_at: None,
+        rate_limit_7d_resets_at: None,
+        at: time::OffsetDateTime::now_utc(),
+    };
+    let _ = client.ingest(&event).await;
+    Ok(())
+}
+
 async fn observe_local(client: &Client, pid: u32, started: time::OffsetDateTime) {
-    let mut last = None;
-    let mut thread = None;
+    let Ok(launch) = std::env::var("TEND_LAUNCH_ID") else {
+        return;
+    };
     loop {
-        let rollout = tokio::task::spawn_blocking(move || {
-            let (id, path) = tend::agent_conversation::codex_open_rollout_for_launch(pid)?;
-            Some((id, codex_rollout::latest_status(&path)))
+        let session = tokio::task::spawn_blocking(move || {
+            tend::agent_conversation::codex_thread_for_launch(pid, started)
         })
         .await
         .ok()
         .flatten();
-        if let Some((session, status)) = rollout {
-            if thread.as_deref() != Some(session.as_str()) {
-                publish(
-                    client,
-                    AgentEvent::Started {
-                        id: agent_id(&session),
-                        at: started,
-                    },
-                )
-                .await;
-                thread = Some(session.clone());
-                last = None;
+        if let Some(session) = session {
+            if let Err(error) = record_thread(client, &launch, &session).await {
+                tracing::debug!(%error, "could not record the local Codex task thread");
             }
-            if let Some(status) =
-                status.filter(|status| status.at >= started && last.as_ref() != Some(status))
-            {
-                let id = agent_id(&session);
-                let event = match &status.event {
-                    codex_rollout::StatusEvent::Working => working(id, status.at),
-                    codex_rollout::StatusEvent::Stopped { response, .. } => {
-                        stopped(id, response.clone(), status.at)
-                    }
-                    codex_rollout::StatusEvent::Error { message } => {
-                        AgentEvent::NotificationFired {
-                            id,
-                            level: tend::event::NotificationLevel::Error,
-                            message: message.clone(),
-                            at: status.at,
-                        }
-                    }
-                };
-                publish(client, event).await;
-                last = Some(status);
-            }
+            return;
         }
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
     }
 }
 
@@ -97,7 +93,7 @@ async fn fallback(
     let pid = child.id().context("local Codex has no process ID")?;
     tokio::select! {
         status = child.wait() => Ok(status?.code().unwrap_or(1)),
-        () = observe_local(client, pid, started) => unreachable!("observer runs until Codex exits"),
+        () = observe_local(client, pid, started) => Ok(child.wait().await?.code().unwrap_or(1)),
     }
 }
 
@@ -203,32 +199,16 @@ pub(super) async fn run(client: &Client, server: &str, tui: &str) -> Result<i32>
     let mut terminal = command(&tui)?
         .spawn()
         .context("start the task's Codex TUI")?;
-    let (events, mut queue) = tokio::sync::mpsc::channel(32);
-    let publisher = async {
-        while let Some(event) = queue.recv().await {
-            publish(client, event).await;
-        }
-    };
-    let terminal_result = async {
-        let transport = relay(client, &listener, &mut app, &events);
-        tokio::pin!(transport);
-        tokio::select! {
+    let transport = relay(client, &listener, &mut app);
+    tokio::pin!(transport);
+    tokio::select! {
         // The TUI may quit without connecting (for example while showing help).
-            status = terminal.wait() => Ok(status?.code().unwrap_or(1)),
-            result = &mut transport => {
-                result?;
-                Ok(terminal.wait().await?.code().unwrap_or(1))
-            }
+        status = terminal.wait() => Ok(status?.code().unwrap_or(1)),
+        result = &mut transport => {
+            result?;
+            Ok(terminal.wait().await?.code().unwrap_or(1))
         }
-    };
-    tokio::pin!(publisher);
-    let result = tokio::select! {
-        result = terminal_result => result,
-        () = &mut publisher => unreachable!("the relay still holds the sender"),
-    };
-    drop(events);
-    let _ = tokio::time::timeout(Duration::from_millis(500), publisher).await;
-    result
+    }
 }
 
 #[derive(Debug)]
@@ -308,27 +288,6 @@ fn agent_id(session: &str) -> AgentId {
     place.bind(placeholder).id().clone()
 }
 
-fn working(id: AgentId, at: time::OffsetDateTime) -> AgentEvent {
-    AgentEvent::ToolStarted {
-        id,
-        tool: "Codex turn".into(),
-        subagent: None,
-        command: None,
-        at,
-    }
-}
-
-fn stopped(id: AgentId, response: Option<String>, at: time::OffsetDateTime) -> AgentEvent {
-    AgentEvent::TurnStopped {
-        id,
-        response: response.map(tend::adapters::hook::truncate_response),
-        recap: None,
-        ai_title: None,
-        idle_confirmed: true,
-        at,
-    }
-}
-
 fn wait_event(session: &str) -> AgentEvent {
     AgentEvent::NotificationFired {
         id: agent_id(session),
@@ -338,95 +297,30 @@ fn wait_event(session: &str) -> AgentEvent {
     }
 }
 
-async fn publish(client: &Client, event: AgentEvent) {
-    crate::hook_handlers::best_effort_ingest(client, &event).await;
-}
-
-/// The selected thread comes from the TUI's own start/resume/fork replies.
-/// Arbitrary threads the private server mentions (for example subagents)
-/// cannot take over the pane.
+/// Match a fresh thread to the TUI's own request. A subagent notification
+/// or a thread resumed from the picker cannot become this Work's result.
 #[derive(Default)]
-struct Lifecycle {
-    opening: HashSet<Value>,
-    thread: Option<AgentId>,
-    final_message: Option<(String, String)>,
+struct FirstThread {
+    request: Option<Value>,
+    recorded: bool,
 }
 
-impl Lifecycle {
+impl FirstThread {
     fn request(&mut self, message: &Value) {
-        if matches!(
-            message.get("method").and_then(Value::as_str),
-            Some("thread/start" | "thread/resume" | "thread/fork")
-        ) {
-            if let Some(id) = message.get("id") {
-                self.opening.insert(id.clone());
-            }
+        if !self.recorded && self.request.is_none() && message["method"] == "thread/start" {
+            self.request = message.get("id").cloned();
         }
     }
 
-    fn event(&mut self, message: &Value) -> Option<AgentEvent> {
-        let at = time::OffsetDateTime::now_utc();
-        if message.get("method").is_none()
-            && message.get("id").is_some_and(|id| self.opening.remove(id))
-        {
-            let session = message.pointer("/result/thread/id")?.as_str()?;
-            let id = agent_id(session);
-            self.thread = Some(id.clone());
-            self.final_message = None;
-            return Some(AgentEvent::Started { id, at });
-        }
-        let params = message.get("params")?;
-        let id = self.thread.as_ref()?;
-        if params.get("threadId")?.as_str()? != id.session_id {
+    fn response<'a>(&mut self, message: &'a Value) -> Option<&'a str> {
+        if message.get("method").is_some() || message.get("id")? != self.request.as_ref()? {
             return None;
         }
-        let event = match message.get("method")?.as_str()? {
-            "turn/started" => {
-                self.final_message = None;
-                working(id.clone(), at)
-            }
-            "item/completed" => {
-                let item = params.get("item")?;
-                if item.get("type")?.as_str()? == "agentMessage"
-                    && item.get("phase").and_then(Value::as_str) != Some("commentary")
-                {
-                    self.final_message = Some((
-                        params.get("turnId")?.as_str()?.to_owned(),
-                        item.get("text")?.as_str()?.to_owned(),
-                    ));
-                }
-                return None;
-            }
-            "turn/completed" => {
-                let turn = params.get("turn")?;
-                match turn.get("status")?.as_str()? {
-                    "completed" => {
-                        let response = self
-                            .final_message
-                            .take()
-                            .filter(|(turn_id, _)| {
-                                turn.get("id").and_then(Value::as_str) == Some(turn_id)
-                            })
-                            .map(|(_, message)| message);
-                        stopped(id.clone(), response, at)
-                    }
-                    "interrupted" => stopped(id.clone(), None, at),
-                    "failed" => AgentEvent::NotificationFired {
-                        id: id.clone(),
-                        level: tend::event::NotificationLevel::Error,
-                        message: turn
-                            .pointer("/error/message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("Codex could not finish the turn")
-                            .into(),
-                        at,
-                    },
-                    _ => return None,
-                }
-            }
-            _ => return None,
-        };
-        Some(event)
+        self.request.take();
+        let session = message.pointer("/result/thread/id")?.as_str()?;
+        uuid::Uuid::parse_str(session).ok()?;
+        self.recorded = true;
+        Some(session)
     }
 }
 
@@ -434,7 +328,6 @@ async fn relay(
     client: &Client,
     listener: &UnixListener,
     app: &mut tokio::process::Child,
-    events: &tokio::sync::mpsc::Sender<AgentEvent>,
 ) -> Result<()> {
     let (stream, _) = listener.accept().await?;
     let mut terminal = tokio::time::timeout(
@@ -444,7 +337,8 @@ async fn relay(
     .await??;
     let mut input = app.stdin.take().context("app server stdin")?;
     let mut output = BufReader::new(app.stdout.take().context("app server stdout")?).lines();
-    let mut lifecycle = Lifecycle::default();
+    let launch = std::env::var("TEND_LAUNCH_ID").ok();
+    let mut thread = FirstThread::default();
     let mut pending = HashMap::new();
     let mut decided_by_tend = HashSet::new();
     let mut choices = FuturesUnordered::new();
@@ -457,7 +351,7 @@ async fn relay(
                 match message {
                     Message::Text(text) => {
                         if let Ok(value) = serde_json::from_str::<Value>(&text) {
-                            lifecycle.request(&value);
+                            thread.request(&value);
                             if value.get("method").is_none() {
                                 if let Some(id) = value.get("id") {
                                     if decided_by_tend.contains(id) {
@@ -477,9 +371,10 @@ async fn relay(
             outgoing = output.next_line() => {
                 let Some(line) = outgoing? else { bail!("Codex app server disconnected") };
                 if let Ok(value) = serde_json::from_str::<Value>(&line) {
-                    if let Some(event) = lifecycle.event(&value) {
-                        // A slow daemon must never hold up Codex's TUI.
-                        let _ = events.try_send(event);
+                    if let Some((launch, session)) = launch.as_deref().zip(thread.response(&value)) {
+                        if let Err(error) = record_thread(client, launch, session).await {
+                            tracing::debug!(%error, "could not record the bridged Codex task thread");
+                        }
                     }
                     if let Some(request) = approval(&value).filter(|request| !decided_by_tend.contains(request.id)) {
                         let id = request.id.clone();
@@ -533,41 +428,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reports_only_the_tui_thread_and_final_answer() {
-        let mut lifecycle = Lifecycle::default();
-        lifecycle.request(&json!({"id": 1, "method": "thread/start"}));
-        assert!(lifecycle
-            .event(&json!({"id": 2, "result": {"thread": {"id": "other"}}}))
-            .is_none());
-        let event = lifecycle
-            .event(&json!({"id": 1, "result": {"thread": {"id": "task-thread"}}}))
-            .unwrap();
-        assert!(matches!(event, AgentEvent::Started { id, .. } if id.session_id == "task-thread"));
-        let event = |method, params| json!({"method": method, "params": params});
-        assert!(lifecycle
-            .event(&event("turn/started", json!({"threadId": "other"})))
-            .is_none());
-        assert!(matches!(
-            lifecycle.event(&event("turn/started", json!({"threadId": "task-thread"}))),
-            Some(AgentEvent::ToolStarted { .. })
-        ));
-        let item = |phase, text| {
-            event(
-                "item/completed",
-                json!({
-                    "threadId": "task-thread", "turnId": "turn-1",
-                    "item": {"type": "agentMessage", "phase": phase, "text": text}
-                }),
-            )
-        };
-        lifecycle.event(&item("final_answer", "Finished the task."));
-        lifecycle.event(&item("commentary", "Intermediate comment."));
-        assert!(matches!(
-            lifecycle.event(&event("turn/completed", json!({
-                "threadId": "task-thread", "turn": {"id": "turn-1", "status": "completed"}
-            }))),
-            Some(AgentEvent::TurnStopped { response: Some(text), .. }) if text == "Finished the task."
-        ));
+    fn only_the_first_fresh_tui_thread_is_recorded() {
+        const THREAD: &str = "c2d8ad39-2210-40c0-b748-37d23103c115";
+        let mut thread = FirstThread::default();
+        let reply = |id| json!({"id": id, "result": {"thread": {"id": THREAD}}});
+        thread.request(&json!({"id": 1, "method": "thread/resume"}));
+        assert_eq!(thread.response(&reply(1)), None);
+        thread.request(&json!({"id": 2, "method": "thread/start"}));
+        assert_eq!(
+            thread.response(
+                &json!({"method": "thread/started", "params": {"thread": {"id": THREAD}}})
+            ),
+            None
+        );
+        assert_eq!(thread.response(&reply(1)), None);
+        assert_eq!(thread.response(&reply(2)), Some(THREAD));
+        thread.request(&json!({"id": 3, "method": "thread/start"}));
+        assert_eq!(thread.response(&reply(3)), None);
     }
 
     #[test]

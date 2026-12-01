@@ -328,7 +328,7 @@ pub fn codex_open_rollout(pid: u32) -> Option<(String, PathBuf)> {
 
 /// Inspect only the launched process and its own Codex descendants. A
 /// profile shim or npm's Node launcher can be the direct child.
-pub fn codex_open_rollout_for_launch(root: u32) -> Option<(String, PathBuf)> {
+pub fn codex_thread_for_launch(root: u32, since: time::OffsetDateTime) -> Option<String> {
     let start = process_start(root)?;
     let is_codex = |command: &str| {
         crate::discovery::classify_command(command) == Some(crate::AgentKind::Codex)
@@ -348,8 +348,14 @@ pub fn codex_open_rollout_for_launch(root: u32) -> Option<(String, PathBuf)> {
             [] => return None,
         }
     };
-    let rollout = codex_open_rollout(pid)?;
-    (process_start(root).as_ref() == Some(&start)).then_some(rollout)
+    let (id, path) = codex_open_rollout(pid)?;
+    let record = rollout_meta(&path)?;
+    let created = time::OffsetDateTime::parse(
+        record.pointer("/payload/timestamp")?.as_str()?,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .ok()?;
+    (created >= since && process_start(root).as_ref() == Some(&start)).then_some(id)
 }
 
 fn inspect_codex_rollout(pid: u32) -> (Conversation, Option<PathBuf>) {
@@ -415,6 +421,13 @@ fn open_rollouts(open: Option<&[PathBuf]>) -> Option<Vec<&PathBuf>> {
 /// The thread id a rollout's first record (`session_meta`) names. That
 /// record carries the base instructions, so it is read up to 1 MiB.
 fn rollout_meta_id(path: &Path) -> Option<String> {
+    let record = rollout_meta(path)?;
+    let id = record.pointer("/payload/id")?.as_str()?;
+    uuid::Uuid::parse_str(id).ok()?;
+    Some(id.to_owned())
+}
+
+fn rollout_meta(path: &Path) -> Option<serde_json::Value> {
     use std::io::{BufRead, Read};
     const MAX_META: u64 = 1024 * 1024;
     let file = open_regular(path)?;
@@ -426,18 +439,13 @@ fn rollout_meta_id(path: &Path) -> Option<String> {
         return None;
     }
     let record: serde_json::Value = serde_json::from_str(&line).ok()?;
-    if record.get("type")?.as_str()? != "session_meta" {
-        return None;
-    }
-    let id = record.get("payload")?.get("id")?.as_str()?;
-    uuid::Uuid::parse_str(id).ok()?;
-    Some(id.to_owned())
+    (record.get("type")?.as_str()? == "session_meta").then_some(record)
 }
 
 /// `path` opened for reading only if it is a regular file. Opened without
 /// following a final symlink and without blocking, so a FIFO or device put
 /// at a rollout's name is refused instead of waited on.
-pub(crate) fn open_regular(path: &Path) -> Option<std::fs::File> {
+fn open_regular(path: &Path) -> Option<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]

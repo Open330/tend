@@ -118,7 +118,11 @@ pub fn operator_startup_prompt(kind: AgentKind, screen: &str) -> Option<&'static
                 && compact.contains("2. Anthropic Console account")
                 && compact.contains("3. 3rd-party platform")
                 && compact.ends_with("Vertex AI");
-            if theme || login {
+            let security_notes = compact.contains("Security notes:")
+                && compact.ends_with("Press Enter to continue")
+                && (compact.contains("Claude can make mistakes")
+                    || compact.contains("prompt injection"));
+            if theme || login || security_notes {
                 return Some("Claude needs first-run setup — open the agent to answer");
             }
         }
