@@ -65,6 +65,7 @@ mod automation_engine;
 use automation_engine::spawn_automation_task;
 mod collaboration_waker;
 use collaboration_waker::spawn_collaboration_waker_task;
+mod start_choices;
 
 /// Inactivity window before a stopped agent is evicted from the in-memory store.
 const STOPPED_AGENT_TTL_MINUTES: i64 = 60;
@@ -510,6 +511,12 @@ async fn run() -> Result<()> {
         backends.clone(),
         &shutdown_tx,
     );
+    let start_choice_handle = start_choices::spawn_start_choice_task(
+        &cfg,
+        collaboration.clone(),
+        socket.clone(),
+        &shutdown_tx,
+    );
     let pipeline_state_handle =
         spawn_pipeline_state_task(pipeline_runs.clone(), store.clone(), &shutdown_tx);
     // Daemon-owned swap jobs: automation swaps and `tend swap` requests
@@ -809,6 +816,7 @@ async fn run() -> Result<()> {
     await_shutdown_task("history compaction", history_compaction_handle).await;
     await_shutdown_task("activity compaction", activity_compaction_handle).await;
     await_shutdown_task("collaboration waker", collaboration_waker_handle).await;
+    await_shutdown_task("start answers", start_choice_handle).await;
     await_shutdown_task("automation", Some(automation_handle)).await;
     await_shutdown_task("pipeline reconciler", Some(pipeline_reconciler_handle)).await;
     await_shutdown_task("pipeline state projection", Some(pipeline_state_handle)).await;

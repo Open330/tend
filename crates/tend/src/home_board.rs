@@ -1477,7 +1477,12 @@ fn decisions(input: &BoardInput, agents: &[Hosted]) -> Vec<Decision> {
                     item.get("system").and_then(Value::as_bool) == Some(true)
                         || str_of(&item, "from_session_id")
                             .is_some_and(|s| TEND_SERVICES.contains(&s)),
-                    local || control,
+                    // A "did not start" item's answers operate its host:
+                    // decided there, a handoff anywhere else.
+                    local
+                        || (control
+                            && str_of(&item, "from_session_id")
+                                != Some(crate::collaboration::start_failed::START_FAILED_SESSION)),
                 ),
                 // Review ids are per host: another host's item is keyed by
                 // that host too, so one id on two hosts is two items.

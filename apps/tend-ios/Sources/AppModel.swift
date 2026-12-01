@@ -41,6 +41,16 @@ struct PendingDecision: Identifiable, Hashable, Sendable {
 
     var isQuestion: Bool { if case .question = kind { true } else { false } }
 
+    /// tendd's "did not start" items (`start_failed_card_v1`).
+    static let startFailedSession = "tend:start-failed"
+
+    /// A "did not start" item: its answers start an agent or change the
+    /// task, which needs a device allowed to operate.
+    var isStartItem: Bool {
+        if case .question(let entry) = kind { return entry.fromSessionID == Self.startFailedSession }
+        return false
+    }
+
     /// Nobody can answer it: its asker is gone (`subject_check_v1`).
     var unanswerable: TendUnanswerable? {
         if case .question(let entry) = kind { return entry.unanswerable }
@@ -164,7 +174,8 @@ struct PendingDecision: Identifiable, Hashable, Sendable {
         section.queue.items.map { item in
             switch item {
             case .humanRequest(let entry):
-                PendingDecision(kind: .question(entry), host: section.alias, hostIsLocal: section.local, decidable: section.local || section.control,
+                PendingDecision(kind: .question(entry), host: section.alias, hostIsLocal: section.local,
+                                decidable: section.local || (section.control && entry.fromSessionID != Self.startFailedSession),
                                 fyi: section.fyiRequests.contains(entry.requestID))
             case .review(let review):
                 PendingDecision(kind: .result(review), host: section.alias, hostIsLocal: section.local, decidable: section.local || section.decidesReviews)

@@ -144,6 +144,23 @@ pub struct TaskStartFailure {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pane: Option<String>,
     pub message: String,
+    /// A fenced start ([`AttemptFence`]) found its attempt replaced before
+    /// it admitted anything: nothing was started or reported.
+    #[serde(skip)]
+    pub superseded: bool,
+}
+
+/// What a Retry from a "did not start" item carries into the start: the
+/// attempt's generation, and whether that attempt is still current. Checked
+/// again once the checkout's start lock is held, and every report the start
+/// makes names that generation, so a start that waited behind another one
+/// never acts or reports for an attempt that has moved on.
+#[derive(Clone)]
+pub struct AttemptFence {
+    pub generation: u64,
+    pub current: std::sync::Arc<
+        dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> + Send + Sync,
+    >,
 }
 
 impl std::fmt::Display for TaskStartFailure {
@@ -161,6 +178,7 @@ impl TaskStartFailure {
             checkout: None,
             pane: None,
             message: format!("{error:#}"),
+            superseded: false,
         })
     }
 }
@@ -219,11 +237,84 @@ pub async fn preview(
 /// The per-checkout lock is held from the busy check through the launch, so
 /// a second start in the same checkout (or a retry of the same id) sees the
 /// first one's agent.
-#[allow(clippy::too_many_lines)] // lock, replay, busy check, provision, save, launch: one admission
+///
+/// A saved task whose agent never got a pane is put in the person's turn
+/// (Retry, Edit draft, Discard: `start_failed_card_v1`); a start that runs
+/// its agent closes that item.
 pub async fn start(
     request: TaskStartRequest,
     client: &Client,
     config: &Config,
+) -> Result<TaskStartResult, Box<TaskStartFailure>> {
+    start_fenced(request, client, config, None).await
+}
+
+/// [`start`] for one attempt of a "did not start" item ([`AttemptFence`]).
+pub async fn start_fenced(
+    request: TaskStartRequest,
+    client: &Client,
+    config: &Config,
+    fence: Option<AttemptFence>,
+) -> Result<TaskStartResult, Box<TaskStartFailure>> {
+    let replay = request.clone();
+    let attempt = fence.as_ref().map(|fence| fence.generation);
+    // The checkout's start lock, once admission takes it, is held until the
+    // outcome is reported: starts of one checkout report in the order they
+    // were admitted, so an older start's outcome never lands after a newer
+    // one's.
+    let mut held = None;
+    let result = admit(request, client, config, fence.as_ref(), &mut held).await;
+    match &result {
+        Ok(started) => {
+            let _ = client.start_settled(&started.identity, attempt).await;
+        }
+        Err(failed) if failed.superseded => {}
+        Err(failed) => {
+            if let (Some(identity), None) = (&failed.identity, &failed.pane) {
+                let mut report = failure_report(identity, &replay, &failed.message);
+                report.attempt = attempt;
+                if let Err(error) = client.start_failed(&report).await {
+                    tracing::debug!(%error, "could not put the failed start in the person's turn");
+                }
+            }
+        }
+    }
+    drop(held);
+    result
+}
+
+/// What tendd keeps to offer Retry: the same request, pinned to the saved
+/// task's id, with nothing that would refuse a replay later.
+fn failure_report(
+    identity: &WorkIdentity,
+    request: &TaskStartRequest,
+    message: &str,
+) -> tend::collaboration::start_failed::StartFailureReport {
+    let replay = TaskStartRequest {
+        work_id: Some(identity.work_id.clone()),
+        expect_head: None,
+        ..request.clone()
+    };
+    let title = clean_prompt(&request.prompt)
+        .lines()
+        .next()
+        .map(|line| line.chars().take(60).collect::<String>());
+    tend::collaboration::start_failed::StartFailureReport {
+        identity: identity.clone(),
+        title,
+        message: message.to_owned(),
+        request: serde_json::to_value(replay).unwrap_or_default(),
+        attempt: None,
+    }
+}
+
+#[allow(clippy::too_many_lines)] // lock, replay, busy check, provision, save, launch: one admission
+async fn admit(
+    request: TaskStartRequest,
+    client: &Client,
+    config: &Config,
+    fence: Option<&AttemptFence>,
+    held: &mut Option<git::StartLock>,
 ) -> Result<TaskStartResult, Box<TaskStartFailure>> {
     let plain = |error: anyhow::Error| TaskStartFailure::plain(&error);
     let prompt = clean_prompt(&request.prompt);
@@ -237,14 +328,25 @@ pub async fn start(
         .transpose()
         .map_err(plain)?;
     let found = git::inspect(&request.selected).map_err(plain)?;
-    let lock = {
+    *held = Some({
         let found = found.clone();
         tokio::task::spawn_blocking(move || git::lock(&found))
             .await
             .context("the start lock was interrupted")
             .and_then(|result| result)
             .map_err(plain)?
-    };
+    });
+    // Waited behind another start of this checkout: the attempt this one is
+    // for may have started, or failed again, meanwhile.
+    if let Some(fence) = fence {
+        if !(fence.current)().await {
+            let mut superseded = plain(anyhow::anyhow!(
+                "this attempt was replaced by a newer start of the task; nothing was started"
+            ));
+            superseded.superseded = true;
+            return Err(superseded);
+        }
+    }
     let records = client
         .work_backlog(None)
         .await
@@ -261,7 +363,7 @@ pub async fn start(
             [] => {}
             [record] => {
                 return replay(
-                    record, &records, prompt, &found, &request, lock, client, config,
+                    record, &records, prompt, &found, &request, held, client, config,
                 )
                 .await
             }
@@ -356,7 +458,7 @@ pub async fn start(
         git::pin(root, &git::snapshot_ref(&workspace, &work), snapshot)
             .map_err(|e| failure(&identity, &checkout, &e))?;
     }
-    launch(identity, checkout, agent, &request, lock, client, config).await
+    launch(identity, checkout, agent, &request, held, client, config).await
 }
 
 /// The same id again: the same prompt, folder and checkout mode, or a
@@ -369,7 +471,7 @@ async fn replay(
     prompt: &str,
     found: &Inspect,
     request: &TaskStartRequest,
-    lock: git::StartLock,
+    held: &mut Option<git::StartLock>,
     client: &Client,
     config: &Config,
 ) -> Result<TaskStartResult, Box<TaskStartFailure>> {
@@ -393,6 +495,7 @@ async fn replay(
             identity.work_id
         )));
     };
+    reconcile_pending(&identity, &checkout)?;
     if let Some(pane) = live_pane(&identity).map_err(|e| failure(&identity, &checkout, &e))? {
         let needs_you = waiting_on_you(client, &pane).await;
         return Ok(TaskStartResult {
@@ -445,7 +548,60 @@ async fn replay(
         Some(path) => WorkCheckout { path, ..checkout },
         None => checkout,
     };
-    launch(identity, checkout, agent, request, lock, client, config).await
+    launch(identity, checkout, agent, request, held, client, config).await
+}
+
+/// A start that died between marking its pane and recording its provider
+/// left the pane pending. The caller holds the checkout's lock, so none of
+/// them is in flight. Only positive evidence acts:
+/// - still the placeholder: no agent ran; it is closed;
+/// - running its own launch's line: that is the agent, recorded (and then
+///   found as the live agent), never a second one;
+/// - exited: nothing runs there; it is left as it is;
+/// - anything else: left as it is, and this start starts nothing.
+fn reconcile_pending(
+    identity: &WorkIdentity,
+    checkout: &WorkCheckout,
+) -> Result<(), Box<TaskStartFailure>> {
+    for pending in tmux_work::pending_panes(&identity.workspace_id, &identity.work_id)
+        .map_err(|e| failure(identity, checkout, &e))?
+    {
+        match pending.state {
+            tmux_work::PendingState::Placeholder => {
+                tracing::info!(
+                    pane = pending.pane,
+                    work = identity.key(),
+                    "closing a placeholder its start left behind"
+                );
+                tmux_work::cleanup_pane(&pending.pane);
+            }
+            tmux_work::PendingState::Provider => {
+                tracing::info!(
+                    pane = pending.pane,
+                    work = identity.key(),
+                    "recording an agent its start did not finish recording"
+                );
+                tmux_work::clear_pending(&pending.pane)
+                    .map_err(|e| failure(identity, checkout, &e))?;
+            }
+            tmux_work::PendingState::Dead => {}
+            tmux_work::PendingState::Unknown => {
+                let mut unknown = failure(
+                    identity,
+                    checkout,
+                    &anyhow::anyhow!(
+                        "an earlier start of this task left pane {} in a state tend cannot verify; look at it before starting the task again",
+                        pending.pane
+                    ),
+                );
+                // Named, so the person is sent to that pane rather than
+                // offered a Retry that could start a second agent.
+                unknown.pane = Some(pending.pane);
+                return Err(unknown);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Whether the agent on `pane` is waiting for the person right now.
@@ -481,7 +637,7 @@ async fn launch(
     checkout: WorkCheckout,
     agent: AgentProgram,
     request: &TaskStartRequest,
-    lock: git::StartLock,
+    held: &mut Option<git::StartLock>,
     client: &Client,
     config: &Config,
 ) -> Result<TaskStartResult, Box<TaskStartFailure>> {
@@ -516,14 +672,19 @@ async fn launch(
         account: config.account_route(agent.label()),
     };
     // The lock goes with the launch: a caller that stops waiting does not
-    // free the checkout while a pane may still be created.
+    // free the checkout while a pane may still be created. It comes back
+    // for the outcome to be reported under it.
+    let lock = held.take();
     let launched = tokio::task::spawn_blocking(move || {
-        let _lock = lock;
-        agent_launch::start(start)
+        let launched = agent_launch::start(start);
+        (launched, lock)
     })
     .await
     .context("task launch was interrupted")
-    .and_then(|result| result);
+    .and_then(|(launched, lock)| {
+        *held = lock;
+        launched
+    });
     match launched {
         Ok(execution) => Ok(TaskStartResult {
             pane: Some(execution.pane.clone()),
@@ -580,6 +741,7 @@ fn failure(
         checkout: Some(checkout.clone()),
         pane: None,
         message: format!("{error:#}"),
+        superseded: false,
     })
 }
 
@@ -1147,5 +1309,138 @@ mod tests {
         if cfg!(windows) {
             assert_eq!(no_tmux_blocked(NATIVE_TMUX_HOST), None);
         }
+    }
+
+    /// A start reports its outcome while it still holds the checkout's start
+    /// lock: starts of one checkout report in the order they were admitted,
+    /// so an older start's failure can never land after a newer start of
+    /// the task settled it (and reopen a false Your turn card), nor an older
+    /// success close a newer failure's card.
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)] // a stub tendd and the child that talks to it
+    fn a_start_reports_its_outcome_before_it_frees_the_checkout() {
+        use std::io::{BufRead, Write};
+        use std::os::unix::net::UnixListener;
+        const PROBE: &str = "TEND_TEST_REPORT_UNDER_LOCK";
+        if let Some(root) = std::env::var_os(PROBE) {
+            let root = PathBuf::from(root);
+            // As the start resolves it (macOS: /var is /private/var).
+            let selected = std::fs::canonicalize(root.join("project")).unwrap();
+            let socket = root.join("daemon.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let identity = WorkIdentity::new("project", "TASK-REPORT-1A2B3C4D");
+            let checkout = WorkCheckout {
+                mode: CheckoutMode::Checkout,
+                selected: selected.to_string_lossy().into_owned(),
+                source: None,
+                path: selected.to_string_lossy().into_owned(),
+                branch: None,
+                base: None,
+                base_commit: None,
+                start_snapshot: None,
+            };
+            let record = serde_json::json!({
+                "identity": identity,
+                "metadata": {"stage": "in_progress", "updated_at": "2026-12-01T00:00:00Z"},
+                "plan": {"prompt": "report it", "checkout": checkout},
+                "created_at": "2026-12-01T00:00:00Z",
+            });
+            let observed = root.join("observed");
+            let lock_dir = selected.clone();
+            let seen = observed.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let mut stream = stream.unwrap();
+                    let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                    // Each call says hello first, on the same connection.
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    writeln!(stream, "{}", serde_json::json!({"ok": true})).unwrap();
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap() == 0 {
+                        continue;
+                    }
+                    let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let response = match request["kind"].as_str() {
+                        Some("work_backlog") => {
+                            serde_json::json!({"ok": true, "work_records": [record.clone()]})
+                        }
+                        Some(kind @ ("start_failed" | "start_settled")) => {
+                            // Is the checkout still held by the start reporting?
+                            let probe = std::fs::File::options()
+                                .create(true)
+                                .truncate(false)
+                                .write(true)
+                                .open(lock_dir.join("tend-task-start.lock"))
+                                .unwrap();
+                            let free = probe.try_lock().is_ok();
+                            std::fs::write(&seen, format!("{kind} free={free}")).unwrap();
+                            serde_json::json!({"ok": true})
+                        }
+                        _ => serde_json::json!({"ok": true}),
+                    };
+                    writeln!(stream, "{response}").unwrap();
+                }
+            });
+            let request = TaskStartRequest {
+                prompt: "report it".into(),
+                selected: selected.clone(),
+                agent: Some(AgentProgram::Claude),
+                work_id: Some(identity.work_id.clone()),
+                ..TaskStartRequest::default()
+            };
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let outcome =
+                runtime.block_on(start(request, &Client::new(socket), &Config::default()));
+            // No agent CLI on PATH here: the saved task did not start.
+            let failed = outcome.expect_err("no agent installed");
+            assert!(
+                failed.identity.is_some() && failed.pane.is_none(),
+                "{}",
+                failed.message
+            );
+            assert_eq!(
+                std::fs::read_to_string(&observed).unwrap(),
+                "start_failed free=false",
+                "the failure was reported while the checkout was still held"
+            );
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("project")).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "task_start::tests::a_start_reports_its_outcome_before_it_frees_the_checkout",
+                "--nocapture",
+            ])
+            .env(PROBE, root.path())
+            .env("HOME", root.path())
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_STATE_HOME", root.path().join("state"))
+            .env("TEND_CONFIG", root.path().join("config.toml"))
+            // No tmux server answers here, and no agent CLI is on PATH.
+            .env("TEND_TMUX_SOCKET", root.path().join("no-tmux.sock"))
+            .env("PATH", "/usr/bin:/bin");
+        for key in [
+            "TMUX",
+            "TMUX_PANE",
+            "RMUX",
+            "RMUX_PANE",
+            "TEND_HOST",
+            "TEND_HOSTS",
+        ] {
+            child.env_remove(key);
+        }
+        let output = child.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

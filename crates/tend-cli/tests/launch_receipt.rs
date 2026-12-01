@@ -122,9 +122,18 @@ session = sys.argv[sys.argv.index('--session-id')+1]
 pid = os.getpid()
 start = open('/proc/%s/stat' % pid).read().rsplit(')',1)[1].split()[19]
 root = os.environ['CLAUDE_CONFIG_DIR']
+# What the pane says about its Work at the provider's very first instruction.
+if os.environ.get('TMUX_PANE'):
+    seen = subprocess.run(['tmux','display-message','-p','-t',os.environ['TMUX_PANE'],'#{@tend_agent_workspace_id}/#{@tend_agent_work_id}'], capture_output=True, text=True).stdout.strip()
+    os.makedirs('%s/marks' % root, exist_ok=True)
+    with open('%s/marks/%s' % (root,session),'w') as f: f.write(seen)
 with open('%s/sessions/%s.json' % (root,pid),'w') as f:
     json.dump({'pid':pid,'procStart':start,'sessionId':session},f)
 if not os.environ.get('TEST_SKIP_HOOK'): subprocess.run([os.environ['TEST_TEND'],'hook','claude','--event','session_start'], input=json.dumps({'session_id':session,'cwd':os.getcwd()}), text=True, check=True)
+# A result filed on the session at once, as an agent that never reads its marks.
+if os.environ.get('TEST_INSTANT_RESULT'):
+    out = subprocess.run([os.environ['TEST_TEND'],'review','request','--session',session,'--as','agent','--summary','instant','--json'], capture_output=True, text=True)
+    with open('%s/marks/%s.result' % (root,session),'w') as f: f.write(out.stdout or out.stderr)
 while True: time.sleep(1)
 ",
             0o755,
@@ -573,4 +582,370 @@ fn a_second_task_in_a_busy_checkout_is_steered_to_its_own_worktree() {
         .unwrap(),
         std::fs::canonicalize(&path).unwrap()
     );
+}
+
+/// The task's pane names its Work before the provider runs, and a result
+/// the provider files on its bare session at once is the task's: accepting
+/// it closes the task (no waiting for marks).
+#[test]
+fn a_task_agent_sees_its_work_at_once_and_its_instant_result_closes_the_task() {
+    let scratch = Scratch::new();
+    scratch.tmux(&["set-environment", "-g", "TEST_INSTANT_RESULT", "1"]);
+    let project = scratch.root.path().join("instant-project");
+    std::fs::create_dir(&project).unwrap();
+    let result = scratch.cli(&[
+        "new",
+        "--agent",
+        "claude",
+        "--cwd",
+        project.to_str().unwrap(),
+        "--json",
+        "write a greeting",
+    ]);
+    let work = result["identity"]["work_id"].as_str().unwrap().to_owned();
+    let workspace = result["identity"]["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let marks = scratch.root.path().join("claude/marks");
+    let until = Instant::now() + Duration::from_secs(8);
+    let (seen, filed) = loop {
+        let entries: Vec<_> = std::fs::read_dir(&marks)
+            .map(|dir| dir.filter_map(Result::ok).map(|e| e.path()).collect())
+            .unwrap_or_default();
+        let seen = entries.iter().find(|p| p.extension().is_none());
+        let filed = entries
+            .iter()
+            .find(|p| p.extension().is_some_and(|e| e == "result"));
+        if let (Some(seen), Some(filed)) = (seen, filed) {
+            let filed = std::fs::read_to_string(filed).unwrap();
+            if !filed.is_empty() {
+                break (std::fs::read_to_string(seen).unwrap(), filed);
+            }
+        }
+        assert!(
+            Instant::now() < until,
+            "the stand-in filed nothing; daemon={}",
+            std::fs::read_to_string(scratch.root.path().join("daemon.log")).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(
+        seen,
+        format!("{workspace}/{work}"),
+        "marks before the provider ran"
+    );
+    let item: serde_json::Value =
+        serde_json::from_str(&filed).unwrap_or_else(|e| panic!("{e}: {filed}"));
+    assert_eq!(item["target"]["kind"], "work", "{item}");
+    assert_eq!(item["target"]["workspace"], workspace.as_str());
+    assert_eq!(item["target"]["work"], work.as_str());
+    assert_eq!(item["bound_by_launch"]["work"]["work_id"], work.as_str());
+
+    let id = item["id"].as_str().unwrap();
+    let accepted = scratch.cli(&["review", "accept", id, "--json"]);
+    assert_eq!(accepted["disposition"]["kind"], "accepted", "{accepted}");
+    let until = Instant::now() + Duration::from_secs(8);
+    loop {
+        let show = scratch.cli(&["work", "show", &work, "--workspace", &workspace, "--json"]);
+        if show["record"]["metadata"]["stage"] == "done" {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "Accept did not close the task: {show}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The start's reply was lost (the app closed, the network dropped) and the
+/// person starts the same task again: the agent that did start is returned,
+/// and no second one is created.
+#[test]
+fn a_retry_after_a_lost_launch_reply_reuses_the_agent_and_never_launches_twice() {
+    let scratch = Scratch::new();
+    let project = scratch.root.path().join("lost-ack-project");
+    std::fs::create_dir(&project).unwrap();
+    let dir = project.to_str().unwrap();
+    let first = scratch.cli(&[
+        "new", "--agent", "claude", "--cwd", dir, "--json", "lost ack",
+    ]);
+    let work = first["identity"]["work_id"].as_str().unwrap();
+    let pane = first["pane"].as_str().unwrap();
+    let again = scratch.cli(&[
+        "new",
+        "--agent",
+        "claude",
+        "--cwd",
+        dir,
+        "--work-id",
+        work,
+        "--json",
+        "lost ack",
+    ]);
+    assert_eq!(again["reused"], true, "{again}");
+    assert_eq!(again["pane"], pane);
+    assert!(
+        again["execution"].is_null(),
+        "nothing was launched: {again}"
+    );
+    let agents = scratch.tmux(&["list-panes", "-a", "-F", "#{@tend_agent_work_id}"]);
+    assert_eq!(
+        agents.lines().filter(|line| *line == work).count(),
+        1,
+        "{agents}"
+    );
+}
+
+/// A start died after marking its pane and before running the provider:
+/// the marked placeholder is not an agent. Starting the task again closes
+/// it and starts a real one, rather than "reusing" a sleep.
+#[test]
+fn a_start_interrupted_before_its_provider_ran_is_started_again_not_reused() {
+    let scratch = Scratch::new();
+    let project = scratch.root.path().join("interrupted-project");
+    std::fs::create_dir(&project).unwrap();
+    let dir = project.to_str().unwrap();
+    let first = scratch.cli(&[
+        "new",
+        "--agent",
+        "claude",
+        "--cwd",
+        dir,
+        "--json",
+        "interrupted",
+    ]);
+    let work = first["identity"]["work_id"].as_str().unwrap().to_owned();
+    let workspace = first["identity"]["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let window = first["execution"]["window"].as_str().unwrap().to_owned();
+    let agent = first["pane"].as_str().unwrap().to_owned();
+    // What the interrupted start left: a marked pane still on its placeholder.
+    let placeholder = scratch.tmux(&[
+        "split-window",
+        "-d",
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "-t",
+        &window,
+        "exec sleep 3600",
+    ]);
+    for (key, value) in [
+        ("@tend_managed_agent", "1"),
+        ("@tend_agent", "claude"),
+        ("@tend_agent_workspace_id", workspace.as_str()),
+        ("@tend_agent_work_id", work.as_str()),
+        (
+            "@tend_launch_pending",
+            "ca58dbee-96bd-46e0-9090-fc1ede12e009",
+        ),
+    ] {
+        scratch.tmux(&["set-option", "-p", "-t", &placeholder, key, value]);
+    }
+    scratch.tmux(&["kill-pane", "-t", &agent]);
+
+    let again = scratch.cli(&[
+        "new",
+        "--agent",
+        "claude",
+        "--cwd",
+        dir,
+        "--work-id",
+        &work,
+        "--json",
+        "interrupted",
+    ]);
+    assert_eq!(
+        again["reused"], false,
+        "a placeholder is not an agent: {again}"
+    );
+    let started = again["pane"].as_str().unwrap();
+    assert_ne!(started, placeholder);
+    let panes = scratch.tmux(&["list-panes", "-a", "-F", "#{pane_id}"]);
+    assert!(
+        !panes.lines().any(|id| id == placeholder),
+        "placeholder closed: {panes}"
+    );
+    let pending = scratch.tmux(&[
+        "display-message",
+        "-p",
+        "-t",
+        started,
+        "#{@tend_launch_pending}",
+    ]);
+    assert!(pending.is_empty(), "the new agent's pane is not pending");
+}
+
+/// A start ran its provider and then lost the step that records it (the
+/// launcher stopped between the respawn and clearing the pending mark):
+/// that provider is the task's agent. Starting the task again reuses it and
+/// never starts a second one.
+#[test]
+fn a_start_interrupted_after_its_provider_ran_is_reused_not_doubled() {
+    let scratch = Scratch::new();
+    let project = scratch.root.path().join("half-recorded-project");
+    std::fs::create_dir(&project).unwrap();
+    let dir = project.to_str().unwrap();
+    let first = scratch.cli(&[
+        "new",
+        "--agent",
+        "claude",
+        "--cwd",
+        dir,
+        "--json",
+        "half recorded",
+    ]);
+    let work = first["identity"]["work_id"].as_str().unwrap().to_owned();
+    let agent = first["pane"].as_str().unwrap().to_owned();
+    // The provider runs its own launch's line; only the pending mark is left.
+    let launch = scratch.tmux(&["display-message", "-p", "-t", &agent, "#{@tend_launch_id}"]);
+    assert!(!launch.is_empty());
+    scratch.tmux(&[
+        "set-option",
+        "-p",
+        "-t",
+        &agent,
+        "@tend_launch_pending",
+        &launch,
+    ]);
+    let again = scratch.cli(&[
+        "new",
+        "--agent",
+        "claude",
+        "--cwd",
+        dir,
+        "--work-id",
+        &work,
+        "--json",
+        "half recorded",
+    ]);
+    assert_eq!(again["reused"], true, "{again}");
+    assert_eq!(again["pane"], agent.as_str());
+    let agents = scratch.tmux(&["list-panes", "-a", "-F", "#{@tend_agent_work_id}"]);
+    assert_eq!(
+        agents.lines().filter(|line| *line == work).count(),
+        1,
+        "{agents}"
+    );
+    let pending = scratch.tmux(&[
+        "display-message",
+        "-p",
+        "-t",
+        &agent,
+        "#{@tend_launch_pending}",
+    ]);
+    assert!(pending.is_empty(), "recorded as the agent now");
+}
+
+/// A pending pane tend cannot prove anything about (a live process that is
+/// neither its placeholder nor its launch's line) is left exactly as it is,
+/// and starting the task again starts no second agent; a pending pane whose
+/// process exited runs nothing, so the task starts again beside it.
+#[test]
+fn an_unverifiable_pending_pane_is_kept_and_a_dead_one_is_left_alone() {
+    let scratch = Scratch::new();
+    let project = scratch.root.path().join("unverifiable-project");
+    std::fs::create_dir(&project).unwrap();
+    let dir = project.to_str().unwrap();
+    let first = scratch.cli(&[
+        "new",
+        "--agent",
+        "claude",
+        "--cwd",
+        dir,
+        "--json",
+        "unverifiable",
+    ]);
+    let work = first["identity"]["work_id"].as_str().unwrap().to_owned();
+    let workspace = first["identity"]["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let window = first["execution"]["window"].as_str().unwrap().to_owned();
+    let agent = first["pane"].as_str().unwrap().to_owned();
+    let pending_pane = |command: &str| {
+        let pane = scratch.tmux(&[
+            "split-window",
+            "-d",
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "-t",
+            &window,
+            command,
+        ]);
+        for (key, value) in [
+            ("@tend_managed_agent", "1"),
+            ("@tend_agent", "claude"),
+            ("@tend_agent_workspace_id", workspace.as_str()),
+            ("@tend_agent_work_id", work.as_str()),
+            (
+                "@tend_launch_pending",
+                "ca58dbee-96bd-46e0-9090-fc1ede12e009",
+            ),
+        ] {
+            scratch.tmux(&["set-option", "-p", "-t", &pane, key, value]);
+        }
+        pane
+    };
+    let unknown = pending_pane("exec sleep 3599");
+    // Exited at once (the fixture keeps exited panes): it runs nothing.
+    let dead = pending_pane("exit 0");
+    scratch.tmux(&["kill-pane", "-t", &agent]);
+    let out = scratch
+        .command(env!("CARGO_BIN_EXE_tend"))
+        .args([
+            "new",
+            "--agent",
+            "claude",
+            "--cwd",
+            dir,
+            "--work-id",
+            &work,
+            "--json",
+            "unverifiable",
+        ])
+        .output()
+        .unwrap();
+    let text =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    assert!(text.contains(&unknown), "names the pane to look at: {text}");
+    let agents = scratch.tmux(&[
+        "list-panes",
+        "-a",
+        "-F",
+        "#{pane_id}\t#{@tend_agent_work_id}",
+    ]);
+    // Only the two left behind carry the Work: both kept, nothing started.
+    let mut ours: Vec<_> = agents
+        .lines()
+        .filter(|line| line.ends_with(&work))
+        .map(|line| line.split('\t').next().unwrap_or_default().to_owned())
+        .collect();
+    ours.sort();
+    let mut expected = vec![unknown.clone(), dead.clone()];
+    expected.sort();
+    assert_eq!(ours, expected, "kept, and nothing started: {agents}");
+
+    // With the unverifiable pane gone, only the exited one is left.
+    scratch.tmux(&["kill-pane", "-t", &unknown]);
+    let again = scratch.cli(&[
+        "new",
+        "--agent",
+        "claude",
+        "--cwd",
+        dir,
+        "--work-id",
+        &work,
+        "--json",
+        "unverifiable",
+    ]);
+    assert_eq!(again["reused"], false, "{again}");
+    assert_ne!(again["pane"].as_str().unwrap(), dead);
+    let panes = scratch.tmux(&["list-panes", "-a", "-F", "#{pane_id}"]);
+    assert!(panes.lines().any(|id| id == dead), "left as it is: {panes}");
 }

@@ -410,3 +410,18 @@ test("only an accepted result that closed its task offers Create PR and Clean up
   assert.equal(taskOf(accepted("done", { kind: "session", session_id: "s" })), null);
   assert.equal(taskOf({ kind: "human_answer" }), null);
 });
+
+test("a start that did not start is decided on its own host: a handoff on another host's card", () => {
+  const start = (id) => ({ kind: "human_request", request_id: id, body: "did not start", created_at: at(30), from_session_id: "tend:start-failed",
+    decision: { options: ["Retry", "Edit draft", "Discard"] } });
+  const decisions = { hosts: [
+    { alias: "local", local: true, control: true, decides_reviews: true, queue: { items: [start("here")] } },
+    { alias: "mini", local: false, control: true, decides_reviews: true, queue: { items: [start("there"),
+      { kind: "human_request", request_id: "ask", body: "which?", created_at: at(20), from_session_id: "a" }] } },
+  ] };
+  const units = buildBoard({ decisions, now: NOW }).lanes.needsYou.groups.flatMap((g) => g.units);
+  const byId = Object.fromEntries(units.map((u) => [u.id, u]));
+  assert.equal(byId.here.actionable, true, "decided on its own host");
+  assert.equal(byId.there.actionable, false, "another host's start item is a handoff");
+  assert.equal(byId.ask.actionable, true, "an ordinary question there is still answered here");
+});

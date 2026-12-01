@@ -202,6 +202,9 @@ export function unanswerableOf(item) {
 }
 
 /// A question or a result to review: the Mac's decision card.
+/** tendd's "did not start" items (`start_failed_card_v1`). */
+const START_FAILED_SESSION = "tend:start-failed";
+
 function decisionUnit(item, host, index) {
   const remote = !host.local;
   const control = host.control !== false;
@@ -216,7 +219,8 @@ function decisionUnit(item, host, index) {
       id: item.request_id,
       host: host.alias,
       remote,
-      actionable: !remote || control,
+      // A "did not start" item's answers operate its own host: a handoff here.
+      actionable: !remote || (control && item.from_session_id !== START_FAILED_SESSION),
       system,
       // Declared information (`attention: "fyi"`): listed apart, outside
       // Your turn and its number, cleared with Seen. Absent: a decision.

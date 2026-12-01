@@ -84,6 +84,7 @@ impl LaunchReceipt {
 
 /// Additive metadata alongside the existing creator archive; old archives decode.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)] // independent durable facts about one launch
 pub struct LaunchRecord {
     pub launch_id: String,
     #[serde(default)]
@@ -98,6 +99,19 @@ pub struct LaunchRecord {
     pub failed: bool,
     #[serde(default)]
     pub receipt: Option<LaunchReceipt>,
+    /// The Work this launch starts the agent for, recorded before the
+    /// provider runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<crate::work::WorkIdentity>,
+    /// Tend generated `expected_session` for this launch (a caller-chosen
+    /// id proves nothing about who uses it).
+    #[serde(default)]
+    pub session_generated: bool,
+    /// The pipeline alias and run generation the launch was started for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline_generation: Option<u64>,
     #[serde(flatten)]
     pub creation: BTreeMap<String, serde_json::Value>,
 }
@@ -525,6 +539,142 @@ impl LaunchIdentities {
     }
 }
 
+/// Why a result its session filed belongs to a Work: the launch that
+/// started the session was recorded, before the provider ran, as that
+/// Work's start, and its pane still runs that exact launch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchBinding {
+    pub launch_id: String,
+    /// The session the result named.
+    pub session_id: String,
+    pub work: crate::work::WorkIdentity,
+    /// The pipeline alias and run the launch was for, so the result is of
+    /// that run (accepting it closes only that run's task).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline_generation: Option<u64>,
+}
+
+/// What a pane says now about the launch it runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaneLaunch {
+    pub launch_id: String,
+    pub workspace: String,
+    pub work: String,
+    pub pending: bool,
+    pub dead: bool,
+}
+
+trait PaneMarks {
+    fn read(&self, endpoint: &str, pane: &str) -> Option<PaneLaunch>;
+}
+struct SystemPaneMarks;
+impl PaneMarks for SystemPaneMarks {
+    fn read(&self, endpoint: &str, pane: &str) -> Option<PaneLaunch> {
+        let fmt = "#{@tend_launch_id}\t#{@tend_agent_workspace_id}\t#{@tend_agent_work_id}\t#{@tend_launch_pending}\t#{pane_dead}";
+        let target = pane.strip_prefix("rmux:").unwrap_or(pane);
+        let args = ["display-message", "-p", "-t", target, fmt];
+        let output = if pane.starts_with("rmux:") {
+            crate::RmuxBackend::with_endpoint(endpoint)
+                .capture_control(&args)
+                .ok()?
+        } else {
+            crate::tmux::capture_control_on(Some(endpoint), &args).ok()?
+        };
+        let fields: Vec<_> = output.trim_end_matches(['\r', '\n']).split('\t').collect();
+        (fields.len() == 5).then(|| PaneLaunch {
+            launch_id: fields[0].to_owned(),
+            workspace: fields[1].to_owned(),
+            work: fields[2].to_owned(),
+            pending: !fields[3].is_empty(),
+            dead: fields[4] != "0",
+        })
+    }
+}
+
+impl LaunchIdentities {
+    /// The Work `session`'s own launch was recorded for, only when the
+    /// launch record and the pane prove it:
+    ///
+    /// - the session reported that launch id, and Tend generated the
+    ///   session id for that launch (never a caller-chosen one);
+    /// - the launch did not fail, and was recorded for a Work;
+    /// - its receipt (once written) names the session's pane and server;
+    /// - no other launch claims that pane;
+    /// - the pane runs that launch now (`@tend_launch_id`), for the same
+    ///   Work, with its provider running: a pane reused by a later start of
+    ///   the same Work binds nothing for the earlier session.
+    ///
+    /// Anything less binds nothing.
+    pub fn bound_work(&self, session: &str, directory: &Path) -> Option<LaunchBinding> {
+        self.bound_work_with(session, directory, &SystemPaneMarks)
+    }
+
+    fn bound_work_with(
+        &self,
+        session: &str,
+        directory: &Path,
+        marks: &impl PaneMarks,
+    ) -> Option<LaunchBinding> {
+        let claim = self.claims.get(session).filter(|claim| !claim.conflict)?;
+        let pane = claim.id.pane.as_deref()?;
+        let sharing = self
+            .claims
+            .values()
+            .filter(|other| {
+                other.id.pane.as_deref() == Some(pane)
+                    && other.id.tmux_socket == claim.id.tmux_socket
+            })
+            .count();
+        if sharing != 1 {
+            return None;
+        }
+        let record = read_archive(directory, &claim.launch_id)?;
+        if record.failed
+            || !record.session_generated
+            || record.expected_session.as_deref() != Some(session)
+        {
+            return None;
+        }
+        let work = record.work.clone()?;
+        let endpoint = match &record.receipt {
+            Some(receipt) => {
+                let receipt_pane = receipt.pane.strip_prefix("rmux:").unwrap_or(&receipt.pane);
+                let claim_pane = pane.strip_prefix("rmux:").unwrap_or(pane);
+                if receipt.launch_id != record.launch_id || receipt_pane != claim_pane {
+                    return None;
+                }
+                let expected = receipt.endpoint.as_deref();
+                if let (Some(actual), Some(expected)) = (claim.id.tmux_socket.as_deref(), expected)
+                {
+                    if !crate::backend::pane_endpoints_match(Some(pane), actual, expected) {
+                        return None;
+                    }
+                }
+                expected.or(claim.id.tmux_socket.as_deref())?.to_owned()
+            }
+            None => claim.id.tmux_socket.clone()?,
+        };
+        let now = marks.read(&endpoint, pane)?;
+        if now.launch_id != record.launch_id
+            || now.pending
+            || now.dead
+            || !now.workspace.eq_ignore_ascii_case(&work.workspace_id)
+            || !now.work.eq_ignore_ascii_case(&work.work_id)
+        {
+            return None;
+        }
+        Some(LaunchBinding {
+            launch_id: record.launch_id,
+            session_id: session.to_owned(),
+            work,
+            alias: record.alias,
+            pipeline_generation: record.pipeline_generation,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,6 +744,134 @@ mod tests {
         fn conversation(&self, _: u32) -> Conversation {
             Conversation::Verified(self.session.clone())
         }
+    }
+    fn bound_record() -> LaunchRecord {
+        LaunchRecord {
+            work: Some(crate::work::WorkIdentity::new("web", "TASK-1")),
+            session_generated: true,
+            ..record()
+        }
+    }
+    /// The pane as it stands now.
+    struct Pane(Option<PaneLaunch>);
+    impl PaneMarks for Pane {
+        fn read(&self, endpoint: &str, pane: &str) -> Option<PaneLaunch> {
+            assert_eq!((endpoint, pane), ("/tmp/scratch/default", "%4"));
+            self.0.clone()
+        }
+    }
+    fn runs(launch: &str) -> Pane {
+        Pane(Some(PaneLaunch {
+            launch_id: launch.into(),
+            workspace: "web".into(),
+            work: "TASK-1".into(),
+            pending: false,
+            dead: false,
+        }))
+    }
+    fn bound_in(
+        identities: &LaunchIdentities,
+        record: &LaunchRecord,
+        pane: &Pane,
+    ) -> Option<LaunchBinding> {
+        let dir = tempfile::tempdir().unwrap();
+        prepare(dir.path(), record).unwrap();
+        identities.bound_work_with(SESSION, dir.path(), pane)
+    }
+    fn bound(identities: &LaunchIdentities, record: &LaunchRecord) -> Option<LaunchBinding> {
+        bound_in(identities, record, &runs(LAUNCH))
+    }
+    #[test]
+    fn a_session_result_binds_to_its_launchs_work_only_on_the_records_proof() {
+        let mut identities = LaunchIdentities::default();
+        identities.observe(&id(SESSION), LAUNCH, false);
+        let binding = bound(&identities, &bound_record()).expect("proved");
+        assert_eq!(
+            binding.work,
+            crate::work::WorkIdentity::new("web", "TASK-1")
+        );
+        assert_eq!(binding.launch_id, LAUNCH);
+        assert_eq!(binding.session_id, SESSION);
+        assert_eq!((binding.alias, binding.pipeline_generation), (None, None));
+        // Before the receipt is written, the launch id, the session Tend
+        // generated for it and the pane still prove it.
+        let pending = LaunchRecord {
+            receipt: None,
+            ..bound_record()
+        };
+        assert!(bound(&identities, &pending).is_some());
+        // A pipeline alias's launch binds to its own run.
+        let pipeline = LaunchRecord {
+            alias: Some("review".into()),
+            pipeline_generation: Some(3),
+            ..bound_record()
+        };
+        let binding = bound(&identities, &pipeline).expect("pipeline launch");
+        assert_eq!(binding.alias.as_deref(), Some("review"));
+        assert_eq!(binding.pipeline_generation, Some(3));
+
+        // A launch with no Work, a failed launch, or another session.
+        assert!(bound(&identities, &record()).is_none());
+        let failed = LaunchRecord {
+            failed: true,
+            ..bound_record()
+        };
+        assert!(bound(&identities, &failed).is_none());
+        let other_session = LaunchRecord {
+            expected_session: Some("someone-else".into()),
+            ..bound_record()
+        };
+        assert!(bound(&identities, &other_session).is_none());
+        // The caller chose the session id: it proves nothing.
+        let caller_selected = LaunchRecord {
+            session_generated: false,
+            ..bound_record()
+        };
+        assert!(bound(&identities, &caller_selected).is_none());
+    }
+    #[test]
+    fn a_reused_or_shared_pane_binds_nothing() {
+        let mut identities = LaunchIdentities::default();
+        identities.observe(&id(SESSION), LAUNCH, false);
+        // The receipt names another pane: this session is not that launch's.
+        let mut moved = bound_record();
+        moved.receipt.as_mut().unwrap().pane = "%9".into();
+        assert!(bound(&identities, &moved).is_none());
+        // Two launches claim the pane (a reused pane with a stale session
+        // still filing): neither is bound.
+        identities.observe(
+            &id("a-stale-session"),
+            "9b2f4c1e-6a7d-4b8e-9f00-112233445566",
+            false,
+        );
+        assert!(bound(&identities, &bound_record()).is_none());
+        // Its claim gone, the current launch binds again.
+        identities.remove("a-stale-session");
+        assert!(bound(&identities, &bound_record()).is_some());
+        // Two launch ids for one session: a conflicting claim binds nothing.
+        identities.observe(&id(SESSION), "9b2f4c1e-6a7d-4b8e-9f00-112233445566", false);
+        assert!(bound(&identities, &bound_record()).is_none());
+    }
+    #[test]
+    fn a_stale_launch_of_the_same_work_binds_nothing() {
+        let mut identities = LaunchIdentities::default();
+        identities.observe(&id(SESSION), LAUNCH, false);
+        // The task was started again in this pane: it runs a later launch
+        // of the same Work, and this session's result is not of it.
+        let later = runs("9b2f4c1e-6a7d-4b8e-9f00-112233445566");
+        assert!(bound_in(&identities, &bound_record(), &later).is_none());
+        // Still the placeholder, or its provider gone, or now another Work.
+        let mut placeholder = runs(LAUNCH);
+        placeholder.0.as_mut().unwrap().pending = true;
+        assert!(bound_in(&identities, &bound_record(), &placeholder).is_none());
+        let mut dead = runs(LAUNCH);
+        dead.0.as_mut().unwrap().dead = true;
+        assert!(bound_in(&identities, &bound_record(), &dead).is_none());
+        let mut other = runs(LAUNCH);
+        other.0.as_mut().unwrap().work = "TASK-2".into();
+        assert!(bound_in(&identities, &bound_record(), &other).is_none());
+        // The pane cannot be read: nothing is proved.
+        assert!(bound_in(&identities, &bound_record(), &Pane(None)).is_none());
     }
     #[test]
     fn proof_requires_exact_process_server_pane_and_conversation() {

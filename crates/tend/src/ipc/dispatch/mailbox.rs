@@ -52,9 +52,15 @@ pub(super) async fn handle(
             collaboration_update(ctx, conn, turn, body).await
         }
         body @ RequestBody::CollaborationReply { .. } => {
+            if let Some(refused) = refuse_start_answer(ctx, conn, turn, &body).await {
+                return Ok(refused);
+            }
             collaboration_reply(ctx, conn, turn, body).await
         }
         body @ RequestBody::CollaborationReplySubmitted { .. } => {
+            if let Some(refused) = refuse_start_answer(ctx, conn, turn, &body).await {
+                return Ok(refused);
+            }
             collaboration_reply_submitted(ctx, conn, turn, body).await
         }
         body @ RequestBody::CollaborationGet { .. } => {
@@ -87,6 +93,31 @@ pub(super) async fn handle(
         }
         other => unreachable!("dispatch routed {other:?} to mailbox"),
     }
+}
+
+/// An answer to a "did not start" item is a control action (Retry starts
+/// an agent, Edit draft and Discard change the task): from an agent's pane
+/// it is refused, whatever origin it declares. The person's own terminal
+/// and app answer it; the dashboard checks a device's operate scope, and
+/// the Fleet relay refuses it (`start_failed.rs`).
+async fn refuse_start_answer(
+    ctx: &ServerCtx,
+    conn: &mut Conn,
+    turn: &mut Turn,
+    body: &RequestBody,
+) -> Option<Flow> {
+    let (RequestBody::CollaborationReply { request_id, .. }
+    | RequestBody::CollaborationReplySubmitted { request_id, .. }) = body
+    else {
+        return None;
+    };
+    if !ctx.collaboration.is_start_item(request_id).await {
+        return None;
+    }
+    let refused =
+        super::decisions::refuse_agent_caller(ctx, conn, "Retry, Edit draft and Discard").await?;
+    turn.kind = "collaboration_reply";
+    Some(Flow::Respond(Response::err(refused)))
 }
 
 async fn collaboration_context(

@@ -151,8 +151,17 @@ struct FleetDecision: Identifiable, Hashable, Sendable {
         evidence = entry.decision?.evidence ?? []
         isSystemAsk = entry.system == true || Self.tendServices.contains(entry.fromSessionID)
         unanswerable = entry.unanswerable
-        observeOnly = Self.observes(host)
+        observeOnly = Self.observes(host) || Self.operatesOnlyOnItsHost(entry.fromSessionID, host)
         isFYI = entry.isFYI && entry.unanswerable == nil
+    }
+
+    /// tendd's "did not start" items (`start_failed_card_v1`): Retry, Edit
+    /// draft and Discard operate the task's host, so another host's item is
+    /// decided there ("Decide this on …").
+    static let startFailedSession = "tend:start-failed"
+
+    static func operatesOnlyOnItsHost(_ session: String, _ host: TendFleetHostIdentity) -> Bool {
+        !host.local && session == startFailedSession
     }
 
     /// The services an older tendd's own items come from.
@@ -172,6 +181,7 @@ struct FleetDecision: Identifiable, Hashable, Sendable {
         evidence = request.decision?.evidence ?? []
         isSystemAsk = Self.tendServices.contains(request.from.agentSessionID)
         observeOnly = Self.observes(message.host)
+            || Self.operatesOnlyOnItsHost(request.from.agentSessionID, message.host)
         isFYI = request.isFYI
     }
 

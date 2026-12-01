@@ -6,7 +6,6 @@ the task's checkout, commits it on the task's branch, and asks for a review,
 which lands on Home as the result to Accept. The gate installs it with the
 path of the app's own `tend` filled in (@TEND@).
 """
-import time
 import json
 import os
 import signal
@@ -67,17 +66,8 @@ def pane_option(name):
 
 # File the result the way a real agent's `tend_file_result` does: a task's
 # own agent targets its Work, so accepting it closes the task.
-# tend marks the pane after it starts the agent, so wait for the marks
-# instead of racing them (a result filed on the session cannot close the task).
-workspace = work = ""
-for _ in range(100):
-    workspace = pane_option("@tend_agent_workspace_id")
-    work = pane_option("@tend_agent_work_id")
-    if workspace and work:
-        break
-    time.sleep(0.2)
-else:
-    print("first-run gate stub: no Work on this pane; filing on the session", file=sys.stderr)
+workspace = pane_option("@tend_agent_workspace_id")
+work = pane_option("@tend_agent_work_id")
 target = ["--work", f"{workspace}/{work}"] if workspace and work else ["--session", session]
 subprocess.run(
     [TEND, "review", "request", *target, "--as", "agent",

@@ -5999,6 +5999,70 @@ mod tests {
         token
     }
 
+    /// A "did not start" item's answers start an agent or change the task:
+    /// a decide-only device sees the card but cannot answer it; a device
+    /// allowed to operate, or the operator, can.
+    #[tokio::test]
+    async fn only_operate_scope_answers_a_start_that_did_not_start() {
+        let mut cfg = DashboardConfig::loopback_default();
+        cfg.token = Some(MATRIX_TOKEN.into());
+        let state = state_from(cfg);
+        let app = router(state.clone());
+        let decide = matrix_device(&app, None).await;
+        let operate = matrix_device(&app, Some("operate")).await;
+        let item = |work: &str| crate::collaboration::start_failed::StartFailureReport {
+            identity: crate::work::WorkIdentity::new("web", work),
+            title: None,
+            message: "no pane".into(),
+            request: json!({"prompt": "x", "selected": "/tmp", "work_id": work}),
+            attempt: None,
+        };
+        let answer = |id: String, token: String| {
+            let app = app.clone();
+            async move {
+                matrix_call(
+                    &app,
+                    "POST",
+                    &format!("/api/decisions/requests/{id}"),
+                    &[(header::AUTHORIZATION, format!("Bearer {token}"))],
+                    Some(json!({"answer": "Retry"})),
+                )
+                .await
+            }
+        };
+        let first = state
+            .collaboration
+            .report_start_failure(item("TASK-A-1"))
+            .await
+            .unwrap();
+        let refused = answer(first.id.clone(), decide).await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        let body = body_json(refused).await;
+        assert!(
+            body["error"].as_str().unwrap().contains("operate"),
+            "{body}"
+        );
+        let still = state
+            .collaboration
+            .peek_for(&super::super::decisions::console_for_test(), &first.id)
+            .await
+            .unwrap();
+        assert!(
+            still.needs_human_response(),
+            "the card stays for the person"
+        );
+
+        let answered = answer(first.id.clone(), operate).await;
+        assert_eq!(answered.status(), StatusCode::OK);
+        let second = state
+            .collaboration
+            .report_start_failure(item("TASK-B-1"))
+            .await
+            .unwrap();
+        let by_operator = answer(second.id.clone(), MATRIX_TOKEN.into()).await;
+        assert_eq!(by_operator.status(), StatusCode::OK);
+    }
+
     async fn home_matrix(auth: DashboardAuthMode) -> HomeMatrix {
         let mut cfg = DashboardConfig::loopback_default();
         cfg.auth = auth;

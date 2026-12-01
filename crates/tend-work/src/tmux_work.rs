@@ -52,7 +52,10 @@ const EXTERNAL_STATUS_OPTION: &str = "@tend_external_status";
 
 pub const SESSION_FORMAT: &str = "#{session_name}\t#{session_id}\t#{@tend_workspace_id}\t#{@tend_workspace_cwd}\t#{@tend_managed_workspace}\t#{session_attached}\t#{session_windows}\t#{session_group}";
 const WINDOW_FORMAT: &str = "#{session_name}\t#{session_id}\t#{window_id}\t#{window_index}\t#{window_name}\t#{@tend_work_id}\t#{@tend_work_cwd}\t#{@tend_managed_work}\t#{@tend_external_source}\t#{@tend_external_scope}\t#{@tend_external_stable_id}\t#{@tend_external_key}\t#{@tend_external_title}\t#{@tend_external_url}\t#{@tend_external_status}";
-const PANE_FORMAT: &str = "#{session_name}\t#{window_id}\t#{pane_id}\t#{@tend_agent}\t#{@tend_agent_role}\t#{@tend_agent_task}\t#{pane_current_command}\t#{pane_current_path}\t#{@tend_managed_agent}\t#{@tend_agent_workspace_id}\t#{@tend_agent_work_id}\t#{@tend_agent_alias}";
+const PANE_FORMAT: &str = "#{session_name}\t#{window_id}\t#{pane_id}\t#{@tend_agent}\t#{@tend_agent_role}\t#{@tend_agent_task}\t#{pane_current_command}\t#{pane_current_path}\t#{@tend_managed_agent}\t#{@tend_agent_workspace_id}\t#{@tend_agent_work_id}\t#{@tend_agent_alias}\t#{@tend_launch_pending}";
+/// Set on a pane from its creation until its provider replaces the
+/// placeholder: a pane carrying it runs no agent yet, whatever its marks say.
+pub const PANE_PENDING_OPTION: &str = "@tend_launch_pending";
 const WINDOW_IDENTITY_FORMAT: &str =
     "#{window_id}\t#{session_id}\t#{session_name}\t#{window_name}\t#{automatic-rename}";
 
@@ -2004,6 +2007,85 @@ pub fn all_pane_paths() -> Result<Vec<(String, String, PathBuf)>> {
 }
 
 /// Close one pane. Errors when tmux refuses.
+/// A pane a start for this Work marked pending and never cleared: the start
+/// died, or lost its answer, between creating the pane and recording that
+/// its provider runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingPane {
+    pub pane: String,
+    pub state: PendingState,
+}
+
+/// What a pending pane is, on positive evidence only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingState {
+    /// Alive, still exactly the placeholder it was created with: no
+    /// provider ran. Safe to close.
+    Placeholder,
+    /// Alive, running the launch line of the very launch it is pending
+    /// for (its command carries that launch id): that is the agent.
+    Provider,
+    /// Its process has exited: nothing runs there to reuse or to double.
+    Dead,
+    /// Anything else (no start command, or one that names neither): left
+    /// exactly as it is, and the start neither reuses it nor starts another.
+    Unknown,
+}
+
+/// Classify one pending pane from its marks and tmux's own facts.
+#[must_use]
+pub fn pending_state(launch_id: &str, start_command: &str, dead: bool) -> PendingState {
+    let command = start_command.trim().trim_matches('"').trim();
+    if dead {
+        return PendingState::Dead;
+    }
+    if command == crate::agent_launch::hold_command() {
+        return PendingState::Placeholder;
+    }
+    if !launch_id.trim().is_empty()
+        && uuid::Uuid::parse_str(launch_id.trim()).is_ok()
+        && command.contains(launch_id.trim())
+        && command.contains("TEND_LAUNCH_ID")
+    {
+        return PendingState::Provider;
+    }
+    PendingState::Unknown
+}
+
+/// This Work's panes still marked pending ([`PendingPane`]).
+pub fn pending_panes(workspace: &str, work: &str) -> Result<Vec<PendingPane>> {
+    let panes = tmux_output_allow_no_server(&[
+        "list-panes",
+        "-a",
+        "-F",
+        "#{pane_id}\t#{@tend_launch_pending}\t#{@tend_agent_workspace_id}\t#{@tend_agent_work_id}\t#{pane_dead}\t#{pane_start_command}",
+    ])?;
+    Ok(panes
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.splitn(6, '\t').collect();
+            (fields.len() >= 5
+                && !fields[1].trim().is_empty()
+                && fields[2].eq_ignore_ascii_case(workspace)
+                && fields[3].eq_ignore_ascii_case(work))
+            .then(|| PendingPane {
+                pane: fields[0].to_owned(),
+                state: pending_state(
+                    fields[1],
+                    fields.get(5).copied().unwrap_or_default(),
+                    fields[4] != "0",
+                ),
+            })
+        })
+        .collect())
+}
+
+/// The provider runs in `pane`; only its pending mark was not cleared.
+pub fn clear_pending(pane: &str) -> Result<()> {
+    validate_pane_id(pane)?;
+    tmux_status(&["set-option", "-pu", "-t", pane, PANE_PENDING_OPTION])
+}
+
 pub fn kill_pane(pane: &str) -> Result<()> {
     validate_pane_id(pane)?;
     tmux_status(&["kill-pane", "-t", pane])
@@ -2270,6 +2352,8 @@ fn parse_agent_pane(
         || fields[8] != "1"
         || !fields[9].eq_ignore_ascii_case(workspace)
         || !fields[10].eq_ignore_ascii_case(work)
+        // Still the placeholder: its start has not run the provider.
+        || fields.get(12).is_some_and(|pending| !pending.trim().is_empty())
     {
         return None;
     }
@@ -2893,5 +2977,51 @@ mod tests {
         assert!(validate_pane_id("%42").is_ok());
         assert!(validate_pane_id("42").is_err());
         assert!(validate_pane_id("%4x").is_err());
+    }
+
+    #[test]
+    fn a_pane_still_holding_its_placeholder_is_not_a_running_agent() {
+        let line = |pending: &str| {
+            format!("web\t@3\t%7\tclaude\t\t\tsleep\t/tmp\t1\tweb\tTASK-1\t\t{pending}")
+        };
+        assert!(parse_agent_pane(&line(""), "@3", "web", "TASK-1").is_some());
+        assert!(parse_agent_pane(
+            &line("ca58dbee-96bd-46e0-9090-fc1ede12e009"),
+            "@3",
+            "web",
+            "TASK-1"
+        )
+        .is_none());
+        // A tmux that predates the field still reads as before.
+        let old = "web\t@3\t%7\tclaude\t\t\tclaude\t/tmp\t1\tweb\tTASK-1\t";
+        assert!(parse_agent_pane(old, "@3", "web", "TASK-1").is_some());
+    }
+
+    #[test]
+    fn a_pending_pane_is_only_ever_reused_on_its_own_launch_line() {
+        let id = "ca58dbee-96bd-46e0-9090-fc1ede12e009";
+        let hold = crate::agent_launch::hold_command();
+        let line = format!("export TEND_LAUNCH_ID='{id}'; exec claude --session-id x");
+        let ps = format!("$env:TEND_LAUNCH_ID='{id}'; claude --session-id x");
+        assert_eq!(
+            pending_state(id, &format!("\"{hold}\""), false),
+            PendingState::Placeholder
+        );
+        assert_eq!(pending_state(id, &line, false), PendingState::Provider);
+        // rmux on Windows runs the PowerShell form of the same line.
+        assert_eq!(pending_state(id, &ps, false), PendingState::Provider);
+        // Exited, whatever it ran: nothing to reuse, nothing to double.
+        assert_eq!(pending_state(id, &line, true), PendingState::Dead);
+        assert_eq!(pending_state(id, hold, true), PendingState::Dead);
+        // No command (an rmux without the format), another launch's line, or
+        // a shell: proven to be nothing, so left alone.
+        assert_eq!(pending_state(id, "", false), PendingState::Unknown);
+        let other = line.replace(id, "9b2f4c1e-6a7d-4b8e-9f00-112233445566");
+        assert_eq!(pending_state(id, &other, false), PendingState::Unknown);
+        assert_eq!(pending_state(id, "zsh", false), PendingState::Unknown);
+        assert_eq!(
+            pending_state("not-a-uuid", "TEND_LAUNCH_ID=not-a-uuid", false),
+            PendingState::Unknown
+        );
     }
 }
