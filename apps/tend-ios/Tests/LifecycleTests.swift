@@ -789,3 +789,67 @@ extension LifecycleTests {
         XCTAssertEqual(model.outcome, "Declined.")
     }
 }
+
+/// An unchanged 10 s poll writes nothing Home observes: @Observable
+/// notifies on every assignment, equal or not.
+extension LifecycleTests {
+    /// Whether `tick` notified an observer of what Home reads.
+    private func notifies(_ model: AppModel, _ tick: () async -> Void) async -> Bool {
+        let fired = Fired()
+        withObservationTracking {
+            _ = model.hosts; _ = model.loaded; _ = model.problem; _ = model.fleet
+            _ = model.fleetProblem; _ = model.board; _ = model.boardIsCurrent
+            _ = model.history; _ = model.past; _ = model.historyLoaded; _ = model.historyIsCurrent
+        } onChange: { fired.value = true }
+        await tick()
+        return fired.value
+    }
+
+    private final class Fired: @unchecked Sendable { var value = false }
+
+    func testAnUnchangedQueueTickWritesNothing() async {
+        StubProtocol.on("/api/decisions", .init(status: 200, body: Self.emptyQueue))
+        let history = #"{"hosts":[{"alias":"here","local":true,"history":{"items":[{"kind":"human_answer","request_id":"r1","body":"Ship?","from_session_id":"s","from_pane":"%1","created_at":"2020-01-01T00:00:00Z","status":"completed","answer":"yes","answered_at":"2020-01-02T00:00:00.250Z"}]}}]}"#
+        StubProtocol.on("/api/decisions/history", .init(status: 200, body: history))
+        let model = pairedModel()
+        await model.refresh()
+        await model.refreshHistory()
+        XCTAssertTrue(model.loaded)
+        XCTAssertEqual(model.past.count, 1)
+        XCTAssertNotNil(model.past.first?.at, "fractional seconds parse")
+        let changed = await notifies(model) {
+            await model.refresh()
+            await model.refreshHistory()
+        }
+        XCTAssertFalse(changed)
+    }
+
+    func testAnUnchangedBoardTickWritesNothing() async {
+        StubProtocol.on("/api/device", .init(status: 200, body: Self.homeDevice))
+        StubProtocol.on("/api/device/fleet", .init(status: 200, body: Self.fleetJSON))
+        StubProtocol.on("/api/device/home", .init(status: 200, body: #"{"decision_hosts":[{"alias":"here","local":true}],"lanes":{"needs_you":{"groups":[]},"finished":{"groups":[]}}}"#))
+        let model = operateModel()
+        await model.refreshDevice()
+        await model.refresh()
+        XCTAssertNotNil(model.board)
+        let changed = await notifies(model) { await model.refresh() }
+        XCTAssertFalse(changed)
+    }
+
+    func testARepeatedFailureWritesNothingNew() async {
+        StubProtocol.on("/api/decisions", .init(status: 500, body: #"{"error":"down"}"#))
+        let model = pairedModel()
+        await model.refresh()
+        XCTAssertNotNil(model.problem)
+        let changed = await notifies(model) { await model.refresh() }
+        XCTAssertFalse(changed)
+    }
+
+    func testPastIsNewestFirst() async {
+        let history = #"{"hosts":[{"alias":"here","local":true,"history":{"items":[{"kind":"human_answer","request_id":"old","body":"A?","from_session_id":"s","from_pane":"%1","created_at":"2020-01-01T00:00:00Z","status":"completed","answer":"yes","answered_at":"2020-01-02T00:00:00Z"},{"kind":"human_answer","request_id":"new","body":"B?","from_session_id":"s","from_pane":"%1","created_at":"2020-01-01T00:00:00Z","status":"completed","answer":"yes","answered_at":"2020-01-03T00:00:00.5Z"}]}}]}"#
+        StubProtocol.on("/api/decisions/history", .init(status: 200, body: history))
+        let model = pairedModel()
+        await model.refreshHistory()
+        XCTAssertEqual(model.past.map(\.id), ["here/q/new", "here/q/old"])
+    }
+}
