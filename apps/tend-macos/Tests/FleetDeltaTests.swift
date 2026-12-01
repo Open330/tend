@@ -197,3 +197,16 @@ private func update(_ host: String, stamp: UInt64?, resync: Bool? = nil) throws 
     #expect(!TendMenuBarPolling.rests(busy: false, sinceMove: 60, sinceMiss: 10), "events missed a move lately")
     #expect(TendMenuBarPolling.rests(busy: false, sinceMove: 60, sinceMiss: TendMenuBarPolling.missBackoff))
 }
+
+@Test func anOlderFullReadArrivingAfterANewerStreamReadIsDropped() {
+    var fence = TendReadFence()
+    let full = fence.begin()   // reconciliation starts its Ask read
+    let stream = fence.begin() // the stream asks for a read meanwhile
+    let streamApplies = fence.adopt(stream)
+    #expect(streamApplies)
+    let fullApplies = fence.adopt(full)
+    #expect(!fullApplies, "the older full response must not overwrite it")
+    let next = fence.begin()
+    let nextApplies = fence.adopt(next)
+    #expect(nextApplies)
+}

@@ -314,6 +314,10 @@ final class AppModel: ObservableObject {
     /// reconciliation keeps reading until then, even with the stream open.
     private var askDirty = false
     private var pipelineDirty = false
+    /// Full refreshes and stream-asked reads race: only a read that started
+    /// after the last one applied may overwrite it.
+    private var askFence = TendReadFence()
+    private var pipelineFence = TendReadFence()
     private var askStreamLive: Bool { askStream.live && !askDirty }
     private var pipelineStreamLive: Bool { pipelineStream.live && !pipelineDirty }
     private var pendingInboxHosts = Set<String>()
@@ -634,6 +638,8 @@ final class AppModel: ObservableObject {
                 ask: askStreamLive, pipeline: pipelineStreamLive)
             if skips.fleet { TendPerf.count("reconcile.skip.fleet") }
             if skips.ask { TendPerf.count("reconcile.skip.ask") }
+            let askToken = skips.ask ? nil : askFence.begin()
+            let pipelineToken = skips.pipeline ? nil : pipelineFence.begin()
             async let sessionsRequest = client.listSessions()
             async let pipelineRequest: [TendPipelineRun]? = skips.pipeline ? nil : client.listPipelineRuns()
             async let executionRequest: (snapshot: TendExecutionSnapshot, revisions: [String: UInt64])? =
@@ -665,7 +671,10 @@ final class AppModel: ObservableObject {
                     return (lhs.displayName ?? lhs.id) < (rhs.displayName ?? rhs.id)
                 }
             if let generation, connectionGeneration != generation { return }
-            let sortedRuns = listedRuns?.sorted {
+            // A stream-asked read that started after this one and already
+            // applied is newer: keep it.
+            let currentRuns = listedRuns.flatMap { runs in pipelineToken.flatMap { pipelineFence.adopt($0) ? runs : nil } }
+            let sortedRuns = currentRuns?.sorted {
                 if $0.identity.workspaceID != $1.identity.workspaceID {
                     return $0.identity.workspaceID < $1.identity.workspaceID
                 }
@@ -682,17 +691,19 @@ final class AppModel: ObservableObject {
             }
             // Caught up, unless a stream-asked read is still to run (its
             // failure must keep reconciliation reading).
-            if listedAskEntries != nil, listedAskConversations != nil,
-               !askRefreshPending, askEventRefreshTask == nil { askDirty = false }
+            let askRead = listedAskEntries != nil && listedAskConversations != nil
             if sortedRuns != nil, !pipelineRefreshPending, pipelineEventRefreshTask == nil { pipelineDirty = false }
             if runsChanged || executionChanged || Date().timeIntervalSince(projectionBuiltAt) >= 15 {
                 await rebuildWorkspaceProjections()
             }
             if let generation, connectionGeneration != generation { return }
-            if let listedAskEntries, askEntries != listedAskEntries {
+            // Checked here, after the awaits above, where it is applied.
+            let askCurrent = askToken.map { askFence.adopt($0) } ?? false
+            if askCurrent, askRead, !askRefreshPending, askEventRefreshTask == nil { askDirty = false }
+            if askCurrent, let listedAskEntries, askEntries != listedAskEntries {
                 askEntries = listedAskEntries
             }
-            if let listedAskConversations {
+            if askCurrent, let listedAskConversations {
                 if askConversations != listedAskConversations.conversations {
                     askConversations = listedAskConversations.conversations
                 }
@@ -1002,10 +1013,11 @@ final class AppModel: ObservableObject {
 
     private func refreshAskState(ifGeneration generation: UInt64) async {
         do {
+            let token = askFence.begin()
             async let entriesRequest = client.listAskEntries()
             async let conversationsRequest = client.listAskConversations()
             let (entries, conversations) = try await (entriesRequest, conversationsRequest)
-            guard connectionGeneration == generation else { return }
+            guard connectionGeneration == generation, askFence.adopt(token) else { return }
             // A failed read leaves it dirty, so reconciliation reads it.
             if !askRefreshPending { askDirty = false }
             if askEntries != entries { askEntries = entries }
@@ -1026,13 +1038,14 @@ final class AppModel: ObservableObject {
 
     private func refreshPipelineState(ifGeneration generation: UInt64) async {
         do {
+            let token = pipelineFence.begin()
             let listedRuns = try await client.listPipelineRuns().sorted {
                 if $0.identity.workspaceID != $1.identity.workspaceID {
                     return $0.identity.workspaceID < $1.identity.workspaceID
                 }
                 return $0.identity.workID < $1.identity.workID
             }
-            guard connectionGeneration == generation else { return }
+            guard connectionGeneration == generation, pipelineFence.adopt(token) else { return }
             if !pipelineRefreshPending { pipelineDirty = false }
             guard pipelineRuns != listedRuns else { return }
             pipelineRuns = listedRuns
@@ -2584,6 +2597,25 @@ struct TendTemplateChoice: Equatable {
 }
 
 /// Full refresh requests that arrived while another refresh held the slot.
+/// Orders reads of one source that race: each takes a token when it starts,
+/// and a result applies only if no read that started later has applied.
+struct TendReadFence {
+    private var started: UInt64 = 0
+    private var applied: UInt64 = 0
+
+    mutating func begin() -> UInt64 {
+        started &+= 1
+        return started
+    }
+
+    /// Whether the read that took `token` may apply; records it if so.
+    mutating func adopt(_ token: UInt64) -> Bool {
+        guard token > applied else { return false }
+        applied = token
+        return true
+    }
+}
+
 /// Which reads a reconciliation turn leaves to a live push stream.
 struct TendStreamedReads: Equatable {
     let fleet: Bool
