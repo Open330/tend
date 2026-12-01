@@ -6,11 +6,14 @@
 import SwiftUI
 
 struct FYIGroup: View {
+    var excludesOlder = false
+    var mine = false
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        let listed = model.fyi
-        let count = model.fyiCount
+        let all = model.fyi
+        let listed = all.filter { (!excludesOlder || !$0.older) && (!mine || $0.mine) }
+        let count = mine ? listed.count : max(0, model.fyiCount - (excludesOlder ? all.count(where: \.older) : 0))
         if count > 0 || !listed.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
                 Divider()

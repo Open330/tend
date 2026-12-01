@@ -22,6 +22,7 @@ struct FleetHomeView: View {
     @State private var approvalSeed: FleetApprovalSeed?
     @State private var quickLook: FleetQuickLookTarget?
     @State private var showsReview = false
+    @State private var olderSelection: [TendOlderSelection]?
     @State private var showsLeftovers = false
     /// The daemon's decision queue, read while Home is on screen. The
     /// board keeps it, so the rail's badge counts the same decisions.
@@ -128,6 +129,19 @@ struct FleetHomeView: View {
         }
         .background(TendSurfacePalette.workspace(for: colorScheme).ignoresSafeArea())
         .background(TendWindowVisibilityReader(board: homeBoard))
+        .sheet(isPresented: Binding(get: { olderSelection != nil }, set: { if !$0 { olderSelection = nil } })) {
+            if let olderSelection {
+                TendOlderSheet(selection: olderSelection) { request in
+                    let result = try await model.client.homeOlder(request)
+                    if case .confirm = request {
+                        await decisionFeed.loadTurn(model.client)
+                        await decisionFeed.load(model.client)
+                        await model.refreshOperatorInbox(force: true)
+                    }
+                    return result
+                }
+            }
+        }
         .sheet(item: $approvalSeed) { seed in
             FleetApprovalRuleSheet(model: model, seed: seed)
         }
@@ -338,7 +352,14 @@ struct FleetHomeView: View {
 
     /// Your turn's FYI group, under the same filters; nil when empty.
     private var fyiGroup: FleetFYIGroup? {
-        let items = FleetFYI.items(filteredDecisions).filter { shownIn($0.id, lane: "fyi") }
+        return fyiGroup(
+            FleetFYI.items(filteredDecisions).filter {
+                shownIn($0.id, lane: "fyi") && decisionFeed.turn?.cards[$0.id]?.older != true
+            }
+        )
+    }
+
+    private func fyiGroup(_ items: [FleetDecision]) -> FleetFYIGroup? {
         guard !items.isEmpty else { return nil }
         let feed = decisionFeed
         let model = model
@@ -655,13 +676,16 @@ struct FleetHomeView: View {
             let fyi = fyiGroup
             let turn = decisionFeed.turn?.cards ?? [:]
             let older = decisions.filter { turn[$0.id]?.older == true }
+            let olderFYI = FleetFYI.items(filteredDecisions).filter {
+                turn[$0.id]?.lane == "fyi" && turn[$0.id]?.older == true
+            }
             let overdue = decisions.filter { turn[$0.id]?.overdue == true }
             let deferred = filteredDecisions.filter { turn[$0.id]?.lane == "deferred" }.map(FleetTurnItem.decision)
                 + turnWorks.filter { turn[$0.id]?.lane == "deferred" }.map(FleetTurnItem.work)
             let account = turnWorks.filter { turn[$0.id]?.lane == "needs_account" }
             if FleetBoard.showsEmptyBoard(
                 visible: works.count + decisions.count + deferred.count + account.count + backlog.count + queued.count
-                    + problem + (cantAnswer == nil ? 0 : 1) + (fyi == nil ? 0 : 1),
+                    + olderFYI.count + problem + (cantAnswer == nil ? 0 : 1) + (fyi == nil ? 0 : 1),
                 reviewed: reviewedCount
             ) {
                 FleetEmptyBoard(model: model, showSessions: queueIsShown)
@@ -690,6 +714,8 @@ struct FleetHomeView: View {
                             cantAnswer: lane == .needsYou ? cantAnswer : nil,
                             fyi: lane == .needsYou ? fyi : nil,
                             olderAsks: lane == .needsYou ? older : [],
+                            olderFYI: lane == .needsYou ? fyiGroup(olderFYI) : nil,
+                            previewOlder: decisionFeed.turn?.bulkOlder == true ? { olderSelection = $0 } : nil,
                             overdue: lane == .needsYou ? overdue : [],
                             deferred: lane == .needsYou ? deferred : [],
                             account: lane == .needsYou ? account : [],
@@ -771,6 +797,8 @@ struct FleetLaneColumn: View {
     /// Declared FYIs, after Your turn's entries and outside its number.
     var fyi: FleetFYIGroup?
     var olderAsks: [FleetDecision] = []
+    var olderFYI: FleetFYIGroup?
+    var previewOlder: (([TendOlderSelection]) -> Void)?
     var overdue: [FleetDecision] = []
     var deferred: [FleetTurnItem] = []
     var account: [FleetWork] = []
@@ -939,9 +967,25 @@ struct FleetLaneColumn: View {
                                 turnCard(item)
                             }
                         }
-                        if !olderAsks.isEmpty {
-                            DisclosureGroup("Older (\(olderAsks.count))") {
+                        let olderFYI = turnFilter == .all ? self.olderFYI : nil
+                        let olderItems = olderAsks + (olderFYI?.decisions ?? [])
+                        if !olderItems.isEmpty {
+                            DisclosureGroup("Older (\(olderItems.count))") {
+                                if let previewOlder {
+                                    Button("Close up to \(olderItems.count)…") {
+                                        previewOlder(olderItems.map { decision in
+                                            let id: String
+                                            switch decision.source {
+                                            case .humanRequest(let requestID): id = requestID
+                                            case .review(let item): id = item.id
+                                            }
+                                            return TendOlderSelection(host: decision.host.alias, id: id)
+                                        })
+                                    }
+                                    .buttonStyle(.tendGhost)
+                                }
                                 ForEach(olderAsks) { turnCard(.decision($0)) }
+                                olderFYI
                             }
                         }
                         if !deferred.isEmpty || !overdue.isEmpty {

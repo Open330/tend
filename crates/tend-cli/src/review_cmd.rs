@@ -409,6 +409,17 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
+    /// Preview Older questions by host and confirm the exact generations.
+    CloseOlder {
+        /// Print the preview without prompting or changing the queue.
+        #[arg(long, conflicts_with = "confirm")]
+        preview: bool,
+        /// Confirm the eligible questions in a previously saved JSON preview.
+        #[arg(long, value_name = "PREVIEW_FILE")]
+        confirm: Option<std::path::PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
     /// One review item in full, with the command that opens each piece of
     /// evidence (git in its recorded checkout, gh for a pull request).
     Show {
@@ -516,11 +527,104 @@ pub(crate) async fn run(args: Args, client: &Client) -> Result<()> {
         },
         Action::Seen { id, host, json } => seen(client, host.as_deref(), &id, json).await,
         Action::Close { id, host, json } => close(client, host.as_deref(), &id, json).await,
+        Action::CloseOlder {
+            preview,
+            confirm,
+            json,
+        } => close_older(client, preview, confirm, json).await,
         Action::Show { id, json } => show(client, &id, json).await,
         Action::Accept(a) => dispose(client, DispositionKind::Accepted, a).await,
         Action::Return(a) => dispose(client, DispositionKind::Returned, a).await,
         Action::Withdraw(a) => dispose(client, DispositionKind::Withdrawn, a).await,
     }
+}
+
+/// Review by host before sending the exact generations back to Tend.
+async fn close_older(
+    client: &Client,
+    preview_only: bool,
+    confirm: Option<std::path::PathBuf>,
+    json: bool,
+) -> Result<()> {
+    use std::io::{IsTerminal as _, Write as _};
+    use tend::collaboration::older::{Outcome, Request, Status, Target};
+
+    let from_file = confirm.is_some();
+    let preview: Outcome = match confirm {
+        Some(path) => serde_json::from_reader(std::fs::File::open(path)?)?,
+        None => {
+            client
+                .home_older(&Request::Preview { selection: None })
+                .await?
+        }
+    };
+    if !from_file {
+        emit_older(&preview, json)?;
+    }
+    let items: Vec<_> = preview
+        .hosts
+        .into_iter()
+        .flat_map(|host| {
+            host.items
+                .into_iter()
+                .filter(|entry| entry.status == Status::Eligible)
+                .map(move |entry| Target {
+                    host: host.host.clone(),
+                    item: entry.item,
+                })
+        })
+        .collect();
+    if preview_only || items.is_empty() {
+        return Ok(());
+    }
+    if !from_file {
+        if json || !std::io::stdin().is_terminal() {
+            return Ok(());
+        }
+        print!("Apply to {} Older items? [y/N] ", items.len());
+        std::io::stdout().flush()?;
+        let mut reply = String::new();
+        std::io::stdin().read_line(&mut reply)?;
+        if !matches!(reply.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            return Ok(());
+        }
+    }
+    let outcome = client.home_older(&Request::Confirm { items }).await?;
+    emit_older(&outcome, json)
+}
+
+fn emit_older(outcome: &tend::collaboration::older::Outcome, json: bool) -> Result<()> {
+    use tend::collaboration::older::Status;
+    if json {
+        println!("{}", serde_json::to_string(outcome)?);
+        return Ok(());
+    }
+    for host in &outcome.hosts {
+        println!("{}", host.host);
+        for receipt in &host.items {
+            let status = match receipt.status {
+                Status::Eligible => "eligible",
+                Status::Removed => "removed",
+                Status::Kept => "kept",
+                Status::Unconfirmed => "unconfirmed",
+            };
+            let detail = receipt
+                .reason
+                .as_deref()
+                .or(receipt.title.as_deref())
+                .unwrap_or("");
+            println!(
+                "  {}  {}  {status}  {detail}",
+                receipt.item.kind.label(),
+                receipt.item.id
+            );
+        }
+    }
+    println!(
+        "{} removed · {} kept · {} unconfirmed",
+        outcome.removed, outcome.kept, outcome.unconfirmed
+    );
+    Ok(())
 }
 
 /// Decided items, newest first, with tend's own closures from a daemon that

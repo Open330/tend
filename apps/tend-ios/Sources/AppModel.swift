@@ -29,6 +29,7 @@ struct PendingDecision: Identifiable, Hashable, Sendable {
     var fyi = false
     var later: LaterCard?
     var older = false
+    var mine = false
     var overdue = false
 
     var id: String {
@@ -456,6 +457,9 @@ final class AppModel {
     var pushFocus: PushPayload?
     /// The decision Your turn should scroll to and mark.
     var focusedDecision: String?
+    var yourTurnShowsAll = false
+
+    var yourTurnShowsMine: Bool { visibleBoard?.turnTargeting == true && !yourTurnShowsAll }
     /// Bumped when a notification asks for Home: the root view selects it
     /// and closes whatever detail covers it.
     private(set) var showHome = 0
@@ -1153,7 +1157,10 @@ final class AppModel {
     /// given, or the same rules applied to what this app read. Decided
     /// history is never counted: it has its own heading.
     func count(_ lane: Lane) -> Int {
-        if let board = visibleBoard { return board.count(lane) }
+        if let board = visibleBoard {
+            if lane == .yourTurn, yourTurnShowsMine { return board.mineCount }
+            return board.count(lane)
+        }
         switch lane {
         case .backlog, .scheduled: return 0
         case .yourTurn: return pending.count
@@ -1545,6 +1552,22 @@ final class AppModel {
             default: break
             }
             return false
+        }
+    }
+
+    func older(_ request: TendOlderRequest) async throws -> TendOlderOutcome {
+        guard let client else { throw DashboardError.signedOut }
+        let started = session
+        let allowed = capability
+        do {
+            let result = try await client.older(request)
+            guard started == session, allowed == capability else { throw DashboardError.signedOut }
+            if case .confirm = request { await refresh() }
+            guard started == session, allowed == capability else { throw DashboardError.signedOut }
+            return result
+        } catch {
+            if started == session, allowed == capability { _ = handle(error, session: started) }
+            throw error
         }
     }
 

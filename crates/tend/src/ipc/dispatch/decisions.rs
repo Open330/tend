@@ -115,6 +115,50 @@ pub(super) async fn handle(
     let pending_audit = &mut turn.pending_audit;
     let response = match body {
         #[cfg(feature = "dashboard")]
+        RequestBody::HomeOlder { request, surface } => {
+            *kind = "home_older";
+            if let Some(error) = refuse_agent_caller(ctx, conn, "Bulk Older").await {
+                return Ok(Flow::Respond(Response::err(error)));
+            }
+            if !matches!(surface.as_str(), "mac" | "cli") {
+                return Ok(Flow::Respond(Response::err("invalid Bulk Older surface")));
+            }
+            match &ctx.home_state {
+                Some(state) => match Box::pin(crate::dashboard::older::run(
+                    state, "owner", false, "owner", &surface, request,
+                ))
+                .await
+                {
+                    Ok(outcome) => Response {
+                        home_older: Some(outcome),
+                        ..Response::ok()
+                    },
+                    Err(error) => Response::err(error),
+                },
+                None => Response::err("Home is not available"),
+            }
+        }
+        RequestBody::DecisionOlder { action } => {
+            *kind = "decision_older";
+            if let Some(error) = refuse_agent_caller(ctx, conn, "Bulk Older").await {
+                return Ok(Flow::Respond(Response::err(error)));
+            }
+            match Box::pin(collaboration::older::on_host(
+                collaboration,
+                store,
+                reviews,
+                action,
+            ))
+            .await
+            {
+                Ok(receipts) => Response {
+                    decision_older: Some(receipts),
+                    ..Response::ok()
+                },
+                Err(error) => Response::err(error),
+            }
+        }
+        #[cfg(feature = "dashboard")]
         RequestBody::HomeTurn { details } => {
             *kind = "home_turn";
             if details {

@@ -301,6 +301,9 @@ struct LaneContent: View {
         .onChange(of: model.focusedDecision) { _, id in
             guard lane == .yourTurn, let id else { return }
             turnFilter = .all
+            if model.yourTurnShowsMine && !model.pending.contains(where: { $0.id == id && $0.mine }) {
+                model.yourTurnShowsAll = true
+            }
             Task { @MainActor in
                 await Task.yield()
                 revealDecision(id)

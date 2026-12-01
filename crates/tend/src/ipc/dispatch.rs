@@ -307,7 +307,9 @@ async fn route(
             ))
         }
         #[cfg(feature = "dashboard")]
-        body @ (RequestBody::HomeTurn { .. } | RequestBody::HomeLater { .. }) => {
+        body @ (RequestBody::HomeTurn { .. }
+        | RequestBody::HomeLater { .. }
+        | RequestBody::HomeOlder { .. }) => {
             Box::pin(decisions::handle(ctx, conn, turn, body)).await
         }
         body @ (RequestBody::ReviewCreate { .. }
@@ -325,6 +327,7 @@ async fn route(
         | RequestBody::StartRecovery { .. }
         | RequestBody::StartFailed { .. }
         | RequestBody::StartSettled { .. }
+        | RequestBody::DecisionOlder { .. }
         | RequestBody::DecisionKeep { .. }
         | RequestBody::DecisionCloseUnanswerable { .. }
         | RequestBody::DecisionSeen { .. }

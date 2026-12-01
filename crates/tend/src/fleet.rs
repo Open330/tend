@@ -136,6 +136,7 @@ pub const FLEET_CLOSE_UNANSWERABLE_CAPABILITY: &str = "fleet_close_unanswerable_
 /// Relay capability: the relay applies [`RelayRequest::DecisionSeen`] on
 /// its host, whose daemon records Seen on an FYI
 /// ([`crate::collaboration::fyi::FYI_CAPABILITY`]).
+pub const FLEET_DECISION_OLDER_CAPABILITY: &str = "fleet_decision_older_v1";
 pub const FLEET_DECISION_SEEN_CAPABILITY: &str = "fleet_decision_seen_v1";
 /// The relay (and, in a daemon's own hello, the controller) carries
 /// `SendPrompt.force` end to end and enforces it through the destination
@@ -177,6 +178,7 @@ pub const FLEET_CAPABILITIES: &[&str] = &[
     FLEET_DECISION_UNANSWERABLE_CAPABILITY,
     FLEET_CLOSE_UNANSWERABLE_CAPABILITY,
     FLEET_DECISION_SEEN_CAPABILITY,
+    FLEET_DECISION_OLDER_CAPABILITY,
 ];
 
 /// Read one UTF-8 line without allowing a peer that withholds `\n` to grow
@@ -712,6 +714,10 @@ pub enum RelayRequest {
     },
     /// Close the relay host's unanswerable questions on this list, as its
     /// operator.
+    DecisionOlder {
+        request_id: String,
+        action: crate::collaboration::older::OnHost,
+    },
     DecisionCloseUnanswerable {
         request_id: String,
         close: FleetCloseUnanswerable,
@@ -827,6 +833,7 @@ impl RelayRequest {
             | Self::TaskFinish { request_id, .. }
             | Self::ReviewDispose { request_id, .. }
             | Self::DecisionKeep { request_id, .. }
+            | Self::DecisionOlder { request_id, .. }
             | Self::DecisionCloseUnanswerable { request_id, .. }
             | Self::DecisionSeen { request_id, .. }
             | Self::DecisionHistory { request_id, .. }
@@ -1010,6 +1017,9 @@ pub enum FleetOperation {
     /// `fleet_close_unanswerable_v1`: close exactly these of the host's
     /// unanswerable questions, revalidated there. A control action; the
     /// outcome is in `decision_close_unanswerable`.
+    DecisionOlder {
+        action: crate::collaboration::older::OnHost,
+    },
     DecisionCloseUnanswerable {
         close: FleetCloseUnanswerable,
     },
@@ -1189,6 +1199,7 @@ impl FleetOperation {
                 | Self::ReviewDispose { .. }
                 | Self::StartRecovery { .. }
                 | Self::DecisionKeep { .. }
+                | Self::DecisionOlder { .. }
                 | Self::DecisionCloseUnanswerable { .. }
                 | Self::DecisionSeen { .. }
                 | Self::CollaborationSend { .. }
@@ -1281,6 +1292,8 @@ pub struct FleetCommandResult {
     /// What `decision_close_unanswerable` closed and skipped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_close_unanswerable: Option<Box<crate::collaboration::subject_check::CloseOutcome>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_older: Option<Vec<crate::collaboration::older::Receipt>>,
     /// What `decision_seen` recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_seen: Option<Box<crate::collaboration::fyi::SeenOutcome>>,
@@ -1315,6 +1328,7 @@ impl FleetCommandResult {
             decision_keep: None,
             decision_seen: None,
             decision_close_unanswerable: None,
+            decision_older: None,
             accepted: true,
             message: Some(message.into()),
             capture: None,
@@ -1380,6 +1394,14 @@ impl FleetCommandResult {
     }
 
     #[must_use]
+    pub fn decision_older(receipts: Vec<crate::collaboration::older::Receipt>) -> Self {
+        Self {
+            decision_older: Some(receipts),
+            ..Self::accepted("Older batch")
+        }
+    }
+
+    #[must_use]
     pub fn decision_close_unanswerable(
         outcome: crate::collaboration::subject_check::CloseOutcome,
     ) -> Self {
@@ -1436,6 +1458,7 @@ impl FleetCommandResult {
             decision_keep: None,
             decision_seen: None,
             decision_close_unanswerable: None,
+            decision_older: None,
             accepted: true,
             message: None,
             capture,
@@ -1472,6 +1495,7 @@ impl FleetCommandResult {
             decision_keep: None,
             decision_seen: None,
             decision_close_unanswerable: None,
+            decision_older: None,
             accepted: true,
             message: None,
             capture,
@@ -1506,6 +1530,7 @@ impl FleetCommandResult {
             decision_keep: None,
             decision_seen: None,
             decision_close_unanswerable: None,
+            decision_older: None,
             accepted: true,
             message: None,
             capture: None,
@@ -1540,6 +1565,7 @@ impl FleetCommandResult {
             decision_keep: None,
             decision_seen: None,
             decision_close_unanswerable: None,
+            decision_older: None,
             accepted: true,
             message: None,
             capture: None,
@@ -1574,6 +1600,7 @@ impl FleetCommandResult {
             decision_keep: None,
             decision_seen: None,
             decision_close_unanswerable: None,
+            decision_older: None,
             accepted: true,
             message: None,
             capture: None,
@@ -1628,6 +1655,7 @@ impl FleetCommandResult {
             decision_keep: None,
             decision_seen: None,
             decision_close_unanswerable: None,
+            decision_older: None,
             accepted: true,
             message: None,
             capture: None,
@@ -1663,6 +1691,7 @@ impl FleetCommandResult {
             decision_keep: None,
             decision_seen: None,
             decision_close_unanswerable: None,
+            decision_older: None,
             accepted: true,
             message: None,
             capture: None,

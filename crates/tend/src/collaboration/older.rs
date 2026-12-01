@@ -1,0 +1,250 @@
+//! Bulk dismissal of the Older questions the operator reviewed.
+
+use serde::{Deserialize, Serialize};
+use time::{Duration, OffsetDateTime};
+
+pub const CAPABILITY: &str = "decision_older_v1";
+pub const MIN_AGE: Duration = Duration::hours(72);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fence {
+    pub id: String,
+    pub kind: Kind,
+    pub generation: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Question,
+    Approval,
+    Result,
+    Fyi,
+}
+
+impl Kind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Question => "Question",
+            Self::Approval => "Approval",
+            Self::Result => "Result",
+            Self::Fyi => "FYI",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Receipt {
+    #[serde(flatten)]
+    pub item: Fence,
+    pub status: Status,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Eligible,
+    Removed,
+    Kept,
+    Unconfirmed,
+}
+
+impl Receipt {
+    pub fn kept(item: Fence, reason: impl Into<String>) -> Self {
+        Self {
+            item,
+            status: Status::Kept,
+            title: None,
+            reason: Some(reason.into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Selection {
+    pub host: String,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Target {
+    pub host: String,
+    pub item: Fence,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Request {
+    Preview {
+        #[serde(default)]
+        selection: Option<Vec<Selection>>,
+    },
+    Confirm {
+        items: Vec<Target>,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HostReceipt {
+    pub host: String,
+    pub items: Vec<Receipt>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Outcome {
+    pub hosts: Vec<HostReceipt>,
+    pub removed: usize,
+    pub kept: usize,
+    pub unconfirmed: usize,
+}
+
+impl Outcome {
+    pub fn new(hosts: Vec<HostReceipt>) -> Self {
+        let mut out = Self {
+            hosts,
+            removed: 0,
+            kept: 0,
+            unconfirmed: 0,
+        };
+        for item in out.hosts.iter().flat_map(|host| &host.items) {
+            match item.status {
+                Status::Removed => out.removed += 1,
+                Status::Kept => out.kept += 1,
+                Status::Unconfirmed => out.unconfirmed += 1,
+                Status::Eligible => {}
+            }
+        }
+        out
+    }
+}
+
+/// Request to the daemon that owns every supplied question.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OnHost {
+    pub items: Vec<Fence>,
+    pub confirm: bool,
+    pub actor: String,
+    pub surface: String,
+}
+
+pub(crate) fn is_old(at: OffsetDateTime, now: OffsetDateTime) -> bool {
+    now - at >= MIN_AGE
+}
+
+/// Non-blocking results from standalone sessions. Work and delegated
+/// results have their own acceptance/finish workflow, even without options.
+pub(crate) fn non_blocking_result(item: &crate::review::ReviewItem) -> bool {
+    use crate::review::ReviewTarget;
+    matches!(item.target, ReviewTarget::Session { .. })
+        && item.bound_by_launch.is_none()
+        && item.decision.as_ref().is_none_or(|decision| {
+            decision.deadline.is_none()
+                && decision
+                    .needed
+                    .as_deref()
+                    .is_none_or(|text| text.trim().is_empty())
+                && decision.options.is_empty()
+        })
+}
+
+const REVIEWED_NOTE: &str = "Marked reviewed in Older.";
+
+pub(crate) async fn on_host(
+    collaboration: &super::CollaborationStore,
+    registry: &crate::state::Store,
+    reviews: &crate::review::ReviewStore,
+    action: OnHost,
+) -> Result<Vec<Receipt>, String> {
+    if !super::fyi::SURFACES.contains(&action.surface.as_str())
+        || action.items.len() > crate::decision_queue::MAX_QUEUE_LIMIT
+    {
+        return Err("invalid Older batch".into());
+    }
+    let mut seen = std::collections::HashSet::new();
+    if !action.items.iter().all(|item| seen.insert(&item.id)) {
+        return Err("each question or result may be listed once".into());
+    }
+    let questions = OnHost {
+        items: action
+            .items
+            .iter()
+            .filter(|item| item.kind != Kind::Result)
+            .cloned()
+            .collect(),
+        ..action.clone()
+    };
+    let mut answers = if questions.items.is_empty() {
+        Vec::new()
+    } else {
+        collaboration
+            .decision_older(registry, questions)
+            .await
+            .map_err(|error| error.to_string())?
+    }
+    .into_iter();
+    let mut receipts = Vec::with_capacity(action.items.len());
+    for item in action.items {
+        if item.kind == Kind::Result {
+            receipts.push(review_result(reviews, item, action.confirm, &action.actor).await);
+        } else if let Some(receipt) = answers.next() {
+            receipts.push(receipt);
+        }
+    }
+    Ok(receipts)
+}
+
+async fn review_result(
+    reviews: &crate::review::ReviewStore,
+    item: Fence,
+    confirm: bool,
+    actor: &str,
+) -> Receipt {
+    use crate::review::{ActorKind, DispositionKind, ReviewActor};
+    let result = match reviews.get(item.id.clone()).await {
+        Ok(result) => result,
+        Err(error) => return Receipt::kept(item, error.to_string()),
+    };
+    if result.generation != item.generation {
+        return Receipt::kept(item, "result changed after it was read");
+    }
+    if !is_old(result.requested_at, OffsetDateTime::now_utc()) || !non_blocking_result(&result) {
+        return Receipt::kept(
+            item,
+            "result still needs its own decision or is no longer Older",
+        );
+    }
+    let note = Some(REVIEWED_NOTE.to_owned());
+    let by = ReviewActor {
+        kind: ActorKind::User,
+        label: Some(actor.into()),
+    };
+    // Withdraw the request for review with an acknowledgement in history.
+    // This uses an existing wire disposition and does not accept the result.
+    let status = if confirm {
+        match reviews
+            .dispose_exact(result.id, DispositionKind::Withdrawn, by, note)
+            .await
+        {
+            Ok(_) => Status::Removed,
+            Err(error) => return Receipt::kept(item, error.to_string()),
+        }
+    } else if result.is_open() {
+        Status::Eligible
+    } else {
+        return Receipt::kept(item, "result is no longer open");
+    };
+    Receipt {
+        item,
+        status,
+        title: Some(result.summary.chars().take(240).collect()),
+        reason: None,
+    }
+}

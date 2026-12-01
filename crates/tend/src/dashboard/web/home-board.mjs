@@ -366,7 +366,8 @@ function decidedUnit(item, host, now) {
   }
   const disposition = item.kind === "review" ? item.disposition || {} : null;
   const homeKey = typeof item.idempotency_key === "string" ? item.idempotency_key : "";
-  const homeOutcome = homeKey.startsWith("home:") ? "reviewed"
+  const olderReviewed = disposition?.kind === "withdrawn" && disposition.note === "Marked reviewed in Older.";
+  const homeOutcome = homeKey.startsWith("home:") || olderReviewed ? "reviewed"
     : homeKey.startsWith("home-sendback:") ? "feedbackSent"
     : homeKey.startsWith("home-answer:") ? "answered" : null;
   const outcome = item.kind === "review" ? homeOutcome || disposition.kind || "decided" : item.status === "completed" ? "answered" : item.status || "answered";
@@ -704,6 +705,7 @@ function serverDecision(item, sections) {
     laterID: item.authority || item.id,
     laterRevision: item.later_revision,
     older: item.older === true,
+    mine: item.mine === true,
     overdue: item.overdue === true,
     project: item.system ? TEND_PROJECT : item.project || unit.project || item.repo || "",
     actionable: item.actionable !== false,
@@ -763,8 +765,12 @@ export function fromServerBoard(server, { history = null, filter = {}, now = Dat
   const keep = (unit) =>
     (!filter.host || unit.host === filter.host || unit.hosts?.includes(filter.host)) && (!filter.project || unit.project === filter.project);
   const result = {};
+  const allTurn = Number.isInteger(server?.counts?.your_turn)
+    ? server.counts.your_turn : lanes.needsYou.filter((unit) => !unit.unanswerable).length;
+  const mine = filter.mine === true && server?.turn_targeting === true;
+  const keepTurn = (unit) => keep(unit) && (!mine || unit.mine === true);
   for (const lane of LANES) {
-    const all = lanes[lane].filter(keep);
+    const all = lanes[lane].filter(lane === "needsYou" ? keepTurn : keep);
     const visible = all.filter((u) => !u.unanswerable);
     // The Mac's folds, outside Your turn: possible helpers, empty
     // sessions, then older than a day; reviewed units hide behind
@@ -791,22 +797,28 @@ export function fromServerBoard(server, { history = null, filter = {}, now = Dat
     const total = Number.isInteger(given) ? given : unfiltered;
     const filtered = Boolean(filter.host || filter.project);
     result[lane] = {
-      count: filtered ? own : total,
-      total: filtered ? total : undefined,
+      count: filtered || (lane === "needsYou" && mine) ? own : total,
+      total: filtered && !(lane === "needsYou" && mine) ? total : undefined,
       groups: groupByProject(shown),
       older: folds.older,
       folds,
       notes: notes[lane],
     };
     if (lane === "needsYou") {
-      result[lane].deferred = deferred.filter(keep);
+      result[lane].deferred = deferred.filter(keepTurn);
       result[lane].overdue = visible.filter((unit) => unit.overdue);
-      result[lane].account = account.filter(keep);
+      result[lane].account = account.filter(keepTurn);
       result[lane].cantAnswer = cantAnswerGroup(all, sections, filter);
       // tendd's unfiltered number when it gives one.
       const given = server?.counts?.cant_answer;
-      if (!filter.host && !filter.project && Number.isInteger(given)) result[lane].cantAnswer.count = Math.max(given, result[lane].cantAnswer.units?.length || 0);
-      result[lane].fyi = fyiGroup(fyi.filter(keep), filter, server?.counts?.fyi);
+      if (!mine && !filter.host && !filter.project && Number.isInteger(given)) result[lane].cantAnswer.count = Math.max(given, result[lane].cantAnswer.units?.length || 0);
+      const scopedFYI = fyi.filter(keepTurn);
+      folds.older.push(...scopedFYI.filter((unit) => unit.older));
+      const recentFYI = scopedFYI.filter((unit) => !unit.older);
+      const totalFYI = server?.counts?.fyi;
+      result[lane].fyi = fyiGroup(recentFYI, filter, !mine && Number.isInteger(totalFYI)
+        ? Math.max(0, totalFYI - (scopedFYI.length - recentFYI.length)) : undefined);
+
     }
     if (lane === "finished") {
       // tendd's one Earlier number (older + stale) when it sends it,
@@ -823,11 +835,14 @@ export function fromServerBoard(server, { history = null, filter = {}, now = Dat
   const local = (server?.hosts || []).find((host) => host.local);
   return {
     server: true,
+    turnTargeting: server?.turn_targeting === true,
+    bulkOlder: server?.bulk_older === true,
+    allTurn,
     scheduled: scheduled.filter((item) => (!filter.host || filter.host === local?.alias)
       && (!filter.project || item.project === filter.project)),
     lanes: result,
     // The badge: Your turn as tendd counts it, never narrowed by a filter.
-    yourTurn: Number.isInteger(counts.your_turn) ? counts.your_turn : lanes.needsYou.filter((u) => !u.unanswerable).length,
+    yourTurn: mine ? lanes.needsYou.filter((unit) => unit.mine && !unit.unanswerable).length : allTurn,
     // tendd's coverage, or (an older tendd) any section cut or unread.
     partial: counts.coverage ? counts.coverage === "partial" : sections.some((s) => s.truncated || (s.unavailable || []).length),
     projects: Array.isArray(server?.projects) ? server.projects : [],

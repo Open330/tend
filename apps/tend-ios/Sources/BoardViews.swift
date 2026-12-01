@@ -279,10 +279,29 @@ struct BoardYourTurn: View {
     let revealDecision: (String) -> Void
     @Environment(AppModel.self) private var model
     @State private var showsOlder = false
+    @State private var olderSelection: [TendOlderSelection]?
     @State private var showsDeferred = false
     @State private var showsAccount = false
 
     var body: some View {
+        Group { content }
+            .sheet(isPresented: Binding(get: { olderSelection != nil }, set: { if !$0 { olderSelection = nil } })) {
+                if let olderSelection {
+                    TendOlderSheet(selection: olderSelection) { try await model.older($0) }
+                }
+            }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if board.turnTargeting {
+            Picker("Your turn scope", selection: Bindable(model).yourTurnShowsAll) {
+                Text("Mine").tag(false)
+                Text("All (\(board.count(.yourTurn)))").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .accessibilityIdentifier("turnScope")
+        }
         if board.allClear {
             if model.showsFirstRun {
                 FirstRunEmpty()
@@ -316,12 +335,14 @@ struct BoardYourTurn: View {
                 .foregroundStyle(TendPalette.orange)
                 .accessibilityIdentifier("undecoded")
         }
-        let older = board.older.filter { filter.includes($0.turnCategory) }
-        let overdue = board.overdue.filter { filter.includes($0.turnCategory) }
-        let deferred = board.deferred.filter { filter.includes($0.turnCategory) }
-        let account = board.needsAccount.filter { filter.includes($0.turnCategory) }
+        let olderFYI = filter == .all && board.bulkOlder
+            ? model.fyi.filter { $0.older && (!model.yourTurnShowsMine || $0.mine) } : []
+        let older = board.older.filter(matches) + olderFYI.map(BoardItem.decision)
+        let overdue = board.overdue.filter(matches)
+        let deferred = board.deferred.filter(matches)
+        let account = board.needsAccount.filter(matches)
         let rows = self.rows
-        if filter != .all, !board.allClear, rows.isEmpty, older.isEmpty, overdue.isEmpty, deferred.isEmpty, account.isEmpty {
+        if (filter != .all || model.yourTurnShowsMine), !board.allClear, rows.isEmpty, older.isEmpty, overdue.isEmpty, deferred.isEmpty, account.isEmpty {
             Empty(text: String(localized: "No matching decisions"))
         }
         ForEach(rows) { row in
@@ -335,7 +356,29 @@ struct BoardYourTurn: View {
         if !older.isEmpty {
             fold("Older (\(older.count))", isExpanded: $showsOlder)
             if showsOlder {
-                ForEach(older) { BoardItemView(item: $0) }
+                if board.bulkOlder {
+                    Button("Close up to \(older.count)…") {
+                        olderSelection = older.compactMap { entry in
+                            guard case .decision(let decision) = entry else { return nil }
+                            let id: String
+                            switch decision.kind {
+                            case .question(let question): id = question.requestID
+                            case .result(let result): id = result.id
+                            case .waiting: return nil
+                            }
+                            return TendOlderSelection(host: decision.host, id: id)
+                        }
+                    }
+                    .accessibilityIdentifier("olderPreview")
+                }
+                ForEach(older) { item in
+                    if case .decision(let decision) = item, decision.fyi {
+                        FYIRow(decision: decision)
+                        LaterButton(card: decision.later)
+                    } else {
+                        BoardItemView(item: item)
+                    }
+                }
             }
         }
         if !deferred.isEmpty || !overdue.isEmpty {
@@ -371,16 +414,20 @@ struct BoardYourTurn: View {
             }
         }
         if filter == .all {
-            FYIGroup()
-            CantAnswerGroup()
+            FYIGroup(excludesOlder: board.bulkOlder, mine: model.yourTurnShowsMine)
+            if !model.yourTurnShowsMine { CantAnswerGroup() }
         }
+    }
+
+    private func matches(_ item: BoardItem) -> Bool {
+        filter.includes(item.turnCategory) && (!model.yourTurnShowsMine || item.mine)
     }
 
     /// Give the lane's LazyVStack a stable, single child for each row so
     /// one large project does not materialize every card at once.
     private var rows: [Row] {
         let groups = (board.lanes[.yourTurn] ?? []).compactMap { group -> BoardGroup? in
-            let items = group.items.filter { filter.includes($0.turnCategory) }
+            let items = group.items.filter(matches)
             return items.isEmpty ? nil : BoardGroup(project: group.project, system: group.system, items: items)
         }
         return groups.flatMap { group in

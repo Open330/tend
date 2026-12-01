@@ -1005,6 +1005,7 @@ fn device_decision(item: &Map<String, Value>) -> Value {
     for field in [
         "host",
         "actionable",
+        "mine",
         "attention",
         "repo",
         "system",
@@ -1116,6 +1117,8 @@ pub(super) fn device_board(board: &Value, history: Option<&Value>) -> Value {
         },
         "decided": decided,
         "decision_hosts": board.get("decision_hosts").map(bounded_tree),
+        "turn_targeting": board.get("turn_targeting"),
+        "bulk_older": board.get("bulk_older"),
         "agent_count": board.get("agent_count"),
         // Numbers only (apps/shared/Design/COUNTS.md): the lanes above may
         // be cut to fit, these never are.

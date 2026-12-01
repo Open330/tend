@@ -33,6 +33,42 @@ impl Client {
         field(&response, "home_turn")
     }
 
+    pub async fn home_older(
+        &self,
+        request: &crate::collaboration::older::Request,
+    ) -> Result<crate::collaboration::older::Outcome, RuntimeError> {
+        let request = serde_json::json!({
+            "protocol": PROTOCOL_VERSION, "kind": "home_older", "surface": "cli",
+            "request": request,
+        });
+        self.older_response(&request, "home_older", Duration::from_secs(35))
+            .await
+    }
+
+    pub async fn decision_older(
+        &self,
+        action: &crate::collaboration::older::OnHost,
+    ) -> Result<Vec<crate::collaboration::older::Receipt>, RuntimeError> {
+        let request = serde_json::json!({
+            "protocol": PROTOCOL_VERSION, "kind": "decision_older", "action": action,
+        });
+        self.older_response(&request, "decision_older", Duration::from_secs(9))
+            .await
+    }
+
+    async fn older_response<T: serde::de::DeserializeOwned>(
+        &self,
+        request: &serde_json::Value,
+        name: &str,
+        timeout: Duration,
+    ) -> Result<T, RuntimeError> {
+        let response = self.call_with_timeout(request, timeout).await?;
+        if !response["ok"].as_bool().unwrap_or(false) {
+            return Err(super::response_error(&response));
+        }
+        field(&response, name)
+    }
+
     /// Store a deferral for the card revision the local operator read.
     pub async fn home_later(
         &self,

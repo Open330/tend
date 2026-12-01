@@ -68,6 +68,7 @@ impl Store {
             &mut board,
             operators.get(actor),
             decide_only,
+            decide_only || actor == "owner",
             OffsetDateTime::now_utc(),
         );
         board
@@ -139,7 +140,7 @@ impl Store {
     }
 }
 
-pub(super) fn cards<'a>(board: &'a Value, lane: &str) -> impl Iterator<Item = &'a Value> {
+pub(crate) fn cards<'a>(board: &'a Value, lane: &str) -> impl Iterator<Item = &'a Value> {
     board["lanes"][lane]["groups"]
         .as_array()
         .into_iter()
@@ -220,7 +221,14 @@ fn revision(card: &Value) -> String {
 }
 
 fn older(card: &Value, now: OffsetDateTime) -> bool {
-    if card["entry"]["kind"] != "human_request" || deadline(card).is_some() {
+    let entry = &card["entry"];
+    let eligible_kind = match entry["kind"].as_str() {
+        Some("human_request") => true,
+        Some("review") => serde_json::from_value::<crate::review::ReviewItem>(entry.clone())
+            .is_ok_and(|item| crate::collaboration::older::non_blocking_result(&item)),
+        _ => false,
+    };
+    if !eligible_kind || deadline(card).is_some() {
         return false;
     }
     let update = card["entry"]["updates"]
@@ -231,7 +239,7 @@ fn older(card: &Value, now: OffsetDateTime) -> bool {
             .and_then(|u| str_of(u, "at"))
             .or_else(|| str_of(card, "since")),
     )
-    .is_some_and(|at| now - at >= Duration::hours(72))
+    .is_some_and(|at| crate::collaboration::older::is_old(at, now))
 }
 
 fn active_mark<'a>(
@@ -257,7 +265,13 @@ fn lane(items: Vec<Value>, count: usize) -> Value {
     )).collect())})
 }
 
-fn apply(board: &mut Value, marks: Option<&Marks>, decide_only: bool, now: OffsetDateTime) {
+fn apply(
+    board: &mut Value,
+    marks: Option<&Marks>,
+    decide_only: bool,
+    targeted: bool,
+    now: OffsetDateTime,
+) {
     let mut deferred = Vec::new();
     let mut turn = Vec::new();
     let mut fyi = Vec::new();
@@ -273,6 +287,16 @@ fn apply(board: &mut Value, marks: Option<&Marks>, decide_only: bool, now: Offse
         }
         let mut card = card.clone();
         card["later_revision"] = json!(revision(&card));
+        if targeted {
+            // A console decision that this operator/device can act on.
+            // No ownership is inferred from a pane, its title, or project.
+            card["mine"] = json!(
+                card["actionable"] == true
+                    && !(decide_only
+                        && card["entry"]["from_session_id"]
+                            == crate::collaboration::start_failed::START_FAILED_SESSION)
+            );
+        }
         if let Some(mark) = active_mark(marks, &card, now) {
             card["deferred_until"] = json!(format_time(
                 mark.until.into_iter().chain(deadline(&card)).min()
@@ -281,6 +305,9 @@ fn apply(board: &mut Value, marks: Option<&Marks>, decide_only: bool, now: Offse
         } else if card["needs_account"] == true {
             account.push(project_for_scope(card, decide_only));
         } else if card["attention"] == "fyi" {
+            if older(&card, now) {
+                card["older"] = json!(true);
+            }
             fyi.push(project_for_scope(card, decide_only));
         } else {
             if card.pointer("/entry/unanswerable").is_none() {
@@ -300,6 +327,8 @@ fn apply(board: &mut Value, marks: Option<&Marks>, decide_only: bool, now: Offse
             turn.push(project_for_scope(card, decide_only));
         }
     }
+    board["turn_targeting"] = json!(targeted);
+    board["bulk_older"] = json!(true);
     board["counts"]["your_turn"] = json!(your_turn);
     board["counts"]["actionable"] = json!(actionable);
     board["counts"]["fyi"] = json!(fyi.len());
@@ -388,6 +417,7 @@ pub fn turn_summary(board: &Value, details: bool) -> Value {
         .filter_map(|host| str_of(host, "alias"))
         .collect();
     json!({
+        "bulk_older": board["bulk_older"],
         "counts": board["counts"], "cards": cards, "partial_hosts": partial_hosts,
         "has_remote_hosts": has_remote_hosts, "local_partial": local_partial,
     })
@@ -436,7 +466,7 @@ mod tests {
     #[test]
     fn duplicate_relay_offline_host_and_older_folds_keep_one_count() {
         let (mut board, now) = fixture();
-        apply(&mut board, None, false, now);
+        apply(&mut board, None, false, false, now);
         assert_eq!(board["counts"]["your_turn"], 4);
         assert_eq!(board["counts"]["coverage"], "partial");
         assert_eq!(board["counts"]["older"], 1);
@@ -462,7 +492,7 @@ mod tests {
             },
         )]);
         let mut deferred = board.clone();
-        apply(&mut deferred, Some(&marks), false, now);
+        apply(&mut deferred, Some(&marks), false, false, now);
         assert_eq!(deferred["counts"]["your_turn"], 3);
         assert_eq!(
             card(&deferred, "deferred", "deadline")["deferred_until"],
@@ -470,7 +500,13 @@ mod tests {
         );
 
         let mut due = board.clone();
-        apply(&mut due, Some(&marks), false, now + Duration::minutes(30));
+        apply(
+            &mut due,
+            Some(&marks),
+            false,
+            false,
+            now + Duration::minutes(30),
+        );
         assert_eq!(due["counts"]["your_turn"], 4);
         assert_eq!(due["counts"]["deferred"], 0);
         assert_eq!(due["counts"]["overdue"], 1);
@@ -546,7 +582,7 @@ mod tests {
             {"type": "unit", "id": "work:other", "authority": "work:other"},
             {"type": "unit", "id": "work:cap", "authority": "work:cap", "needs_account": true},
         ]}]}}});
-        apply(&mut board, None, true, OffsetDateTime::now_utc());
+        apply(&mut board, None, true, true, OffsetDateTime::now_utc());
         assert_eq!(board["counts"]["your_turn"], 1);
         let card = cards(&board, "needs_you").next().unwrap();
         assert!(card.get("agents").is_none());

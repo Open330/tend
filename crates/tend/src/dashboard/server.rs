@@ -538,6 +538,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/decisions/keep", post(super::decisions::keep_handler))
         .route("/api/decisions/seen", post(super::decisions::seen_handler))
         .route("/api/decisions/later", post(super::home::later_handler))
+        .route("/api/decisions/older", post(super::older::handler))
         .route("/api/decisions/turn", get(super::home::turn_handler))
         .route(
             "/api/decisions/close-unanswerable",
@@ -1454,6 +1455,7 @@ async fn fleet_command_handler(
         request.operation,
         FleetOperation::DecisionKeep { .. }
             | FleetOperation::DecisionCloseUnanswerable { .. }
+            | FleetOperation::DecisionOlder { .. }
             | FleetOperation::DecisionSeen { .. }
     ) {
         return (

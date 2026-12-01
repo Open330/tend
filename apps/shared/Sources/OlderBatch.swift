@@ -1,0 +1,183 @@
+import SwiftUI
+
+struct TendOlderSelection: Hashable, Sendable {
+    let host: String
+    let id: String
+}
+
+enum TendOlderRequest: Sendable {
+    case preview([TendOlderSelection])
+    case confirm([TendOlderOutcome.Target])
+
+    var wire: [String: Any] {
+        switch self {
+        case .preview(let selection):
+            return ["action": "preview", "selection": selection.map { ["host": $0.host, "id": $0.id] }]
+        case .confirm(let targets):
+            return ["action": "confirm", "items": targets.map(\.wire)]
+        }
+    }
+}
+
+struct TendOlderOutcome: Decodable, Sendable {
+    enum Kind: String, Decodable, Sendable, CaseIterable {
+        case question, approval, result, fyi
+
+        func countLabel(_ count: Int) -> String {
+            switch self {
+            case .question: String(localized: "Questions (\(count))")
+            case .approval: String(localized: "Approvals (\(count))")
+            case .result: String(localized: "Results (\(count))")
+            case .fyi: String(localized: "FYIs (\(count))")
+            }
+        }
+    }
+
+    enum Status: String, Decodable, Sendable {
+        case eligible, removed, kept, unconfirmed
+
+        var label: String {
+            switch self {
+            case .eligible: String(localized: "Eligible")
+            case .removed: String(localized: "Removed")
+            case .kept: String(localized: "Kept")
+            case .unconfirmed: String(localized: "Unconfirmed")
+            }
+        }
+    }
+
+    struct Item: Decodable, Identifiable, Sendable {
+        let id: String
+        let kind: Kind
+        let generation: UInt64
+        let title: String?
+        let status: Status
+        let reason: String?
+    }
+
+    struct Host: Decodable, Identifiable, Sendable {
+        let host: String
+        let items: [Item]
+
+        var id: String { host }
+    }
+
+    struct Target: Sendable {
+        let host: String
+        let item: Item
+
+        var wire: [String: Any] {
+            ["host": host, "item": ["id": item.id, "kind": item.kind.rawValue, "generation": item.generation]]
+        }
+    }
+
+    let hosts: [Host]
+    let removed: Int
+    let kept: Int
+    let unconfirmed: Int
+
+    var eligible: [Target] {
+        hosts.flatMap { host in
+            host.items.filter { $0.status == .eligible }.map { Target(host: host.host, item: $0) }
+        }
+    }
+}
+
+struct TendOlderSheet: View {
+    let selection: [TendOlderSelection]
+    let perform: @MainActor (TendOlderRequest) async throws -> TendOlderOutcome
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var preview: TendOlderOutcome?
+    @State private var result: TendOlderOutcome?
+    @State private var busy = true
+    @State private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Review Older items").font(.headline)
+            if let error {
+                Text(verbatim: error).foregroundStyle(.secondary)
+            }
+            if busy {
+                ProgressView()
+            }
+            if let outcome = result ?? preview {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        ForEach(outcome.hosts) { host in
+                            let items = result == nil ? host.items.filter { $0.status == .eligible } : host.items
+                            if !items.isEmpty {
+                                hostRows(host.host, items: items, showReceipts: result != nil)
+                            }
+                        }
+                        if result != nil {
+                            Text("\(outcome.removed) removed · \(outcome.kept + (preview?.kept ?? 0)) kept")
+                            if outcome.unconfirmed > 0 {
+                                Text("\(outcome.unconfirmed) unconfirmed")
+                            }
+                        } else {
+                            Text("\(outcome.kept) will be kept.")
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            HStack {
+                Button(result == nil ? String(localized: "Cancel") : String(localized: "Done")) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Spacer()
+                if result == nil || (result?.unconfirmed ?? 0) > 0, let items = preview?.eligible, !items.isEmpty {
+                    Button(error == nil && result == nil ? String(localized: "Close or mark reviewed (\(items.count))") : String(localized: "Retry")) {
+                        Task { await submit(items) }
+                    }
+                    .disabled(busy)
+                }
+            }
+        }
+        .padding(20)
+        #if os(macOS)
+        .frame(minWidth: 440, minHeight: 260)
+        #endif
+        .task {
+            do {
+                preview = try await perform(.preview(selection))
+            } catch {
+                self.error = error.localizedDescription
+            }
+            busy = false
+        }
+        .interactiveDismissDisabled(busy)
+    }
+
+    @ViewBuilder
+    private func hostRows(_ host: String, items: [TendOlderOutcome.Item], showReceipts: Bool) -> some View {
+        Text(verbatim: host).font(.headline)
+        let counts = TendOlderOutcome.Kind.allCases.compactMap { kind -> String? in
+            let count = items.filter { $0.kind == kind }.count
+            return count > 0 ? kind.countLabel(count) : nil
+        }
+        Text(verbatim: counts.joined(separator: " · ")).font(.caption)
+        ForEach(items) { item in
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: item.title ?? item.id)
+                if item.title != nil { Text(verbatim: item.id).font(.caption).foregroundStyle(.secondary) }
+                if showReceipts {
+                    Text(verbatim: [item.status.label, item.reason].compactMap { $0 }.joined(separator: " · "))
+                        .font(.caption)
+                }
+            }
+        }
+    }
+
+    private func submit(_ items: [TendOlderOutcome.Target]) async {
+        busy = true
+        error = nil
+        defer { busy = false }
+        do {
+            result = try await perform(.confirm(items))
+        } catch {
+            self.error = String(localized: "Tend could not confirm the outcome. Retry to check the same items.")
+        }
+    }
+}

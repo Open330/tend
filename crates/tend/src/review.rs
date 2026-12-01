@@ -1820,6 +1820,77 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn older_marks_only_standalone_non_blocking_results_reviewed() {
+        use crate::collaboration::{
+            older::{self, Fence, Kind, OnHost, Status},
+            CollaborationStore,
+        };
+        let reviews = ReviewStore::in_memory();
+        let items = reviews
+            .with(|connection| {
+                let at = OffsetDateTime::now_utc() - time::Duration::days(4);
+                let plain = create(
+                    connection,
+                    claim(session("standalone"), None),
+                    None,
+                    None,
+                    at,
+                )?;
+                let mut options = claim(session("decision"), None);
+                options.decision = Some(crate::decision::Decision {
+                    options: vec!["Deploy".into()],
+                    ..crate::decision::Decision::default()
+                });
+                let blocking = create(connection, options, None, None, at)?;
+                Ok([plain, blocking])
+            })
+            .await
+            .unwrap();
+        let collaboration = CollaborationStore::in_memory(Default::default());
+        let registry = crate::state::Store::default();
+        let request = OnHost {
+            items: items
+                .iter()
+                .map(|item| Fence {
+                    id: item.id.clone(),
+                    kind: Kind::Result,
+                    generation: item.generation,
+                })
+                .collect(),
+            confirm: false,
+            actor: "operator".into(),
+            surface: "web".into(),
+        };
+        let read = |confirm| {
+            older::on_host(
+                &collaboration,
+                &registry,
+                &reviews,
+                OnHost {
+                    confirm,
+                    ..request.clone()
+                },
+            )
+        };
+        let preview = read(false).await.unwrap();
+        assert_eq!(preview[0].status, Status::Eligible);
+        assert_eq!(preview[1].status, Status::Kept);
+        assert!(reviews.get(items[0].id.clone()).await.unwrap().is_open());
+        let result = read(true).await.unwrap();
+        assert_eq!(result[0].status, Status::Removed);
+        assert_eq!(result[1].status, Status::Kept);
+        let recorded = reviews.get(items[0].id.clone()).await.unwrap();
+        assert!(recorded.work_close.is_none());
+        let disposition = recorded.disposition.unwrap();
+        assert_eq!(disposition.kind, DispositionKind::Withdrawn);
+        assert_eq!(
+            disposition.note.as_deref(),
+            Some("Marked reviewed in Older.")
+        );
+        assert!(reviews.get(items[1].id.clone()).await.unwrap().is_open());
+    }
+
     fn page(open_only: bool, limit: usize, offset: usize) -> ReviewQuery {
         ReviewQuery {
             open_only,

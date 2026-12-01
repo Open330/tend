@@ -551,6 +551,14 @@ impl LocalTask {
                     .map(FleetCommandResult::decision_seen)
                     .map_err(|error| error.to_string())
             }
+            FleetOperation::DecisionOlder { action } => {
+                audit_operation(LOCAL_HOST_ALIAS, "decision_older", action.items.len());
+                self.client
+                    .decision_older(&action)
+                    .await
+                    .map(FleetCommandResult::decision_older)
+                    .map_err(|error| error.to_string())
+            }
             FleetOperation::DecisionCloseUnanswerable { close } => {
                 audit_operation(
                     LOCAL_HOST_ALIAS,
@@ -910,6 +918,9 @@ fn unanswerable_refusal(
 ) -> Option<String> {
     let has = |capability: &str| hello.capabilities.iter().any(|c| c == capability);
     match operation {
+        FleetOperation::DecisionOlder { .. } if !has(tend::fleet::FLEET_DECISION_OLDER_CAPABILITY) => {
+            Some(format!("host '{alias}' cannot use Bulk Older over Fleet; upgrade tend on that host"))
+        }
         FleetOperation::DecisionKeep { .. } | FleetOperation::DecisionCloseUnanswerable { .. }
             if !has(FLEET_DECISION_UNANSWERABLE_CAPABILITY) =>
         {
@@ -2076,6 +2087,14 @@ impl HostTask {
                                 PendingRequest::new(PendingReply::Command(command.reply), command_timeout),
                             );
                             RelayRequest::DecisionSeen { request_id: id, seen }
+                        }
+                        FleetOperation::DecisionOlder { action } => {
+                            audit_operation(&self.alias, "decision_older", action.items.len());
+                            pending.insert(
+                                id.clone(),
+                                PendingRequest::new(PendingReply::Command(command.reply), command_timeout),
+                            );
+                            RelayRequest::DecisionOlder { request_id: id, action }
                         }
                         FleetOperation::DecisionCloseUnanswerable { close } => {
                             audit_operation(

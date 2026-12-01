@@ -39,6 +39,8 @@ const state = {
   selected: null,
   lane: "needsYou",
   turnFilter: "all",
+  allTurns: false,
+  olderBatch: null,
   layout: "emphasis",
   /// Which page of the shell is showing: home, explore or settings.
   route: "home",
@@ -1340,6 +1342,20 @@ function renderLane(lane, data) {
     body.append(line);
   }
   if (lane === "needsYou") {
+    if (state.board?.turnTargeting) {
+      const scope = el("div", "turn-filters");
+      const choices = [[S.mine, false], [S.allTurns(state.board.allTurn), true]];
+      for (const [label, all] of choices) {
+        const control = button(label, () => {
+          state.allTurns = all;
+          if (!state.olderBatch?.busy) state.olderBatch = null;
+          render();
+        }, "btn ghost small");
+        control.setAttribute("aria-pressed", String(state.allTurns === all));
+        scope.append(control);
+      }
+      body.append(scope);
+    }
     const kept = keptNotices();
     if (kept) body.append(kept);
   }
@@ -1384,6 +1400,9 @@ function renderLane(lane, data) {
   // One "Earlier" row: everything idle over a day, folded, never closed.
   if (lane === "needsYou") {
     fold(data.older, open.older, S.olderCount, S.hideOlder, () => (open.older = !open.older));
+    if (state.board?.bulkOlder && ((open.older && data.older?.length && canDecide()) || state.olderBatch)) {
+      body.append(olderBatch(data.older || []));
+    }
     const deferred = data.deferred || [];
     const overdue = data.overdue || [];
     if (deferred.length || overdue.length) {
@@ -1531,6 +1550,76 @@ function cantAnswerReport() {
     render();
   }, "btn ghost small"));
   return box;
+}
+
+function olderBatch(older) {
+  const box = el("div", "cant-answer-report");
+  const selection = older.map(({ host, id }) => ({ host, id }));
+  const batch = state.olderBatch;
+  if (!batch) {
+    box.append(button(S.olderPreview(older.length), () => loadOlder({ action: "preview", selection }), "btn ghost small"));
+    return box;
+  }
+  if (batch.busy) {
+    box.append(el("p", "lane-note", S.loading));
+    return box;
+  }
+  const outcome = batch.outcome;
+  const isPreview = batch.request.action === "preview";
+  if (batch.error) box.append(el("p", "lane-note", batch.error));
+  const items = [];
+  for (const host of outcome?.hosts || []) {
+    const shown = isPreview ? host.items.filter((item) => item.status === "eligible") : host.items;
+    if (!shown.length) continue;
+    const counts = Object.keys(S.olderKinds).flatMap((kind) => {
+      const n = shown.filter((item) => item.kind === kind).length;
+      return n ? [`${S.olderKinds[kind]} (${n})`] : [];
+    });
+    box.append(el("strong", "project", `${host.host} · ${counts.join(" · ")}`));
+    const rows = el("ul", "older-receipts");
+    for (const item of shown) {
+      items.push({ host: host.host, item: { id: item.id, kind: item.kind, generation: item.generation } });
+      const receipt = [item.title || item.id, item.title ? item.id : null,
+        isPreview ? null : S.olderStatuses[item.status], item.reason].filter(Boolean);
+      rows.append(el("li", null, receipt.join(" · ")));
+    }
+    box.append(rows);
+  }
+  if (outcome) {
+    const summary = isPreview ? S.olderExcluded(outcome.kept) : S.olderReport(outcome.removed, outcome.kept + batch.excluded, outcome.unconfirmed);
+    box.append(el("p", "lane-note", summary));
+  }
+  if (isPreview && items.length && canDecide()) {
+    box.append(button(S.olderApply(items.length), () => loadOlder({ action: "confirm", items }, outcome.kept), "btn small"));
+  }
+  if (!isPreview && (batch.error || outcome?.unconfirmed > 0) && canDecide()) {
+    box.append(button(S.retry, () => loadOlder(batch.request, batch.excluded), "btn small"));
+  }
+  box.append(button(isPreview ? S.cancel : S.dismissReport, () => {
+    state.olderBatch = null;
+    render();
+  }, "btn ghost small"));
+  return box;
+}
+
+async function loadOlder(request, excluded = 0) {
+  if (!canDecide()) return;
+  const batch = { request, excluded, busy: true };
+  state.olderBatch = batch;
+  render();
+  try {
+    const outcome = await write("/api/decisions/older", request);
+    if (state.olderBatch !== batch) return;
+    batch.outcome = outcome;
+    if (request.action === "confirm") setTimeout(refresh, 400);
+  } catch (error) {
+    if (state.olderBatch !== batch) return;
+    if (error.auth) return lostAccess(error);
+    batch.error = request.action === "confirm" ? S.olderLost : error.message;
+  } finally {
+    batch.busy = false;
+    render();
+  }
 }
 
 function cantAnswerRow(unit) {
@@ -3465,6 +3554,8 @@ function dropPrivate() {
   state.drafts.clear();
   state.replyDrafts.clear();
   state.results.clear();
+  state.olderBatch = null;
+  state.allTurns = false;
   // Signed out, expired or downgraded: what this browser kept goes too.
   clearPending(storage());
   state.kept = { identity: null };
@@ -3634,6 +3725,7 @@ async function poll() {
   }
   if (narrowed && !canWrite()) {
     state.composer = null;
+    state.olderBatch = null;
     $("start-dialog").close?.();
   }
   // Explore and Settings need the full dashboard (operator reads): where
@@ -3649,7 +3741,7 @@ function currentBoard({ filtered = true } = {}) {
   const now = Date.now();
   const filter = filtered ? state.filter : {};
   if (state.data.server) {
-    return fromServerBoard(state.data.server, { history: state.data.history, filter, now, showReviewed: filtered ? state.folds.reviewed : true });
+    return fromServerBoard(state.data.server, { history: state.data.history, filter: { ...filter, mine: filtered && !state.allTurns }, now, showReviewed: filtered ? state.folds.reviewed : true });
   }
   return buildBoard({ ...state.data, now, filter });
 }

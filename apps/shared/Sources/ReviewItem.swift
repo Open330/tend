@@ -122,7 +122,12 @@ struct TendReviewItem: Decodable, Hashable, Identifiable, Sendable {
         }
     }
 
-    var homeAction: HomeAction? { HomeAction.of(key: idempotencyKey) }
+    var homeAction: HomeAction? {
+        if disposition?.kind == "withdrawn", disposition?.note == "Marked reviewed in Older." {
+            return .looksGood
+        }
+        return HomeAction.of(key: idempotencyKey)
+    }
 
     /// Who asked, as they declared it (not verified).
     var askedBy: String {
