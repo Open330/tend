@@ -15,21 +15,9 @@ pub(super) async fn handle(
     let stopping = &mut conn.stopping;
     let kind = &mut turn.kind;
     let response = match body {
-        RequestBody::FleetSnapshot { selector } => {
+        RequestBody::FleetSnapshot { selector, hosts } => {
             *kind = "fleet_snapshot";
-            match fleet {
-                Some(fleet) => match selector
-                    .as_deref()
-                    .map(str::parse::<LabelSelector>)
-                    .transpose()
-                {
-                    Ok(selector) => {
-                        Response::with_fleet(fleet.store.snapshot_selected(selector.as_ref()).await)
-                    }
-                    Err(error) => Response::err(format!("invalid label selector: {error}")),
-                },
-                None => Response::err("fleet is not enabled in tendd"),
-            }
+            fleet_snapshot(fleet.as_ref(), selector.as_deref(), hosts.as_deref()).await
         }
         RequestBody::FleetCommand { host, operation } => {
             *kind = "fleet_command";
@@ -113,4 +101,28 @@ pub(super) async fn handle(
         other => unreachable!("dispatch routed {other:?} to fleet_ops"),
     };
     Ok(Flow::Respond(response))
+}
+
+/// The selected Fleet, optionally only `hosts`, with each host's content
+/// stamp (`fleet_host_revisions_v1`).
+async fn fleet_snapshot(
+    fleet: Option<&FleetRuntime>,
+    selector: Option<&str>,
+    hosts: Option<&[String]>,
+) -> Response {
+    let Some(fleet) = fleet else {
+        return Response::err("fleet is not enabled in tendd");
+    };
+    match selector.map(str::parse::<LabelSelector>).transpose() {
+        Ok(selector) => {
+            let (snapshot, revisions) = fleet
+                .store
+                .snapshot_with_revisions(selector.as_ref(), hosts)
+                .await;
+            let mut response = Response::with_fleet(snapshot);
+            response.fleet_revisions = Some(revisions);
+            response
+        }
+        Err(error) => Response::err(format!("invalid label selector: {error}")),
+    }
 }

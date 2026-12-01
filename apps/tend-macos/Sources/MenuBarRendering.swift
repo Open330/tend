@@ -45,6 +45,19 @@ enum TendMenuBarPolling {
         }.min() ?? 0
     }
 
+    /// How often caps and usage are re-read without a daemon snapshot.
+    static let statusRefresh: TimeInterval = 15
+    /// A pointer still this long, with nothing hovered or animating, rests:
+    /// the timer stops and mouse-moved events say when it moves again.
+    static let restAfter: TimeInterval = 1
+
+    /// After the monitors missed a move, polling continues this long.
+    static let missBackoff: TimeInterval = 60
+
+    static func rests(busy: Bool, sinceMove: TimeInterval, sinceMiss: TimeInterval = .infinity) -> Bool {
+        !busy && sinceMove >= restAfter && sinceMiss >= missBackoff
+    }
+
     static func refreshUsage(chipShown: Bool, lastAttempt: Date, lastSuccess: Date?, now: Date) -> Bool {
         chipShown && now.timeIntervalSince(max(lastAttempt, lastSuccess ?? .distantPast)) >= 120
     }

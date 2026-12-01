@@ -278,7 +278,14 @@ snapshot. The server installs the stream before acknowledging it and the
 client then performs a fresh snapshot, closing the startup race. Refreshes are
 coalesced for 75 ms and capped at four snapshots per second. With a current
 daemon it performs a slow 15-second reconciliation poll; an older daemon that
-does not advertise `fleet_subscribe` falls back to one-second polling. Idle
+does not advertise `fleet_subscribe` falls back to one-second polling. A daemon
+with `fleet_host_revisions_v1` stamps every published host change with a
+`content_revision` (one counter per daemon, seeded with its start time, so it
+keeps rising across restarts); `fleet_snapshot` accepts a `hosts` list and
+returns `fleet_revisions`, each host's stamp read under the same lock as the
+snapshot. A client holding a host at an equal or newer stamp skips the
+update; otherwise it reads just that host. Silent bookkeeping (timestamps,
+latency) never moves a stamp; a silent change of state or error is published. Idle
 frames redraw at most once per second, while input and state changes repaint
 immediately.
 

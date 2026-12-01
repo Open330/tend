@@ -605,10 +605,18 @@ and resize control remain responsive while that lane waits.
 ## Event-driven refresh and render budget
 
 Tend.app opens compact `fleet_subscribe`, `pipeline_subscribe`, and
-`ask_subscribe` streams after its initial coherent load. Host update bursts
-are coalesced for 75 ms and capped at four snapshot reads per second. A slow
-15-second full reconciliation repairs stream disconnects and lag gaps; it is
-not the primary freshness path. Collaboration revisions travel per host, so
+`ask_subscribe` streams after its initial coherent load, and re-reads each
+stream's data once whenever that stream is acknowledged. Host update bursts
+are coalesced for 75 ms and capped at four snapshot reads per second. With
+`fleet_host_revisions_v1`, every Fleet update names the host's content stamp:
+an update at or below the stamp the app already holds is skipped, and
+otherwise only the changed hosts are read (`fleet_snapshot` with `hosts`),
+with native sessions re-read only when the local host moved. Lag, a host
+joining or leaving, or an older daemon reads the whole Fleet. A slow
+15-second reconciliation repairs stream disconnects and lag gaps; it is not
+the primary freshness path. While a stream is live, that turn skips the reads
+the stream already carries (the Fleet, Ask history, pipeline runs); the whole
+Fleet is still read every five minutes, and after any failed Fleet read. Collaboration revisions travel per host, so
 the operator inbox and an open Collaborate module re-read only the affected
 host rather than polling every mailbox every two seconds. Inbox safety
 reconciliation runs at most once per minute even when Inbox is not visible, and equal
