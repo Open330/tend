@@ -250,7 +250,7 @@ pub(crate) fn render_triage(
         .board
         .as_ref()
         .and_then(|board| board["local_partial"].as_bool())
-        .unwrap_or_else(|| decisions.more || !decisions.unavailable.is_empty());
+        .unwrap_or(decisions.more || !decisions.unavailable.is_empty());
     let suffix = if local_partial { "+" } else { "" };
     let asks: Vec<_> = decisions
         .asks

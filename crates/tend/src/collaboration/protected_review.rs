@@ -328,7 +328,7 @@ mod tests {
         };
         let file = archive.path().join(format!("{launch_id}.json"));
         let save = |record: &LaunchRecord| {
-            std::fs::write(&file, serde_json::to_vec(record).unwrap()).unwrap()
+            std::fs::write(&file, serde_json::to_vec(record).unwrap()).unwrap();
         };
         save(&record);
         assert_eq!(
