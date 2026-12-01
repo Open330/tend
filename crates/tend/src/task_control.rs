@@ -11,6 +11,7 @@ use crate::work_control::{self, WorkCommandLimits, WorkCommandOutput};
 
 /// Daemons that serve `task_preview` and `task_start`.
 pub const CAPABILITY: &str = "task_start_v1";
+pub const FINISH_CAPABILITY: &str = "task_finish_v1";
 pub const CHECKOUT_DECLARER_CAPABILITY: &str = "task_checkout_declarer_v1";
 
 const TASK_CHILD_PARENT: &str = "TEND_TASK_START_PARENT_PID";
@@ -210,6 +211,8 @@ pub fn parse_output(output: &WorkCommandOutput) -> Result<serde_json::Value, Tas
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FinishAction {
+    /// Whether this host holds the accepted result that closed the task.
+    Status,
     /// `tend work pr --dry-run`.
     PrPreview,
     /// `tend work pr --expect TOKEN`: push and `gh pr create`.
@@ -238,6 +241,7 @@ impl FinishAction {
             return Err("workspace id cannot start with '-'".into());
         }
         let command = match self {
+            Self::Status => return Err("status does not run a finish command".into()),
             Self::PrPreview | Self::Pr => "pr",
             Self::CleanupPreview | Self::Cleanup => "cleanup",
         };
@@ -256,6 +260,7 @@ impl FinishAction {
             {
                 args.extend(["--expect".into(), token.to_owned()]);
             }
+            (Self::Status, _) => unreachable!("status has no command"),
             (Self::Pr | Self::Cleanup, _) => {
                 return Err("pass the token the preview gave".into());
             }
@@ -264,27 +269,311 @@ impl FinishAction {
     }
 }
 
-/// Run one [`FinishAction`] on this host with the `tend` next to tendd.
-///
-/// # Errors
-/// The refusal or failure, in the child's words.
-pub async fn finish(
-    action: FinishAction,
-    identity: &WorkIdentity,
-    token: Option<&str>,
-    socket: Option<&std::path::Path>,
-) -> Result<serde_json::Value, String> {
-    let args = action.arguments(identity, token)?;
-    let output = work_control::execute_work_command(
+impl FinishAction {
+    #[must_use]
+    pub fn confirms(self) -> bool {
+        matches!(self, Self::Pr | Self::Cleanup)
+    }
+
+    fn operation(self) -> &'static str {
+        match self {
+            Self::Status => "status",
+            Self::PrPreview | Self::Pr => "pr",
+            Self::CleanupPreview | Self::Cleanup => "cleanup",
+        }
+    }
+}
+
+/// The Work is resolved by its owner. Relay callers also pin that owner's
+/// node identity, which cannot be substituted by a different SSH endpoint.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FinishRequest {
+    pub action: FinishAction,
+    pub identity: WorkIdentity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+}
+
+pub const FINISH_RELAY_TIMEOUT: std::time::Duration = FINISH_LIMITS
+    .timeout
+    .saturating_add(std::time::Duration::from_secs(15));
+pub const FINISH_CLIENT_TIMEOUT: std::time::Duration =
+    FINISH_RELAY_TIMEOUT.saturating_add(std::time::Duration::from_secs(5));
+
+/// Keep the underlying command's JSON shape. A confirmation always carries
+/// a receipt, including when it could not be sent or the outcome is unknown.
+#[must_use]
+pub fn finish_failure(
+    request: &FinishRequest,
+    host: &str,
+    state: &'static str,
+    message: impl Into<String>,
+) -> serde_json::Value {
+    let mut answer = serde_json::json!({ "error": message.into() });
+    if request.action.confirms() || request.action == FinishAction::Status {
+        answer["receipt"] = finish_receipt(request, host, state);
+    }
+    answer
+}
+
+fn finish_receipt(request: &FinishRequest, host: &str, state: &str) -> serde_json::Value {
+    serde_json::json!({
+        "state": state, "host": host, "action": request.action.operation(),
+        "workspace": request.identity.workspace_id, "work": request.identity.work_id,
+    })
+}
+
+fn valid_inner_token(token: &str) -> bool {
+    !token.is_empty() && token.len() <= 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+// This binds a preview to its destination. Authority comes from operate
+// scope, and the owning command still checks its inner run/checkout token.
+fn scoped_finish_token(
+    request: &FinishRequest,
+    node: &crate::NodeId,
+    boot: &str,
+    inner: &str,
+) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut digest = Sha256::new();
+    for field in [
+        node.as_str(),
+        boot,
+        &request.identity.workspace_id,
+        &request.identity.work_id,
+        request.action.operation(),
+        inner,
+    ] {
+        digest.update((field.len() as u64).to_be_bytes());
+        digest.update(field.as_bytes());
+    }
+    format!("{inner}.{:x}", digest.finalize())
+}
+
+fn unwrap_finish_token<'a>(
+    request: &'a FinishRequest,
+    node: &crate::NodeId,
+    boot: &str,
+) -> Option<&'a str> {
+    let token = request.token.as_deref()?;
+    let (inner, _) = token.split_once('.')?;
+    (valid_inner_token(inner) && scoped_finish_token(request, node, boot, inner) == token)
+        .then_some(inner)
+}
+
+/// Execute against the pinned owning daemon and bind previews to its node,
+/// process, task, operation, and the command's run/checkout token.
+pub(crate) async fn finish_owned(
+    request: &FinishRequest,
+    target: Option<&crate::NodeId>,
+    socket: &std::path::Path,
+) -> serde_json::Value {
+    if let Err(error) = crate::work::validate_identity(&request.identity) {
+        return finish_failure(request, "local", "refused", error);
+    }
+    let boot = crate::ipc::daemon_boot_id();
+    let Some(path) = crate::paths::default_node_id_file() else {
+        return finish_failure(
+            request,
+            "local",
+            "refused",
+            "This daemon has no node identity.",
+        );
+    };
+    let node = match crate::fleet::load_or_create_node_id(&path) {
+        Ok(node) => node,
+        Err(err) => return finish_failure(request, "local", "refused", err.to_string()),
+    };
+    let host = node.as_str();
+    if target.is_some_and(|target| *target != node) {
+        return finish_failure(
+            request,
+            host,
+            "refused",
+            "This is not the task's owning host.",
+        );
+    }
+    if request.action == FinishAction::Status {
+        return finish_status(request, host, socket).await;
+    }
+    let inner = if request.action.confirms() {
+        let Some(inner) = unwrap_finish_token(request, &node, boot) else {
+            return finish_failure(
+                request,
+                host,
+                "refused",
+                "The task or owning host changed since you looked; check again.",
+            );
+        };
+        Some(inner)
+    } else {
+        None
+    };
+    let args = match request.action.arguments(&request.identity, inner) {
+        Ok(args) => args,
+        Err(error) => return finish_failure(request, host, "refused", error),
+    };
+    let output = match work_control::execute_work_command(
         &work_control::resolve_tend_binary(),
         &args,
         None,
-        socket,
+        Some(socket),
         FINISH_LIMITS,
     )
     .await
-    .map_err(|error| error.to_string())?;
-    parse_output(&output).map_err(|failure| failure.message)
+    {
+        Ok(output) => output,
+        Err(error @ work_control::WorkCommandError::Spawn(_)) => {
+            return finish_failure(request, host, "refused", error.to_string());
+        }
+        Err(error) => {
+            return finish_failure(
+                request,
+                host,
+                "unknown",
+                format!("{error}. Check the task on its owning host before trying again."),
+            );
+        }
+    };
+    if request.action == FinishAction::Pr {
+        if let Some(error) = partial_pr_error(&output) {
+            return finish_failure(request, host, "partial", error);
+        }
+    }
+    match parse_output(&output) {
+        Ok(mut answer) => {
+            if request.action.confirms() {
+                let partial = answer["worktree_kept"].is_string()
+                    || answer["skipped"]
+                        .as_array()
+                        .is_some_and(|skipped| !skipped.is_empty());
+                answer["receipt"] =
+                    finish_receipt(request, host, if partial { "partial" } else { "done" });
+            } else if let Some(inner) = answer["token"]
+                .as_str()
+                .filter(|inner| valid_inner_token(inner))
+            {
+                answer["token"] = scoped_finish_token(request, &node, boot, inner).into();
+                answer["host"] = host.into();
+            }
+            answer
+        }
+        Err(error) => finish_failure(request, host, "refused", error.message),
+    }
+}
+
+async fn finish_status(
+    request: &FinishRequest,
+    host: &str,
+    socket: &std::path::Path,
+) -> serde_json::Value {
+    use crate::review::{DispositionKind, ReviewTarget, WorkCloseState};
+
+    let show = match crate::ipc::Client::new(socket.to_path_buf())
+        .work_record_show_newest(&request.identity, Some(1))
+        .await
+    {
+        Ok(show) => show,
+        Err(error) => return finish_failure(request, host, "refused", error.to_string()),
+    };
+    let run = show.run.as_ref().map(|run| run.generation);
+    let accepted = show.record.is_some_and(|record| record.metadata.stage == crate::work::WorkStage::Done)
+        && show.reviews.last().is_some_and(|item| {
+            matches!(&item.target, ReviewTarget::Work { pipeline_generation, .. } if *pipeline_generation == run)
+                && item.disposition.as_ref().is_some_and(|disposition| disposition.kind == DispositionKind::Accepted)
+                && item.work_close.as_ref().is_some_and(|close| close.state == WorkCloseState::Done)
+        });
+    serde_json::json!({ "accepted": accepted })
+}
+
+// The CLI returns a structured error when the branch reached its remote
+// before the subsequent GitHub operation failed.
+fn partial_pr_error(output: &WorkCommandOutput) -> Option<String> {
+    if output.exit_code == 0 {
+        return None;
+    }
+    let reply: serde_json::Value = serde_json::from_str(output.stdout.trim()).ok()?;
+    if reply["receipt"]["state"] != "partial" {
+        return None;
+    }
+    reply["error"].as_str().map(str::to_owned)
+}
+
+/// The controller knows the action never reached the owning daemon.
+#[must_use]
+pub fn finish_offline(request: &FinishRequest, host: &str) -> serde_json::Value {
+    finish_failure(
+        request,
+        host,
+        "pending",
+        format!("{host} is offline. Reconnect to finish this task."),
+    )
+}
+
+/// Route to the owning host through Fleet. No other host is a fallback.
+pub(crate) async fn finish_remote(
+    fleet: Option<&crate::fleet::FleetRuntime>,
+    host: &str,
+    request: FinishRequest,
+) -> serde_json::Value {
+    use crate::fleet::{FleetHostState, FleetOperation, HostAccessMode};
+
+    let Some(fleet) = fleet else {
+        return finish_failure(&request, host, "refused", "Fleet is not enabled here.");
+    };
+    let Some(snapshot) = fleet
+        .store
+        .host_snapshot(host)
+        .await
+        .filter(|host| !host.local)
+    else {
+        return finish_failure(&request, host, "refused", format!("No Fleet host {host}."));
+    };
+    if request.action != FinishAction::Status && snapshot.mode != HostAccessMode::Control {
+        return finish_failure(
+            &request,
+            host,
+            "refused",
+            format!("Ask an operator on {host}."),
+        );
+    }
+    if !matches!(
+        snapshot.state,
+        FleetHostState::Online | FleetHostState::Degraded
+    ) {
+        return finish_offline(&request, host);
+    }
+    let Some(target) = snapshot.node_id.filter(|_| {
+        snapshot
+            .capabilities
+            .iter()
+            .any(|cap| cap == FINISH_CAPABILITY)
+    }) else {
+        return finish_failure(
+            &request,
+            host,
+            "refused",
+            format!("Update Tend on {host} to finish tasks from here."),
+        );
+    };
+    match fleet.execute(host, FleetOperation::TaskFinish { request: request.clone(), target }, FINISH_RELAY_TIMEOUT).await {
+        Ok(result) => match result.task_finish {
+            Some(mut answer) => {
+                if let Some(receipt) = answer.get_mut("receipt") {
+                    receipt["host"] = host.into();
+                }
+                if let Some(destination) = answer.get_mut("host") {
+                    *destination = host.into();
+                }
+                answer
+            }
+            None => finish_failure(&request, host, "unknown", format!("{host} returned no finish receipt. Check the task on {host} before trying again.")),
+        },
+        Err(error) => finish_failure(&request, host, "unknown", format!("Could not confirm the outcome on {host}: {error}. Check the task there before trying again.")),
+    }
 }
 
 #[cfg(test)]

@@ -1412,6 +1412,13 @@ async fn fleet_command_handler(
         )
             .into_response();
     };
+    if matches!(request.operation, FleetOperation::TaskFinish { .. }) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "finish tasks through /api/tasks/{workspace}/{work}/pr or /cleanup" })),
+        )
+            .into_response();
+    }
     if matches!(request.operation, FleetOperation::ReviewEvidenceDiff { .. }) {
         return (
             StatusCode::FORBIDDEN,

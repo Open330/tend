@@ -180,6 +180,7 @@ struct PastDecision: Identifiable, Hashable, Sendable {
     let item: TendDecidedItem
     let host: String
     var hostIsLocal = false
+    var hostCanFinish = false
 
     var id: String {
         switch item {
@@ -197,13 +198,13 @@ struct PastDecision: Identifiable, Hashable, Sendable {
         }
     }
 
-    /// The task an accepted result closed, on the dashboard's own host:
-    /// the card offers Create PR and Clean up (C2-C).
+    /// The task an accepted result closed, with the host that owns it.
     var finishedTask: FinishedTask? {
-        guard hostIsLocal, case .review(let review) = item, review.disposition?.kind == "accepted",
+        guard case .review(let review) = item, review.disposition?.kind == "accepted",
               review.workClose?.isDone == true, review.target.kind == "work",
               let workspace = review.target.workspace, let work = review.target.work else { return nil }
-        return FinishedTask(workspace: workspace, work: work, title: review.summary)
+        return FinishedTask(workspace: workspace, work: work, title: review.summary,
+                            host: host, remote: !hostIsLocal, hostCanFinish: hostIsLocal || hostCanFinish)
     }
 
     /// The Mac app's words: Accepted, Returned, Withdrawn, Answered, Declined.
@@ -633,7 +634,7 @@ final class AppModel {
 
     var past: [PastDecision] {
         history
-            .flatMap { section in section.history.items.map { PastDecision(item: $0, host: section.alias, hostIsLocal: section.local) } }
+            .flatMap { section in section.history.items.map { PastDecision(item: $0, host: section.alias, hostIsLocal: section.local, hostCanFinish: section.canFinishTasks) } }
             .sorted { ($0.at ?? .distantPast) > ($1.at ?? .distantPast) }
     }
 
@@ -1540,11 +1541,11 @@ final class AppModel {
         let ok = await act(decision, done: done, sent: sent, keeping: keeping) {
             decided = try await $0.reviewDecided(id: item.id, disposition: disposition, note: note, option: option, host: host, submission: $1, generation: generation).item
         }
-        // Accepting this host's task result closed the task: offer Create
-        // PR and Clean up (C2-C).
-        if ok, host == nil, canFinishTasks, let decided, decided.workClose?.isDone == true,
+        if ok, let decided, decided.disposition?.kind == "accepted", decided.workClose?.isDone == true,
            decided.target.kind == "work", let workspace = decided.target.workspace, let work = decided.target.work {
-            finishedTask = FinishedTask(workspace: workspace, work: work, title: decided.summary)
+            finishedTask = FinishedTask(workspace: workspace, work: work, title: decided.summary,
+                                        host: decision.host, remote: host != nil,
+                                        hostCanFinish: host == nil || controls(decision.host))
         }
         return ok
     }
@@ -1695,7 +1696,9 @@ extension AppModel {
     /// Create PR or Clean up on `task`, previewed without a token.
     func taskFinish<Value: Decodable>(_ command: String, _ task: FinishedTask, token: String?) async throws -> Value {
         guard let client else { throw DashboardError.signedOut }
-        return try await client.taskFinish(command, workspace: task.workspace, work: task.work, token: token)
+        guard canFinishTasks, task.hostCanFinish else { throw DashboardError.notAllowed }
+        return try await client.taskFinish(command, workspace: task.workspace, work: task.work,
+                                           host: task.remote ? task.host : nil, token: token)
     }
 }
 
@@ -1705,7 +1708,11 @@ struct FinishedTask: Identifiable, Equatable, Sendable {
     let work: String
     let title: String
 
-    var id: String { "\(workspace)/\(work)" }
+    let host: String
+    let remote: Bool
+    let hostCanFinish: Bool
+
+    var id: String { "\(host):\(workspace)/\(work)" }
 }
 
 // MARK: - Notifications

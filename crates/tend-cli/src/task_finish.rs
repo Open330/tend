@@ -82,7 +82,20 @@ pub(super) async fn run_pr(args: Args, client: &Client) -> Result<()> {
         });
     }
     let token = args.expect.unwrap_or_default();
-    let created = task_finish::pr_create(client, &identity, &token).await?;
+    let created = match task_finish::pr_create(client, &identity, &token).await {
+        Ok(created) => created,
+        Err(error) => {
+            if args.json {
+                if let Some(partial) = error.downcast_ref::<task_finish::PrAfterPush>() {
+                    println!(
+                        "{}",
+                        serde_json::json!({"error": partial.to_string(), "receipt": {"state": "partial"}})
+                    );
+                }
+            }
+            return Err(error);
+        }
+    };
     print(&created, args.json, |created| {
         let mut out = String::new();
         let _ = writeln!(

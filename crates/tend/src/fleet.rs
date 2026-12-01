@@ -167,6 +167,7 @@ pub const FLEET_CAPABILITIES: &[&str] = &[
     FLEET_SERVER_INVENTORY_CAPABILITY,
     FLEET_DECISION_QUEUE_CAPABILITY,
     FLEET_REVIEW_DISPOSE_CAPABILITY,
+    crate::task_control::FINISH_CAPABILITY,
     FLEET_DECISION_SUBMISSION_CAPABILITY,
     crate::review_evidence::CAPABILITY,
     FLEET_DECISION_HISTORY_CAPABILITY,
@@ -645,6 +646,11 @@ pub enum RelayRequest {
         request_id: String,
         review_id: String,
     },
+    TaskFinish {
+        request_id: String,
+        request: crate::task_control::FinishRequest,
+        target: NodeId,
+    },
     /// Decide one of the relay host's review items as the operator.
     ReviewDispose {
         request_id: String,
@@ -767,6 +773,7 @@ impl RelayRequest {
             | Self::ServerInventory { request_id }
             | Self::DecisionQueue { request_id, .. }
             | Self::ReviewEvidenceDiff { request_id, .. }
+            | Self::TaskFinish { request_id, .. }
             | Self::ReviewDispose { request_id, .. }
             | Self::DecisionKeep { request_id, .. }
             | Self::DecisionCloseUnanswerable { request_id, .. }
@@ -925,6 +932,10 @@ pub enum FleetOperation {
     /// Read one review’s stored result from its source host. Requires control scope.
     ReviewEvidenceDiff {
         review_id: String,
+    },
+    TaskFinish {
+        request: crate::task_control::FinishRequest,
+        target: NodeId,
     },
     /// `fleet_review_dispose_v1`: accept, return or withdraw one of the
     /// host's review items as the operator. A control action; the outcome
@@ -1108,6 +1119,9 @@ impl FleetOperation {
     /// that expose the contents of a reviewed checkout.
     #[must_use]
     pub fn is_control(&self) -> bool {
+        if let Self::TaskFinish { request, .. } = self {
+            return request.action != crate::task_control::FinishAction::Status;
+        }
         matches!(
             self,
             Self::SendPrompt { .. }
@@ -1189,6 +1203,9 @@ pub struct FleetCommandResult {
     /// The host's decision queue, for `decision_queue`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_queue: Option<Box<crate::decision_queue::PendingQueue>>,
+    /// The owning daemon's preview, status or confirmation receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_finish: Option<serde_json::Value>,
     /// How a `review_dispose` ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_dispose: Option<FleetReviewOutcome>,
@@ -1210,9 +1227,18 @@ pub struct FleetCommandResult {
 
 impl FleetCommandResult {
     #[must_use]
+    pub fn task_finish(answer: serde_json::Value) -> Self {
+        Self {
+            task_finish: Some(answer),
+            ..Self::accepted("task finish")
+        }
+    }
+
+    #[must_use]
     pub fn accepted(message: impl Into<String>) -> Self {
         Self {
             decision_queue: None,
+            task_finish: None,
             review_dispose: None,
             review_evidence_diff: None,
             decision_history: None,
@@ -1304,6 +1330,7 @@ impl FleetCommandResult {
     #[must_use]
     pub fn review_dispose(outcome: FleetReviewOutcome) -> Self {
         Self {
+            task_finish: None,
             review_dispose: Some(outcome),
             ..Self::accepted("review dispose")
         }
@@ -1330,6 +1357,7 @@ impl FleetCommandResult {
     pub fn capture(capture: Option<String>) -> Self {
         Self {
             decision_queue: None,
+            task_finish: None,
             review_dispose: None,
             review_evidence_diff: None,
             decision_history: None,
@@ -1364,6 +1392,7 @@ impl FleetCommandResult {
         let capture = raw_capture.map(sanitize_capture_text);
         Self {
             decision_queue: None,
+            task_finish: None,
             review_dispose: None,
             review_evidence_diff: None,
             decision_history: None,
@@ -1396,6 +1425,7 @@ impl FleetCommandResult {
     pub fn sent(outcome: SendPromptOutcome) -> Self {
         Self {
             decision_queue: None,
+            task_finish: None,
             review_dispose: None,
             review_evidence_diff: None,
             decision_history: None,
@@ -1428,6 +1458,7 @@ impl FleetCommandResult {
     pub fn window_capture(capture: FleetWindowCapture) -> Self {
         Self {
             decision_queue: None,
+            task_finish: None,
             review_dispose: None,
             review_evidence_diff: None,
             decision_history: None,
@@ -1460,6 +1491,7 @@ impl FleetCommandResult {
     pub fn collaboration_request(request: CollaborationRequest) -> Self {
         Self {
             decision_queue: None,
+            task_finish: None,
             review_dispose: None,
             review_evidence_diff: None,
             decision_history: None,
@@ -1512,6 +1544,7 @@ impl FleetCommandResult {
         sent.truncate(FLEET_MAILBOX_REQUEST_LIMIT);
         Self {
             decision_queue: None,
+            task_finish: None,
             review_dispose: None,
             review_evidence_diff: None,
             decision_history: None,
@@ -1545,6 +1578,7 @@ impl FleetCommandResult {
     pub fn command(output: WorkCommandOutput) -> Self {
         Self {
             decision_queue: None,
+            task_finish: None,
             review_dispose: None,
             review_evidence_diff: None,
             decision_history: None,

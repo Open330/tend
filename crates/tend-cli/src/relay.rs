@@ -104,6 +104,7 @@ pub(crate) async fn run(client: Client) -> Result<()> {
                             **c,
                             "collaboration_dispatch_v1"
                                 | "orchestration_v1"
+                                | tend::task_control::FINISH_CAPABILITY
                                 | tend::review_evidence::CAPABILITY
                         ) || daemon.capabilities.iter().any(|d| d == *c)
                     })
@@ -538,6 +539,23 @@ async fn handle_request(
             Ok(RelayFrame::Result {
                 request_id,
                 result: Box::new(FleetCommandResult::review_evidence_diff(evidence)),
+            })
+        }
+        RelayRequest::TaskFinish {
+            request_id,
+            request,
+            target,
+        } => {
+            let answer = match client.task_finish(&request, Some(&target)).await {
+                Ok(answer) => answer,
+                Err(tend::ipc::RuntimeError::NotConnected(_)) => {
+                    tend::task_control::finish_offline(&request, "The owning daemon")
+                }
+                Err(error) => return Err(error).context("finishing the task on its owning daemon"),
+            };
+            Ok(RelayFrame::Result {
+                request_id,
+                result: Box::new(FleetCommandResult::task_finish(answer)),
             })
         }
         RelayRequest::ReviewDispose {

@@ -137,7 +137,7 @@ enum TendProjectionEquality {
 
     /// Every stored property of `FleetWork`; a test counts them, so a new
     /// one cannot be left out unnoticed.
-    static let fleetWorkFields = 17
+    static let fleetWorkFields = 18
 
     static func same(_ lhs: FleetWork, _ rhs: FleetWork) -> Bool {
         same(lhs, rhs, agents: same)
@@ -169,6 +169,7 @@ enum TendProjectionEquality {
             && lhs.lane == rhs.lane && lhs.stages == rhs.stages && lhs.headline == rhs.headline
             && lhs.since == rhs.since && lhs.handledLimit == rhs.handledLimit
             && lhs.revision == rhs.revision && lhs.lastChange == rhs.lastChange && lhs.lastTurn == rhs.lastTurn
+            && lhs.hasLocalRun == rhs.hasLocalRun
             && lhs.isOrphanHelper == rhs.isOrphanHelper && lhs.isProbableHelper == rhs.isProbableHelper
             && lhs.isEmptySession == rhs.isEmptySession
             && sameFocus(lhs.focus, rhs.focus)

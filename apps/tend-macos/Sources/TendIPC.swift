@@ -996,10 +996,12 @@ struct TendFleetCommandResult: Decodable, Sendable {
     let servers: TendServerInventory?
     /// A Fleet host's decision queue (`fleet_decision_queue_v1`).
     var decisionQueue: TendLenient<TendPendingQueue>? = nil
+    var decisionHistory: TendLenient<TendDecisionHistory>? = nil
 
     enum CodingKeys: String, CodingKey {
         case accepted, message, capture, worktrees, servers
         case decisionQueue = "decision_queue"
+        case decisionHistory = "decision_history"
         case worktreesTotal = "worktrees_total"
         case worktreesNode = "worktrees_node"
         case worktreeChanges = "worktree_changes"
@@ -1755,6 +1757,32 @@ actor TendIPCClient {
         return try await call(request).reviewItem
     }
 
+    /// Finish actions are served by the owning daemon. Keep its potentially
+    /// long confirm outside the read and decision transports.
+    func taskFinish<Value: Decodable>(
+        _ action: String, identity: TendWorkIdentity, host: String?, token: String? = nil
+    ) async throws -> Value {
+        var request: [String: Any] = [
+            "action": action,
+            "identity": ["workspace_id": identity.workspaceID, "work_id": identity.workID],
+        ]
+        if let token { request["token"] = token }
+        var envelope: [String: Any] = ["protocol": Self.protocolVersion, "kind": "task_finish", "request": request]
+        if let host { envelope["host"] = host }
+        let transport = action == "status"
+            ? fleetReadTransport(for: host ?? "local")
+            : workTransport(for: host ?? "local")
+        let data = try await rawCall(envelope, using: transport, timeout: action == "status" ? 8 : 145)
+        let response = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        guard response?["ok"] as? Bool == true else {
+            throw TendIPCError.server(response?["error"] as? String ?? "Tend could not finish this task.")
+        }
+        guard let answer = response?["task_finish"] as? [String: Any] else {
+            throw TendIPCError.missingField("task_finish")
+        }
+        return try TendTaskFinish.decode(Value.self, from: JSONSerialization.data(withJSONObject: answer))
+    }
+
     /// The newest result filed on a task (`work_record_show`, newest one),
     /// or nil when it has none or the daemon cannot say.
     func newestTaskResult(_ identity: TendWorkIdentity) async throws -> TendReviewItem? {
@@ -1807,6 +1835,16 @@ actor TendIPCClient {
         }
         _ = try await call(request)
         return true
+    }
+
+    /// Recent results decided on this Fleet host, after the Work's agents exit.
+    func remoteTaskHistory(host: TendFleetHostIdentity) async throws -> TendDecisionHistory? {
+        try await fleetCommand(
+            host: host,
+            operation: ["kind": "decision_history", "limit": 100],
+            requestTransport: fleetReadTransport(for: host.alias),
+            timeout: 8
+        ).decisionHistory?.value
     }
 
     /// Past decisions on this Mac's daemon, newest first

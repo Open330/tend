@@ -1573,3 +1573,41 @@ test("Send again re-reads what is kept: another tab's newer decision on the card
   postPlan.length = 0;
   clearKept();
 });
+
+test("remote finish sends the preview and confirm to the owner and keeps an offline confirmation pending", async () => {
+  const result = (id) => ({
+    kind: "review", id, summary: "Fixed",
+    target: { kind: "work", workspace: "app", work: "TASK-7" },
+    disposition: { kind: "accepted", at: recent }, work_close: { state: "done" },
+  });
+  historyBody = { hosts: [
+    { alias: "builder", local: false, can_finish_tasks: true, history: { items: [result("rv_builder")] } },
+    { alias: "observer", local: false, can_finish_tasks: false, history: { items: [result("rv_observer")] } },
+  ] };
+  const card = (id) => find(lanes(), (node) => node.dataset?.id?.endsWith(id));
+  const action = (label) => find(card("rv_builder"), (node) => node.tag === "button" && node.text.trim() === label);
+  const lastBody = () => JSON.parse(posts.at(-1).init.body);
+  try {
+    await home.refresh();
+    assert.match(card("rv_observer").text, /Ask an operator on observer/);
+    assert.doesNotMatch(card("rv_observer").text, /Create PR/);
+    postPlan.push({ status: 200, body: { enabled: true, token: "preview", branch: "task/7", remote: "origin" } });
+    action("Create PR…").click();
+    await settle();
+    assert.equal(posts.at(-1).path, "/api/tasks/app/TASK-7/pr");
+    assert.deepEqual(lastBody(), { dry_run: true, host: "builder" });
+    assert.match(card("rv_builder").text, /Runs on builder/);
+    postPlan.push({ status: 503, body: { error: "builder is offline.", receipt: { state: "pending" } } });
+    action("Create PR").click();
+    await settle();
+    assert.deepEqual(lastBody(), { token: "preview", host: "builder" });
+    assert.match(card("rv_builder").text, /builder is offline/);
+    postPlan.push({ status: 200, body: { created: true, url: "https://github.com/example/app/pull/2", receipt: { state: "done" } } });
+    action("Create PR").click();
+    await settle();
+    assert.match(card("rv_builder").text, /Opened a pull request/);
+  } finally {
+    historyBody = { hosts: [] };
+    await home.refresh();
+  }
+});

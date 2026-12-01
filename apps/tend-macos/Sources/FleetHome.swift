@@ -87,6 +87,7 @@ struct FleetWork: Identifiable, Sendable {
     /// Changes whenever any agent of the unit or its pipeline moves on, so
     /// a mark made on one version of the unit never covers a later one.
     var revision: String = ""
+    var hasLocalRun = false
     /// The latest moment any of the unit's agents changed state: when a
     /// finished unit finished, whichever agent the card names.
     var lastChange: Date?
@@ -444,6 +445,7 @@ enum FleetBoard {
             focus: focus,
             handledLimit: group.participants.contains { isHandledLimit($0.agent, now: now) },
             revision: revision(agents: group.participants, run: group.pipelineRun),
+            hasLocalRun: group.pipelineRun != nil,
             lastChange: latestChange(group.participants),
             lastTurn: latestTurn(group.participants)
         )

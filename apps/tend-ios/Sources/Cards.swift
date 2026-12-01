@@ -160,10 +160,16 @@ struct DecidedCard: View {
             .accessibilityElement(children: .combine)
             // Back to Create PR and Clean up, whenever and wherever the
             // task's result was accepted.
-            if model.canFinishTasks, let task = past.finishedTask {
-                Button(String(localized: "Create PR or Clean up…")) { model.finishedTask = task }
-                    .font(TendType.body)
-                    .accessibilityIdentifier("finishTask")
+            if let task = past.finishedTask {
+                if model.canFinishTasks && task.hostCanFinish {
+                    Button(String(localized: "Create PR or Clean up…")) { model.finishedTask = task }
+                        .font(TendType.body)
+                        .accessibilityIdentifier("finishTask")
+                } else {
+                    Text("Ask an operator on \(task.host) to finish this task.")
+                        .font(TendType.meta)
+                        .foregroundStyle(TendInk.secondary)
+                }
             }
         }
         .tendCard()

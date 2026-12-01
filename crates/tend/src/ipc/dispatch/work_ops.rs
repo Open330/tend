@@ -15,6 +15,18 @@ pub(super) async fn handle(
         body @ RequestBody::WorkUpStatus { .. } => work_up_status(ctx, conn, turn, body).await,
         body @ RequestBody::WorkCommand { .. } => work_command(ctx, conn, turn, body).await,
         body @ RequestBody::AgentStart { .. } => agent_start(ctx, conn, turn, body).await,
+        RequestBody::TaskFinish {
+            request,
+            host,
+            target,
+        } => {
+            turn.kind = "task_finish";
+            let answer = task_finish(ctx, conn, request, host.as_deref(), target.as_ref()).await;
+            Ok(Flow::Respond(Response {
+                task_finish: Some(answer),
+                ..Response::ok()
+            }))
+        }
         RequestBody::TaskPreview { request, host } => {
             turn.kind = "task_preview";
             Ok(Flow::Respond(task_response(
@@ -56,6 +68,40 @@ pub(super) async fn handle(
         }
         body @ RequestBody::WorkCompose { .. } => work_compose(ctx, conn, turn, body).await,
         other => unreachable!("dispatch routed {other:?} to work_ops"),
+    }
+}
+
+async fn task_finish(
+    ctx: &ServerCtx,
+    conn: &mut Conn,
+    request: crate::task_control::FinishRequest,
+    host: Option<&str>,
+    target: Option<&crate::NodeId>,
+) -> serde_json::Value {
+    use crate::task_control::{self, FinishAction};
+
+    if request.action != FinishAction::Status
+        && !matches!(
+            Box::pin(declarer(ctx, conn)).await,
+            crate::work_verify::Declarer::Operator
+        )
+    {
+        return task_control::finish_failure(
+            &request,
+            host.unwrap_or("local"),
+            "refused",
+            "Ask an operator to finish this task.",
+        );
+    }
+    match (host, target) {
+        (Some(host), None) => task_control::finish_remote(ctx.fleet.as_ref(), host, request).await,
+        (None, _) => ctx.work_up.finish(&request, target).await,
+        (Some(host), Some(_)) => task_control::finish_failure(
+            &request,
+            host,
+            "refused",
+            "The owning host cannot be forwarded again.",
+        ),
     }
 }
 

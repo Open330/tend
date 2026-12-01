@@ -5,29 +5,6 @@
 import AppKit
 import SwiftUI
 
-// The answers it decodes (`TendTaskFinish`) are shared with the iOS app.
-
-extension TendTaskFinish {
-    /// `tend work pr|cleanup <workspace>/<work> --json`, previewing or
-    /// carrying the preview's token.
-    static func arguments(_ command: String, _ identity: TendWorkIdentity, token: String?) -> [String] {
-        var args = ["work", command, "\(identity.workspaceID)/\(identity.workID)", "--json"]
-        if let token { args += ["--expect", token] } else { args.append("--dry-run") }
-        return args
-    }
-}
-
-extension AppModel {
-    /// Runs `tend work pr|cleanup` with the bundled CLI and decodes its JSON.
-    func runTaskFinish<Value: Decodable>(_ command: String, _ identity: TendWorkIdentity, token: String?) async throws -> Value {
-        let data = try await Self.runTaskCLI(
-            TendTaskFinish.arguments(command, identity, token: token),
-            socketPath: client.socketPath
-        )
-        return try JSONDecoder().decode(Value.self, from: data)
-    }
-}
-
 // MARK: - The row on a task page
 
 @MainActor
@@ -45,23 +22,30 @@ final class TaskFinishModel: ObservableObject {
     @Published var openedURL: URL?
     @Published var failure: String?
 
-    func check(_ identity: TendWorkIdentity, model: AppModel) async {
-        let newest = try? await model.client.newestTaskResult(identity)
-        let done = newest?.disposition?.kind == "accepted" && newest?.workClose?.isDone == true
-        if accepted != done { accepted = done }
+    func check(_ identity: TendWorkIdentity, host: String?, model: AppModel) async {
+        if let host {
+            struct Status: Decodable { let accepted: Bool }
+            guard let status: Status = try? await model.client.taskFinish("status", identity: identity, host: host),
+                  !Task.isCancelled else { return }
+            accepted = status.accepted
+        } else {
+            guard let newest = try? await model.client.newestTaskResult(identity), !Task.isCancelled else { return }
+            accepted = newest.disposition?.kind == "accepted" && newest.workClose?.isDone == true
+        }
     }
 
-    func preview(_ command: String, _ identity: TendWorkIdentity, model: AppModel) async {
+    func preview(_ command: String, _ identity: TendWorkIdentity, host: String?, model: AppModel) async {
         loading = true
         failure = nil
         outcome = nil
+        panel = nil
         defer { loading = false }
         do {
             if command == "pr" {
-                let preview: TendTaskFinish.PRPreview = try await model.runTaskFinish("pr", identity, token: nil)
+                let preview: TendTaskFinish.PRPreview = try await model.client.taskFinish("pr_preview", identity: identity, host: host)
                 panel = .pr(preview)
             } else {
-                let preview: TendTaskFinish.CleanupPreview = try await model.runTaskFinish("cleanup", identity, token: nil)
+                let preview: TendTaskFinish.CleanupPreview = try await model.client.taskFinish("cleanup_preview", identity: identity, host: host)
                 panel = .cleanup(preview)
             }
         } catch {
@@ -69,7 +53,7 @@ final class TaskFinishModel: ObservableObject {
         }
     }
 
-    func confirm(_ identity: TendWorkIdentity, model: AppModel) async {
+    func confirm(_ identity: TendWorkIdentity, host: String?, model: AppModel) async {
         guard let panel else { return }
         loading = true
         failure = nil
@@ -77,13 +61,13 @@ final class TaskFinishModel: ObservableObject {
         do {
             switch panel {
             case .pr(let preview):
-                let made: TendTaskFinish.PRCreated = try await model.runTaskFinish("pr", identity, token: preview.token)
+                let made: TendTaskFinish.PRCreated = try await model.client.taskFinish("pr", identity: identity, host: host, token: preview.token)
                 openedURL = URL(string: made.url)
                 outcome = made.created
                     ? String(localized: "Opened a pull request.")
                     : String(localized: "A pull request from this branch is already open.")
             case .cleanup(let preview):
-                let done: TendTaskFinish.CleanupDone = try await model.runTaskFinish("cleanup", identity, token: preview.token)
+                let done: TendTaskFinish.CleanupDone = try await model.client.taskFinish("cleanup", identity: identity, host: host, token: preview.token)
                 var parts = [String]()
                 if !done.closed.isEmpty { parts.append(String(localized: "Closed \(done.closed.joined(separator: ", ")).")) }
                 if let path = done.removedWorktree { parts.append(String(localized: "Removed \(path).")) }
@@ -94,20 +78,29 @@ final class TaskFinishModel: ObservableObject {
                 outcome = parts.isEmpty ? String(localized: "Nothing to clean up.") : parts.joined(separator: " ")
             }
             self.panel = nil
+        } catch let refusal as TendTaskFinish.Failure {
+            failure = refusal.localizedDescription
+            if refusal.receipt?.state != "pending" { self.panel = nil }
         } catch {
-            failure = error.localizedDescription
+            let destination = host ?? String(localized: "this Mac")
+            failure = String(localized: "Check the task on \(destination) before trying again. Tend could not confirm the outcome.")
+            self.panel = nil
         }
     }
 }
 
 /// On a task whose result was accepted: Create PR… and Clean up…, each
-/// previewed before it runs. Only for a task on this Mac.
+/// previewed before it runs on the owning host.
 struct TaskFinishRow: View {
     let identity: TendWorkIdentity
     @ObservedObject var model: AppModel
     /// Changes when the task's open results do, so an Accept on its card
     /// is read back here.
     var refresh: String = ""
+    var host: TendFleetHostIdentity?
+    private var remote: String? { host.flatMap { $0.local ? nil : $0.alias } }
+    private var destination: String { host?.alias ?? String(localized: "this Mac") }
+    var targetID: String { "\(remote ?? "")|\(identity.id)" }
     @StateObject private var finish = TaskFinishModel()
 
     var body: some View {
@@ -121,18 +114,24 @@ struct TaskFinishRow: View {
                             .font(TendType.detail.weight(.medium))
                             .frame(maxWidth: .infinity, alignment: .leading)
                         if finish.loading { ProgressView().controlSize(.small) }
-                        Button("Create PR…") { Task { await finish.preview("pr", identity, model: model) } }
-                            .buttonStyle(.tendSecondary)
-                            .controlSize(.small)
-                            .disabled(finish.loading)
-                            .help(String(localized: "See where the task's branch would be pushed, then open a pull request"))
-                        Button("Clean up…") { Task { await finish.preview("cleanup", identity, model: model) } }
-                            .buttonStyle(.tendGhost)
-                            .controlSize(.small)
-                            .disabled(finish.loading)
-                            .help(String(localized: "See what would close and what stays, then close the agents tend started and remove the clean worktree"))
+                        if remote == nil || host?.mode == "control" {
+                            Button("Create PR…") { Task { await finish.preview("pr", identity, host: remote, model: model) } }
+                                .buttonStyle(.tendSecondary)
+                                .controlSize(.small)
+                                .disabled(finish.loading)
+                                .help(String(localized: "See where the task's branch would be pushed, then open a pull request"))
+                            Button("Clean up…") { Task { await finish.preview("cleanup", identity, host: remote, model: model) } }
+                                .buttonStyle(.tendGhost)
+                                .controlSize(.small)
+                                .disabled(finish.loading)
+                                .help(String(localized: "See what would close and what stays, then close the agents tend started and remove the clean worktree"))
+                        } else {
+                            Text("Ask an operator on \(destination) to finish this task.")
+                                .font(TendType.meta)
+                                .foregroundStyle(.secondary)
+                        }
                     }
-                    if let panel = finish.panel { panelView(panel) }
+                    if remote == nil || host?.mode == "control", let panel = finish.panel { panelView(panel) }
                     if let outcome = finish.outcome {
                         HStack(spacing: 6) {
                             Text(outcome)
@@ -156,12 +155,15 @@ struct TaskFinishRow: View {
                 .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
         }
-        .task(id: "\(identity.id)|\(refresh)") { await finish.check(identity, model: model) }
+        .task(id: "\(identity.id)|\(destination)|\(host?.state ?? "")|\(refresh)") {
+            await finish.check(identity, host: remote, model: model)
+        }
     }
 
     @ViewBuilder
     private func panelView(_ panel: TaskFinishModel.Panel) -> some View {
         VStack(alignment: .leading, spacing: 6) {
+            Text("Runs on \(destination)").font(TendType.meta)
             switch panel {
             case .pr(let preview):
                 Text(TendTaskFinish.prLine(preview))
@@ -180,7 +182,7 @@ struct TaskFinishRow: View {
                         Button("Open Pull Request") { NSWorkspace.shared.open(existing) }
                             .buttonStyle(.tendPrimary)
                     } else if preview.enabled {
-                        Button("Create PR") { Task { await finish.confirm(identity, model: model) } }
+                        Button("Create PR") { Task { await finish.confirm(identity, host: remote, model: model) } }
                             .buttonStyle(.tendPrimary)
                             .disabled(finish.loading)
                     }
@@ -196,7 +198,7 @@ struct TaskFinishRow: View {
                     Button("Cancel") { finish.panel = nil }
                         .buttonStyle(.tendGhost)
                     if !preview.nothing {
-                        Button("Clean up") { Task { await finish.confirm(identity, model: model) } }
+                        Button("Clean up") { Task { await finish.confirm(identity, host: remote, model: model) } }
                             .buttonStyle(.tendPrimary)
                             .disabled(finish.loading)
                     }

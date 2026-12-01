@@ -41,7 +41,7 @@ struct FleetReviewView: View {
             header
             Divider()
             if showsHistory {
-                FleetDecisionHistoryView(feed: feed) { [client = model.client] in
+                FleetDecisionHistoryView(feed: feed, model: model) { [client = model.client] in
                     await feed.loadHistory(client, force: true)
                 }
             } else {
