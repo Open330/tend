@@ -29,6 +29,6 @@ so an adapter that starts depending on another field is tested against it.
 They are simulated stand-ins, not a run of the real providers; a change in a
 provider's hook wire format has to be copied here by hand.
 
-Locally, never run it against your own tmux: `tend go` scans every server in
-the tmux socket directory. Give it its own `TMUX_TMPDIR`, and on macOS run it
-under `sandbox-exec` with `/private/tmp/tmux-$UID` denied.
+The run uses a `TMUX_TMPDIR` of its own (a private tend watches only that).
+Locally, still run it under `sandbox-exec` on macOS with
+`/private/tmp/tmux-$UID` denied, so nothing can reach your own tmux.

@@ -29,6 +29,11 @@ OUT=$(cd "$OUT" && pwd)
 
 unset TMUX TMUX_PANE TEND_TMUX_SOCKET
 ROOT=$(mktemp -d "${TMPDIR:-/tmp}/tend-go-proof.XXXXXX")
+# The servers live in a tmux directory of this run's own. A tend with its
+# own HOME and data watches only its own TMUX_TMPDIR, never the user's
+# /tmp/tmux-<uid>. Short: a socket path has to fit in sun_path.
+TMUX_TMPDIR=$(mktemp -d /tmp/tgp.XXXXXX)
+export TMUX_TMPDIR
 DECOY="tend-go-proof-decoy-$$"
 WORK="tend-go-proof-work-$$"
 TENDD_PID=
@@ -48,7 +53,7 @@ cleanup() {
   tm "$DECOY" kill-server 2>/dev/null
   tm "$WORK" kill-server 2>/dev/null
   [ -f "$ROOT/tendd.log" ] && cp "$ROOT/tendd.log" "$OUT/tendd.log"
-  rm -rf "$ROOT"
+  rm -rf "$ROOT" "$TMUX_TMPDIR"
 }
 trap cleanup EXIT INT TERM HUP
 
