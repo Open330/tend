@@ -101,7 +101,23 @@ git config --global user.email >/dev/null || git config --global user.email "fir
 sudo automationmodetool enable-automationmode-without-authentication >/dev/null 2>&1 \
   || log "automationmodetool failed; the test may stop at a permission prompt"
 (cd "$REPO/apps/tend-macos/FirstRunUITests" && xcodegen generate -q) || fail "xcodegen"
+diagnostics() {
+  mkdir -p "$OUT/diagnostics"
+  "$TEND" work list --json > "$OUT/diagnostics/work-list.json" 2>&1
+  "$TEND" work list --stage done --json > "$OUT/diagnostics/work-done.json" 2>&1
+  "$TEND" review list --all --json > "$OUT/diagnostics/reviews.json" 2>&1
+  for sock in /tmp/tmux-"$(id -u)"/* "${TMPDIR:-/tmp}"/tmux-"$(id -u)"/*; do
+    [ -S "$sock" ] && env -u TMUX tmux -S "$sock" list-panes -a \
+      -F '#{session_name}:#{window_index}.#{pane_index} #{pane_id} pid=#{pane_pid} dead=#{pane_dead} #{pane_current_command} #{pane_start_command}' \
+      >> "$OUT/diagnostics/panes.txt" 2>&1
+  done
+  for f in /tmp/tendd*.log /tmp/tendd*.err "${TMPDIR:-/tmp}"/tendd* "$HOME/Library/Logs/tend"* "$HOME/.local/state/tend"/*.log; do
+    [ -f "$f" ] && cp "$f" "$OUT/diagnostics/" 2>/dev/null
+  done
+  return 0
+}
 cleanup() {
+  diagnostics
   pkill -x Tend 2>/dev/null || true
   pkill -x tendd 2>/dev/null || true
   command -v tmux >/dev/null 2>&1 && env -u TMUX tmux -L default kill-server 2>/dev/null || true

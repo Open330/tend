@@ -109,7 +109,9 @@ saved = termios.tcgetattr(0) if os.isatty(0) else None
 if saved is not None:
     tty.setraw(0)
 try:
-    event("launched")
+    event(f"launched pid={os.getpid()} ppid={os.getppid()} pane={os.environ.get('TMUX_PANE', '')} args={json.dumps(args)}")
+    for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda n, _f: (event(f"signal {n}"), sys.exit(128 + n)))
     dialog("claude-theme")
     dialog("claude-security")
     dialog("claude-trust", menu=True)

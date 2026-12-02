@@ -146,8 +146,9 @@ final class FirstRunTimingTests: XCTestCase {
         phase("agent_done")
 
         // Home: the result, Accept.
-        let home = app.buttons["Home"]
-        if home.waitForExistence(timeout: 10) { click(home) }
+        // The sidebar's Home (the tab bar has a "Home" tab too).
+        let home = app.buttons.matching(identifier: "house").firstMatch
+        if home.waitForExistence(timeout: 10) { click(home) } else { click(app.buttons["Home"].firstMatch) }
         let accept = app.buttons["Accept result"].firstMatch
         require(accept.waitForExistence(timeout: 120), "the result never showed on Home")
         phase("result_on_home")
