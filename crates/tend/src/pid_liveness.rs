@@ -138,6 +138,7 @@ pub(crate) fn read_launch_table() -> Vec<LaunchProcess> {
 /// Parse `ps -A -o pid=,ppid=,pgid=,stat=,etime=`. A table with any line
 /// that does not parse is dropped whole: a partial inventory must not
 /// read as a verified absence.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn parse_launch_table(stdout: &str) -> Vec<LaunchProcess> {
     let mut table = Vec::new();
     for line in stdout.lines().filter(|line| !line.trim().is_empty()) {
@@ -163,6 +164,7 @@ pub(crate) fn parse_launch_table(stdout: &str) -> Vec<LaunchProcess> {
 }
 
 /// `ps`'s `etime`: `[[dd-]hh:]mm:ss`.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn parse_elapsed(value: &str) -> Option<u64> {
     let (days, clock) = match value.split_once('-') {
         Some((days, clock)) => (days.parse::<u64>().ok()?, clock),

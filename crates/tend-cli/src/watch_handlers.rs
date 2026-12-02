@@ -15,99 +15,166 @@ pub(super) async fn cmd_attend(client: &Client, args: attend::Args) -> Result<()
     // jump itself dispatches per-row in `jump_to_pane`. One row per pane, so
     // the queue never labels a grouped pane by a `~view~` client session.
     let panes = tend::tmux::canonical_panes(&all_panes().await);
-    if let Some(target) = attend::run(client, panes.clone(), args).await? {
-        if tend::backend::pane_id_host_kind(&target.pane) == Some(tend::HostKind::Cmux) {
+    let Some(target) = attend::run(client, panes, args).await? else {
+        return Ok(());
+    };
+    match go_route(&target) {
+        GoRoute::Cmux => {
             let backend = target.endpoint.map_or_else(
                 tend::backend::cmux::CmuxBackend::new,
                 tend::backend::cmux::CmuxBackend::with_endpoint,
             );
             jump_to_pane_cmux(&backend, &target.pane);
-        } else {
+        }
+        GoRoute::Tmux => {
             let caller = std::env::var("TMUX").ok();
             let caller_server = caller.as_deref().and_then(|value| value.split(',').next());
-            match tmux_go(&panes, &target, caller_server) {
-                TmuxGo::Exact(pane) => {
-                    jump_to_topology_pane(&tend::PaneKey::from_pane(tend::HostKind::Tmux, pane));
-                }
-                TmuxGo::Elsewhere(pane) => println!("{}", handoff(pane)),
-                TmuxGo::Gone { pane, server } => anyhow::bail!(
-                    "pane {pane} on tmux server {server} is gone; not jumping by its id alone"
-                ),
+            match tmux_go(
+                &target,
+                caller_server,
+                &tend::tmux::scanner::enumerate_sockets(),
+                tend::tmux::resolve_pane_at,
+            ) {
+                TmuxGo::Exact(key) => jump_to_topology_pane(&key),
+                TmuxGo::Elsewhere { pane, server } => println!("{}", handoff(&pane, &server)),
+                TmuxGo::Refused(why) => anyhow::bail!(why),
                 TmuxGo::Bare => jump_to_pane(&target.pane),
             }
         }
+        GoRoute::Native => jump_to_pane(&target.pane),
     }
     Ok(())
 }
 
+/// Which navigation a `go` target takes, by its pane id's own namespace.
+#[derive(Debug, PartialEq, Eq)]
+enum GoRoute {
+    Cmux,
+    /// A tmux `%N`: pinned to its recorded server ([`tmux_go`]).
+    Tmux,
+    /// rmux, zellij, herdr and unrecognized ids: their own routes in
+    /// `jump_to_pane`, whatever endpoint the row carries.
+    Native,
+}
+
+fn go_route(target: &attend::Target) -> GoRoute {
+    match tend::backend::pane_id_host_kind(&target.pane) {
+        Some(tend::HostKind::Cmux) => GoRoute::Cmux,
+        Some(tend::HostKind::Tmux) => GoRoute::Tmux,
+        _ => GoRoute::Native,
+    }
+}
+
 /// How `go` reaches a tmux target.
 #[derive(Debug)]
-enum TmuxGo<'a> {
-    /// The row's own server lists the pane, and this terminal (if it is
-    /// in tmux at all) is on that server: jump there.
-    Exact(&'a tend::tmux::PaneInfo),
+enum TmuxGo {
+    /// The row's own server, by its full socket path, lists the pane, and
+    /// this terminal (if it is in tmux at all) is on that same server.
+    Exact(tend::PaneKey),
     /// The pane is on another tmux server than this terminal's. A client
     /// cannot be switched across servers, and moving the target server's
     /// own clients would change a view nobody asked for: say where it is.
-    Elsewhere(&'a tend::tmux::PaneInfo),
-    /// The row names a server that no longer lists the pane. Pane ids
-    /// repeat across servers, so the bare id could land anywhere: stop.
-    Gone { pane: String, server: String },
+    Elsewhere {
+        pane: Box<tend::tmux::PaneInfo>,
+        server: std::path::PathBuf,
+    },
+    /// The row's server cannot be pinned to one socket, or no longer lists
+    /// the pane. Pane ids repeat across servers, so the bare id could land
+    /// anywhere: stop.
+    Refused(String),
     /// The row names no server (an older record): the pane id alone.
     Bare,
 }
 
-fn tmux_go<'a>(
-    panes: &'a [tend::tmux::PaneInfo],
+/// Route a tmux `go`. `sockets` are the live tmux sockets; `resolve`
+/// lists a pane on exactly one socket. A recorded path is used as is; a
+/// legacy short name only when exactly one live socket has that name.
+/// Servers are compared by full path, never by their file name, so two
+/// `-S` sockets in different directories with one name stay two servers.
+fn tmux_go(
     target: &attend::Target,
     caller_server: Option<&str>,
-) -> TmuxGo<'a> {
-    let Some(server) = target.endpoint.as_deref() else {
+    sockets: &[std::path::PathBuf],
+    resolve: impl Fn(&std::path::Path, &str) -> Option<tend::tmux::PaneInfo>,
+) -> TmuxGo {
+    let Some(recorded) = target.endpoint.as_deref().map(str::trim) else {
         return TmuxGo::Bare;
     };
-    let Some(pane) = recorded_tmux_pane(panes, target) else {
-        return TmuxGo::Gone {
-            pane: target.pane.clone(),
-            server: server.to_string(),
-        };
-    };
-    match caller_server {
-        Some(caller)
-            if !tend::backend::pane_endpoints_match(Some(&target.pane), caller, server) =>
-        {
-            TmuxGo::Elsewhere(pane)
+    let server = if recorded.contains('/') {
+        std::path::PathBuf::from(recorded)
+    } else {
+        let named: Vec<_> = sockets
+            .iter()
+            .filter(|socket| socket.file_name().and_then(|name| name.to_str()) == Some(recorded))
+            .collect();
+        match named.as_slice() {
+            [one] => (*one).clone(),
+            [] => {
+                return TmuxGo::Refused(format!(
+                    "pane {} was on tmux server {recorded}, which is not running; not jumping by its id alone",
+                    target.pane
+                ))
+            }
+            _ => {
+                return TmuxGo::Refused(format!(
+                    "{} tmux servers are named {recorded}; not guessing which holds pane {}",
+                    named.len(),
+                    target.pane
+                ))
+            }
         }
-        _ => TmuxGo::Exact(pane),
+    };
+    let Some(pane) = resolve(&server, &target.pane) else {
+        return TmuxGo::Refused(format!(
+            "pane {} on tmux server {} is gone; not jumping by its id alone",
+            target.pane,
+            server.display()
+        ));
+    };
+    if caller_server.is_some_and(|caller| !same_path(std::path::Path::new(caller), &server)) {
+        return TmuxGo::Elsewhere {
+            pane: Box::new(pane),
+            server,
+        };
+    }
+    let key = tend::PaneKey {
+        window: tend::WindowKey {
+            session: tend::SessionKey {
+                endpoint: tend::BackendEndpoint {
+                    host: tend::HostKind::Tmux,
+                    socket: server.to_string_lossy().into_owned(),
+                },
+                session_id: pane.session_id.clone(),
+            },
+            window_id: pane.window_id.clone(),
+        },
+        pane_id: pane.pane_id.clone(),
+    };
+    TmuxGo::Exact(key)
+}
+
+/// Whether two socket paths name one file: compared resolved when both
+/// resolve (tmux realpaths `TMUX_TMPDIR`), else as written.
+fn same_path(left: &std::path::Path, right: &std::path::Path) -> bool {
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
     }
 }
 
 /// Where a pane on another tmux server is, and how to get there.
-fn handoff(pane: &tend::tmux::PaneInfo) -> String {
-    let server = pane.socket.as_deref().unwrap_or("default");
-    let flag = if server.contains('/') { "-S" } else { "-L" };
+fn handoff(pane: &tend::tmux::PaneInfo, server: &std::path::Path) -> String {
     format!(
-        "tend: the agent that needs you is in {} ({}:{}, pane {}) on tmux server {server}, \
-         not this terminal's. Open it from another terminal: tmux {flag} {server} attach -t '{}'",
-        pane.session, pane.session, pane.window_index, pane.pane_id, pane.session_id
+        "tend: the agent that needs you is in {} ({}:{}, pane {}) on tmux server {}, \
+         not this terminal's. Open it from another terminal: tmux -S '{}' attach -t '{}'",
+        pane.session,
+        pane.session,
+        pane.window_index,
+        pane.pane_id,
+        server.display(),
+        server.display(),
+        pane.session_id
     )
-}
-
-/// The pane `go` chose, on the tmux server its row recorded: `None` when
-/// the row names no server or no listed pane matches both.
-fn recorded_tmux_pane<'a>(
-    panes: &'a [tend::tmux::PaneInfo],
-    target: &attend::Target,
-) -> Option<&'a tend::tmux::PaneInfo> {
-    let socket = target.endpoint.as_deref()?;
-    if tend::backend::pane_id_host_kind(&target.pane) != Some(tend::HostKind::Tmux) {
-        return None;
-    }
-    panes.iter().find(|pane| {
-        pane.pane_id == target.pane
-            && pane.socket.as_deref().is_some_and(|listed| {
-                tend::backend::pane_endpoints_match(Some(&pane.pane_id), socket, listed)
-            })
-    })
 }
 
 /// Backfill the daemon's registry from host panes. Idempotent.
@@ -358,8 +425,9 @@ pub(super) async fn cmd_dashboard(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::{Path, PathBuf};
 
-    fn pane(id: &str, socket: Option<&str>, session_id: &str) -> tend::tmux::PaneInfo {
+    fn pane(id: &str, session_id: &str) -> tend::tmux::PaneInfo {
         tend::tmux::PaneInfo {
             session_group: None,
             agent_program: None,
@@ -368,7 +436,7 @@ mod tests {
             agent_alias: None,
             workspace_id: None,
             work_id: None,
-            socket: socket.map(Into::into),
+            socket: None,
             pane_id: id.into(),
             session_id: session_id.into(),
             session: "work".into(),
@@ -384,45 +452,102 @@ mod tests {
         }
     }
 
-    #[test]
-    fn go_takes_the_pane_on_the_server_its_row_recorded() {
-        // `%1` on two servers; the decoy is listed first.
-        let panes = [
-            pane("%1", Some("decoy"), "$7"),
-            pane("%1", Some("work"), "$0"),
-        ];
-        let target = |endpoint: Option<&str>| attend::Target {
-            pane: "%1".into(),
+    fn target(pane: &str, endpoint: Option<&str>) -> attend::Target {
+        attend::Target {
+            pane: pane.into(),
             endpoint: endpoint.map(Into::into),
+        }
+    }
+
+    /// Two `-S` servers named `tend` in different directories, plus a
+    /// `-L decoy` server; each has a `%1`. Only `/a/tend` holds the target
+    /// session `$0`.
+    fn servers() -> Vec<PathBuf> {
+        ["/a/tend", "/b/tend", "/tmp/tmux-1000/decoy"]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect()
+    }
+
+    fn resolve(server: &Path, id: &str) -> Option<tend::tmux::PaneInfo> {
+        match (server.to_str()?, id) {
+            ("/a/tend", "%1") => Some(pane("%1", "$0")),
+            ("/b/tend", "%1") => Some(pane("%1", "$7")),
+            ("/tmp/tmux-1000/decoy", "%1") => Some(pane("%1", "$3")),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn go_jumps_only_on_the_exact_server_its_row_recorded() {
+        let sockets = servers();
+        // From a terminal on that very server.
+        let TmuxGo::Exact(key) = tmux_go(
+            &target("%1", Some("/a/tend")),
+            Some("/a/tend"),
+            &sockets,
+            resolve,
+        ) else {
+            panic!("same server is a jump");
         };
-        let chosen = recorded_tmux_pane(&panes, &target(Some("work"))).unwrap();
-        assert_eq!(chosen.session_id, "$0");
-        // From a terminal on the work server (`$TMUX` holds its path).
-        let on_work = Some("/tmp/tmux-1000/work");
-        assert!(matches!(
-            tmux_go(&panes, &target(Some("work")), on_work),
-            TmuxGo::Exact(pane) if pane.session_id == "$0"
-        ));
+        assert_eq!(key.window.session.endpoint.socket, "/a/tend");
+        assert_eq!(key.window.session.session_id, "$0");
         // Outside tmux: a fresh attach to the exact server.
         assert!(matches!(
-            tmux_go(&panes, &target(Some("work")), None),
-            TmuxGo::Exact(pane) if pane.session_id == "$0"
+            tmux_go(&target("%1", Some("/a/tend")), None, &sockets, resolve),
+            TmuxGo::Exact(_)
         ));
-        // From a terminal on the decoy server: no client is moved.
-        let on_decoy = Some("/tmp/tmux-1000/decoy");
-        let TmuxGo::Elsewhere(pane) = tmux_go(&panes, &target(Some("work")), on_decoy) else {
-            panic!("a pane on another server is a handoff");
+        // Same file name, another directory: another server, a handoff.
+        let TmuxGo::Elsewhere { pane, server } = tmux_go(
+            &target("%1", Some("/a/tend")),
+            Some("/b/tend"),
+            &sockets,
+            resolve,
+        ) else {
+            panic!("a same-named socket elsewhere is another server");
         };
-        assert!(handoff(pane).contains("tmux -L work attach -t '$0'"));
-        // The recorded server no longer lists the pane, though the decoy
-        // still has a `%1`: fail closed.
+        assert_eq!(pane.session_id, "$0");
+        assert!(handoff(&pane, &server).contains("tmux -S '/a/tend' attach -t '$0'"));
+    }
+
+    #[test]
+    fn go_routes_each_host_by_its_pane_id() {
+        // An rmux row with its native endpoint keeps the rmux route.
+        let rmux = target(
+            &format!("{}%3", tend::backend::rmux::PANE_ID_PREFIX),
+            Some("/run/user/1000/rmux/default"),
+        );
+        assert_eq!(go_route(&rmux), GoRoute::Native);
+        assert_eq!(go_route(&target("%3", Some("/a/tend"))), GoRoute::Tmux);
+        assert_eq!(go_route(&target("herdr:w1:p1", Some("x"))), GoRoute::Native);
+    }
+
+    #[test]
+    fn go_refuses_what_it_cannot_pin_to_one_server() {
+        let sockets = servers();
+        // A legacy short name two servers share.
         assert!(matches!(
-            tmux_go(&panes, &target(Some("gone")), on_decoy),
-            TmuxGo::Gone { .. }
+            tmux_go(&target("%1", Some("tend")), None, &sockets, resolve),
+            TmuxGo::Refused(why) if why.contains("2 tmux servers")
         ));
-        // A record with no server: the pane id alone, as before.
+        // A unique short name resolves to its one path.
         assert!(matches!(
-            tmux_go(&panes, &target(None), on_work),
+            tmux_go(&target("%1", Some("decoy")), None, &sockets, resolve),
+            TmuxGo::Exact(key) if key.window.session.session_id == "$3"
+        ));
+        // The recorded server is gone though the decoy still has a `%1`.
+        assert!(matches!(
+            tmux_go(&target("%1", Some("gone")), None, &sockets, resolve),
+            TmuxGo::Refused(_)
+        ));
+        // The recorded server no longer lists the pane.
+        assert!(matches!(
+            tmux_go(&target("%9", Some("/a/tend")), None, &sockets, resolve),
+            TmuxGo::Refused(_)
+        ));
+        // No recorded server: the pane id alone, as before.
+        assert!(matches!(
+            tmux_go(&target("%1", None), None, &sockets, resolve),
             TmuxGo::Bare
         ));
     }
