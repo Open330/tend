@@ -62,13 +62,19 @@ impl Store {
         })
     }
 
-    pub(super) async fn apply(&self, mut board: Value, actor: &str, decide_only: bool) -> Value {
+    pub(super) async fn apply(
+        &self,
+        mut board: Value,
+        actor: &str,
+        decide_only: bool,
+        person: Option<&str>,
+    ) -> Value {
         let operators = self.operators.lock().await;
         apply(
             &mut board,
             operators.get(actor),
             decide_only,
-            decide_only || actor == "owner",
+            person,
             OffsetDateTime::now_utc(),
         );
         board
@@ -313,27 +319,87 @@ fn lane(items: Vec<Value>, count: usize) -> Value {
     )).collect())})
 }
 
-fn is_mine(card: &Value, decide_only: bool) -> bool {
-    // The owner profile owns this daemon's console. A device
-    // expressly scoped to decide sees cards it can decide here.
-    if card["type"] == "decision" {
-        let in_scope = if decide_only {
-            card["entry"]["from_session_id"]
-                != crate::collaboration::start_failed::START_FAILED_SESSION
-                && (card["entry"]["action"] != "approval" || card["local"] == true)
-        } else {
-            card["local"] == true
-        };
-        in_scope && card["actionable"] == true
+fn in_mine(
+    card: &Value,
+    audience: Option<&Value>,
+    person: &str,
+    decide_only: bool,
+    now: OffsetDateTime,
+) -> bool {
+    let unit = card["type"] != "decision";
+    let (entry, local) = if unit {
+        (&card["scoped_waiting"], card["focus"]["local"] == true)
     } else {
-        // The owner can open the local pane. A decide-only device
-        // can deny a waiting local provider permission.
-        card["focus"]["local"] == true
+        (&card["entry"], card["local"] == true)
+    };
+    let kind = str_of(entry, "kind").unwrap_or_default();
+    let id = match kind {
+        "human_request" => str_of(entry, "request_id"),
+        "review" => str_of(entry, "id"),
+        "agent_waiting" => str_of(entry, "session_id"),
+        _ => None,
+    };
+    let approval = entry["action"] == "approval"
+        || entry["provider_approvals"]
+            .as_array()
+            .is_some_and(|v| !v.is_empty());
+    let allowed = if unit {
+        if decide_only {
+            local && approval
+        } else {
+            local || audience.is_some()
+        }
+    } else {
+        card["actionable"] == true
             && (!decide_only
-                || card["scoped_waiting"]["provider_approvals"]
-                    .as_array()
-                    .is_some_and(|approvals| !approvals.is_empty()))
+                || (entry["from_session_id"]
+                    != crate::collaboration::start_failed::START_FAILED_SESSION
+                    && (!approval || local)))
+    };
+    if !allowed {
+        return false;
     }
+    let people = audience
+        .and_then(|a| {
+            id.and_then(|id| a.get(format!("{kind}:{id}"))).or_else(|| {
+                let session = card.pointer("/focus/session_id")?.as_str()?;
+                a.get(format!("unit:{session}"))
+            })
+        })
+        .and_then(Value::as_array);
+    if let Some(people) = people.filter(|v| !v.is_empty()) {
+        return people.iter().any(|candidate| candidate == person);
+    }
+    // Unassigned time-sensitive decisions stay discoverable even on older hosts.
+    entry["unanswerable"].is_null()
+        && entry["attention"] != "fyi"
+        && (approval || deadline(card).is_some_and(|at| at <= now) || entry["state"] == "error")
+}
+
+/// The fallback web queue exposes the same per-viewer flag as the board.
+pub(crate) fn scope_queue(
+    section: &mut Value,
+    person: Option<&str>,
+    decide_only: bool,
+    now: OffsetDateTime,
+) {
+    let people = section["queue"]
+        .as_object_mut()
+        .and_then(|q| q.remove("turn_people"));
+    let Some(person) = person else { return };
+    let local = section["local"] == true;
+    let control = local || section["control"] == true;
+    let audience = control.then_some(people.unwrap_or_default());
+    let mut items = section["queue"]["items"].take();
+    for entry in items.as_array_mut().into_iter().flatten() {
+        let card = if entry["kind"] == "agent_waiting" {
+            json!({"focus": {"local": local, "session_id": entry["session_id"]}, "scoped_waiting": entry})
+        } else {
+            json!({"type": "decision", "local": local, "actionable": super::queue_actionable(entry, section), "entry": entry})
+        };
+        entry["mine"] = json!(in_mine(&card, audience.as_ref(), person, decide_only, now));
+    }
+    section["queue"]["items"] = items;
 }
 
 fn waits_outside(card: &Value, now: OffsetDateTime) -> bool {
@@ -350,9 +416,21 @@ fn apply(
     board: &mut Value,
     marks: Option<&Marks>,
     decide_only: bool,
-    targeted: bool,
+    person: Option<&str>,
     now: OffsetDateTime,
 ) {
+    let mut audiences = HashMap::new();
+    for host in board["decision_hosts"].as_array_mut().into_iter().flatten() {
+        let people = host
+            .as_object_mut()
+            .and_then(|row| row.remove("turn_people"))
+            .unwrap_or_default();
+        if host["control"] == true || host["local"] == true {
+            if let Some(alias) = str_of(host, "alias") {
+                audiences.insert(alias.to_owned(), people);
+            }
+        }
+    }
     let mut deferred = Vec::new();
     let mut turn = Vec::new();
     let mut fyi = Vec::new();
@@ -374,9 +452,14 @@ fn apply(
                 entry.remove("can_wait_outside");
             }
         }
-        if targeted {
-            let mine = is_mine(&card, decide_only);
-            card["mine"] = json!(mine);
+        if let Some(person) = person {
+            let host = if card["type"] == "decision" {
+                &card["host"]
+            } else {
+                &card["focus"]["host"]
+            };
+            let audience = host.as_str().and_then(|h| audiences.get(h));
+            card["mine"] = json!(in_mine(&card, audience, person, decide_only, now));
         }
         if waits_outside(&card, now) {
             waiting.push(project_for_scope(card, decide_only));
@@ -410,7 +493,8 @@ fn apply(
             turn.push(project_for_scope(card, decide_only));
         }
     }
-    board["turn_targeting"] = json!(targeted);
+    board["turn_targeting"] = json!(person.is_some());
+    board["person_targeting"] = json!(person.is_some());
     board["bulk_older"] = json!(true);
     board["older_suggestions"] = json!(true);
     board["counts"]["your_turn"] = json!(your_turn);
@@ -639,7 +723,7 @@ mod tests {
     #[test]
     fn duplicate_relay_offline_host_and_older_folds_keep_one_count() {
         let (mut board, now) = fixture();
-        apply(&mut board, None, false, false, now);
+        apply(&mut board, None, false, None, now);
         assert_eq!(board["counts"]["your_turn"], 4);
         assert_eq!(board["counts"]["coverage"], "partial");
         assert_eq!(board["counts"]["older"], 1);
@@ -653,24 +737,35 @@ mod tests {
     }
 
     #[test]
-    fn mine_uses_local_console_ownership_or_decide_scope() {
-        let (board, now) = fixture();
-        let duplicate = |board: &Value| card(board, "needs_you", "duplicate")["mine"].clone();
-        let mut owner = board.clone();
-        apply(&mut owner, None, false, true, now);
-        assert_eq!(owner["turn_targeting"], true);
-        assert_eq!(card(&owner, "needs_you", "old")["mine"], true);
-        assert_eq!(duplicate(&owner), false);
-
-        let mut device = board.clone();
-        apply(&mut device, None, true, true, now);
-        assert_eq!(device["turn_targeting"], true);
-        assert_eq!(duplicate(&device), true);
-
-        let mut member = board;
-        apply(&mut member, None, false, false, now);
-        assert_eq!(member["turn_targeting"], false);
-        assert!(duplicate(&member).is_null());
+    fn mine_follows_the_person_across_hosts_and_keeps_unassigned_urgent_visible() {
+        let (mut board, now) = fixture();
+        for host in board["decision_hosts"].as_array_mut().unwrap() {
+            host["turn_people"] = if host["local"] == true {
+                json!({"human_request:old": ["bob"]})
+            } else {
+                json!({"human_request:duplicate": ["alice"]})
+            };
+        }
+        for decide in [false, true] {
+            let mut alice = board.clone();
+            apply(&mut alice, None, decide, Some("alice"), now);
+            assert_eq!(card(&alice, "needs_you", "old")["mine"], false);
+            assert_eq!(card(&alice, "needs_you", "duplicate")["mine"], true);
+            assert_eq!(alice["counts"]["coverage"], "partial");
+            assert!(alice["decision_hosts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|h| h.get("turn_people").is_none()));
+        }
+        let mut bob = board.clone();
+        apply(&mut bob, None, false, Some("bob"), now + Duration::hours(1));
+        assert_eq!(card(&bob, "needs_you", "old")["mine"], true);
+        assert_eq!(card(&bob, "needs_you", "duplicate")["mine"], false);
+        assert_eq!(card(&bob, "needs_you", "deadline")["mine"], true);
+        apply(&mut board, None, true, None, now);
+        assert_eq!(board["turn_targeting"], false);
+        assert!(card(&board, "needs_you", "duplicate")["mine"].is_null());
     }
 
     #[test]
@@ -686,7 +781,7 @@ mod tests {
             },
         )]);
         let mut deferred = board.clone();
-        apply(&mut deferred, Some(&marks), false, false, now);
+        apply(&mut deferred, Some(&marks), false, None, now);
         assert_eq!(deferred["counts"]["your_turn"], 3);
         assert_eq!(
             card(&deferred, "deferred", "deadline")["deferred_until"],
@@ -698,7 +793,7 @@ mod tests {
             &mut due,
             Some(&marks),
             false,
-            false,
+            None,
             now + Duration::minutes(30),
         );
         assert_eq!(due["counts"]["your_turn"], 4);
@@ -746,9 +841,9 @@ mod tests {
             .await
             .unwrap();
         let reopened = Store::open(Some(path)).unwrap();
-        let operate = reopened.apply(board.clone(), "alice", false).await;
-        let decide = reopened.apply(board.clone(), "alice", true).await;
-        let other = reopened.apply(board.clone(), "bob", false).await;
+        let operate = reopened.apply(board.clone(), "alice", false, None).await;
+        let decide = reopened.apply(board.clone(), "alice", true, None).await;
+        let other = reopened.apply(board.clone(), "bob", false, None).await;
         assert_eq!(operate["counts"]["your_turn"], 3);
         assert_eq!(decide["counts"]["your_turn"], 3);
         assert_eq!(other["counts"]["your_turn"], 4);
@@ -762,7 +857,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            reopened.apply(board, "alice", false).await["counts"]["deferred"],
+            reopened.apply(board, "alice", false, None).await["counts"]["deferred"],
             0
         );
     }
@@ -776,7 +871,13 @@ mod tests {
             {"type": "unit", "id": "work:other", "authority": "work:other"},
             {"type": "unit", "id": "work:cap", "authority": "work:cap", "needs_account": true},
         ]}]}}});
-        apply(&mut board, None, true, true, OffsetDateTime::now_utc());
+        apply(
+            &mut board,
+            None,
+            true,
+            Some("alice"),
+            OffsetDateTime::now_utc(),
+        );
         assert_eq!(board["counts"]["your_turn"], 1);
         let card = cards(&board, "needs_you").next().unwrap();
         assert!(card.get("agents").is_none());
@@ -792,7 +893,13 @@ mod tests {
             {"type": "decision", "id": "remote-approval", "host": "remote", "local": false,
              "actionable": true, "entry": {"kind": "human_request", "action": "approval"}},
         ]}]}}});
-        apply(&mut board, None, true, true, OffsetDateTime::now_utc());
+        apply(
+            &mut board,
+            None,
+            true,
+            Some("alice"),
+            OffsetDateTime::now_utc(),
+        );
         let rows = cards(&board, "needs_you").collect::<Vec<_>>();
         assert_eq!(rows.len(), 2);
         assert!(rows

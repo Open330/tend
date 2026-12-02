@@ -135,6 +135,10 @@ pub(crate) async fn shared_board(state: &AppState, limit: usize) -> Value {
 /// Home's control writes: Looks Good and the record of an instruction.
 pub(super) fn write_routes() -> axum::Router<AppState> {
     axum::Router::new()
+        .route(
+            "/api/home/assign-self",
+            axum::routing::post(super::turn_people::assign_self),
+        )
         .route("/api/home/reviewed", axum::routing::post(reviewed_handler))
         .route(
             "/api/home/instruction",
@@ -150,8 +154,18 @@ pub(super) async fn board_handler(
     let Some((actor, _)) = later_scope(&state, &headers, None) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    Json(scoped_board(&state, query.limit.unwrap_or(DEFAULT_LIMIT), &actor, false).await)
-        .into_response()
+    let person = super::turn_people::viewer(&state, &headers, None);
+    Json(
+        scoped_board(
+            &state,
+            query.limit.unwrap_or(DEFAULT_LIMIT),
+            &actor,
+            false,
+            person.as_deref(),
+        )
+        .await,
+    )
+    .into_response()
 }
 
 /// A paired device shares the account that approved it. A local operator
@@ -212,11 +226,12 @@ pub(crate) async fn scoped_board(
     limit: usize,
     actor: &str,
     decide_only: bool,
+    person: Option<&str>,
 ) -> Value {
     let board = shared_board(state, limit).await;
     state
         .home_sources
-        .operator_board(board, actor, decide_only)
+        .operator_board(board, actor, decide_only, person)
         .await
 }
 
@@ -258,7 +273,8 @@ pub(super) async fn turn_handler(
     let Some((actor, _)) = later_scope(&state, &headers, device.as_deref()) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    let board = scoped_board(&state, DEFAULT_LIMIT, &actor, true).await;
+    let person = super::turn_people::viewer(&state, &headers, device.as_deref());
+    let board = scoped_board(&state, DEFAULT_LIMIT, &actor, true, person.as_deref()).await;
     let mut response = super::devices::turn_board(&board);
     for key in [
         "hosts",

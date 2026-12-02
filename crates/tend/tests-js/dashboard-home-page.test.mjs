@@ -1877,7 +1877,7 @@ test("Bulk Older confirms only eligible generations and reports kept items separ
   });
   status.home = 200;
   serverBoard = {
-    turn_targeting: true,
+    person_targeting: true,
     bulk_older: true,
     counts: { your_turn: 2 },
     lanes: { needs_you: { groups: [{ items: [
@@ -1922,7 +1922,7 @@ test("Bulk Older confirms only eligible generations and reports kept items separ
 test("A pending All preview is invalidated when the viewer selects Mine", async () => {
   status.home = 200;
   serverBoard = {
-    turn_targeting: true, bulk_older: true, counts: { your_turn: 2 },
+    person_targeting: true, bulk_older: true, counts: { your_turn: 2 },
     lanes: { needs_you: { groups: [{ items: [true, false].map((mine, index) => ({
       type: "decision", host: mine ? "mba" : "remote", local: mine, older: true, mine,
       entry: { kind: "human_request", request_id: "scope-switch-" + index, body: "Older question", generation: 7 },

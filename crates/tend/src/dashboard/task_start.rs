@@ -250,7 +250,8 @@ pub(super) async fn operator_start(
 ) -> Response {
     let (actor, credential) = super::decisions::operator_identity(&state, &headers, None);
     let audit = json!({ "actor": actor, "credential": credential });
-    start(state, devices::OPERATOR_START_ID, audit, body).await
+    let person = super::turn_people::viewer(&state, &headers, None);
+    start(state, devices::OPERATOR_START_ID, audit, body, person).await
 }
 
 pub(super) async fn device_start(
@@ -260,10 +261,17 @@ pub(super) async fn device_start(
 ) -> Response {
     let audit =
         json!({ "device": device.id, "name": device.name, "approved_by": device.approved_by });
-    start(state, &device.id, audit, body).await
+    let person = super::turn_people::paired(&device.approved_by);
+    start(state, &device.id, audit, body, person).await
 }
 
-async fn start(state: AppState, actor: &str, audit: Value, body: StartBody) -> Response {
+async fn start(
+    state: AppState,
+    actor: &str,
+    audit: Value,
+    body: StartBody,
+    person: Option<String>,
+) -> Response {
     use devices::Reservation;
     use sha2::{Digest, Sha256};
 
@@ -340,6 +348,7 @@ async fn start(state: AppState, actor: &str, audit: Value, body: StartBody) -> R
         reservation,
         body.task,
         audit,
+        person,
     ));
     match job.await {
         Ok(response) => response,
@@ -372,6 +381,7 @@ async fn run_reserved(
     reservation: devices::Start,
     task: TaskInput,
     audit: Value,
+    person: Option<String>,
 ) -> Response {
     let actor = &reservation.device;
     let key = &reservation.key;
@@ -432,6 +442,17 @@ async fn run_reserved(
         Err(failure) => ("failed", Some(failure.message), None),
     };
     let task_receipt = task_receipt.or_else(|| reservation.task_receipt.clone());
+    if let (Some(person), Some(receipt)) = (person, &task_receipt) {
+        let identity = crate::work::WorkIdentity::new(&receipt.workspace_id, work);
+        if let Err(error) = state
+            .home_sources
+            .people
+            .record("", &identity, &person, true)
+            .await
+        {
+            tracing::warn!(%error, "could not save task starter");
+        }
+    }
     let end = if end == "failed" && task_receipt.is_some() {
         "launch_failed"
     } else {

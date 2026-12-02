@@ -234,6 +234,10 @@ pub struct AgentWaitingEntry {
 /// The queue, bounded; `truncated` says a source had more than was read.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PendingQueue {
+    /// Authenticated recipients and Work owners, keyed by queue kind and source ID or live Work session.
+    /// Consumed by the controller before the queue reaches a dashboard or device.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub turn_people: std::collections::BTreeMap<String, Vec<String>>,
     pub items: Vec<PendingItem>,
     #[serde(default)]
     pub truncated: bool,
@@ -627,6 +631,7 @@ pub fn assemble_queue_folded(
             limit,
         );
     PendingQueue {
+        turn_people: std::collections::BTreeMap::new(),
         truncated,
         items,
         unavailable: Vec::new(),

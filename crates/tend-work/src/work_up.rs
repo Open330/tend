@@ -156,6 +156,9 @@ pub struct LaunchedAgent {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UpResult {
+    /// This operation launched a new Work, as opposed to reconciling an existing Run.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub started_work: bool,
     pub work: String,
     pub workspace: String,
     pub pipeline: String,
@@ -628,9 +631,12 @@ pub async fn apply_durable(resolved: Resolved, client: &tend::ipc::Client) -> Re
         .filter(|state| state.status == PipelineAliasStatus::Done)
         .map(|state| state.alias.clone())
         .collect();
-    Ok(finish(
+    let started = resolved.durable_run.is_none() && work_info.is_none() && !launched.is_empty();
+    let mut result = finish(
         resolved, plan, launched, reprompted, session, window, false, done,
-    ))
+    );
+    result.started_work = started;
+    Ok(result)
 }
 
 /// `error`, with the pipeline alias added to the launch that did not start
@@ -840,6 +846,7 @@ fn finish(
     done: Vec<String>,
 ) -> UpResult {
     UpResult {
+        started_work: false,
         work: resolved.work,
         workspace: resolved.workspace,
         pipeline: resolved.pipeline,
@@ -2127,6 +2134,7 @@ mod done_view_tests {
 
     fn result_with(done: &[&str]) -> UpResult {
         UpResult {
+            started_work: false,
             work: "ENG-1".into(),
             workspace: "ws".into(),
             pipeline: "pair".into(),

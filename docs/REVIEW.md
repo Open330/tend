@@ -415,10 +415,23 @@ can be read by retrying the same batch.
 
 The terminal offers the same preview with `tend review close-older`. Use
 `--preview --json` to save a preview and `--confirm PREVIEW_FILE` to confirm
-the eligible items from it within an hour. Web and iOS start in **Mine** for
-the controller owner’s local queue, or for decisions the device can take
-with a decide-only pairing. **All** is one tap away and shows the full
-count. Other profiles start in All when there is no targeting.
+the eligible items from it within an hour.
+
+Web and iOS open **Mine** for a signed-in operator or a device paired by
+that account. Each host maps its console asks to its configured
+`[dashboard.login].owner_subject` at that issuer. Mine also includes
+decisions for Work you started from the dashboard or a paired device, and
+Work you took with **Assign this Work to me** on its host's web dashboard.
+Fleet matches the account's issuer and subject across hosts. Work matches
+by host, workspace ID and Work ID. Permissions still apply at each host.
+
+Unassigned approvals, overdue decisions and waiting errors stay visible
+when your credential can act on them. **All** is one tap away. A shared
+dashboard token, a device paired with it, and older controllers open All.
+Older relays can still contribute visible urgent items and decisions for a
+remote Work whose start this controller recorded. Offline queues retain
+their partial-coverage indicator.
+
 Supply an RFC 3339 `deadline` when asking with MCP, or `--deadline` when
 filing a review with the CLI.
 

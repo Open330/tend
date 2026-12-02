@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- On web and iOS, Mine shows Fleet decisions addressed to your signed-in account or attached to Work you started or assigned to yourself. Unassigned urgent decisions stay visible. Token-only sessions and devices paired by a token open in All.
+
 ## [0.10.51] - 2026-12-02
 
 ### Added

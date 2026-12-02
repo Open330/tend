@@ -600,7 +600,7 @@ struct DeviceHome: Decodable, Hashable, Sendable {
         case hosts, lanes, backlog, scheduled, counts
         case decisionHosts = "decision_hosts"
         case reviewedMarks = "reviewed_marks"
-        case turnTargeting = "turn_targeting"
+        case turnTargeting = "person_targeting"
         case bulkOlder = "bulk_older"
         case olderSuggestions = "older_suggestions"
     }

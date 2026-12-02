@@ -248,7 +248,8 @@ pub(super) async fn handle(
             match &ctx.home_state {
                 Some(state) => {
                     let board =
-                        crate::dashboard::home::scoped_board(state, 100, "owner", false).await;
+                        crate::dashboard::home::scoped_board(state, 100, "owner", false, None)
+                            .await;
                     let mut response = Response::ok();
                     response.home_turn = Some(crate::home_board::turn_summary(&board, details));
                     response
@@ -429,6 +430,16 @@ pub(super) async fn handle(
             ))
             .await;
             *kind = name;
+            #[cfg(feature = "dashboard")]
+            let response = {
+                let mut response = response;
+                if let (Some(state), Some(queue), Some(_)) =
+                    (&ctx.home_state, response.decision_queue.as_mut(), &audit)
+                {
+                    crate::dashboard::turn_people::enrich(state, queue, None).await;
+                }
+                response
+            };
             if let Some(context) = audit {
                 *pending_audit = Some(collaboration_audit_entry(
                     collaboration_actor,

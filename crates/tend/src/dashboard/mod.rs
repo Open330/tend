@@ -59,6 +59,8 @@ pub mod sharing;
 mod task_finish;
 #[cfg(feature = "dashboard")]
 mod task_start;
+#[cfg(feature = "dashboard")]
+pub(crate) mod turn_people;
 /// Durable operator annotations for work items. Public so read-only
 /// consumers (the CLI's `work list`/`work show`) can show the stage the
 /// dashboard records without a second copy of the schema.

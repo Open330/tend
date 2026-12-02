@@ -359,7 +359,7 @@ impl Push {
             } else {
                 let scoped = state
                     .home_sources
-                    .operator_board(board.clone(), &actor, !operate)
+                    .operator_board(board.clone(), &actor, !operate, None)
                     .await;
                 let count = scoped["counts"]["your_turn"].as_u64().unwrap_or_default();
                 let badge = usize::try_from(count).unwrap_or(usize::MAX);

@@ -2845,6 +2845,29 @@ function renderInspector() {
   if (text) now.append(el("div", "text", text));
   const key = `reply:${unit.id}`;
   const focus = "focus" in unit ? unit.focus : unit.agents?.[0];
+  const identity = workIdentity(unit);
+  if (state.board?.turnTargeting && identity && !unit.remote && canWrite()) {
+    const assignKey = `assign:${unit.id}`;
+    const assign = button(S.assignMe, async () => {
+      if (state.busy.has(assignKey)) return;
+      state.busy.add(assignKey);
+      render();
+      try {
+        await write("/api/home/assign-self", identity);
+        state.results.set(assignKey, { ok: true, text: S.assignedMe });
+        refresh();
+      } catch (error) {
+        state.results.set(assignKey, { ok: false, text: error.message });
+      } finally {
+        state.busy.delete(assignKey);
+        render();
+      }
+    }, "btn small");
+    assign.disabled = state.busy.has(assignKey);
+    if (!state.results.get(assignKey)?.ok) now.append(assign);
+    const feedback = resultLine(assignKey);
+    if (feedback) now.append(feedback);
+  }
   const permission = Boolean(unit.providerApprovals?.length);
   const action = blockerHandoff(focus, { note: text || "", permission });
   const providerWait = action === "reviewAgentPermission" || action === "respondInAgent";
@@ -3854,7 +3877,7 @@ function currentBoard({ filtered = true } = {}) {
   if (state.data.server) {
     return fromServerBoard(state.data.server, { history: state.data.history, filter: { ...filter, mine: filtered && !state.allTurns }, now, showReviewed: filtered ? state.folds.reviewed : true });
   }
-  return buildBoard({ ...state.data, now, filter });
+  return buildBoard({ ...state.data, now, filter: { ...filter, mine: filtered && !state.allTurns } });
 }
 
 // ---- Start a task -------------------------------------------------------
