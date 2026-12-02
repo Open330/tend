@@ -156,7 +156,7 @@ pub(super) async fn board_handler(
 
 /// A paired device shares the account that approved it. A local operator
 /// and the dashboard's single operator token share the local owner profile.
-fn later_scope(
+pub(super) fn later_scope(
     state: &AppState,
     headers: &HeaderMap,
     device: Option<&super::devices::DeviceAuth>,

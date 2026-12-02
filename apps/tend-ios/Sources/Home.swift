@@ -17,6 +17,7 @@ struct HomeView: View {
     @State private var revealTaskUntil = Date.distantPast
     @State private var selectedTask: BoardUnit?
     @State private var later: LaterCard?
+    @State private var olderSelection: [TendOlderSelection]?
 
     var body: some View {
         // The Mac's columns need room: below 900 pt (iPad portrait with the
@@ -55,6 +56,12 @@ struct HomeView: View {
             }
         }
         .environment(\.showLater, { later = $0 })
+        .environment(\.showOlderBatch, { olderSelection = $0 })
+        .sheet(isPresented: Binding(get: { olderSelection != nil }, set: { if !$0 { olderSelection = nil } })) {
+            if let olderSelection {
+                TendOlderSheet(selection: olderSelection) { try await model.older($0) }
+            }
+        }
         .sheet(item: $later) { card in
             LaterOptions(card: card)
         }
@@ -301,6 +308,12 @@ struct LaneContent: View {
         .onChange(of: model.focusedDecision) { _, id in
             guard lane == .yourTurn, let id else { return }
             turnFilter = .all
+            if model.yourTurnShowsMine && !model.pending.contains(where: { $0.id == id && $0.mine }) {
+                model.yourTurnShowsAll = true
+            }
+            if model.visibleBoard?.older.contains(where: { $0.id == "d:" + id }) == true {
+                showsOlder = true
+            }
             Task { @MainActor in
                 await Task.yield()
                 revealDecision(id)

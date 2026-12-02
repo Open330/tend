@@ -915,6 +915,7 @@ const UNIT_FIELDS: &[&str] = &[
     // back so a mark never accepts a result that changed since.
     "review_key",
     "requested_by_person",
+    "mine",
 ];
 
 /// An agent reference's fields a device reads.
@@ -1005,6 +1006,7 @@ fn device_decision(item: &Map<String, Value>) -> Value {
     for field in [
         "host",
         "actionable",
+        "mine",
         "attention",
         "repo",
         "system",
@@ -1124,8 +1126,10 @@ pub(super) fn device_board(board: &Value, history: Option<&Value>) -> Value {
         // counts every finished unit.
         "reviewed_marks": board.get("reviewed_marks"),
     });
-    if let Some(scheduled) = board.get("scheduled") {
-        projected["scheduled"] = bounded_tree(scheduled);
+    for field in ["scheduled", "turn_targeting", "bulk_older"] {
+        if let Some(value) = board.get(field) {
+            projected[field] = bounded_tree(value);
+        }
     }
     for name in ["deferred", "needs_account"] {
         if board["lanes"].get(name).is_some() {

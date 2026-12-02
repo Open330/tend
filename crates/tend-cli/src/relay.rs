@@ -647,6 +647,13 @@ async fn handle_request(
                 result: Box::new(FleetCommandResult::decision_seen(outcome)),
             })
         }
+        RelayRequest::DecisionOlder { request_id, action } => {
+            let receipts = client.decision_older(&action).await?;
+            Ok(RelayFrame::Result {
+                request_id,
+                result: Box::new(FleetCommandResult::decision_older(receipts)),
+            })
+        }
         RelayRequest::DecisionCloseUnanswerable { request_id, close } => {
             // The daemon revalidates every pair under its own locks and
             // refuses while this host's Close all is off.
@@ -1270,6 +1277,12 @@ fn relays_over_daemon(capability: &str, daemon: &[String]) -> bool {
         return daemon.iter().any(|d| d == capability);
     }
     let needs = match capability {
+        tend::fleet::FLEET_DECISION_OLDER_CAPABILITY => {
+            return cfg!(unix)
+                && daemon
+                    .iter()
+                    .any(|d| d == tend::collaboration::older::CAPABILITY);
+        }
         tend::fleet::FLEET_DECISION_UNANSWERABLE_CAPABILITY => SUBJECT_CHECK_CAPABILITY,
         tend::fleet::FLEET_CLOSE_UNANSWERABLE_CAPABILITY => CLOSE_UNANSWERABLE_CAPABILITY,
         // Seen needs a daemon that records it and can tell the relay is not
@@ -1447,6 +1460,19 @@ mod tests {
         let token = encode_attach_token(&target).unwrap();
         assert!(token.chars().all(|ch| ch.is_ascii_hexdigit()));
         assert_eq!(decode_attach_token(&token).unwrap(), target);
+    }
+
+    #[test]
+    fn bulk_older_requires_a_daemon_that_checks_the_fleet_node() {
+        let capability = tend::fleet::FLEET_DECISION_OLDER_CAPABILITY;
+        assert!(!super::relays_over_daemon(
+            capability,
+            &["decision_older_v1".into()]
+        ));
+        assert_eq!(
+            super::relays_over_daemon(capability, &[tend::collaboration::older::CAPABILITY.into()]),
+            cfg!(unix)
+        );
     }
 
     #[test]

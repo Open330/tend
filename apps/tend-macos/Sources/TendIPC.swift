@@ -1087,6 +1087,12 @@ struct FleetTurnSummary: Decodable, Equatable, Sendable {
 
     let counts: Counts
     let cards: [String: Card]
+    var bulkOlder: Bool? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case cards, counts
+        case bulkOlder = "bulk_older"
+    }
 }
 
 /// One reply line. Internal, not private, so `TendIPCFixtureTests` can decode
@@ -1137,6 +1143,7 @@ struct TendIPCResponse: Decodable, Sendable {
     let reviewItem: TendReviewItem?
     let decisionQueue: TendLenient<TendPendingQueue>?
     var homeTurn: TendLenient<FleetTurnSummary>? = nil
+    var homeOlder: TendLenient<TendOlderOutcome>? = nil
     let decisionHistory: TendLenient<TendDecisionHistory>?
     /// `review_evidence_diff`'s answer (`review_evidence_diff_v1`).
     var reviewEvidenceDiff: TendLenient<TendReviewEvidence>? = nil
@@ -1168,6 +1175,7 @@ struct TendIPCResponse: Decodable, Sendable {
         case reviewItem = "review_item"
         case decisionQueue = "decision_queue"
         case homeTurn = "home_turn"
+        case homeOlder = "home_older"
         case decisionHistory = "decision_history"
         case reviewEvidenceDiff = "review_evidence_diff"
         case workRecord = "work_record"
@@ -1738,6 +1746,17 @@ actor TendIPCClient {
         return try await call([
             "protocol": Self.protocolVersion, "kind": "home_turn",
         ], using: stateTransport, timeout: 9).homeTurn?.value
+    }
+
+    func homeOlder(_ request: TendOlderRequest) async throws -> TendOlderOutcome {
+        let response = try await call([
+            "protocol": Self.protocolVersion, "kind": "home_older",
+            "surface": "mac", "request": request.wire,
+        ], timeout: 35)
+        guard let outcome = response.homeOlder?.value else {
+            throw TendIPCError.server(String(localized: "Tend could not read the Older receipt."))
+        }
+        return outcome
     }
 
     func setLater(id: String, revision: String, choice: String?) async throws {

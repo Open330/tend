@@ -68,11 +68,9 @@ final class ParityShotsUITests: XCTestCase {
         name.tap()
         name.typeText(deviceName)
         app.buttons["scope-operate"].tap()
-        app.buttons["pairButton"].tap()
-        let code = app.staticTexts["userCode"]
-        XCTAssertTrue(code.waitForExistence(timeout: 60), "no pairing code; is the fixture's dashboard up?")
+        let code = try requestPairingCode(in: app)
         shot(app, "pairing-code")
-        let (status, _) = try operatorCall("POST", "/api/devices/approve", body: ["user_code": code.label, "scope": "operate"])
+        let (status, _) = try operatorCall("POST", "/api/devices/approve", body: ["user_code": code, "scope": "operate"])
         XCTAssertEqual(status, 200, "the dashboard did not approve the pairing code")
         defer { try? unpair(deviceName) }
 
@@ -113,8 +111,8 @@ final class ParityShotsUITests: XCTestCase {
         // has a list per column, and a swipe on the whole app lands on the
         // middle one.
         let yourTurnList = try laneList(app, "yourTurn")
-        card(app, list: yourTurnList, button: "answerButton", name: "question")
-        card(app, list: yourTurnList, button: "acceptButton", name: "review-card")
+        card(app, list: yourTurnList, identifier: "questionCard", button: "answerButton", name: "question")
+        card(app, list: yourTurnList, identifier: "reviewCard", button: "acceptButton", name: "review-card")
         scrollShots(app, "home-yourTurn", list: yourTurnList)
 
         let deferred = yourTurnList.buttons["deferredGroup"].firstMatch
@@ -290,8 +288,11 @@ final class ParityShotsUITests: XCTestCase {
 
     /// A decision card by its action button, scrolled into view: the
     /// screen around it, and the card alone.
-    private func card(_ app: XCUIApplication, list: XCUIElement, button: String, name: String) {
-        let action = app.buttons[button].firstMatch
+    private func card(_ app: XCUIApplication, list: XCUIElement, identifier: String, button: String, name: String) {
+        // Find the card directly within this lane. Searching every container
+        // for a descendant button can time out on the iPad's full board.
+        let card = list.otherElements[identifier].firstMatch
+        let action = card.buttons[button].firstMatch
         // A lane is a lazy stack: a card below the fold may not exist
         // until it is scrolled to.
         var tries = 0
@@ -304,7 +305,6 @@ final class ParityShotsUITests: XCTestCase {
         }
         pause(1)
         shot(app, name)
-        let card = app.descendants(matching: .any).matching(identifier: "card").containing(.button, identifier: button).firstMatch
         if card.exists {
             attach(card.screenshot(), "\(name)-card")
         }
@@ -415,6 +415,28 @@ final class ParityShotsUITests: XCTestCase {
     private func back(_ app: XCUIApplication) {
         let button = app.navigationBars.buttons.element(boundBy: 0)
         if button.exists { button.tap(); pause(1.5) }
+    }
+
+    private func requestPairingCode(in app: XCUIApplication) throws -> String {
+        let code = app.staticTexts["userCode"].firstMatch
+        let problem = app.descendants(matching: .any).matching(identifier: "pairingProblem").firstMatch
+        let response = app.descendants(matching: .any).matching(NSPredicate(
+            format: "identifier == %@ OR identifier == %@", "userCode", "pairingProblem"
+        )).firstMatch
+        let button = app.buttons["pairButton"]
+        button.tap()
+        var responded = response.waitForExistence(timeout: 30)
+
+        // The first loopback request can time out on a freshly booted simulator.
+        // The app puts the form back after that error, so exercise its real retry.
+        if responded, !code.exists, problem.exists, problem.label.localizedCaseInsensitiveContains("timed out") {
+            print("Retrying simulator pairing after the loopback request timed out")
+            button.tap()
+            responded = response.waitForExistence(timeout: 30)
+        }
+        let detail = problem.exists ? problem.label : "no response from the pairing screen"
+        let found = try XCTUnwrap(responded && code.exists ? code : nil, "No pairing code: \(detail)")
+        return found.label
     }
 
     // MARK: - Capture

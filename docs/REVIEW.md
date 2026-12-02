@@ -398,16 +398,35 @@ new message or its decision state changes. Heartbeats leave deferrals alone.
 Overdue/Deferred shows cards put aside in Later and decisions with an
 elapsed deadline. Overdue decisions also stay in Your turn.
 
-Your turn folds asks after 72 hours without activity into **Older (N)**.
-An ask with a deadline stays out of Older. Older cards still count.
+Your turn folds asks, FYIs, and non-blocking standalone results after 72
+hours without activity into **Older (N)**. An item with a deadline stays
+out of Older. Its decisions still count in Your turn. FYIs stay outside
+the headline.
+
+In Older, preview a bulk dismissal to see the exact items grouped by host.
+A question or approval is eligible when the owning daemon establishes that
+its asker is gone. Older FYIs and standalone results without a decision
+can be marked reviewed. The review log records this as a withdrawal of the
+request to review, with a "Marked reviewed in Older" note. System recovery and items explicitly kept for a
+decision stay open. Confirm sends the previewed generations back to their
+owning hosts. The receipt reports removals and items kept separately from
+the Your turn headline. A lost host reply stays unconfirmed until a receipt
+can be read by retrying the same batch.
+
+The terminal offers the same preview with `tend review close-older`. Use
+`--preview --json` to save a preview and `--confirm PREVIEW_FILE` to confirm
+the eligible items from it within an hour. Web and iOS start in **Mine** for
+the controller owner’s local queue, or for decisions the device can take
+with a decide-only pairing. **All** is one tap away and shows the full
+count. Other profiles start in All when there is no targeting.
 Supply an RFC 3339 `deadline` when asking with MCP, or `--deadline` when
 filing a review with the CLI.
 
 The fleet Your turn count includes visible, currently due decisions once per
 authoritative item ID, even when several relays report them. It excludes
 account-limit errors, which appear under **Needs account**. An incomplete
-fleet read shows the known count as **N+**. CLI status and fleet status,
-Mac, web and iOS use this same count.
+fleet read shows the known count as **N+**. CLI status, Fleet status,
+Mac, and the web and iOS All views use this same count.
 
 `tend status --all` lists Older and Overdue/Deferred cards with their IDs.
 Use `tend review later <id> 1h|tomorrow|change|clear` to defer a card or

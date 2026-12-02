@@ -836,6 +836,12 @@ struct DashboardClient: Sendable {
         return try decode(DeviceHome.self, data)
     }
 
+    func older(_ request: TendOlderRequest) async throws -> TendOlderOutcome {
+        let (status, data) = try await send("POST", "/api/decisions/older", body: request.wire, authorized: true, timeout: 35)
+        try check(status, data)
+        return try decode(TendOlderOutcome.self, data)
+    }
+
     func setLater(_ card: LaterCard, choice: String?) async throws {
         let calendar = Calendar.current
         let tomorrow = calendar.date(byAdding: .day, value: 1, to: Date())

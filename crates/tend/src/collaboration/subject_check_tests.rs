@@ -2530,3 +2530,124 @@ async fn tend_closes_a_question_whose_asker_is_gone_past_the_setting() {
         .unwrap();
     assert_eq!(off, CloseOutcome::default());
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // A mixed batch exercises the same preview, confirmation and replay.
+async fn older_preview_keeps_live_deadline_and_changed_questions_and_acknowledges_fyi() {
+    use crate::collaboration::{
+        fyi,
+        older::{self, Fence, Kind, OnHost, Status},
+    };
+
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let registry = registry(&[("live", "%33")]).await;
+    let departed = participant("s5", "%5", "default");
+    let keeper = participant("live", "%33", "default");
+    let gone = question(&store, &departed).await;
+    let live = question(&store, &keeper).await;
+    let changed = question(&store, &departed).await;
+    let recovery = Box::pin(console_recovery(&store, 3)).await.1;
+    backdate(&store, &recovery.id, Duration::days(8)).await;
+    let mut due = question(&store, &departed).await;
+    due = get(&store, &due.id).await;
+    due.decision = Some(crate::decision::Decision {
+        deadline: Some(OffsetDateTime::now_utc() + Duration::hours(1)),
+        ..crate::decision::Decision::default()
+    });
+    put(&store, due.clone()).await;
+    let fyi = store
+        .create(
+            keeper.clone(),
+            Participant::console(keeper.room.clone()),
+            NewRequest {
+                kind: RequestKind::Question,
+                human_action: Some(HumanAction::Information),
+                fyi: true,
+                body: "already deployed".into(),
+                ..NewRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    backdate(&store, &fyi.id, Duration::days(8)).await;
+
+    let fence = |request: &CollaborationRequest, kind| Fence {
+        id: request.id.clone(),
+        kind,
+        generation: request.generation(),
+    };
+    let batch = OnHost {
+        node_id: None,
+        items: vec![
+            fence(&gone, Kind::Question),
+            fence(&live, Kind::Question),
+            fence(&due, Kind::Question),
+            fence(&changed, Kind::Question),
+            fence(&fyi, Kind::Fyi),
+            fence(&recovery, Kind::Question),
+        ],
+        confirm: false,
+        actor: "test:older".into(),
+        surface: "cli".into(),
+    };
+    let reviews = crate::review::ReviewStore::in_memory();
+    let read = |confirm| {
+        older::on_host(
+            &store,
+            &registry,
+            &reviews,
+            OnHost {
+                confirm,
+                ..batch.clone()
+            },
+        )
+    };
+    let statuses =
+        |rows: Vec<older::Receipt>| rows.into_iter().map(|row| row.status).collect::<Vec<_>>();
+    assert_eq!(
+        statuses(read(false).await.unwrap()),
+        [
+            Status::Eligible,
+            Status::Kept,
+            Status::Kept,
+            Status::Eligible,
+            Status::Eligible,
+            Status::Kept,
+        ]
+    );
+    assert!(get(&store, &gone.id).await.needs_human_response());
+
+    let mut edited = get(&store, &changed.id).await;
+    edited
+        .updates
+        .push(crate::collaboration::CollaborationUpdate {
+            sequence: 1,
+            author: departed,
+            body: "new evidence".into(),
+            at: OffsetDateTime::now_utc(),
+        });
+    put(&store, edited).await;
+    let expected = [
+        Status::Removed,
+        Status::Kept,
+        Status::Kept,
+        Status::Kept,
+        Status::Removed,
+        Status::Kept,
+    ];
+    assert_eq!(statuses(read(true).await.unwrap()), expected);
+    assert_eq!(
+        statuses(read(true).await.unwrap()),
+        expected,
+        "retry reports the existing receipts"
+    );
+    for id in [&live.id, &due.id, &changed.id, &recovery.id] {
+        assert!(get(&store, id).await.needs_human_response());
+    }
+    let closed = get(&store, &gone.id).await;
+    assert_eq!(closed.reply.unwrap().body, DISMISSED_BODY);
+    assert!(closed.closure.is_some());
+    let seen = get(&store, &fyi.id).await;
+    assert_eq!(seen.reply.unwrap().body, fyi::SEEN_REPLY);
+    assert!(seen.seen.is_some());
+}

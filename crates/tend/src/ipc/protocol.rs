@@ -160,6 +160,14 @@ pub(super) enum RequestBody {
     HomeLater {
         request: crate::home_board::LaterRequest,
     },
+    #[cfg(feature = "dashboard")]
+    HomeOlder {
+        request: collaboration::older::Request,
+        surface: String,
+    },
+    DecisionOlder {
+        action: collaboration::older::OnHost,
+    },
     DecisionQueue {
         #[serde(default = "default_review_list_limit")]
         limit: usize,
@@ -1398,6 +1406,9 @@ pub(super) const CAPABILITIES: &[&str] = &[
     crate::decision_queue::DECISION_QUEUE_CAPABILITY,
     #[cfg(feature = "dashboard")]
     "home_turn_v1",
+    #[cfg(feature = "dashboard")]
+    "home_older_v1",
+    collaboration::older::CAPABILITY,
     crate::decision_queue::DECISION_HISTORY_CLOSURES_CAPABILITY,
     collaboration::system_asks::SYSTEM_ASK_CLEANUP_CAPABILITY,
     collaboration::start_failed::START_FAILED_CAPABILITY,
@@ -1704,6 +1715,10 @@ pub struct Response {
     #[cfg(feature = "dashboard")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub home_turn: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_older: Option<Box<collaboration::older::Outcome>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_older: Option<Box<[collaboration::older::Receipt]>>,
     /// `decision_queue_v1`: past decisions, newest first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_history: Option<Box<crate::decision_queue::DecisionHistory>>,
@@ -1866,6 +1881,8 @@ impl Response {
             decision_queue: None,
             #[cfg(feature = "dashboard")]
             home_turn: None,
+            home_older: None,
+            decision_older: None,
             decision_history: None,
             system_ask_cleanup: None,
             decision_keep: None,

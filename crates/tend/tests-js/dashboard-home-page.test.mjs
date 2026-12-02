@@ -1869,3 +1869,93 @@ test("a paired device keeps its remote Retry and shows an earlier Discard", asyn
     await home.refresh();
   }
 });
+
+test("Bulk Older confirms only eligible generations and reports kept items separately", async () => {
+  const question = (id, body, mine) => ({
+    type: "decision", host: "mba", local: true, older: true, mine,
+    entry: { kind: "human_request", request_id: id, body, generation: 7 },
+  });
+  status.home = 200;
+  serverBoard = {
+    turn_targeting: true,
+    bulk_older: true,
+    counts: { your_turn: 2 },
+    lanes: { needs_you: { groups: [{ items: [
+      question("older-gone", "Old eligible question", true),
+      question("older-live", "Old live question", false),
+    ] }] } },
+  };
+  await home.refresh();
+  const lanes = document.getElementById("lanes");
+  const press = (text) => {
+    const control = find(lanes, (n) => n.tag === "button" && n.text.trim() === text);
+    assert.ok(control, text);
+    control.click();
+  };
+  press("All (2)");
+  press("Older (2)");
+  const eligible = { id: "older-gone", generation: 7, kind: "question", title: "Old eligible question" };
+  const nodeID = "adcf0b68-a8e4-4e1a-8766-0cc1305b08e6";
+  postPlan.push({ status: 200, body: { kept: 1, confirmation: "fixture-preview", hosts: [{ host: "mba", node_id: nodeID, items: [
+    { ...eligible, status: "eligible" },
+    { id: "older-live", generation: 7, kind: "question", status: "kept", reason: "asker is still live" },
+  ] }] } });
+  press("Close up to 2…");
+  await settle();
+  assert.deepEqual(JSON.parse(posts.at(-1).init.body), {
+    action: "preview", selection: [{ host: "mba", id: "older-gone" }, { host: "mba", id: "older-live" }],
+  });
+  assert.match(lanes.text, /1 will be kept/);
+  postPlan.push({ status: 200, body: { kept: 0, removed: 1, unconfirmed: 0, hosts: [
+    { host: "mba", items: [{ ...eligible, status: "removed" }] },
+  ] } });
+  press("Close or mark reviewed (1)");
+  await settle();
+  assert.deepEqual(JSON.parse(posts.at(-1).init.body), {
+    action: "confirm", confirmation: "fixture-preview", items: [{ host: "mba", node_id: nodeID, item: { id: "older-gone", kind: "question", generation: 7 } }],
+  });
+  assert.match(lanes.text, /1 removed · 1 kept/);
+  status.home = 404;
+  serverBoard = null;
+});
+
+test("A pending All preview is invalidated when the viewer selects Mine", async () => {
+  status.home = 200;
+  serverBoard = {
+    turn_targeting: true, bulk_older: true, counts: { your_turn: 2 },
+    lanes: { needs_you: { groups: [{ items: [true, false].map((mine, index) => ({
+      type: "decision", host: mine ? "mba" : "remote", local: mine, older: true, mine,
+      entry: { kind: "human_request", request_id: "scope-switch-" + index, body: "Older question", generation: 7 },
+    })) }] } },
+  };
+  const lanes = document.getElementById("lanes");
+  const control = (text) => find(lanes, (node) => node.tag === "button" && node.text.trim() === text);
+  const press = (text) => {
+    const button = control(text);
+    assert.ok(button, text);
+    button.click();
+  };
+  await home.refresh();
+  press("All (2)");
+  const priorBatch = find(lanes, (node) => node.classList.contains("older-batch") && node.text.includes("1 removed"));
+  if (priorBatch) find(priorBatch, (node) => node.tag === "button" && node.text.trim() === "Dismiss")?.click();
+  if (!control("Close up to 2…")) press("Older (2)");
+  const gate = Promise.withResolvers();
+  postGate = gate.promise;
+  postPlan.push({ status: 200, body: { kept: 0, confirmation: "fixture-scope-switch", hosts: [
+    { host: "remote", items: [{ id: "scope-switch-1", generation: 7, kind: "question", title: "Remote Older question", status: "eligible" }] },
+  ] } });
+  try {
+    press("Close up to 2…");
+    press("Mine");
+    gate.resolve();
+    await settle();
+    assert.equal(control("Mine").getAttribute("aria-pressed"), "true");
+    assert.equal(Boolean(control("Close or mark reviewed (1)")), false, "a preview of the remote question must not survive the scope switch");
+  } finally {
+    gate.resolve();
+    postGate = null;
+    status.home = 404;
+    serverBoard = null;
+  }
+});

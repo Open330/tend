@@ -456,3 +456,28 @@ test("a start that did not start is decided on its own host: a handoff on anothe
   assert.equal(byId.there.actionable, false, "another host's start item is a handoff");
   assert.equal(byId.ask.actionable, true, "an ordinary question there is still answered here");
 });
+
+test("Mine uses explicit targeting; Older FYIs do not add to either headline", () => {
+  const question = (id, mine, older = false, fyi = false) => ({
+    type: "decision", host: "local", local: true, mine, older,
+    entry: { kind: "human_request", request_id: id, body: id, attention: fyi ? "fyi" : "decide" },
+  });
+  const server = {
+    turn_targeting: true,
+    bulk_older: true,
+    counts: { your_turn: 2, fyi: 1 },
+    lanes: {
+      needs_you: { groups: [{ items: [question("mine", true), question("all-only", false, true)] }] },
+      fyi: { groups: [{ items: [question("old-fyi", true, true, true)] }] },
+    },
+  };
+  const mine = fromServerBoard(server, { filter: { mine: true } });
+  assert.equal(mine.yourTurn, 1);
+  assert.equal(mine.allTurn, 2);
+  assert.deepEqual(mine.lanes.needsYou.older.map((item) => item.id), ["old-fyi"]);
+  const all = fromServerBoard(server);
+  assert.equal(all.yourTurn, 2);
+  assert.deepEqual(all.lanes.needsYou.older.map((item) => item.id), ["all-only", "old-fyi"]);
+  const unsupported = fromServerBoard({ ...server, turn_targeting: false }, { filter: { mine: true } });
+  assert.equal(unsupported.yourTurn, all.yourTurn);
+});

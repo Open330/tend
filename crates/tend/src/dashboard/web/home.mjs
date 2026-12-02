@@ -39,6 +39,8 @@ const state = {
   selected: null,
   lane: "needsYou",
   turnFilter: "all",
+  allTurns: false,
+  olderBatch: null,
   layout: "emphasis",
   /// Which page of the shell is showing: home, explore or settings.
   route: "home",
@@ -1301,11 +1303,12 @@ function turnFilterControls() {
     ["all", S.scopeAll], ["questions", S.questions], ["approvals", S.approvals], ["results", S.results],
   ]) {
     const option = button(label, () => {
+      if (state.turnFilter !== filter) clearOlderPreview();
       state.turnFilter = filter;
       const selected = findSelected(state.selected);
       if (selected?.lane === "needsYou" && filter !== "all" && turnCategory(selected) !== filter) state.selected = null;
       render();
-      document.querySelector(`.turn-filters [data-turn-filter="${filter}"]`)?.focus();
+      document.querySelector(`.turn-filters [data-turn-filter="${filter}"]`)?.focus({ preventScroll: true });
     });
     option.dataset.turnFilter = filter;
     option.setAttribute("aria-pressed", String(state.turnFilter === filter));
@@ -1349,6 +1352,20 @@ function renderLane(lane, data) {
     body.append(line);
   }
   if (lane === "needsYou") {
+    if (state.board?.turnTargeting) {
+      const scope = el("div", "turn-filters");
+      const choices = [[S.mine, false], [S.allTurns(state.board.allTurn), true]];
+      for (const [label, all] of choices) {
+        const control = button(label, () => {
+          if (state.allTurns !== all) clearOlderPreview();
+          state.allTurns = all;
+          render();
+        }, "btn ghost small");
+        control.setAttribute("aria-pressed", String(state.allTurns === all));
+        scope.append(control);
+      }
+      body.append(scope);
+    }
     const kept = keptNotices();
     if (kept) body.append(kept);
   }
@@ -1393,6 +1410,9 @@ function renderLane(lane, data) {
   // One "Earlier" row: everything idle over a day, folded, never closed.
   if (lane === "needsYou") {
     fold(data.older, open.older, S.olderCount, S.hideOlder, () => (open.older = !open.older));
+    if (state.board?.bulkOlder && ((open.older && data.older?.length && canDecide()) || state.olderBatch)) {
+      body.append(olderBatch(data.older || []));
+    }
     const deferred = data.deferred || [];
     const overdue = data.overdue || [];
     if (deferred.length || overdue.length) {
@@ -1540,6 +1560,84 @@ function cantAnswerReport() {
     render();
   }, "btn ghost small"));
   return box;
+}
+
+function clearOlderPreview() {
+  if (state.olderBatch?.request.action === "preview") state.olderBatch = null;
+}
+
+function olderBatch(older) {
+  const box = el("div", "older-batch");
+  const selection = older.map(({ host, id }) => ({ host, id }));
+  const batch = state.olderBatch;
+  if (!batch) {
+    box.append(button(S.olderPreview(older.length), () => loadOlder({ action: "preview", selection }), "btn ghost small"));
+    return box;
+  }
+  if (batch.busy) {
+    box.append(el("p", "lane-note", S.loading));
+    return box;
+  }
+  const outcome = batch.outcome;
+  const isPreview = batch.request.action === "preview";
+  if (batch.error) box.append(el("p", "lane-note", batch.error));
+  const items = [];
+  for (const host of outcome?.hosts || []) {
+    const shown = isPreview ? host.items.filter((item) => item.status === "eligible") : host.items;
+    if (!shown.length) continue;
+    const counts = Object.keys(S.olderKinds).flatMap((kind) => {
+      const n = shown.filter((item) => item.kind === kind).length;
+      return n ? [`${S.olderKinds[kind]} (${n})`] : [];
+    });
+    box.append(el("strong", "project", `${host.host} · ${counts.join(" · ")}`));
+    const rows = el("ul", "older-receipts");
+    for (const item of shown) {
+      items.push({ host: host.host, node_id: host.node_id, item: { id: item.id, kind: item.kind, generation: item.generation } });
+      const receipt = [item.title || item.id, item.title ? item.id : null,
+        isPreview ? null : S.olderStatuses[item.status], item.reason].filter(Boolean);
+      rows.append(el("li", null, receipt.join(" · ")));
+    }
+    box.append(rows);
+  }
+  if (outcome) {
+    const summary = isPreview ? S.olderExcluded(outcome.kept) : S.olderReport(outcome.removed, outcome.kept + batch.excluded, outcome.unconfirmed);
+    box.append(el("p", "lane-note", summary));
+  }
+  const actions = el("div", "row");
+  if (isPreview && items.length && outcome?.confirmation && canDecide()) {
+    actions.append(button(S.olderApply(items.length), () => loadOlder({
+      action: "confirm", items, confirmation: outcome.confirmation,
+    }, outcome.kept), "btn small"));
+  }
+  if (!isPreview && (batch.error || outcome?.unconfirmed > 0) && canDecide()) {
+    actions.append(button(S.retry, () => loadOlder(batch.request, batch.excluded), "btn small"));
+  }
+  actions.append(button(isPreview ? S.cancel : S.dismissReport, () => {
+    state.olderBatch = null;
+    render();
+  }, "btn ghost small"));
+  box.append(actions);
+  return box;
+}
+
+async function loadOlder(request, excluded = 0) {
+  if (!canDecide()) return;
+  const batch = { request, excluded, busy: true };
+  state.olderBatch = batch;
+  render();
+  try {
+    const outcome = await write("/api/decisions/older", request);
+    if (state.olderBatch !== batch) return;
+    batch.outcome = outcome;
+    if (request.action === "confirm") setTimeout(refresh, 400);
+  } catch (error) {
+    if (state.olderBatch !== batch) return;
+    if (error.auth) return lostAccess(error);
+    batch.error = request.action === "confirm" && !error.status ? S.olderLost : error.message;
+  } finally {
+    batch.busy = false;
+    render();
+  }
 }
 
 function cantAnswerRow(unit) {
@@ -2982,7 +3080,7 @@ function render() {
   // "No tasks yet" also promises a started agent shows up here: only
   // with an agent inventory read: the board or the Fleet snapshot (a
   // queue-only read keeps the plain lanes).
-  const nothing = board.empty && quiet && !board.partial && Boolean(state.data.decisions || state.data.server) && Boolean(state.data.server || state.data.fleet) && historyComplete(state.data.history, (state.data.server?.hosts || state.data.fleet?.hosts || []).map((host) => host.alias)) && !board.reviewedCount;
+  const nothing = board.empty && !state.olderBatch && quiet && !board.partial && Boolean(state.data.decisions || state.data.server) && Boolean(state.data.server || state.data.fleet) && historyComplete(state.data.history, (state.data.server?.hosts || state.data.fleet?.hosts || []).map((host) => host.alias)) && !board.reviewedCount;
   $("empty-board").hidden = !nothing;
   $("empty-start-hint").hidden = canWrite() && Boolean(state.data.access?.capabilities?.work_start);
   lanes.hidden = nothing;
@@ -3354,10 +3452,18 @@ function revealLinkedItem() {
   if (!id || state.revealed === link || !state.board) return;
   const unit = findUnit(id, host);
   if (!unit || unit.lane !== "needsYou") {
+    const other = findIn(currentBoard({ filtered: false }), id, host);
+    if (other?.lane === "needsYou" && state.board.turnTargeting && !state.allTurns && !other.mine) {
+      clearOlderPreview();
+      state.allTurns = true;
+      render();
+      return;
+    }
     const review = reviewReturnTarget(homeReturnPath(window.location.hash));
     if (!review || !(state.data.server || state.data.decisions)) return;
     if ((state.filter.host || state.filter.project)
         && findIn(currentBoard({ filtered: false }), id, host)?.lane === "needsYou") {
+      clearOlderPreview();
       state.filter = { host: "", project: "" };
       render();
       return;
@@ -3368,10 +3474,12 @@ function revealLinkedItem() {
   }
   state.revealed = link;
   const resetFilter = state.turnFilter !== "all";
+  if (resetFilter) clearOlderPreview();
   state.turnFilter = "all";
   state.lane = "needsYou";
   $("board").dataset.lane = "needsYou";
   for (const tab of document.querySelectorAll("#segments button")) tab.setAttribute("aria-selected", String(tab.dataset.lane === "needsYou"));
+  if (unit.older) state.folds.needsYou.older = true;
   if (unit.unanswerable) {
     // A question nobody can answer, linked from Tend for Mac to keep or
     // close it here: its folded group opens.
@@ -3380,7 +3488,7 @@ function revealLinkedItem() {
   } else if (state.layout === "compact") {
     state.selected = selectionKey(unit);
     render();
-  } else if (resetFilter) {
+  } else if (unit.older || resetFilter) {
     render();
   }
   const node = [...document.querySelectorAll(".lane.needsYou [data-id]")].find((n) => n.dataset.id === id && (!host || n.dataset.host === host));
@@ -3474,6 +3582,8 @@ function dropPrivate() {
   state.drafts.clear();
   state.replyDrafts.clear();
   state.results.clear();
+  state.olderBatch = null;
+  state.allTurns = false;
   // Signed out, expired or downgraded: what this browser kept goes too.
   clearPending(storage());
   state.kept = { identity: null };
@@ -3644,6 +3754,7 @@ async function poll() {
   }
   if (narrowed && !canWrite()) {
     state.composer = null;
+    state.olderBatch = null;
     $("start-dialog").close?.();
   }
   // Explore and Settings need the full dashboard (operator reads): where
@@ -3659,7 +3770,7 @@ function currentBoard({ filtered = true } = {}) {
   const now = Date.now();
   const filter = filtered ? state.filter : {};
   if (state.data.server) {
-    return fromServerBoard(state.data.server, { history: state.data.history, filter, now, showReviewed: filtered ? state.folds.reviewed : true });
+    return fromServerBoard(state.data.server, { history: state.data.history, filter: { ...filter, mine: filtered && !state.allTurns }, now, showReviewed: filtered ? state.folds.reviewed : true });
   }
   return buildBoard({ ...state.data, now, filter });
 }
@@ -3697,6 +3808,7 @@ function wireStartWork() {
       id: `work:${started.task.workspace_id}/${started.work}`,
       until: Date.now() + 30000,
     };
+    clearOlderPreview();
     state.filter = { host: "", project: "" };
   }
 
@@ -4000,19 +4112,23 @@ export function start() {
     const host = linkedHostOf(window.location.hash);
     if (!host) return;
     history.replaceState(null, "", window.location.pathname + window.location.search);
+    clearOlderPreview();
     state.filter = { host, project: "" };
     state.lane = "needsYou";
     render();
   });
   $("filter-host").addEventListener("change", (event) => {
+    if (state.filter.host !== event.target.value) clearOlderPreview();
     state.filter.host = event.target.value;
     render();
   });
   $("filter-project").addEventListener("change", (event) => {
+    if (state.filter.project !== event.target.value) clearOlderPreview();
     state.filter.project = event.target.value;
     render();
   });
   $("filter-clear").addEventListener("click", () => {
+    if (state.filter.host || state.filter.project) clearOlderPreview();
     state.filter = { host: "", project: "" };
     $("filter-menu").open = false;
     render();

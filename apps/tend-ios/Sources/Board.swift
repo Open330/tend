@@ -233,9 +233,10 @@ struct BoardUnit: Decodable, Hashable, Sendable, Identifiable {
     /// cannot read: then only its agents' own decisions are its own.
     let source: BoardSource?
     let runs: [BoardRun]
+    let mine: Bool
 
     enum CodingKeys: String, CodingKey {
-        case id, lane, title, headline, stages, repo, agents, helpers, focus, since, recent, reviewed, source, authority, runs
+        case id, lane, title, headline, stages, repo, agents, helpers, focus, since, recent, reviewed, source, authority, runs, mine
         case laterRevision = "later_revision"
         case providerApprovals = "provider_approvals"
         case hasProviderApproval = "has_provider_approval"
@@ -272,6 +273,7 @@ struct BoardUnit: Decodable, Hashable, Sendable, Identifiable {
         case "finished": .finished
         default: .inProgress
         }
+        mine = flag(.mine)
         title = (try? values.decodeIfPresent(BoardText.self, forKey: .title)) ?? nil ?? .plain("")
         headline = (try? values.decodeIfPresent(BoardText.self, forKey: .headline)) ?? nil
         stages = ((try? values.decodeIfPresent([TendLenient<BoardStage>].self, forKey: .stages)) ?? nil)?.compactMap(\.value) ?? []
@@ -461,6 +463,13 @@ enum BoardItem: Hashable, Sendable, Identifiable {
     case unit(BoardUnit)
     case decision(PendingDecision)
 
+    var mine: Bool {
+        switch self {
+        case .unit(let unit): unit.mine
+        case .decision(let decision): decision.mine
+        }
+    }
+
     var turnCategory: TurnFilter {
         switch self {
         case .unit(let unit): .waiting(hasApproval: unit.hasProviderApproval)
@@ -579,6 +588,8 @@ struct DeviceHome: Decodable, Hashable, Sendable {
     private(set) var counts: BoardCounts?
     /// Whether Looks Good marks were read: only then is `reviewed` told.
     let reviewedMarks: Bool
+    let turnTargeting: Bool
+    let bulkOlder: Bool
     let older: [BoardItem]
     let deferred: [BoardItem]
     let needsAccount: [BoardItem]
@@ -587,6 +598,8 @@ struct DeviceHome: Decodable, Hashable, Sendable {
         case hosts, lanes, backlog, scheduled, counts
         case decisionHosts = "decision_hosts"
         case reviewedMarks = "reviewed_marks"
+        case turnTargeting = "turn_targeting"
+        case bulkOlder = "bulk_older"
     }
 
     private struct RawLane: Decodable { let groups: [RawGroup]? }
@@ -609,6 +622,7 @@ struct DeviceHome: Decodable, Hashable, Sendable {
         let later: LaterCard?
         let older: Bool
         let overdue: Bool
+        let mine: Bool
 
         func decision(local: [String: Bool], nodes: [String: String], fyi: Bool? = nil) -> PendingDecision? {
             guard case .decision(let entry, let host, let actionable, let tells) = item else { return nil }
@@ -616,12 +630,13 @@ struct DeviceHome: Decodable, Hashable, Sendable {
             decision.hostNode = nodes[host]
             decision.later = later
             decision.older = older
+            decision.mine = mine
             decision.overdue = overdue
             return decision
         }
 
         private enum Keys: String, CodingKey {
-            case kind, host, actionable, attention, authority, older, overdue
+            case kind, host, actionable, attention, authority, older, overdue, mine
             case laterRevision = "later_revision"
         }
 
@@ -631,6 +646,7 @@ struct DeviceHome: Decodable, Hashable, Sendable {
             let revision = (try? values.decodeIfPresent(String.self, forKey: .laterRevision)) ?? nil
             later = authority.flatMap { id in revision.map { LaterCard(id: id, revision: $0) } }
             older = (try? values.decodeIfPresent(Bool.self, forKey: .older)) ?? false
+            mine = (try? values.decodeIfPresent(Bool.self, forKey: .mine)) ?? false
             overdue = (try? values.decodeIfPresent(Bool.self, forKey: .overdue)) ?? false
             let kind = (try? values.decodeIfPresent(String.self, forKey: .kind)) ?? nil
             if kind == "unit" {
@@ -675,6 +691,8 @@ struct DeviceHome: Decodable, Hashable, Sendable {
         backlog = ((try? values.decodeIfPresent([TendLenient<BacklogRecord>].self, forKey: .backlog)) ?? nil)?.compactMap(\.value) ?? []
         scheduled = (try? values.decode([TendLenient<ScheduledStart>].self, forKey: .scheduled))?.compactMap(\.value) ?? []
         counts = (try? values.decodeIfPresent(BoardCounts.self, forKey: .counts)) ?? nil
+        turnTargeting = (try? values.decode(Bool.self, forKey: .turnTargeting)) ?? false
+        bulkOlder = (try? values.decode(Bool.self, forKey: .bulkOlder)) ?? false
         reviewedMarks = (try? values.decodeIfPresent(Bool.self, forKey: .reviewedMarks)) ?? nil ?? false
         // The lanes are the board: without them this is not a board.
         let raw = try values.decode(RawLanes.self, forKey: .lanes)
@@ -800,6 +818,8 @@ struct DeviceHome: Decodable, Hashable, Sendable {
             sum + max(listedBy[host] ?? 0, exactBy[host] ?? 0)
         }
     }
+
+    var mineCount: Int { (items(.yourTurn) + older).count(where: \.mine) }
 
     /// A lane's number (COUNTS.md): tendd's `counts` as given; without
     /// them, what the lane lists, folded units included and reviewed ones

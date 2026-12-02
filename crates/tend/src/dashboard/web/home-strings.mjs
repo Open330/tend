@@ -62,6 +62,15 @@ const EN = {
   returnNow: "Return now",
   olderCount: (n) => `Older (${n})`,
   hideOlder: "Hide older",
+  mine: "Mine",
+  allTurns: (n) => `All (${n})`,
+  olderPreview: (n) => `Close up to ${n}…`,
+  olderApply: (n) => `Close or mark reviewed (${n})`,
+  olderExcluded: (n) => `${n} will be kept.`,
+  olderReport: (removed, kept, unconfirmed) => `${removed} removed · ${kept} kept${unconfirmed ? ` · ${unconfirmed} unconfirmed` : ""}`,
+  olderLost: "Tend could not confirm the outcome. Retry to check the same items.",
+  olderKinds: { question: "Questions", approval: "Approvals", result: "Results", fyi: "FYIs" },
+  olderStatuses: { removed: "Removed", kept: "Kept", unconfirmed: "Unconfirmed" },
   deferredCount: (n) => `Overdue/Deferred (${n})`,
   hideDeferred: "Hide deferred",
   accountCount: (n) => `Needs account (${n})`,
@@ -686,6 +695,15 @@ const KO = {
   returnNow: "지금 다시 표시",
   olderCount: (n) => `오래된 항목 (${n})`,
   hideOlder: "오래된 항목 숨기기",
+  mine: "내 항목",
+  allTurns: (n) => `전체 (${n})`,
+  olderPreview: (n) => `최대 ${n}개 닫기…`,
+  olderApply: (n) => `닫거나 검토 완료로 표시 (${n})`,
+  olderExcluded: (n) => `${n}개 항목은 유지됩니다.`,
+  olderReport: (removed, kept, unconfirmed) => `${removed}개 제거 · ${kept}개 유지${unconfirmed ? ` · ${unconfirmed}개 미확인` : ""}`,
+  olderLost: "결과를 확인하지 못했습니다. 다시 시도하면 같은 항목을 확인합니다.",
+  olderKinds: { question: "질문", approval: "승인 요청", result: "결과", fyi: "참고" },
+  olderStatuses: { removed: "제거됨", kept: "유지됨", unconfirmed: "미확인" },
   deferredCount: (n) => `기한 경과/미룬 항목 (${n})`,
   hideDeferred: "미룬 항목 숨기기",
   accountCount: (n) => `계정 확인 필요 (${n})`,
@@ -1252,12 +1270,18 @@ export function stringsFor(lang) {
   return lang === "ko" ? KO : EN;
 }
 
+const relativeTimeFormats = new Map();
+
 /// "4 min. ago" / "4분 전", as the Mac's abbreviated relative dates read.
 export function relativeTime(iso, now = Date.now(), lang = "en") {
   const then = Date.parse(iso || "");
   if (!Number.isFinite(then)) return "";
   const seconds = Math.round((then - now) / 1000);
-  const format = new Intl.RelativeTimeFormat(lang, { numeric: "always", style: "short" });
+  let format = relativeTimeFormats.get(lang);
+  if (!format) {
+    format = new Intl.RelativeTimeFormat(lang, { numeric: "always", style: "short" });
+    relativeTimeFormats.set(lang, format);
+  }
   const abs = Math.abs(seconds);
   if (abs < 60) return format.format(Math.min(0, seconds), "second");
   if (abs < 3600) return format.format(Math.round(seconds / 60), "minute");
