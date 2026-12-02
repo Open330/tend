@@ -17,6 +17,7 @@ struct HomeView: View {
     @State private var revealTaskUntil = Date.distantPast
     @State private var selectedTask: BoardUnit?
     @State private var later: LaterCard?
+    @State private var olderSelection: [TendOlderSelection]?
 
     var body: some View {
         // The Mac's columns need room: below 900 pt (iPad portrait with the
@@ -55,6 +56,12 @@ struct HomeView: View {
             }
         }
         .environment(\.showLater, { later = $0 })
+        .environment(\.showOlderBatch, { olderSelection = $0 })
+        .sheet(isPresented: Binding(get: { olderSelection != nil }, set: { if !$0 { olderSelection = nil } })) {
+            if let olderSelection {
+                TendOlderSheet(selection: olderSelection) { try await model.older($0) }
+            }
+        }
         .sheet(item: $later) { card in
             LaterOptions(card: card)
         }

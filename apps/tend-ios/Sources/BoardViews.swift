@@ -90,6 +90,7 @@ private struct ReturnLaterButton: View {
 
 extension EnvironmentValues {
     @Entry var showLater: (LaterCard) -> Void = { _ in }
+    @Entry var showOlderBatch: ([TendOlderSelection]) -> Void = { _ in }
 }
 
 struct LaterOptions: View {
@@ -278,22 +279,12 @@ struct BoardYourTurn: View {
     var filter: TurnFilter = .all
     let revealDecision: (String) -> Void
     @Environment(AppModel.self) private var model
+    @Environment(\.showOlderBatch) private var showOlderBatch
     @State private var showsOlder = false
-    @State private var olderSelection: [TendOlderSelection]?
     @State private var showsDeferred = false
     @State private var showsAccount = false
 
     var body: some View {
-        Group { content }
-            .sheet(isPresented: Binding(get: { olderSelection != nil }, set: { if !$0 { olderSelection = nil } })) {
-                if let olderSelection {
-                    TendOlderSheet(selection: olderSelection) { try await model.older($0) }
-                }
-            }
-    }
-
-    @ViewBuilder
-    private var content: some View {
         if board.turnTargeting {
             Picker("Your turn scope", selection: Bindable(model).yourTurnShowsAll) {
                 Text("Mine").tag(false)
@@ -358,7 +349,7 @@ struct BoardYourTurn: View {
             if showsOlder {
                 if board.bulkOlder {
                     Button("Close up to \(older.count)…") {
-                        olderSelection = older.compactMap { entry in
+                        let selection: [TendOlderSelection] = older.compactMap { entry in
                             guard case .decision(let decision) = entry else { return nil }
                             let id: String
                             switch decision.kind {
@@ -368,6 +359,7 @@ struct BoardYourTurn: View {
                             }
                             return TendOlderSelection(host: decision.host, id: id)
                         }
+                        showOlderBatch(selection)
                     }
                     .accessibilityIdentifier("olderPreview")
                 }
