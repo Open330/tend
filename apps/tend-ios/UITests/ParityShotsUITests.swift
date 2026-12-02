@@ -68,11 +68,9 @@ final class ParityShotsUITests: XCTestCase {
         name.tap()
         name.typeText(deviceName)
         app.buttons["scope-operate"].tap()
-        app.buttons["pairButton"].tap()
-        let code = app.staticTexts["userCode"]
-        XCTAssertTrue(code.waitForExistence(timeout: 60), "no pairing code; is the fixture's dashboard up?")
+        let code = try requestPairingCode(in: app)
         shot(app, "pairing-code")
-        let (status, _) = try operatorCall("POST", "/api/devices/approve", body: ["user_code": code.label, "scope": "operate"])
+        let (status, _) = try operatorCall("POST", "/api/devices/approve", body: ["user_code": code, "scope": "operate"])
         XCTAssertEqual(status, 200, "the dashboard did not approve the pairing code")
         defer { try? unpair(deviceName) }
 
@@ -415,6 +413,28 @@ final class ParityShotsUITests: XCTestCase {
     private func back(_ app: XCUIApplication) {
         let button = app.navigationBars.buttons.element(boundBy: 0)
         if button.exists { button.tap(); pause(1.5) }
+    }
+
+    private func requestPairingCode(in app: XCUIApplication) throws -> String {
+        let code = app.staticTexts["userCode"].firstMatch
+        let problem = app.descendants(matching: .any).matching(identifier: "pairingProblem").firstMatch
+        let response = app.descendants(matching: .any).matching(NSPredicate(
+            format: "identifier == %@ OR identifier == %@", "userCode", "pairingProblem"
+        )).firstMatch
+        let button = app.buttons["pairButton"]
+        button.tap()
+        var responded = response.waitForExistence(timeout: 30)
+
+        // The first loopback request can time out on a freshly booted simulator.
+        // The app puts the form back after that error, so exercise its real retry.
+        if responded, !code.exists, problem.exists, problem.label.localizedCaseInsensitiveContains("timed out") {
+            print("Retrying simulator pairing after the loopback request timed out")
+            button.tap()
+            responded = response.waitForExistence(timeout: 30)
+        }
+        let detail = problem.exists ? problem.label : "no response from the pairing screen"
+        let found = try XCTUnwrap(responded && code.exists ? code : nil, "No pairing code: \(detail)")
+        return found.label
     }
 
     // MARK: - Capture
