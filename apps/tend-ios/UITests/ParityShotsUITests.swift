@@ -111,8 +111,8 @@ final class ParityShotsUITests: XCTestCase {
         // has a list per column, and a swipe on the whole app lands on the
         // middle one.
         let yourTurnList = try laneList(app, "yourTurn")
-        card(app, list: yourTurnList, identifier: "answerableQuestionCard", button: "answerButton", name: "question")
-        card(app, list: yourTurnList, identifier: "actionableReviewCard", button: "acceptButton", name: "review-card")
+        card(app, list: yourTurnList, identifier: "questionCard", button: "answerButton", name: "question")
+        card(app, list: yourTurnList, identifier: "reviewCard", button: "acceptButton", name: "review-card")
         scrollShots(app, "home-yourTurn", list: yourTurnList)
 
         let deferred = yourTurnList.buttons["deferredGroup"].firstMatch
@@ -286,22 +286,28 @@ final class ParityShotsUITests: XCTestCase {
 
     // MARK: - Screens
 
-    /// Locate the card inside this scroll view before looking up its action.
-    /// A whole-app containing query repeatedly snapshots the full iPad board.
+    /// A decision card by its action button, scrolled into view: the
+    /// screen around it, and the card alone.
     private func card(_ app: XCUIApplication, list: XCUIElement, identifier: String, button: String, name: String) {
+        // Find the card directly within this lane. Searching every container
+        // for a descendant button can time out on the iPad's full board.
         let card = list.otherElements[identifier].firstMatch
         let action = card.buttons[button].firstMatch
-        _ = card.waitForExistence(timeout: 3)
-        for _ in 0..<10 where !action.isHittable { list.swipeUp(velocity: .slow) }
-        guard action.isHittable else {
+        // A lane is a lazy stack: a card below the fold may not exist
+        // until it is scrolled to.
+        var tries = 0
+        _ = action.waitForExistence(timeout: 3)
+        while !(action.exists && action.isHittable), tries < 10 { list.swipeUp(velocity: .slow); tries += 1 }
+        guard action.exists else {
             missing.append("\(name): no card with \(button) in Your turn")
-            XCTFail("No visible \(identifier) with \(button) in Your turn")
             backToTop(list)
             return
         }
         pause(1)
         shot(app, name)
-        attach(card.screenshot(), "\(name)-card")
+        if card.exists {
+            attach(card.screenshot(), "\(name)-card")
+        }
         // Back to the top for what follows.
         backToTop(list)
     }
