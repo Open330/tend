@@ -106,6 +106,24 @@ diagnostics() {
   "$TEND" work list --json > "$OUT/diagnostics/work-list.json" 2>&1
   "$TEND" work list --stage done --json > "$OUT/diagnostics/work-done.json" 2>&1
   "$TEND" review list --all --json > "$OUT/diagnostics/reviews.json" 2>&1
+  # What the task's panel asks before it offers Create PR… / Clean up….
+  task=$(python3 -c 'import json,sys
+for w in json.load(open(sys.argv[1])):
+    print(w["identity"]["workspace_id"] + "/" + w["identity"]["work_id"]); break' \
+    "$OUT/diagnostics/work-done.json" 2>/dev/null || true)
+  if [ -n "$task" ]; then
+    "$TEND" work show "$task" --json > "$OUT/diagnostics/work-show.json" 2>&1
+    "$TEND" work pr "$task" --dry-run --json > "$OUT/diagnostics/pr-dry-run.json" 2>&1
+    python3 - "$task" > "$OUT/diagnostics/finish-status.json" 2>&1 <<'PY'
+import json, os, socket, sys
+ws, work = sys.argv[1].split("/", 1)
+s = socket.socket(socket.AF_UNIX)
+s.connect(f"/tmp/tend-{os.getuid()}.sock")
+s.sendall((json.dumps({"protocol": 6, "kind": "task_finish", "request": {
+    "action": "status", "identity": {"workspace_id": ws, "work_id": work}}}) + "\n").encode())
+print(s.makefile().readline())
+PY
+  fi
   for sock in /tmp/tmux-"$(id -u)"/* "${TMPDIR:-/tmp}"/tmux-"$(id -u)"/*; do
     [ -S "$sock" ] && env -u TMUX tmux -S "$sock" list-panes -a \
       -F '#{session_name}:#{window_index}.#{pane_index} #{pane_id} pid=#{pane_pid} dead=#{pane_dead} #{pane_current_command} #{pane_start_command}' \
