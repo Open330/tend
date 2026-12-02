@@ -706,6 +706,8 @@ function serverDecision(item, sections) {
   const asker = item.asker && item.asker.local ? { pane: item.asker.pane || unit.pane, socket: item.asker.socket || null } : null;
   return {
     ...unit,
+    canWaitOutside: item.entry?.can_wait_outside === true,
+    recheckAt: item.entry?.waiting_on_you?.recheck_at,
     laterID: item.authority || item.id,
     laterRevision: item.later_revision,
     older: item.older === true,
@@ -739,6 +741,7 @@ export function fromServerBoard(server, { history = null, filter = {}, now = Dat
     (group.items || []).map((item) => item.type === "decision" ? serverDecision(item, sections) : serverUnit(item)).filter(Boolean));
   const deferred = extra("deferred").map((unit) => ({ ...unit, deferred: true }));
   const account = extra("needs_account");
+  const waiting = extra("waiting_on_you").map((unit) => ({ ...unit, waitingOutside: true }));
   const fyi = [];
   for (const group of server?.lanes?.fyi?.groups || []) {
     for (const item of group.items || []) {
@@ -811,6 +814,7 @@ export function fromServerBoard(server, { history = null, filter = {}, now = Dat
     if (lane === "needsYou") {
       result[lane].deferred = deferred.filter(keepTurn);
       result[lane].overdue = visible.filter((unit) => unit.overdue);
+      result[lane].waiting = waiting.filter(keepTurn);
       result[lane].account = account.filter(keepTurn);
       // The host's total can include items outside Mine. Only the visible
       // rows establish a count for that scope.
@@ -843,6 +847,7 @@ export function fromServerBoard(server, { history = null, filter = {}, now = Dat
     server: true,
     turnTargeting: server?.turn_targeting === true,
     bulkOlder: server?.bulk_older === true,
+    olderSuggestions: server?.older_suggestions === true,
     allTurn,
     scheduled: scheduled.filter((item) => (!filter.host || filter.host === local?.alias)
       && (!filter.project || item.project === filter.project)),
@@ -859,7 +864,7 @@ export function fromServerBoard(server, { history = null, filter = {}, now = Dat
     backlog: (Array.isArray(server?.backlog) ? server.backlog : []).filter((item) =>
       (!filter.host || filter.host === local?.alias) && (!filter.project || item.project === filter.project)),
     reviewedCount,
-    empty: LANES.every((lane) => lanes[lane].length === 0) && !fyi.length && !deferred.length && !account.length && !(server?.backlog || []).length && !scheduled.length,
+    empty: LANES.every((lane) => lanes[lane].length === 0) && !fyi.length && !deferred.length && !account.length && !waiting.length && !(server?.backlog || []).length && !scheduled.length,
   };
 }
 

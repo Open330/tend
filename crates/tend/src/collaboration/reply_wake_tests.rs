@@ -491,6 +491,8 @@ fn legacy_request(pair: &Pair) -> CollaborationRequest {
     CollaborationRequest {
         fyi: false,
         seen: None,
+        waiting_on_you: None,
+        source_wait_since: None,
         execute_scope: None,
         allow_path_overlap: false,
         decision: None,

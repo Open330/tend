@@ -180,6 +180,7 @@ pub const FLEET_CAPABILITIES: &[&str] = &[
     FLEET_CLOSE_UNANSWERABLE_CAPABILITY,
     FLEET_DECISION_SEEN_CAPABILITY,
     FLEET_DECISION_OLDER_CAPABILITY,
+    crate::collaboration::outside::CAPABILITY,
 ];
 
 /// Read one UTF-8 line without allowing a peer that withholds `\n` to grow
@@ -715,6 +716,10 @@ pub enum RelayRequest {
     },
     /// Close the relay host's unanswerable questions on this list, as its
     /// operator.
+    DecisionOutside {
+        request_id: String,
+        action: crate::collaboration::outside::OnHost,
+    },
     DecisionOlder {
         request_id: String,
         action: crate::collaboration::older::OnHost,
@@ -834,6 +839,7 @@ impl RelayRequest {
             | Self::TaskFinish { request_id, .. }
             | Self::ReviewDispose { request_id, .. }
             | Self::DecisionKeep { request_id, .. }
+            | Self::DecisionOutside { request_id, .. }
             | Self::DecisionOlder { request_id, .. }
             | Self::DecisionCloseUnanswerable { request_id, .. }
             | Self::DecisionSeen { request_id, .. }
@@ -1018,6 +1024,9 @@ pub enum FleetOperation {
     /// `fleet_close_unanswerable_v1`: close exactly these of the host's
     /// unanswerable questions, revalidated there. A control action; the
     /// outcome is in `decision_close_unanswerable`.
+    DecisionOutside {
+        action: crate::collaboration::outside::OnHost,
+    },
     DecisionOlder {
         action: crate::collaboration::older::OnHost,
     },
@@ -1200,6 +1209,7 @@ impl FleetOperation {
                 | Self::ReviewDispose { .. }
                 | Self::StartRecovery { .. }
                 | Self::DecisionKeep { .. }
+                | Self::DecisionOutside { .. }
                 | Self::DecisionOlder { .. }
                 | Self::DecisionCloseUnanswerable { .. }
                 | Self::DecisionSeen { .. }

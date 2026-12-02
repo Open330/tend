@@ -91,6 +91,8 @@ pub struct Target {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
+    /// Dry preview for a daily Home suggestion. Never confirms.
+    Suggest { selection: Vec<Selection> },
     Preview {
         #[serde(default)]
         selection: Option<Vec<Selection>>,

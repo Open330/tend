@@ -44,6 +44,7 @@ mod oidc;
 pub(crate) mod older;
 #[cfg(feature = "dashboard")]
 pub mod operator;
+pub(crate) mod outside;
 pub mod pane_scan;
 #[cfg(feature = "dashboard")]
 mod pane_stream;

@@ -2651,3 +2651,47 @@ async fn older_preview_keeps_live_deadline_and_changed_questions_and_acknowledge
     assert_eq!(seen.reply.unwrap().body, fyi::SEEN_REPLY);
     assert!(seen.seen.is_some());
 }
+
+#[tokio::test]
+async fn outside_status_is_nonterminal_fenced_and_returns_on_update_date_or_demand() {
+    use crate::collaboration::outside::Plan;
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let sender = participant("outside-asker", "%9", "private");
+    let ask = question(&store, &sender).await;
+    let now = OffsetDateTime::now_utc();
+    let plan = Plan {
+        note: Some("Waiting for the order".into()),
+        recheck_at: now + Duration::days(1),
+    };
+    store
+        .set_waiting_outside(&ask.id, 0, Some(plan.clone()))
+        .await
+        .unwrap();
+    let waiting = get(&store, &ask.id).await;
+    assert!(waiting.needs_human_response());
+    assert!(waiting.waiting_outside(now));
+    assert!(!waiting.waiting_outside(plan.recheck_at));
+    assert!(waiting.reply.is_none());
+    assert!(waiting
+        .updates
+        .last()
+        .unwrap()
+        .body
+        .contains("Waiting for the order"));
+    assert!(store.set_waiting_outside(&ask.id, 0, None).await.is_err());
+    let changed = store
+        .update_request(&sender, &ask.id, "The order arrived".into())
+        .await
+        .unwrap();
+    assert!(changed.waiting_on_you.is_none());
+    store
+        .set_waiting_outside(&ask.id, changed.generation(), Some(plan))
+        .await
+        .unwrap();
+    let marked = get(&store, &ask.id).await;
+    store
+        .set_waiting_outside(&ask.id, marked.generation(), None)
+        .await
+        .unwrap();
+    assert!(get(&store, &ask.id).await.waiting_on_you.is_none());
+}

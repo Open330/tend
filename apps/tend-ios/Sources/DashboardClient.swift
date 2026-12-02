@@ -850,6 +850,11 @@ struct DashboardClient: Sendable {
         return try decode(DeviceHome.self, data)
     }
 
+    func setOutside(_ card: TendOutsideCard, recheck: Date?, note: String) async throws {
+        let (status, data) = try await send("POST", "/api/decisions/outside", body: card.wire(recheck: recheck, note: note), authorized: true, timeout: 35)
+        try check(status, data)
+    }
+
     func older(_ request: TendOlderRequest) async throws -> TendOlderOutcome {
         let (status, data) = try await send("POST", "/api/decisions/older", body: request.wire, authorized: true, timeout: 35)
         try check(status, data)

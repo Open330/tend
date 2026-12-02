@@ -146,6 +146,9 @@ enum FleetCommand {
     Host(HostArgs),
     /// Print the aggregated host/session/window/pane state.
     Status {
+        /// Explain the decision queue using counts only.
+        #[arg(long)]
+        why: bool,
         #[command(flatten)]
         table: HostTableArgs,
     },
@@ -406,8 +409,50 @@ pub(crate) async fn run_fleet(
         FleetCommand::Sync(args) => crate::fleet_sync::run(args, client, cfg).await,
         FleetCommand::SyncReceive => crate::fleet_sync::receive(client).await,
         FleetCommand::Host(host) => Box::pin(run_host(host, client, cfg, config_path)).await,
-        FleetCommand::Status { table } => {
+        FleetCommand::Status { table, why } => {
             let selector = parse_selector(table.selector.as_deref())?;
+            if why {
+                let aliases = match selector.as_deref() {
+                    Some(selector) => Some(
+                        client
+                            .fleet_snapshot(Some(selector))
+                            .await?
+                            .hosts
+                            .into_iter()
+                            .map(|h| h.alias)
+                            .collect::<Vec<_>>(),
+                    ),
+                    None => None,
+                };
+                let counts = client
+                    .home_why(aliases.as_deref())
+                    .await
+                    .context("reading queue counts (requires a daemon with fleet status --why)")?;
+                if matches!(table.output(), HostOutputArg::Json) {
+                    println!("{}", serde_json::to_string_pretty(&counts)?);
+                } else {
+                    for (key, label) in [
+                        ("decide_now", "Your turn"),
+                        ("waiting_on_you", "Waiting on you"),
+                        ("safe_older", "Safe Older"),
+                        ("partial_hosts", "Hosts with partial coverage"),
+                    ] {
+                        println!("{label} ({})", counts[key]);
+                    }
+                    for (key, label) in [
+                        ("by_kind", "Kind"),
+                        ("by_action", "Action"),
+                        ("by_age", "Age"),
+                        ("by_host", "Host"),
+                    ] {
+                        println!("{label}");
+                        for (name, n) in counts[key].as_object().into_iter().flatten() {
+                            println!("  {}  {n}", tend::fleet::sanitize_terminal_text(name));
+                        }
+                    }
+                }
+                return Ok(());
+            }
             let snapshot = client
                 .fleet_snapshot(selector.as_deref())
                 .await
@@ -418,6 +463,7 @@ pub(crate) async fn run_fleet(
                     let mut json = serde_json::to_value(&snapshot)?;
                     if let Some(board) = &board {
                         json["your_turn"] = board["counts"]["your_turn"].clone();
+                        json["waiting_on_you"] = board["counts"]["waiting_on_you"].clone();
                         json["your_turn_coverage"] = board["counts"]["coverage"].clone();
                     }
                     println!("{}", serde_json::to_string_pretty(&json)?);
@@ -432,6 +478,9 @@ pub(crate) async fn run_fleet(
                             ""
                         };
                         println!("Your turn ({count}{suffix})");
+                        if let Some(n) = counts["waiting_on_you"].as_u64().filter(|&n| n > 0) {
+                            println!("Waiting on you ({n})");
+                        }
                         if let Some(count) =
                             counts["needs_account"].as_u64().filter(|&count| count > 0)
                         {

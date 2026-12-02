@@ -555,6 +555,14 @@ impl LocalTask {
                     .map(FleetCommandResult::decision_seen)
                     .map_err(|error| error.to_string())
             }
+            FleetOperation::DecisionOutside { action } => {
+                audit_operation(LOCAL_HOST_ALIAS, "decision_outside", 0);
+                self.client
+                    .decision_outside(&action)
+                    .await
+                    .map(|()| FleetCommandResult::accepted("waiting status recorded"))
+                    .map_err(|error| error.to_string())
+            }
             FleetOperation::DecisionOlder { action } => {
                 audit_operation(LOCAL_HOST_ALIAS, "decision_older", action.items.len());
                 self.client
@@ -922,6 +930,8 @@ fn unanswerable_refusal(
 ) -> Option<String> {
     let has = |capability: &str| hello.capabilities.iter().any(|c| c == capability);
     match operation {
+        FleetOperation::DecisionOutside { .. } if !has(tend::collaboration::outside::CAPABILITY) => Some(format!("host '{alias}' does not support waiting outside Tend")),
+        FleetOperation::DecisionOutside { action } => action.verify_node(Some(hello.node_id.as_str())).err().map(str::to_owned),
         FleetOperation::DecisionOlder { .. } if !has(tend::fleet::FLEET_DECISION_OLDER_CAPABILITY) => {
             Some(format!("host '{alias}' cannot use Bulk Older over Fleet; upgrade tend on that host"))
         }
@@ -2108,6 +2118,11 @@ impl HostTask {
                                 PendingRequest::new(PendingReply::Command(command.reply), command_timeout),
                             );
                             RelayRequest::DecisionSeen { request_id: id, seen }
+                        }
+                        FleetOperation::DecisionOutside { action } => {
+                            audit_operation(&self.alias, "decision_outside", 0);
+                            pending.insert(id.clone(), PendingRequest::new(PendingReply::Command(command.reply), command_timeout));
+                            RelayRequest::DecisionOutside { request_id: id, action }
                         }
                         FleetOperation::DecisionOlder { action } => {
                             audit_operation(&self.alias, "decision_older", action.items.len());

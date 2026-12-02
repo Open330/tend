@@ -310,14 +310,16 @@ fn route<'a>(
             ))
         }),
         #[cfg(feature = "dashboard")]
-        body @ RequestBody::HomeOlder { .. } => Box::pin(decisions::older(ctx, conn, turn, body)),
-        body @ RequestBody::DecisionOlder { .. } => {
+        body @ (RequestBody::HomeOlder { .. } | RequestBody::HomeOutside { .. }) => {
+            Box::pin(decisions::older(ctx, conn, turn, body))
+        }
+        body @ (RequestBody::DecisionOlder { .. } | RequestBody::DecisionOutside { .. }) => {
             Box::pin(decisions::older(ctx, conn, turn, body))
         }
         #[cfg(feature = "dashboard")]
-        body @ (RequestBody::HomeTurn { .. } | RequestBody::HomeLater { .. }) => {
-            Box::pin(decisions::handle(ctx, conn, turn, body))
-        }
+        body @ (RequestBody::HomeWhy { .. }
+        | RequestBody::HomeTurn { .. }
+        | RequestBody::HomeLater { .. }) => Box::pin(decisions::handle(ctx, conn, turn, body)),
         body @ (RequestBody::ReviewCreate { .. }
         | RequestBody::ReviewGet { .. }
         | RequestBody::ReviewEvidenceDiff { .. }

@@ -367,6 +367,7 @@ pub(crate) fn render_triage(
             ("older", "Older"),
             ("overdue", "Overdue"),
             ("deferred", "Later"),
+            ("waiting_on_you", "Waiting on you"),
             ("needs_account", "Needs account"),
         ] {
             if let Some(count) = counts[key].as_u64().filter(|&count| count > 0) {
@@ -431,6 +432,7 @@ pub(crate) fn folded_cards(board: &serde_json::Value) -> String {
         ("Older", &["needs_you", "fyi"][..], Some("older")),
         ("Overdue", &["needs_you"][..], Some("overdue")),
         ("Later", &["deferred"][..], None),
+        ("Waiting on you", &["waiting_on_you"][..], None),
     ] {
         let rows: Vec<_> = cards
             .iter()
@@ -449,6 +451,7 @@ pub(crate) fn folded_cards(board: &serde_json::Value) -> String {
             let title: String = title.chars().filter(|c| !c.is_control()).collect();
             let until = card["deferred_until"]
                 .as_str()
+                .or_else(|| card["recheck_at"].as_str())
                 .map(|at| format!(" · until {at}"))
                 .unwrap_or_default();
             let _ = writeln!(out, "  {id} · {host} · {title}{until}");

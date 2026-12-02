@@ -346,6 +346,35 @@ async fn collaboration_send(
         let response = match result {
             Ok((sender, recipient, slot)) => {
                 request.recipient_slot = slot;
+                let source_wait_since = if recipient.console
+                    && !sender.console
+                    && request.expects_reply
+                    && !request.fyi
+                {
+                    store
+                        .by_session(&sender.agent_session_id)
+                        .await
+                        .filter(|agent| {
+                            agent.pane.as_deref() == Some(&sender.pane)
+                                && sender.socket.is_some()
+                                && agent.tmux_socket == sender.socket
+                        })
+                        .and_then(|agent| {
+                            agent
+                                .awaiting_reply()
+                                .filter(|ask| {
+                                    ask.question.trim() == request.body.trim()
+                                        || request
+                                            .decision
+                                            .as_ref()
+                                            .and_then(|d| d.needed.as_deref())
+                                            .is_some_and(|text| text.trim() == ask.question.trim())
+                                })
+                                .map(|ask| ask.since)
+                        })
+                } else {
+                    None
+                };
                 // A console represents the operator, so stamp the
                 // pane it dispatches to. Agent-originated sends are
                 // stamped from the sending execution surface.
@@ -354,12 +383,13 @@ async fn collaboration_send(
                 let provenance = collaboration_actor.provenance(&origin);
                 let sender_work = topology.durable_work(&sender);
                 match collaboration
-                    .create_with_sender_work(
+                    .create_from_pane(
                         sender,
                         recipient,
                         *request,
                         Some(provenance),
                         sender_work,
+                        source_wait_since,
                     )
                     .await
                 {

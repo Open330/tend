@@ -297,6 +297,7 @@ pub(super) async fn queue_sections(state: &AppState, limit: usize) -> Vec<serde_
         "decides_reviews": true,
         // Unanswerable questions are folded (`subject_check_v1`) and can be
         // kept here; Close all only while `[review] close_unanswerable` is on.
+        "outside": true,
         "subject_check": true,
         "close_unanswerable": state.collaboration.close_unanswerable_enabled(),
         "covers": ["questions", "waiting agents", "review items"],
@@ -1010,6 +1011,7 @@ fn queue_section(
         "control": host.mode == crate::fleet::HostAccessMode::Control,
         "decides_reviews": decides_reviews(host),
         "recovers_starts": recovers_starts(host),
+        "outside": host.capabilities.iter().any(|c| c == crate::collaboration::outside::CAPABILITY),
         "subject_check": unanswerable.keep,
         "close_unanswerable": unanswerable.close,
         "unanswerable_note": unanswerable.note,

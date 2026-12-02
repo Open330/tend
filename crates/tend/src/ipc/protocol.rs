@@ -152,6 +152,10 @@ pub(super) enum RequestBody {
         choice: crate::provider_approval::Choice,
     },
     #[cfg(feature = "dashboard")]
+    HomeWhy {
+        hosts: Option<Vec<String>>,
+    },
+    #[cfg(feature = "dashboard")]
     HomeTurn {
         #[serde(default)]
         details: bool,
@@ -164,6 +168,13 @@ pub(super) enum RequestBody {
     HomeOlder {
         request: collaboration::older::Request,
         surface: String,
+    },
+    #[cfg(feature = "dashboard")]
+    HomeOutside {
+        request: collaboration::outside::Change,
+    },
+    DecisionOutside {
+        action: collaboration::outside::OnHost,
     },
     DecisionOlder {
         action: collaboration::older::OnHost,
@@ -1408,7 +1419,11 @@ pub(super) const CAPABILITIES: &[&str] = &[
     "home_turn_v1",
     #[cfg(feature = "dashboard")]
     "home_older_v1",
+    #[cfg(feature = "dashboard")]
+    "home_why_v1",
     collaboration::older::CAPABILITY,
+    #[cfg(unix)]
+    collaboration::outside::CAPABILITY,
     crate::decision_queue::DECISION_HISTORY_CLOSURES_CAPABILITY,
     collaboration::system_asks::SYSTEM_ASK_CLEANUP_CAPABILITY,
     collaboration::start_failed::START_FAILED_CAPABILITY,

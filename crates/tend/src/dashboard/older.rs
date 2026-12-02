@@ -145,17 +145,85 @@ pub(crate) async fn run(
     operator: &Operator<'_>,
     request: Request,
 ) -> Result<Outcome, String> {
+    if let Request::Suggest { selection } = request {
+        if selection.len() < 5 || state.home_sources.suggested_older(operator.profile).await {
+            return Ok(Outcome::new(Vec::new()));
+        }
+        let preview = run_with_board(
+            state,
+            operator,
+            Request::Preview {
+                selection: Some(selection),
+            },
+            None,
+            None,
+        )
+        .await?;
+        if preview.eligible().len() >= 5
+            && state
+                .home_sources
+                .claim_older_suggestion(operator.profile)
+                .await?
+        {
+            return Ok(preview);
+        }
+        return Ok(Outcome::new(Vec::new()));
+    }
+    run_with_board(state, operator, request, None, None).await
+}
+
+/// Count safe items from the same board sample and signing budget as Review.
+pub(crate) async fn why(state: &AppState, aliases: Option<&[String]>) -> Result<Value, String> {
+    let operator = Operator {
+        profile: "owner",
+        decide_only: false,
+        actor: "owner",
+        credential: "local_socket",
+        surface: "cli",
+    };
+    let board = home::scoped_board(state, 100, operator.profile, false).await;
+    let preview = run_with_board(
+        state,
+        &operator,
+        Request::Preview { selection: None },
+        Some(&board),
+        aliases,
+    )
+    .await?;
+    Ok(crate::home_board::queue_counts(
+        &board,
+        aliases,
+        preview.eligible().len(),
+        OffsetDateTime::now_utc(),
+    ))
+}
+
+async fn run_with_board(
+    state: &AppState,
+    operator: &Operator<'_>,
+    request: Request,
+    board: Option<&Value>,
+    aliases: Option<&[String]>,
+) -> Result<Outcome, String> {
     let hosts = match &state.fleet {
         Some(fleet) => fleet.store.snapshot_selected(None).await.hosts,
         None => Vec::new(),
     };
     let local = local_alias(&hosts);
     let (confirmation, groups) = match request {
+        Request::Suggest { .. } => unreachable!("handled by run"),
         Request::Preview { selection } => {
-            let board =
-                home::scoped_board(state, 100, operator.profile, operator.decide_only).await;
-            let groups = preview_groups(&board, selection, &local)?
+            let fetched;
+            let board = if let Some(board) = board {
+                board
+            } else {
+                fetched =
+                    home::scoped_board(state, 100, operator.profile, operator.decide_only).await;
+                &fetched
+            };
+            let groups = preview_groups(board, selection, &local)?
                 .into_iter()
+                .filter(|(host, _)| aliases.is_none_or(|selected| selected.contains(host)))
                 .map(|(alias, items)| {
                     let node = hosts
                         .iter()

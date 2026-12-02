@@ -1083,15 +1083,30 @@ struct FleetTurnSummary: Decodable, Equatable, Sendable {
         let revision: String
         let older: Bool?
         let overdue: Bool?
+        var canWaitOutside: Bool?
+        var authority: String?
+        var generation: UInt64?
+        var recheckAt: String?
+        enum CodingKeys: String, CodingKey {
+            case lane, revision, older, overdue, authority, generation
+            case canWaitOutside = "can_wait_outside"
+            case recheckAt = "recheck_at"
+        }
+        var outside: TendOutsideCard? {
+            guard canWaitOutside == true, let authority, let generation, ["needs_you", "waiting_on_you"].contains(lane) else { return nil }
+            return TendOutsideCard(authority: authority, generation: generation, waiting: lane == "waiting_on_you", recheckAt: recheckAt)
+        }
     }
 
     let counts: Counts
     let cards: [String: Card]
     var bulkOlder: Bool? = nil
+    var olderSuggestions: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
         case cards, counts
         case bulkOlder = "bulk_older"
+        case olderSuggestions = "older_suggestions"
     }
 }
 
@@ -1746,6 +1761,11 @@ actor TendIPCClient {
         return try await call([
             "protocol": Self.protocolVersion, "kind": "home_turn",
         ], using: stateTransport, timeout: 9).homeTurn?.value
+    }
+
+    func setOutside(_ card: TendOutsideCard, recheck: Date?, note: String) async throws {
+        _ = try await call(["protocol": Self.protocolVersion, "kind": "home_outside",
+                            "request": card.wire(recheck: recheck, note: note)], timeout: 35)
     }
 
     func homeOlder(_ request: TendOlderRequest) async throws -> TendOlderOutcome {
