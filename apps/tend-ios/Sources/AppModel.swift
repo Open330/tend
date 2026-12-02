@@ -153,11 +153,12 @@ struct PendingDecision: Identifiable, Hashable, Sendable {
         }
     }
 
-    init(kind: Kind, host: String, hostIsLocal: Bool, decidable: Bool, fyi: Bool = false) {
+    init(kind: Kind, host: String, hostIsLocal: Bool, decidable: Bool, hostNode: String? = nil, fyi: Bool = false) {
         self.kind = kind
         self.host = host
         self.hostIsLocal = hostIsLocal
         self.decidable = decidable
+        self.hostNode = hostNode
         // Only a question tells; one nobody can answer stays a question
         // (tendd's rule: Can't be answered wins).
         if case .question(let entry) = kind {
