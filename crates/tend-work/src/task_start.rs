@@ -108,6 +108,10 @@ pub struct TaskPreview {
     pub worktree_blocked: Option<WorktreeBlocked>,
     pub blocked: Option<Blocked>,
     pub agent: Option<AgentProgram>,
+    /// What the agent's provider may ask on its first start in a folder,
+    /// with the safe answer for each ("what you'll see next"). Tend never
+    /// answers these itself.
+    pub first_run: &'static [tend::worker_startup::FirstRunStep],
     /// The workspace the task would be in.
     pub workspace_id: String,
     /// The id this preview minted (or was given). Start with it
@@ -214,6 +218,7 @@ pub async fn preview(
         }),
         _ => None,
     };
+    let agent = resolve_agent(request.agent, config).ok();
     Ok(TaskPreview {
         recommend_worktree: !busy.is_empty() && worktree.is_some(),
         selected: found.selected.clone(),
@@ -225,10 +230,69 @@ pub async fn preview(
         worktree,
         worktree_blocked,
         blocked,
-        agent: resolve_agent(request.agent, config).ok(),
+        agent,
+        first_run: agent.map_or(&[], first_run_guide),
         workspace_id: workspace,
         work_id: probe,
     })
+}
+
+/// Where `tend new` runs when the person did not say: a separate worktree
+/// when the folder is a clean checkout of the repository's default branch
+/// (the agent's edits then land on a branch of their own, which Create PR
+/// can open), else this checkout, with why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DefaultCheckout {
+    Worktree { base: String },
+    Here { why: Option<String> },
+}
+
+/// [`DefaultCheckout`] for `selected`. Reads only.
+///
+/// # Errors
+/// The folder cannot be read.
+pub fn default_checkout(selected: &Path) -> Result<DefaultCheckout> {
+    let found = git::inspect(selected)?;
+    Ok(default_checkout_for(&found, |source, branch| {
+        git::is_default_branch(source, branch)
+    }))
+}
+
+fn default_checkout_for(
+    found: &Inspect,
+    is_default: impl FnOnce(&Path, &str) -> bool,
+) -> DefaultCheckout {
+    let (Some(source), Some(branch), None) =
+        (&found.source, &found.branch, worktree_blocked(found))
+    else {
+        return DefaultCheckout::Here { why: None };
+    };
+    if !is_default(source, branch) {
+        return DefaultCheckout::Here { why: None };
+    }
+    if found.dirty {
+        return DefaultCheckout::Here {
+            why: Some(format!(
+                "Starting in this checkout on {branch}: it has uncommitted changes the agent may need. \
+                 Pass --worktree to leave them behind."
+            )),
+        };
+    }
+    DefaultCheckout::Worktree {
+        base: branch.clone(),
+    }
+}
+
+/// The provider dialogs a first start of `agent` may show.
+#[must_use]
+pub fn first_run_guide(agent: AgentProgram) -> &'static [tend::worker_startup::FirstRunStep] {
+    match agent {
+        AgentProgram::Claude => {
+            tend::worker_startup::first_run_guide(tend::event::AgentKind::ClaudeCode)
+        }
+        AgentProgram::Codex => tend::worker_startup::first_run_guide(tend::event::AgentKind::Codex),
+        AgentProgram::Antigravity | AgentProgram::Opencode => &[],
+    }
 }
 
 /// Mint (or reuse) the task, provision its checkout, and start its agent.
@@ -1092,6 +1156,53 @@ mod tests {
             selected: dir.to_path_buf(),
             ..Inspect::default()
         }
+    }
+
+    #[test]
+    fn tend_new_defaults_to_a_worktree_only_on_a_clean_default_branch() {
+        let found = |branch: Option<&str>, dirty: bool| Inspect {
+            selected: PathBuf::from("/r"),
+            source: Some(PathBuf::from("/r")),
+            branch: branch.map(str::to_owned),
+            head: Some("a".repeat(40)),
+            dirty,
+        };
+        let main = |_: &Path, branch: &str| branch == "main";
+        assert_eq!(
+            default_checkout_for(&found(Some("main"), false), main),
+            DefaultCheckout::Worktree {
+                base: "main".into()
+            }
+        );
+        // Another branch, a detached checkout: here, nothing to say.
+        assert_eq!(
+            default_checkout_for(&found(Some("feature"), false), main),
+            DefaultCheckout::Here { why: None }
+        );
+        assert_eq!(
+            default_checkout_for(&found(None, false), main),
+            DefaultCheckout::Here { why: None }
+        );
+        // Uncommitted edits the agent may need: here, and why.
+        let DefaultCheckout::Here { why: Some(why) } =
+            default_checkout_for(&found(Some("main"), true), main)
+        else {
+            panic!("a dirty default branch stays here");
+        };
+        assert!(why.contains("--worktree"), "{why}");
+        // No commit yet, or not Git: no worktree can be made.
+        let unborn = Inspect {
+            head: None,
+            ..found(Some("main"), false)
+        };
+        assert_eq!(
+            default_checkout_for(&unborn, main),
+            DefaultCheckout::Here { why: None }
+        );
+        assert_eq!(
+            default_checkout_for(&plain(Path::new("/r")), main),
+            DefaultCheckout::Here { why: None }
+        );
     }
 
     #[test]

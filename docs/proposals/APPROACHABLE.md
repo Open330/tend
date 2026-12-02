@@ -189,7 +189,12 @@ no Git side effect (no merge, no push, no branch delete).
   says so; the CLI refuses with the install hint.
 - **Checkout choice.** Default "Use this checkout", "Use a separate worktree"
   beside it. The Mac remembers the last choice per `source` root
-  (`tend.task.checkoutMode.<root>`); the CLI takes `--worktree`.
+  (`tend.task.checkoutMode.<root>`); the CLI takes `--worktree`, and
+  `--here`. Without either, `tend new` at a terminal on a clean checkout of
+  the default branch (a remote's `HEAD`, else `main`/`master`) takes the
+  worktree, so the agent's edits land on a branch Create PR can open; a
+  dirty checkout stays here, and says why. `--json` callers state their
+  choice.
 - **Busy checkout.** Busy = another local Work, in any workspace, that is
   not done, has a live bound agent, and whose execution directory
   (`checkout.path`, or `plan.cwd` for older Work) has the same canonical Git
@@ -257,9 +262,13 @@ no Git side effect (no merge, no push, no branch delete).
 
 ### Surfaces
 
-- **CLI** `tend new "prompt" [--agent A] [--cwd DIR] [--worktree]
+- **CLI** `tend new "prompt" [--agent A] [--cwd DIR] [--worktree | --here]
   [--shared-checkout] [--yes] [--dry-run] [--json]`: `--dry-run --json`
-  prints the preview, `--json` the result.
+  prints the preview, `--json` the result. The preview's `first_run` lists
+  the provider dialogs a first start may show, each with its safe answer
+  (`tend::worker_startup::first_run_guide`, named by the same matchers that
+  put them on Your turn); the Start box shows them as "What you'll see
+  next".
 - **tendd IPC** `task_preview` and `task_start` (capability `task_start_v1`),
   the same function as the CLI. `task_start` requires `work_id`, so a
   timeout or a lost answer is always resumed by that id, never doubled. The Mac uses it and falls back to the bundled

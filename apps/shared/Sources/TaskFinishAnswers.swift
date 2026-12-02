@@ -34,12 +34,61 @@ enum TendTaskFinish {
         let commits: Int
         let uncommitted: Bool
         let existingURL: String?
+        /// "Commit them as <title>": absent from an older tend.
+        var commit: CommitOffer? = nil
         let token: String
 
         enum CodingKeys: String, CodingKey {
-            case enabled, reason, branch, base, remote, repo, commits, uncommitted, token
+            case enabled, reason, branch, base, remote, repo, commits, uncommitted, token, commit
             case remoteURL = "remote_url"
             case existingURL = "existing_url"
+        }
+    }
+
+    struct CommitFile: Decodable, Equatable, Sendable, Hashable {
+        let path: String
+        /// `added`, `modified` or `deleted`.
+        let change: String
+    }
+
+    struct LeftOut: Decodable, Equatable, Sendable, Hashable {
+        let path: String
+        let reason: String
+    }
+
+    /// The task's uncommitted changes Create PR offers to commit first,
+    /// exactly as listed; `token` is empty when none of them is the task's.
+    struct CommitOffer: Decodable, Equatable, Sendable {
+        let message: String
+        let files: [CommitFile]
+        let leftOut: [LeftOut]
+        let token: String
+
+        enum CodingKeys: String, CodingKey {
+            case message, files, token
+            case leftOut = "left_out"
+        }
+
+        var canCommit: Bool { !files.isEmpty && !token.isEmpty }
+    }
+
+    struct CommitDone: Decodable, Equatable, Sendable {
+        let commit: String
+        let branch: String
+        let files: Int
+        /// Committed, but Git's index was not refreshed: what to do.
+        let indexWarning: String?
+        var receipt: Receipt?
+
+        enum CodingKeys: String, CodingKey {
+            case commit, branch, files, receipt
+            case indexWarning = "index_warning"
+        }
+
+        /// What happened, in words.
+        var outcome: String {
+            let done = String(localized: "Committed \(files) files on \(branch).")
+            return indexWarning.map { "\(done) \($0)" } ?? done
         }
     }
 
@@ -101,6 +150,20 @@ enum TendTaskFinish {
         if let reason = preview.reason { return reason }
         if preview.existingURL != nil { return String(localized: "A pull request from this branch is already open.") }
         return String(localized: "Pushes \(preview.branch ?? "?") to \(preview.remote ?? "?") (\(preview.remoteURL ?? "?")) and opens a pull request on \(preview.repo ?? "?") into \(preview.base ?? "?"): \(preview.commits) commits.")
+    }
+
+    /// One listed file: what happened to it, and where.
+    static func commitLine(_ file: CommitFile) -> String {
+        switch file.change {
+        case "added": String(localized: "Added \(file.path)")
+        case "deleted": String(localized: "Deleted \(file.path)")
+        default: String(localized: "Changed \(file.path)")
+        }
+    }
+
+    /// A file the commit leaves alone, and why.
+    static func leftOutLine(_ left: LeftOut) -> String {
+        String(localized: "Not committed: \(left.path). \(left.reason)")
     }
 
     /// The preview in words, one line per thing Clean up does or keeps.

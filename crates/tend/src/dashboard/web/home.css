@@ -358,6 +358,9 @@ dialog label { display: grid; gap: 4px; font-size: var(--size-meta); color: var(
 #start-advanced .start-fields { margin-top: 10px; }
 #start-placement { margin: 0; }
 #start-placement:empty { display: none; }
+#start-first-run summary { cursor: pointer; font-size: var(--size-meta); color: var(--text-secondary); }
+#start-first-run p, #start-first-run ol { margin: 6px 0 0; }
+#start-first-run ol { padding-left: 20px; display: grid; gap: 4px; }
 dialog .error { margin: 0; color: var(--red); font-size: var(--size-meta); }
 dialog .error:empty { display: none; }
 

@@ -1,7 +1,9 @@
 // After Accept closed a task: Create PR from the task's
 // own branch, and Clean up the agents and the worktree tend made for it.
 // Each shows what it will do first and does only that, re-checked on the
-// host when it runs (`POST /api/device/tasks/…/pr|cleanup`).
+// host when it runs (`POST /api/device/tasks/…/pr|commit|cleanup`). An
+// agent that left its edits uncommitted: Create PR offers to commit exactly
+// the task's files first.
 import SwiftUI
 
 struct TaskFinishSheet: View {
@@ -68,6 +70,26 @@ struct TaskFinishSheet: View {
                         .font(TendType.meta)
                         .foregroundStyle(.orange)
                 }
+                if let offer = pr.commit {
+                    if !offer.files.isEmpty {
+                        Text("Commit them as “\(offer.message)”:").font(TendType.body)
+                        ForEach(offer.files, id: \.self) { file in
+                            Text(TendTaskFinish.commitLine(file))
+                                .font(TendType.meta.monospaced())
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
+                    ForEach(offer.leftOut, id: \.self) { left in
+                        Text(TendTaskFinish.leftOutLine(left))
+                            .font(TendType.meta)
+                            .foregroundStyle(TendInk.secondary)
+                    }
+                    if offer.canCommit, pr.existingURL == nil {
+                        Button(String(localized: "Commit Them")) { Task { await commit(offer) } }
+                            .disabled(busy)
+                    }
+                }
                 if let existing = pr.existingURL.flatMap(URL.init(string:)) {
                     Link(String(localized: "Open Pull Request"), destination: existing)
                 } else if pr.enabled {
@@ -100,7 +122,7 @@ struct TaskFinishSheet: View {
         } catch {
             let failure = error as? TendTaskFinish.Failure
             if let token, failure?.receipt?.state != "pending" {
-                if pr?.token == token { pr = nil }
+                if pr?.token == token || pr?.commit?.token == token { pr = nil }
                 if cleanup?.token == token { cleanup = nil }
             }
             if token != nil, case DashboardError.transport = error {
@@ -124,6 +146,12 @@ struct TaskFinishSheet: View {
         outcome = made.created
             ? String(localized: "Opened a pull request.")
             : String(localized: "A pull request from this branch is already open.")
+    }
+
+    private func commit(_ offer: TendTaskFinish.CommitOffer) async {
+        guard let done: TendTaskFinish.CommitDone = await run("commit", token: offer.token) else { return }
+        await previewPR()
+        outcome = done.outcome
     }
 
     private func previewCleanup() async {

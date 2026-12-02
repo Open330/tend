@@ -476,6 +476,10 @@ pub fn router(state: AppState) -> Router {
             post(super::task_finish::pr),
         )
         .route(
+            "/api/tasks/{workspace}/{work}/commit",
+            post(super::task_finish::commit),
+        )
+        .route(
             "/api/tasks/{workspace}/{work}/cleanup",
             post(super::task_finish::cleanup),
         )

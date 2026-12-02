@@ -126,7 +126,13 @@ globalThis.fetch = async (path, init = {}) => {
     if (postGate) await postGate;
     if (path.includes("/seen") && seenReply) return { ok: seenReply.status === 200, status: seenReply.status, json: async () => seenReply.body };
     if (path === "/api/work-control/task-preview") {
-      return { ok: true, json: async () => ({ base: "main", busy: true, recommend_worktree: true, head_commit: "head" }) };
+      return { ok: true, json: async () => ({
+        base: "main", busy: true, recommend_worktree: true, head_commit: "head",
+        first_run: [
+          { id: "claude_trust", dialog: "server words", answer: "server answer", blocker: "b" },
+          { id: "a_new_dialog", dialog: "A new dialog", answer: "Pick the safe one.", blocker: "b" },
+        ],
+      }) };
     }
     if (path === "/api/work-control/task-start") {
       taskStarts++;
@@ -1395,6 +1401,14 @@ test("the task form confirms a busy checkout and retries a saved task with its o
   assert.equal(get("start-share-checkout").hidden, false);
   assert.equal(get("start-submit").disabled, true);
   assert.match(get("start-placement").textContent, /main/);
+  // What you'll see next: this page's words for a known dialog, the
+  // daemon's for one it does not know yet.
+  assert.equal(get("start-first-run").hidden, false);
+  const steps = get("start-first-run-steps").children.map((step) => step.textContent);
+  assert.deepEqual(steps, [
+    "Do you trust the files in this folder?: Yes, I trust this folder: it is the project you picked.",
+    "A new dialog: Pick the safe one.",
+  ]);
   get("start-share").checked = true;
   get("start-share").fire("change");
   assert.equal(get("start-submit").disabled, false);
@@ -1735,6 +1749,31 @@ test("remote finish sends the preview and confirm to the owner and keeps an offl
     action("Create PR").click();
     await settle();
     assert.match(card("rv_builder").text, /Opened a pull request/);
+    // Uncommitted task changes: the preview lists them, Commit Them sends
+    // the commit's own token to the owner, and Create PR is previewed again.
+    postPlan.push({ status: 200, body: {
+      enabled: false, reason: "The task's changes are not committed on task/7 yet. Commit them first, then Create PR.",
+      token: "pr-token", commits: 0, uncommitted: true,
+      commit: { message: "Fix it", token: "commit-token",
+        files: [{ path: "src/a.rs", change: "modified" }, { path: "src/b.rs", change: "added" }],
+        left_out: [{ path: "notes.txt", reason: "It already had changes when the task started." }] },
+    } });
+    action("Create PR…").click();
+    await settle();
+    assert.match(card("rv_builder").text, /Commit them as “Fix it”/);
+    assert.match(card("rv_builder").text, /Changed src\/a\.rs/);
+    assert.match(card("rv_builder").text, /Added src\/b\.rs/);
+    assert.match(card("rv_builder").text, /Not committed: notes\.txt/);
+    assert.ok(!action("Create PR"), "nothing to push yet");
+    postPlan.push({ status: 200, body: { commit: "abc", branch: "task/7", files: 2, receipt: { state: "done" } } });
+    postPlan.push({ status: 200, body: { enabled: true, token: "pr-2", branch: "task/7", remote: "origin", commits: 1 } });
+    action("Commit Them").click();
+    await settle();
+    assert.equal(posts.at(-2).path, "/api/tasks/app/TASK-7/commit");
+    assert.deepEqual(JSON.parse(posts.at(-2).init.body), { token: "commit-token", host: "builder" });
+    assert.deepEqual(lastBody(), { dry_run: true, host: "builder" });
+    assert.match(card("rv_builder").text, /Committed 2 files on task\/7/);
+    assert.ok(action("Create PR"), "Create PR is offered once committed");
   } finally {
     historyBody = { hosts: [] };
     await home.refresh();

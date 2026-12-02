@@ -218,6 +218,9 @@ pub enum FinishAction {
     PrPreview,
     /// `tend work pr --expect TOKEN`: push and `gh pr create`.
     Pr,
+    /// `tend work pr --commit --expect TOKEN`: commit the task's
+    /// uncommitted changes the PR preview listed.
+    Commit,
     /// `tend work cleanup --dry-run`.
     CleanupPreview,
     /// `tend work cleanup --expect TOKEN`.
@@ -243,7 +246,7 @@ impl FinishAction {
         }
         let command = match self {
             Self::Status => return Err("status does not run a finish command".into()),
-            Self::PrPreview | Self::Pr => "pr",
+            Self::PrPreview | Self::Pr | Self::Commit => "pr",
             Self::CleanupPreview | Self::Cleanup => "cleanup",
         };
         let mut args = vec![
@@ -254,15 +257,18 @@ impl FinishAction {
         ];
         match (self, token) {
             (Self::PrPreview | Self::CleanupPreview, _) => args.push("--dry-run".into()),
-            (Self::Pr | Self::Cleanup, Some(token))
+            (Self::Pr | Self::Cleanup | Self::Commit, Some(token))
                 if !token.is_empty()
                     && token.len() <= 64
                     && token.chars().all(|ch| ch.is_ascii_hexdigit()) =>
             {
+                if self == Self::Commit {
+                    args.push("--commit".into());
+                }
                 args.extend(["--expect".into(), token.to_owned()]);
             }
             (Self::Status, _) => unreachable!("status has no command"),
-            (Self::Pr | Self::Cleanup, _) => {
+            (Self::Pr | Self::Cleanup | Self::Commit, _) => {
                 return Err("pass the token the preview gave".into());
             }
         }
@@ -273,13 +279,14 @@ impl FinishAction {
 impl FinishAction {
     #[must_use]
     pub fn confirms(self) -> bool {
-        matches!(self, Self::Pr | Self::Cleanup)
+        matches!(self, Self::Pr | Self::Cleanup | Self::Commit)
     }
 
     fn operation(self) -> &'static str {
         match self {
             Self::Status => "status",
             Self::PrPreview | Self::Pr => "pr",
+            Self::Commit => "commit",
             Self::CleanupPreview | Self::Cleanup => "cleanup",
         }
     }
@@ -448,21 +455,50 @@ pub(crate) async fn finish_owned(
         Ok(mut answer) => {
             if request.action.confirms() {
                 let partial = answer["worktree_kept"].is_string()
+                    || answer["index_warning"].is_string()
                     || answer["skipped"]
                         .as_array()
                         .is_some_and(|skipped| !skipped.is_empty());
                 answer["receipt"] =
                     finish_receipt(request, host, if partial { "partial" } else { "done" });
-            } else if let Some(inner) = answer["token"]
-                .as_str()
-                .filter(|inner| valid_inner_token(inner))
-            {
-                answer["token"] = scoped_finish_token(request, &node, boot, inner).into();
-                answer["host"] = host.into();
+            } else {
+                scope_preview(&mut answer, request, &node, boot, host);
             }
             answer
         }
         Err(error) => finish_failure(request, host, "refused", error.message),
+    }
+}
+
+/// Bind a preview's tokens to this node, process, task and action.
+fn scope_preview(
+    answer: &mut serde_json::Value,
+    request: &FinishRequest,
+    node: &crate::NodeId,
+    boot: &str,
+    host: &str,
+) {
+    let Some(inner) = answer["token"]
+        .as_str()
+        .filter(|inner| valid_inner_token(inner))
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    answer["token"] = scoped_finish_token(request, node, boot, &inner).into();
+    answer["host"] = host.into();
+    // The commit Create PR offers is its own action, bound the same way: a
+    // PR token never commits, nor the reverse.
+    if let Some(inner) = answer["commit"]["token"]
+        .as_str()
+        .filter(|inner| valid_inner_token(inner))
+        .map(str::to_owned)
+    {
+        let commit = FinishRequest {
+            action: FinishAction::Commit,
+            ..request.clone()
+        };
+        answer["commit"]["token"] = scoped_finish_token(&commit, node, boot, &inner).into();
     }
 }
 
@@ -622,6 +658,38 @@ mod tests {
         }
     }
 
+    /// A PR preview's commit token is bound to the commit action: it never
+    /// opens a PR, and the PR token never commits.
+    #[test]
+    fn the_commit_token_is_its_own_action() {
+        let node = crate::NodeId::generate();
+        let task = WorkIdentity::new("app", "TASK-1");
+        let request = |action| FinishRequest {
+            action,
+            identity: task.clone(),
+            token: None,
+        };
+        let commit = scoped_finish_token(&request(FinishAction::Commit), &node, "boot", "00ff");
+        let pr = scoped_finish_token(&request(FinishAction::Pr), &node, "boot", "00ff");
+        assert_ne!(commit, pr);
+        let sent = |action, token: &str| FinishRequest {
+            token: Some(token.to_owned()),
+            ..request(action)
+        };
+        assert_eq!(
+            unwrap_finish_token(&sent(FinishAction::Commit, &commit), &node, "boot"),
+            Some("00ff")
+        );
+        assert_eq!(
+            unwrap_finish_token(&sent(FinishAction::Pr, &commit), &node, "boot"),
+            None
+        );
+        assert_eq!(
+            unwrap_finish_token(&sent(FinishAction::Commit, &pr), &node, "boot"),
+            None
+        );
+    }
+
     #[test]
     fn finish_arguments_preview_or_carry_a_checked_token() {
         let task = WorkIdentity::new("app", "TASK-1");
@@ -642,6 +710,20 @@ mod tests {
                 "00ff"
             ]
         );
+        assert_eq!(
+            FinishAction::Commit.arguments(&task, Some("00ff")).unwrap(),
+            [
+                "work",
+                "pr",
+                "app/TASK-1",
+                "--json",
+                "--commit",
+                "--expect",
+                "00ff"
+            ]
+        );
+        assert!(FinishAction::Commit.confirms());
+        assert!(FinishAction::Commit.arguments(&task, None).is_err());
         assert!(FinishAction::Pr.arguments(&task, None).is_err());
         assert!(FinishAction::Pr.arguments(&task, Some("--force")).is_err());
         assert!(FinishAction::PrPreview

@@ -168,6 +168,10 @@ pub(in crate::dashboard) fn operate_routes(state: AppState) -> Router<AppState> 
             post(super::super::task_finish::pr).layer(DefaultBodyLimit::max(1024)),
         )
         .route(
+            "/api/device/tasks/{workspace}/{work}/commit",
+            post(super::super::task_finish::commit).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
             "/api/device/tasks/{workspace}/{work}/cleanup",
             post(super::super::task_finish::cleanup).layer(DefaultBodyLimit::max(1024)),
         )

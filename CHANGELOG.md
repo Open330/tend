@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Create PR lists a task's uncommitted changes and offers **Commit them as "<task title>"** (Mac, web API, iOS, `tend work pr --commit`). It commits only the paths the task changed since it started, never edits that were already there, and exactly the tree the preview showed. This replaces the shell command.
+- The Start box (Mac, web, iOS) and `tend new --dry-run` show **What you'll see next**: the provider's first-run dialogs (Claude theme, security notes, folder trust; Codex folder trust, hooks review) with the safe answer for each. Tend still never answers them.
+
+### Changed
+
+- `tend new` on a clean checkout of the default branch starts the task in a separate worktree, on a branch of its own. Pass `--here` to run in the checkout. `--json` callers, retries and a dirty checkout keep running in place.
+
 ## [0.10.50] - 2026-12-02
 
 ### Added

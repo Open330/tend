@@ -86,6 +86,71 @@ const CODEX_TRUST: &str = "Codex is asking you to trust this folder — open the
 const CODEX_HOOKS: &str = "Codex is asking you to review hooks — open the agent to answer";
 const CODEX_SIGN_IN: &str = "Codex is asking you to sign in — open the agent to answer";
 
+/// One provider dialog a person may meet when an agent first starts, and the
+/// safe answer to it. `blocker` is the exact message [`operator_startup_prompt`]
+/// gives that dialog, so the guide and Your turn name the same screens. Tend
+/// never answers them itself.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+pub struct FirstRunStep {
+    /// Stable: clients show their own words for an id they know.
+    pub id: &'static str,
+    /// The dialog, as the provider titles it.
+    pub dialog: &'static str,
+    /// What to choose, and why it is safe.
+    pub answer: &'static str,
+    /// The Your turn message when Tend sees this dialog.
+    pub blocker: &'static str,
+}
+
+const CLAUDE_FIRST_RUN: &[FirstRunStep] = &[
+    FirstRunStep {
+        id: "claude_theme",
+        dialog: "Choose the text style (theme)",
+        answer: "Any theme works; press Enter.",
+        blocker: CLAUDE_SETUP,
+    },
+    FirstRunStep {
+        id: "claude_security",
+        dialog: "Security notes",
+        answer: "Read them and press Enter to continue.",
+        blocker: CLAUDE_SETUP,
+    },
+    FirstRunStep {
+        id: "claude_trust",
+        dialog: "Do you trust the files in this folder?",
+        answer: "Yes, I trust this folder: it is the project you picked.",
+        blocker: CLAUDE_TRUST,
+    },
+];
+
+const CODEX_FIRST_RUN: &[FirstRunStep] = &[
+    FirstRunStep {
+        id: "codex_trust",
+        dialog: "Do you trust this folder?",
+        answer: "Yes, continue (or Trust and continue): it is the project you picked.",
+        blocker: CODEX_TRUST,
+    },
+    FirstRunStep {
+        id: "codex_hooks",
+        dialog: "Hooks need review",
+        answer: "Choose Review hooks. When each one runs `tend hook`, Trust all and continue: Tend needs them to see the agent's questions and result.",
+        blocker: CODEX_HOOKS,
+    },
+];
+
+/// What a person may see the first time this provider starts in a folder,
+/// in order, with the safe answer for each: the dialogs
+/// [`operator_startup_prompt`] recognizes. Empty for a provider without
+/// recognized dialogs.
+#[must_use]
+pub fn first_run_guide(kind: AgentKind) -> &'static [FirstRunStep] {
+    match kind {
+        AgentKind::ClaudeCode => CLAUDE_FIRST_RUN,
+        AgentKind::Codex => CODEX_FIRST_RUN,
+        _ => &[],
+    }
+}
+
 /// Whether this is the message attached to a recognized provider menu.
 pub fn is_operator_startup_prompt(kind: AgentKind, message: &str) -> bool {
     match kind {
@@ -718,6 +783,33 @@ mod tests {
             );
             assert_eq!(operator_startup_prompt(AgentKind::Opencode, screen), None);
         }
+    }
+
+    /// The Start box's guide names the dialogs the exact matchers see, in
+    /// the order a first start meets them.
+    #[test]
+    fn first_run_guide_follows_the_startup_matchers() {
+        let theme = " Welcome to Claude Code\n\n Let's get started.\n\n Choose the text style that looks best with your terminal\n ❯ 1. Dark mode ✔\n   2. Light mode\n\n Syntax theme: Monokai Extended";
+        let security = " Security notes:\n\n 1. Claude can make mistakes\n    You should always review Claude's responses.\n 2. Due to prompt injection risks, only use it with code you trust\n\n Press Enter to continue";
+        let trust = "Quick safety check\n\n \u{276f} No, exit\n   Yes, I trust this\n   folder\n\n Enter to confirm ·\n Esc to cancel";
+        let codex_trust = "  Trust this folder? Codex can read, edit, and run files here.\n\n› 1. Trust and continue\n  2. Back to Agent Command Center\n\n  enter continue · esc back";
+        let hooks = "  Hooks need review\n  6 hooks are new or changed.\n› 1. Review hooks\n  2. Trust all and continue\n  3. Continue without trusting\n     (hooks won't run)\n  enter confirm · esc skip";
+        for (kind, screens) in [
+            (AgentKind::ClaudeCode, vec![theme, security, trust]),
+            (AgentKind::Codex, vec![codex_trust, hooks]),
+        ] {
+            let guide = first_run_guide(kind);
+            assert_eq!(guide.len(), screens.len());
+            for (step, screen) in guide.iter().zip(screens) {
+                assert!(is_operator_startup_prompt(kind, step.blocker));
+                assert_eq!(
+                    operator_startup_prompt(kind, screen),
+                    Some(step.blocker),
+                    "{step:?}"
+                );
+            }
+        }
+        assert!(first_run_guide(AgentKind::Opencode).is_empty());
     }
 
     struct FakeClock {

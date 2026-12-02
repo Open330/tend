@@ -2278,6 +2278,7 @@ async fn single_agent_task_start_keeps_scope_project_and_retry_boundaries() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // one route table, every finish action
 async fn create_pr_and_clean_up_need_operate_on_a_phone_and_the_token_on_the_web() {
     use crate::task_control::FinishAction;
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2290,6 +2291,9 @@ async fn create_pr_and_clean_up_need_operate_on_a_phone_and_the_token_on_the_web
                     (FinishAction::PrPreview, _) => Ok(json!({"enabled": true, "token": "00ff"})),
                     (FinishAction::Pr, Some("00ff")) => {
                         Ok(json!({"url": "https://github.com/me/app/pull/1", "created": true}))
+                    }
+                    (FinishAction::Commit, Some("c0ff")) => {
+                        Ok(json!({"commit": "abc", "branch": "task/x", "files": 2}))
                     }
                     _ => Err("The task changed since you looked; check again.".to_owned()),
                 }
@@ -2329,6 +2333,27 @@ async fn create_pr_and_clean_up_need_operate_on_a_phone_and_the_token_on_the_web
     .await;
     assert_eq!(status, StatusCode::OK, "{made}");
     assert_eq!(made["created"], true);
+    // "Commit them" is its own action, operate-only too.
+    let commit = "/api/device/tasks/app/TASK-1/commit";
+    let (status, _) = call(
+        &app,
+        "POST",
+        commit,
+        Some(&decide),
+        Some(json!({"token": "c0ff"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, committed) = call(
+        &app,
+        "POST",
+        commit,
+        Some(&operate),
+        Some(json!({"token": "c0ff"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{committed}");
+    assert_eq!(committed["files"], 2);
     // A stale token is a conflict; the web needs the operator's token.
     let (status, _) = call(
         &app,
@@ -2354,6 +2379,7 @@ async fn create_pr_and_clean_up_need_operate_on_a_phone_and_the_token_on_the_web
         [
             FinishAction::PrPreview,
             FinishAction::Pr,
+            FinishAction::Commit,
             FinishAction::Cleanup
         ]
     );

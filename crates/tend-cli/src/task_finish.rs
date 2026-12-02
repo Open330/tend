@@ -19,6 +19,10 @@ pub struct Args {
     /// The preview's token: refused when the plan changed since.
     #[arg(long, value_name = "TOKEN", required_unless_present = "dry_run")]
     expect: Option<String>,
+    /// `pr` only: commit the task's uncommitted changes the preview listed
+    /// ("Commit them as <title>"), with the preview's commit token.
+    #[arg(long, conflicts_with = "dry_run", requires = "expect")]
+    commit: bool,
     /// Print JSON.
     #[arg(long)]
     json: bool,
@@ -78,10 +82,25 @@ pub(super) async fn run_pr(args: Args, client: &Client) -> Result<()> {
             if preview.enabled {
                 let _ = writeln!(out, "Run again with --expect {} to do it.", preview.token);
             }
+            if let Some(offer) = &preview.commit {
+                commit_lines(&mut out, offer);
+            }
             out
         });
     }
     let token = args.expect.unwrap_or_default();
+    if args.commit {
+        let done = task_finish::pr_commit(client, &identity, &token).await?;
+        return print(&done, args.json, |done| {
+            format!(
+                "Committed {} file(s) on {} as {}. Preview Create PR again: tend work pr {} --dry-run\n",
+                done.files,
+                done.branch,
+                &done.commit[..done.commit.len().min(12)],
+                args.task
+            )
+        });
+    }
     let created = match task_finish::pr_create(client, &identity, &token).await {
         Ok(created) => created,
         Err(error) => {
@@ -115,7 +134,30 @@ pub(super) async fn run_pr(args: Args, client: &Client) -> Result<()> {
     })
 }
 
+/// "Commit them as <title>": what would be committed and what stays.
+fn commit_lines(out: &mut String, offer: &task_finish::CommitOffer) {
+    if !offer.plan.files.is_empty() {
+        let _ = writeln!(out, "Commit them as \"{}\":", offer.plan.message);
+        for file in &offer.plan.files {
+            let _ = writeln!(out, "  {} {}", file.change, file.path);
+        }
+    }
+    for left in &offer.plan.left_out {
+        let _ = writeln!(out, "Not committed: {} ({})", left.path, left.reason);
+    }
+    if !offer.token.is_empty() {
+        let _ = writeln!(
+            out,
+            "Run again with --commit --expect {} to commit them.",
+            offer.token
+        );
+    }
+}
+
 pub(super) async fn run_cleanup(args: Args, client: &Client) -> Result<()> {
+    if args.commit {
+        bail!("--commit is for `tend work pr`");
+    }
     let identity = identity(&args.task)?;
     if args.dry_run {
         let preview = task_finish::cleanup_preview(client, &identity).await?;

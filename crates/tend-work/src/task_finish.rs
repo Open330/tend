@@ -24,6 +24,7 @@ use tend::ipc::Client;
 use tend::work::{CheckoutMode, WorkCheckout, WorkIdentity, WorkRecord};
 
 use crate::task_checkout as git;
+use crate::task_commit::{self, CommitPlan};
 
 /// What Create PR would do.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -62,11 +63,35 @@ pub struct PrPreview {
     /// An open PR from `branch` already: Create PR returns it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub existing_url: Option<String>,
+    /// "Commit them as <title>": the task's uncommitted changes, when
+    /// there are any to tell apart from the person's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit: Option<CommitOffer>,
     pub title: String,
     /// Pass back with the action; a different plan is refused.
     pub token: String,
     #[serde(skip)]
     fence: String,
+}
+
+/// The commit Create PR offers first, and the token that does it
+/// (`tend work pr --commit --expect TOKEN`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CommitOffer {
+    #[serde(flatten)]
+    pub plan: CommitPlan,
+    /// Empty when nothing listed is the task's to commit.
+    pub token: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CommitDone {
+    pub commit: String,
+    pub branch: String,
+    pub files: usize,
+    /// Committed, but Git's index was not refreshed: what to do.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -224,6 +249,7 @@ async fn pr_preview_with(
         commits: 0,
         uncommitted: false,
         existing_url: None,
+        commit: None,
         title,
         token: String::new(),
         fence,
@@ -249,6 +275,33 @@ async fn pr_preview_with(
         preview.head_commit.as_deref().unwrap_or(""),
         preview.existing_url.as_deref().unwrap_or(""),
     ]);
+    let (fence, path, branch) = (
+        preview.fence.clone(),
+        opt_path(preview.path.as_deref()),
+        preview.branch.clone().unwrap_or_default(),
+    );
+    if let Some(offer) = preview
+        .commit
+        .as_mut()
+        .filter(|offer| !offer.plan.files.is_empty())
+    {
+        let files: Vec<String> = offer
+            .plan
+            .files
+            .iter()
+            .map(|file| format!("{}:{}", file.change, file.path))
+            .collect();
+        offer.token = token(&[
+            &fence,
+            "commit",
+            &path,
+            &branch,
+            &offer.plan.parent,
+            &offer.plan.tree,
+            &offer.plan.message,
+            &files.join("\n"),
+        ]);
+    }
     Ok(preview)
 }
 
@@ -307,11 +360,7 @@ fn inspect_pr(
     preview.commits = git_line(&path, &["rev-list", "--count", &format!("{since}..HEAD")])
         .and_then(|count| count.parse().ok())
         .unwrap_or(0);
-    preview.uncommitted = git_line(
-        &path,
-        &["status", "--porcelain", "--untracked-files=normal"],
-    )
-    .is_some_and(|status| !status.is_empty());
+    read_uncommitted(&path, checkout, preview);
     let remote = pick_remote(&path, &branch, &base)
         .ok_or_else(|| "This repository has no Git remote to push to.".to_owned())?;
     preview.remote = Some(remote.clone());
@@ -352,7 +401,7 @@ fn inspect_pr(
     })?;
     preview.repo = Some(repo.clone());
     if preview.commits == 0 {
-        return Err(no_commits(&branch, &checkout.path, preview.uncommitted));
+        return Err(no_commits_for(&branch, checkout, preview));
     }
     if !command_ok(&tools.gh, &["--version"], &path) {
         return Err(
@@ -371,12 +420,45 @@ fn inspect_pr(
     Ok(())
 }
 
+/// Whether the task left changes uncommitted, and what "Commit them" offers.
+fn read_uncommitted(path: &Path, checkout: &WorkCheckout, preview: &mut PrPreview) {
+    preview.uncommitted = git_line(path, &["status", "--porcelain", "--untracked-files=normal"])
+        .is_some_and(|status| !status.is_empty());
+    if preview.uncommitted {
+        preview.commit = commit_offer(checkout, preview);
+    }
+}
+
+fn no_commits_for(branch: &str, checkout: &WorkCheckout, preview: &PrPreview) -> String {
+    let offered = preview
+        .commit
+        .as_ref()
+        .is_some_and(|offer| !offer.plan.files.is_empty());
+    no_commits(branch, &checkout.path, preview.uncommitted, offered)
+}
+
+/// What "Commit them" offers; none when the plan cannot be read (the reason
+/// then says how to commit by hand).
+fn commit_offer(checkout: &WorkCheckout, preview: &PrPreview) -> Option<CommitOffer> {
+    let head = preview.head_commit.as_deref()?;
+    let plan = task_commit::plan(checkout, head, &preview.title).ok()??;
+    Some(CommitOffer {
+        plan,
+        token: String::new(),
+    })
+}
+
 /// Why Create PR has nothing to push. A real agent often leaves its edits
 /// uncommitted ("I haven't committed it"): then say how to commit them.
-fn no_commits(branch: &str, path: &str, uncommitted: bool) -> String {
+fn no_commits(branch: &str, path: &str, uncommitted: bool, offered: bool) -> String {
     if !uncommitted {
         return format!(
             "There are no commits on {branch} since the task started. Commit the changes first."
+        );
+    }
+    if offered {
+        return format!(
+            "The task's changes are not committed on {branch} yet. Commit them first, then Create PR."
         );
     }
     // Never `add -A`: in "Use this checkout" the folder can hold the
@@ -387,6 +469,72 @@ fn no_commits(branch: &str, path: &str, uncommitted: bool) -> String {
          or look at `git -C {dir} status`, stage the task's own files with `git -C {dir} add <path>…` \
          and commit, then Create PR again."
     )
+}
+
+/// How long "Commit them" may run, from its start, before it stops itself:
+/// short of the finish limit, so Git's index lock is never left behind by
+/// the kill at that limit.
+const COMMIT_BUDGET: std::time::Duration = std::time::Duration::from_secs(80);
+
+/// Commit the task's uncommitted changes the preview listed
+/// ([`CommitOffer`]), exactly as listed, on the task's branch.
+///
+/// # Errors
+/// The plan changed since `token` was previewed (a different tree, a moved
+/// branch, a newer result), the task is not finishable, or Git failed.
+pub async fn pr_commit(
+    client: &Client,
+    identity: &WorkIdentity,
+    token: &str,
+) -> Result<CommitDone> {
+    pr_commit_with(client, identity, token, &Tools::real()).await
+}
+
+async fn pr_commit_with(
+    client: &Client,
+    identity: &WorkIdentity,
+    token: &str,
+    tools: &Tools,
+) -> Result<CommitDone> {
+    // The locked commit must end well before the finish command's limit
+    // (`tend::task_control::FINISH_LIMITS`, which kills this process).
+    let deadline = std::time::Instant::now() + COMMIT_BUDGET;
+    let preview = pr_preview_with(client, identity, tools).await?;
+    let Some(offer) = preview
+        .commit
+        .clone()
+        .filter(|offer| !offer.token.is_empty() && offer.token == token)
+    else {
+        bail!("The task changed since you looked; check again.");
+    };
+    let branch = preview
+        .branch
+        .clone()
+        .context("The task has no branch to commit on.")?;
+    let hold = take_finish_hold(client, identity, &preview.fence).await?;
+    let result = async {
+        let checkout = record(client, identity)
+            .await?
+            .plan
+            .and_then(|plan| plan.checkout)
+            .context("This task has no checkout record.")?;
+        fence_holds(client, identity, &preview.fence)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        renew(client, identity, &hold)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        let made = task_commit::commit(&checkout, &branch, &offer.plan, deadline)?;
+        Ok(CommitDone {
+            commit: made.commit,
+            branch: branch.clone(),
+            files: offer.plan.files.len(),
+            index_warning: made.index_warning,
+        })
+    }
+    .await;
+    let _ = client.work_release(identity, &hold).await;
+    result
 }
 
 /// Push the task's branch and open the PR the preview described.
@@ -1291,13 +1439,25 @@ fn run(program: &str, args: &[&str], dir: &Path) -> Result<String> {
 mod tests {
     use super::*;
 
+    /// The commit stops itself well before the finish limit kills it.
+    #[test]
+    fn the_commit_budget_ends_before_the_finish_limit() {
+        assert!(
+            COMMIT_BUDGET + std::time::Duration::from_secs(30)
+                <= tend::task_control::FINISH_LIMITS.timeout
+        );
+    }
+
     #[test]
     fn uncommitted_changes_say_how_to_commit_them() {
-        let message = no_commits("task/t-1", "/tmp/a b", true);
+        let message = no_commits("task/t-1", "/tmp/a b", true, false);
         assert!(message.contains("not committed on task/t-1"));
         assert!(message.contains("git -C '/tmp/a b' status"));
         assert!(!message.contains("add -A"));
-        assert!(no_commits("task/t-1", "/tmp/a", false).contains("Commit the changes first"));
+        assert!(no_commits("task/t-1", "/tmp/a", false, false).contains("Commit the changes first"));
+        // With the commit offered, no shell command.
+        let offered = no_commits("task/t-1", "/tmp/a", true, true);
+        assert!(offered.contains("Commit them first") && !offered.contains("git -C"));
     }
 
     #[test]
@@ -1384,6 +1544,7 @@ mod tests {
             commits: 0,
             uncommitted: false,
             existing_url: None,
+            commit: None,
             title: String::new(),
             token: String::new(),
             fence: String::new(),
@@ -1595,6 +1756,144 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    /// "Commit them as <title>": a task whose agent left its edits
+    /// uncommitted. The preview offers exactly the task's files, a stale
+    /// token commits nothing, the token commits them on the task's branch,
+    /// and Create PR then has a commit to push.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one scratch repository, end to end
+    async fn commit_them_commits_the_listed_task_files_then_create_pr_can_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .args(args)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let repo = dir.path().join("app");
+        std::fs::create_dir(&repo).unwrap();
+        run(&repo, &["init", "-q", "-b", "main"]);
+        run(&repo, &["config", "user.email", "t@t"]);
+        run(&repo, &["config", "user.name", "t"]);
+        run(&repo, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.join("greet.txt"), "hi\n").unwrap();
+        run(&repo, &["add", "."]);
+        run(&repo, &["commit", "-qm", "start"]);
+        run(
+            &repo,
+            &["remote", "add", "origin", "git@github.com:me/app.git"],
+        );
+        run(&repo, &["checkout", "-q", "-b", "task/greet"]);
+        let base = run(&repo, &["rev-parse", "HEAD"]);
+        let repo = tend::paths::canonicalize(&repo).unwrap();
+        let path = repo.display().to_string();
+
+        let socket = dir.path().join("tend.sock");
+        let works = std::sync::Arc::new(tokio::sync::Mutex::new(
+            tend::dashboard::work_store::WorkStore::memory(),
+        ));
+        let server = tend::ipc::Server::new(socket.clone(), tend::Store::shared())
+            .with_work_store(works.clone());
+        let (shutdown, rx) = tokio::sync::broadcast::channel(1);
+        let handle = tokio::spawn(async move { server.run(rx).await.unwrap() });
+        for _ in 0..100 {
+            if socket.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let client = Client::new(socket);
+        let identity = WorkIdentity::new("app", "TASK-COMMIT");
+        works
+            .lock()
+            .await
+            .edit_as(
+                identity.clone(),
+                tend::work::WorkEdit {
+                    title: Some("Greet in Korean".into()),
+                    checkout: Some(WorkCheckout {
+                        mode: CheckoutMode::Worktree,
+                        selected: path.clone(),
+                        source: Some(path.clone()),
+                        path: path.clone(),
+                        branch: Some("task/greet".into()),
+                        base: Some("main".into()),
+                        base_commit: Some(base.clone()),
+                        start_snapshot: Some(base.clone()),
+                    }),
+                    ..tend::work::WorkEdit::default()
+                },
+                Some(&tend::work_verify::Declarer::Operator),
+            )
+            .await
+            .unwrap();
+        accept_task(&client, &identity).await;
+        // The agent's edits, never committed.
+        std::fs::write(repo.join("greet.txt"), "안녕\n").unwrap();
+        std::fs::write(repo.join("ko.txt"), "ko\n").unwrap();
+        let tools = Tools { gh: "true".into() };
+
+        let preview = pr_preview_with(&client, &identity, &tools).await.unwrap();
+        assert!(!preview.enabled);
+        let reason = preview.reason.as_deref().unwrap();
+        assert!(
+            reason.contains("Commit them first") && !reason.contains("git -C"),
+            "{reason}"
+        );
+        let offer = preview.commit.clone().unwrap();
+        assert_eq!(offer.plan.message, "Greet in Korean");
+        let files: Vec<_> = offer
+            .plan
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        assert_eq!(files, ["greet.txt", "ko.txt"]);
+        assert!(!offer.token.is_empty());
+        // The PR's token is not the commit's, and a stale one runs nothing.
+        assert!(pr_commit_with(&client, &identity, &preview.token, &tools)
+            .await
+            .is_err());
+        assert!(pr_commit_with(&client, &identity, "stale", &tools)
+            .await
+            .is_err());
+        assert_eq!(run(&repo, &["rev-parse", "HEAD"]), base);
+        // Another edit after the look: the listed plan no longer holds.
+        std::fs::write(repo.join("more.txt"), "more\n").unwrap();
+        assert!(pr_commit_with(&client, &identity, &offer.token, &tools)
+            .await
+            .is_err());
+        std::fs::remove_file(repo.join("more.txt")).unwrap();
+
+        let done = pr_commit_with(&client, &identity, &offer.token, &tools)
+            .await
+            .unwrap();
+        assert_eq!(done.files, 2);
+        assert_eq!(done.branch, "task/greet");
+        assert_eq!(run(&repo, &["rev-parse", "task/greet"]), done.commit);
+        assert_eq!(run(&repo, &["log", "-1", "--format=%s"]), "Greet in Korean");
+        assert_eq!(run(&repo, &["status", "--porcelain"]), "");
+        // Now Create PR has a commit to push.
+        let after = pr_preview_with(&client, &identity, &tools).await.unwrap();
+        assert!(after.enabled, "{:?}", after.reason);
+        assert_eq!(after.commits, 1);
+        assert!(after.commit.is_none());
+
+        let _ = shutdown.send(());
+        let _ = handle.await;
     }
 
     /// The whole Create PR: a task on its own branch, a remote whose fetch

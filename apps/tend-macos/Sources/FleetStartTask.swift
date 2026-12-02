@@ -484,6 +484,28 @@ struct FleetStartTaskBox: View {
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.separator))
     }
 
+    /// "What you'll see next": the provider dialogs a first start may
+    /// show, each with its safe answer. Tend never answers them.
+    private func firstRunGuide(_ steps: [TendFirstRun.Step]) -> some View {
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: TendSpace.xs) {
+                Text("The first time the agent starts in a folder, its provider may ask these. Tend never answers them for you.")
+                    .foregroundStyle(.secondary)
+                ForEach(Array(steps.enumerated()), id: \.offset) { index, step in
+                    Text(verbatim: "\(index + 1). \(TendFirstRun.line(step))")
+                }
+            }
+            .font(TendType.detail)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, TendSpace.xs)
+        } label: {
+            Text("What you'll see next")
+                .font(TendType.detail)
+                .foregroundStyle(.secondary)
+        }
+    }
+
     /// "Use this checkout" / "Use a separate worktree", with one line on
     /// what each does here (Task contract, "Checkout choice").
     @ViewBuilder
@@ -533,6 +555,9 @@ struct FleetStartTaskBox: View {
                         .toggleStyle(.checkbox)
                         .font(TendType.detail)
                         .disabled(!previewIsFresh)
+                }
+                if let steps = preview.firstRun, !steps.isEmpty, preview.blocked == nil {
+                    firstRunGuide(steps)
                 }
                 if let blocked = preview.blocked {
                     HStack(alignment: .firstTextBaseline, spacing: TendSpace.s) {

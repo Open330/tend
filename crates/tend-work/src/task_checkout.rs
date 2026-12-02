@@ -94,6 +94,41 @@ pub fn inspect(selected: &Path) -> Result<Inspect> {
     })
 }
 
+/// Whether `branch` is the repository's default branch: the branch a
+/// remote's `HEAD` names (the branch's own remote first, then `origin`),
+/// else, with no remote `HEAD` known, `main` or `master`.
+#[must_use]
+pub fn is_default_branch(source: &Path, branch: &str) -> bool {
+    let upstream = git(
+        source,
+        ["config", "--get", &format!("branch.{branch}.remote")],
+    )
+    .ok()
+    .map(|out| out.trim().to_owned())
+    .filter(|remote| !remote.is_empty() && remote != ".");
+    let mut remotes: Vec<String> = upstream.into_iter().collect();
+    if !remotes.iter().any(|remote| remote == "origin") {
+        remotes.push("origin".into());
+    }
+    for remote in remotes {
+        let Ok(head) = git(
+            source,
+            [
+                "symbolic-ref",
+                "--quiet",
+                "--short",
+                &format!("refs/remotes/{remote}/HEAD"),
+            ],
+        ) else {
+            continue;
+        };
+        if let Some(default) = head.trim().strip_prefix(&format!("{remote}/")) {
+            return default == branch;
+        }
+    }
+    matches!(branch, "main" | "master")
+}
+
 /// Git's toplevel for `dir`, canonical; `None` outside Git or when `dir`
 /// is gone.
 #[must_use]
@@ -496,6 +531,26 @@ mod tests {
         run(&repo, &["commit", "-qm", "init"]);
         let repo = tend::paths::canonicalize(&repo).unwrap();
         (dir, repo)
+    }
+
+    #[test]
+    fn the_default_branch_is_the_remote_head_else_main_or_master() {
+        let (_dir, repo) = repo();
+        assert!(is_default_branch(&repo, "main"));
+        assert!(is_default_branch(&repo, "master"));
+        assert!(!is_default_branch(&repo, "feature"));
+        // A remote's HEAD wins over the name.
+        run(&repo, &["update-ref", "refs/remotes/origin/trunk", "HEAD"]);
+        run(
+            &repo,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/trunk",
+            ],
+        );
+        assert!(is_default_branch(&repo, "trunk"));
+        assert!(!is_default_branch(&repo, "main"));
     }
 
     #[test]

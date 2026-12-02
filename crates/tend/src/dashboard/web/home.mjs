@@ -551,6 +551,7 @@ async function finishStep(unit, kind, token = null) {
   if (!token) {
     entry.preview = null;
     entry.result = null;
+    entry.committed = null;
   }
   state.finish.set(unit.id, entry);
   render();
@@ -575,14 +576,50 @@ async function finishStep(unit, kind, token = null) {
   }
 }
 
+/// "Commit them as <title>": exactly the files Create PR's preview listed,
+/// on the task's branch; then Create PR is previewed again.
+async function commitStep(unit, token) {
+  const entry = state.finish.get(unit.id) || {};
+  entry.busy = true;
+  entry.error = null;
+  render();
+  try {
+    const body = { token };
+    if (unit.remote) body.host = unit.host;
+    const answer = await write(taskPath(unit.task, "commit"), body);
+    await finishStep(unit, "pr");
+    const after = state.finish.get(unit.id);
+    if (after) after.committed = answer;
+    render();
+  } catch (error) {
+    if (error.auth) return lostAccess(error);
+    if (error.payload?.receipt?.state !== "pending") entry.preview = null;
+    entry.error = error.status === 0 ? S.finishUnconfirmed(unit.host) : error.message;
+    entry.busy = false;
+    render();
+  }
+}
+
+/// The commit Create PR offers first, line by line.
+function commitLines(offer) {
+  const lines = [];
+  if (offer.files?.length) {
+    lines.push(S.commitAs(offer.message || ""));
+    for (const file of offer.files) lines.push(S.commitFile(file.change, file.path));
+  }
+  for (const left of offer.left_out || []) lines.push(S.commitLeftOut(left.path, left.reason));
+  return lines;
+}
+
 /// What the preview says, line by line.
 function finishLines(kind, preview) {
   if (kind === "pr") {
-    if (preview.reason) return [String(preview.reason)];
+    const offer = preview.commit ? commitLines(preview.commit) : [];
+    if (preview.reason) return [String(preview.reason), ...offer];
     if (preview.existing_url) return [S.prAlreadyOpen];
     const lines = [S.prPushes(preview.branch || "?", preview.remote || "?", preview.remote_url || "?", preview.repo || "?", preview.base || "?", preview.commits || 0)];
     if (preview.uncommitted) lines.push(S.prUncommitted);
-    return lines;
+    return [...lines, ...offer];
   }
   if (preview.reason) return [String(preview.reason)];
   const lines = (preview.close || []).map((p) => S.cleanCloses(p.pane, p.agent));
@@ -637,6 +674,12 @@ function finishActions(unit) {
       render();
     }, "btn ghost"));
     const href = entry.kind === "pr" ? safeHref(entry.preview.existing_url) : null;
+    const offer = entry.kind === "pr" && !href ? entry.preview.commit : null;
+    if (offer?.token && offer.files?.length) {
+      const commit = button(S.commitThem, () => commitStep(unit, offer.token), entry.preview.enabled ? "btn" : "btn primary");
+      commit.disabled = !!entry.busy;
+      actions.append(commit);
+    }
     if (href) {
       const link = el("a", "btn primary", S.openPr);
       link.href = href;
@@ -650,6 +693,10 @@ function finishActions(unit) {
     }
     panel.append(actions);
     box.append(panel);
+  }
+  if (entry.committed) {
+    const said = S.committed(entry.committed.files || 0, entry.committed.branch || "?");
+    box.append(el("p", "finish-result", [said, entry.committed.index_warning].filter(Boolean).join(" ")));
   }
   if (entry.result) box.append(finishResult(entry.kind, entry.result));
   if (entry.error) box.append(el("p", "result error", entry.error));
@@ -3418,6 +3465,7 @@ function dropPrivate() {
   $("start-project").replaceChildren();
   $("start-agent").replaceChildren();
   $("start-placement").textContent = "";
+  $("start-first-run").hidden = true;
   $("start-error").textContent = "";
   $("start-dialog").close?.();
   $("rail-explore").hidden = true;
@@ -3652,6 +3700,19 @@ function wireStartWork() {
       || (team.checked ? !workId.value.trim() : !quickReady);
   }
 
+  // "What you'll see next": the provider dialogs a first start may show,
+  // each with its safe answer, in this page's words when the id is known.
+  function showFirstRun(steps) {
+    const box = $("start-first-run");
+    const list = $("start-first-run-steps");
+    const known = Array.isArray(steps) ? steps.filter((step) => step && typeof step.id === "string") : [];
+    list.replaceChildren(...known.map((step) => {
+      const [dialog, answer] = S.firstRunSteps?.[step.id] || [step.dialog, step.answer];
+      return el("li", null, `${dialog}: ${answer}`);
+    }));
+    box.hidden = known.length === 0;
+  }
+
   function fillSelect(select, entries) {
     select.replaceChildren(...entries.map(([value, label]) => {
       const item = el("option", null, label);
@@ -3665,6 +3726,7 @@ function wireStartWork() {
     clearTimeout(previewTimer);
     checkoutInfo = null;
     shared.checked = false;
+    showFirstRun([]);
     update();
     if (!project.value || !agent.value || !prompt.value.trim() || team.checked) return;
     placement.textContent = "";
@@ -3675,6 +3737,7 @@ function wireStartWork() {
         });
         if (ticket !== previewRevision || !dialog.open) return;
         checkoutInfo = info;
+        showFirstRun(info.first_run);
         choiceKey = storageKey(info.source);
         if (restorePreference) {
           restorePreference = false;
