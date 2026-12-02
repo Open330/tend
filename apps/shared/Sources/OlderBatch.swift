@@ -57,17 +57,23 @@ struct TendOlderOutcome: Decodable, Sendable {
 
     struct Host: Decodable, Identifiable, Sendable {
         let host: String
+        let nodeID: String?
         let items: [Item]
+
+        enum CodingKeys: String, CodingKey { case host, nodeID = "node_id", items }
 
         var id: String { host }
     }
 
     struct Target: Sendable {
         let host: String
+        let nodeID: String?
         let item: Item
 
         var wire: [String: Any] {
-            ["host": host, "item": ["id": item.id, "kind": item.kind.rawValue, "generation": item.generation]]
+            var fields: [String: Any] = ["host": host, "item": ["id": item.id, "kind": item.kind.rawValue, "generation": item.generation]]
+            fields["node_id"] = nodeID
+            return fields
         }
     }
 
@@ -79,7 +85,7 @@ struct TendOlderOutcome: Decodable, Sendable {
 
     var eligible: [Target] {
         hosts.flatMap { host in
-            host.items.filter { $0.status == .eligible }.map { Target(host: host.host, item: $0) }
+            host.items.filter { $0.status == .eligible }.map { Target(host: host.host, nodeID: host.nodeID, item: $0) }
         }
     }
 }

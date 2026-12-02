@@ -1850,6 +1850,7 @@ mod tests {
         let collaboration = CollaborationStore::in_memory(CollaborationOptions::default());
         let registry = crate::state::Store::default();
         let request = OnHost {
+            node_id: None,
             items: items
                 .iter()
                 .map(|item| Fence {

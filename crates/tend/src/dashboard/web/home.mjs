@@ -1578,7 +1578,7 @@ function olderBatch(older) {
     box.append(el("strong", "project", `${host.host} · ${counts.join(" · ")}`));
     const rows = el("ul", "older-receipts");
     for (const item of shown) {
-      items.push({ host: host.host, item: { id: item.id, kind: item.kind, generation: item.generation } });
+      items.push({ host: host.host, node_id: host.node_id, item: { id: item.id, kind: item.kind, generation: item.generation } });
       const receipt = [item.title || item.id, item.title ? item.id : null,
         isPreview ? null : S.olderStatuses[item.status], item.reason].filter(Boolean);
       rows.append(el("li", null, receipt.join(" · ")));

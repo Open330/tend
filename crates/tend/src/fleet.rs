@@ -136,7 +136,7 @@ pub const FLEET_CLOSE_UNANSWERABLE_CAPABILITY: &str = "fleet_close_unanswerable_
 /// Relay capability: the relay applies [`RelayRequest::DecisionSeen`] on
 /// its host, whose daemon records Seen on an FYI
 /// ([`crate::collaboration::fyi::FYI_CAPABILITY`]).
-pub const FLEET_DECISION_OLDER_CAPABILITY: &str = "fleet_decision_older_v1";
+pub const FLEET_DECISION_OLDER_CAPABILITY: &str = "fleet_decision_older_v2";
 pub const FLEET_DECISION_SEEN_CAPABILITY: &str = "fleet_decision_seen_v1";
 /// The relay (and, in a daemon's own hello, the controller) carries
 /// `SendPrompt.force` end to end and enforces it through the destination
