@@ -154,7 +154,7 @@ pub(crate) async fn run(
         Request::Preview { selection } => {
             let board =
                 home::scoped_board(state, 100, operator.profile, operator.decide_only).await;
-            let groups = preview_groups(&board, selection, &local)
+            let groups = preview_groups(&board, selection, &local)?
                 .into_iter()
                 .map(|(alias, items)| {
                     let node = hosts
@@ -219,16 +219,52 @@ pub(crate) async fn run(
             "by": operator.actor, "action": "close_older", "surface": operator.surface, "outcome": outcome,
         })).await;
     } else {
-        outcome.confirmation = Some(sign(operator, &outcome.eligible()));
+        sign_preview(operator, &mut outcome);
     }
     Ok(outcome)
+}
+
+fn sign_preview(operator: &Operator<'_>, outcome: &mut Outcome) {
+    use super::server::CONTROL_BODY_LIMIT_BYTES;
+
+    // Include the signature and request envelope in the same body limit
+    // enforced by the confirmation endpoint.
+    let envelope = serde_json::to_vec(&Request::Confirm {
+        items: Vec::new(),
+        confirmation: sign(operator, &[]),
+    })
+    .expect("Older confirmation serializes");
+    let mut remaining = CONTROL_BODY_LIMIT_BYTES - envelope.len();
+    let eligible = outcome.eligible();
+    let mut signed = Vec::new();
+    for (receipt, target) in outcome
+        .hosts
+        .iter_mut()
+        .flat_map(|host| host.items.iter_mut())
+        .filter(|receipt| receipt.status == Status::Eligible)
+        .zip(eligible)
+    {
+        let body = serde_json::to_vec(&target).expect("Older target serializes");
+        // Allow a comma and clients that escape forward slashes.
+        let bytes = body.len() + 1 + body.iter().filter(|&&byte| byte == b'/').count();
+        if bytes <= remaining {
+            remaining -= bytes;
+            signed.push(target);
+        } else {
+            receipt.status = Status::Kept;
+            receipt.reason =
+                Some("This batch is full. Preview the remaining items afterward.".into());
+            outcome.kept += 1;
+        }
+    }
+    outcome.confirmation = Some(sign(operator, &signed));
 }
 
 fn preview_groups(
     board: &Value,
     selection: Option<Vec<Selection>>,
     local: &str,
-) -> BTreeMap<String, Vec<Fence>> {
+) -> Result<BTreeMap<String, Vec<Fence>>, String> {
     let selected = selection.map(|items| {
         items
             .into_iter()
@@ -280,7 +316,16 @@ fn preview_groups(
             });
         }
     }
-    groups
+    if let Some(selected) = selected {
+        let found: usize = groups.values().map(Vec::len).sum();
+        if found != selected.len() {
+            return Err(
+                "The Older selection changed or could not be verified. Refresh and preview again."
+                    .into(),
+            );
+        }
+    }
+    Ok(groups)
 }
 
 async fn confirm_on_host(
@@ -402,6 +447,69 @@ fn exact_receipts(action: &OnHost, receipts: &[Receipt]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_preview_accounts_for_every_explicit_selection() {
+        let board = json!({"lanes": {"needs_you": {"groups": [{"items": [{
+            "older": true, "host": "here",
+            "entry": {"kind": "human_request", "request_id": "rq_local", "generation": 7}
+        }]}]}}});
+        let present = Selection {
+            host: "this host".into(),
+            id: "rq_local".into(),
+        };
+        let missing = Selection {
+            host: "offline".into(),
+            id: "rq_unavailable".into(),
+        };
+        let preview = preview_groups(&board, Some(vec![present.clone()]), "here").unwrap();
+        assert_eq!(preview["here"].len(), 1);
+        assert!(preview_groups(&board, Some(vec![present, missing]), "here").is_err());
+    }
+
+    #[test]
+    fn a_large_older_preview_signs_only_a_confirmable_batch() {
+        let operator = Operator {
+            profile: "owner",
+            decide_only: false,
+            actor: "web:owner",
+            credential: "signed-in-account",
+            surface: "web",
+        };
+        let hosts = (0..8)
+            .map(|host_index| HostReceipt {
+                host: format!("fixture-host-{host_index:02}"),
+                node_id: Some(crate::NodeId::generate()),
+                items: (0..100)
+                    .map(|item_index| Receipt {
+                        item: Fence {
+                            id: format!("fixture-question-with-a-long-id-{item_index:04}"),
+                            kind: Kind::Question,
+                            generation: 7,
+                        },
+                        status: Status::Eligible,
+                        title: Some("Older question".into()),
+                        reason: None,
+                    })
+                    .collect(),
+            })
+            .collect();
+        let mut outcome = Outcome::new(hosts);
+        sign_preview(&operator, &mut outcome);
+        let items = outcome.eligible();
+        let confirmation = outcome.confirmation.unwrap();
+        assert!(outcome.kept > 0);
+        assert_eq!(items.len() + outcome.kept, 800);
+        assert!(verify(&operator, &items, &confirmation).is_some());
+        let request = Request::Confirm {
+            items,
+            confirmation,
+        };
+        assert!(
+            serde_json::to_vec(&request).unwrap().len()
+                <= super::super::server::CONTROL_BODY_LIMIT_BYTES
+        );
+    }
 
     #[test]
     fn an_older_preview_is_bound_to_its_exact_operator_and_scope() {

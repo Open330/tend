@@ -809,7 +809,9 @@ export function fromServerBoard(server, { history = null, filter = {}, now = Dat
       result[lane].deferred = deferred.filter(keepTurn);
       result[lane].overdue = visible.filter((unit) => unit.overdue);
       result[lane].account = account.filter(keepTurn);
-      result[lane].cantAnswer = cantAnswerGroup(all, sections, filter);
+      // The host's total can include items outside Mine. Only the visible
+      // rows establish a count for that scope.
+      result[lane].cantAnswer = cantAnswerGroup(all, mine ? [] : sections, filter);
       // tendd's unfiltered number when it gives one.
       const given = server?.counts?.cant_answer;
       if (!mine && !filter.host && !filter.project && Number.isInteger(given)) result[lane].cantAnswer.count = Math.max(given, result[lane].cantAnswer.units?.length || 0);
@@ -860,6 +862,7 @@ export function fromServerBoard(server, { history = null, filter = {}, now = Dat
 
 /// The filter category for one item already on Your turn.
 export function turnCategory(unit) {
+  if (unit.fyi) return "fyi";
   if (unit.type === "decision") {
     if (unit.decision === "review") return "results";
     return unit.action === "approval" ? "approvals" : "questions";

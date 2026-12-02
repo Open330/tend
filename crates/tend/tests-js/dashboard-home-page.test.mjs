@@ -1874,3 +1874,44 @@ test("Bulk Older confirms only eligible generations and reports kept items separ
   status.home = 404;
   serverBoard = null;
 });
+
+test("A pending All preview is invalidated when the viewer selects Mine", async () => {
+  status.home = 200;
+  serverBoard = {
+    turn_targeting: true, bulk_older: true, counts: { your_turn: 2 },
+    lanes: { needs_you: { groups: [{ items: [true, false].map((mine, index) => ({
+      type: "decision", host: mine ? "mba" : "remote", local: mine, older: true, mine,
+      entry: { kind: "human_request", request_id: "scope-switch-" + index, body: "Older question", generation: 7 },
+    })) }] } },
+  };
+  const lanes = document.getElementById("lanes");
+  const control = (text) => find(lanes, (node) => node.tag === "button" && node.text.trim() === text);
+  const press = (text) => {
+    const button = control(text);
+    assert.ok(button, text);
+    button.click();
+  };
+  await home.refresh();
+  press("All (2)");
+  const priorBatch = find(lanes, (node) => node.classList.contains("cant-answer-report") && node.text.includes("1 removed"));
+  if (priorBatch) find(priorBatch, (node) => node.tag === "button" && node.text.trim() === "Dismiss")?.click();
+  if (!control("Close up to 2…")) press("Older (2)");
+  const gate = Promise.withResolvers();
+  postGate = gate.promise;
+  postPlan.push({ status: 200, body: { kept: 0, confirmation: "fixture-scope-switch", hosts: [
+    { host: "remote", items: [{ id: "scope-switch-1", generation: 7, kind: "question", title: "Remote Older question", status: "eligible" }] },
+  ] } });
+  try {
+    press("Close up to 2…");
+    press("Mine");
+    gate.resolve();
+    await settle();
+    assert.equal(control("Mine").getAttribute("aria-pressed"), "true");
+    assert.equal(Boolean(control("Close or mark reviewed (1)")), false, "a preview of the remote question must not survive the scope switch");
+  } finally {
+    gate.resolve();
+    postGate = null;
+    status.home = 404;
+    serverBoard = null;
+  }
+});

@@ -89,7 +89,7 @@ const AGENTS_BY_STATE_CACHE_TTL: Duration = Duration::from_secs(1);
 
 const TIMELINE_SUMMARY_CACHE_TTL: Duration = Duration::from_secs(15);
 const TIMELINE_SUMMARY_CACHE_CAPACITY: usize = 16;
-const CONTROL_BODY_LIMIT_BYTES: usize = 64 * 1024;
+pub(super) const CONTROL_BODY_LIMIT_BYTES: usize = 64 * 1024;
 
 /// Cached `agents_by_state` histogram with the wall-clock instant it
 /// was computed. Lives inside [`AppState`] behind a `tokio::sync::Mutex`
@@ -3845,41 +3845,106 @@ mod tests {
         assert!(commands.recv().await.is_none());
     }
 
+    async fn older_fixture_relay(
+        mut commands: crate::fleet::FleetCommandReceiver,
+        expected: BTreeMap<&str, crate::NodeId>,
+    ) -> BTreeMap<String, usize> {
+        use crate::collaboration::older::{Receipt, Status};
+        use crate::fleet::FleetCommandResult;
+
+        let mut attempts = BTreeMap::<String, usize>::new();
+        while let Some(command) = commands.recv().await {
+            let result = match command.operation {
+                FleetOperation::DecisionQueue { .. } => {
+                    let question = |id| {
+                        json!({
+                            "kind": "human_request", "request_id": id, "generation": 8, "body": "Old question",
+                            "from_session_id": "agent", "from_pane": "%1", "created_at": "2020-01-01T00:00:00Z"
+                        })
+                    };
+                    let mut items = vec![question("same-id")];
+                    if command.host == "owner" {
+                        items.push(question("now-kept"));
+                    }
+                    FleetCommandResult::decision_queue(
+                        serde_json::from_value(json!({"items": items})).unwrap(),
+                    )
+                }
+                FleetOperation::DecisionOlder { action } => {
+                    assert_eq!(
+                        action.node_id.as_ref().unwrap(),
+                        &expected[command.host.as_str()]
+                    );
+                    if action.confirm {
+                        let count = attempts.entry(command.host.clone()).or_default();
+                        *count += 1;
+                        if command.host == "intermittent" && *count == 1 {
+                            // Simulate a committed closure whose reply was lost.
+                            drop(command.reply);
+                            continue;
+                        }
+                    }
+                    let receipts = action
+                        .items
+                        .into_iter()
+                        .map(|item| {
+                            if action.confirm && item.id == "now-kept" {
+                                return Receipt::kept(item, "asker is still live");
+                            }
+                            Receipt {
+                                item,
+                                title: Some(command.host.clone()),
+                                reason: None,
+                                status: if action.confirm {
+                                    Status::Removed
+                                } else {
+                                    Status::Eligible
+                                },
+                            }
+                        })
+                        .collect();
+                    FleetCommandResult::decision_older(receipts)
+                }
+                other => panic!("unexpected Older command {other:?}"),
+            };
+            command.reply.send(Ok(result)).unwrap();
+        }
+        attempts
+    }
+
     #[tokio::test]
     #[allow(clippy::too_many_lines)] // Follow one signed preview through a lost reply, a replacement, and owner recovery.
     async fn bulk_older_retries_only_unconfirmed_items_on_the_previewed_nodes() {
-        use crate::collaboration::older::{Outcome, Receipt, Status};
+        use crate::collaboration::older::{Outcome, Status};
         use crate::fleet::{
-            FleetCommandResult, FleetHostState, HostAccessMode, FLEET_DECISION_OLDER_CAPABILITY,
+            FleetHostState, HostAccessMode, FLEET_DECISION_OLDER_CAPABILITY,
+            FLEET_DECISION_QUEUE_CAPABILITY,
         };
 
         let store = Arc::new(crate::fleet::FleetStore::new());
         let owner = crate::NodeId::generate();
         let intermittent = crate::NodeId::generate();
-        let mut cards = Vec::new();
         for (alias, node_id) in [
             ("owner", Some(owner.clone())),
             ("intermittent", Some(intermittent.clone())),
             ("unknown", None),
+            ("observe", Some(crate::NodeId::generate())),
         ] {
             let mut host = fleet_host(alias, "test");
             host.node_id = node_id;
-            host.mode = HostAccessMode::Control;
-            host.capabilities
-                .push(FLEET_DECISION_OLDER_CAPABILITY.into());
+            host.mode = if alias == "observe" {
+                HostAccessMode::Observe
+            } else {
+                HostAccessMode::Control
+            };
+            host.capabilities = vec![
+                FLEET_DECISION_QUEUE_CAPABILITY.into(),
+                FLEET_DECISION_OLDER_CAPABILITY.into(),
+            ];
             store.upsert_host(host).await;
-            cards.push(
-                json!({"host": alias, "type": "decision", "since": "2020-01-01T00:00:00Z",
-                "entry": {"kind": "human_request", "request_id": "same-id", "generation": 8}}),
-            );
         }
-        let (fleet, mut commands) = FleetRuntime::new(store.clone());
-        let state = state_with_token("older-test").with_fleet(Some(fleet));
-        *state.home_sources.last_board.lock().await = Some((
-            Instant::now(),
-            json!({"lanes": {"needs_you": {"groups": [{"items": cards}]}}}),
-        ));
-        let app = router(state);
+        let (fleet, commands) = FleetRuntime::new(store.clone());
+        let app = router(state_with_token("older-test").with_fleet(Some(fleet)));
         let post = |body: &Value| {
             app.clone()
                 .oneshot(older_request("/api/decisions/older", body, true))
@@ -3895,46 +3960,12 @@ mod tests {
         );
 
         let expected = BTreeMap::from([("owner", owner), ("intermittent", intermittent.clone())]);
-        let listener = tokio::spawn(async move {
-            let mut attempts = BTreeMap::<String, usize>::new();
-            while let Some(command) = commands.recv().await {
-                let FleetOperation::DecisionOlder { action } = command.operation else {
-                    panic!("unexpected Older command");
-                };
-                assert_eq!(action.node_id.as_ref(), expected.get(command.host.as_str()));
-                assert_eq!(action.items.len(), 1);
-                let item = action.items.into_iter().next().unwrap();
-                if action.confirm {
-                    let count = attempts.entry(command.host.clone()).or_default();
-                    *count += 1;
-                    if command.host == "intermittent" && *count == 1 {
-                        // The owner applied the closure, but no receipt reached the controller.
-                        drop(command.reply);
-                        continue;
-                    }
-                }
-                let receipt = Receipt {
-                    item,
-                    title: Some(command.host),
-                    reason: None,
-                    status: if action.confirm {
-                        Status::Removed
-                    } else {
-                        Status::Eligible
-                    },
-                };
-                command
-                    .reply
-                    .send(Ok(FleetCommandResult::decision_older(vec![receipt])))
-                    .unwrap();
-            }
-            attempts
-        });
+        let listener = tokio::spawn(older_fixture_relay(commands, expected));
 
         let response = post(&preview).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let preview: Outcome = serde_json::from_value(body_json(response).await).unwrap();
-        assert_eq!((preview.eligible().len(), preview.kept), (2, 1));
+        assert_eq!((preview.eligible().len(), preview.kept), (3, 2));
         let confirm = json!({"action": "confirm", "items": preview.eligible(), "confirmation": preview.confirmation});
         let mut tampered = confirm.clone();
         tampered["items"][0]["node_id"] = json!(crate::NodeId::generate());
@@ -3949,7 +3980,7 @@ mod tests {
             serde_json::from_value::<Outcome>(body_json(response).await).unwrap()
         };
         let first = retry().await;
-        assert_eq!((first.removed, first.kept, first.unconfirmed), (1, 0, 1));
+        assert_eq!((first.removed, first.kept, first.unconfirmed), (1, 1, 1));
         for alias in ["owner", "intermittent"] {
             store
                 .mutate_host(alias, |h| h.state = FleetHostState::Offline)
@@ -3958,11 +3989,19 @@ mod tests {
         let offline = retry().await;
         assert_eq!(
             (offline.removed, offline.kept, offline.unconfirmed),
-            (1, 0, 1)
+            (1, 1, 1)
         );
         let known = offline.hosts.iter().find(|h| h.host == "owner").unwrap();
-        assert_eq!(known.items[0].status, Status::Removed);
-        assert_eq!(known.items[0].title.as_deref(), Some("owner"));
+        assert_eq!(
+            known.items,
+            first
+                .hosts
+                .iter()
+                .find(|h| h.host == "owner")
+                .unwrap()
+                .items
+        );
+        assert!(known.items.iter().any(|r| r.status == Status::Kept));
 
         store
             .mutate_host("intermittent", |h| {
@@ -3973,7 +4012,7 @@ mod tests {
         let rebound = retry().await;
         assert_eq!(
             (rebound.removed, rebound.kept, rebound.unconfirmed),
-            (1, 0, 1)
+            (1, 1, 1)
         );
 
         store
@@ -3982,7 +4021,7 @@ mod tests {
         let recovered = retry().await;
         assert_eq!(
             (recovered.removed, recovered.kept, recovered.unconfirmed),
-            (2, 0, 0)
+            (2, 1, 0)
         );
         drop(app);
         assert_eq!(

@@ -1463,6 +1463,19 @@ mod tests {
     }
 
     #[test]
+    fn bulk_older_requires_a_daemon_that_checks_the_fleet_node() {
+        let capability = tend::fleet::FLEET_DECISION_OLDER_CAPABILITY;
+        assert!(!super::relays_over_daemon(
+            capability,
+            &["decision_older_v1".into()]
+        ));
+        assert_eq!(
+            super::relays_over_daemon(capability, &[tend::collaboration::older::CAPABILITY.into()]),
+            cfg!(unix)
+        );
+    }
+
+    #[test]
     fn keep_and_close_all_are_relayed_only_as_the_daemon_offers_them() {
         use tend::collaboration::subject_check::{
             CLOSE_UNANSWERABLE_CAPABILITY, DECISION_VIA_FLEET_CAPABILITY, SUBJECT_CHECK_CAPABILITY,
