@@ -398,7 +398,12 @@ fn sample_unverified(
     if let Some(launch) = &candidate.launch {
         let registered_secs_ago =
             u64::try_from((now - launch.registered_at).whole_seconds()).unwrap_or(0);
-        match crate::pid_liveness::launch_alive_in(table, launch.pid, registered_secs_ago) {
+        match crate::pid_liveness::launch_alive_in(
+            table,
+            launch.pid,
+            registered_secs_ago,
+            launch.surface.is_some(),
+        ) {
             None => return Sample::Unknown,
             Some(true) => return Sample::LaunchRunning,
             Some(false) => {}
@@ -1680,6 +1685,7 @@ mod tests {
                 silent_task_row("wrapper-with-child", 9720, 4),
                 silent_task_row("blind", 9730, 4),
                 silent_task_row("recent", 9740, 1),
+                silent_task_row("nonleader", 9750, 4),
             ])
             .await;
         let table = std::sync::Arc::new(std::sync::Mutex::new(vec![
@@ -1690,6 +1696,11 @@ mod tests {
             // Exited; its provider child runs on, reparented, in its group.
             launch_process(9720, 100, 9720, true),
             launch_process(9721, 1, 9720, false),
+            // A registered wrapper inside a shell's group: exited, its
+            // child reparented into that group, which is not its own.
+            launch_process(500, 1, 500, false),
+            launch_process(9750, 500, 500, true),
+            launch_process(9751, 1, 500, false),
         ]));
         let blind_reads = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let reader_table = table.clone();
@@ -1736,6 +1747,10 @@ mod tests {
         assert!(!unknown("wrapper-with-child").await, "a live child vouches");
         assert!(!unknown("blind").await, "a reused pid is no answer");
         assert!(!unknown("recent").await, "inside the silence window");
+        assert!(
+            !unknown("nonleader").await,
+            "a non-leader wrapper's group cannot be told gone"
+        );
         let row = store.by_session("codex-resume-158").await.unwrap();
         assert_eq!(
             row.state,

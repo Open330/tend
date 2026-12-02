@@ -22,16 +22,74 @@ pub(super) async fn cmd_attend(client: &Client, args: attend::Args) -> Result<()
                 tend::backend::cmux::CmuxBackend::with_endpoint,
             );
             jump_to_pane_cmux(&backend, &target.pane);
-        } else if let Some(pane) = recorded_tmux_pane(&panes, &target) {
-            // The row names its server: pane ids repeat across tmux
-            // servers, and a bare `%N` resolves to whichever server lists
-            // it first.
-            jump_to_topology_pane(&tend::PaneKey::from_pane(tend::HostKind::Tmux, pane));
         } else {
-            jump_to_pane(&target.pane);
+            let caller = std::env::var("TMUX").ok();
+            let caller_server = caller.as_deref().and_then(|value| value.split(',').next());
+            match tmux_go(&panes, &target, caller_server) {
+                TmuxGo::Exact(pane) => {
+                    jump_to_topology_pane(&tend::PaneKey::from_pane(tend::HostKind::Tmux, pane));
+                }
+                TmuxGo::Elsewhere(pane) => println!("{}", handoff(pane)),
+                TmuxGo::Gone { pane, server } => anyhow::bail!(
+                    "pane {pane} on tmux server {server} is gone; not jumping by its id alone"
+                ),
+                TmuxGo::Bare => jump_to_pane(&target.pane),
+            }
         }
     }
     Ok(())
+}
+
+/// How `go` reaches a tmux target.
+#[derive(Debug)]
+enum TmuxGo<'a> {
+    /// The row's own server lists the pane, and this terminal (if it is
+    /// in tmux at all) is on that server: jump there.
+    Exact(&'a tend::tmux::PaneInfo),
+    /// The pane is on another tmux server than this terminal's. A client
+    /// cannot be switched across servers, and moving the target server's
+    /// own clients would change a view nobody asked for: say where it is.
+    Elsewhere(&'a tend::tmux::PaneInfo),
+    /// The row names a server that no longer lists the pane. Pane ids
+    /// repeat across servers, so the bare id could land anywhere: stop.
+    Gone { pane: String, server: String },
+    /// The row names no server (an older record): the pane id alone.
+    Bare,
+}
+
+fn tmux_go<'a>(
+    panes: &'a [tend::tmux::PaneInfo],
+    target: &attend::Target,
+    caller_server: Option<&str>,
+) -> TmuxGo<'a> {
+    let Some(server) = target.endpoint.as_deref() else {
+        return TmuxGo::Bare;
+    };
+    let Some(pane) = recorded_tmux_pane(panes, target) else {
+        return TmuxGo::Gone {
+            pane: target.pane.clone(),
+            server: server.to_string(),
+        };
+    };
+    match caller_server {
+        Some(caller)
+            if !tend::backend::pane_endpoints_match(Some(&target.pane), caller, server) =>
+        {
+            TmuxGo::Elsewhere(pane)
+        }
+        _ => TmuxGo::Exact(pane),
+    }
+}
+
+/// Where a pane on another tmux server is, and how to get there.
+fn handoff(pane: &tend::tmux::PaneInfo) -> String {
+    let server = pane.socket.as_deref().unwrap_or("default");
+    let flag = if server.contains('/') { "-S" } else { "-L" };
+    format!(
+        "tend: the agent that needs you is in {} ({}:{}, pane {}) on tmux server {server}, \
+         not this terminal's. Open it from another terminal: tmux {flag} {server} attach -t '{}'",
+        pane.session, pane.session, pane.window_index, pane.pane_id, pane.session_id
+    )
 }
 
 /// The pane `go` chose, on the tmux server its row recorded: `None` when
@@ -339,9 +397,33 @@ mod tests {
         };
         let chosen = recorded_tmux_pane(&panes, &target(Some("work"))).unwrap();
         assert_eq!(chosen.session_id, "$0");
-        // No recorded server, or none listed with that pane: the old
-        // pane-id jump.
-        assert!(recorded_tmux_pane(&panes, &target(None)).is_none());
-        assert!(recorded_tmux_pane(&panes, &target(Some("gone"))).is_none());
+        // From a terminal on the work server (`$TMUX` holds its path).
+        let on_work = Some("/tmp/tmux-1000/work");
+        assert!(matches!(
+            tmux_go(&panes, &target(Some("work")), on_work),
+            TmuxGo::Exact(pane) if pane.session_id == "$0"
+        ));
+        // Outside tmux: a fresh attach to the exact server.
+        assert!(matches!(
+            tmux_go(&panes, &target(Some("work")), None),
+            TmuxGo::Exact(pane) if pane.session_id == "$0"
+        ));
+        // From a terminal on the decoy server: no client is moved.
+        let on_decoy = Some("/tmp/tmux-1000/decoy");
+        let TmuxGo::Elsewhere(pane) = tmux_go(&panes, &target(Some("work")), on_decoy) else {
+            panic!("a pane on another server is a handoff");
+        };
+        assert!(handoff(pane).contains("tmux -L work attach -t '$0'"));
+        // The recorded server no longer lists the pane, though the decoy
+        // still has a `%1`: fail closed.
+        assert!(matches!(
+            tmux_go(&panes, &target(Some("gone")), on_decoy),
+            TmuxGo::Gone { .. }
+        ));
+        // A record with no server: the pane id alone, as before.
+        assert!(matches!(
+            tmux_go(&panes, &target(None), on_work),
+            TmuxGo::Bare
+        ));
     }
 }

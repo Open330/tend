@@ -13,10 +13,11 @@
 # A private tendd (its own socket, config and data) watches both servers.
 #
 # Asserts: both asks reach tendd on the work server's exact panes; `tend go`
-# moves the work server's client to the longest-waiting pane, and, once that
-# one is answered, to the other; the decoy client never moves; every pane's
-# id, process, session, window name, title and tend ownership options are as
-# they were. Writes report.json and the daemon log to <out-dir>.
+# run from the decoy server moves no client and names where the agent is;
+# from the work server it moves that server's client to the longest-waiting
+# pane, and, once that one is answered, to the other; the decoy client never
+# moves; every pane's id, process, session, window name, title and tend
+# ownership options are as they were. Writes report.json and the daemon log to <out-dir>.
 set -euo pipefail
 
 TEND_BIN=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
@@ -203,6 +204,19 @@ expect_client_on() { # <pane> <what>
 }
 
 expect_client_on "$CALLER" "before go"
+
+# From a terminal on the other server: a client cannot cross servers, and
+# the work server's own client is not the caller's to move. `go` says where
+# the agent is and moves no one.
+DECOY_CALLER=$(tm "$DECOY" display -p -t decoy:main '#{pane_id}')
+DECOY_TMUX="$(tm "$DECOY" display -p '#{socket_path}'),$(tm "$DECOY" display -p -t "$DECOY_CALLER" '#{pid},#{session_id}' | tr -d '$')"
+HANDOFF=$(env TMUX="$DECOY_TMUX" TMUX_PANE="$DECOY_CALLER" "$TEND_BIN" go)
+expect_client_on "$CALLER" "go from the decoy server"
+case "$HANDOFF" in
+  *"attach -t"*) note "go from the decoy server handed off: $HANDOFF" ;;
+  *) fail "go from the decoy server printed no handoff: [$HANDOFF]" ;;
+esac
+
 go
 T_GO1=$(now_ms)
 expect_client_on "$CLAUDE_PANE" "first go"
