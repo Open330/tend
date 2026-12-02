@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# A provider-shaped stand-in, launched by tmux as a pane's own command under
+# the name `claude` or `codex` (a symlink to this file), the way a person
+# starts a provider. tend does not start it, name it or own it.
+#
+# It sends its provider's pinned hook payloads (payloads/<provider>/[0-9]-*)
+# through `tend hook <provider> --event <event>` exactly as the provider's
+# configured hook does: from inside the pane, with tmux's own `$TMUX` and
+# `$TMUX_PANE`. Then it waits on the terminal like a permission dialog. A
+# line typed into the pane answers it: the answer-* payloads go out and it
+# waits again, still the same process.
+set -euo pipefail
+
+provider=$(basename "$0")
+payloads="${TEND_GO_PROOF_PAYLOADS:?}/$provider"
+tend_bin="${TEND_GO_PROOF_TEND:?}"
+
+send() { # <file>
+  local file=$1 event
+  event=$(basename "$file" .json)
+  event=${event#*-}
+  "$tend_bin" hook "$provider" --event "$event" < "$file"
+}
+
+for file in "$payloads"/[0-9]-*.json; do
+  send "$file"
+done
+printf '%s is waiting for permission (stand-in)\n' "$provider"
+
+while IFS= read -r _; do
+  for file in "$payloads"/answer-*.json; do
+    [ -e "$file" ] && send "$file"
+  done
+  printf '%s: answered\n' "$provider"
+done
+# The terminal closed under us: stay the same process until killed, as a
+# provider would keep its pane.
+while :; do sleep 60; done

@@ -273,7 +273,9 @@ final class ParityShotsUITests: XCTestCase {
             field.tap()
             field.typeText("Parity unreachable")
             unreachable.buttons["pairButton"].tap()
-            if unreachable.descendants(matching: .any)["pairingProblem"].firstMatch.waitForExistence(timeout: 30) {
+            let unreachableProblem = unreachable.descendants(matching: .any)
+                .matching(NSPredicate(format: "identifier BEGINSWITH %@", "pairingProblem")).firstMatch
+            if unreachableProblem.waitForExistence(timeout: 30) {
                 pause(1)
                 shot(unreachable, "error-unreachable")
             } else {
@@ -419,9 +421,10 @@ final class ParityShotsUITests: XCTestCase {
 
     private func requestPairingCode(in app: XCUIApplication) throws -> String {
         let code = app.staticTexts["userCode"].firstMatch
-        let problem = app.descendants(matching: .any).matching(identifier: "pairingProblem").firstMatch
+        let problem = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "identifier BEGINSWITH %@", "pairingProblem")).firstMatch
         let response = app.descendants(matching: .any).matching(NSPredicate(
-            format: "identifier == %@ OR identifier == %@", "userCode", "pairingProblem"
+            format: "identifier == %@ OR identifier BEGINSWITH %@", "userCode", "pairingProblem"
         )).firstMatch
         let button = app.buttons["pairButton"]
         button.tap()
@@ -429,7 +432,7 @@ final class ParityShotsUITests: XCTestCase {
 
         // The first loopback request can time out on a freshly booted simulator.
         // The app puts the form back after that error, so exercise its real retry.
-        if responded, !code.exists, problem.exists, problem.label.localizedCaseInsensitiveContains("timed out") {
+        if responded, !code.exists, problem.exists, problem.identifier == "pairingProblemTimedOut" {
             print("Retrying simulator pairing after the loopback request timed out")
             button.tap()
             responded = response.waitForExistence(timeout: 30)

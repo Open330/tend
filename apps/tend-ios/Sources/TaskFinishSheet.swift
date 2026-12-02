@@ -125,7 +125,7 @@ struct TaskFinishSheet: View {
                 if pr?.token == token || pr?.commit?.token == token { pr = nil }
                 if cleanup?.token == token { cleanup = nil }
             }
-            if token != nil, case DashboardError.transport = error {
+            if token != nil, DashboardError.isTransport(error) {
                 problem = String(localized: "Check the task on \(task.host) before trying again. Tend could not confirm the outcome.")
             } else {
                 problem = error.localizedDescription
