@@ -1046,6 +1046,33 @@ async fn collaboration_reply_submitted(
     Ok(Flow::Respond(response))
 }
 
+async fn observe_recipient(
+    store: &crate::state::Store,
+    mut request: CollaborationRequest,
+) -> CollaborationRequest {
+    if !request.observes_execution() || request.to.socket.is_none() {
+        return request;
+    }
+    let Some(agent) = store.by_session(&request.to.agent_session_id).await else {
+        return request;
+    };
+    if agent.pane.as_deref() == Some(&request.to.pane)
+        && agent.tmux_socket == request.to.socket
+        && (agent.state != crate::event::AgentState::Working
+            || (agent.working_unverified().is_none()
+                && request.claimed_at.is_some_and(|claimed| {
+                    agent.state_entered_at >= claimed
+                        || agent.last_event_at.is_some_and(|event| event >= claimed)
+                })))
+    {
+        request
+            .execution_observation
+            .get_or_insert_with(Default::default)
+            .recipient_state = Some(agent.state);
+    }
+    request
+}
+
 async fn collaboration_get(
     ctx: &ServerCtx,
     conn: &mut Conn,
@@ -1084,7 +1111,9 @@ async fn collaboration_get(
         .await;
         let response = match topology.resolve_origin(&origin) {
             Ok(current) => match collaboration.get_for(&current, &request_id).await {
-                Ok(request) => Response::with_collaboration_request(request),
+                Ok(request) => {
+                    Response::with_collaboration_request(observe_recipient(store, request).await)
+                }
                 Err(error) => Response::err(error.to_string()),
             },
             Err(error) => Response::err(error.to_string()),
@@ -1137,7 +1166,9 @@ async fn collaboration_peek(
         .await;
         let response = match topology.resolve_origin(&origin) {
             Ok(current) => match collaboration.peek_for(&current, &request_id).await {
-                Ok(request) => Response::with_collaboration_request(request),
+                Ok(request) => {
+                    Response::with_collaboration_request(observe_recipient(store, request).await)
+                }
                 Err(error) => Response::err(error.to_string()),
             },
             Err(error) => Response::err(error.to_string()),
@@ -1205,7 +1236,9 @@ async fn collaboration_wait(
             ))
             .await
             {
-                Some(Ok(request)) => Response::with_collaboration_request(request),
+                Some(Ok(request)) => {
+                    Response::with_collaboration_request(observe_recipient(store, request).await)
+                }
                 Some(Err(error)) => Response::err(error.to_string()),
                 None => Response::restarting(),
             },

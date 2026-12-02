@@ -543,6 +543,7 @@ fn legacy_request(pair: &Pair) -> CollaborationRequest {
         reply_notified_at: None,
         reply_read_at: None,
         reply_wake: None,
+        execution_observation: None,
         reply: None,
         rebound_from: Vec::new(),
         to_slot: None,
