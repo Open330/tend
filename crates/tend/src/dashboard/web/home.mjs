@@ -1299,7 +1299,7 @@ function turnFilterControls() {
       const selected = findSelected(state.selected);
       if (selected?.lane === "needsYou" && filter !== "all" && turnCategory(selected) !== filter) state.selected = null;
       render();
-      document.querySelector(`.turn-filters [data-turn-filter="${filter}"]`)?.focus();
+      document.querySelector(`.turn-filters [data-turn-filter="${filter}"]`)?.focus({ preventScroll: true });
     });
     option.dataset.turnFilter = filter;
     option.setAttribute("aria-pressed", String(state.turnFilter === filter));
