@@ -219,8 +219,10 @@ struct TaskFinishRow: View {
     var targetID: String { "\(remote ?? "")|\(identity.id)|\(candidates.map(\.alias).joined(separator: ","))" }
 
     var body: some View {
-        Text(verbatim: "C6D-PROBE resolving=\(resolving) owner=\(owner?.alias ?? "nil") accepted=\(finish.accepted) candidates=\(candidates.map { "\($0.alias):\($0.local)" }) host=\(host.map { "\($0.alias):\($0.local)" } ?? "nil")").font(.caption2) // C6D-PROBE
-        Group {
+        // A stack, not a Group: a Group's modifiers go to its children, and
+        // until the owner answers there are none, so the `.task` that asks
+        // it never ran and Create PR… never showed.
+        VStack(alignment: .leading, spacing: 0) {
             if resolving, !finish.ambiguousOwners.isEmpty {
                 Label(
                     String(localized: "This task has a record on \(finish.ambiguousOwners.joined(separator: ", ")). Finish it on the host that started it."),

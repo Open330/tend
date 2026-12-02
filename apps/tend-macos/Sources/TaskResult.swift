@@ -447,8 +447,6 @@ struct TaskResultSection: View {
                     if let finish {
                         let row = finish(results.map(\.id).joined(separator: ","))
                         row.id(row.targetID)
-                    } else {
-                        Text(verbatim: "C6D-PROBE no finish row").font(.caption2) // C6D-PROBE
                     }
                     changesRow
                     let pulls = TaskResult.pullRequests(in: decisions, recorded: record.evidence + record.held)
