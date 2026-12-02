@@ -212,6 +212,16 @@ final class FirstRunTimingTests: XCTestCase {
     // MARK: - The person's hands
 
     private func click(_ element: XCUIElement) {
+        // A row that appears in a scrolling panel after the panel drew can
+        // keep a stale accessibility frame (on screen, but "not hittable"
+        // where XCTest thinks it is). A small scroll there and back makes
+        // the panel report it again; the person sees no difference.
+        for attempt in 0..<4 where element.exists && !element.isHittable {
+            let scroller = app.scrollViews.containing(NSPredicate(format: "label == %@", element.label)).firstMatch
+            guard scroller.exists else { break }
+            scroller.scroll(byDeltaX: 0, deltaY: attempt.isMultiple(of: 2) ? -40 : 40)
+            usleep(300_000)
+        }
         element.click()
         clicks += 1
         usleep(300_000)
