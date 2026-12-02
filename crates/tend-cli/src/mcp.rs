@@ -2498,7 +2498,7 @@ fn collaboration_guide(
             "reads": "Reports omit original requests. Lists default to 20 metadata records; request_id + include_body reads instructions, full=true opts into legacy records.",
             "cli": "tend msg wait REQUEST --body [--output FILE] prints the reply directly. Keep exit status/stderr; do not hide errors with grep or retry sends after empty filtered output. --notify means true; --notify false is quiet. Never judge completion from body keywords.",
             "authority": "execute=true and bypass-permission spawning require existing explicit authorization. Preserve request identity on retry; a timeout never authorizes duplicate work.",
-            "fleet": "Use exact returned host/pane_key/request_id. Observe hosts cannot execute. Resume yielded host tool cells instead of duplicating waits."
+            "fleet": "Use exact returned host/pane_key/request_id. Observe hosts cannot execute. A Fleet console label is transport attribution. A claim and recipient session activity do not prove this request is executing or independently approved. Follow delivery_diagnostics and reuse its linked approval ID on the destination host. Resume yielded host tool cells instead of duplicating waits."
         },
         "next_step": next_step,
         "workflows": {
@@ -3434,10 +3434,8 @@ async fn fleet_call_peer(
             request.initiator = Some(Box::new(room.current));
         }
     }
-    if request.task_contract.is_some() && request.initiator.is_none() {
-        return error_result(
-            "contracted Fleet dispatch requires a resolved initiating agent session",
-        );
+    if let Err(error) = request.validate_fleet_contract() {
+        return error_result(&format!("{error}; nothing was sent"));
     }
     if let Err(error) = ensure_fleet_collaboration_ready(client, host).await {
         return error_result(&format!("fleet_call_peer refused: {error}"));
@@ -3520,7 +3518,7 @@ async fn fleet_call_peer(
     if let Ok(pane_key_value) = serde_json::to_value(&pane_key) {
         crate::mcp_surface::remember_fleet_request(&sent.id, host, &pane_key_value);
     }
-    let common = json!({
+    let mut common = json!({
         "dispatch_id": dispatch_id,
         "sent": true,
         "host": host,
@@ -3539,6 +3537,7 @@ async fn fleet_call_peer(
         "kind": kind,
         "work_mode": work_mode,
     });
+    add_fleet_observation(&mut common, Some(&sent));
     if !args.get("wait").and_then(Value::as_bool).unwrap_or(true) {
         let mut payload = common;
         payload["final_reply_received"] = json!(false);
@@ -3573,10 +3572,7 @@ async fn fleet_call_peer(
             payload["final_reply_received"] = json!(false);
             payload["reason"] = json!("timeout");
             payload["timeout_secs"] = json!(timeout_secs);
-            payload["delivery_state"] =
-                crate::collaboration_output::receipt(current.as_ref().unwrap_or(&sent))
-                    ["delivery_state"]
-                    .clone();
+            add_fleet_observation(&mut payload, current.as_ref());
             payload["next_step"] = json!({
                 "tool": "tend_wait",
                 "arguments": {
@@ -3584,7 +3580,7 @@ async fn fleet_call_peer(
                     "pane_key": pane_key,
                     "request_id": payload["request_id"],
                 },
-                "message": "The request remains durable on the target host; continue by exact request id. Do not poll terminal capture."
+                "message": "Read delivery_diagnostics for the next action. Keep this exact request; do not resend it."
             });
             json_result(&payload)
         }
@@ -3597,8 +3593,7 @@ async fn fleet_call_peer(
             payload["final_reply_received"] = json!(false);
             payload["reason"] = json!("wait_failed");
             payload["error"] = json!(error);
-            payload["delivery_state"] =
-                crate::collaboration_output::receipt(&sent)["delivery_state"].clone();
+            add_fleet_observation(&mut payload, None);
             payload["next_step"] = json!({
                 "tool": "tend_wait",
                 "arguments": {
@@ -3611,6 +3606,42 @@ async fn fleet_call_peer(
             json_result(&payload)
         }
     }
+}
+
+fn add_fleet_observation(payload: &mut Value, request: Option<&CollaborationRequest>) {
+    use crate::collaboration_output::{delivery_diagnostics, mutation_receipt};
+    payload["delivery_state"] = request.map_or(Value::Null, |request| {
+        mutation_receipt(request)["delivery_state"].clone()
+    });
+    payload["delivery_diagnostics"] = request.map_or_else(
+        || json!({
+            "stage": "request_unobserved",
+            "execution_state": "unverified",
+            "next_action": "A current request record is unavailable. Retry the exact read with this host, pane key, and request ID; do not resend."
+        }),
+        delivery_diagnostics,
+    );
+    payload["execution_state"] = payload["delivery_diagnostics"]["execution_state"].clone();
+}
+
+#[cfg(test)]
+#[test]
+fn fleet_wait_keeps_its_handle_when_current_execution_cannot_be_observed() {
+    let mut request = crate::collaboration_output::fixture();
+    request.status = RequestStatus::Claimed;
+    request.work_mode = WorkMode::Execute;
+    let mut payload = json!({"host":"mini","pane_key":{"pane_id":"%2"},"request_id":request.id});
+    add_fleet_observation(&mut payload, Some(&request));
+    assert_eq!(payload["delivery_state"], "claimed");
+    assert_eq!(payload["execution_state"], "unverified");
+    add_fleet_observation(&mut payload, None);
+    assert_eq!(payload["delivery_state"], Value::Null);
+    assert_eq!(
+        payload["delivery_diagnostics"]["stage"],
+        "request_unobserved"
+    );
+    assert_eq!(payload["request_id"], request.id);
+    assert_eq!(payload["pane_key"]["pane_id"], "%2");
 }
 
 async fn fleet_wait_reply(client: &Client, args: &Value) -> Value {
@@ -3643,14 +3674,23 @@ async fn fleet_wait_reply(client: &Client, args: &Value) -> Value {
             ));
         }
     };
-    if let Err(error) = ensure_fleet_collaboration_ready(client, host).await {
-        return error_result(&format!("fleet_wait_reply refused: {error}"));
-    }
     let timeout_secs = args
         .get("timeout_secs")
         .and_then(Value::as_u64)
         .unwrap_or(DEFAULT_WAIT_SECS)
         .clamp(1, MAX_WAIT_SECS);
+    let mut pending = json!({
+        "final_reply_received": false,
+        "host": host,
+        "pane_key": pane_key,
+        "request_id": request_id,
+    });
+    if let Err(error) = ensure_fleet_collaboration_ready(client, host).await {
+        pending["reason"] = json!("wait_failed");
+        pending["error"] = json!(error);
+        add_fleet_observation(&mut pending, None);
+        return json_result(&pending);
+    }
     match await_fleet_collaboration_reply(
         client,
         host,
@@ -3686,23 +3726,30 @@ async fn fleet_wait_reply(client: &Client, args: &Value) -> Value {
                 .and_then(Value::as_u64)
                 .is_some_and(|seen| request.updates.last().is_some_and(|u| u.sequence > seen)) =>
         {
-            json_result(&json!({
-                "final_reply_received":false, "reason":"updated", "host":host, "pane_key":pane_key,
-                "request_id":request.id, "delivery_state":crate::collaboration_output::receipt(&request)["delivery_state"], "updates":crate::collaboration_output::updates(&request, args.get("after_update").and_then(Value::as_u64).unwrap_or(0)),
-                "first_retained_sequence":request.updates.first().map(|u| u.sequence),
-                "next_after_update":request.updates.last().map(|u| u.sequence),
-            }))
+            pending["reason"] = json!("updated");
+            pending["updates"] = crate::collaboration_output::updates(
+                &request,
+                args.get("after_update")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            );
+            pending["first_retained_sequence"] = json!(request.updates.first().map(|u| u.sequence));
+            pending["next_after_update"] = json!(request.updates.last().map(|u| u.sequence));
+            add_fleet_observation(&mut pending, Some(&request));
+            json_result(&pending)
         }
-        Ok(current) => json_result(&json!({
-            "final_reply_received": false,
-            "reason": "timeout",
-            "timeout_secs": timeout_secs,
-            "host": host,
-            "pane_key": pane_key,
-            "request_id": request_id,
-            "delivery_state": current.as_ref().map(|request| crate::collaboration_output::receipt(request)["delivery_state"].clone()),
-        })),
-        Err(error) => error_result(&format!("fleet_wait_reply failed: {error}")),
+        Ok(current) => {
+            pending["reason"] = json!("timeout");
+            pending["timeout_secs"] = json!(timeout_secs);
+            add_fleet_observation(&mut pending, current.as_ref());
+            json_result(&pending)
+        }
+        Err(error) => {
+            pending["reason"] = json!("wait_failed");
+            pending["error"] = json!(error);
+            add_fleet_observation(&mut pending, None);
+            json_result(&pending)
+        }
     }
 }
 

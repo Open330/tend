@@ -825,6 +825,16 @@ pub struct DelegationRef {
     pub request_id: String,
 }
 
+/// Read-time observations on an open execute request. Neither carries authority
+/// or binds activity in the recipient session to this particular request.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExecutionObservation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_approval_request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_state: Option<AgentState>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[allow(clippy::struct_excessive_bools)] // independent wire flags, each declared by the sender or daemon
 pub struct CollaborationRequest {
@@ -860,6 +870,8 @@ pub struct CollaborationRequest {
     /// prevent mixing requests dispatched for different initiating agents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initiator: Option<Box<Participant>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_observation: Option<Box<ExecutionObservation>>,
     /// Bounded nonterminal conversation on this exact request.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub updates: Vec<CollaborationUpdate>,
@@ -1028,6 +1040,12 @@ pub struct CollaborationRequest {
 }
 
 impl CollaborationRequest {
+    pub fn observes_execution(&self) -> bool {
+        self.status == RequestStatus::Claimed
+            && self.work_mode == WorkMode::Execute
+            && !self.to.console
+    }
+
     /// Whether a protected primary takes this request without by-id
     /// acceptance: it came from the operator console, or the sending agent
     /// delivered it on the user's explicit instruction.
@@ -3490,6 +3508,7 @@ impl CollaborationStore {
             from,
             to,
             initiator: input.initiator,
+            execution_observation: None,
             updates: Vec::new(),
             provenance,
             kind: input.kind,
@@ -4332,7 +4351,7 @@ impl CollaborationStore {
         self.ensure_enabled()?;
         let _transaction = self.transaction_lock.lock().await;
         let mut previous = None;
-        let request = {
+        let mut request = {
             let mut requests = self.requests.write().await;
             // Participants may await the daemon's linked human decision, but
             // this grants no authority to answer/cancel the service request.
@@ -4402,6 +4421,25 @@ impl CollaborationStore {
                 return Err(error);
             }
             self.publish_change();
+        }
+        if request.observes_execution() {
+            let requests = self.requests.read().await;
+            let pending_approval_request_id = requests
+                .values()
+                .filter(|child| {
+                    child.parent_request_id.as_deref() == Some(request_id)
+                        && child.human_action == Some(HumanAction::Approval)
+                        && child.needs_human_response()
+                        && child.from.same_session(&request.to)
+                })
+                .max_by_key(|child| (child.created_at, &child.id))
+                .map(|child| child.id.clone());
+            if let Some(id) = pending_approval_request_id {
+                request.execution_observation = Some(Box::new(ExecutionObservation {
+                    pending_approval_request_id: Some(id),
+                    recipient_state: None,
+                }));
+            }
         }
         Ok(request)
     }
@@ -6802,6 +6840,99 @@ mod tests {
         assert!(!serde_json::from_value::<CollaborationRequest>(legacy)
             .unwrap()
             .needs_human_response());
+    }
+
+    #[tokio::test]
+    async fn exact_execute_status_shows_only_its_recipients_existing_pending_approval() {
+        let mailbox = CollaborationStore::load(CollaborationOptions::default())
+            .await
+            .unwrap();
+        let recipient = participant("%2", "recipient");
+        let console = Participant::console(recipient.room.clone());
+        let parent = mailbox
+            .create(
+                console.clone(),
+                recipient.clone(),
+                NewRequest {
+                    kind: RequestKind::Task,
+                    work_mode: WorkMode::Execute,
+                    body: "Review deployment inputs".into(),
+                    ..NewRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        let claimed = mailbox.claim_by_id(&recipient, &parent.id).await.unwrap();
+        assert!(claimed.observes_execution());
+        assert!(claimed.execution_observation.is_none());
+        let approval = |parent_request_id| NewRequest {
+            kind: RequestKind::Question,
+            body: "Approve this exact scoped operation?".into(),
+            human_action: Some(HumanAction::Approval),
+            parent_request_id,
+            ..NewRequest::default()
+        };
+        mailbox
+            .create(recipient.clone(), console.clone(), approval(None))
+            .await
+            .unwrap();
+        assert!(mailbox
+            .peek_for(&console, &parent.id)
+            .await
+            .unwrap()
+            .execution_observation
+            .is_none());
+        let linked = mailbox
+            .create(
+                recipient.clone(),
+                console.clone(),
+                approval(Some(parent.id.clone())),
+            )
+            .await
+            .unwrap();
+        let observed = mailbox.get_for(&console, &parent.id).await.unwrap();
+        assert_eq!(
+            observed
+                .execution_observation
+                .unwrap()
+                .pending_approval_request_id,
+            Some(linked.id.clone())
+        );
+        assert!(mailbox
+            .get_for(&recipient, &parent.id)
+            .await
+            .unwrap()
+            .reply
+            .is_none());
+        assert!(mailbox.requests.read().await[&parent.id]
+            .execution_observation
+            .is_none());
+        assert!(mailbox
+            .reply(
+                &recipient,
+                &linked.id,
+                RequestStatus::Completed,
+                "spoof".into(),
+                vec![]
+            )
+            .await
+            .is_err());
+        mailbox
+            .reply(
+                &console,
+                &linked.id,
+                RequestStatus::Completed,
+                "answered".into(),
+                vec![],
+            )
+            .await
+            .unwrap();
+        assert!(mailbox
+            .get_for(&console, &parent.id)
+            .await
+            .unwrap()
+            .execution_observation
+            .is_none());
     }
 
     #[tokio::test]

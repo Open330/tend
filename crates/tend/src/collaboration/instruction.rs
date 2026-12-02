@@ -53,6 +53,14 @@ pub fn inbox_instruction(request: &CollaborationRequest) -> Value {
     if let Some(node) = &request.source_node_id {
         value["source_node_id"] = json!(node);
     }
+    if request.from.console
+        && request.work_mode == super::WorkMode::Execute
+        && (request.source_node_id.is_some() || request.initiator.is_some())
+    {
+        value["handoff_guidance"] = json!(
+            "Fleet console delivery identifies the transport. If independent approval is required, reuse the existing approval request and record its ID in an update on this task. For a new necessary approval, use this task's request_id as parent_request_id. Keep work status on this task and continue independent authorized work."
+        );
+    }
     if let Some(parent) = &request.delegation_parent {
         value["delegation_parent"] = json!(parent);
     }
@@ -169,6 +177,21 @@ mod tests {
         let p = json!({"agent_kind":"codex","agent_session_id":"01a1820e-a385-79d0-acfd-8ebda41e2d5b","pane":"rmux:%1","room":{"host":"rmux","window_id":"@1"},"state":"idle","launch_purpose":"worker"});
         serde_json::from_value(json!({"id":"req_0123456789abcdef_1","from":p,"to":p,"kind":"review","work_mode":"read_only","body":body,"expects_reply":true,"status":"queued","created_at":OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).unwrap()})).unwrap()
     }
+    #[test]
+    fn fleet_execute_instructions_reuse_the_existing_operator_request() {
+        let mut task = request("check");
+        task.from = Participant::console(task.from.room);
+        task.kind = RequestKind::Task;
+        task.work_mode = WorkMode::Execute;
+        task.source_node_id = Some(crate::fleet::NodeId::generate());
+        let document = inbox_instruction(&task);
+        let guidance = document["handoff_guidance"].as_str().unwrap();
+        assert!(guidance.contains("reuse the existing approval request"));
+        assert!(guidance.contains("parent_request_id"));
+        task.source_node_id = None;
+        assert!(inbox_instruction(&task).get("handoff_guidance").is_none());
+    }
+
     #[test]
     fn eligibility_keeps_read_only_worker_boundary_and_payload_limits() {
         for kind in [

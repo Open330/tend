@@ -28,6 +28,21 @@ fn delivery_state(request: &CollaborationRequest) -> &'static str {
     }
 }
 
+fn execution_state(request: &CollaborationRequest) -> Option<&'static str> {
+    request.observes_execution().then(|| {
+        let observation = request.execution_observation.as_deref();
+        if observation.is_some_and(|observed| observed.pending_approval_request_id.is_some()) {
+            "awaiting_operator_approval"
+        } else if observation.and_then(|observed| observed.recipient_state)
+            == Some(tend::event::AgentState::Working)
+        {
+            "recipient_working"
+        } else {
+            "unverified"
+        }
+    })
+}
+
 pub(crate) fn receipt(request: &CollaborationRequest) -> Value {
     let mut value = mutation_receipt(request);
     value["from"] = endpoint(&request.from);
@@ -82,6 +97,9 @@ pub(crate) fn mutation_receipt(request: &CollaborationRequest) -> Value {
         "final_reply_received": request.reply.is_some(),
         "expects_reply": request.expects_reply,
     });
+    if let Some(state) = execution_state(request) {
+        value["execution_state"] = json!(state);
+    }
     if let Some(reply) = &request.reply {
         value["reported_status"] = json!(reply.status);
     }
@@ -127,12 +145,21 @@ pub(crate) fn mutation_receipt(request: &CollaborationRequest) -> Value {
 
 /// Exact-request diagnostics. Keep these out of broad mailbox pages.
 pub(crate) fn delivery_diagnostics(request: &CollaborationRequest) -> Value {
+    let observation = request.execution_observation.as_deref();
+    let pending_approval = observation
+        .and_then(|observed| observed.pending_approval_request_id.as_deref())
+        .filter(|_| request.observes_execution());
     let (stage, next_action) = if request.status.is_terminal() {
         ("closed", "Read the result or closure for this request ID.")
     } else if request.needs_human_response() {
         (
             "human_action_pending",
             "This item needs a human answer. Read it and use the existing request ID to answer.",
+        )
+    } else if pending_approval.is_some() {
+        (
+            "operator_approval_pending",
+            "Have the operator answer the linked approval in Your turn on the destination host. Keep this original request ID; do not resend it or create another approval.",
         )
     } else if request.peer_interrupted() {
         ("recovery_pending", "Check the interruption and continue through its linked recovery request. Keep this request ID.")
@@ -158,6 +185,10 @@ pub(crate) fn delivery_diagnostics(request: &CollaborationRequest) -> Value {
         ("protected_primary", "The recipient must accept this request by ID. For independent work, route to a Worker after cancelling this queued request.")
     } else if request.wake_delivery.is_some() {
         ("inline_wake_pending", "The inline delivery is reserved. Wait on this request ID; a reservation does not prove a provider turn.")
+    } else if execution_state(request) == Some("recipient_working") {
+        ("claim_recorded", "The recipient session is working. Execution of this request is unverified. Keep this request ID and use a bounded wait or ask the recipient for progress here.")
+    } else if request.observes_execution() {
+        ("claim_recorded", "A claim records acceptance of delivery. Execution and independent operator approval are unverified. Use the existing request ID for a bounded wait or ask the recipient for progress there.")
     } else if request.status == RequestStatus::Claimed {
         ("claim_recorded", "Wait for the result on this request ID.")
     } else if request.wake_prompt_observed_at.is_some() {
@@ -180,6 +211,17 @@ pub(crate) fn delivery_diagnostics(request: &CollaborationRequest) -> Value {
         )
     };
     let mut value = json!({ "stage": stage, "next_action": next_action });
+    if let Some(state) = execution_state(request) {
+        let recipient_state = observation.and_then(|observed| observed.recipient_state);
+        value["execution_state"] = json!(state);
+        if let Some(state) = recipient_state {
+            value["recipient_state"] = json!(state);
+            value["recipient_state_scope"] = json!("session_only");
+        }
+        if let Some(id) = pending_approval {
+            value["approval_request_id"] = json!(id);
+        }
+    }
     let offer = request.turn_offer.as_ref();
     for (key, timestamp) in [
         (
@@ -524,6 +566,53 @@ mod tests {
         let next = value["next_step"].as_str().unwrap();
         assert!(next.contains(&format!("tend msg cancel {}", request.id)));
         assert!(next.contains(&format!("tend peer {}", request.to.pane)));
+    }
+
+    #[test]
+    fn exact_claim_distinguishes_unverified_activity_and_linked_approval() {
+        use tend::collaboration::{ExecutionObservation, WorkMode};
+        use tend::event::AgentState;
+
+        let mut request = fixture();
+        request.status = RequestStatus::Claimed;
+        request.work_mode = WorkMode::Execute;
+        assert_eq!(receipt(&request)["execution_state"], "unverified");
+        assert_eq!(
+            delivery_diagnostics(&request)["execution_state"],
+            "unverified"
+        );
+        request.execution_observation = Some(Box::new(ExecutionObservation {
+            pending_approval_request_id: None,
+            recipient_state: Some(AgentState::Idle),
+        }));
+        let idle = delivery_diagnostics(&request);
+        assert_eq!(idle["execution_state"], "unverified");
+        assert_eq!(idle["recipient_state"], "idle");
+        request
+            .execution_observation
+            .as_mut()
+            .unwrap()
+            .recipient_state = Some(AgentState::Working);
+        let working = delivery_diagnostics(&request);
+        assert_eq!(working["execution_state"], "recipient_working");
+        assert_eq!(working["recipient_state_scope"], "session_only");
+        request
+            .execution_observation
+            .as_mut()
+            .unwrap()
+            .pending_approval_request_id = Some("req-operator".into());
+        let approval = outcome(&request);
+        assert_eq!(approval["delivery_state"], "claimed");
+        assert_eq!(approval["final_reply_received"], false);
+        assert_eq!(
+            approval["delivery_diagnostics"]["stage"],
+            "operator_approval_pending"
+        );
+        assert_eq!(
+            approval["delivery_diagnostics"]["approval_request_id"],
+            "req-operator"
+        );
+        assert!(approval.get("approval_scope").is_none());
     }
 
     #[test]
