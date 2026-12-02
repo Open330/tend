@@ -103,7 +103,7 @@ struct HomeView: View {
                     ScrollViewReader { proxy in
                         ScrollView {
                             LaneContent(lane: lane) { id in
-                                withAnimation { proxy.scrollTo(id, anchor: .top) }
+                                proxy.scrollTo(id, anchor: .top)
                             }
                             .padding(16)
                         }
@@ -287,9 +287,10 @@ struct LaneContent: View {
 
     var body: some View {
         Group {
-            if lane == .yourTurn && !showsSubtitle {
-                // Measuring lazy row heights in the narrow board column can
-                // keep the SwiftUI layout transaction running during a swipe.
+            if lane == .yourTurn {
+                // Opening an inline fold changes the height below the current
+                // scroll position. Lay out those rows once instead of letting
+                // SwiftUI repeatedly estimate their heights in a lazy stack.
                 VStack(alignment: .leading, spacing: 10) { rows }
             } else {
                 LazyVStack(alignment: .leading, spacing: 10) { rows }
