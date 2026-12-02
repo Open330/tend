@@ -244,9 +244,9 @@ fn sign_preview(operator: &Operator<'_>, outcome: &mut Outcome) {
         .filter(|receipt| receipt.status == Status::Eligible)
         .zip(eligible)
     {
-        let body = serde_json::to_vec(&target).expect("Older target serializes");
+        let body = serde_json::to_string(&target).expect("Older target serializes");
         // Allow a comma and clients that escape forward slashes.
-        let bytes = body.len() + 1 + body.iter().filter(|&&byte| byte == b'/').count();
+        let bytes = body.len() + 1 + body.matches('/').count();
         if bytes <= remaining {
             remaining -= bytes;
             signed.push(target);
