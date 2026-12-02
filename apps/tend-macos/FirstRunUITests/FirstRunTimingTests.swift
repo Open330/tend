@@ -82,14 +82,14 @@ final class FirstRunTimingTests: XCTestCase {
         let guide = text("What you'll see next")
         require(guide.waitForExistence(timeout: 30), "the Start box shows no \"What you'll see next\"")
         click(guide)
-        if !text("Choose the text style").waitForExistence(timeout: 3) {
+        if !seesText("Choose the text style", 3) {
             // The words did not open it: the small triangle at their left.
             note("clicking \"What you'll see next\" did not open it; used its triangle")
             guide.coordinate(withNormalizedOffset: CGVector(dx: 0.02, dy: 0.5)).click()
             clicks += 1
         }
         for dialog in ["Choose the text style", "Security notes", "Do you trust the files in this folder?"] {
-            require(text(dialog).waitForExistence(timeout: 5), "the guide does not name \(dialog)")
+            require(seesText(dialog, 5), "the guide does not name \(dialog)")
         }
         phase("guide")
         shot("guide")
@@ -103,7 +103,7 @@ final class FirstRunTimingTests: XCTestCase {
         // the pane the way a person does.
         require(waitEvent(events, "show claude-theme", 90), "the agent never drew its first-run dialog")
         phase("first_dialog_drawn")
-        if text("Choose the text style that looks best").waitForExistence(timeout: 20) {
+        if seesText("Choose the text style that looks best", 20) {
             phase("first_dialog_in_app")
         } else {
             note("the app did not show the agent's first dialog within 20 s")
@@ -180,7 +180,7 @@ final class FirstRunTimingTests: XCTestCase {
         click(confirm)
         let opened = app.buttons["Open Pull Request"].firstMatch
         let link = element("https://github.com/tend-gate/greeting/pull/1")
-        require(waitAny([opened, link, text("pull request")], 60), "Create PR showed no pull request")
+        require(waitAny([opened, link, text("pull request"), app.staticTexts.matching(NSPredicate(format: "value CONTAINS %@", "pull request")).firstMatch], 60), "Create PR showed no pull request")
         phase("pr_created")
         shot("pr")
 
@@ -221,6 +221,12 @@ final class FirstRunTimingTests: XCTestCase {
         app.descendants(matching: .any)
             .matching(NSPredicate(format: "label CONTAINS %@ OR title CONTAINS %@", fragment, fragment))
             .firstMatch
+    }
+
+    /// Static text keeps its words in `value`, controls in `label`.
+    private func seesText(_ fragment: String, _ seconds: Double) -> Bool {
+        let value = app.staticTexts.matching(NSPredicate(format: "value CONTAINS %@", fragment)).firstMatch
+        return waitAny([value, text(fragment)], seconds)
     }
 
     private func waitEnabled(_ element: XCUIElement, _ seconds: Double) -> Bool {
