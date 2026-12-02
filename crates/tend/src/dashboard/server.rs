@@ -1439,11 +1439,14 @@ async fn fleet_command_handler(
     // `/api/decisions/reviews/{id}` route, which names them itself, sends one.
     if matches!(
         request.operation,
-        FleetOperation::ReviewDispose { .. } | FleetOperation::DecisionAnswer { .. }
+        FleetOperation::ReviewDispose { .. }
+            | FleetOperation::ReviewSubmissionCheck { .. }
+            | FleetOperation::StartRecovery { .. }
+            | FleetOperation::DecisionAnswer { .. }
     ) {
         return (
             StatusCode::FORBIDDEN,
-            Json(json!({ "error": "decide through /api/decisions/reviews/{id} or /api/decisions/requests/{id}" })),
+            Json(json!({ "error": "use the dedicated dashboard decision or submission routes" })),
         )
             .into_response();
     }
@@ -4775,8 +4778,30 @@ mod tests {
         )
         .await;
         assert_eq!(raw.status(), StatusCode::FORBIDDEN);
-        // Nor a Keep or a Close all, which name the person too.
+        // The generic route must also refuse other audited decision operations.
+        let submission = crate::decision::Submission {
+            key: uuid::Uuid::new_v4().to_string(),
+            actor: "web:token".into(),
+            by: None,
+        };
         for operation in [
+            json!(FleetOperation::ReviewSubmissionCheck {
+                check: crate::decision::ReviewSubmissionCheck {
+                    id: "rv_ok".into(),
+                    submission: submission.clone(),
+                    generation: None,
+                },
+            }),
+            json!(FleetOperation::StartRecovery {
+                recovery: crate::collaboration::start_failed::StartRecovery {
+                    id: "rq_1".into(),
+                    generation: 0,
+                    attempt: 1,
+                    choice: crate::collaboration::start_failed::StartChoice::Retry,
+                    submission,
+                },
+                target: crate::fleet::NodeId::generate(),
+            }),
             json!({ "kind": "decision_keep", "keep": { "id": "rq_1", "episode": "ep_1",
                 "actor": "web:someone-else", "surface": "web", "controller": "here" } }),
             json!({ "kind": "decision_close_unanswerable", "close": { "items": [],

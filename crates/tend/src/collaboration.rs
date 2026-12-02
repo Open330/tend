@@ -1051,6 +1051,26 @@ impl CollaborationRequest {
     pub fn generation(&self) -> u64 {
         self.updates.last().map_or(0, |update| update.sequence)
     }
+
+    fn append_update(&mut self, author: Participant, body: String, at: OffsetDateTime) {
+        let sequence = self.generation().saturating_add(1);
+        self.updates.push(CollaborationUpdate {
+            sequence,
+            author,
+            body,
+            at,
+        });
+        while self.updates.len() > 32
+            || self
+                .updates
+                .iter()
+                .map(|update| update.body.len())
+                .sum::<usize>()
+                > 32768
+        {
+            self.updates.remove(0);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -3521,20 +3541,7 @@ impl CollaborationStore {
                 if let Some(old) = requests.get_mut(old_id) {
                     if old.status == RequestStatus::Claimed {
                         let notice = contract::supersession_notice(old, &request, now);
-                        old.updates.push(CollaborationUpdate {
-                            sequence: old
-                                .updates
-                                .last()
-                                .map_or(1, |u| u.sequence.saturating_add(1)),
-                            author: request.from.clone(),
-                            body: notice.body.clone(),
-                            at: now,
-                        });
-                        while old.updates.len() > 32
-                            || old.updates.iter().map(|u| u.body.len()).sum::<usize>() > 32768
-                        {
-                            old.updates.remove(0);
-                        }
+                        old.append_update(request.from.clone(), notice.body.clone(), now);
                         changed.push(notice);
                     }
                     old.superseded_by = Some(request.id.clone());
@@ -3892,21 +3899,7 @@ impl CollaborationStore {
         {
             return Ok(updated);
         }
-        let sequence = updated
-            .updates
-            .last()
-            .map_or(1, |last| last.sequence.saturating_add(1));
-        updated.updates.push(CollaborationUpdate {
-            sequence,
-            author: caller.clone(),
-            body,
-            at: OffsetDateTime::now_utc(),
-        });
-        while updated.updates.len() > 32
-            || updated.updates.iter().map(|u| u.body.len()).sum::<usize>() > 32768
-        {
-            updated.updates.remove(0);
-        }
+        updated.append_update(caller.clone(), body, OffsetDateTime::now_utc());
         self.persist_requests(std::slice::from_ref(&updated))?;
         self.requests
             .write()

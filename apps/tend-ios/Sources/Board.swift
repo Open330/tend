@@ -398,6 +398,7 @@ struct BoardHost: Decodable, Hashable, Sendable {
 /// Your turn is all clear only when every host's queue was read in full.
 struct BoardDecisionHost: Decodable, Hashable, Sendable {
     let alias: String
+    let nodeID: String?
     let local: Bool
     let control: Bool
     let truncated: Bool
@@ -411,6 +412,7 @@ struct BoardDecisionHost: Decodable, Hashable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case alias, local, control, truncated, unavailable
+        case nodeID = "node_id"
         case subjectCheck = "subject_check"
         case closeUnanswerable = "close_unanswerable"
         case unanswerableCount = "unanswerable_count"
@@ -419,6 +421,7 @@ struct BoardDecisionHost: Decodable, Hashable, Sendable {
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         alias = try values.decode(String.self, forKey: .alias)
+        nodeID = try? values.decodeIfPresent(String.self, forKey: .nodeID)
         local = (try? values.decodeIfPresent(Bool.self, forKey: .local)) ?? nil ?? false
         control = (try? values.decodeIfPresent(Bool.self, forKey: .control)) ?? nil ?? local
         truncated = (try? values.decodeIfPresent(Bool.self, forKey: .truncated)) ?? nil ?? false
@@ -607,9 +610,10 @@ struct DeviceHome: Decodable, Hashable, Sendable {
         let older: Bool
         let overdue: Bool
 
-        func decision(local: [String: Bool], fyi: Bool? = nil) -> PendingDecision? {
+        func decision(local: [String: Bool], nodes: [String: String], fyi: Bool? = nil) -> PendingDecision? {
             guard case .decision(let entry, let host, let actionable, let tells) = item else { return nil }
             var decision = PendingDecision(entry, host: host, hostIsLocal: local[host] ?? false, decidable: actionable, fyi: fyi ?? tells)
+            decision.hostNode = nodes[host]
             decision.later = later
             decision.older = older
             decision.overdue = overdue
@@ -676,6 +680,7 @@ struct DeviceHome: Decodable, Hashable, Sendable {
         let raw = try values.decode(RawLanes.self, forKey: .lanes)
         let local = Dictionary(decisionHosts.map { ($0.alias, $0.local) }, uniquingKeysWith: { first, _ in first })
             .merging(hosts.map { ($0.alias, $0.local) }, uniquingKeysWith: { first, _ in first })
+        let nodes = Dictionary(decisionHosts.compactMap { host in host.nodeID.map { (host.alias, $0) } }, uniquingKeysWith: { first, _ in first })
         var lanes: [Lane: [BoardGroup]] = [:]
         var undecoded: [Lane: Int] = [:]
         var cantAnswer: [PendingDecision] = []
@@ -686,7 +691,7 @@ struct DeviceHome: Decodable, Hashable, Sendable {
             (lane?.groups ?? []).flatMap { group in
                 (group.items ?? []).compactMap { entry in
                     if case .unit(let unit) = entry.item { return .unit(unit) }
-                    return entry.decision(local: local).map(BoardItem.decision)
+                    return entry.decision(local: local, nodes: nodes).map(BoardItem.decision)
                 }
             }
         }
@@ -696,7 +701,7 @@ struct DeviceHome: Decodable, Hashable, Sendable {
         // in-between tendd) joins these, after them.
         for group in raw.fyi?.groups ?? [] {
             for entry in group.items ?? [] {
-                guard let decision = entry.decision(local: local, fyi: true) else {
+                guard let decision = entry.decision(local: local, nodes: nodes, fyi: true) else {
                     fyiUndecoded += 1
                     continue
                 }
@@ -713,7 +718,7 @@ struct DeviceHome: Decodable, Hashable, Sendable {
                     case .unit(let unit):
                         items.append(.unit(unit))
                     case .decision:
-                        guard let decision = entry.decision(local: local, fyi: lane == .yourTurn ? nil : false) else { continue }
+                        guard let decision = entry.decision(local: local, nodes: nodes, fyi: lane == .yourTurn ? nil : false) else { continue }
                         // Questions nobody can answer leave Your turn for
                         // their own group; so does what only tells.
                         if lane == .yourTurn, decision.unanswerable != nil {

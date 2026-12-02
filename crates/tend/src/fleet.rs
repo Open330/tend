@@ -2006,6 +2006,7 @@ impl FleetStore {
 
 struct FleetDispatch {
     host: String,
+    expected_node: Option<NodeId>,
     operation: FleetOperation,
     reply: oneshot::Sender<Result<FleetCommandResult, String>>,
 }
@@ -2037,10 +2038,33 @@ impl FleetRuntime {
         operation: FleetOperation,
         timeout: Duration,
     ) -> Result<FleetCommandResult, String> {
+        self.dispatch(host.into(), None, operation, timeout).await
+    }
+
+    /// Send only if the host's active relay belongs to the observed node.
+    pub async fn execute_on_node(
+        &self,
+        host: impl Into<String>,
+        expected_node: NodeId,
+        operation: FleetOperation,
+        timeout: Duration,
+    ) -> Result<FleetCommandResult, String> {
+        self.dispatch(host.into(), Some(expected_node), operation, timeout)
+            .await
+    }
+
+    async fn dispatch(
+        &self,
+        host: String,
+        expected_node: Option<NodeId>,
+        operation: FleetOperation,
+        timeout: Duration,
+    ) -> Result<FleetCommandResult, String> {
         let (reply, response) = oneshot::channel();
         self.commands
             .send(FleetDispatch {
-                host: host.into(),
+                host,
+                expected_node,
                 operation,
                 reply,
             })
@@ -2055,6 +2079,7 @@ impl FleetRuntime {
 
 pub struct FleetCommandEnvelope {
     pub host: String,
+    pub expected_node: Option<NodeId>,
     pub operation: FleetOperation,
     pub reply: oneshot::Sender<Result<FleetCommandResult, String>>,
 }
@@ -2065,6 +2090,7 @@ impl FleetCommandReceiver {
     pub async fn recv(&mut self) -> Option<FleetCommandEnvelope> {
         self.0.recv().await.map(|dispatch| FleetCommandEnvelope {
             host: dispatch.host,
+            expected_node: dispatch.expected_node,
             operation: dispatch.operation,
             reply: dispatch.reply,
         })

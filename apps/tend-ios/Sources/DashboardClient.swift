@@ -413,6 +413,7 @@ struct StartedWork: Decodable, Sendable {
 /// One host's part of `GET /api/decisions`.
 struct HostQueue: Decodable, Hashable, Sendable, Identifiable {
     let alias: String
+    let nodeID: String?
     let local: Bool
     let control: Bool
     let decidesReviews: Bool
@@ -432,6 +433,7 @@ struct HostQueue: Decodable, Hashable, Sendable, Identifiable {
 
     enum CodingKeys: String, CodingKey {
         case alias, local, control, covers, unavailable, queue
+        case nodeID = "node_id"
         case decidesReviews = "decides_reviews"
         case recoversStarts = "recovers_starts"
         case subjectCheck = "subject_check"
@@ -441,6 +443,7 @@ struct HostQueue: Decodable, Hashable, Sendable, Identifiable {
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         alias = try values.decode(String.self, forKey: .alias)
+        nodeID = try? values.decodeIfPresent(String.self, forKey: .nodeID)
         local = (try? values.decodeIfPresent(Bool.self, forKey: .local)) ?? false
         control = (try? values.decodeIfPresent(Bool.self, forKey: .control)) ?? false
         decidesReviews = (try? values.decodeIfPresent(Bool.self, forKey: .decidesReviews)) ?? local
@@ -681,6 +684,7 @@ struct DashboardClient: Sendable {
     func checkSubmission(_ kept: KeptDecision) async throws -> DecisionReceipt? {
         var body: [String: Any] = ["kind": kept.kind.rawValue, "id": kept.item, "submission": kept.submission]
         if let host = kept.host { body["host"] = host }
+        if let hostNode = kept.hostNode { body["host_node"] = hostNode }
         if let generation = kept.generation { body["generation"] = generation }
         let (status, data) = try await send("POST", "/api/decisions/submissions", body: body, authorized: true)
         try check(status, data)
