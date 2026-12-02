@@ -1190,14 +1190,26 @@ private struct FleetWorkInspector: View {
         return model.workGroups.first { $0.identity == identity }
     }
 
-    /// Helpers can be on other hosts. The task's own agents identify where
-    /// to look for the accepted result.
+    /// Finishing goes to the host that holds the Work's record, never a
+    /// guess: the owner when the board knows it (the one host whose tendd
+    /// lists the Work's Run, even with every pane closed), else the one
+    /// host among the Run hosts and the task's own agents' hosts that says
+    /// it holds the record while every other says it holds none. Helpers
+    /// on other hosts are never asked.
     private var finishRow: ((String) -> TaskFinishRow)? {
         guard case .work(let identity) = work.source else { return nil }
-        let hosts = work.agents.map(\.host)
-        guard Set(hosts.map(\.alias)).count == 1 || (hosts.isEmpty && work.hasLocalRun) else { return nil }
-        let host = hosts.first
-        return { [model] refresh in TaskFinishRow(identity: identity, model: model, refresh: refresh, host: host) }
+        if let owner = work.ownerHost {
+            return { [model] refresh in TaskFinishRow(identity: identity, model: model, refresh: refresh, host: owner) }
+        }
+        let candidates = work.ownerCandidates
+        if candidates.isEmpty {
+            // This Mac's own Run, before Fleet names this host.
+            guard work.hasLocalRun else { return nil }
+            return { [model] refresh in TaskFinishRow(identity: identity, model: model, refresh: refresh) }
+        }
+        return { [model] refresh in
+            TaskFinishRow(identity: identity, model: model, refresh: refresh, candidates: candidates)
+        }
     }
 
     var body: some View {

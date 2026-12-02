@@ -575,6 +575,7 @@ func agentStateLabel(_ state: String) -> String {
     case "done": String(localized: "Done")
     case "pending": String(localized: "Pending")
     case "stopped": String(localized: "Stopped")
+    case "unknown": String(localized: "Unknown — tend doctor --observe")
     default: state.replacingOccurrences(of: "_", with: " ").capitalized
     }
 }

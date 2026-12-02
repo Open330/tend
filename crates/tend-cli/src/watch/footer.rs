@@ -49,6 +49,15 @@ pub(super) fn render_footer(
         ));
         spans.push(Span::raw("    "));
     }
+    if let Some(gap) = app.coverage_gap() {
+        spans.push(Span::styled(
+            gap,
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::DIM | Modifier::ITALIC),
+        ));
+        spans.push(Span::raw("    "));
+    }
     let earlier = app.earlier_hidden();
     if earlier > 0 {
         spans.push(Span::styled(

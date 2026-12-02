@@ -676,7 +676,15 @@ mod tests {
         };
         let accepted = accept_fenced(&store, &item, async {
             let pending = tokio::spawn(prompt);
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            // Handshake, not a sleep: wait until the prompt is queued on
+            // the registry lock this Accept holds.
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while !store.registry_writer_queued() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the prompt reached the registry lock");
             assert!(!pending.is_finished(), "the prompt waits for the Accept");
             let recorded = reviews
                 .dispose_closing(

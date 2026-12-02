@@ -38,6 +38,12 @@ enum TendAgentStatus: Hashable, Sendable {
             self = .limited(cap)
             return
         }
+        // tendd no longer vouches for this Working: Unknown, the same
+        // status its board gives (`home_board::status_of`).
+        if agent.isWorkingUnverified {
+            self = .other("unknown")
+            return
+        }
         if state == "idle", let question = agent.awaitingReply?.question {
             self = .asked(question)
             return

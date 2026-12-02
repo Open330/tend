@@ -264,6 +264,17 @@ tend status-line --pane "$TMUX_PANE"
 tend watch
 ```
 
+`tend watch` names any coverage gap on one footer line when it opens:
+panes Tend does not observe, and Working rows it no longer vouches for.
+A hookless or wrapper pane that has been Working for three hours with no
+event and no output reads **Unknown — `tend doctor --observe`** in
+`tend status`, `tend watch`, Home and the apps, and is not counted as
+Working. It reads Working again on the agent's next event, or within a
+minute of new output. A daemon started with `tend daemon start` logs beside its
+socket (`/tmp/tend-501.sock` → `/tmp/tend-501.log`); `tend daemon logs`
+reads that log as well as the service's `/tmp/tendd.log` and
+`/tmp/tendd.err`.
+
 ## Upgrading
 
 `tend upgrade` updates in place for every channel (source checkout, Homebrew,

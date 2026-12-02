@@ -4830,6 +4830,8 @@ mod tests {
                     focus_pane: true,
                     send_text: true,
                 }],
+                pipeline_runs: Vec::new(),
+                owned_tasks: Vec::new(),
             }),
         }
     }

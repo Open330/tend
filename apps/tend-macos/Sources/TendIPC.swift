@@ -357,8 +357,24 @@ struct TendAgent: Decodable, Hashable, Identifiable, Sendable {
     /// inferred by tendd from its last response; nil from an older daemon
     /// and on rows that are not idle.
     let awaitingReply: TendAwaitingReply?
+    /// When tendd stopped vouching for this row's Working
+    /// (`working_unverified_v1`): hours with no event on a hookless pane
+    /// that printed nothing. Read through `isWorkingUnverified`.
+    var workingUnverifiedSince: String? = nil
+    /// The latest adapter event tendd ingested for the row.
+    var lastEventAt: String? = nil
 
     var id: String { agentSessionID }
+
+    /// Working by its row, but tendd no longer vouches for it: shown as
+    /// Unknown (`tend doctor --observe`) and never counted as working. The
+    /// same reading as tendd's `Agent::working_unverified`.
+    var isWorkingUnverified: Bool {
+        guard state == "working", let since = TendUsageTimestamp.parse(workingUnverifiedSince) else { return false }
+        if let entered = TendUsageTimestamp.parse(stateEnteredAt), since < entered { return false }
+        if let event = TendUsageTimestamp.parse(lastEventAt), event > since { return false }
+        return true
+    }
 
     enum CodingKeys: String, CodingKey {
         case kind, pane, cwd, state, recap, model
@@ -388,6 +404,8 @@ struct TendAgent: Decodable, Hashable, Identifiable, Sendable {
         case stateEnteredAt = "state_entered_at"
         case workload, subagents
         case awaitingReply = "awaiting_reply"
+        case workingUnverifiedSince = "working_unverified_since"
+        case lastEventAt = "last_event_at"
     }
 }
 
@@ -781,6 +799,19 @@ struct TendFleetHost: Decodable, Hashable, Identifiable, Sendable {
 struct TendRemoteSnapshot: Decodable, Hashable, Sendable {
     let agents: [TendAgent]
     let panes: [TendPaneInfo]
+    /// The host's own durable Runs: each names a Work whose record that
+    /// host's tendd holds. nil from an older relay.
+    var pipelineRuns: [TendPipelineRun]? = nil
+    /// Tasks whose record that host holds and whose result was accepted
+    /// lately: the owner of a task started without a Run. nil from an
+    /// older relay.
+    var ownedTasks: [TendWorkIdentity]? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case agents, panes
+        case pipelineRuns = "pipeline_runs"
+        case ownedTasks = "owned_tasks"
+    }
 }
 
 struct TendPaneCapture: Sendable {

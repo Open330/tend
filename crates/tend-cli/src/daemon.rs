@@ -59,7 +59,7 @@ pub async fn run(
         Action::Stop => stop(client, socket).await,
         Action::Restart => restart(client, socket, config_path).await,
         Action::Status { json } => status(client, socket, json).await,
-        Action::Logs(args) => crate::logs::run(args).await,
+        Action::Logs(args) => crate::logs::run(args, socket).await,
     }
 }
 
@@ -83,7 +83,7 @@ async fn start(
             anyhow!(
                 "tendd did not become responsive at {}; check {}",
                 socket.display(),
-                crate::logs::default_log().display()
+                crate::logs::detached_log(socket).display()
             )
         })?;
     if !quiet {
@@ -130,7 +130,7 @@ async fn restart(client: &Client, socket: &Path, config_path: Option<&Path>) -> 
                     anyhow!(
                         "tendd did not become responsive at {}; check {}",
                         socket.display(),
-                        crate::logs::default_log().display()
+                        crate::logs::detached_log(socket).display()
                     )
                 })?;
             println!("tendd started ({})", describe(socket, &hello));
@@ -263,8 +263,9 @@ pub(crate) fn start_detached(
     }
 
     let tendd = which::which("tendd").context("finding tendd on PATH")?;
-    // The file `tend daemon logs` reads back.
-    let log_path = crate::logs::default_log();
+    // The file `tend daemon logs` reads back: beside this socket, never
+    // the service's shared `/tmp/tendd.log`.
+    let log_path = crate::logs::detached_log(socket);
 
     #[cfg(windows)]
     {

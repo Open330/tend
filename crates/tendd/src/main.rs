@@ -1808,6 +1808,9 @@ fn spawn_reconciler_task(
     .with_paneless_max_live(cfg.reconciler.paneless_max_live_rows)
     .with_codex_sessions_root(codex_sessions_root.clone())
     .with_copilot_home(copilot_home.clone())
+    .with_pane_output_reader(std::sync::Arc::new(
+        tend::reconcile::tmux_pane_output_fingerprint,
+    ))
     .with_agent_directory(agent_directory);
     let shutdown_rx = shutdown_tx.subscribe();
     let handle = tokio::spawn(runner.run(shutdown_rx));
@@ -2034,6 +2037,50 @@ async fn hydrate_state(cfg: &Config, store: &tend::SharedStore) {
     store.hydrate(initial).await;
 }
 
+/// An idle row for `pane`, rebuilt from its newest prompt in the history.
+fn history_candidate(entry: tend::HistoryEntry, pane: &tend::tmux::PaneInfo) -> tend::Agent {
+    tend::Agent {
+        ask_origin: None,
+        kind: entry.kind,
+        session_id: entry.session_id,
+        surface: None,
+        pane: Some(pane.pane_id.clone()),
+        tmux_socket: pane.socket.clone(),
+        tmux_session: Some(pane.session.clone()),
+        cwd: entry.cwd,
+        pid: None,
+        workload: tend::WorkloadSummary::default(),
+        subagents: Vec::new(),
+        state: tend::AgentState::Idle,
+        last_prompt: Some(entry.prompt),
+        last_prompt_at: Some(entry.at),
+        last_response: None,
+        recap: None,
+        ai_title: None,
+        pending_command: None,
+        last_notification: None,
+        model: entry.model,
+        context_used_pct: None,
+        cost_usd: None,
+        rate_limit_5h_pct: None,
+        rate_limit_5h_resets_at: None,
+        rate_limit_7d_pct: None,
+        rate_limit_7d_resets_at: None,
+        rate_limited_until: None,
+        rate_limit_scope: None,
+        rate_limit_source: None,
+        state_source: None,
+        started_at: entry.at,
+        last_activity_at: entry.at,
+        state_entered_at: entry.at,
+        last_prompt_origin: None,
+        last_event_at: None,
+        last_response_at: None,
+        awaiting_reply: None,
+        working_unverified_since: None,
+    }
+}
+
 /// Bridge `prompts.ndjson` into the live registry on startup.
 ///
 /// `state.json` is the authoritative restart-recovery surface, but the
@@ -2125,45 +2172,7 @@ async fn enrich_from_history(
         {
             continue;
         }
-        candidates.push(tend::Agent {
-            ask_origin: None,
-            kind: entry.kind,
-            session_id: entry.session_id,
-            surface: None,
-            pane: Some(pane.pane_id.clone()),
-            tmux_socket: pane.socket.clone(),
-            tmux_session: Some(pane.session.clone()),
-            cwd: entry.cwd,
-            pid: None,
-            workload: tend::WorkloadSummary::default(),
-            subagents: Vec::new(),
-            state: tend::AgentState::Idle,
-            last_prompt: Some(entry.prompt),
-            last_prompt_at: Some(entry.at),
-            last_response: None,
-            recap: None,
-            ai_title: None,
-            pending_command: None,
-            last_notification: None,
-            model: entry.model,
-            context_used_pct: None,
-            cost_usd: None,
-            rate_limit_5h_pct: None,
-            rate_limit_5h_resets_at: None,
-            rate_limit_7d_pct: None,
-            rate_limit_7d_resets_at: None,
-            rate_limited_until: None,
-            rate_limit_scope: None,
-            rate_limit_source: None,
-            state_source: None,
-            started_at: entry.at,
-            last_activity_at: entry.at,
-            state_entered_at: entry.at,
-            last_prompt_origin: None,
-            last_event_at: None,
-            last_response_at: None,
-            awaiting_reply: None,
-        });
+        candidates.push(history_candidate(entry, pane));
     }
 
     let inserted = store.seed_if_absent(candidates).await;

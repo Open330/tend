@@ -132,12 +132,13 @@ enum TendProjectionEquality {
 
     static func same(_ lhs: TendWorkGroup, _ rhs: TendWorkGroup) -> Bool {
         lhs.identity == rhs.identity && lhs.pipelineRun == rhs.pipelineRun
+            && lhs.ownerHost == rhs.ownerHost && lhs.runHosts == rhs.runHosts
             && same(lhs.participants, rhs.participants, by: same)
     }
 
     /// Every stored property of `FleetWork`; a test counts them, so a new
     /// one cannot be left out unnoticed.
-    static let fleetWorkFields = 18
+    static let fleetWorkFields = 20
 
     static func same(_ lhs: FleetWork, _ rhs: FleetWork) -> Bool {
         same(lhs, rhs, agents: same)
@@ -170,6 +171,7 @@ enum TendProjectionEquality {
             && lhs.since == rhs.since && lhs.handledLimit == rhs.handledLimit
             && lhs.revision == rhs.revision && lhs.lastChange == rhs.lastChange && lhs.lastTurn == rhs.lastTurn
             && lhs.hasLocalRun == rhs.hasLocalRun
+            && lhs.ownerHost == rhs.ownerHost && lhs.runHosts == rhs.runHosts
             && lhs.isOrphanHelper == rhs.isOrphanHelper && lhs.isProbableHelper == rhs.isProbableHelper
             && lhs.isEmptySession == rhs.isEmptySession
             && sameFocus(lhs.focus, rhs.focus)
@@ -192,7 +194,10 @@ extension TendAgent {
             rateLimit7dPercent: rateLimit7dPercent, rateLimit7dResetsAt: rateLimit7dResetsAt,
             rateLimitedUntil: rateLimitedUntil, rateLimitScope: rateLimitScope, rateLimitSource: rateLimitSource,
             startedAt: startedAt, lastActivityAt: stateEnteredAt == nil ? lastActivityAt : nil,
-            stateEnteredAt: stateEnteredAt, workload: nil, subagents: subagents, awaitingReply: awaitingReply
+            stateEnteredAt: stateEnteredAt, workload: nil, subagents: subagents, awaitingReply: awaitingReply,
+            // What Home reads of these is whether the mark holds; every
+            // event moves `lastEventAt`, which alone must not redraw.
+            workingUnverifiedSince: isWorkingUnverified ? workingUnverifiedSince : nil, lastEventAt: nil
         )
     }
 }

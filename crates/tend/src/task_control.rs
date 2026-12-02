@@ -211,7 +211,8 @@ pub fn parse_output(output: &WorkCommandOutput) -> Result<serde_json::Value, Tas
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FinishAction {
-    /// Whether this host holds the accepted result that closed the task.
+    /// Whether this host holds the task's Work record (`owner`) and the
+    /// accepted result that closed it (`accepted`).
     Status,
     /// `tend work pr --dry-run`.
     PrPreview,
@@ -470,8 +471,6 @@ async fn finish_status(
     host: &str,
     socket: &std::path::Path,
 ) -> serde_json::Value {
-    use crate::review::{DispositionKind, ReviewTarget, WorkCloseState};
-
     let show = match crate::ipc::Client::new(socket.to_path_buf())
         .work_record_show_newest(&request.identity, Some(1))
         .await
@@ -479,14 +478,24 @@ async fn finish_status(
         Ok(show) => show,
         Err(error) => return finish_failure(request, host, "refused", error.to_string()),
     };
+    status_answer(&show)
+}
+
+/// `status`'s answer from the task's record: whether this daemon holds the
+/// Work record (`owner`: the owning host a client may send Create PR and
+/// Clean up to), and whether its newest result was accepted and closed it.
+fn status_answer(show: &crate::ipc::WorkShow) -> serde_json::Value {
+    use crate::review::{DispositionKind, ReviewTarget, WorkCloseState};
+
     let run = show.run.as_ref().map(|run| run.generation);
-    let accepted = show.record.is_some_and(|record| record.metadata.stage == crate::work::WorkStage::Done)
+    let owner = show.record.is_some();
+    let accepted = show.record.as_ref().is_some_and(|record| record.metadata.stage == crate::work::WorkStage::Done)
         && show.reviews.last().is_some_and(|item| {
             matches!(&item.target, ReviewTarget::Work { pipeline_generation, .. } if *pipeline_generation == run)
                 && item.disposition.as_ref().is_some_and(|disposition| disposition.kind == DispositionKind::Accepted)
                 && item.work_close.as_ref().is_some_and(|close| close.state == WorkCloseState::Done)
         });
-    serde_json::json!({ "accepted": accepted })
+    serde_json::json!({ "accepted": accepted, "owner": owner })
 }
 
 // The CLI returns a structured error when the branch reached its remote
@@ -579,6 +588,31 @@ pub(crate) async fn finish_remote(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_names_the_owner_only_where_the_work_record_is() {
+        let show = |record: Option<serde_json::Value>| crate::ipc::WorkShow {
+            record: record.map(|record| serde_json::from_value(record).unwrap()),
+            run: None,
+            reviews: Vec::new(),
+            reviews_more: false,
+            reviews_error: None,
+        };
+        // Another host that only runs a pane of the task holds no record.
+        assert_eq!(
+            status_answer(&show(None)),
+            serde_json::json!({"accepted": false, "owner": false})
+        );
+        let record = serde_json::json!({
+            "identity": {"workspace_id": "app", "work_id": "TASK-1"},
+            "metadata": {"updated_at": "2026-12-01T00:00:00Z"},
+            "created_at": "2026-12-01T00:00:00Z",
+        });
+        assert_eq!(
+            status_answer(&show(Some(record))),
+            serde_json::json!({"accepted": false, "owner": true})
+        );
+    }
 
     fn request() -> TaskStartRequest {
         TaskStartRequest {

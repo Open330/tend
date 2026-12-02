@@ -24,6 +24,10 @@ pub(crate) struct Triage<'a> {
     pub(crate) your_turn: Vec<&'a Agent>,
     /// Working or starting: latest activity first.
     pub(crate) working: Vec<&'a Agent>,
+    /// Working by its row, but tend no longer vouches for it
+    /// (`working_unverified_since`): silent for hours on a hookless pane.
+    /// Never counted as Working.
+    pub(crate) unknown: Vec<&'a Agent>,
     /// Idle or stopped within the last day.
     pub(crate) idle_today: usize,
     /// Idle or stopped for longer: Home's "Earlier".
@@ -51,6 +55,9 @@ pub(crate) fn triage(agents: &[Agent], now: OffsetDateTime) -> Triage<'_> {
         match agent.state {
             AgentState::WaitingInput | AgentState::WaitingChoice | AgentState::Error => {
                 out.your_turn.push(agent);
+            }
+            AgentState::Working if agent.working_unverified().is_some() => {
+                out.unknown.push(agent);
             }
             AgentState::Working | AgentState::Starting => out.working.push(agent),
             AgentState::Idle | AgentState::Stopped => {
@@ -328,6 +335,21 @@ pub(crate) fn render_triage(
         }
         rows += 1;
     }
+    if !triage.unknown.is_empty() {
+        // The hint rides in the wide column: the name column would clip it.
+        let mut row = header(format!("Unknown ({})", triage.unknown.len()));
+        row[3] = theme.cell(
+            truncate_cell("Working unverified — tend doctor --observe", prompt_width),
+            TableTone::Dim,
+        );
+        table.add_row(row);
+        for agent in &triage.unknown {
+            let mut row = agent_row(agent);
+            row[1] = theme.cell("unknown", TableTone::Dim);
+            table.add_row(row);
+        }
+        rows += 1;
+    }
 
     let mut out = format!(
         "{} ({local_turn}{suffix})\n",
@@ -514,6 +536,36 @@ mod tests {
             output.contains("1 more session idle > 1 day — `tend status --all` to show"),
             "{output}"
         );
+    }
+
+    #[test]
+    fn a_working_row_tend_no_longer_vouches_for_reads_unknown() {
+        let now = OffsetDateTime::now_utc();
+        let mut silent = agent("silent", AgentState::Working, Duration::hours(50), "resume");
+        silent.working_unverified_since = Some(now - Duration::minutes(5));
+        let busy = agent(
+            "busy",
+            AgentState::Working,
+            Duration::seconds(3),
+            "build it",
+        );
+        let agents = [silent, busy];
+        let triage = triage(&agents, now);
+        assert_eq!(triage.working.len(), 1, "left out of the Working count");
+        assert_eq!(triage.unknown.len(), 1);
+        let panes = [crate::tests::pane("%1", "project")];
+        let output = render_triage(
+            &agents,
+            &panes,
+            &Decisions::default(),
+            now,
+            CliTheme::plain(),
+            120,
+            false,
+        );
+        assert!(output.contains("Working (1)"), "{output}");
+        assert!(output.contains("Unknown (1)"), "{output}");
+        assert!(output.contains("tend doctor --observe"), "{output}");
     }
 
     #[test]

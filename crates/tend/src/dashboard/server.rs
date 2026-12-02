@@ -7780,6 +7780,7 @@ mod tests {
             last_event_at: None,
             last_response_at: None,
             awaiting_reply: None,
+            working_unverified_since: None,
         };
         tx.send(Transition {
             from: AgentState::Starting,
@@ -7898,6 +7899,7 @@ mod tests {
             last_event_at: None,
             last_response_at: None,
             awaiting_reply: None,
+            working_unverified_since: None,
         };
         for _ in 0..5 {
             tx.send(Transition {

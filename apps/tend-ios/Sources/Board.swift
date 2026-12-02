@@ -71,6 +71,7 @@ indirect enum BoardText: Decodable, Hashable, Sendable {
         case "waiting_input": String(localized: "Waiting for input")
         case "waiting_choice": String(localized: "Waiting for choice")
         case "stopped": String(localized: "Stopped")
+        case "unknown": String(localized: "Unknown — tend doctor --observe")
         default: status
         }
     }
@@ -122,7 +123,15 @@ struct BoardAgent: Decodable, Hashable, Sendable, Identifiable {
         since = text(.since).flatMap(Timestamp.parse)
     }
 
-    var agentStatus: AgentStatus { AgentStatus(state: status?.statusName == "asked" ? "waiting_choice" : (state ?? "")) }
+    /// The board's word wins over the raw state: "asked" is a turn that
+    /// asked, "unknown" a Working tendd no longer vouches for.
+    var agentStatus: AgentStatus {
+        switch status?.statusName {
+        case "asked": AgentStatus(state: "waiting_choice")
+        case "unknown": .other
+        default: AgentStatus(state: state ?? "")
+        }
+    }
     var label: String { owner ?? name ?? kind ?? String(localized: "Agent") }
 }
 

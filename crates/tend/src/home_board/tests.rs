@@ -116,6 +116,30 @@ fn solo_agents_take_the_lane_of_their_state() {
 }
 
 #[test]
+fn a_working_row_tend_no_longer_vouches_for_is_unknown_not_working() {
+    let mut silent = agent("u", "%1", "working", "resume", 300);
+    silent["working_unverified_since"] = json!(at(5));
+    // A mark from an earlier stretch of Working is not read.
+    let mut stale_mark = agent("w", "%2", "working", "port the board", 2);
+    stale_mark["working_unverified_since"] = json!(at(60));
+    let b = board(BoardInput {
+        hosts: vec![host(
+            "mba",
+            true,
+            vec![silent, stale_mark],
+            vec![pane("%1", "/w/tend"), pane("%2", "/w/site")],
+        )],
+        ..Default::default()
+    });
+    let running = items(&b, "running");
+    let unit = |id: &str| running.iter().find(|u| u["id"] == id).cloned().unwrap();
+    let unknown = unit("agent:mba:u");
+    assert_eq!(unknown["stages"][0]["state"], "waiting", "not running");
+    assert_eq!(unknown["focus"]["status"]["status"], "unknown");
+    assert_eq!(unit("agent:mba:w")["stages"][0]["state"], "running");
+}
+
+#[test]
 fn a_pipeline_run_groups_its_agents_into_one_unit_with_stages() {
     let mut impl_pane = pane("%1", "/w/tend");
     impl_pane["workspace_id"] = json!("tend");

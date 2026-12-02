@@ -112,6 +112,23 @@ pub(super) fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
         .map_or_else(|| s.len(), |(idx, _)| idx)
 }
 
+/// "2 panes unobserved · 1 Working unknown — tend doctor --observe", or
+/// `None` when Tend sees everything it lists.
+pub(super) fn coverage_gap_line(unobserved: usize, unknown: usize) -> Option<String> {
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    let mut parts = Vec::new();
+    if unobserved > 0 {
+        parts.push(format!(
+            "{unobserved} pane{} unobserved",
+            plural(unobserved)
+        ));
+    }
+    if unknown > 0 {
+        parts.push(format!("{unknown} Working unknown"));
+    }
+    (!parts.is_empty()).then(|| format!("{} — tend doctor --observe", parts.join(" · ")))
+}
+
 /// A transient hint pinned to the footer for ~2 s after a quick action
 /// runs (or fails). Replaces the default keybinding strip while active.
 #[derive(Debug, Clone)]
@@ -255,6 +272,9 @@ pub(crate) struct App {
     /// users know the rows aren't lost — they just aren't actionable from
     /// the picker. Always 0 when `hide_paneless = false`.
     pub paneless_hidden: usize,
+    /// Agent panes Tend does not observe (`tend doctor --observe`), read
+    /// once when Watch opens; `None` until then.
+    pub unobserved_panes: Option<usize>,
     /// Of the `paneless_hidden` agents, how many are blocked on a human
     /// (`WaitingInput` / `WaitingChoice` / `Error`). These would otherwise
     /// be completely invisible — no row, and the plain `+N paneless` footer
@@ -653,6 +673,7 @@ impl App {
             initial_pane: None,
             preview: None,
             paneless_hidden: 0,
+            unobserved_panes: None,
             paneless_attention: 0,
             pane_capture: None,
             window_capture: None,
@@ -2420,6 +2441,17 @@ impl App {
     }
 
     /// Agents the fold currently hides: the footer's `Earlier (N)`.
+    /// The one-line coverage gap: agent panes Tend does not observe, and
+    /// Working rows it no longer vouches for. `None` when there is none.
+    pub(super) fn coverage_gap(&self) -> Option<String> {
+        let unknown = self
+            .current_agents()
+            .iter()
+            .filter(|agent| agent.working_unverified().is_some())
+            .count();
+        coverage_gap_line(self.unobserved_panes.unwrap_or(0), unknown)
+    }
+
     pub(super) fn earlier_hidden(&self) -> usize {
         if self.folds_earlier() && !self.attention_only {
             earlier_agents(&self.topology, OffsetDateTime::now_utc())
@@ -2515,5 +2547,23 @@ impl App {
             level,
             set_at: Instant::now(),
         });
+    }
+}
+
+#[cfg(test)]
+mod coverage_gap_tests {
+    use super::coverage_gap_line;
+
+    #[test]
+    fn the_coverage_gap_is_one_line_or_nothing() {
+        assert_eq!(coverage_gap_line(0, 0), None);
+        assert_eq!(
+            coverage_gap_line(1, 0).as_deref(),
+            Some("1 pane unobserved — tend doctor --observe")
+        );
+        assert_eq!(
+            coverage_gap_line(2, 1).as_deref(),
+            Some("2 panes unobserved · 1 Working unknown — tend doctor --observe")
+        );
     }
 }

@@ -16,13 +16,93 @@ final class TaskFinishModel: ObservableObject {
 
     /// The task's newest result was accepted and closed it.
     @Published private(set) var accepted = false
+    /// The host that said it holds the task's Work record, when the row
+    /// had to ask (`TaskFinishRow.candidates`). Writes go only there.
+    @Published private(set) var owner: TendFleetHostIdentity?
+    /// More than one asked host holds a record for this task, and one has
+    /// an accepted result: no host is sure, so nothing is offered.
+    @Published private(set) var ambiguousOwners: [String] = []
     @Published private(set) var loading = false
     @Published var panel: Panel?
     @Published var outcome: String?
     @Published var openedURL: URL?
     @Published var failure: String?
 
+    /// What `task_finish` status says on one host: whether it holds the
+    /// task's Work record and an accepted result. An older tendd says only
+    /// `accepted`, which it can only say about its own record.
+    struct OwnerStatus: Decodable, Equatable {
+        let accepted: Bool
+        var owner: Bool?
+        var holdsRecord: Bool { owner == true || accepted }
+        /// Said outright that it holds no record of this task. An older
+        /// tendd never says so, and silence never does.
+        var deniesRecord: Bool { owner == false && !accepted }
+    }
+
+    /// Ask each candidate host whether it holds the task's Work record, and
+    /// adopt the one that does. None, or more than one: no owner, so no
+    /// write is offered (`ambiguousOwners` names them when one accepted).
+    func resolve(_ identity: TendWorkIdentity, candidates: [TendFleetHostIdentity], model: AppModel) async {
+        let client = model.client
+        let answers = await withTaskGroup(of: (TendFleetHostIdentity, OwnerStatus?).self) { group in
+            for candidate in candidates {
+                group.addTask {
+                    let status: OwnerStatus? = try? await client.taskFinish(
+                        "status", identity: identity, host: candidate.local ? nil : candidate.alias
+                    )
+                    return (candidate, status)
+                }
+            }
+            var answers: [(TendFleetHostIdentity, OwnerStatus?)] = []
+            for await answer in group { answers.append(answer) }
+            return answers
+        }
+        guard !Task.isCancelled else { return }
+        let decision = Self.owner(answers)
+        adopt(owner: decision.owner)
+        accepted = decision.accepted
+        ambiguousOwners = decision.ambiguous
+    }
+
+    /// A preview was made against one owner; when authority moves or is
+    /// lost, it and its outcome no longer apply.
+    private func adopt(owner next: TendFleetHostIdentity?) {
+        if next?.alias != owner?.alias || next == nil {
+            panel = nil
+            outcome = nil
+            openedURL = nil
+        }
+        owner = next
+    }
+
+    /// The owner among the hosts' answers: one host holding the record,
+    /// and every other candidate saying outright that it holds none. A
+    /// host that did not answer, or an older tendd that cannot say, could
+    /// hold one too, so then no host is the owner.
+    nonisolated static func owner(
+        _ answers: [(TendFleetHostIdentity, OwnerStatus?)]
+    ) -> (owner: TendFleetHostIdentity?, accepted: Bool, ambiguous: [String]) {
+        let holders = answers.compactMap { host, status in status.flatMap { $0.holdsRecord ? (host, $0) : nil } }
+        let others = answers.filter { host, _ in !holders.contains { $0.0.alias == host.alias } }
+        if holders.count == 1, let only = holders.first, others.allSatisfy({ $0.1?.deniesRecord == true }) {
+            return (only.0, only.1.accepted, [])
+        }
+        let ambiguous = holders.count > 1 && holders.contains { $0.1.accepted }
+        return (nil, false, ambiguous ? holders.map(\.0.alias).sorted() : [])
+    }
+
+    /// The host `check` last read, so a preview made against another one
+    /// is dropped.
+    private var checkedHost: String??
+
     func check(_ identity: TendWorkIdentity, host: String?, model: AppModel) async {
+        if let checkedHost, checkedHost != host {
+            panel = nil
+            outcome = nil
+            openedURL = nil
+        }
+        checkedHost = .some(host)
         if let host {
             struct Status: Decodable { let accepted: Bool }
             guard let status: Status = try? await model.client.taskFinish("status", identity: identity, host: host),
@@ -97,24 +177,45 @@ struct TaskFinishRow: View {
     /// Changes when the task's open results do, so an Accept on its card
     /// is read back here.
     var refresh: String = ""
+    /// The host that holds the task's Work record, when the caller knows;
+    /// nil with no `candidates` is this Mac.
     var host: TendFleetHostIdentity?
-    private var remote: String? { host.flatMap { $0.local ? nil : $0.alias } }
-    private var destination: String { host?.alias ?? String(localized: "this Mac") }
-    var targetID: String { "\(remote ?? "")|\(identity.id)" }
+    /// Hosts that may hold the record, when the caller does not know which
+    /// (`FleetWork.ownerCandidates`): each is asked, and only a single
+    /// holder is written to.
+    var candidates: [TendFleetHostIdentity] = []
     @StateObject private var finish = TaskFinishModel()
+    private var resolving: Bool { host == nil && !candidates.isEmpty }
+    /// Where finishing runs: the given host, the one that answered, or
+    /// this Mac.
+    private var owner: TendFleetHostIdentity? { resolving ? finish.owner : host }
+    private var remote: String? { owner.flatMap { $0.local ? nil : $0.alias } }
+    private var destination: String {
+        guard let owner, !owner.local else { return String(localized: "this Mac") }
+        return owner.alias
+    }
+    var targetID: String { "\(remote ?? "")|\(identity.id)|\(candidates.map(\.alias).joined(separator: ","))" }
 
     var body: some View {
         Group {
-            if finish.accepted {
+            if resolving, !finish.ambiguousOwners.isEmpty {
+                Label(
+                    String(localized: "This task has a record on \(finish.ambiguousOwners.joined(separator: ", ")). Finish it on the host that started it."),
+                    systemImage: "questionmark.circle"
+                )
+                .font(TendType.meta)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            } else if finish.accepted, !resolving || owner != nil {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Image(systemName: "checkmark.circle.fill")
                             .foregroundStyle(.green)
-                        Text("Accepted. This task is done.")
+                        Text("Accepted on \(destination). This task is done.")
                             .font(TendType.detail.weight(.medium))
                             .frame(maxWidth: .infinity, alignment: .leading)
                         if finish.loading { ProgressView().controlSize(.small) }
-                        if remote == nil || host?.mode == "control" {
+                        if remote == nil || owner?.mode == "control" {
                             Button("Create PR…") { Task { await finish.preview("pr", identity, host: remote, model: model) } }
                                 .buttonStyle(.tendSecondary)
                                 .controlSize(.small)
@@ -131,7 +232,7 @@ struct TaskFinishRow: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    if remote == nil || host?.mode == "control", let panel = finish.panel { panelView(panel) }
+                    if remote == nil || owner?.mode == "control", let panel = finish.panel { panelView(panel) }
                     if let outcome = finish.outcome {
                         HStack(spacing: 6) {
                             Text(outcome)
@@ -155,8 +256,12 @@ struct TaskFinishRow: View {
                 .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
         }
-        .task(id: "\(identity.id)|\(destination)|\(host?.state ?? "")|\(refresh)") {
-            await finish.check(identity, host: remote, model: model)
+        .task(id: "\(identity.id)|\(host?.alias ?? "")|\(host?.state ?? "")|\(candidates.map { "\($0.alias):\($0.state)" })|\(refresh)") {
+            if resolving {
+                await finish.resolve(identity, candidates: candidates, model: model)
+            } else {
+                await finish.check(identity, host: remote, model: model)
+            }
         }
     }
 
