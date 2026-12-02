@@ -412,13 +412,7 @@ fn waits_outside(card: &Value, now: OffsetDateTime) -> bool {
         && deadline(card).is_none_or(|at| at > now)
 }
 
-fn apply(
-    board: &mut Value,
-    marks: Option<&Marks>,
-    decide_only: bool,
-    person: Option<&str>,
-    now: OffsetDateTime,
-) {
+fn take_host_audiences(board: &mut Value) -> HashMap<String, Value> {
     let mut audiences = HashMap::new();
     for host in board["decision_hosts"].as_array_mut().into_iter().flatten() {
         let people = host
@@ -431,6 +425,17 @@ fn apply(
             }
         }
     }
+    audiences
+}
+
+fn apply(
+    board: &mut Value,
+    marks: Option<&Marks>,
+    decide_only: bool,
+    person: Option<&str>,
+    now: OffsetDateTime,
+) {
+    let audiences = take_host_audiences(board);
     let mut deferred = Vec::new();
     let mut turn = Vec::new();
     let mut fyi = Vec::new();
