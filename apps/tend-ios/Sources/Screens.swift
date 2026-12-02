@@ -233,11 +233,8 @@ struct TendApp: App {
                 // the environment itself (`@EnvironmentObject`).
                 RootView()
                     .environment(model)
-                    // The icon says Your turn's number, as the tab and every
-                    // other client do (COUNTS.md); tendd's pushes carry the
-                    // same number, and the app sets it from its own read
-                    // too, since APNs may drop or reorder updates.
-                    .onChange(of: model.badgeCount) { _, count in
+                    // The icon uses the same full queue total as APNs.
+                    .onChange(of: model.iconBadgeCount) { _, count in
                         if model.notificationsWanted {
                             UNUserNotificationCenter.current().setBadgeCount(count)
                         }

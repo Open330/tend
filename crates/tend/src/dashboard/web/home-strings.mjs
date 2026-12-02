@@ -1270,12 +1270,18 @@ export function stringsFor(lang) {
   return lang === "ko" ? KO : EN;
 }
 
+const relativeTimeFormats = new Map();
+
 /// "4 min. ago" / "4분 전", as the Mac's abbreviated relative dates read.
 export function relativeTime(iso, now = Date.now(), lang = "en") {
   const then = Date.parse(iso || "");
   if (!Number.isFinite(then)) return "";
   const seconds = Math.round((then - now) / 1000);
-  const format = new Intl.RelativeTimeFormat(lang, { numeric: "always", style: "short" });
+  let format = relativeTimeFormats.get(lang);
+  if (!format) {
+    format = new Intl.RelativeTimeFormat(lang, { numeric: "always", style: "short" });
+    relativeTimeFormats.set(lang, format);
+  }
   const abs = Math.abs(seconds);
   if (abs < 60) return format.format(Math.min(0, seconds), "second");
   if (abs < 3600) return format.format(Math.round(seconds / 60), "minute");

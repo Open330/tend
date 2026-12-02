@@ -135,6 +135,11 @@ pub(super) async fn older(
             if let Some(error) = refuse_agent_caller(ctx, conn, "Bulk Older").await {
                 return Ok(Flow::Respond(Response::err(error)));
             }
+            if let Err(error) =
+                action.verify_fleet_node(crate::worktree_change::local_node().as_deref())
+            {
+                return Ok(Flow::Respond(Response::err(error)));
+            }
             match Box::pin(collaboration::older::on_host(
                 &ctx.collaboration,
                 &ctx.store,

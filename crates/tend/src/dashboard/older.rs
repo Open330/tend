@@ -2,12 +2,13 @@
 
 use std::{
     collections::{BTreeMap, HashSet},
-    sync::LazyLock,
+    sync::{Arc, LazyLock},
 };
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use hmac::{Hmac, Mac as _};
 use time::OffsetDateTime;
+use tokio::sync::Mutex;
 
 use axum::{
     extract::State,
@@ -47,42 +48,72 @@ static PREVIEW_KEY: LazyLock<[u8; 32]> = LazyLock::new(|| {
 
 const PREVIEW_LIFETIME: i64 = 3600;
 
-fn preview_mac(operator: &Operator<'_>, expires: i64, items: &[Target]) -> Hmac<sha2::Sha256> {
+// The signature expires with the process key or its timestamp. Keep the owner's
+// receipts for that same window, serializing retries only for the same host/batch.
+type HostReceipts = Arc<Mutex<Vec<Receipt>>>;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+struct PreviewId {
+    expires: i64,
+    nonce: uuid::Uuid,
+}
+
+#[derive(Default)]
+pub(super) struct ConfirmationReceipts {
+    hosts: Mutex<BTreeMap<(PreviewId, String), HostReceipts>>,
+}
+
+impl ConfirmationReceipts {
+    async fn for_host(&self, preview: PreviewId, host: &str) -> HostReceipts {
+        let mut hosts = self.hosts.lock().await;
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        while hosts
+            .first_key_value()
+            .is_some_and(|((id, _), _)| id.expires <= now)
+        {
+            hosts.pop_first();
+        }
+        hosts.entry((preview, host.into())).or_default().clone()
+    }
+}
+
+fn preview_mac(operator: &Operator<'_>, id: PreviewId, items: &[Target]) -> Hmac<sha2::Sha256> {
     let mut mac = Hmac::new_from_slice(&*PREVIEW_KEY).expect("valid HMAC key length");
     let material = (
         operator.profile,
         operator.decide_only,
         operator.credential,
         operator.surface,
-        expires,
+        id,
         items,
     );
     mac.update(&serde_json::to_vec(&material).expect("Older targets serialize"));
     mac
 }
 
-pub(super) fn sign(operator: &Operator<'_>, items: &[Target]) -> String {
-    let expires = OffsetDateTime::now_utc().unix_timestamp() + PREVIEW_LIFETIME;
-    let signature = URL_SAFE_NO_PAD.encode(
-        preview_mac(operator, expires, items)
-            .finalize()
-            .into_bytes(),
-    );
-    format!("{expires}.{signature}")
+fn sign(operator: &Operator<'_>, items: &[Target]) -> String {
+    let id = PreviewId {
+        expires: OffsetDateTime::now_utc().unix_timestamp() + PREVIEW_LIFETIME,
+        nonce: uuid::Uuid::new_v4(),
+    };
+    let signature =
+        URL_SAFE_NO_PAD.encode(preview_mac(operator, id, items).finalize().into_bytes());
+    format!("{}.{}.{signature}", id.expires, id.nonce)
 }
 
-fn validates(operator: &Operator<'_>, items: &[Target], confirmation: &str) -> bool {
-    let Some((expires, signature)) = confirmation.split_once('.') else {
-        return false;
+fn verify(operator: &Operator<'_>, items: &[Target], confirmation: &str) -> Option<PreviewId> {
+    let (expires, rest) = confirmation.split_once('.')?;
+    let (nonce, signature) = rest.split_once('.')?;
+    let id = PreviewId {
+        expires: expires.parse().ok()?,
+        nonce: nonce.parse().ok()?,
     };
-    let (Ok(expires), Ok(signature)) = (expires.parse::<i64>(), URL_SAFE_NO_PAD.decode(signature))
-    else {
-        return false;
-    };
-    expires > OffsetDateTime::now_utc().unix_timestamp()
-        && preview_mac(operator, expires, items)
+    let signature = URL_SAFE_NO_PAD.decode(signature).ok()?;
+    (id.expires > OffsetDateTime::now_utc().unix_timestamp()
+        && preview_mac(operator, id, items)
             .verify_slice(&signature)
-            .is_ok()
+            .is_ok())
+    .then_some(id)
 }
 
 pub(super) async fn handler(
@@ -119,69 +150,128 @@ pub(crate) async fn run(
         None => Vec::new(),
     };
     let local = local_alias(&hosts);
-    let (confirm, groups) = match request {
+    let (confirmation, groups) = match request {
         Request::Preview { selection } => {
             let board =
                 home::scoped_board(state, 100, operator.profile, operator.decide_only).await;
-            (false, preview_groups(&board, selection, &local))
+            let groups = preview_groups(&board, selection, &local)?
+                .into_iter()
+                .map(|(alias, items)| {
+                    let node = hosts
+                        .iter()
+                        .find(|h| h.alias == alias)
+                        .and_then(|h| h.node_id.clone());
+                    ((alias, node), items)
+                })
+                .collect();
+            (None, groups)
         }
         Request::Confirm {
             items,
             confirmation,
         } => {
-            if !validates(operator, &items, &confirmation) {
-                return Err(
-                    "This Older preview is invalid or expired. Preview the items again.".into(),
-                );
-            }
+            let preview = verify(operator, &items, &confirmation)
+                .ok_or("This Older preview is invalid or expired. Preview the items again.")?;
             let mut groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
             let mut seen = HashSet::new();
             for target in items {
-                let host = if target.host == "this host" {
-                    local.clone()
-                } else {
-                    target.host
-                };
-                if !seen.insert((host.clone(), target.item.id.clone())) {
+                if !seen.insert((target.host.clone(), target.item.id.clone())) {
                     return Err("each question may be listed once per host".into());
                 }
-                groups.entry(host).or_default().push(target.item);
+                groups
+                    .entry((target.host, target.node_id))
+                    .or_default()
+                    .push(target.item);
             }
-            (true, groups)
+            (Some(preview), groups)
         }
     };
-    let replies = futures::future::join_all(groups.into_iter().map(|(alias, items)| {
+    let replies = futures::future::join_all(groups.into_iter().map(|((alias, node_id), items)| {
         let host = hosts.iter().find(|host| host.alias == alias);
         let is_local = alias == local;
         async move {
             let action = OnHost {
+                node_id: node_id.clone(),
                 items,
-                confirm,
+                confirm: confirmation.is_some(),
                 actor: operator.actor.into(),
                 surface: operator.surface.into(),
             };
-            let items = on_host(state, is_local, host, action).await;
-            HostReceipt { host: alias, items }
+            let items = match confirmation {
+                Some(preview) => {
+                    let cache = state.older_receipts.for_host(preview, &alias).await;
+                    confirm_on_host(state, is_local, host, action, &cache).await
+                }
+                None => on_host(state, is_local, host, action).await,
+            };
+            HostReceipt {
+                host: alias,
+                node_id,
+                items,
+            }
         }
     }))
     .await;
     let mut outcome = Outcome::new(replies);
-    if confirm {
+    if confirmation.is_some() {
         decisions::audit(state.decision_audit.as_ref(), json!({
             "at": time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).ok(),
             "by": operator.actor, "action": "close_older", "surface": operator.surface, "outcome": outcome,
         })).await;
     } else {
-        outcome.confirmation = Some(sign(operator, &outcome.eligible()));
+        sign_preview(operator, &mut outcome);
     }
     Ok(outcome)
+}
+
+fn sign_preview(operator: &Operator<'_>, outcome: &mut Outcome) {
+    use super::server::CONTROL_BODY_LIMIT_BYTES;
+
+    // Include the signature and request envelope in the same body limit
+    // enforced by the confirmation endpoint.
+    let envelope = serde_json::to_vec(&Request::Confirm {
+        items: Vec::new(),
+        confirmation: sign(operator, &[]),
+    })
+    .expect("Older confirmation serializes");
+    let mut remaining = CONTROL_BODY_LIMIT_BYTES - envelope.len();
+    let eligible = outcome.eligible();
+    let mut signed = Vec::new();
+    for (receipt, target) in outcome
+        .hosts
+        .iter_mut()
+        .flat_map(|host| host.items.iter_mut())
+        .filter(|receipt| receipt.status == Status::Eligible)
+        .zip(eligible)
+    {
+        let body = serde_json::to_string(&target).expect("Older target serializes");
+        // Allow a comma and clients that escape slashes or Unicode.
+        let bytes = 1 + body
+            .chars()
+            .map(|ch| match ch {
+                '/' => 2,
+                ascii if ascii.is_ascii() => 1,
+                other => 6 * other.len_utf16(),
+            })
+            .sum::<usize>();
+        if bytes <= remaining {
+            remaining -= bytes;
+            signed.push(target);
+        } else {
+            receipt.status = Status::Kept;
+            receipt.reason =
+                Some("This batch is full. Preview the remaining items afterward.".into());
+            outcome.kept += 1;
+        }
+    }
+    outcome.confirmation = Some(sign(operator, &signed));
 }
 
 fn preview_groups(
     board: &Value,
     selection: Option<Vec<Selection>>,
     local: &str,
-) -> BTreeMap<String, Vec<Fence>> {
+) -> Result<BTreeMap<String, Vec<Fence>>, String> {
     let selected = selection.map(|items| {
         items
             .into_iter()
@@ -233,7 +323,46 @@ fn preview_groups(
             });
         }
     }
-    groups
+    if let Some(selected) = selected {
+        let found: usize = groups.values().map(Vec::len).sum();
+        if found != selected.len() {
+            return Err(
+                "The Older selection changed or could not be verified. Refresh and preview again."
+                    .into(),
+            );
+        }
+    }
+    Ok(groups)
+}
+
+async fn confirm_on_host(
+    state: &AppState,
+    local: bool,
+    host: Option<&FleetHostSnapshot>,
+    mut action: OnHost,
+    cache: &Mutex<Vec<Receipt>>,
+) -> Vec<Receipt> {
+    let mut prior = cache.lock().await;
+    if prior.is_empty() {
+        *prior = on_host(state, local, host, action).await;
+    } else {
+        action.items = prior
+            .iter()
+            .filter(|r| r.status == Status::Unconfirmed)
+            .map(|r| r.item.clone())
+            .collect();
+        if !action.items.is_empty() {
+            let replies = on_host(state, local, host, action).await;
+            for (slot, receipt) in prior
+                .iter_mut()
+                .filter(|r| r.status == Status::Unconfirmed)
+                .zip(replies)
+            {
+                *slot = receipt;
+            }
+        }
+    }
+    prior.clone()
 }
 
 async fn on_host(
@@ -242,20 +371,23 @@ async fn on_host(
     host: Option<&FleetHostSnapshot>,
     action: OnHost,
 ) -> Vec<Receipt> {
-    let failure = |reason: &str, unconfirmed: bool| {
+    let failure = |reason: &str| {
         action
             .items
             .iter()
             .cloned()
-            .map(|item| {
-                let mut receipt = Receipt::kept(item, reason);
-                if unconfirmed {
-                    receipt.status = Status::Unconfirmed;
-                }
-                receipt
-            })
+            .map(|item| Receipt::unavailable(item, reason, action.confirm))
             .collect()
     };
+    // Only the in-process, standalone dashboard can act without a Fleet node.
+    if let Some(host) = host {
+        let current = host.node_id.as_ref().map(crate::NodeId::as_str);
+        if let Err(reason) = action.verify_fleet_node(current) {
+            return failure(reason);
+        }
+    } else if state.fleet.is_some() || action.node_id.is_some() {
+        return failure("host no longer configured");
+    }
     if local {
         return match crate::collaboration::older::on_host(
             &state.collaboration,
@@ -266,14 +398,14 @@ async fn on_host(
         .await
         {
             Ok(receipts) => receipts,
-            Err(error) => failure(&error, false),
+            Err(error) => failure(&error),
         };
     }
     let Some((fleet, host)) = state.fleet.as_ref().zip(host) else {
-        return failure("host no longer configured", false);
+        return failure("host no longer configured");
     };
     if host.state != FleetHostState::Online {
-        return failure("host is unreachable", false);
+        return failure("host is unreachable");
     }
     if host.mode != HostAccessMode::Control
         || !host
@@ -281,7 +413,7 @@ async fn on_host(
             .iter()
             .any(|cap| cap == FLEET_DECISION_OLDER_CAPABILITY)
     {
-        return failure("host does not allow Bulk Older over Fleet", false);
+        return failure("host does not allow Bulk Older over Fleet");
     }
     match fleet
         .execute(
@@ -297,16 +429,11 @@ async fn on_host(
             .decision_older
             .filter(|receipts| exact_receipts(&action, receipts))
             .map_or_else(
-                || {
-                    failure(
-                        "host did not account for the listed questions",
-                        action.confirm,
-                    )
-                },
+                || failure("host did not account for the listed questions"),
                 <[_]>::into_vec,
             ),
-        Ok(_) => failure("host refused the request", false),
-        Err(error) => failure(&error, action.confirm),
+        Ok(_) => failure("host refused the request"),
+        Err(error) => failure(&error),
     }
 }
 
@@ -318,9 +445,8 @@ fn exact_receipts(action: &OnHost, receipts: &[Receipt]) -> bool {
         receipt.item == *item
             && match receipt.status {
                 Status::Eligible => !action.confirm && receipt.title.is_some(),
-                Status::Removed => action.confirm,
+                Status::Removed | Status::Unconfirmed => action.confirm,
                 Status::Kept => true,
-                Status::Unconfirmed => false,
             }
     })
 }
@@ -328,6 +454,68 @@ fn exact_receipts(action: &OnHost, receipts: &[Receipt]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_preview_accounts_for_every_explicit_selection() {
+        let board = json!({"lanes": {"needs_you": {"groups": [{"items": [{
+            "older": true, "host": "here",
+            "entry": {"kind": "human_request", "request_id": "rq_local", "generation": 7}
+        }]}]}}});
+        let present = Selection {
+            host: "this host".into(),
+            id: "rq_local".into(),
+        };
+        let missing = Selection {
+            host: "offline".into(),
+            id: "rq_unavailable".into(),
+        };
+        let preview = preview_groups(&board, Some(vec![present.clone()]), "here").unwrap();
+        assert_eq!(preview["here"].len(), 1);
+        assert!(preview_groups(&board, Some(vec![present, missing]), "here").is_err());
+    }
+
+    #[test]
+    fn a_large_older_preview_signs_only_a_confirmable_batch() {
+        let operator = Operator {
+            profile: "owner",
+            decide_only: false,
+            actor: "web:owner",
+            credential: "signed-in-account",
+            surface: "web",
+        };
+        let hosts = (0..8)
+            .map(|host_index| HostReceipt {
+                host: format!("fixture-호스트-{host_index:02}"),
+                node_id: Some(crate::NodeId::generate()),
+                items: (0..100)
+                    .map(|item_index| Receipt {
+                        item: Fence {
+                            id: format!("fixture-question-with-a-long-id-{item_index:04}"),
+                            kind: Kind::Question,
+                            generation: 7,
+                        },
+                        status: Status::Eligible,
+                        title: Some("Older question".into()),
+                        reason: None,
+                    })
+                    .collect(),
+            })
+            .collect();
+        let mut outcome = Outcome::new(hosts);
+        sign_preview(&operator, &mut outcome);
+        let items = outcome.eligible();
+        let confirmation = outcome.confirmation.unwrap();
+        assert!(outcome.kept > 0);
+        assert_eq!(items.len() + outcome.kept, 800);
+        assert!(verify(&operator, &items, &confirmation).is_some());
+        let request = Request::Confirm {
+            items,
+            confirmation,
+        };
+        let body = serde_json::to_string(&request).unwrap();
+        let escaped = body.replace("호스트", "\\ud638\\uc2a4\\ud2b8");
+        assert!(escaped.len() <= super::super::server::CONTROL_BODY_LIMIT_BYTES);
+    }
 
     #[test]
     fn an_older_preview_is_bound_to_its_exact_operator_and_scope() {
@@ -340,6 +528,7 @@ mod tests {
         };
         let items = vec![Target {
             host: "local".into(),
+            node_id: Some(crate::NodeId::generate()),
             item: Fence {
                 id: "rv_result".into(),
                 kind: Kind::Result,
@@ -347,8 +536,14 @@ mod tests {
             },
         }];
         let confirmation = sign(&operator, &items);
-        assert!(validates(&operator, &items, &confirmation));
-        assert!(!validates(&operator, &[], &confirmation));
+        assert!(verify(&operator, &items, &confirmation).is_some());
+        assert!(verify(&operator, &[], &confirmation).is_none());
+        assert_ne!(sign(&operator, &items), confirmation);
+        let mut changed = items.clone();
+        for node in [None, Some(crate::NodeId::generate())] {
+            changed[0].node_id = node;
+            assert!(verify(&operator, &changed, &confirmation).is_none());
+        }
         for other in [
             Operator {
                 profile: "other",
@@ -367,7 +562,7 @@ mod tests {
                 ..operator
             },
         ] {
-            assert!(!validates(&other, &items, &confirmation));
+            assert!(verify(&other, &items, &confirmation).is_none());
         }
     }
 }

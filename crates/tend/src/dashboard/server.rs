@@ -89,7 +89,7 @@ const AGENTS_BY_STATE_CACHE_TTL: Duration = Duration::from_secs(1);
 
 const TIMELINE_SUMMARY_CACHE_TTL: Duration = Duration::from_secs(15);
 const TIMELINE_SUMMARY_CACHE_CAPACITY: usize = 16;
-const CONTROL_BODY_LIMIT_BYTES: usize = 64 * 1024;
+pub(super) const CONTROL_BODY_LIMIT_BYTES: usize = 64 * 1024;
 
 /// Cached `agents_by_state` histogram with the wall-clock instant it
 /// was computed. Lives inside [`AppState`] behind a `tokio::sync::Mutex`
@@ -171,6 +171,7 @@ pub struct AppState {
     pub(in crate::dashboard) reviews: crate::review::ReviewStore,
     /// Where decisions made from the web are audited, one JSON line each.
     pub(in crate::dashboard) decision_audit: Option<PathBuf>,
+    pub(super) older_receipts: Arc<super::older::ConfirmationReceipts>,
     /// The node id `/api/proof` binds its answer to. `None` reads this
     /// host's `host-id` file (tests set one so they never touch it).
     pub(in crate::dashboard) proof_node: Option<String>,
@@ -246,6 +247,7 @@ impl AppState {
             stats_config: StatsConfig::default(),
             fleet: None,
             decision_audit: None,
+            older_receipts: Arc::default(),
             proof_node: None,
             devices: super::devices::Devices::memory(),
             home_sources: crate::home_board::HomeSources::default(),
@@ -1448,6 +1450,15 @@ async fn fleet_command_handler(
         )
             .into_response();
     }
+    if matches!(request.operation, FleetOperation::DecisionOlder { .. }) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(
+                json!({ "error": "preview and confirm Older items through /api/decisions/older" }),
+            ),
+        )
+            .into_response();
+    }
     // Keep and Close all carry the person too: only the audited
     // `/api/decisions/keep` and `/api/decisions/close-unanswerable` routes
     // send them.
@@ -1455,7 +1466,6 @@ async fn fleet_command_handler(
         request.operation,
         FleetOperation::DecisionKeep { .. }
             | FleetOperation::DecisionCloseUnanswerable { .. }
-            | FleetOperation::DecisionOlder { .. }
             | FleetOperation::DecisionSeen { .. }
     ) {
         return (
@@ -3803,102 +3813,221 @@ mod tests {
         assert_eq!(approval.credential, ApprovalCredential::OperatorToken);
     }
 
-    /// Fleet hosts in the decision queue: what each covers, a control host's
-    /// console question answered over Fleet, and every way a remote answer
-    /// is refused before anything is sent.
+    fn older_request(path: &str, body: &Value, authenticated: bool) -> Request<Body> {
+        let mut builder = Request::post(path).header(header::CONTENT_TYPE, "application/json");
+        if authenticated {
+            builder = builder.header(header::AUTHORIZATION, "Bearer older-test");
+        }
+        builder.body(Body::from(body.to_string())).unwrap()
+    }
+
     #[tokio::test]
-    async fn bulk_older_reports_the_owner_and_keeps_unreachable_items() {
-        use crate::collaboration::older::{Outcome, Receipt, Status, Target};
+    async fn bulk_older_requires_the_dedicated_web_route() {
+        let (fleet, mut commands) = FleetRuntime::new(Arc::new(crate::fleet::FleetStore::new()));
+        let app = router(state_with_token("older-test").with_fleet(Some(fleet)));
+        for confirm in [false, true] {
+            let body = json!({"operation": {"kind": "decision_older", "action": {
+                "node_id": crate::NodeId::generate(), "confirm": confirm,
+                "items": [], "actor": "someone else", "surface": "web"
+            }}});
+            let response = app
+                .clone()
+                .oneshot(older_request("/api/fleet/owner/command", &body, true))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert!(body_json(response).await["error"]
+                .as_str()
+                .unwrap()
+                .contains("/api/decisions/older"));
+        }
+        drop(app);
+        assert!(commands.recv().await.is_none());
+    }
+
+    async fn older_fixture_relay(
+        mut commands: crate::fleet::FleetCommandReceiver,
+        expected: BTreeMap<&str, crate::NodeId>,
+    ) -> BTreeMap<String, usize> {
+        use crate::collaboration::older::{Receipt, Status};
+        use crate::fleet::FleetCommandResult;
+
+        let mut attempts = BTreeMap::<String, usize>::new();
+        while let Some(command) = commands.recv().await {
+            let result = match command.operation {
+                FleetOperation::DecisionQueue { .. } => {
+                    let question = |id| {
+                        json!({
+                            "kind": "human_request", "request_id": id, "generation": 8, "body": "Old question",
+                            "from_session_id": "agent", "from_pane": "%1", "created_at": "2020-01-01T00:00:00Z"
+                        })
+                    };
+                    let mut items = vec![question("same-id")];
+                    if command.host == "owner" {
+                        items.push(question("now-kept"));
+                    }
+                    FleetCommandResult::decision_queue(
+                        serde_json::from_value(json!({"items": items})).unwrap(),
+                    )
+                }
+                FleetOperation::DecisionOlder { action } => {
+                    assert_eq!(
+                        action.node_id.as_ref().unwrap(),
+                        &expected[command.host.as_str()]
+                    );
+                    if action.confirm {
+                        let count = attempts.entry(command.host.clone()).or_default();
+                        *count += 1;
+                        if command.host == "intermittent" && *count == 1 {
+                            // Simulate a committed closure whose reply was lost.
+                            drop(command.reply);
+                            continue;
+                        }
+                    }
+                    let receipts = action
+                        .items
+                        .into_iter()
+                        .map(|item| {
+                            if action.confirm && item.id == "now-kept" {
+                                return Receipt::kept(item, "asker is still live");
+                            }
+                            Receipt {
+                                item,
+                                title: Some(command.host.clone()),
+                                reason: None,
+                                status: if action.confirm {
+                                    Status::Removed
+                                } else {
+                                    Status::Eligible
+                                },
+                            }
+                        })
+                        .collect();
+                    FleetCommandResult::decision_older(receipts)
+                }
+                other => panic!("unexpected Older command {other:?}"),
+            };
+            command.reply.send(Ok(result)).unwrap();
+        }
+        attempts
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // Follow one signed preview through a lost reply, a replacement, and owner recovery.
+    async fn bulk_older_retries_only_unconfirmed_items_on_the_previewed_nodes() {
+        use crate::collaboration::older::{Outcome, Status};
         use crate::fleet::{
-            FleetCommandResult, FleetHostState, HostAccessMode, FLEET_DECISION_OLDER_CAPABILITY,
+            FleetHostState, HostAccessMode, FLEET_DECISION_OLDER_CAPABILITY,
+            FLEET_DECISION_QUEUE_CAPABILITY,
         };
 
         let store = Arc::new(crate::fleet::FleetStore::new());
-        for (alias, state, mode) in [
-            ("owner", FleetHostState::Online, HostAccessMode::Control),
-            ("offline", FleetHostState::Offline, HostAccessMode::Control),
-            ("observe", FleetHostState::Online, HostAccessMode::Observe),
+        let owner = crate::NodeId::generate();
+        let intermittent = crate::NodeId::generate();
+        for (alias, node_id) in [
+            ("owner", Some(owner.clone())),
+            ("intermittent", Some(intermittent.clone())),
+            ("unknown", None),
+            ("observe", Some(crate::NodeId::generate())),
         ] {
             let mut host = fleet_host(alias, "test");
-            host.state = state;
-            host.mode = mode;
-            host.capabilities
-                .push(FLEET_DECISION_OLDER_CAPABILITY.into());
+            host.node_id = node_id;
+            host.mode = if alias == "observe" {
+                HostAccessMode::Observe
+            } else {
+                HostAccessMode::Control
+            };
+            host.capabilities = vec![
+                FLEET_DECISION_QUEUE_CAPABILITY.into(),
+                FLEET_DECISION_OLDER_CAPABILITY.into(),
+            ];
             store.upsert_host(host).await;
         }
-        let (fleet, mut commands) = FleetRuntime::new(store);
-        let listener = tokio::spawn(async move {
-            let command = commands.recv().await.unwrap();
-            assert_eq!(command.host, "owner");
-            let FleetOperation::DecisionOlder { action } = command.operation else {
-                panic!("expected Older on the owning host");
-            };
-            assert!(action.confirm);
-            assert_eq!(action.items.len(), 1);
-            assert_eq!(action.items[0].generation, 8);
-            let mut receipt = Receipt::kept(action.items[0].clone(), "fixture");
-            receipt.status = Status::Removed;
-            receipt.reason = None;
-            command
-                .reply
-                .send(Ok(FleetCommandResult::decision_older(vec![receipt])))
-                .unwrap();
-        });
+        let (fleet, commands) = FleetRuntime::new(store.clone());
         let app = router(state_with_token("older-test").with_fleet(Some(fleet)));
-        let items: Vec<Target> = serde_json::from_value(json!([
-            {"host": "owner", "item": {"id": "question-a", "kind": "question", "generation": 8}},
-            {"host": "offline", "item": {"id": "question-b", "kind": "question", "generation": 2}},
-            {"host": "observe", "item": {"id": "question-c", "kind": "question", "generation": 0}}
-        ]))
-        .unwrap();
-        let operator = super::super::older::Operator {
-            profile: "owner",
-            decide_only: false,
-            actor: "web:token",
-            credential: r#"{"credential":"token"}"#,
-            surface: "web",
+        let post = |body: &Value| {
+            app.clone()
+                .oneshot(older_request("/api/decisions/older", body, true))
         };
-        let confirmation = super::super::older::sign(&operator, &items);
-        let body = json!({ "action": "confirm", "items": items, "confirmation": confirmation });
-        let request = |authenticated, body: Value| {
-            let request = Request::post("/api/decisions/older")
-                .header(header::CONTENT_TYPE, "application/json");
-            let request = if authenticated {
-                request.header(header::AUTHORIZATION, "Bearer older-test")
-            } else {
-                request
-            };
-            request.body(Body::from(body.to_string())).unwrap()
-        };
-        let anonymous = app
-            .clone()
-            .oneshot(request(false, body.clone()))
-            .await
-            .unwrap();
-        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
-        let mut tampered = body.clone();
-        tampered["items"][0]["item"]["generation"] = json!(9);
-        let refused = app.clone().oneshot(request(true, tampered)).await.unwrap();
-        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
-        let response = app.oneshot(request(true, body)).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let outcome: Outcome = serde_json::from_value(body_json(response).await).unwrap();
+        let preview = json!({"action": "preview"});
         assert_eq!(
-            (outcome.removed, outcome.kept, outcome.unconfirmed),
-            (1, 2, 0)
+            app.clone()
+                .oneshot(older_request("/api/decisions/older", &preview, false))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
         );
+
+        let expected = BTreeMap::from([("owner", owner), ("intermittent", intermittent.clone())]);
+        let listener = tokio::spawn(older_fixture_relay(commands, expected));
+
+        let response = post(&preview).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let preview: Outcome = serde_json::from_value(body_json(response).await).unwrap();
+        assert_eq!((preview.eligible().len(), preview.kept), (3, 2));
+        let confirm = json!({"action": "confirm", "items": preview.eligible(), "confirmation": preview.confirmation});
+        let mut tampered = confirm.clone();
+        tampered["items"][0]["node_id"] = json!(crate::NodeId::generate());
         assert_eq!(
-            outcome
+            post(&tampered).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        let retry = || async {
+            let response = post(&confirm).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            serde_json::from_value::<Outcome>(body_json(response).await).unwrap()
+        };
+        let first = retry().await;
+        assert_eq!((first.removed, first.kept, first.unconfirmed), (1, 1, 1));
+        for alias in ["owner", "intermittent"] {
+            store
+                .mutate_host(alias, |h| h.state = FleetHostState::Offline)
+                .await;
+        }
+        let offline = retry().await;
+        assert_eq!(
+            (offline.removed, offline.kept, offline.unconfirmed),
+            (1, 1, 1)
+        );
+        let known = offline.hosts.iter().find(|h| h.host == "owner").unwrap();
+        assert_eq!(
+            known.items,
+            first
                 .hosts
                 .iter()
-                .find(|host| host.host == "offline")
+                .find(|h| h.host == "owner")
                 .unwrap()
-                .items[0]
-                .reason
-                .as_deref(),
-            Some("host is unreachable")
+                .items
         );
-        listener.await.unwrap();
+        assert!(known.items.iter().any(|r| r.status == Status::Kept));
+
+        store
+            .mutate_host("intermittent", |h| {
+                h.state = FleetHostState::Online;
+                h.node_id = Some(crate::NodeId::generate());
+            })
+            .await;
+        let rebound = retry().await;
+        assert_eq!(
+            (rebound.removed, rebound.kept, rebound.unconfirmed),
+            (1, 1, 1)
+        );
+
+        store
+            .mutate_host("intermittent", |h| h.node_id = Some(intermittent))
+            .await;
+        let recovered = retry().await;
+        assert_eq!(
+            (recovered.removed, recovered.kept, recovered.unconfirmed),
+            (2, 1, 0)
+        );
+        drop(app);
+        assert_eq!(
+            listener.await.unwrap(),
+            BTreeMap::from([("intermittent".into(), 2), ("owner".into(), 1)])
+        );
     }
 
     #[tokio::test]

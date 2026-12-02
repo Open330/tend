@@ -166,6 +166,7 @@ fn project_for_scope(mut card: Value, decide_only: bool) -> Value {
             "type": "decision", "id": authority, "authority": authority,
             "later_revision": card["later_revision"], "deferred_until": card["deferred_until"],
             "host": card["focus"]["host"], "local": card["focus"]["local"],
+            "mine": card["mine"],
             "entry": waiting, "actionable": false, "needs_account": card["needs_account"],
         });
     }
@@ -294,13 +295,19 @@ fn apply(
                 let in_scope = if decide_only {
                     card["entry"]["from_session_id"]
                         != crate::collaboration::start_failed::START_FAILED_SESSION
+                        && (card["entry"]["action"] != "approval" || card["local"] == true)
                 } else {
                     card["local"] == true
                 };
                 in_scope && card["actionable"] == true
             } else {
-                // The local owner's own waiting pane can be opened here.
-                !decide_only && card["focus"]["local"] == true
+                // The owner can open the local pane. A decide-only device
+                // can deny a waiting local provider permission.
+                card["focus"]["local"] == true
+                    && (!decide_only
+                        || card["scoped_waiting"]["provider_approvals"]
+                            .as_array()
+                            .is_some_and(|approvals| !approvals.is_empty()))
             };
             card["mine"] = json!(mine);
         }
@@ -615,5 +622,25 @@ mod tests {
         let card = cards(&board, "needs_you").next().unwrap();
         assert!(card.get("agents").is_none());
         assert_eq!(card["entry"]["session_id"], "visible");
+    }
+
+    #[test]
+    fn decide_mine_uses_the_permission_actions_available_on_this_dashboard() {
+        let mut board = json!({ "counts": {}, "lanes": {"needs_you": {"groups": [{"items": [
+            {"type": "unit", "id": "local-wait", "focus": {"host": "here", "local": true},
+             "scoped_waiting": {"kind": "agent_waiting", "session_id": "local-session",
+                               "provider_approvals": [{"id": "permission"}]}},
+            {"type": "decision", "id": "remote-approval", "host": "remote", "local": false,
+             "actionable": true, "entry": {"kind": "human_request", "action": "approval"}},
+        ]}]}}});
+        apply(&mut board, None, true, true, OffsetDateTime::now_utc());
+        let rows = cards(&board, "needs_you").collect::<Vec<_>>();
+        assert_eq!(rows.len(), 2);
+        assert!(rows
+            .iter()
+            .any(|card| card["entry"]["session_id"] == "local-session" && card["mine"] == true));
+        assert!(rows
+            .iter()
+            .any(|card| card["id"] == "remote-approval" && card["mine"] == false));
     }
 }

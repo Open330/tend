@@ -921,6 +921,10 @@ fn unanswerable_refusal(
         FleetOperation::DecisionOlder { .. } if !has(tend::fleet::FLEET_DECISION_OLDER_CAPABILITY) => {
             Some(format!("host '{alias}' cannot use Bulk Older over Fleet; upgrade tend on that host"))
         }
+        FleetOperation::DecisionOlder { action } => action
+            .verify_fleet_node(Some(hello.node_id.as_str()))
+            .err()
+            .map(str::to_owned),
         FleetOperation::DecisionKeep { .. } | FleetOperation::DecisionCloseUnanswerable { .. }
             if !has(FLEET_DECISION_UNANSWERABLE_CAPABILITY) =>
         {
@@ -2686,11 +2690,8 @@ mod tests {
         assert!(unbounded_claim_refusal("remote", &current, &list).is_none());
     }
 
-    #[test]
-    fn keep_and_close_all_reach_only_relays_that_apply_them() {
-        use tend::collaboration::subject_check::CloseItem;
-        use tend::fleet::{FleetCloseUnanswerable, FleetDecisionKeep};
-        let hello = |capabilities: &[&str]| RelayHello {
+    fn decision_hello(capabilities: &[&str]) -> RelayHello {
+        RelayHello {
             fleet_protocol: FLEET_PROTOCOL_VERSION,
             min_fleet_protocol: FLEET_PROTOCOL_VERSION,
             node_id: NodeId::generate(),
@@ -2703,7 +2704,40 @@ mod tests {
             boot_id: "boot".into(),
             backends: Vec::new(),
             server_time: OffsetDateTime::now_utc(),
-        };
+        }
+    }
+
+    #[test]
+    fn bulk_older_checks_the_connected_relay_even_after_an_alias_reconnects() {
+        use tend::collaboration::older::OnHost;
+        let owner = decision_hello(FLEET_CAPABILITIES);
+        let replacement = decision_hello(FLEET_CAPABILITIES);
+        for confirm in [false, true] {
+            let operation = |node_id| FleetOperation::DecisionOlder {
+                action: OnHost {
+                    node_id,
+                    items: vec![],
+                    confirm,
+                    actor: "operator".into(),
+                    surface: "web".into(),
+                },
+            };
+            let bound = operation(Some(owner.node_id.clone()));
+            assert!(unanswerable_refusal("alias", &owner, &bound).is_none());
+            assert!(unanswerable_refusal("alias", &replacement, &bound).is_some());
+            assert!(unanswerable_refusal("alias", &owner, &operation(None)).is_some());
+            let legacy = RelayHello {
+                capabilities: vec!["fleet_decision_older_v1".into()],
+                ..owner.clone()
+            };
+            assert!(unanswerable_refusal("alias", &legacy, &bound).is_some());
+        }
+    }
+
+    #[test]
+    fn keep_and_close_all_reach_only_relays_that_apply_them() {
+        use tend::collaboration::subject_check::CloseItem;
+        use tend::fleet::{FleetCloseUnanswerable, FleetDecisionKeep};
         let keep = FleetOperation::DecisionKeep {
             keep: FleetDecisionKeep {
                 id: "rq_1".into(),
@@ -2726,20 +2760,20 @@ mod tests {
         };
         assert!(keep.is_control() && close.is_control());
         // An older relay: neither, with an upgrade.
-        let older = hello(&[FLEET_REVIEW_DISPOSE_CAPABILITY]);
+        let older = decision_hello(&[FLEET_REVIEW_DISPOSE_CAPABILITY]);
         for operation in [&keep, &close] {
             let refusal = unanswerable_refusal("remote", &older, operation).unwrap();
             assert!(refusal.contains("upgrade tend"), "{refusal}");
         }
         // Close all off on that host: Keep goes, Close all is refused with
         // that reason, not an upgrade.
-        let keep_only = hello(&[FLEET_DECISION_UNANSWERABLE_CAPABILITY]);
+        let keep_only = decision_hello(&[FLEET_DECISION_UNANSWERABLE_CAPABILITY]);
         assert!(unanswerable_refusal("remote", &keep_only, &keep).is_none());
         let refusal = unanswerable_refusal("remote", &keep_only, &close).unwrap();
         assert!(refusal.contains("turned off"), "{refusal}");
         assert!(!refusal.contains("upgrade"), "{refusal}");
         // Both.
-        let current = hello(FLEET_CAPABILITIES);
+        let current = decision_hello(FLEET_CAPABILITIES);
         assert!(unanswerable_refusal("remote", &current, &keep).is_none());
         assert!(unanswerable_refusal("remote", &current, &close).is_none());
         // Nothing else is judged here.

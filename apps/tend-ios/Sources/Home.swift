@@ -311,6 +311,9 @@ struct LaneContent: View {
             if model.yourTurnShowsMine && !model.pending.contains(where: { $0.id == id && $0.mine }) {
                 model.yourTurnShowsAll = true
             }
+            if model.visibleBoard?.older.contains(where: { $0.id == "d:" + id }) == true {
+                showsOlder = true
+            }
             Task { @MainActor in
                 await Task.yield()
                 revealDecision(id)

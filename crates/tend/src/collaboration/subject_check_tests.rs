@@ -2577,6 +2577,7 @@ async fn older_preview_keeps_live_deadline_and_changed_questions_and_acknowledge
         generation: request.generation(),
     };
     let batch = OnHost {
+        node_id: None,
         items: vec![
             fence(&gone, Kind::Question),
             fence(&live, Kind::Question),

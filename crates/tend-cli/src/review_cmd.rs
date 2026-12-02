@@ -593,10 +593,10 @@ async fn close_older(
     let mut hosts: std::collections::BTreeMap<_, Vec<_>> = confirmed
         .hosts
         .into_iter()
-        .map(|host| (host.host, host.items))
+        .map(|host| ((host.host, host.node_id), host.items))
         .collect();
     for host in preview.hosts {
-        hosts.entry(host.host).or_default().extend(
+        hosts.entry((host.host, host.node_id)).or_default().extend(
             host.items
                 .into_iter()
                 .filter(|receipt| receipt.status == Status::Kept),
@@ -605,7 +605,13 @@ async fn close_older(
     let outcome = Outcome::new(
         hosts
             .into_iter()
-            .map(|(host, items)| tend::collaboration::older::HostReceipt { host, items })
+            .map(
+                |((host, node_id), items)| tend::collaboration::older::HostReceipt {
+                    host,
+                    node_id,
+                    items,
+                },
+            )
             .collect(),
     );
     emit_older(&outcome, json)

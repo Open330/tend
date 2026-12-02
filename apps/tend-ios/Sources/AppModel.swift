@@ -680,6 +680,9 @@ final class AppModel {
     /// The Home tab's and the iPad sidebar's badge: Your turn's number.
     var badgeCount: Int { count(.yourTurn) }
 
+    /// The device icon matches the full queue total sent by APNs.
+    var iconBadgeCount: Int { visibleBoard?.count(.yourTurn) ?? pending.count }
+
     var badgeLabel: String? {
         if yourTurnMayBeMore { return "\(badgeCount)+" }
         return badgeCount > 0 ? "\(badgeCount)" : nil

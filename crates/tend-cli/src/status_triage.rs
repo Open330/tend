@@ -427,14 +427,17 @@ pub(crate) fn folded_cards(board: &serde_json::Value) -> String {
     let Some(cards) = board["cards"].as_object() else {
         return out;
     };
-    for (title, lane, flag) in [
-        ("Older", "needs_you", Some("older")),
-        ("Overdue", "needs_you", Some("overdue")),
-        ("Later", "deferred", None),
+    for (title, lanes, flag) in [
+        ("Older", &["needs_you", "fyi"][..], Some("older")),
+        ("Overdue", &["needs_you"][..], Some("overdue")),
+        ("Later", &["deferred"][..], None),
     ] {
         let rows: Vec<_> = cards
             .iter()
-            .filter(|(_, card)| card["lane"] == lane && flag.is_none_or(|name| card[name] == true))
+            .filter(|(_, card)| {
+                lanes.iter().any(|lane| card["lane"] == *lane)
+                    && flag.is_none_or(|name| card[name] == true)
+            })
             .collect();
         if rows.is_empty() {
             continue;

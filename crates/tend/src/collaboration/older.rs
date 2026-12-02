@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 
-pub const CAPABILITY: &str = "decision_older_v1";
+pub const CAPABILITY: &str = "decision_older_v2";
 pub const MIN_AGE: Duration = Duration::hours(72);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +54,14 @@ pub enum Status {
 }
 
 impl Receipt {
+    pub(crate) fn unavailable(item: Fence, reason: impl Into<String>, confirm: bool) -> Self {
+        let mut receipt = Self::kept(item, reason);
+        if confirm {
+            receipt.status = Status::Unconfirmed;
+        }
+        receipt
+    }
+
     pub fn kept(item: Fence, reason: impl Into<String>) -> Self {
         Self {
             item,
@@ -75,6 +83,8 @@ pub struct Selection {
 #[serde(deny_unknown_fields)]
 pub struct Target {
     pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<crate::NodeId>,
     pub item: Fence,
 }
 
@@ -94,6 +104,8 @@ pub enum Request {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct HostReceipt {
     pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<crate::NodeId>,
     pub items: Vec<Receipt>,
 }
 
@@ -136,6 +148,7 @@ impl Outcome {
                     .filter(|receipt| receipt.status == Status::Eligible)
                     .map(|receipt| Target {
                         host: host.host.clone(),
+                        node_id: host.node_id.clone(),
                         item: receipt.item.clone(),
                     })
             })
@@ -147,10 +160,21 @@ impl Outcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OnHost {
+    /// Fleet requires an exact owner. A standalone dashboard runs locally.
+    pub node_id: Option<crate::NodeId>,
     pub items: Vec<Fence>,
     pub confirm: bool,
     pub actor: String,
     pub surface: String,
+}
+
+impl OnHost {
+    pub fn verify_fleet_node(&self, actual: Option<&str>) -> Result<(), &'static str> {
+        match &self.node_id {
+            Some(expected) if Some(expected.as_str()) == actual => Ok(()),
+            _ => Err("Bulk Older target is not this Fleet node"),
+        }
+    }
 }
 
 pub(crate) fn is_old(at: OffsetDateTime, now: OffsetDateTime) -> bool {
@@ -233,7 +257,7 @@ async fn review_result(
     use crate::review::{ActorKind, DispositionKind, ReviewActor};
     let result = match reviews.get(item.id.clone()).await {
         Ok(result) => result,
-        Err(error) => return Receipt::kept(item, error.to_string()),
+        Err(error) => return review_error(item, error, confirm),
     };
     if result.generation != item.generation {
         return Receipt::kept(item, "result changed after it was read");
@@ -257,7 +281,7 @@ async fn review_result(
             .await
         {
             Ok(_) => Status::Removed,
-            Err(error) => return Receipt::kept(item, error.to_string()),
+            Err(error) => return review_error(item, error, confirm),
         }
     } else if result.is_open() {
         Status::Eligible
@@ -269,5 +293,15 @@ async fn review_result(
         status,
         title: Some(preview_title(&result.summary)),
         reason: None,
+    }
+}
+
+fn review_error(item: Fence, error: crate::review::ReviewError, confirm: bool) -> Receipt {
+    use crate::review::ReviewError;
+    match error {
+        ReviewError::Unavailable(_) | ReviewError::Storage(_) => {
+            Receipt::unavailable(item, error.to_string(), confirm)
+        }
+        _ => Receipt::kept(item, error.to_string()),
     }
 }

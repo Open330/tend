@@ -1850,6 +1850,7 @@ mod tests {
         let collaboration = CollaborationStore::in_memory(CollaborationOptions::default());
         let registry = crate::state::Store::default();
         let request = OnHost {
+            node_id: None,
             items: items
                 .iter()
                 .map(|item| Fence {
@@ -1880,6 +1881,23 @@ mod tests {
         let result = read(true).await.unwrap();
         assert_eq!(result[0].status, Status::Removed);
         assert_eq!(result[1].status, Status::Kept);
+        // A retry can recover the owner's durable receipt after a lost reply.
+        assert_eq!(read(true).await.unwrap(), result);
+        let unreadable = ReviewStore::unavailable("fixture");
+        let retry = older::on_host(
+            &collaboration,
+            &registry,
+            &unreadable,
+            OnHost {
+                confirm: true,
+                ..request
+            },
+        )
+        .await
+        .unwrap();
+        assert!(retry
+            .iter()
+            .all(|receipt| receipt.status == Status::Unconfirmed));
         let recorded = reviews.get(items[0].id.clone()).await.unwrap();
         assert!(recorded.work_close.is_none());
         let disposition = recorded.disposition.unwrap();

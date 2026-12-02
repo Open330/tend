@@ -1294,11 +1294,12 @@ function turnFilterControls() {
     ["all", S.scopeAll], ["questions", S.questions], ["approvals", S.approvals], ["results", S.results],
   ]) {
     const option = button(label, () => {
+      if (state.turnFilter !== filter) clearOlderPreview();
       state.turnFilter = filter;
       const selected = findSelected(state.selected);
       if (selected?.lane === "needsYou" && filter !== "all" && turnCategory(selected) !== filter) state.selected = null;
       render();
-      document.querySelector(`.turn-filters [data-turn-filter="${filter}"]`)?.focus();
+      document.querySelector(`.turn-filters [data-turn-filter="${filter}"]`)?.focus({ preventScroll: true });
     });
     option.dataset.turnFilter = filter;
     option.setAttribute("aria-pressed", String(state.turnFilter === filter));
@@ -1347,8 +1348,8 @@ function renderLane(lane, data) {
       const choices = [[S.mine, false], [S.allTurns(state.board.allTurn), true]];
       for (const [label, all] of choices) {
         const control = button(label, () => {
+          if (state.allTurns !== all) clearOlderPreview();
           state.allTurns = all;
-          if (!state.olderBatch?.busy) state.olderBatch = null;
           render();
         }, "btn ghost small");
         control.setAttribute("aria-pressed", String(state.allTurns === all));
@@ -1552,6 +1553,10 @@ function cantAnswerReport() {
   return box;
 }
 
+function clearOlderPreview() {
+  if (state.olderBatch?.request.action === "preview") state.olderBatch = null;
+}
+
 function olderBatch(older) {
   const box = el("div", "cant-answer-report");
   const selection = older.map(({ host, id }) => ({ host, id }));
@@ -1578,7 +1583,7 @@ function olderBatch(older) {
     box.append(el("strong", "project", `${host.host} · ${counts.join(" · ")}`));
     const rows = el("ul", "older-receipts");
     for (const item of shown) {
-      items.push({ host: host.host, item: { id: item.id, kind: item.kind, generation: item.generation } });
+      items.push({ host: host.host, node_id: host.node_id, item: { id: item.id, kind: item.kind, generation: item.generation } });
       const receipt = [item.title || item.id, item.title ? item.id : null,
         isPreview ? null : S.olderStatuses[item.status], item.reason].filter(Boolean);
       rows.append(el("li", null, receipt.join(" · ")));
@@ -3438,6 +3443,7 @@ function revealLinkedItem() {
   if (!unit || unit.lane !== "needsYou") {
     const other = findIn(currentBoard({ filtered: false }), id, host);
     if (other?.lane === "needsYou" && state.board.turnTargeting && !state.allTurns && !other.mine) {
+      clearOlderPreview();
       state.allTurns = true;
       render();
       return;
@@ -3446,6 +3452,7 @@ function revealLinkedItem() {
     if (!review || !(state.data.server || state.data.decisions)) return;
     if ((state.filter.host || state.filter.project)
         && findIn(currentBoard({ filtered: false }), id, host)?.lane === "needsYou") {
+      clearOlderPreview();
       state.filter = { host: "", project: "" };
       render();
       return;
@@ -3456,10 +3463,12 @@ function revealLinkedItem() {
   }
   state.revealed = link;
   const resetFilter = state.turnFilter !== "all";
+  if (resetFilter) clearOlderPreview();
   state.turnFilter = "all";
   state.lane = "needsYou";
   $("board").dataset.lane = "needsYou";
   for (const tab of document.querySelectorAll("#segments button")) tab.setAttribute("aria-selected", String(tab.dataset.lane === "needsYou"));
+  if (unit.older) state.folds.needsYou.older = true;
   if (unit.unanswerable) {
     // A question nobody can answer, linked from Tend for Mac to keep or
     // close it here: its folded group opens.
@@ -3468,7 +3477,7 @@ function revealLinkedItem() {
   } else if (state.layout === "compact") {
     state.selected = selectionKey(unit);
     render();
-  } else if (resetFilter) {
+  } else if (unit.older || resetFilter) {
     render();
   }
   const node = [...document.querySelectorAll(".lane.needsYou [data-id]")].find((n) => n.dataset.id === id && (!host || n.dataset.host === host));
@@ -3787,6 +3796,7 @@ function wireStartWork() {
       id: `work:${started.task.workspace_id}/${started.work}`,
       until: Date.now() + 30000,
     };
+    clearOlderPreview();
     state.filter = { host: "", project: "" };
   }
 
@@ -4090,19 +4100,23 @@ export function start() {
     const host = linkedHostOf(window.location.hash);
     if (!host) return;
     history.replaceState(null, "", window.location.pathname + window.location.search);
+    clearOlderPreview();
     state.filter = { host, project: "" };
     state.lane = "needsYou";
     render();
   });
   $("filter-host").addEventListener("change", (event) => {
+    if (state.filter.host !== event.target.value) clearOlderPreview();
     state.filter.host = event.target.value;
     render();
   });
   $("filter-project").addEventListener("change", (event) => {
+    if (state.filter.project !== event.target.value) clearOlderPreview();
     state.filter.project = event.target.value;
     render();
   });
   $("filter-clear").addEventListener("click", () => {
+    if (state.filter.host || state.filter.project) clearOlderPreview();
     state.filter = { host: "", project: "" };
     $("filter-menu").open = false;
     render();
