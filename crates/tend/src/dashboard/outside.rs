@@ -31,7 +31,7 @@ pub(crate) async fn set(
     decide_only: bool,
     request: Change,
 ) -> Result<(), String> {
-    let board = home::scoped_board(state, 100, profile, decide_only).await;
+    let board = home::scoped_board(state, 100, profile, decide_only, None).await;
     let card = ["needs_you", "waiting_on_you"]
         .into_iter()
         .flat_map(|lane| crate::home_board::cards(&board, lane))

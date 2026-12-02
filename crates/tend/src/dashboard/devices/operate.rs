@@ -409,6 +409,7 @@ impl OptionRoute {
 /// A host a device may start work on: in the snapshot, this one or a
 /// control-mode Fleet host, online.
 struct Target {
+    node: Option<crate::fleet::NodeId>,
     alias: String,
     local: bool,
     projects: Vec<String>,
@@ -450,6 +451,7 @@ fn target(
         }
     }
     Ok(Target {
+        node: host.node_id.clone(),
         alias: host.alias.clone(),
         local: host.local,
         projects,
@@ -820,14 +822,14 @@ async fn dispatch(
             "the audit could not be written; nothing was started",
         );
     }
-    run_and_record(state, &device.id, who, &body, &target, pipeline, start).await
+    run_and_record(state, device, who, &body, &target, pipeline, start).await
 }
 
 /// Run the reserved start and record how it ended, in the store and the
 /// audit.
 async fn run_and_record(
     state: &AppState,
-    device: &str,
+    device: &DeviceAuth,
     who: Value,
     body: &WorkBody,
     target: &Target,
@@ -857,8 +859,23 @@ async fn run_and_record(
     };
     let outcome = match &state.device_work_up {
         Some(run) => run(request).await,
-        None => crate::work_control::execute_work_up(&request, None).await,
+        None => {
+            crate::dashboard::server::dashboard_work_up(state, &request, target.node.as_ref()).await
+        }
     };
+    if let Ok(report) = &outcome {
+        if report["work"] == work {
+            let person = crate::dashboard::turn_people::paired(&device.approved_by);
+            crate::dashboard::turn_people::record_start(
+                state,
+                !target.local,
+                target.node.as_ref(),
+                report,
+                person.as_deref(),
+            )
+            .await;
+        }
+    }
     // Only a request refused before anything ran is "failed". Any other
     // error can come after the Run was registered or an agent launched (a
     // nonzero exit, a lost answer): it may have started.
@@ -869,7 +886,7 @@ async fn run_and_record(
     };
     state
         .devices
-        .finish_start(device, &body.idempotency_key, end, detail.as_deref());
+        .finish_start(&device.id, &body.idempotency_key, end, detail.as_deref());
     let mut result = who;
     result["action"] = json!("device_work_finished");
     result["idempotency_key"] = json!(body.idempotency_key);
@@ -1028,6 +1045,7 @@ fn device_decision(item: &Map<String, Value>) -> Value {
 const TRIAGE_FIELDS: &[&str] = &[
     "scheduled",
     "turn_targeting",
+    "person_targeting",
     "bulk_older",
     "older_suggestions",
 ];
@@ -1153,9 +1171,10 @@ pub(super) async fn home(
     State(state): State<AppState>,
     device: axum::Extension<super::DeviceAuth>,
 ) -> Response {
+    let person = crate::dashboard::turn_people::paired(&device.approved_by);
     let actor = crate::dashboard::home::linked_operator(&state, &device.approved_by);
     let (board, history) = tokio::join!(
-        crate::dashboard::home::scoped_board(&state, 100, &actor, false),
+        crate::dashboard::home::scoped_board(&state, 100, &actor, false, person.as_deref()),
         crate::dashboard::decisions::history_json(&state, 100, false)
     );
     Json(device_board(&board, Some(&history))).into_response()

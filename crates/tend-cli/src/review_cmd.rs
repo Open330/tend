@@ -1957,6 +1957,7 @@ mod tests {
             truncated: true,
             unavailable: vec!["review items: closed".into()],
             unanswerable_count: 0,
+            turn_people: std::collections::BTreeMap::new(),
         };
         let out = render_queue(&queue, now);
         assert!(out.contains("1 waiting on you:"), "{out}");

@@ -166,6 +166,62 @@ final class DecideFlowUITests: XCTestCase {
         XCTAssertFalse(names.contains(deviceName))
     }
 
+    @MainActor
+    func testTimedRemoteDecisionAfterLostReply() throws {
+        guard ProcessInfo.processInfo.environment["TEND_MOBILE_DECISION"] == "1",
+              URL(string: server)?.host == "127.0.0.1", !isPad else {
+            throw XCTSkip("requires the hosted iPhone decision fixture")
+        }
+        let app = XCUIApplication()
+        let arguments = ["-TendSkipOwnerCheck", "-AppleLanguages", "(en)"]
+        app.launchEnvironment["TEND_SERVER"] = server
+        app.launchArguments = arguments + ["-TendResetState"]
+        app.launch()
+        let name = app.textFields["deviceName"]
+        XCTAssertTrue(name.waitForExistence(timeout: 15))
+        name.tap()
+        name.typeText("Timed decision phone")
+        app.buttons["scope-decide"].tap()
+        app.buttons["pairButton"].tap()
+        let code = app.staticTexts["userCode"]
+        XCTAssertTrue(code.waitForExistence(timeout: 30))
+        let (status, _) = try operatorCall("POST", "/api/devices/approve", body: ["user_code": code.label])
+        XCTAssertEqual(status, 200)
+        XCTAssertTrue(app.buttons["acceptButton"].firstMatch.waitForExistence(timeout: 30))
+        app.terminate()
+        app.launchArguments = arguments
+
+        let clock = ProcessInfo.processInfo
+        let start = clock.systemUptime
+        app.launch()
+        let title = "Publish the remote decision fixture?"
+        XCTAssertTrue(app.staticTexts[title].firstMatch.waitForExistence(timeout: 15))
+        let accept = app.buttons.matching(identifier: "acceptButton")
+        XCTAssertEqual(accept.count, 1)
+        let found = clock.systemUptime
+        accept.element.tap()
+        var didDrop = false
+        while !didDrop, clock.systemUptime - found < 12 {
+            let (_, status) = try operatorCall("GET", "/__fixture/status")
+            didDrop = (status as? [String: Any])?["dropped"] as? Bool == true
+            if !didDrop { Thread.sleep(forTimeInterval: 0.1) }
+        }
+        XCTAssertTrue(didDrop)
+        let dropped = clock.systemUptime
+        app.terminate()
+        XCTAssertEqual(try operatorCall("POST", "/__fixture/reopen", body: [:]).0, 200)
+        app.launch()
+        let receipt = app.descendants(matching: .any).matching(identifier: "keptNotice")
+            .matching(NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@", "Recorded earlier", title))
+        XCTAssertTrue(receipt.firstMatch.waitForExistence(timeout: 15))
+        XCTAssertEqual(receipt.count, 1)
+        let end = clock.systemUptime
+        let phases = ["find": found - start, "decide_and_drop": dropped - found,
+                      "relaunch_and_receipt": end - dropped]
+        XCTAssertEqual(try operatorCall("POST", "/__fixture/timings", body: phases).0, 200)
+        XCTAssertLessThan(end - start, 60, "Interaction timings in seconds: \(phases)")
+    }
+
     private func attach(_ app: XCUIApplication, _ name: String) {
         let shot = XCTAttachment(screenshot: app.screenshot())
         shot.name = name

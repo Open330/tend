@@ -1681,6 +1681,7 @@ struct WorkControlResult {
 /// while this one starts new ones with permissions bypassed.
 async fn work_up_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(input): Json<WorkUpRequest>,
 ) -> Response {
     if !state.config.allow_work_start {
@@ -1693,11 +1694,34 @@ async fn work_up_handler(
             "starting work is disabled; set [dashboard] allow_work_start = true to enable it",
         );
     }
-    let result = match work_control::execute_work_up(&input, None).await {
+    let node = if let (Some(host), Some(fleet)) = (input.remote_host(), &state.fleet) {
+        fleet
+            .store
+            .snapshot_selected(None)
+            .await
+            .hosts
+            .into_iter()
+            .find(|h| h.alias == host)
+            .and_then(|h| h.node_id)
+    } else {
+        None
+    };
+    let person = super::turn_people::viewer(&state, &headers, None);
+    let result = match dashboard_work_up(&state, &input, node.as_ref()).await {
         Ok(result) => result,
         Err(error) => return control_error(work_up_error_status(&error), error.to_string()),
     };
-    let linked_external_item = if input.dry_run {
+    if !input.dry_run && result["started_work"] == true {
+        super::turn_people::record_start(
+            &state,
+            input.remote_host().is_some(),
+            node.as_ref(),
+            &result,
+            person.as_deref(),
+        )
+        .await;
+    }
+    let linked_external_item = if input.dry_run || input.remote_host().is_some() {
         false
     } else {
         persist_started_external_item(&state, &result).await
@@ -1712,6 +1736,49 @@ async fn work_up_handler(
         "result": result
     }))
     .into_response()
+}
+
+/// Route dashboard starts to the same owning relay that supplies the options and queue.
+pub(super) async fn dashboard_work_up(
+    state: &AppState,
+    request: &WorkUpRequest,
+    node: Option<&crate::fleet::NodeId>,
+) -> Result<serde_json::Value, WorkUpError> {
+    let Some(host) = request.remote_host() else {
+        return work_control::execute_work_up(request, None).await;
+    };
+    request.validate()?;
+    let fleet = state
+        .fleet
+        .as_ref()
+        .ok_or_else(|| WorkUpError::Invalid("Fleet is unavailable".into()))?;
+    let host_state = fleet
+        .store
+        .snapshot_selected(None)
+        .await
+        .hosts
+        .into_iter()
+        .find(|h| h.alias == host)
+        .ok_or_else(|| WorkUpError::Invalid("unknown Fleet host".into()))?;
+    work_control::authorize_work_up(host, host_state.mode)?;
+    let operation = crate::fleet::FleetOperation::WorkCommand {
+        args: request.arguments(),
+        stdin: None,
+    };
+    let timeout = work_control::WORK_UP_TIMEOUT;
+    let result = match node {
+        Some(node) => {
+            fleet
+                .execute_on_node(host, node.clone(), operation, timeout)
+                .await
+        }
+        None => fleet.execute(host, operation, timeout).await,
+    }
+    .map_err(WorkUpError::Failed)?;
+    let output = result
+        .command_output()
+        .ok_or_else(|| WorkUpError::Failed("missing Fleet start result".into()))?;
+    work_control::work_up_result(&output)
 }
 
 fn work_up_error_status(error: &WorkUpError) -> StatusCode {
@@ -3837,7 +3904,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let board = crate::dashboard::home::scoped_board(&state, 100, "owner", false).await;
+        let board = crate::dashboard::home::scoped_board(&state, 100, "owner", false, None).await;
         let card = crate::home_board::cards(&board, "needs_you")
             .find(|v| v["entry"]["request_id"] == q.id)
             .unwrap();
@@ -3877,7 +3944,7 @@ mod tests {
         assert_eq!(report["by_action"]["information"], 1);
         assert!(!report.to_string().contains("private"));
         assert!(!report.to_string().contains(&q.id));
-        let scoped = crate::dashboard::home::scoped_board(&state, 100, "owner", true).await;
+        let scoped = crate::dashboard::home::scoped_board(&state, 100, "owner", true, None).await;
         let device = crate::dashboard::devices::turn_board(&scoped);
         let waiting = crate::home_board::cards(&device, "waiting_on_you")
             .next()
@@ -6476,6 +6543,176 @@ mod tests {
         }
     }
 
+    async fn person_fixture_queue(
+        mut owner_cfg: DashboardConfig,
+    ) -> crate::decision_queue::PendingQueue {
+        owner_cfg.login.as_mut().unwrap().owner_subject = Some("another-person".into());
+        let owner = state_from(owner_cfg);
+        let mut queue: crate::decision_queue::PendingQueue = serde_json::from_value(json!({
+            "items": (["started", "other"].map(|work| json!({
+                "kind": "human_request", "request_id": work, "workspace_id": "project",
+                "work_id": work, "body": "Decide?", "from_session_id": "agent", "from_pane": "%1",
+                "created_at": "2026-01-01T00:00:00Z"
+            }))),
+            "truncated": false
+        }))
+        .unwrap();
+        super::super::turn_people::enrich(&owner, &mut queue, None).await;
+        queue
+    }
+
+    #[tokio::test]
+    async fn fleet_work_start_and_owner_recipient_share_a_remote_question() {
+        use crate::fleet::{FleetCommandResult, HostAccessMode, FLEET_DECISION_QUEUE_CAPABILITY};
+        let mut controller_cfg = DashboardConfig::loopback_default();
+        controller_cfg.token = Some(MATRIX_TOKEN.into());
+        controller_cfg.login = Some(matrix_login());
+        controller_cfg.allow_work_start = true;
+        let queue = person_fixture_queue(controller_cfg.clone()).await;
+        let recipient = queue.turn_people["human_request:other"][0].clone();
+        let store = Arc::new(crate::fleet::FleetStore::new());
+        let node = crate::NodeId::generate();
+        let mut host = fleet_host("owner", "test");
+        host.node_id = Some(node.clone());
+        host.mode = HostAccessMode::Control;
+        host.capabilities
+            .push(FLEET_DECISION_QUEUE_CAPABILITY.into());
+        store.upsert_host(host).await;
+        let (runtime, mut commands) = FleetRuntime::new(store);
+        let relay = tokio::spawn(async move {
+            let start = commands.recv().await.unwrap();
+            assert_eq!(start.host, "owner");
+            assert_eq!(start.expected_node, Some(node));
+            assert!(
+                matches!(start.operation, FleetOperation::WorkCommand { args, stdin: None }
+                if args.starts_with(&["work".into(), "up".into(), "started".into()]))
+            );
+            start
+                .reply
+                .send(Ok(FleetCommandResult::command(
+                    crate::work_control::WorkCommandOutput {
+                        exit_code: 0,
+                        stdout: json!({"workspace":"project","work":"started","started_work":true})
+                            .to_string(),
+                        stderr: String::new(),
+                    },
+                )))
+                .unwrap();
+            let read = commands.recv().await.unwrap();
+            assert!(matches!(
+                read.operation,
+                FleetOperation::DecisionQueue { .. }
+            ));
+            read.reply
+                .send(Ok(FleetCommandResult::decision_queue(queue)))
+                .unwrap();
+        });
+        let state = state_from(controller_cfg).with_fleet(Some(runtime));
+        let session = [
+            (
+                header::COOKIE,
+                state
+                    .operator
+                    .test_session_cookie(super::super::operator::Via::Group),
+            ),
+            (header::ORIGIN, MATRIX_PUBLIC.to_owned()),
+            (
+                header::HeaderName::from_static("x-tend-operator"),
+                "1".into(),
+            ),
+        ];
+        let app = router(state.clone());
+        let result = matrix_call(
+            &app,
+            "POST",
+            "/api/work-control/up",
+            &session,
+            Some(json!({"work":"started","workspace":"project","host":"owner"})),
+        )
+        .await;
+        assert_eq!(result.status(), StatusCode::OK);
+        let sections = super::super::decisions::queue_sections(&state, 10).await;
+        relay.await.unwrap();
+        let combined = &sections[1]["queue"]["turn_people"];
+        let started = combined["human_request:started"].as_array().unwrap();
+        assert_eq!(started.len(), 2);
+        assert!(started.contains(&json!(recipient)));
+        let board = super::super::home::board_from_queue(&state, &sections).await;
+        for person in started {
+            let scoped = state
+                .home_sources
+                .operator_board(board.clone(), "test", true, person.as_str())
+                .await;
+            let mine: Vec<_> = crate::home_board::cards(&scoped, "needs_you")
+                .filter(|card| card["mine"] == true)
+                .map(|card| card["entry"]["work_id"].as_str().unwrap())
+                .collect();
+            assert!(mine.contains(&"started"));
+            assert_eq!(mine.contains(&"other"), person == &recipient);
+            assert!(!scoped.to_string().contains("turn_people"));
+        }
+    }
+
+    async fn check_person_assignment(
+        state: &AppState,
+        app: &Router,
+        session: &[(header::HeaderName, String)],
+        phone: &[(header::HeaderName, String)],
+    ) {
+        let identity = crate::work::WorkIdentity::new("fixture", "assignment");
+        state
+            .work_store
+            .lock()
+            .await
+            .edit(
+                identity.clone(),
+                crate::work::WorkEdit {
+                    title: Some("Assigned Work".into()),
+                    ..crate::work::WorkEdit::default()
+                },
+            )
+            .await
+            .unwrap();
+        let assigned = matrix_call(
+            app,
+            "POST",
+            "/api/home/assign-self",
+            session,
+            Some(serde_json::to_value(&identity).unwrap()),
+        )
+        .await;
+        assert_eq!(assigned.status(), StatusCode::NO_CONTENT);
+        for path in ["/api/home", "/api/decisions/turn"] {
+            let headers = if path == "/api/home" { session } else { phone };
+            let scoped = body_json(matrix_call(app, "GET", path, headers, None).await).await;
+            assert_eq!(
+                scoped["lanes"]["needs_you"]["groups"][0]["items"][0]["mine"],
+                true
+            );
+            assert!(!scoped.to_string().contains("turn_people"));
+        }
+        let queue = body_json(matrix_call(app, "GET", "/api/decisions", phone, None).await).await;
+        assert_eq!(queue["person_targeting"], true);
+        assert_eq!(queue["hosts"][0]["queue"]["items"][0]["mine"], true);
+        assert!(!queue.to_string().contains("turn_people"));
+        let bearer = [(header::AUTHORIZATION, format!("Bearer {MATRIX_TOKEN}"))];
+        let unidentified =
+            body_json(matrix_call(app, "GET", "/api/home", &bearer, None).await).await;
+        assert_eq!(unidentified["person_targeting"], false);
+        assert_eq!(
+            matrix_call(
+                app,
+                "POST",
+                "/api/home/assign-self",
+                &bearer,
+                Some(serde_json::to_value(identity).unwrap())
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
     #[tokio::test]
     async fn the_oidc_owner_and_their_paired_device_share_local_later() {
         let mut cfg = DashboardConfig::loopback_default();
@@ -6486,9 +6723,11 @@ mod tests {
         let reviews = crate::review::ReviewStore::in_memory();
         reviews
             .create(crate::review::NewReview {
-                target: crate::review::ReviewTarget::Session {
-                    provider: None,
-                    session_id: "fixture".into(),
+                target: crate::review::ReviewTarget::Work {
+                    workspace: "fixture".into(),
+                    work: "assignment".into(),
+                    alias: None,
+                    pipeline_generation: None,
                 },
                 summary: "Review this result".into(),
                 anchor: None,
@@ -6523,6 +6762,9 @@ mod tests {
         let board = body_json(result).await;
         assert_eq!(board["counts"]["your_turn"], 1);
         let card = &board["lanes"]["needs_you"]["groups"][0]["items"][0];
+        assert_eq!(board["person_targeting"], true);
+        assert_eq!(card["mine"], false);
+        check_person_assignment(&state, &app, &session, &phone).await;
         let request = serde_json::from_value(json!({
             "id": card["authority"], "revision": card["later_revision"], "choice": "until_change",
         }))

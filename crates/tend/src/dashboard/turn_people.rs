@@ -1,0 +1,407 @@
+//! Person routing for Your turn. The originating host identifies its console recipient.
+//! Starts and explicit self-assignments use the authenticated account and the exact Work.
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::PathBuf,
+    sync::Arc,
+};
+
+use axum::{
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    Json,
+};
+use serde::{Deserialize, Serialize};
+
+use sha2::{Digest, Sha256};
+use tokio::sync::Mutex;
+
+use super::{
+    devices::{ApprovedBy, DeviceAuth},
+    operator,
+    server::AppState,
+};
+use crate::{
+    decision_queue::{PendingItem, PendingQueue},
+    review::ReviewTarget,
+    work::WorkIdentity,
+};
+
+fn account(issuer: &str, subject: &str) -> Option<String> {
+    if issuer.is_empty() || subject.is_empty() {
+        return None;
+    }
+    let bytes = serde_json::to_vec(&("tend-person-v1", issuer, subject)).ok()?;
+    Some(format!("{:x}", Sha256::digest(bytes)))
+}
+
+pub(super) fn paired(by: &ApprovedBy) -> Option<String> {
+    if by.credential != "session" {
+        return None;
+    }
+    account(by.issuer.as_deref()?, by.subject.as_deref()?)
+}
+
+pub(super) fn viewer(
+    state: &AppState,
+    headers: &HeaderMap,
+    device: Option<&DeviceAuth>,
+) -> Option<String> {
+    if let Some(device) = device {
+        return paired(&device.approved_by);
+    }
+    if !matches!(
+        operator::authenticate(state.config.token.as_deref(), &state.operator, headers),
+        Some(operator::OperatorAuth::Session)
+    ) {
+        return None;
+    }
+    let (issuer, subject, _) = state.operator.account(headers)?;
+    account(&issuer, &subject)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct People {
+    started_by: Option<String>,
+    assigned_to: Option<String>,
+}
+
+// A remote start belongs to the node the controller launched it on. The empty
+// node is this daemon's own namespace. JSON tuple keys preserve both Work IDs.
+type Bindings = BTreeMap<String, BTreeMap<String, People>>;
+
+#[derive(Clone, Default, Debug)]
+pub(crate) struct Store {
+    path: Option<PathBuf>,
+    bindings: Arc<Mutex<Bindings>>,
+}
+
+impl Store {
+    pub(crate) fn open(path: Option<PathBuf>) -> Result<Self, String> {
+        let bindings = match path.as_ref().map(std::fs::read) {
+            Some(Ok(bytes)) => serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
+            Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+            _ => Bindings::new(),
+        };
+        Ok(Self {
+            path,
+            bindings: Arc::new(Mutex::new(bindings)),
+        })
+    }
+
+    pub(super) async fn record(
+        &self,
+        node: &str,
+        work: &WorkIdentity,
+        person: &str,
+        start: bool,
+    ) -> Result<(), String> {
+        let mut bindings = self.bindings.lock().await;
+        let mut updated = bindings.clone();
+        let people = updated
+            .entry(node.to_owned())
+            .or_default()
+            .entry(serde_json::to_string(work).expect("Work identity serializes"))
+            .or_default();
+        if start {
+            people.started_by.get_or_insert_with(|| person.to_owned());
+        } else {
+            people.assigned_to = Some(person.to_owned());
+        }
+        if let Some(path) = &self.path {
+            crate::automation::atomic_write(
+                path,
+                &serde_json::to_string(&updated).map_err(|e| e.to_string())?,
+            )?;
+        }
+        *bindings = updated;
+        Ok(())
+    }
+}
+
+/// Carry audiences for queued decisions and live Work sessions. A queue from
+/// an older host has none. Session targets need a verified socket and pane.
+pub(crate) async fn enrich(
+    state: &AppState,
+    queue: &mut PendingQueue,
+    remote: Option<&crate::fleet::FleetHostSnapshot>,
+) {
+    let node = match remote {
+        Some(host) => match &host.node_id {
+            Some(id) => id.as_str(),
+            None => return,
+        },
+        None => "",
+    };
+    let console = remote
+        .is_none()
+        .then(|| {
+            state
+                .config
+                .login
+                .as_ref()
+                .and_then(|login| account(&login.issuer_url, login.owner_subject.as_deref()?))
+        })
+        .flatten();
+    let works = state
+        .home_sources
+        .people
+        .bindings
+        .lock()
+        .await
+        .get(node)
+        .cloned();
+    if works.is_none() && console.is_none() {
+        return;
+    }
+    let sessions = if works.is_none() {
+        HashMap::new()
+    } else {
+        work_sessions(state, remote).await
+    };
+    // Work cards can need attention before their agent has a queue entry.
+    for (session, work) in &sessions {
+        let Some(people) = works
+            .as_ref()
+            .and_then(|w| w.get(&serde_json::to_string(work).expect("Work identity serializes")))
+        else {
+            continue;
+        };
+        let list = queue
+            .turn_people
+            .entry(format!("unit:{session}"))
+            .or_default();
+        for who in people.started_by.iter().chain(&people.assigned_to) {
+            if !list.contains(who) {
+                list.push(who.clone());
+            }
+        }
+    }
+    for item in &queue.items {
+        let (kind, id, explicit, session) = match item {
+            PendingItem::HumanRequest(ask) => (
+                "human_request",
+                &ask.request_id,
+                ask.workspace_id
+                    .as_ref()
+                    .zip(ask.work_id.as_ref())
+                    .map(|(ws, w)| WorkIdentity::new(ws, w)),
+                (ask.workspace_id.is_none() && ask.work_id.is_none())
+                    .then_some(&ask.from_session_id),
+            ),
+            PendingItem::Review(review) => {
+                let (work, session) = match &review.target {
+                    ReviewTarget::Work {
+                        workspace, work, ..
+                    } => (Some(WorkIdentity::new(workspace, work)), None),
+                    ReviewTarget::Session { session_id, .. } => (None, Some(session_id)),
+                    ReviewTarget::Request { .. } => (None, None),
+                };
+                ("review", &review.id, work, session)
+            }
+            PendingItem::AgentWaiting(wait) => (
+                "agent_waiting",
+                &wait.session_id,
+                None,
+                Some(&wait.session_id),
+            ),
+        };
+        let work = explicit.as_ref().or_else(|| sessions.get(session?));
+        let people = work.and_then(|w| works.as_ref()?.get(&serde_json::to_string(w).ok()?));
+        let recipient = console.as_ref().filter(|_| kind == "human_request");
+        for person in recipient
+            .into_iter()
+            .chain(people.and_then(|p| p.started_by.as_ref()))
+            .chain(people.and_then(|p| p.assigned_to.as_ref()))
+        {
+            let list = queue.turn_people.entry(format!("{kind}:{id}")).or_default();
+            if !list.contains(person) {
+                list.push(person.clone());
+            }
+        }
+    }
+}
+
+async fn work_sessions(
+    state: &AppState,
+    remote: Option<&crate::fleet::FleetHostSnapshot>,
+) -> HashMap<String, WorkIdentity> {
+    if let Some(host) = remote {
+        host.remote
+            .as_ref()
+            .map(|snapshot| {
+                let panes = snapshot
+                    .panes
+                    .iter()
+                    .filter_map(|p| {
+                        Some((
+                            (
+                                crate::backend::pane_endpoint_identity(
+                                    Some(&p.pane_id),
+                                    p.socket.as_deref()?,
+                                ),
+                                p.pane_id.clone(),
+                            ),
+                            WorkIdentity::new(p.workspace_id.as_ref()?, p.work_id.as_ref()?),
+                        ))
+                    })
+                    .collect();
+                session_works(&snapshot.agents, &panes)
+            })
+            .unwrap_or_default()
+    } else {
+        let scan = state.refresh_pane_scan().await;
+        let panes = scan
+            .panes
+            .iter()
+            .filter_map(|p| {
+                Some((
+                    (crate::work::pane_socket_identity(p), p.pane_id.clone()),
+                    crate::work::work_identity_for_pane(p)?,
+                ))
+            })
+            .collect();
+        session_works(&state.store.snapshot().await, &panes)
+    }
+}
+
+fn session_works(
+    agents: &[crate::state::Agent],
+    panes: &HashMap<(String, String), WorkIdentity>,
+) -> HashMap<String, WorkIdentity> {
+    let mut sessions = HashMap::new();
+    for agent in agents
+        .iter()
+        .filter(|agent| agent.state != crate::event::AgentState::Stopped)
+    {
+        let (Some(pane), Some(socket)) = (agent.pane.as_deref(), agent.tmux_socket.as_deref())
+        else {
+            continue;
+        };
+        let endpoint = crate::backend::pane_endpoint_identity(Some(pane), socket);
+        let Some(work) = panes.get(&(endpoint, pane.to_owned())) else {
+            continue;
+        };
+        sessions
+            .entry(agent.session_id.clone())
+            .and_modify(|known| {
+                if *known != Some(work) {
+                    *known = None;
+                }
+            })
+            .or_insert(Some(work));
+    }
+    sessions
+        .into_iter()
+        .filter_map(|(session, work)| Some((session, work?.clone())))
+        .collect()
+}
+
+pub(super) async fn record_start(
+    state: &AppState,
+    remote: bool,
+    node: Option<&crate::fleet::NodeId>,
+    report: &serde_json::Value,
+    person: Option<&str>,
+) {
+    let node = if remote {
+        node.map(crate::fleet::NodeId::as_str)
+    } else {
+        Some("")
+    };
+    if let (Some(node), Some(person), Some(ws), Some(id)) = (
+        node,
+        person,
+        report["workspace"].as_str(),
+        report["work"].as_str(),
+    ) {
+        if let Err(error) = state
+            .home_sources
+            .people
+            .record(node, &WorkIdentity::new(ws, id), person, true)
+            .await
+        {
+            tracing::warn!(%error, "could not save Work starter");
+        }
+    }
+}
+
+pub(super) async fn assign_self(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(work): Json<WorkIdentity>,
+) -> Result<StatusCode, StatusCode> {
+    let person = viewer(&state, &headers, None).ok_or(StatusCode::FORBIDDEN)?;
+    let saved = state.work_store.lock().await.get(&work).is_some();
+    if !saved
+        && !state
+            .refresh_pane_scan()
+            .await
+            .panes
+            .iter()
+            .any(|pane| crate::work::work_identity_for_pane(pane).as_ref() == Some(&work))
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    state
+        .home_sources
+        .people
+        .record("", &work, &person, false)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    *state.home_sources.last_board.lock().await = None;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn pairing_uses_exact_issuer_and_subject_even_when_display_names_overlap() {
+        let device = |credential, issuer, subject| {
+            serde_json::from_value::<ApprovedBy>(json!({
+            "credential": credential, "issuer": issuer, "subject": subject, "email": "team@example.org"
+        })).unwrap()
+        };
+        let alice = paired(&device("session", "https://idp", "abc")).unwrap();
+        assert_eq!(Some(alice.clone()), account("https://idp", "abc"));
+        for by in [
+            device("session", "https://idp", "ABC"),
+            device("session", "https://other", "abc"),
+        ] {
+            assert_ne!(paired(&by), Some(alice.clone()));
+        }
+        assert!(paired(&device("token", "https://idp", "abc")).is_none());
+        assert!(account("https://idp", "").is_none());
+    }
+
+    #[tokio::test]
+    async fn retry_and_assignment_preserve_the_first_starter_and_exact_remote_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("people.json");
+        let store = Store::open(Some(path.clone())).unwrap();
+        let work = WorkIdentity::new("ws", "same");
+        let key = serde_json::to_string(&work).unwrap();
+        store
+            .record("node-A", &work, "starter", true)
+            .await
+            .unwrap();
+        store.record("node-A", &work, "retry", true).await.unwrap();
+        store
+            .record("node-A", &work, "assignee", false)
+            .await
+            .unwrap();
+        store.record("node-B", &work, "other", true).await.unwrap();
+        let reopened = Store::open(Some(path)).unwrap();
+        let saved = reopened.bindings.lock().await;
+        assert_eq!(saved["node-A"][&key].started_by.as_deref(), Some("starter"));
+        assert_eq!(
+            saved["node-A"][&key].assigned_to.as_deref(),
+            Some("assignee")
+        );
+        assert_eq!(saved["node-B"][&key].started_by.as_deref(), Some("other"));
+        assert!(saved["node-B"][&key].assigned_to.is_none());
+    }
+}

@@ -463,7 +463,7 @@ test("Mine uses explicit targeting; Older FYIs do not add to either headline", (
     entry: { kind: "human_request", request_id: id, body: id, attention: fyi ? "fyi" : "decide" },
   });
   const server = {
-    turn_targeting: true,
+    person_targeting: true,
     bulk_older: true,
     counts: { your_turn: 2, fyi: 1 },
     lanes: {
@@ -478,6 +478,38 @@ test("Mine uses explicit targeting; Older FYIs do not add to either headline", (
   const all = fromServerBoard(server);
   assert.equal(all.yourTurn, 2);
   assert.deepEqual(all.lanes.needsYou.older.map((item) => item.id), ["all-only", "old-fyi"]);
-  const unsupported = fromServerBoard({ ...server, turn_targeting: false }, { filter: { mine: true } });
+  const unsupported = fromServerBoard({ ...server, person_targeting: undefined, turn_targeting: true }, { filter: { mine: true } });
   assert.equal(unsupported.yourTurn, all.yourTurn);
+});
+
+test("a paired browser filters its queue by the server's personal flags and keeps All one tap away", () => {
+  const hosts = [{ alias: "remote", queue: { items: ["mine", "theirs"].map((id) => ({
+    kind: "human_request", request_id: id, body: id, mine: id === "mine",
+  })) } }];
+  const board = (known, mine) => buildBoard({ decisions: { hosts, person_targeting: known }, filter: { mine } });
+  const mine = board(true, true);
+  assert.equal(mine.turnTargeting, true);
+  assert.equal(mine.allTurn, 2);
+  assert.equal(mine.yourTurn, 1);
+  assert.equal(mine.lanes.needsYou.groups[0].units[0].id, "mine");
+  assert.equal(board(true, false).lanes.needsYou.count, 2);
+  assert.equal(board(undefined, true).lanes.needsYou.count, 2);
+});
+
+test("the paired web queue keeps outside waits in the person's fold until recheck", () => {
+  const items = [true, false].map((mine) => ({
+    kind: "human_request", request_id: String(mine), mine,
+    waiting_on_you: { recheck_at: at(-30) },
+  }));
+  const decisions = { person_targeting: true, hosts: [{ alias: "build", queue: { items } }] };
+  const get = (mine, now) => buildBoard({ decisions, now, filter: { mine } });
+  const current = get(true, NOW);
+  assert.equal(current.allTurn, 0);
+  assert.equal(current.lanes.needsYou.count, 0);
+  assert.deepEqual(current.lanes.needsYou.waiting.map((unit) => unit.id), ["true"]);
+  assert.equal(get(false, NOW).lanes.needsYou.waiting.length, 2);
+  const due = get(true, NOW + 31 * 60_000);
+  assert.equal(due.lanes.needsYou.waiting.length, 0);
+  assert.equal(due.lanes.needsYou.count, 1);
+  assert.equal(due.allTurn, 2);
 });

@@ -2,7 +2,6 @@
 """Recover a start and finish a task through two scratch daemons and the real relay."""
 import datetime
 import json
-import os
 from pathlib import Path
 import shlex
 import socket
@@ -10,10 +9,11 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 import uuid
+
+from fleet_fixture import Host, executable, stop, wait_for
 
 def relay_dropping_one_reply(tend, dropped):
     with subprocess.Popen([tend, "relay", "--stdio"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as relay:
@@ -47,90 +47,6 @@ if sys.argv[1] == "--relay":
 TEND, TENDD = (Path(arg).resolve(strict=True) for arg in sys.argv[1:])
 IDENTITY = {"workspace_id": "app", "work_id": "TASK-FLEET"}
 KEY = "scratch-operator-token-" + uuid.uuid4().hex
-
-
-def wait_for(predicate, description, seconds=20):
-    limit = time.monotonic() + seconds
-    while time.monotonic() < limit:
-        try:
-            if value := predicate():
-                return value
-        except (OSError, ValueError):
-            pass
-        time.sleep(0.1)
-    raise AssertionError(f"Timed out waiting for {description}")
-
-
-def stop(process):
-    if process.poll() is None:
-        process.terminate()
-        try:
-            process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait(timeout=5)
-
-
-def executable(path, text):
-    path.write_text(text)
-    path.chmod(0o700)
-
-
-class Host:
-    def __init__(self, root):
-        root.mkdir()
-        self.root = root
-        self.sock = root / "d.sock"
-        self.bin = root / "bin"
-        self.bin.mkdir()
-        self.config = root / "config.toml"
-        self.env = {k: v for k, v in os.environ.items()
-                    if not k.startswith(("TEND_", "TMUX", "RMUX", "GIT_", "CLAUDE_", "CODEX_", "COPILOT_", "AAS_"))}
-        for key, name in (("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data"),
-                          ("XDG_RUNTIME_DIR", "runtime"), ("XDG_STATE_HOME", "state"),
-                          ("XDG_CACHE_HOME", "cache"), ("TMUX_TMPDIR", "tmux")):
-            folder = root / name
-            folder.mkdir(mode=0o700)
-            self.env[key] = str(folder)
-        self.env.update(HOME=str(root), SHELL="/bin/sh", PATH=str(self.bin) + os.pathsep + self.env["PATH"],
-                        GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null",
-                        TEND_SOCKET=str(self.sock), TEND_CLI=str(TEND),
-                        TEND_HOST="tmux", TEND_HOSTS="tmux", TEND_CONFIG=str(self.config),
-                        TEND_TMUX_SOCKET=str(root / f"tmux/tmux-{os.getuid()}/finish"))
-        self.mux = ["tmux", "-L", "finish", "-f", "/dev/null"]
-        self.process = None
-
-    def start(self, config, *args):
-        self.config.write_text(config)
-        subprocess.run(self.mux + ["new-session", "-d", "-s", "fixture", "sleep 300"],
-                       env=self.env, check=True, timeout=10)
-        with (self.root / "daemon.log").open("w") as log:
-            self.process = subprocess.Popen([TENDD, "--socket", self.sock, *args],
-                                            env=self.env, stdout=log, stderr=log)
-        self.protocol = wait_for(lambda: self.ipc("hello", protocol=6).get("protocol"), "tendd")
-
-    def ipc(self, kind, protocol=None, expected=True, **body):
-        message = dict(body, protocol=protocol or self.protocol, kind=kind)
-        with socket.socket(socket.AF_UNIX) as stream:
-            stream.settimeout(10)
-            stream.connect(str(self.sock))
-            stream.sendall(json.dumps(message).encode() + b"\n")
-            answer = json.loads(stream.makefile().readline())
-        assert answer["ok"] == expected, answer
-        return answer
-
-    def finish(self, host, action, token=None):
-        return self.ipc("task_finish", host=host, request={
-            "identity": IDENTITY, "action": action, "token": token,
-        })["task_finish"]
-
-    def tmux(self, *args):
-        return subprocess.check_output(self.mux + list(args), env=self.env, text=True, timeout=10).strip()
-
-    def close(self):
-        if self.process:
-            stop(self.process)
-        subprocess.run(self.mux + ["kill-server"], env=self.env, capture_output=True, timeout=10)
 
 
 def git(host, repo, *args):
@@ -293,8 +209,15 @@ exec sleep 300
     assert launched.read_text().splitlines() == ["launched"]
 
 
+class FinishHost(Host):
+    def finish(self, host, action, token=None):
+        return self.ipc("task_finish", host=host, request={
+            "identity": IDENTITY, "action": action, "token": token,
+        })["task_finish"]
+
+
 def test(root):
-    a, b = Host(root / "a"), Host(root / "b")
+    a, b = FinishHost(root / "a", TEND, TENDD), FinishHost(root / "b", TEND, TENDD)
     dropped = a.root / "dropped-start-reply"
     github_calls = b.root / "github-calls"
     github_failure = b.root / "github-failure"

@@ -27,7 +27,9 @@ extension XCUIElement {
         for _ in 0..<steps {
             guard exists, content.exists else { return }
             let above = frame.minY - content.frame.minY
-            if above < 1 { return }
+            // A very short drag can register as a tap and open the card under
+            // the finger. The first row is already in view at this distance.
+            if above < 24 { return }
             let start = coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.15))
             start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: min(above, frame.height * 0.6))))
         }

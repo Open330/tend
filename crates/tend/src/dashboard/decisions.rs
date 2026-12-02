@@ -161,6 +161,7 @@ fn approval_dashboard_url(value: &str) -> Option<url::Url> {
 
 /// One Fleet host's part of the queue.
 async fn remote_section(
+    state: &AppState,
     fleet: &crate::fleet::FleetRuntime,
     host: crate::fleet::FleetHostSnapshot,
     limit: usize,
@@ -196,7 +197,11 @@ async fn remote_section(
                 accepted: true,
                 decision_queue: Some(queue),
                 ..
-            }) => queue_section(&host, *queue),
+            }) => {
+                let mut queue = *queue;
+                super::turn_people::enrich(state, &mut queue, Some(&host)).await;
+                queue_section(&host, queue)
+            }
             // A reply without the queue is not an empty queue.
             Ok(_) => json!({
                 "alias": host.alias, "local": false, "control": control,
@@ -255,6 +260,7 @@ async fn remote_section(
         }
     };
     let mut queue = crate::decision_queue::assemble_queue(&human, &agents, Vec::new(), limit);
+    super::turn_people::enrich(state, &mut queue, Some(&host)).await;
     queue.truncated |= unavailable
         .iter()
         .any(|note| note.starts_with("older questions"));
@@ -269,11 +275,20 @@ async fn remote_section(
 pub(super) async fn queue_handler(
     State(state): State<AppState>,
     Query(query): Query<DecisionsQuery>,
+    headers: axum::http::HeaderMap,
     device: Option<axum::Extension<super::devices::DeviceAuth>>,
 ) -> Response {
     let limit = query.limit.unwrap_or(DEFAULT_LIMIT);
+    let mut hosts = queue_sections(&state, limit).await;
+    let person = super::turn_people::viewer(&state, &headers, device.as_deref());
+    let decide_only = !can_allow_permission(device.as_deref());
+    let now = time::OffsetDateTime::now_utc();
+    for host in &mut hosts {
+        crate::home_board::scope_queue(host, person.as_deref(), decide_only, now);
+    }
     Json(json!({
-        "hosts": queue_sections(&state, limit).await,
+        "person_targeting": person.is_some(),
+        "hosts": hosts,
         "can_allow_provider_permissions": can_allow_permission(device.as_deref()),
     }))
     .into_response()
@@ -283,7 +298,7 @@ pub(super) async fn queue_handler(
 /// returns it (Home's board interleaves these into Your turn).
 pub(super) async fn queue_sections(state: &AppState, limit: usize) -> Vec<serde_json::Value> {
     let agents = state.store.snapshot().await;
-    let local = crate::decision_queue::read_pending(
+    let mut local = crate::decision_queue::read_pending(
         &state.reviews,
         &state.collaboration,
         &agents,
@@ -291,6 +306,7 @@ pub(super) async fn queue_sections(state: &AppState, limit: usize) -> Vec<serde_
         true,
     )
     .await;
+    super::turn_people::enrich(state, &mut local, None).await;
     let fleet_hosts = fleet_hosts(state).await;
     let mut hosts = vec![json!({
         "alias": local_alias(&fleet_hosts), "local": true, "control": true,
@@ -311,7 +327,7 @@ pub(super) async fn queue_sections(state: &AppState, limit: usize) -> Vec<serde_
                         .annotations
                         .get("tend.dashboard_url")
                         .and_then(|value| approval_dashboard_url(value));
-                    let mut section = remote_section(fleet, host, limit).await;
+                    let mut section = remote_section(state, fleet, host, limit).await;
                     if let Some(dashboard) = dashboard {
                         section["approval_dashboard"] = json!(dashboard.as_str());
                     }

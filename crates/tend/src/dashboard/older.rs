@@ -181,7 +181,7 @@ pub(crate) async fn why(state: &AppState, aliases: Option<&[String]>) -> Result<
         credential: "local_socket",
         surface: "cli",
     };
-    let board = home::scoped_board(state, 100, operator.profile, false).await;
+    let board = home::scoped_board(state, 100, operator.profile, false, None).await;
     let preview = run_with_board(
         state,
         &operator,
@@ -218,7 +218,8 @@ async fn run_with_board(
                 board
             } else {
                 fetched =
-                    home::scoped_board(state, 100, operator.profile, operator.decide_only).await;
+                    home::scoped_board(state, 100, operator.profile, operator.decide_only, None)
+                        .await;
                 &fetched
             };
             let groups = preview_groups(board, selection, &local)?

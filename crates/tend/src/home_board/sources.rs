@@ -35,6 +35,8 @@ pub struct HomeSources {
     pub last_board: Cached<Value>,
     #[cfg(feature = "dashboard")]
     later: super::later::Store,
+    #[cfg(feature = "dashboard")]
+    pub(crate) people: crate::dashboard::turn_people::Store,
 }
 
 impl HomeSources {
@@ -65,6 +67,9 @@ impl HomeSources {
 
     /// Configure operator triage persistence in the daemon's own data directory.
     pub fn with_later_store(mut self, path: Option<std::path::PathBuf>) -> Result<Self, String> {
+        self.people = crate::dashboard::turn_people::Store::open(
+            path.as_ref().map(|p| p.with_extension("people.json")),
+        )?;
         self.later = super::later::Store::open(path)?;
         Ok(self)
     }
@@ -74,8 +79,9 @@ impl HomeSources {
         board: Value,
         actor: &str,
         decide_only: bool,
+        person: Option<&str>,
     ) -> Value {
-        self.later.apply(board, actor, decide_only).await
+        self.later.apply(board, actor, decide_only, person).await
     }
 
     pub(crate) async fn suggested_older(&self, actor: &str) -> bool {
