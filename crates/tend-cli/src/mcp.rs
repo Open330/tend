@@ -3703,13 +3703,14 @@ async fn fleet_wait_reply(client: &Client, args: &Value) -> Value {
     if let Err(error) = ensure_fleet_collaboration_ready(client, host).await {
         return fleet_wait_error(pending, error);
     }
+    let after_update = args.get("after_update").and_then(Value::as_u64);
     match await_fleet_collaboration_reply(
         client,
         host,
         &pane_key,
         request_id,
         timeout_secs,
-        args.get("after_update").and_then(Value::as_u64),
+        after_update,
     )
     .await
     {
@@ -3723,28 +3724,18 @@ async fn fleet_wait_reply(client: &Client, args: &Value) -> Value {
             let mut result = request_outcome(&request);
             result["host"] = json!(host);
             result["pane_key"] = json!(pane_key);
-            result["updates"] = crate::collaboration_output::updates(
-                &request,
-                args.get("after_update")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-            );
+            result["updates"] =
+                crate::collaboration_output::updates(&request, after_update.unwrap_or(0));
             result["next_after_update"] = json!(request.updates.last().map(|u| u.sequence));
             json_result(&result)
         }
         Ok(Some(request))
-            if args
-                .get("after_update")
-                .and_then(Value::as_u64)
+            if after_update
                 .is_some_and(|seen| request.updates.last().is_some_and(|u| u.sequence > seen)) =>
         {
             pending["reason"] = json!("updated");
-            pending["updates"] = crate::collaboration_output::updates(
-                &request,
-                args.get("after_update")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-            );
+            pending["updates"] =
+                crate::collaboration_output::updates(&request, after_update.unwrap_or(0));
             pending["first_retained_sequence"] = json!(request.updates.first().map(|u| u.sequence));
             pending["next_after_update"] = json!(request.updates.last().map(|u| u.sequence));
             add_fleet_observation(&mut pending, Some(&request));

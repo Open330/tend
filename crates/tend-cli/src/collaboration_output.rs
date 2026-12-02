@@ -143,20 +143,18 @@ pub(crate) fn mutation_receipt(request: &CollaborationRequest) -> Value {
     value
 }
 
-/// Exact-request diagnostics. Keep these out of broad mailbox pages.
-pub(crate) fn delivery_diagnostics(request: &CollaborationRequest) -> Value {
-    let observation = request.execution_observation.as_deref();
-    let pending_approval = observation
-        .and_then(|observed| observed.pending_approval_request_id.as_deref())
-        .filter(|_| request.observes_execution());
-    let (stage, next_action) = if request.status.is_terminal() {
+fn delivery_stage(
+    request: &CollaborationRequest,
+    pending_approval: bool,
+) -> (&'static str, &'static str) {
+    if request.status.is_terminal() {
         ("closed", "Read the result or closure for this request ID.")
     } else if request.needs_human_response() {
         (
             "human_action_pending",
             "This item needs a human answer. Read it and use the existing request ID to answer.",
         )
-    } else if pending_approval.is_some() {
+    } else if pending_approval {
         (
             "operator_approval_pending",
             "Have the operator answer the linked approval in Your turn on the destination host. Keep this original request ID; do not resend it or create another approval.",
@@ -209,7 +207,16 @@ pub(crate) fn delivery_diagnostics(request: &CollaborationRequest) -> Value {
             "queued",
             "No wake or offer is recorded yet. Keep this request ID.",
         )
-    };
+    }
+}
+
+/// Exact-request diagnostics. Keep these out of broad mailbox pages.
+pub(crate) fn delivery_diagnostics(request: &CollaborationRequest) -> Value {
+    let observation = request.execution_observation.as_deref();
+    let pending_approval = observation
+        .and_then(|observed| observed.pending_approval_request_id.as_deref())
+        .filter(|_| request.observes_execution());
+    let (stage, next_action) = delivery_stage(request, pending_approval.is_some());
     let mut value = json!({ "stage": stage, "next_action": next_action });
     if let Some(state) = execution_state(request) {
         let recipient_state = observation.and_then(|observed| observed.recipient_state);
