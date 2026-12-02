@@ -25,6 +25,7 @@ struct KeptDecision: Codable, Equatable, Sendable {
     let item: String
     /// The Fleet host, nil for the dashboard's own.
     let host: String?
+    var hostNode: String?
     let submission: String
     let generation: UInt64?
     /// What the card's key reuse compares (`AppModel.submissionKey`).
@@ -98,6 +99,7 @@ struct KeptNotice: Identifiable, Equatable, Sendable {
     var ok: Bool
     var resend: Bool
     var recheck = false
+    var earlierRecovery = false
 }
 
 enum KeptDecisionStore {

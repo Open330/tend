@@ -259,7 +259,7 @@ async fn remote_section(
         .iter()
         .any(|note| note.starts_with("older questions"));
     json!({
-        "alias": host.alias, "local": false, "control": control,
+        "alias": host.alias, "node_id": host.node_id, "local": false, "control": control,
         "covers": covers, "unavailable": unavailable, "queue": queue,
     })
 }
@@ -1006,7 +1006,7 @@ fn queue_section(
 ) -> serde_json::Value {
     let unanswerable = crate::fleet_decisions::unanswerable_actions(host);
     json!({
-        "alias": host.alias, "local": false,
+        "alias": host.alias, "node_id": host.node_id, "local": false,
         "control": host.mode == crate::fleet::HostAccessMode::Control,
         "decides_reviews": decides_reviews(host),
         "recovers_starts": recovers_starts(host),

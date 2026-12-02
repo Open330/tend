@@ -294,12 +294,18 @@ impl super::CollaborationStore {
         let item = if let Some(open) = open {
             let mut open = open.clone();
             if let Some(attempt) = attempt_mut(&mut open) {
+                let replay_changed = attempt.request != report.request;
                 attempt.message.clone_from(&report.message);
                 attempt.request.clone_from(&report.request);
-            }
-            let attempt = attempt_of(&open).cloned();
-            if let Some(attempt) = attempt {
-                open.body = body(&attempt, report.title.as_deref());
+                let updated_body = body(attempt, report.title.as_deref());
+                if replay_changed || open.body != updated_body {
+                    open.body = updated_body;
+                    open.append_update(
+                        open.from.clone(),
+                        "The saved start details changed. Review them before deciding.".into(),
+                        now,
+                    );
+                }
             }
             open
         } else {
@@ -593,6 +599,45 @@ mod tests {
         assert_eq!(again.id, item.id);
         assert!(again.body.contains("still gone"));
         assert_eq!(open_items(&store).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn refreshing_the_replay_fences_an_old_retry_without_creating_a_new_attempt() {
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let failure = report("no pane");
+        let item = store.report_start_failure(failure.clone()).await.unwrap();
+
+        let mut changed = failure;
+        changed.request["prompt"] = serde_json::json!("Use the revised instructions");
+        let updated = store.report_start_failure(changed.clone()).await.unwrap();
+        let unchanged = store.report_start_failure(changed).await.unwrap();
+        assert_eq!(updated.id, item.id);
+        assert_eq!(attempt_generation(&updated), attempt_generation(&item));
+        assert_eq!(updated.generation(), item.generation() + 1);
+        assert_eq!(unchanged.generation(), updated.generation());
+
+        let mut action = StartRecovery {
+            id: item.id.clone(),
+            generation: item.generation(),
+            attempt: attempt_generation(&updated).unwrap(),
+            choice: StartChoice::Retry,
+            submission: crate::decision::Submission {
+                key: uuid::Uuid::new_v4().to_string(),
+                actor: "web:token".into(),
+                by: None,
+            },
+        };
+        assert!(store.recover_start(action.clone()).await.is_err());
+        assert!(store.take_start_choices(false).await.unwrap().is_empty());
+
+        action.generation = updated.generation();
+        store.recover_start(action).await.unwrap();
+        let taken = store.take_start_choices(false).await.unwrap();
+        assert_eq!(taken.len(), 1);
+        assert_eq!(
+            taken[0].attempt.request["prompt"],
+            "Use the revised instructions"
+        );
     }
 
     #[tokio::test]

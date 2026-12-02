@@ -23,6 +23,7 @@ struct PendingDecision: Identifiable, Hashable, Sendable {
     /// shown and decided on its own host (an observe-only Fleet host, an
     /// older tend, or an agent waiting in its pane).
     let decidable: Bool
+    var hostNode: String?
     /// Its asker said it only tells (`attention: "fyi"`): listed under FYI,
     /// outside Your turn and every badge, cleared with Seen. Only a
     /// question can be one; absent from an older tendd, it is a decision.
@@ -153,11 +154,12 @@ struct PendingDecision: Identifiable, Hashable, Sendable {
         }
     }
 
-    init(kind: Kind, host: String, hostIsLocal: Bool, decidable: Bool, fyi: Bool = false) {
+    init(kind: Kind, host: String, hostIsLocal: Bool, decidable: Bool, hostNode: String? = nil, fyi: Bool = false) {
         self.kind = kind
         self.host = host
         self.hostIsLocal = hostIsLocal
         self.decidable = decidable
+        self.hostNode = hostNode
         // Only a question tells; one nobody can answer stays a question
         // (tendd's rule: Can't be answered wins).
         if case .question(let entry) = kind {
@@ -188,9 +190,11 @@ struct PendingDecision: Identifiable, Hashable, Sendable {
             case .humanRequest(let entry):
                 PendingDecision(kind: .question(entry), host: section.alias, hostIsLocal: section.local,
                                 decidable: section.local || (section.control && (entry.fromSessionID != Self.startFailedSession || section.recoversStarts)),
+                                hostNode: section.nodeID,
                                 fyi: section.fyiRequests.contains(entry.requestID))
             case .review(let review):
-                PendingDecision(kind: .result(review), host: section.alias, hostIsLocal: section.local, decidable: section.local || section.decidesReviews)
+                PendingDecision(kind: .result(review), host: section.alias, hostIsLocal: section.local, decidable: section.local || section.decidesReviews,
+                                hostNode: section.nodeID)
             case .agentWaiting(let entry):
                 PendingDecision(kind: .waiting(entry), host: section.alias, hostIsLocal: section.local, decidable: false)
             }
@@ -1464,7 +1468,7 @@ final class AppModel {
         let generation = submitsDecisions ? entry.generation : nil
         let sent = "answer\u{0}\(declined)\u{0}\(generation.map(String.init) ?? "")\u{0}\(text)"
         let keeping = { (key: String) in
-            KeptDecision(card: decision.id, kind: .request, item: entry.requestID, host: host, submission: key, generation: generation, sent: sent, title: decision.title, answer: text, declined: declined, startRecovery: decision.isRemoteStart ? true : nil, at: Date())
+            KeptDecision(card: decision.id, kind: .request, item: entry.requestID, host: host, hostNode: decision.hostNode, submission: key, generation: generation, sent: sent, title: decision.title, answer: text, declined: declined, startRecovery: decision.isRemoteStart ? true : nil, at: Date())
         }
         let done = if decision.isRemoteStart {
             String(localized: "Recovery request recorded on \(decision.host).")
@@ -1652,7 +1656,7 @@ final class AppModel {
         let sent = "review\u{0}\(disposition.rawValue)\u{0}\(option ?? "")\u{0}\(generation.map(String.init) ?? "")\u{0}\(note ?? "")"
         var decided: TendReviewItem?
         let keeping = { (key: String) in
-            KeptDecision(card: decision.id, kind: .review, item: item.id, host: host, submission: key, generation: generation, sent: sent, title: decision.title, disposition: disposition.rawValue, note: note, option: option, at: Date())
+            KeptDecision(card: decision.id, kind: .review, item: item.id, host: host, hostNode: decision.hostNode, submission: key, generation: generation, sent: sent, title: decision.title, disposition: disposition.rawValue, note: note, option: option, at: Date())
         }
         let ok = await act(decision, done: done, sent: sent, keeping: keeping) {
             decided = try await $0.reviewDecided(id: item.id, disposition: disposition, note: note, option: option, host: host, submission: $1, generation: generation).item
@@ -1737,21 +1741,24 @@ extension AppModel {
             dropSubmission(entry.card, entry.submission)
         }
         let recheck = entry.startRecovery == true && plan.notice == .unknown
+        let earlierRecovery = entry.startRecovery == true && receipt?.state == "recorded_earlier"
         let text = if recheck, let host = entry.host {
             String(localized: "Recovery on \(host) is unconfirmed. Check its status before trying again.")
+        } else if earlierRecovery, let receipt {
+            receipt.text
         } else if entry.startRecovery == true, plan.notice == .recorded, let host = receipt?.host {
             String(localized: "Recovery request recorded on \(host).")
         } else {
             plan.text(receipt)
         }
-        let notice = KeptNotice(kept: entry, text: text, ok: plan.notice == .recorded, resend: plan.resend && !recheck, recheck: recheck)
+        let notice = KeptNotice(kept: entry, text: text, ok: plan.notice == .recorded && !earlierRecovery, resend: plan.resend && !recheck, recheck: recheck, earlierRecovery: earlierRecovery)
         keptNotices.removeAll { $0.id == entry.card }
         keptNotices.append(notice)
     }
 
     func recoveryNeedsCheck(_ card: String) -> Bool {
         !submitsDecisions || keptNotices.contains {
-            $0.id == card && $0.kept.startRecovery == true && ($0.recheck || $0.ok)
+            $0.id == card && $0.kept.startRecovery == true && ($0.recheck || $0.ok || $0.earlierRecovery)
         }
     }
 

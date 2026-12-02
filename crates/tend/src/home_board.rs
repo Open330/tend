@@ -2411,6 +2411,7 @@ impl BoardDraft<'_> {
             // tell an empty Your turn from one it could not see.
             "decision_hosts": input.decisions.iter().map(|section| json!({
                 "alias": section.get("alias"),
+                "node_id": section.get("node_id"),
                 "local": section.get("local"),
                 "control": section.get("control"),
                 "decides_reviews": section.get("decides_reviews"),

@@ -228,6 +228,7 @@ function decisionUnit(item, host, index) {
       lane: "needsYou",
       id: item.request_id,
       host: host.alias,
+      ...(host.node_id ? { hostNode: host.node_id } : {}),
       remote,
       actionable: !remote || (control && (!startRecovery || host.recovers_starts === true)),
       startRecovery,
@@ -271,6 +272,7 @@ function decisionUnit(item, host, index) {
       lane: "needsYou",
       id: item.id,
       host: host.alias,
+      ...(host.node_id ? { hostNode: host.node_id } : {}),
       remote,
       actionable: !remote || (control && host.decides_reviews === true),
       system: false,
@@ -690,6 +692,7 @@ function serverDecision(item, sections) {
   const section = sections.find((s) => s.alias === item.host) || {};
   const host = {
     alias: item.host,
+    node_id: section.node_id,
     local: item.local === true,
     control: section.control !== false,
     decides_reviews: section.decides_reviews === true,

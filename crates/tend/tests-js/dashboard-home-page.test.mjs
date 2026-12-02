@@ -1826,6 +1826,50 @@ test("remote Retry reconciles its lost response before offering another action",
   }
 });
 
+test("a paired device keeps its remote Retry and shows an earlier Discard", async () => {
+  clearKept();
+  const oldAccess = status.access;
+  const oldHome = status.home;
+  const item = questionBoard(0).lanes.needs_you.groups[0].items[0].entry;
+  item.from_session_id = "tend:start-failed";
+  item.request_id = "req_device_recovery";
+  item.body = "Start on the paired device";
+  const owner = { alias: "owner", node_id: "bc152e0e-1be4-45b4-b931-2c28a96ea333", local: false, control: true, recovers_starts: true, queue: { items: [item] } };
+  queue.hosts.push(owner);
+  queue.can_allow_provider_permissions = true;
+  status.home = 401;
+  status.access = 401;
+  posts.length = 0;
+  postPlan.length = 0;
+  const action = (label) => find(yourTurnNow(), (node) => node.tag === "button" && node.text.trim() === label);
+  try {
+    await home.refresh();
+    postPlan.push("drop");
+    action("Retry").click();
+    await settle();
+    const key = bodies()[0].submission;
+    assert.ok(keptEntries().some((entry) => entry.submission === key));
+
+    postPlan.push({ status: 200, body: { receipt: { state: "recorded_earlier", answer: "Discard", host: "owner" } } });
+    action("Check status").click();
+    await settle();
+    assert.equal(bodies()[1].submission, key);
+    assert.equal(bodies()[1].host_node, owner.node_id);
+    const notice = find(yourTurnNow(), (node) => node.classList.contains("kept-notice") && node.text.includes(item.body));
+    assert.match(notice.text, /Your earlier answer was recorded: Discard/);
+    assert.equal(notice.classList.contains("ok"), false);
+    assert.ok(!keptEntries().some((entry) => entry.submission === key));
+  } finally {
+    queue.hosts.pop();
+    delete queue.can_allow_provider_permissions;
+    postPlan.length = 0;
+    clearKept();
+    status.access = oldAccess;
+    status.home = oldHome;
+    await home.refresh();
+  }
+});
+
 test("Bulk Older confirms only eligible generations and reports kept items separately", async () => {
   const question = (id, body, mine) => ({
     type: "decision", host: "mba", local: true, older: true, mine,
