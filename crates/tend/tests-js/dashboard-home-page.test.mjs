@@ -1893,7 +1893,7 @@ test("A pending All preview is invalidated when the viewer selects Mine", async 
   };
   await home.refresh();
   press("All (2)");
-  const priorBatch = find(lanes, (node) => node.classList.contains("cant-answer-report") && node.text.includes("1 removed"));
+  const priorBatch = find(lanes, (node) => node.classList.contains("older-batch") && node.text.includes("1 removed"));
   if (priorBatch) find(priorBatch, (node) => node.tag === "button" && node.text.trim() === "Dismiss")?.click();
   if (!control("Close up to 2…")) press("Older (2)");
   const gate = Promise.withResolvers();

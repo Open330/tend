@@ -1558,7 +1558,7 @@ function clearOlderPreview() {
 }
 
 function olderBatch(older) {
-  const box = el("div", "cant-answer-report");
+  const box = el("div", "older-batch");
   const selection = older.map(({ host, id }) => ({ host, id }));
   const batch = state.olderBatch;
   if (!batch) {
@@ -1594,18 +1594,20 @@ function olderBatch(older) {
     const summary = isPreview ? S.olderExcluded(outcome.kept) : S.olderReport(outcome.removed, outcome.kept + batch.excluded, outcome.unconfirmed);
     box.append(el("p", "lane-note", summary));
   }
+  const actions = el("div", "row");
   if (isPreview && items.length && outcome?.confirmation && canDecide()) {
-    box.append(button(S.olderApply(items.length), () => loadOlder({
+    actions.append(button(S.olderApply(items.length), () => loadOlder({
       action: "confirm", items, confirmation: outcome.confirmation,
     }, outcome.kept), "btn small"));
   }
   if (!isPreview && (batch.error || outcome?.unconfirmed > 0) && canDecide()) {
-    box.append(button(S.retry, () => loadOlder(batch.request, batch.excluded), "btn small"));
+    actions.append(button(S.retry, () => loadOlder(batch.request, batch.excluded), "btn small"));
   }
-  box.append(button(isPreview ? S.cancel : S.dismissReport, () => {
+  actions.append(button(isPreview ? S.cancel : S.dismissReport, () => {
     state.olderBatch = null;
     render();
   }, "btn ghost small"));
+  box.append(actions);
   return box;
 }
 
