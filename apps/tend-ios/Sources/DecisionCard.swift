@@ -78,9 +78,9 @@ struct DecisionCard: View {
     private var cardIdentifier: String {
         if focused { return "focusedCard" }
         switch decision.kind {
-        case .question where decision.decidable && !decision.isStartItem: return "answerableQuestionCard"
-        case .result where decision.decidable: return "actionableReviewCard"
-        default: return "card"
+        case .question: return "questionCard"
+        case .result: return "reviewCard"
+        case .waiting: return "card"
         }
     }
 
