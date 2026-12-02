@@ -166,14 +166,14 @@ fn same_path(left: &std::path::Path, right: &std::path::Path) -> bool {
 fn handoff(pane: &tend::tmux::PaneInfo, server: &std::path::Path) -> String {
     format!(
         "tend: the agent that needs you is in {} ({}:{}, pane {}) on tmux server {}, \
-         not this terminal's. Open it from another terminal: tmux -S '{}' attach -t '{}'",
+         not this terminal's. Open it from another terminal: tmux -S {} attach -t {}",
         pane.session,
         pane.session,
         pane.window_index,
         pane.pane_id,
         server.display(),
-        server.display(),
-        pane.session_id
+        tend::work_control::shell_quote(&server.to_string_lossy()),
+        tend::work_control::shell_quote(&pane.session_id)
     )
 }
 
@@ -508,6 +508,9 @@ mod tests {
         };
         assert_eq!(pane.session_id, "$0");
         assert!(handoff(&pane, &server).contains("tmux -S '/a/tend' attach -t '$0'"));
+        // A path with an apostrophe stays one shell word.
+        assert!(handoff(&pane, Path::new("/tmp/it's/tend"))
+            .contains(r"tmux -S '/tmp/it'\''s/tend' attach"));
     }
 
     #[test]

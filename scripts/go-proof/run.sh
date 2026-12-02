@@ -105,22 +105,24 @@ start_tendd
 
 # A real terminal on each server: the client `go` must (and must not) move.
 attach() { # <server> <session>
-  local cmd="stty cols 120 rows 30; exec tmux -L $1 -f /dev/null attach -t $2"
+  # A CI runner has no TERM; tmux will not attach without one.
+  local cmd="stty cols 120 rows 30; TERM=xterm-256color exec tmux -L $1 -f /dev/null attach -t $2"
+  local log="$OUT/client-$2.log"
   # Its stdin never ends: `script` would type an EOF into the pane.
   if [ "$(uname)" = Darwin ]; then
-    sleep 100000 | script -q /dev/null sh -c "$cmd" >/dev/null 2>&1 &
+    sleep 100000 | script -q /dev/null sh -c "$cmd" >"$log" 2>&1 &
   else
-    sleep 100000 | script -qfec "$cmd" /dev/null >/dev/null 2>&1 &
+    sleep 100000 | script -qfec "$cmd" /dev/null >"$log" 2>&1 &
   fi
   CLIENT_PIDS+=($!)
 }
 attach "$DECOY" decoy
 attach "$WORK" work
-for _ in $(seq 1 50); do
+for _ in $(seq 1 100); do
   [ "$(tm "$DECOY" list-clients | wc -l)" -ge 1 ] && [ "$(tm "$WORK" list-clients | wc -l)" -ge 1 ] && break
   sleep 0.1
 done
-[ "$(tm "$WORK" list-clients | wc -l | tr -d ' ')" = 1 ] || fail "the work server has no single attached client"
+[ "$(tm "$WORK" list-clients | wc -l | tr -d ' ')" = 1 ] || fail "the work server has no single attached client: $(tr -cd '[:print:]\n' < "$OUT/client-work.log" | tail -5)"
 [ "$(tm "$DECOY" list-clients | wc -l | tr -d ' ')" = 1 ] || fail "the decoy server has no single attached client"
 
 # --- the stand-ins launch themselves ---------------------------------------
