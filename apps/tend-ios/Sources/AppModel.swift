@@ -383,6 +383,9 @@ final class AppModel {
     /// Why the last read failed; the last good queue stays on screen.
     private(set) var problem: String?
     private(set) var pairingProblem: String?
+    /// The last pairing attempt failed because the dashboard did not answer
+    /// in time (`DashboardError.timedOut`), so asking again may work.
+    private(set) var pairingTimedOut = false
     private(set) var checkingPairing = false
     private(set) var pairingWorkStart: Bool?
     private(set) var pairingRequestedScope: DeviceScope = .decide
@@ -710,6 +713,7 @@ final class AppModel {
 
     func startPairing(address: String, name: String, scope wanted: DeviceScope = .decide) {
         pairingProblem = nil
+        pairingTimedOut = false
         pairingWorkStart = nil
         let origin: ServerOrigin
         do {
@@ -756,9 +760,13 @@ final class AppModel {
             } catch is CancellationError {
                 return
             } catch {
-                if case DashboardError.transport(let detail) = error {
-                    current()?.fail(String(localized: "Could not reach the dashboard at \(origin.display). Check that your phone can reach this HTTPS address. \(detail)"))
-                } else {
+                switch error {
+                case DashboardError.transport(let detail), DashboardError.timedOut(let detail):
+                    current()?.fail(
+                        String(localized: "Could not reach the dashboard at \(origin.display). Check that your phone can reach this HTTPS address. \(detail)"),
+                        timedOut: error as? DashboardError == .timedOut(detail)
+                    )
+                default:
                     current()?.fail(error.localizedDescription)
                 }
             }
@@ -787,10 +795,11 @@ final class AppModel {
         return true
     }
 
-    private func fail(_ message: String) {
+    private func fail(_ message: String, timedOut: Bool = false) {
         attempt = UUID()
         checkingPairing = false
         pairingProblem = message
+        pairingTimedOut = timedOut
         phase = .unpaired
     }
 
@@ -1375,7 +1384,7 @@ final class AppModel {
     /// still being recorded. Retried with the same submission.
     static func unconfirmed(_ error: Error) -> Bool {
         switch error {
-        case DashboardError.transport: true
+        case DashboardError.transport, DashboardError.timedOut: true
         case DashboardError.server(let status, _): status >= 500
         default: false
         }

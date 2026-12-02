@@ -1,8 +1,8 @@
 use super::{
     agent_move, all_panes, attend, dashboard_cmd, discovery, fleet_watch, jump_to_pane,
-    jump_to_pane_cmux, jump_to_pane_logged, jump_to_topology_pane_logged, onboarding, paths, watch,
-    Client, Config, Context, PathBuf, Result, ThemeArg, WatchConfig, WatchLayoutArg,
-    WatchScreenArg, WatchSortArg, WatchTheme, WatchViewArg,
+    jump_to_pane_cmux, jump_to_pane_logged, jump_to_topology_pane, jump_to_topology_pane_logged,
+    onboarding, paths, watch, Client, Config, Context, PathBuf, Result, ThemeArg, WatchConfig,
+    WatchLayoutArg, WatchScreenArg, WatchSortArg, WatchTheme, WatchViewArg,
 };
 
 /// Jump to (or list) the agent that needs you. `attend::run` picks the
@@ -15,18 +15,41 @@ pub(super) async fn cmd_attend(client: &Client, args: attend::Args) -> Result<()
     // jump itself dispatches per-row in `jump_to_pane`. One row per pane, so
     // the queue never labels a grouped pane by a `~view~` client session.
     let panes = tend::tmux::canonical_panes(&all_panes().await);
-    if let Some(target) = attend::run(client, panes, args).await? {
+    if let Some(target) = attend::run(client, panes.clone(), args).await? {
         if tend::backend::pane_id_host_kind(&target.pane) == Some(tend::HostKind::Cmux) {
             let backend = target.endpoint.map_or_else(
                 tend::backend::cmux::CmuxBackend::new,
                 tend::backend::cmux::CmuxBackend::with_endpoint,
             );
             jump_to_pane_cmux(&backend, &target.pane);
+        } else if let Some(pane) = recorded_tmux_pane(&panes, &target) {
+            // The row names its server: pane ids repeat across tmux
+            // servers, and a bare `%N` resolves to whichever server lists
+            // it first.
+            jump_to_topology_pane(&tend::PaneKey::from_pane(tend::HostKind::Tmux, pane));
         } else {
             jump_to_pane(&target.pane);
         }
     }
     Ok(())
+}
+
+/// The pane `go` chose, on the tmux server its row recorded: `None` when
+/// the row names no server or no listed pane matches both.
+fn recorded_tmux_pane<'a>(
+    panes: &'a [tend::tmux::PaneInfo],
+    target: &attend::Target,
+) -> Option<&'a tend::tmux::PaneInfo> {
+    let socket = target.endpoint.as_deref()?;
+    if tend::backend::pane_id_host_kind(&target.pane) != Some(tend::HostKind::Tmux) {
+        return None;
+    }
+    panes.iter().find(|pane| {
+        pane.pane_id == target.pane
+            && pane.socket.as_deref().is_some_and(|listed| {
+                tend::backend::pane_endpoints_match(Some(&pane.pane_id), socket, listed)
+            })
+    })
 }
 
 /// Backfill the daemon's registry from host panes. Idempotent.
@@ -272,4 +295,53 @@ pub(super) async fn cmd_dashboard(
         },
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pane(id: &str, socket: Option<&str>, session_id: &str) -> tend::tmux::PaneInfo {
+        tend::tmux::PaneInfo {
+            session_group: None,
+            agent_program: None,
+            worker_launch_id: None,
+            agent_role: None,
+            agent_alias: None,
+            workspace_id: None,
+            work_id: None,
+            socket: socket.map(Into::into),
+            pane_id: id.into(),
+            session_id: session_id.into(),
+            session: "work".into(),
+            window_id: "@1".into(),
+            window_name: String::new(),
+            window_index: "1".into(),
+            pane_index: "0".into(),
+            tty: "/dev/pts/0".into(),
+            current_command: "claude".into(),
+            title: String::new(),
+            pane_pid: 0,
+            current_path: String::new(),
+        }
+    }
+
+    #[test]
+    fn go_takes_the_pane_on_the_server_its_row_recorded() {
+        // `%1` on two servers; the decoy is listed first.
+        let panes = [
+            pane("%1", Some("decoy"), "$7"),
+            pane("%1", Some("work"), "$0"),
+        ];
+        let target = |endpoint: Option<&str>| attend::Target {
+            pane: "%1".into(),
+            endpoint: endpoint.map(Into::into),
+        };
+        let chosen = recorded_tmux_pane(&panes, &target(Some("work"))).unwrap();
+        assert_eq!(chosen.session_id, "$0");
+        // No recorded server, or none listed with that pane: the old
+        // pane-id jump.
+        assert!(recorded_tmux_pane(&panes, &target(None)).is_none());
+        assert!(recorded_tmux_pane(&panes, &target(Some("gone"))).is_none());
+    }
 }
