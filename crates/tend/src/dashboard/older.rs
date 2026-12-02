@@ -245,8 +245,15 @@ fn sign_preview(operator: &Operator<'_>, outcome: &mut Outcome) {
         .zip(eligible)
     {
         let body = serde_json::to_string(&target).expect("Older target serializes");
-        // Allow a comma and clients that escape forward slashes.
-        let bytes = body.len() + 1 + body.matches('/').count();
+        // Allow a comma and clients that escape slashes or Unicode.
+        let bytes = 1 + body
+            .chars()
+            .map(|ch| match ch {
+                '/' => 2,
+                ascii if ascii.is_ascii() => 1,
+                other => 6 * other.len_utf16(),
+            })
+            .sum::<usize>();
         if bytes <= remaining {
             remaining -= bytes;
             signed.push(target);
@@ -478,7 +485,7 @@ mod tests {
         };
         let hosts = (0..8)
             .map(|host_index| HostReceipt {
-                host: format!("fixture-host-{host_index:02}"),
+                host: format!("fixture-호스트-{host_index:02}"),
                 node_id: Some(crate::NodeId::generate()),
                 items: (0..100)
                     .map(|item_index| Receipt {
@@ -505,10 +512,9 @@ mod tests {
             items,
             confirmation,
         };
-        assert!(
-            serde_json::to_vec(&request).unwrap().len()
-                <= super::super::server::CONTROL_BODY_LIMIT_BYTES
-        );
+        let body = serde_json::to_string(&request).unwrap();
+        let escaped = body.replace("호스트", "\\ud638\\uc2a4\\ud2b8");
+        assert!(escaped.len() <= super::super::server::CONTROL_BODY_LIMIT_BYTES);
     }
 
     #[test]
