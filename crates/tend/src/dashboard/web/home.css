@@ -909,6 +909,10 @@ dialog.share-dialog ul { margin: 0; padding-left: 18px; }
 .cant-answer-report .result { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .cant-answer .confirm-close p.undo { font-weight: 700; color: var(--red); }
 
+.older-batch { display: grid; justify-items: start; gap: 6px; min-width: 0; overflow-wrap: anywhere; }
+.older-batch .older-receipts { margin: 0; padding-inline-start: 24px; }
+.older-batch .lane-note { margin: 0; }
+
 /* A result's changes (APPROACHABLE P3): summary, then files and patch. */
 .result-changes { display: grid; gap: 6px; padding: var(--inset-padding); border-radius: var(--inset-radius); background: var(--inset); border: 1px solid var(--inset-border); min-width: 0; }
 .result-changes .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
