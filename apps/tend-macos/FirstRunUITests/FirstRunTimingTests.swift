@@ -222,9 +222,33 @@ final class FirstRunTimingTests: XCTestCase {
             scroller.scroll(byDeltaX: 0, deltaY: attempt.isMultiple(of: 2) ? -40 : 40)
             usleep(300_000)
         }
+        if element.exists, !element.isHittable, pressThroughAccessibility(element.label) {
+            note("\(element.label): drawn, but its accessibility frame \(element.frame) is stale; pressed it through accessibility")
+            if !dumpedStaleFrame {
+                dumpedStaleFrame = true
+                print("MAC-FIRST-RUN stale-begin\n\(app.debugDescription)\nMAC-FIRST-RUN stale-end")
+            }
+            clicks += 1
+            usleep(300_000)
+            return
+        }
         element.click()
         clicks += 1
         usleep(300_000)
+    }
+
+    private var dumpedStaleFrame = false
+
+    /// AXPress on the app's button with this label (scripts/demo-video/ax.swift),
+    /// which needs no frame.
+    private func pressThroughAccessibility(_ label: String) -> Bool {
+        guard let ax = env["MAC_FIRST_RUN_AX"], !label.isEmpty else { return false }
+        let press = Process()
+        press.executableURL = URL(fileURLWithPath: "/bin/sh")
+        press.arguments = ["-c", "\"$0\" press \"$(pgrep -x Tend | head -1)\" \"$1\" AXButton", ax, label]
+        guard (try? press.run()) != nil else { return false }
+        press.waitUntilExit()
+        return press.terminationStatus == 0
     }
 
     private func type(_ text: String) {
