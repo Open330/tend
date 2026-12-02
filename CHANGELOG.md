@@ -7,14 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.51] - 2026-12-02
+
 ### Added
 
+- Open the Mac Usage Guide from Help for searchable English and Korean walkthroughs and three offline decision exercises.
+- Preview older decisions by host and category before closing a batch. The owning host rechecks each item at confirmation and reports which items it closed, kept, or could not confirm.
 - Create PR lists a task's uncommitted changes and offers **Commit them as "<task title>"** (Mac, web API, iOS, `tend work pr --commit`). It commits only the paths the task changed since it started, never edits that were already there, and exactly the tree the preview showed. This replaces the shell command.
 - The Start box (Mac, web, iOS) and `tend new --dry-run` show **What you'll see next**: the provider's first-run dialogs (Claude theme, security notes, folder trust; Codex folder trust, hooks review) with the safe answer for each. Tend still never answers them.
 
 ### Changed
 
+- Web and iOS can start Your turn in Mine when the viewer's scope is known. All remains available with the full count.
+- Home shows which host owns a task’s finish action and identifies agent activity the host cannot verify.
 - `tend new` on a clean checkout of the default branch starts the task in a separate worktree, on a branch of its own. Pass `--here` to run in the checkout. `--json` callers, retries and a dirty checkout keep running in place.
+
+### Fixed
+
+- Web and iOS recover remote decision receipts and failed task starts through the host that owns the request. When a reply is lost, Tend checks the original attempt before offering another retry.
 
 ## [0.10.50] - 2026-12-02
 

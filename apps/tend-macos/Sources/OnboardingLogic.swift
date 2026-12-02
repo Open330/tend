@@ -168,6 +168,18 @@ enum TendWhatsNew {
 
     static var catalog: [Release] {
         [
+            Release(version: "0.10.51", highlights: [
+                Highlight(
+                    systemImage: "book",
+                    title: String(localized: "Find the Mac Usage Guide"),
+                    detail: String(localized: "Open the guide from Help for searchable English and Korean instructions and three offline practice scenarios.")
+                ),
+                Highlight(
+                    systemImage: "checkmark.circle",
+                    title: String(localized: "Finish work from the owning host"),
+                    detail: String(localized: "Review the task’s changes before committing, and see which host owns the action in Fleet.")
+                ),
+            ]),
             Release(version: "0.10.49", highlights: [
                 Highlight(
                     systemImage: "checklist",

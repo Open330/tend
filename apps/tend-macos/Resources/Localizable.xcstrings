@@ -931,6 +931,46 @@
         }
       }
     },
+    "Find the Mac Usage Guide" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mac 사용 가이드 찾기"
+          }
+        }
+      }
+    },
+    "Open the guide from Help for searchable English and Korean instructions and three offline practice scenarios." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "도움말에서 가이드를 열면 한국어·영어 안내를 검색하고 오프라인 실습 세 가지를 해 볼 수 있습니다."
+          }
+        }
+      }
+    },
+    "Finish work from the owning host" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "작업을 관리하는 호스트에서 완료하기"
+          }
+        }
+      }
+    },
+    "Review the task’s changes before committing, and see which host owns the action in Fleet." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "커밋 전에 작업의 변경 사항을 검토하고 플릿에서 어느 호스트가 작업을 관리하는지 확인하세요."
+          }
+        }
+      }
+    },
     "Mac Usage Guide" : {
       "localizations" : {
         "ko" : {
