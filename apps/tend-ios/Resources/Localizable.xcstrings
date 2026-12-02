@@ -3131,6 +3131,36 @@
         }
       }
     },
+    "Check status": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "상태 확인"
+          }
+        }
+      }
+    },
+    "Recovery on %@ is unconfirmed. Check its status before trying again.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@에서 복구를 확인하지 못했습니다. 다시 시도하기 전에 상태를 확인하세요."
+          }
+        }
+      }
+    },
+    "Recovery request recorded on %@.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@에서 복구 요청을 기록했습니다."
+          }
+        }
+      }
+    },
     "Retry": {
       "localizations": {
         "ko": {

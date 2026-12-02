@@ -164,6 +164,10 @@ struct FleetDecision: Identifiable, Hashable, Sendable {
     /// decided there ("Decide this on …").
     static let startFailedSession = "tend:start-failed"
 
+    var recoversStartOnDashboard: Bool {
+        !host.local && host.recoversStarts && askerSessionID == Self.startFailedSession
+    }
+
     static func operatesOnlyOnItsHost(_ session: String, _ host: TendFleetHostIdentity) -> Bool {
         !host.local && session == startFailedSession
     }

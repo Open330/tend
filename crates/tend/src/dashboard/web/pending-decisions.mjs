@@ -165,7 +165,7 @@ export function clearPending(storage) {
 /// The kept form of one decision about to be sent. `sent` is the body as
 /// sent (host, generation and submission included); `draft` is the
 /// composer's {key, text, mode, option}, if it had one.
-export function pendingEntry({ card, path, sent, title, draft = null, now = Date.now() }) {
+export function pendingEntry({ card, path, sent, title, draft = null, startRecovery = false, now = Date.now() }) {
   const match = /^\/api\/decisions\/(requests|reviews)\/([^/]+)$/.exec(path);
   if (!match || !sent?.submission) return null;
   return {
@@ -176,6 +176,7 @@ export function pendingEntry({ card, path, sent, title, draft = null, now = Date
     kind: match[1] === "requests" ? "request" : "review",
     id: decodeURIComponent(match[2]),
     host: sent.host || null,
+    ...(startRecovery ? { startRecovery: true } : {}),
     generation: Number.isInteger(sent.generation) ? sent.generation : null,
     title: String(title || "").slice(0, 200),
     draft: draft && typeof draft.text === "string" && draft.text ? draft : null,

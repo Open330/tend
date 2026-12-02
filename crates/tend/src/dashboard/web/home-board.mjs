@@ -219,6 +219,7 @@ function decisionUnit(item, host, index) {
   const control = host.control !== false;
   if (item.kind === "human_request") {
     const system = isSystemAsk(item);
+    const startRecovery = item.from_session_id === START_FAILED_SESSION;
     const found = findAgent(index, host.alias, item.from_session_id, item.from_pane, null);
     const needed = item.decision?.needed ? String(item.decision.needed) : "";
     return {
@@ -228,8 +229,8 @@ function decisionUnit(item, host, index) {
       id: item.request_id,
       host: host.alias,
       remote,
-      // A "did not start" item's answers operate its own host: a handoff here.
-      actionable: !remote || (control && item.from_session_id !== START_FAILED_SESSION),
+      actionable: !remote || (control && (!startRecovery || host.recovers_starts === true)),
+      startRecovery,
       system,
       // Declared information (`attention: "fyi"`): listed apart, outside
       // Your turn and its number, cleared with Seen. Absent: a decision.

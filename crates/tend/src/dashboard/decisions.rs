@@ -1009,12 +1009,21 @@ fn queue_section(
         "alias": host.alias, "local": false,
         "control": host.mode == crate::fleet::HostAccessMode::Control,
         "decides_reviews": decides_reviews(host),
+        "recovers_starts": recovers_starts(host),
         "subject_check": unanswerable.keep,
         "close_unanswerable": unanswerable.close,
         "unanswerable_note": unanswerable.note,
         "covers": ["questions", "waiting agents", "review items"],
         "unavailable": queue.unavailable.clone(), "queue": queue,
     })
+}
+
+fn recovers_starts(host: &crate::fleet::FleetHostSnapshot) -> bool {
+    host.mode == crate::fleet::HostAccessMode::Control
+        && host.node_id.is_some()
+        && host.capabilities.iter().any(|capability| {
+            capability == crate::collaboration::start_failed::START_RECOVERY_CAPABILITY
+        })
 }
 
 /// A Fleet host whose review items can be decided from here: control mode
@@ -1237,6 +1246,7 @@ async fn answer_decide(
             &answer.answer,
             answer.generation,
             mine,
+            can_operate_start(device.as_ref()),
         )
         .await
     } else if !can_operate_start(device.as_ref()) && start_item(&state, &id).await {
@@ -1364,6 +1374,54 @@ async fn answer_local(
     }
 }
 
+/// A receipt proves that the owning daemon recorded this choice for this
+/// start attempt. The daemon's start worker carries it out asynchronously.
+fn start_recovery_receipt(
+    alias: &str,
+    row: &crate::collaboration::CollaborationRequest,
+    recovery: &crate::collaboration::start_failed::StartRecovery,
+) -> Option<(StatusCode, serde_json::Value)> {
+    use crate::collaboration::{start_failed::attempt_generation, RequestStatus};
+    if row.id != recovery.id || attempt_generation(row) != Some(recovery.attempt) {
+        return None;
+    }
+    let mine = &recovery.submission;
+    if let Some(reply) = &row.reply {
+        let matching = reply.status == RequestStatus::Completed
+            && Some(reply.body.as_str()) == recovery.answer()
+            && reply
+                .submission
+                .as_ref()
+                .is_some_and(|s| s.key == mine.key && s.actor == mine.actor);
+        if matching {
+            let mut receipt = decision_submit::recorded(Some(mine));
+            receipt["host"] = json!(alias);
+            return Some((
+                StatusCode::OK,
+                json!({
+                    "request_id": row.id, "host": alias, "status": row.status, "receipt": receipt,
+                }),
+            ));
+        }
+        return Some(decision_submit::answered(
+            reply,
+            Some(mine),
+            format!("start recovery on {alias} was already answered"),
+        ));
+    }
+    let generation = row.generation();
+    if generation != recovery.generation {
+        return Some((
+            StatusCode::CONFLICT,
+            json!({
+                "error": format!("start recovery on {alias} changed"),
+                "receipt": decision_submit::changed(generation),
+            }),
+        ));
+    }
+    None
+}
+
 /// Answer a question on a Fleet host as its operator console: refused for
 /// an unknown or observe-only host, and for any request that is not
 /// addressed to the console there (a Fleet reply to an agent's request
@@ -1382,6 +1440,7 @@ async fn answer_remote(
     body: &str,
     generation: Option<u64>,
     mine: Option<&Submission>,
+    can_operate: bool,
 ) -> (StatusCode, serde_json::Value) {
     use crate::fleet::{FleetOperation, HostAccessMode};
     let Some(fleet) = &state.fleet else {
@@ -1419,7 +1478,7 @@ async fn answer_remote(
         }
         Err(error) => return failure(StatusCode::BAD_GATEWAY, format!("{alias}: {error}")),
     };
-    if !stored.to.console {
+    if stored.id != id || !stored.to.console {
         return failure(
             StatusCode::FORBIDDEN,
             "that request is not addressed to you",
@@ -1431,15 +1490,72 @@ async fn answer_remote(
             format!("open the authenticated dashboard on {alias} for approval {id}"),
         );
     }
-    // No operate authority crosses Fleet: the task's own host decides it
-    // (its relay refuses the answer too).
-    if crate::collaboration::start_failed::is_start_item(&stored) {
-        return failure(
-            StatusCode::FORBIDDEN,
-            format!(
-                "{} ({alias})",
-                crate::collaboration::start_failed::NEEDS_OPERATE
-            ),
+    if let Some(attempt) = crate::collaboration::start_failed::attempt_generation(&stored) {
+        use crate::collaboration::start_failed::{StartChoice, StartRecovery, NEEDS_OPERATE};
+        let Some(target) = host
+            .node_id
+            .clone()
+            .filter(|_| can_operate && recovers_starts(host))
+        else {
+            return failure(StatusCode::FORBIDDEN, format!("{NEEDS_OPERATE} ({alias})"));
+        };
+        let choice = StartChoice::from_answer(body);
+        if status != crate::collaboration::RequestStatus::Completed
+            || !matches!(choice, StartChoice::Retry | StartChoice::Discard)
+        {
+            return failure(
+                StatusCode::BAD_REQUEST,
+                format!("Choose Retry or Discard, or open the task on {alias}."),
+            );
+        }
+        let (Some(submission), Some(generation)) = (mine, generation) else {
+            return failure(
+                StatusCode::BAD_REQUEST,
+                "start recovery requires a submission key and generation",
+            );
+        };
+        let recovery = StartRecovery {
+            id: id.to_owned(),
+            generation,
+            attempt,
+            choice,
+            submission: submission.clone(),
+        };
+        if let Some(receipt) = start_recovery_receipt(alias, &stored, &recovery) {
+            return receipt;
+        }
+        let result = fleet
+            .execute(
+                alias,
+                FleetOperation::StartRecovery {
+                    recovery: recovery.clone(),
+                    target,
+                },
+                FLEET_WRITE_TIMEOUT,
+            )
+            .await;
+        if let Ok(result) = result {
+            if let Some(receipt) = result
+                .collaboration_request
+                .as_ref()
+                .and_then(|row| start_recovery_receipt(alias, row, &recovery))
+            {
+                return receipt;
+            }
+        }
+        // A missing write reply is ambiguous. Read the same attempt before
+        // telling the caller whether the choice was recorded.
+        if let Ok(Some(row)) = read_back().await {
+            if let Some(receipt) = start_recovery_receipt(alias, &row, &recovery) {
+                return receipt;
+            }
+        }
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({
+                "error": format!("Could not confirm start recovery on {alias}."),
+                "receipt": {"state": "pending", "host": alias},
+            }),
         );
     }
     let recorded = |receipt| {

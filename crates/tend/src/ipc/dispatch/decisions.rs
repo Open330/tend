@@ -150,6 +150,32 @@ pub(super) async fn handle(
             }
         }
 
+        RequestBody::ReviewSubmissionCheck { check } => {
+            *kind = "review_submission_check";
+            match Box::pin(check.read(reviews)).await {
+                Ok(receipt) => {
+                    let mut response = Response::ok();
+                    response.review_submission_check = Some(Box::new(receipt));
+                    response
+                }
+                Err(error) => Response::err(error),
+            }
+        }
+        RequestBody::StartRecovery { recovery, target } => {
+            *kind = "start_recovery";
+            if let Some(error) = Box::pin(refuse_agent_caller(ctx, conn, "Start recovery")).await {
+                return Ok(Flow::Respond(Response::err(error)));
+            }
+            if crate::worktree_change::local_node().as_deref() != Some(target.as_str()) {
+                return Ok(Flow::Respond(Response::err(
+                    "start recovery target is not this daemon",
+                )));
+            }
+            match Box::pin(ctx.collaboration.recover_start(recovery)).await {
+                Ok(request) => Response::with_collaboration_request(request),
+                Err(error) => Response::err(error.to_string()),
+            }
+        }
         RequestBody::StartFailed { report } => {
             *kind = "start_failed";
             // The item's Retry replays the start it carries: only the

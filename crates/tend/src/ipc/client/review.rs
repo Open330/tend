@@ -90,6 +90,30 @@ impl Client {
         field(&response, "review_evidence_diff")
     }
 
+    pub async fn review_submission_check(
+        &self,
+        check: &crate::decision::ReviewSubmissionCheck,
+    ) -> Result<serde_json::Value, RuntimeError> {
+        let request = serde_json::json!({
+            "protocol": PROTOCOL_VERSION, "kind": "review_submission_check", "check": check,
+        });
+        field(
+            &self.call_checked(&request).await?,
+            "review_submission_check",
+        )
+    }
+
+    pub async fn start_recovery(
+        &self,
+        recovery: &crate::collaboration::start_failed::StartRecovery,
+        target: &crate::NodeId,
+    ) -> Result<crate::collaboration::CollaborationRequest, RuntimeError> {
+        let request = serde_json::json!({
+            "protocol": PROTOCOL_VERSION, "kind": "start_recovery", "recovery": recovery, "target": target,
+        });
+        field(&self.call_checked(&request).await?, "collaboration_request")
+    }
+
     pub async fn review_get(&self, id: &str) -> Result<ReviewItem, RuntimeError> {
         let req = serde_json::json!({
             "protocol": PROTOCOL_VERSION,

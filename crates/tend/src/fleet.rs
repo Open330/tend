@@ -169,6 +169,8 @@ pub const FLEET_CAPABILITIES: &[&str] = &[
     FLEET_REVIEW_DISPOSE_CAPABILITY,
     crate::task_control::FINISH_CAPABILITY,
     FLEET_DECISION_SUBMISSION_CAPABILITY,
+    crate::decision::SUBMISSION_CHECK_CAPABILITY,
+    crate::collaboration::start_failed::START_RECOVERY_CAPABILITY,
     crate::review_evidence::CAPABILITY,
     FLEET_DECISION_HISTORY_CAPABILITY,
     FLEET_DECISION_HISTORY_CLOSURES_CAPABILITY,
@@ -684,6 +686,15 @@ pub enum RelayRequest {
         request_id: String,
         review_id: String,
     },
+    ReviewSubmissionCheck {
+        request_id: String,
+        check: crate::decision::ReviewSubmissionCheck,
+    },
+    StartRecovery {
+        request_id: String,
+        recovery: crate::collaboration::start_failed::StartRecovery,
+        target: NodeId,
+    },
     TaskFinish {
         request_id: String,
         request: crate::task_control::FinishRequest,
@@ -811,6 +822,8 @@ impl RelayRequest {
             | Self::ServerInventory { request_id }
             | Self::DecisionQueue { request_id, .. }
             | Self::ReviewEvidenceDiff { request_id, .. }
+            | Self::ReviewSubmissionCheck { request_id, .. }
+            | Self::StartRecovery { request_id, .. }
             | Self::TaskFinish { request_id, .. }
             | Self::ReviewDispose { request_id, .. }
             | Self::DecisionKeep { request_id, .. }
@@ -970,6 +983,13 @@ pub enum FleetOperation {
     /// Read one review’s stored result from its source host. Requires control scope.
     ReviewEvidenceDiff {
         review_id: String,
+    },
+    ReviewSubmissionCheck {
+        check: crate::decision::ReviewSubmissionCheck,
+    },
+    StartRecovery {
+        recovery: crate::collaboration::start_failed::StartRecovery,
+        target: NodeId,
     },
     TaskFinish {
         request: crate::task_control::FinishRequest,
@@ -1167,6 +1187,7 @@ impl FleetOperation {
                 | Self::WorktreeChange { .. }
                 | Self::ReviewEvidenceDiff { .. }
                 | Self::ReviewDispose { .. }
+                | Self::StartRecovery { .. }
                 | Self::DecisionKeep { .. }
                 | Self::DecisionCloseUnanswerable { .. }
                 | Self::DecisionSeen { .. }
@@ -1244,6 +1265,8 @@ pub struct FleetCommandResult {
     /// The owning daemon's preview, status or confirmation receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_finish: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_submission_check: Option<Box<serde_json::Value>>,
     /// How a `review_dispose` ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_dispose: Option<FleetReviewOutcome>,
@@ -1265,6 +1288,14 @@ pub struct FleetCommandResult {
 
 impl FleetCommandResult {
     #[must_use]
+    pub fn review_submission_check(receipt: serde_json::Value) -> Self {
+        Self {
+            review_submission_check: Some(Box::new(receipt)),
+            ..Self::accepted("review submission check")
+        }
+    }
+
+    #[must_use]
     pub fn task_finish(answer: serde_json::Value) -> Self {
         Self {
             task_finish: Some(answer),
@@ -1277,6 +1308,7 @@ impl FleetCommandResult {
         Self {
             decision_queue: None,
             task_finish: None,
+            review_submission_check: None,
             review_dispose: None,
             review_evidence_diff: None,
             decision_history: None,
@@ -1369,6 +1401,7 @@ impl FleetCommandResult {
     pub fn review_dispose(outcome: FleetReviewOutcome) -> Self {
         Self {
             task_finish: None,
+            review_submission_check: None,
             review_dispose: Some(outcome),
             ..Self::accepted("review dispose")
         }
@@ -1396,6 +1429,7 @@ impl FleetCommandResult {
         Self {
             decision_queue: None,
             task_finish: None,
+            review_submission_check: None,
             review_dispose: None,
             review_evidence_diff: None,
             decision_history: None,
@@ -1431,6 +1465,7 @@ impl FleetCommandResult {
         Self {
             decision_queue: None,
             task_finish: None,
+            review_submission_check: None,
             review_dispose: None,
             review_evidence_diff: None,
             decision_history: None,
@@ -1464,6 +1499,7 @@ impl FleetCommandResult {
         Self {
             decision_queue: None,
             task_finish: None,
+            review_submission_check: None,
             review_dispose: None,
             review_evidence_diff: None,
             decision_history: None,
@@ -1497,6 +1533,7 @@ impl FleetCommandResult {
         Self {
             decision_queue: None,
             task_finish: None,
+            review_submission_check: None,
             review_dispose: None,
             review_evidence_diff: None,
             decision_history: None,
@@ -1530,6 +1567,7 @@ impl FleetCommandResult {
         Self {
             decision_queue: None,
             task_finish: None,
+            review_submission_check: None,
             review_dispose: None,
             review_evidence_diff: None,
             decision_history: None,
@@ -1583,6 +1621,7 @@ impl FleetCommandResult {
         Self {
             decision_queue: None,
             task_finish: None,
+            review_submission_check: None,
             review_dispose: None,
             review_evidence_diff: None,
             decision_history: None,
@@ -1617,6 +1656,7 @@ impl FleetCommandResult {
         Self {
             decision_queue: None,
             task_finish: None,
+            review_submission_check: None,
             review_dispose: None,
             review_evidence_diff: None,
             decision_history: None,

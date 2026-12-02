@@ -321,6 +321,8 @@ async fn route(
         | RequestBody::DecisionQueue { .. }
         | RequestBody::DecisionHistory { .. }
         | RequestBody::SystemAskCleanup { .. }
+        | RequestBody::ReviewSubmissionCheck { .. }
+        | RequestBody::StartRecovery { .. }
         | RequestBody::StartFailed { .. }
         | RequestBody::StartSettled { .. }
         | RequestBody::DecisionKeep { .. }

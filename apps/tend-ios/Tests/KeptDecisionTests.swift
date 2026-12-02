@@ -37,11 +37,16 @@ final class KeptDecisionTests: XCTestCase {
     private static let recorded = #"{"request_id":"r1","status":"completed","receipt":{"state":"recorded","submission":"$SUBMISSION"}}"#
     private static let drop = StubProtocol.Reply(status: 0, body: "", drop: true)
 
-    private func pair(device id: String = "dev_1", features: String = KeptDecisionTests.device) {
+    private func pair(
+        device id: String = "dev_1",
+        features: String = KeptDecisionTests.device,
+        scope: DeviceScope = .decide,
+        queue: String = KeptDecisionTests.queue
+    ) {
         let origin = try! ServerOrigin(parsing: "https://tend.test")
-        CredentialStore.save(Pairing(origin: origin, device: PairedDevice(id: id, name: "phone"), token: "tdv_x"))
+        CredentialStore.save(Pairing(origin: origin, device: PairedDevice(id: id, name: "phone"), token: "tdv_x", scope: scope))
         StubProtocol.on("/api/device", .init(status: 200, body: features))
-        StubProtocol.on("/api/decisions", .init(status: 200, body: Self.queue))
+        StubProtocol.on("/api/decisions", .init(status: 200, body: queue))
         StubProtocol.on("/api/decisions/history", .init(status: 200, body: #"{"hosts":[]}"#))
     }
 
@@ -80,6 +85,65 @@ final class KeptDecisionTests: XCTestCase {
         XCTAssertEqual(kept.first?.draft, text)
         StubProtocol.reset()
         return key
+    }
+
+    func testRemoteReviewRelaunchKeepsOfflineDraftAndReadsReceiptOffHome() async throws {
+        let remoteQueue = #"{"hosts":[{"alias":"owner","local":false,"control":true,"decides_reviews":true,"queue":{"items":[{"kind":"review","id":"rev_1","summary":"Check the patch","generation":4,"target":{"kind":"session","session_id":"s1"},"requested_by":{"kind":"agent"}}],"truncated":false,"unavailable":[]}}]}"#
+        let path = "/api/decisions/reviews/rev_1"
+        pair(queue: remoteQueue)
+        StubProtocol.on(path, Self.drop, Self.drop, Self.drop)
+        let first = await launch()
+        let review = try XCTUnwrap(first.pending.first)
+        let confirmed = await first.review(review, .returned, note: "Keep this note")
+        XCTAssertFalse(confirmed)
+        let key = try XCTUnwrap(bodies(path).first?["submission"] as? String)
+        XCTAssertEqual(Set(bodies(path).compactMap { $0["submission"] as? String }), [key])
+
+        StubProtocol.reset()
+        pair(queue: #"{"hosts":[]}"#)
+        StubProtocol.on(Self.check, .init(status: 200, body: #"{"receipt":{"state":"unknown"}}"#))
+        let offline = await launch()
+        XCTAssertEqual(offline.keptNotices.first?.kept.draft, "Keep this note")
+        XCTAssertEqual(KeptDecisionStore.load(scope: storedScope).first?.submission, key)
+        XCTAssertEqual(bodies(path).count, 0)
+
+        StubProtocol.reset()
+        pair(queue: #"{"hosts":[]}"#)
+        StubProtocol.on(Self.check, .init(status: 200, body: """
+        {"receipt":{"state":"recorded","submission":"\(key)"}}
+        """))
+        let reopened = await launch()
+        XCTAssertTrue(reopened.pending.isEmpty)
+        XCTAssertTrue(reopened.keptNotices.first?.ok == true)
+        XCTAssertEqual(bodies(Self.check).first?["host"] as? String, "owner")
+        XCTAssertEqual(bodies(Self.check).first?["generation"] as? Int, 4)
+        XCTAssertEqual(bodies(path).count, 0)
+        XCTAssertTrue(KeptDecisionStore.load(scope: storedScope).isEmpty)
+    }
+
+    func testRemoteStartChecksStatusBeforeRetryIsOfferedAgain() async throws {
+        let operate = Self.device.replacingOccurrences(of: #""decide""#, with: #""operate""#)
+        let queue = Self.queue
+            .replacingOccurrences(of: #""local":true"#, with: #""local":false,"recovers_starts":true"#)
+            .replacingOccurrences(of: "s1", with: PendingDecision.startFailedSession)
+        pair(features: operate, scope: .operate, queue: queue)
+        StubProtocol.on("/api/device/fleet", .init(status: 200, body: #"{"hosts":[]}"#))
+        StubProtocol.on(Self.path, Self.drop)
+        let model = await launch()
+        let decision = try XCTUnwrap(model.pending.first)
+        XCTAssertTrue(decision.isRemoteStart)
+        let sent = await model.answer(decision, text: "Retry")
+        XCTAssertFalse(sent)
+        let notice = try XCTUnwrap(model.keptNotices.first)
+        XCTAssertTrue(notice.recheck)
+        XCTAssertFalse(notice.resend)
+        let duplicate = await model.answer(decision, text: "Retry")
+        XCTAssertFalse(duplicate)
+        XCTAssertEqual(bodies(Self.path).count, 1)
+        StubProtocol.on(Self.check, .init(status: 200, body: #"{"receipt":{"state":"pending","host":"here","generation":3}}"#))
+        await model.recheckRecovery(notice)
+        XCTAssertTrue(model.keptNotices.first?.resend == true)
+        XCTAssertEqual(bodies(Self.path).count, 1, "checking never submits")
     }
 
     func testKilledBeforeItLandedReadsStillPendingAndOnlyThePersonSendsItAgain() async throws {

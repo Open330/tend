@@ -36,6 +36,7 @@ struct KeptDecision: Codable, Equatable, Sendable {
     var disposition: String?
     var note: String?
     var option: String?
+    var startRecovery: Bool?
     let at: Date
 
     /// The composer text to give back to the card.
@@ -96,6 +97,7 @@ struct KeptNotice: Identifiable, Equatable, Sendable {
     var text: String
     var ok: Bool
     var resend: Bool
+    var recheck = false
 }
 
 enum KeptDecisionStore {
@@ -201,12 +203,18 @@ struct KeptNoticesView: View {
                                 .disabled(busy)
                                 .accessibilityIdentifier("keptSendAgain")
                             }
-                            Button(notice.resend ? String(localized: "Discard") : String(localized: "Dismiss")) {
-                                model.dismissKept(notice)
+                            if notice.recheck {
+                                Button("Check status") { Task { await model.recheckRecovery(notice) } }
+                                    .buttonStyle(.bordered)
+                                    .disabled(model.busy.contains(notice.id))
+                            } else {
+                                Button(notice.resend ? String(localized: "Discard") : String(localized: "Dismiss")) {
+                                    model.dismissKept(notice)
+                                }
+                                .buttonStyle(.bordered)
+                                .disabled(model.busy.contains(notice.id))
+                                .accessibilityIdentifier("keptDismiss")
                             }
-                            .buttonStyle(.bordered)
-                            .disabled(model.busy.contains(notice.id))
-                            .accessibilityIdentifier("keptDismiss")
                         }
                         .font(TendType.meta)
                     }

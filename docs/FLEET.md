@@ -150,6 +150,9 @@ apply to remote inventory entries:
 - `mode = "observe"` allows snapshots and on-demand captures but rejects
   prompt delivery. This is the default.
 - `mode = "control"` additionally permits exact-pane prompt delivery.
+  With a current relay, the dashboard's operator and paired devices with
+  `operate` can also Retry or Discard a failed start. The owning daemon
+  records the choice for that start attempt and supplies its receipt.
 - `connect = "auto"` keeps a relay connected with bounded exponential
   reconnect backoff.
 - `connect = "on_demand"` remains disconnected until `tend fleet connect`.

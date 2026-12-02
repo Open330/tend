@@ -1779,3 +1779,49 @@ test("remote finish sends the preview and confirm to the owner and keeps an offl
     await home.refresh();
   }
 });
+
+test("remote Retry reconciles its lost response before offering another action", async () => {
+  clearKept();
+  serverBoard = questionBoard(0);
+  const item = serverBoard.lanes.needs_you.groups[0].items[0];
+  item.host = "owner";
+  item.local = false;
+  item.entry.from_session_id = "tend:start-failed";
+  status.home = 200;
+  status.access = 200;
+  posts.length = 0;
+  postPlan.length = 0;
+  const action = (label) => find(yourTurnNow(), (node) => node.tag === "button" && node.text.trim() === label);
+  try {
+    await home.refresh();
+    postPlan.push("drop");
+    action("Retry").click();
+    await settle();
+    assert.equal(posts.length, 1, "the browser does not automatically retry a recovery");
+    const key = bodies()[0].submission;
+    assert.ok(keptEntries().some((entry) => entry.submission === key && entry.startRecovery));
+    assert.equal(action("Retry"), null);
+    assert.equal(action("Send again"), null);
+    assert.match(yourTurnNow().text, /Recovery on owner is unconfirmed/);
+
+    postPlan.push({ status: 200, body: { receipt: { state: "unknown" } } });
+    action("Check status").click();
+    await settle();
+    assert.equal(action("Retry"), null, "the owner still cannot say");
+    postPlan.push({ status: 200, body: { receipt: { state: "recorded", submission: ECHO, host: "owner" } } });
+    action("Check status").click();
+    await settle();
+    assert.deepEqual(posts.map((post) => post.path), [
+      "/api/decisions/requests/req_7", "/api/decisions/submissions", "/api/decisions/submissions",
+    ]);
+    assert.equal(bodies()[2].submission, key);
+    assert.match(yourTurnNow().text, /Recovery request recorded on owner/);
+    assert.ok(!keptEntries().some((entry) => entry.submission === key));
+    assert.equal(action("Retry"), null);
+  } finally {
+    postPlan.length = 0;
+    clearKept();
+    status.home = 404;
+    await home.refresh();
+  }
+});

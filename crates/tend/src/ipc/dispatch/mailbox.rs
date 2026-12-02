@@ -55,13 +55,13 @@ pub(super) async fn handle(
             if let Some(refused) = refuse_start_answer(ctx, conn, turn, &body).await {
                 return Ok(refused);
             }
-            collaboration_reply(ctx, conn, turn, body).await
+            Box::pin(collaboration_reply(ctx, conn, turn, body)).await
         }
         body @ RequestBody::CollaborationReplySubmitted { .. } => {
             if let Some(refused) = refuse_start_answer(ctx, conn, turn, &body).await {
                 return Ok(refused);
             }
-            collaboration_reply_submitted(ctx, conn, turn, body).await
+            Box::pin(collaboration_reply_submitted(ctx, conn, turn, body)).await
         }
         body @ RequestBody::CollaborationGet { .. } => {
             collaboration_get(ctx, conn, turn, body).await

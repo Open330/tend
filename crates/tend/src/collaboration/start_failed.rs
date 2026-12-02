@@ -30,6 +30,34 @@ use time::OffsetDateTime;
 
 /// `hello` capability: the daemon takes `start_failed` / `start_settled`.
 pub const START_FAILED_CAPABILITY: &str = "start_failed_card_v1";
+/// The daemon can record a fenced recovery from an authorized Fleet controller.
+pub const START_RECOVERY_CAPABILITY: &str = "fleet_start_recovery_v1";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartRecovery {
+    pub id: String,
+    pub generation: u64,
+    pub attempt: u64,
+    pub choice: StartChoice,
+    pub submission: crate::decision::Submission,
+}
+
+impl StartRecovery {
+    #[must_use]
+    pub fn answer(&self) -> Option<&'static str> {
+        match self.choice {
+            StartChoice::Retry => Some(RETRY),
+            StartChoice::Discard => Some(DISCARD),
+            _ => None,
+        }
+    }
+}
+
+/// The immutable attempt generation named by this failure card.
+#[must_use]
+pub fn attempt_generation(request: &CollaborationRequest) -> Option<u64> {
+    attempt_of(request).map(|attempt| attempt.generation)
+}
 /// Who the item is from.
 pub const START_FAILED_SESSION: &str = "tend:start-failed";
 const START_FAILED_PANE: &str = "tend-start";
@@ -110,7 +138,7 @@ pub struct StartChoiceTask {
     pub choice: StartChoice,
 }
 
-fn attempt_of(request: &CollaborationRequest) -> Option<&StartAttempt> {
+pub(super) fn attempt_of(request: &CollaborationRequest) -> Option<&StartAttempt> {
     if request.from.agent_session_id != START_FAILED_SESSION || !request.to.console {
         return None;
     }
@@ -205,7 +233,7 @@ fn card(
     Ok(request)
 }
 
-fn same_work(request: &CollaborationRequest, identity: &WorkIdentity) -> bool {
+pub(super) fn same_work(request: &CollaborationRequest, identity: &WorkIdentity) -> bool {
     attempt_of(request).is_some_and(|attempt| attempt.identity == *identity)
 }
 

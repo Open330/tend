@@ -541,6 +541,24 @@ async fn handle_request(
                 result: Box::new(FleetCommandResult::review_evidence_diff(evidence)),
             })
         }
+        RelayRequest::ReviewSubmissionCheck { request_id, check } => {
+            let receipt = client.review_submission_check(&check).await?;
+            Ok(RelayFrame::Result {
+                request_id,
+                result: Box::new(FleetCommandResult::review_submission_check(receipt)),
+            })
+        }
+        RelayRequest::StartRecovery {
+            request_id,
+            recovery,
+            target,
+        } => {
+            let request = client.start_recovery(&recovery, &target).await?;
+            Ok(RelayFrame::Result {
+                request_id,
+                result: Box::new(FleetCommandResult::collaboration_request(request)),
+            })
+        }
         RelayRequest::TaskFinish {
             request_id,
             request,
@@ -581,11 +599,17 @@ async fn handle_request(
             generation,
             submission,
         } => {
-            // As this host's operator console, like the queue it was read
-            // from; the store checks the generation and key itself.
+            let origin = tend::decision_queue::operator_origin();
+            let stored = client
+                .collaboration_get(&origin, &collaboration_request_id)
+                .await?;
+            if tend::collaboration::start_failed::is_start_item(&stored) {
+                bail!(tend::collaboration::start_failed::NEEDS_OPERATE);
+            }
+            // The store checks the generation and key itself.
             let request = client
                 .collaboration_reply_as_operator(
-                    &tend::decision_queue::operator_origin(),
+                    &origin,
                     &collaboration_request_id,
                     status,
                     &body,
@@ -847,8 +871,7 @@ async fn handle_request(
                     &collaboration_request_id,
                 )
                 .await?;
-            // Retry, Edit draft and Discard act on this host's task: no
-            // operate authority comes over Fleet, so its own host decides.
+            // Start recovery has its own operate-authorized relay request.
             if tend::collaboration::start_failed::is_start_item(&stored) {
                 anyhow::bail!(tend::collaboration::start_failed::NEEDS_OPERATE);
             }
@@ -1238,6 +1261,13 @@ fn relays_over_daemon(capability: &str, daemon: &[String]) -> bool {
         return daemon
             .iter()
             .any(|d| d == tend::decision::SUBMISSION_CAPABILITY);
+    }
+    if matches!(
+        capability,
+        tend::decision::SUBMISSION_CHECK_CAPABILITY
+            | tend::collaboration::start_failed::START_RECOVERY_CAPABILITY
+    ) {
+        return daemon.iter().any(|d| d == capability);
     }
     let needs = match capability {
         tend::fleet::FLEET_DECISION_UNANSWERABLE_CAPABILITY => SUBJECT_CHECK_CAPABILITY,

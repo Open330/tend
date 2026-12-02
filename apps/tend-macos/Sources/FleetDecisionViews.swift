@@ -1435,7 +1435,11 @@ struct FleetDecisionCard: View {
     /// This card on the dashboard's Needs you page, for another host's
     /// review item.
     private var dashboardLink: URL? {
-        guard decision.decidedOnDashboard, !decision.observeOnly, case .review(let item) = decision.source, let dashboard else { return nil }
+        guard let dashboard else { return nil }
+        if decision.recoversStartOnDashboard, case .humanRequest(let id) = decision.source {
+            return TendDashboardLink.item(id, host: decision.host.alias, on: dashboard)
+        }
+        guard decision.decidedOnDashboard, !decision.observeOnly, case .review(let item) = decision.source else { return nil }
         return TendDashboardLink.item(item.id, host: decision.host.alias, on: dashboard)
     }
 
@@ -1445,11 +1449,16 @@ struct FleetDecisionCard: View {
     /// itself; one line says where, with the dashboard when tendd names one.
     private var dashboardAction: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Decide this on \(decision.host.alias).")
-                .font(TendType.detail)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            if let link = dashboardLink {
+            if decision.recoversStartOnDashboard, let link = dashboardLink {
+                Button("Open Recovery in Browser") { NSWorkspace.shared.open(link) }
+                    .buttonStyle(.tendSecondary)
+            } else {
+                Text("Decide this on \(decision.host.alias).")
+                    .font(TendType.detail)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if !decision.recoversStartOnDashboard, let link = dashboardLink {
                 Button("Open Review in Browser") { NSWorkspace.shared.open(link) }
                     .buttonStyle(.tendSecondary)
                     .help("Opens the dashboard in your browser. Sign in if prompted to return to this review.")
