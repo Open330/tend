@@ -111,8 +111,8 @@ final class ParityShotsUITests: XCTestCase {
         // has a list per column, and a swipe on the whole app lands on the
         // middle one.
         let yourTurnList = try laneList(app, "yourTurn")
-        card(app, list: yourTurnList, button: "answerButton", name: "question")
-        card(app, list: yourTurnList, button: "acceptButton", name: "review-card")
+        card(app, list: yourTurnList, identifier: "questionCard", button: "answerButton", name: "question")
+        card(app, list: yourTurnList, identifier: "reviewCard", button: "acceptButton", name: "review-card")
         scrollShots(app, "home-yourTurn", list: yourTurnList)
 
         let deferred = yourTurnList.buttons["deferredGroup"].firstMatch
@@ -288,8 +288,11 @@ final class ParityShotsUITests: XCTestCase {
 
     /// A decision card by its action button, scrolled into view: the
     /// screen around it, and the card alone.
-    private func card(_ app: XCUIApplication, list: XCUIElement, button: String, name: String) {
-        let action = app.buttons[button].firstMatch
+    private func card(_ app: XCUIApplication, list: XCUIElement, identifier: String, button: String, name: String) {
+        // Find the card directly within this lane. Searching every container
+        // for a descendant button can time out on the iPad's full board.
+        let card = list.otherElements[identifier].firstMatch
+        let action = card.buttons[button].firstMatch
         // A lane is a lazy stack: a card below the fold may not exist
         // until it is scrolled to.
         var tries = 0
@@ -302,7 +305,6 @@ final class ParityShotsUITests: XCTestCase {
         }
         pause(1)
         shot(app, name)
-        let card = app.descendants(matching: .any).matching(identifier: "card").containing(.button, identifier: button).firstMatch
         if card.exists {
             attach(card.screenshot(), "\(name)-card")
         }

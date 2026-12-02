@@ -191,8 +191,8 @@ final class CantAnswerUITests: XCTestCase {
         for id in rest { XCTAssertNil(after[id], "\(id) is still open") }
         XCTAssertEqual(after[kept.id]?.unanswerable, false, "Close all took the kept question too")
         // The kept question's card, above the group in Your turn.
-        let card = app.descendants(matching: .any).matching(identifier: "card")
-            .containing(NSPredicate(format: "identifier == 'cardTitle' AND label == %@", title)).firstMatch
+        let card = app.staticTexts.matching(identifier: "cardTitle")
+            .matching(NSPredicate(format: "label == %@", title)).firstMatch
         let cardEnd = Date().addingTimeInterval(15)
         while !card.exists, Date() < cardEnd { app.swipeDown(velocity: .slow) }
         XCTAssertTrue(card.exists, "the kept question is not shown in Your turn")

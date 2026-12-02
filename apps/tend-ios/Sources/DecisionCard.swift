@@ -75,6 +75,15 @@ struct DecisionCard: View {
 
     private var busy: Bool { model.busy.contains(decision.id) }
 
+    private var cardIdentifier: String {
+        if focused { return "focusedCard" }
+        switch decision.kind {
+        case .question: return "questionCard"
+        case .result: return "reviewCard"
+        case .waiting: return "card"
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
             kindRow
@@ -196,7 +205,7 @@ struct DecisionCard: View {
         }
         .disabled(busy)
         .accessibilityElement(children: .contain)
-        .accessibilityIdentifier(focused ? "focusedCard" : "card")
+        .accessibilityIdentifier(cardIdentifier)
     }
 
     /// The kind's icon and word, "Sending…" while a decision is in flight,
