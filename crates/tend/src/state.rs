@@ -390,8 +390,14 @@ pub const UNVERIFIED_SAMPLE_AFTER: time::Duration = time::Duration::minutes(30);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnverifiedCandidate {
     pub session_id: String,
-    pub pane: String,
+    /// The row's own tmux pane. `None` only for a launch with no pane
+    /// (a tend-owned PTY, or `tend proc register` without `--pane`).
+    pub pane: Option<String>,
     pub tmux_socket: Option<String>,
+    /// For a pid-tracked `Task` row (a wrapper tend launched or was told
+    /// about): the launch whose process tree the sweep checks. `None` for
+    /// agent rows.
+    pub launch: Option<TaskLaunch>,
     pub state_entered_at: OffsetDateTime,
     pub last_event_at: Option<OffsetDateTime>,
     /// Since when neither an event nor a state change came.
@@ -400,16 +406,29 @@ pub struct UnverifiedCandidate {
     pub marked: Option<OffsetDateTime>,
 }
 
+/// The exact launch behind a `Task` row: the pid tend registered and
+/// when, and the tend-owned PTY session it runs in, if any. A process
+/// with this pid that started after `registered_at` is another launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskLaunch {
+    pub pid: u32,
+    pub registered_at: OffsetDateTime,
+    pub surface: Option<String>,
+}
+
 /// Whether `agent` is a row whose `Working` tend may stop vouching for:
 /// silent for `silent_for` by events and by state changes, its state not
-/// set by a provider hook or record, in a plain tmux pane.
+/// set by a provider hook or record, in a plain tmux pane — or, for a
+/// pid-tracked `Task` row, in its own pane, its tend-owned PTY, or no
+/// output tend can see at all (the sweep then also needs its launch's
+/// process tree to be gone, [`TaskLaunch`]).
 fn unverified_working_candidate(
     agent: &Agent,
     silent_for: time::Duration,
     now: OffsetDateTime,
 ) -> Option<UnverifiedCandidate> {
     use crate::provenance::StateSource;
-    if agent.kind == AgentKind::Task || agent.state != AgentState::Working {
+    if agent.state != AgentState::Working {
         return None;
     }
     let quiet_since = agent.last_event_at.map_or(agent.state_entered_at, |event| {
@@ -426,14 +445,36 @@ fn unverified_working_candidate(
     }) {
         return None;
     }
-    let pane = agent.pane.as_deref()?;
-    if !pane.starts_with('%') || agent.surface.is_some() {
+    let pane = agent.pane.as_deref();
+    if pane.is_some_and(|pane| !pane.starts_with('%')) {
         return None;
     }
+    let launch = if agent.kind == AgentKind::Task {
+        let pid = agent.pid?;
+        // Only a tend-owned PTY: another surface kind's output is not read.
+        let surface = match agent.surface.as_ref() {
+            None => None,
+            Some(surface) if surface.kind == crate::event::SurfaceKind::Pty && pane.is_none() => {
+                Some(surface.id.clone())
+            }
+            Some(_) => return None,
+        };
+        Some(TaskLaunch {
+            pid,
+            registered_at: agent.started_at,
+            surface,
+        })
+    } else {
+        if pane.is_none() || agent.surface.is_some() {
+            return None;
+        }
+        None
+    };
     Some(UnverifiedCandidate {
         session_id: agent.session_id.clone(),
-        pane: pane.to_owned(),
+        pane: pane.map(str::to_owned),
         tmux_socket: agent.tmux_socket.clone(),
+        launch,
         state_entered_at: agent.state_entered_at,
         last_event_at: agent.last_event_at,
         quiet_since,
@@ -2652,18 +2693,23 @@ impl Store {
             let next = match observed.get(&agent.session_id) {
                 Some((candidate, output_since)) => {
                     let current = unverified_working_candidate(agent, UNVERIFIED_SAMPLE_AFTER, now);
-                    if current
-                        .as_ref()
-                        .map(|c| (&c.pane, &c.tmux_socket, c.state_entered_at, c.last_event_at))
-                        != Some((
-                            &candidate.pane,
-                            &candidate.tmux_socket,
-                            candidate.state_entered_at,
-                            candidate.last_event_at,
-                        ))
-                    {
-                        // Moved on, or another pane or server now: the
-                        // sample is not this row's. The next sweep decides.
+                    if current.as_ref().map(|c| {
+                        (
+                            &c.pane,
+                            &c.tmux_socket,
+                            &c.launch,
+                            c.state_entered_at,
+                            c.last_event_at,
+                        )
+                    }) != Some((
+                        &candidate.pane,
+                        &candidate.tmux_socket,
+                        &candidate.launch,
+                        candidate.state_entered_at,
+                        candidate.last_event_at,
+                    )) {
+                        // Moved on, or another pane, server or launch now:
+                        // the sample is not this row's. The next sweep decides.
                         continue;
                     }
                     let Some(output_since) = output_since else {
@@ -7309,6 +7355,99 @@ mod tests {
         row.working_unverified_since = Some(now);
         row.state = AgentState::Idle;
         assert!(row.working_unverified().is_none());
+    }
+
+    #[tokio::test]
+    async fn task_rows_are_unverified_candidates_only_with_a_launch_tend_can_check() {
+        let store = Store::shared();
+        let now = OffsetDateTime::now_utc();
+        let long_ago = now - time::Duration::hours(4);
+        let pty = SurfaceRef {
+            kind: crate::event::SurfaceKind::Pty,
+            id: "pty:1".into(),
+            workspace: None,
+        };
+        let cmux = SurfaceRef {
+            kind: crate::event::SurfaceKind::Cmux,
+            id: "c:1".into(),
+            workspace: None,
+        };
+        store
+            .register_task("paneless".into(), Some(11), None, None, None)
+            .await
+            .unwrap();
+        store
+            .register_task("paned".into(), Some(12), None, Some("%7".into()), None)
+            .await
+            .unwrap();
+        store
+            .register_surface_task("pty".into(), Some(13), None, pty, None)
+            .await
+            .unwrap();
+        store
+            .register_surface_task("cmux".into(), Some(14), None, cmux, None)
+            .await
+            .unwrap();
+        store
+            .register_task("pidless".into(), None, None, None, None)
+            .await
+            .unwrap();
+        store
+            .register_task("hooked".into(), Some(16), None, None, None)
+            .await
+            .unwrap();
+        {
+            let mut agents = store.agents.write().await;
+            for agent in agents.values_mut() {
+                agent.state_entered_at = long_ago;
+                agent.started_at = long_ago;
+            }
+            agents.get_mut("hooked").unwrap().state_source = Some(
+                crate::provenance::StateProvenance::new(crate::provenance::StateSource::Hook, now),
+            );
+        }
+        let candidates = store.unverified_working_candidates(now).await;
+        let mut found: Vec<_> = candidates
+            .iter()
+            .map(|c| {
+                let launch = c.launch.as_ref().unwrap();
+                (
+                    c.session_id.as_str(),
+                    c.pane.as_deref(),
+                    launch.pid,
+                    launch.surface.as_deref(),
+                )
+            })
+            .collect();
+        found.sort_unstable();
+        assert_eq!(
+            found,
+            [
+                ("paned", Some("%7"), 12, None),
+                ("paneless", None, 11, None),
+                ("pty", None, 13, Some("pty:1")),
+            ]
+        );
+        // The same name re-registered for another process between the
+        // sample and the mark is another launch: left alone.
+        let paneless = candidates
+            .into_iter()
+            .find(|c| c.session_id == "paneless")
+            .unwrap();
+        {
+            let mut agents = store.agents.write().await;
+            agents.get_mut("paneless").unwrap().pid = Some(99);
+        }
+        let changed = store
+            .settle_unverified_working(vec![(paneless, Some(long_ago))], STALE_WORKING_AFTER, now)
+            .await;
+        assert_eq!(changed, 0);
+        assert!(store
+            .by_session("paneless")
+            .await
+            .unwrap()
+            .working_unverified()
+            .is_none());
     }
 
     #[tokio::test]

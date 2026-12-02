@@ -114,7 +114,9 @@ struct PairingView: View {
                 Label(problem, systemImage: "exclamationmark.circle")
                     .font(.callout)
                     .foregroundStyle(TendPalette.red)
-                    .accessibilityIdentifier("pairingProblem")
+                    // A timeout keeps its own id, so a test tells it apart
+                    // without reading the localized message.
+                    .accessibilityIdentifier(model.pairingTimedOut ? "pairingProblemTimedOut" : "pairingProblem")
             }
             Button(action: start) {
                 if model.checkingPairing {

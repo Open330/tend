@@ -11,6 +11,8 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
         /// The connection dies with no answer (the request may have been
         /// applied).
         var drop = false
+        /// No answer in time: the request times out.
+        var timeOut = false
     }
 
     nonisolated(unsafe) static var replies: [String: [Reply]] = [:]
@@ -69,6 +71,10 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
         let sentKey = body.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["submission"] as? String
         let replyBody = reply.body.replacingOccurrences(of: "$SUBMISSION", with: sentKey ?? "")
         DispatchQueue.global().asyncAfter(deadline: .now() + reply.delay) { [self] in
+            if reply.timeOut {
+                client?.urlProtocol(self, didFailWithError: URLError(.timedOut))
+                return
+            }
             if reply.drop {
                 client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
                 return
@@ -131,6 +137,22 @@ final class LifecycleTests: XCTestCase {
         XCTAssertEqual(code, "NEWC-ODE2")
         XCTAssertNil(model.pairingProblem)
         model.cancelPairing()
+    }
+
+    func testAPairingTimeoutIsToldApartFromOtherTransportFailures() async {
+        StubProtocol.on("/auth/devices/request",
+                        .init(status: 0, body: "", timeOut: true),
+                        .init(status: 0, body: "", drop: true))
+        let model = AppModel()
+        model.startPairing(address: "https://tend.test", name: "phone")
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertNotNil(model.pairingProblem)
+        XCTAssertTrue(model.pairingTimedOut)
+        // The next attempt starts clean, and a dropped connection is not a timeout.
+        model.startPairing(address: "https://tend.test", name: "phone")
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertNotNil(model.pairingProblem)
+        XCTAssertFalse(model.pairingTimedOut)
     }
 
     func testACancelledAttemptNeverPairs() async {

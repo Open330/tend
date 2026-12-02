@@ -74,6 +74,10 @@ enum DashboardError: Error, Equatable, LocalizedError {
     /// The server refused with this message (and status).
     case server(Int, String)
     case transport(String)
+    /// The request got no answer in time: a transport failure with its
+    /// own identity, so a screen (and a UI test) can tell it from the
+    /// rest without reading the localized message.
+    case timedOut(String)
     case undecodable(String)
     /// This device's scope does not cover it.
     case notAllowed
@@ -86,13 +90,21 @@ enum DashboardError: Error, Equatable, LocalizedError {
     /// was recorded (`decision_submission_v1`).
     case decided(DecisionReceipt)
 
+    /// A failure to get any answer: unreachable, dropped or timed out.
+    static func isTransport(_ error: Error) -> Bool {
+        switch error {
+        case DashboardError.transport, DashboardError.timedOut: true
+        default: false
+        }
+    }
+
     var errorDescription: String? {
         switch self {
         case .signedOut: String(localized: "This device is no longer paired. Pair it again.")
         case .pairingUnavailable: String(localized: "This dashboard cannot pair devices. It needs a newer tend with an access token set.")
         case .redirected: String(localized: "The dashboard answered with a redirect. Tend only talks to the exact address you paired with.")
         case .server(_, let message): message
-        case .transport(let message): message
+        case .transport(let message), .timedOut(let message): message
         case .undecodable(let message): String(localized: "Unexpected answer from the dashboard: \(message)")
         case .notAllowed: String(localized: "This device may only decide. Pair it again with hosts and new work to see this.")
         case .workStartOff: String(localized: "Starting work is turned off on this dashboard ([dashboard] allow_work_start).")
@@ -563,6 +575,8 @@ struct DashboardClient: Sendable {
             (data, response) = try await Self.session.data(for: request)
         } catch let error as URLError where error.code == .cancelled {
             throw CancellationError()
+        } catch let error as URLError where error.code == .timedOut {
+            throw DashboardError.timedOut(error.localizedDescription)
         } catch is CancellationError {
             throw CancellationError()
         } catch {

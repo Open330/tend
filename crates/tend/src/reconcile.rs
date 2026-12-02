@@ -273,13 +273,18 @@ pub struct Reconciler<L: LivenessSource> {
     /// Per sampled row: the pane it was read on, what it showed, and since
     /// when the sweep has seen it unchanged.
     pane_outputs: std::sync::Mutex<HashMap<String, PaneSample>>,
+    /// Reads the process table the sweep checks a `Task` row's launch
+    /// against ([`crate::pid_liveness::launch_alive_in`]).
+    launch_table: LaunchTableReader,
 }
+
+type LaunchTableReader = Arc<dyn Fn() -> Vec<crate::pid_liveness::LaunchProcess> + Send + Sync>;
 
 /// What the unverified sweep last saw in a row's own pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PaneSample {
     socket: Option<String>,
-    pane: String,
+    pane: Option<String>,
     fingerprint: u64,
     since: time::OffsetDateTime,
 }
@@ -299,7 +304,7 @@ const UNVERIFIED_SWEEP_EVERY: Duration = Duration::from_secs(60);
 #[must_use]
 pub fn tmux_pane_output_fingerprint(candidate: &crate::state::UnverifiedCandidate) -> Option<u64> {
     let socket = candidate.tmux_socket.as_deref();
-    let pane = candidate.pane.as_str();
+    let pane = candidate.pane.as_deref()?;
     let meta = crate::tmux::capture_control_on(
         socket,
         &[
@@ -363,6 +368,62 @@ fn output_since(
     sample.since
 }
 
+/// What the unverified sweep found for one candidate this pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sample {
+    /// tmux, the PTY or the process table could not say: the mark, if
+    /// any, stays as it is.
+    Unknown,
+    /// A process of a `Task` row's launch is still running.
+    LaunchRunning,
+    /// The launch is gone and has no output tend can read (no pane, no
+    /// tend-owned PTY left): only the event silence counts.
+    NoOutput,
+    /// A fingerprint of what the row's own pane or PTY shows.
+    Output(u64),
+}
+
+/// Sample one candidate. An agent row is its pane's output. A `Task` row
+/// is first its launch's process tree, from `table`: anything of it still
+/// running vouches for the row, an incomplete table keeps the mark as it
+/// is, and only a launch verified gone falls through to its output.
+fn sample_unverified(
+    candidate: &crate::state::UnverifiedCandidate,
+    read_pane: &PaneOutputReader,
+    sessions: Option<&crate::session::SharedSessionBackend>,
+    table: &[crate::pid_liveness::LaunchProcess],
+    now: time::OffsetDateTime,
+) -> Sample {
+    use crate::session::SessionBackend as _;
+    if let Some(launch) = &candidate.launch {
+        let registered_secs_ago =
+            u64::try_from((now - launch.registered_at).whole_seconds()).unwrap_or(0);
+        match crate::pid_liveness::launch_alive_in(
+            table,
+            launch.pid,
+            registered_secs_ago,
+            launch.surface.is_some(),
+        ) {
+            None => return Sample::Unknown,
+            Some(true) => return Sample::LaunchRunning,
+            Some(false) => {}
+        }
+        if let Some(surface) = &launch.surface {
+            let Some(sessions) = sessions else {
+                return Sample::Unknown;
+            };
+            return match sessions.read_output(surface, u64::MAX) {
+                Ok(output) => Sample::Output(output.next_offset),
+                Err(_) => Sample::Unknown,
+            };
+        }
+        if candidate.pane.is_none() {
+            return Sample::NoOutput;
+        }
+    }
+    read_pane(candidate).map_or(Sample::Unknown, Sample::Output)
+}
+
 impl<L: LivenessSource> Reconciler<L> {
     pub fn new(store: SharedStore, source: L, interval: Duration) -> Self {
         Self::with_sources(store, vec![source], interval)
@@ -399,6 +460,7 @@ impl<L: LivenessSource> Reconciler<L> {
             native_sessions: None,
             pane_output: None,
             unverified_swept: std::sync::Mutex::new(None),
+            launch_table: Arc::new(crate::pid_liveness::read_launch_table),
             pane_outputs: std::sync::Mutex::new(HashMap::new()),
             last_protected: std::sync::Mutex::new(
                 kinds
@@ -412,10 +474,20 @@ impl<L: LivenessSource> Reconciler<L> {
     /// Turn on the unverified-Working sweep: a hookless `Working` row with
     /// no event for [`crate::state::STALE_WORKING_AFTER`], whose pane (by
     /// `read`) printed nothing for as long, is marked Unknown
-    /// (`working_unverified_since`) until it speaks or prints again.
+    /// (`working_unverified_since`) until it speaks or prints again. A
+    /// pid-tracked `Task` row also needs its launch's process tree to be
+    /// verified gone ([`crate::pid_liveness::launch_alive_in`]).
     #[must_use]
     pub fn with_pane_output_reader(mut self, read: PaneOutputReader) -> Self {
         self.pane_output = Some(read);
+        self
+    }
+
+    /// Replace the process table the sweep checks `Task` launches against.
+    #[cfg(test)]
+    #[must_use]
+    fn with_launch_table(mut self, read: LaunchTableReader) -> Self {
+        self.launch_table = read;
         self
     }
 
@@ -437,22 +509,31 @@ impl<L: LivenessSource> Reconciler<L> {
         let threshold = crate::state::STALE_WORKING_AFTER;
         let now = time::OffsetDateTime::now_utc();
         let candidates = self.store.unverified_working_candidates(now).await;
-        let sampled: Vec<(crate::state::UnverifiedCandidate, Option<u64>)> =
-            if candidates.is_empty() {
-                Vec::new()
-            } else {
-                tokio::task::spawn_blocking(move || {
-                    candidates
-                        .into_iter()
-                        .map(|candidate| {
-                            let fingerprint = read(&candidate);
-                            (candidate, fingerprint)
-                        })
-                        .collect()
-                })
-                .await
-                .unwrap_or_default()
-            };
+        let sessions = self.native_sessions.clone();
+        let launch_table = self.launch_table.clone();
+        let sampled: Vec<(crate::state::UnverifiedCandidate, Sample)> = if candidates.is_empty() {
+            Vec::new()
+        } else {
+            tokio::task::spawn_blocking(move || {
+                // One process table per sweep, read only when a Task row
+                // needs it.
+                let table = if candidates.iter().any(|c| c.launch.is_some()) {
+                    launch_table()
+                } else {
+                    Vec::new()
+                };
+                candidates
+                    .into_iter()
+                    .map(|candidate| {
+                        let sample =
+                            sample_unverified(&candidate, &read, sessions.as_ref(), &table, now);
+                        (candidate, sample)
+                    })
+                    .collect()
+            })
+            .await
+            .unwrap_or_default()
+        };
         let observed = {
             let mut seen = self
                 .pane_outputs
@@ -461,10 +542,21 @@ impl<L: LivenessSource> Reconciler<L> {
             seen.retain(|session, _| sampled.iter().any(|(c, _)| &c.session_id == session));
             sampled
                 .into_iter()
-                .map(|(candidate, fingerprint)| {
-                    let since = fingerprint.map(|fingerprint| {
-                        output_since(&mut seen, &candidate, fingerprint, now, threshold)
-                    });
+                .map(|(candidate, sample)| {
+                    let since = match sample {
+                        Sample::Unknown => None,
+                        // A live process of the launch vouches for it now.
+                        Sample::LaunchRunning => Some(now),
+                        // Nothing tend can see could have printed.
+                        Sample::NoOutput => Some(candidate.quiet_since),
+                        Sample::Output(fingerprint) => Some(output_since(
+                            &mut seen,
+                            &candidate,
+                            fingerprint,
+                            now,
+                            threshold,
+                        )),
+                    };
                     (candidate, since)
                 })
                 .collect()
@@ -1237,8 +1329,9 @@ mod tests {
         let at = datetime!(2026-12-01 00:00 UTC);
         crate::state::UnverifiedCandidate {
             session_id: "s".into(),
-            pane: pane.into(),
+            pane: Some(pane.into()),
             tmux_socket: Some(socket.into()),
+            launch: None,
             state_entered_at: at,
             last_event_at: None,
             quiet_since: at,
@@ -1316,7 +1409,7 @@ mod tests {
         ]);
         assert!(quiet.starts_with('%') && busy.starts_with('%') && !socket.is_empty());
         let candidate = |pane: &str| crate::state::UnverifiedCandidate {
-            pane: pane.into(),
+            pane: Some(pane.into()),
             ..sample_candidate(&socket, pane, false)
         };
         let settle = || std::thread::sleep(Duration::from_millis(300));
@@ -1538,6 +1631,151 @@ mod tests {
             },
             at,
         }
+    }
+
+    /// A `Task` row as a detached `tend proc run` leaves it once its PTY
+    /// session is gone: launch-marked Working, a pid, no pane or surface,
+    /// silent for `hours`.
+    fn silent_task_row(session: &str, pid: u32, hours: i64) -> crate::state::Agent {
+        let at = (OffsetDateTime::now_utc() - time::Duration::hours(hours))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        serde_json::from_value(serde_json::json!({
+            "kind": "task",
+            "agent_session_id": session,
+            "pane": null,
+            "cwd": "/w",
+            "pid": pid,
+            "state": "working",
+            "last_prompt": null,
+            "last_response": null,
+            "last_notification": null,
+            "model": null,
+            "context_used_pct": null,
+            "cost_usd": null,
+            "state_source": {"source": "launch_mark", "at": at, "deterministic_at": at},
+            "started_at": at,
+            "last_activity_at": at,
+            "state_entered_at": at,
+        }))
+        .unwrap()
+    }
+
+    fn launch_process(
+        pid: u32,
+        parent_pid: u32,
+        group: u32,
+        zombie: bool,
+    ) -> crate::pid_liveness::LaunchProcess {
+        crate::pid_liveness::LaunchProcess {
+            pid,
+            parent_pid,
+            group,
+            zombie,
+            elapsed_secs: 5 * 3_600,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_silent_task_row_turns_unknown_only_once_its_launch_is_verified_gone() {
+        let store = Store::shared();
+        store
+            .seed_if_absent(vec![
+                silent_task_row("codex-resume-158", 9709, 4),
+                silent_task_row("wrapper-with-child", 9720, 4),
+                silent_task_row("blind", 9730, 4),
+                silent_task_row("recent", 9740, 1),
+                silent_task_row("nonleader", 9750, 4),
+            ])
+            .await;
+        let table = std::sync::Arc::new(std::sync::Mutex::new(vec![
+            launch_process(100, 1, 100, false),
+            // Exited, unreaped, nothing left of it.
+            launch_process(9709, 100, 9709, true),
+            launch_process(9740, 100, 9740, true),
+            // Exited; its provider child runs on, reparented, in its group.
+            launch_process(9720, 100, 9720, true),
+            launch_process(9721, 1, 9720, false),
+            // A registered wrapper inside a shell's group: exited, its
+            // child reparented into that group, which is not its own.
+            launch_process(500, 1, 500, false),
+            launch_process(9750, 500, 500, true),
+            launch_process(9751, 1, 500, false),
+        ]));
+        let blind_reads = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader_table = table.clone();
+        let reader_blind = blind_reads.clone();
+        let r = Reconciler::new(
+            store.clone(),
+            FakeLiveness::new(Vec::new()),
+            Duration::from_millis(10),
+        )
+        .with_pane_output_reader(Arc::new(|_| None))
+        .with_launch_table(Arc::new(move || {
+            if reader_blind.load(std::sync::atomic::Ordering::SeqCst) {
+                Vec::new()
+            } else {
+                reader_table.lock().unwrap().clone()
+            }
+        }));
+        // "blind" is not in the table: a vanished pid with no group left
+        // reads as gone too, so give it a running process of another
+        // launch that reused its pid an hour ago.
+        table
+            .lock()
+            .unwrap()
+            .push(crate::pid_liveness::LaunchProcess {
+                elapsed_secs: 3_600,
+                ..launch_process(9730, 1, 9730, false)
+            });
+        r.sweep_unverified_working().await;
+        let unknown = |session: &'static str| {
+            let store = store.clone();
+            async move {
+                store
+                    .by_session(session)
+                    .await
+                    .unwrap()
+                    .working_unverified()
+                    .is_some()
+            }
+        };
+        assert!(
+            unknown("codex-resume-158").await,
+            "verified gone and silent"
+        );
+        assert!(!unknown("wrapper-with-child").await, "a live child vouches");
+        assert!(!unknown("blind").await, "a reused pid is no answer");
+        assert!(!unknown("recent").await, "inside the silence window");
+        assert!(
+            !unknown("nonleader").await,
+            "a non-leader wrapper's group cannot be told gone"
+        );
+        let row = store.by_session("codex-resume-158").await.unwrap();
+        assert_eq!(
+            row.state,
+            crate::event::AgentState::Working,
+            "only the mark"
+        );
+
+        // An unreadable process table keeps the mark: no flip either way.
+        blind_reads.store(true, std::sync::atomic::Ordering::SeqCst);
+        *r.unverified_swept.lock().unwrap() = None;
+        r.sweep_unverified_working().await;
+        assert!(unknown("codex-resume-158").await);
+
+        // A live process of the launch is evidence again: cleared.
+        blind_reads.store(false, std::sync::atomic::Ordering::SeqCst);
+        table
+            .lock()
+            .unwrap()
+            .push(launch_process(9800, 1, 9709, false));
+        *r.unverified_swept.lock().unwrap() = None;
+        r.sweep_unverified_working().await;
+        assert!(
+            !unknown("codex-resume-158").await,
+            "cleared on child evidence"
+        );
     }
 
     #[tokio::test]

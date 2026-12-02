@@ -325,6 +325,18 @@ or paired-device record identifies that credential. Free-form replies and
 relayed chat text carry no recorded approval. Reuse the original record for
 the same operation. Changes in scope require a decision on the new scope.
 
+For an exact Fleet wait, `delivery_state: claimed` records acceptance of the
+request. `delivery_diagnostics.execution_state` reports whether execution is
+unverified, the same recipient session was observed working, or a pending
+operator approval is linked to this task. Session activity has
+`recipient_state_scope: session_only`. It may belong to other work.
+Use the linked `approval_request_id` in **Your turn** on the destination
+host. Keep the original host, pane key and request ID when looking up
+progress. If you already opened an unlinked approval, record its ID on the
+original task with `tend_update_request` and reuse that approval.
+The update gives participants a reference. The automatic waiting indicator
+requires an approval created with `parent_request_id`.
+
 ## Enable
 
 The standard init preset also installs global entry points, a shared

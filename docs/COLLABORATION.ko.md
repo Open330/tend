@@ -653,6 +653,15 @@ JSON 확인 응답에는 요청 ID와 `next_after_update`가 포함됩니다.
 CLI에서 추가 안내는 `tend msg list --request-id REQUEST --after-update SEQUENCE --json`으로
 읽고 `next_after_update`부터 이어갑니다. 원래 작업·최종 답변 본문은 반복하지 않습니다.
 
+Fleet의 정확한 요청을 기다릴 때 `delivery_state: claimed`는 수락 기록입니다.
+`delivery_diagnostics.execution_state`에서 실행 검증 불가, 수신 세션의 작업 활동,
+연결된 운영자 승인 대기를 나눠 확인할 수 있습니다. 세션 활동은 다른 작업에서
+발생할 수 있습니다. 승인 대기면 대상 호스트의 **내 차례**에서
+`approval_request_id`에 해당하는 기존 문의를 확인하세요. 이미 연결 없이 만든
+문의가 있으면 원 요청에 `tend_update_request`로 해당 ID를 남기고 재사용하세요.
+추가 안내에 남긴 ID는 참여자가 직접 확인할 수 있습니다. 승인 대기가 자동으로
+표시되려면 승인 요청을 만들 때 `parent_request_id`를 지정해야 합니다.
+
 ### 원문 기준 부가량 측정
 
 UTF-8 기준 `추가 바이트 = 수신 바이트 - body 원문 바이트`,

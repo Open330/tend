@@ -112,7 +112,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: sudo apt-get update && sudo apt-get install -y tmux
       - run: cargo build --workspace --bins
-      - run: shellcheck scripts/tend-sandbox.sh scripts/sandbox-smoke.sh
+      - run: shellcheck scripts/tend-sandbox.sh scripts/sandbox-smoke.sh scripts/go-proof/run.sh scripts/go-proof/fixture
       # A sandbox that leaks a daemon or a tmux server is worse than no
       # sandbox, so the suite asserts teardown is total from every state.
       - run: scripts/sandbox-smoke.sh
@@ -120,6 +120,20 @@ jobs:
       # hooks run inside it, and tend's own `tmux-auto-view` detaches the
       # learner the moment they attach.
       - run: python3 scripts/config-isolation-check.py
+      # Blocker → `tend go` → the exact pane: two private tmux servers whose
+      # pane ids collide, two self-launched provider-shaped stand-ins sending
+      # pinned hook payloads, one attached client per server. `go` must move
+      # only the work server's client, to the exact pane, and leave every
+      # pane's name, process and tend options as they were.
+      - name: go proof
+        run: scripts/go-proof/run.sh target/debug/tend target/debug/tendd "$RUNNER_TEMP/go-proof"
+      - name: Upload the go proof
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-proof
+          path: ${{ runner.temp }}/go-proof
+          if-no-files-found: ignore
 
   live-tour:
     name: live tour
