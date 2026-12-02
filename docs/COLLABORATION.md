@@ -334,6 +334,8 @@ Use the linked `approval_request_id` in **Your turn** on the destination
 host. Keep the original host, pane key and request ID when looking up
 progress. If you already opened an unlinked approval, record its ID on the
 original task with `tend_update_request` and reuse that approval.
+The update gives participants a reference. The automatic waiting indicator
+requires an approval created with `parent_request_id`.
 
 ## Enable
 
