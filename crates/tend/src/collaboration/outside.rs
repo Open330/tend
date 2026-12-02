@@ -63,7 +63,7 @@ impl CollaborationStore {
         &self,
         id: &str,
         generation: u64,
-        waiting: Option<Plan>,
+        mut waiting: Option<Plan>,
     ) -> Result<(), CollaborationError> {
         self.ensure_enabled()?;
         let _transaction = self.transaction_lock.lock().await;
@@ -91,14 +91,11 @@ impl CollaborationStore {
                 generation: row.generation(),
             });
         }
-        let message = if let Some(plan) = &waiting {
-            if plan.recheck_at <= now
-                || row
-                    .decision
-                    .as_ref()
-                    .and_then(|d| d.deadline)
-                    .is_some_and(|at| at <= now)
-            {
+        let message = if let Some(plan) = &mut waiting {
+            let limit = now + time::Duration::days(30);
+            let deadline = row.decision.as_ref().and_then(|decision| decision.deadline);
+            plan.recheck_at = plan.recheck_at.min(limit).min(deadline.unwrap_or(limit));
+            if plan.recheck_at <= now {
                 return Err(CollaborationError::InvalidDecision(
                     "choose a future re-check date before the question is overdue".into(),
                 ));

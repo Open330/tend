@@ -11,7 +11,7 @@ The Mac projects the cards from IPC and reads this same count separately. Plan: 
 | `your_turn` | Visible, due decisions and waiting Work units, deduplicated by authoritative item ID across relays. Older decisions are included. Later, FYI, Can't be answered, Waiting on you, and Needs account are excluded. | Your turn's header and badges. |
 | `older` | Open asks without a deadline, idle for at least 72 hours since asking or the last asker update. Included in Your turn. | Older (N). |
 | `deferred` | Cards the operator put aside through Later. | Overdue/Deferred (N). |
-| `waiting_on_you` | Open questions the person is handling outside Tend, until the re-check time, a deadline, an asker update, or an explicit return. | Waiting on you (N). |
+| `waiting_on_you` | Open questions the person is handling outside Tend, until the effective re-check time, an asker update, or an explicit return. The re-check is the earliest of the chosen date, 30 days from marking, and the decision deadline. | Waiting on you (N). |
 | `needs_account` | Waiting Work units blocked on a current account limit. | Needs account (N). |
 | `fyi` | Open FYIs: questions their asker declared FYI (`attention: "fyi"`, docs/REVIEW.md "Decide or FYI"). Listed in `lanes.fyi`, each with Seen, until the person marks it seen. Not attention. | The "FYI (N)" group under Your turn. Never a badge. |
 | `actionable` | Of `your_turn`, the decisions the viewer can decide from here. A review on a host that does not take review decisions from here is not one. A work unit waiting in its pane is never one: it is answered in the pane. | Optional. A surface may say "N to decide here", but the badge stays `your_turn`. |

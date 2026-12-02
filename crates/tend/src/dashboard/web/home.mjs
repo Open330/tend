@@ -1267,7 +1267,9 @@ function laterMenu(unit) {
 }
 
 function outsideMenu(unit) {
-  if (!unit.canWaitOutside || unit.deferred || !canDecide()) return null;
+  const recheckLabel = unit.waitingOutside && unit.recheckAt
+    ? el("span", "meta", S.recheck + " · " + new Date(unit.recheckAt).toLocaleString()) : null;
+  if (!unit.canWaitOutside || unit.deferred || !canDecide()) return recheckLabel;
   const box = el("div", "row");
   const problem = el("span", "flag");
   const save = async (control, waiting) => {
@@ -1282,7 +1284,7 @@ function outsideMenu(unit) {
     } finally { control.disabled = false; }
   };
   if (unit.waitingOutside) {
-    if (unit.recheckAt) box.append(el("span", "meta", S.recheck + " · " + new Date(unit.recheckAt).toLocaleString()));
+    if (recheckLabel) box.append(recheckLabel);
     box.append(button(S.returnNow, (event) => save(event.currentTarget, null), "btn small"));
   } else {
     const menu = el("details");

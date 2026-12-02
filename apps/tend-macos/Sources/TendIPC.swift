@@ -1093,8 +1093,9 @@ struct FleetTurnSummary: Decodable, Equatable, Sendable {
             case recheckAt = "recheck_at"
         }
         var outside: TendOutsideCard? {
-            guard canWaitOutside == true, let authority, let generation, ["needs_you", "waiting_on_you"].contains(lane) else { return nil }
-            return TendOutsideCard(authority: authority, generation: generation, waiting: lane == "waiting_on_you", recheckAt: recheckAt)
+            guard let authority, let generation,
+                  lane == "waiting_on_you" || (lane == "needs_you" && canWaitOutside == true) else { return nil }
+            return TendOutsideCard(authority: authority, generation: generation, waiting: lane == "waiting_on_you", canChange: canWaitOutside == true, recheckAt: recheckAt)
         }
     }
 

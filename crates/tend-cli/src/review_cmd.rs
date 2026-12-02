@@ -919,7 +919,15 @@ fn render_waiting_groups(
         let _ = writeln!(out, "Waiting on you ({})", waiting.len());
         for item in waiting {
             if let PendingItem::HumanRequest(entry) = item {
-                let _ = writeln!(out, "  {}", render_human_request(entry, now));
+                let mut line = render_human_request(entry, now);
+                if let Some(date) = entry.waiting_on_you.as_ref().and_then(|plan| {
+                    plan.recheck_at
+                        .format(&time::format_description::well_known::Rfc3339)
+                        .ok()
+                }) {
+                    let _ = write!(line, " · re-check {date}");
+                }
+                let _ = writeln!(out, "  {line}");
             }
         }
     }
@@ -1952,6 +1960,23 @@ mod tests {
         };
         let out = render_queue(&queue, now);
         assert!(out.contains("1 waiting on you:"), "{out}");
+        let mut waiting = entry.clone();
+        waiting.waiting_on_you = Some(Box::new(tend::collaboration::outside::Plan {
+            note: None,
+            recheck_at: datetime!(2026-11-13 12:00 UTC),
+        }));
+        let outside = render_queue(
+            &PendingQueue {
+                items: vec![PendingItem::HumanRequest(waiting)],
+                ..PendingQueue::default()
+            },
+            now,
+        );
+        assert!(outside.contains("Waiting on you (1)"));
+        assert!(
+            outside.contains("re-check 2026-11-13T12:00:00Z"),
+            "{outside}"
+        );
         // An FYI is listed apart and never counted as waiting on you.
         let mut note = entry.clone();
         note.request_id = "rq_fyi".into();

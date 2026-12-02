@@ -2695,3 +2695,52 @@ async fn outside_status_is_nonterminal_fenced_and_returns_on_update_date_or_dema
         .unwrap();
     assert!(get(&store, &ask.id).await.waiting_on_you.is_none());
 }
+
+#[tokio::test]
+async fn outside_recheck_uses_the_chosen_date_thirty_day_limit_or_earlier_deadline() {
+    use crate::collaboration::outside::Plan;
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let sender = participant("outside-dates", "%9", "private");
+    let now = OffsetDateTime::now_utc();
+    for (chosen, deadline) in [
+        (2, None),
+        (100, None),
+        (100, Some(4)),
+        (100, Some(90)),
+        (2, Some(4)),
+    ] {
+        let ask = question(&store, &sender).await;
+        let mut row = get(&store, &ask.id).await;
+        let deadline = deadline.map(|days| now + Duration::days(days));
+        row.decision = Some(crate::decision::Decision {
+            deadline,
+            ..Default::default()
+        });
+        let generation = row.generation();
+        put(&store, row).await;
+        let chosen = now + Duration::days(chosen);
+        store
+            .set_waiting_outside(
+                &ask.id,
+                generation,
+                Some(Plan {
+                    note: None,
+                    recheck_at: chosen,
+                }),
+            )
+            .await
+            .unwrap();
+        let saved = get(&store, &ask.id).await;
+        let update = saved.updates.last().unwrap();
+        let expected = chosen
+            .min(update.at + Duration::days(30))
+            .min(deadline.unwrap_or(chosen));
+        assert_eq!(saved.waiting_on_you.as_ref().unwrap().recheck_at, expected);
+        assert!(update.body.contains(
+            &expected
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap()
+        ));
+        assert!(!saved.waiting_outside(expected));
+    }
+}

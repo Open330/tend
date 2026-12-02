@@ -38,9 +38,9 @@ struct BoardItemView: View {
             switch item {
             case .decision(let decision):
                 DecisionWithChanges(decision: decision, project: project)
-                if !deferred, case .question(let entry) = decision.kind, entry.canWaitOutside == true,
+                if !deferred, case .question(let entry) = decision.kind, waiting || entry.canWaitOutside == true,
                    let generation = entry.generation, let authority = decision.later?.id {
-                    TendOutsideAction(card: TendOutsideCard(authority: authority, generation: generation, waiting: waiting, recheckAt: entry.waitingOnYou?.recheck_at)) { card, date, note in
+                    TendOutsideAction(card: TendOutsideCard(authority: authority, generation: generation, waiting: waiting, canChange: entry.canWaitOutside == true, recheckAt: entry.waitingOnYou?.recheck_at)) { card, date, note in
                         try await model.setOutside(card, recheck: date, note: note)
                     }
                 }

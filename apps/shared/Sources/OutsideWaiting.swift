@@ -4,6 +4,7 @@ struct TendOutsideCard: Hashable, Sendable {
     let authority: String
     let generation: UInt64
     let waiting: Bool
+    let canChange: Bool
     let recheckAt: String?
 
     func wire(recheck: Date?, note: String) -> [String: Any] {
@@ -30,7 +31,7 @@ struct TendOutsideAction: View {
         VStack(alignment: .trailing) {
             if card.waiting {
                 if let date = card.recheckAt { Text("Re-check: \(date)").font(.caption) }
-                Button("Return now") { submit(nil) }
+                if card.canChange { Button("Return now") { submit(nil) } }
                 if let failure { Text(verbatim: failure).font(.caption) }
             } else {
                 Button("Waiting on me (outside Tend)") { editing = true }
