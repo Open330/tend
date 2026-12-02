@@ -82,6 +82,12 @@ final class FirstRunTimingTests: XCTestCase {
         let guide = text("What you'll see next")
         require(guide.waitForExistence(timeout: 30), "the Start box shows no \"What you'll see next\"")
         click(guide)
+        if !text("Choose the text style").waitForExistence(timeout: 3) {
+            // The words did not open it: the small triangle at their left.
+            note("clicking \"What you'll see next\" did not open it; used its triangle")
+            guide.coordinate(withNormalizedOffset: CGVector(dx: 0.02, dy: 0.5)).click()
+            clicks += 1
+        }
         for dialog in ["Choose the text style", "Security notes", "Do you trust the files in this folder?"] {
             require(text(dialog).waitForExistence(timeout: 5), "the guide does not name \(dialog)")
         }
