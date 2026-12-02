@@ -1,0 +1,13 @@
+ Welcome to Claude Code
+
+ Let's get started.
+
+ Choose the text style that looks best with your terminal
+ ❯ 1. Dark mode ✔
+   2. Light mode
+   3. Dark mode (colorblind-friendly)
+   4. Light mode (colorblind-friendly)
+   5. Dark mode (ANSI colors only)
+   6. Light mode (ANSI colors only)
+
+ Syntax theme: Monokai Extended

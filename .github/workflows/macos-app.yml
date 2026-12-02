@@ -15,6 +15,7 @@ on:
       - "crates/tend/src/home_board/**"
       - ".github/workflows/macos-app.yml"
       - "scripts/first-run-gate/**"
+      - "scripts/mac-first-run/**"
       - "crates/tend-work/src/task_start.rs"
       - "crates/tend-work/src/agent_launch.rs"
       - "crates/tend/src/tmux/mod.rs"
@@ -28,11 +29,15 @@ on:
       - "crates/tend/src/home_board/**"
       - ".github/workflows/macos-app.yml"
       - "scripts/first-run-gate/**"
+      - "scripts/mac-first-run/**"
       - "crates/tend-work/src/task_start.rs"
       - "crates/tend-work/src/agent_launch.rs"
       - "crates/tend/src/tmux/mod.rs"
   # Run on main by hand to seed the shared libghostty and Rust caches.
   workflow_dispatch:
+  # Nightly on main: the measured Mac first run (C6-D) below.
+  schedule:
+    - cron: "40 18 * * *"
 
 # The Rust cache key hashes CARGO_* variables; the release workflow sets
 # this one, so set it here too or the release cannot find this cache.
@@ -164,6 +169,21 @@ jobs:
             build > "$RUNNER_TEMP/xcodebuild-release.log" 2>&1 && status=0 || status=$?
           grep -E ': (error|warning): |\*\* BUILD ' "$RUNNER_TEMP/xcodebuild-release.log" | sort -u | head -200 || true
           exit "$status"
+      # The measured first run (job below) drives this exact build on a
+      # fresh runner. ditto keeps the bundle's symlinks and signatures.
+      - name: Pack the Release app for the measured first run
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'mac-first-run')
+        run: |
+          ditto -c -k --keepParent \
+            apps/tend-macos/.build/DerivedDataRelease/Build/Products/Release/Tend.app \
+            "$RUNNER_TEMP/Tend-release-app.zip"
+      - name: Upload the Release app
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'mac-first-run')
+        uses: actions/upload-artifact@v4
+        with:
+          name: tend-release-app
+          path: ${{ runner.temp }}/Tend-release-app.zip
+          retention-days: 3
       # An Xcode that cannot compile AppIcon.icon still builds, but the app
       # has no icon. The release would ship it that way, so check here.
       # C3-A: a clean runner, tmux absent, the Release app with its own
@@ -202,4 +222,39 @@ jobs:
         with:
           name: xcodebuild-log
           path: ${{ runner.temp }}/xcodebuild.log
+          if-no-files-found: ignore
+
+  # C6-D: the measured Mac first run. A timed XCUITest of the Release app
+  # on its own fresh runner (a clean home: the gate above writes into its
+  # runner's), Start → the provider's first-run dialogs → Accept → Commit
+  # Them → Create PR → Clean up (scripts/mac-first-run/run.sh). Nightly on
+  # main, by hand, and on a pull request labelled mac-first-run; the
+  # release runs it on its own DMG.
+  first-run-timing:
+    name: measured first run
+    needs: app
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'mac-first-run')
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: tend-release-app
+          path: ${{ runner.temp }}/app
+      - name: Unpack the app
+        run: ditto -x -k "$RUNNER_TEMP/app/Tend-release-app.zip" "$RUNNER_TEMP/app"
+      - name: Install xcodegen
+        run: brew install xcodegen
+      - name: Measured first run
+        timeout-minutes: 20
+        run: scripts/mac-first-run/run.sh "$RUNNER_TEMP/app/Tend.app" "$RUNNER_TEMP/mac-first-run-out"
+      - name: Upload the timings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mac-first-run
+          path: ${{ runner.temp }}/mac-first-run-out
           if-no-files-found: ignore
