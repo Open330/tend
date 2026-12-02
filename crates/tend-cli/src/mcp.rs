@@ -3624,6 +3624,15 @@ fn add_fleet_observation(payload: &mut Value, request: Option<&CollaborationRequ
     payload["execution_state"] = payload["delivery_diagnostics"]["execution_state"].clone();
 }
 
+fn fleet_wait_error(mut pending: Value, error: String) -> Value {
+    pending["reason"] = json!("wait_failed");
+    pending["error"] = json!(error);
+    add_fleet_observation(&mut pending, None);
+    let mut result = json_result(&pending);
+    result["isError"] = json!(true);
+    result
+}
+
 #[cfg(test)]
 #[test]
 fn fleet_wait_keeps_its_handle_when_current_execution_cannot_be_observed() {
@@ -3642,6 +3651,12 @@ fn fleet_wait_keeps_its_handle_when_current_execution_cannot_be_observed() {
     );
     assert_eq!(payload["request_id"], request.id);
     assert_eq!(payload["pane_key"]["pane_id"], "%2");
+    let failure = fleet_wait_error(payload, "relay unavailable".into());
+    assert_eq!(failure["isError"], true);
+    let details: Value =
+        serde_json::from_str(failure["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(details["reason"], "wait_failed");
+    assert_eq!(details["request_id"], request.id);
 }
 
 async fn fleet_wait_reply(client: &Client, args: &Value) -> Value {
@@ -3686,10 +3701,7 @@ async fn fleet_wait_reply(client: &Client, args: &Value) -> Value {
         "request_id": request_id,
     });
     if let Err(error) = ensure_fleet_collaboration_ready(client, host).await {
-        pending["reason"] = json!("wait_failed");
-        pending["error"] = json!(error);
-        add_fleet_observation(&mut pending, None);
-        return json_result(&pending);
+        return fleet_wait_error(pending, error);
     }
     match await_fleet_collaboration_reply(
         client,
@@ -3744,12 +3756,7 @@ async fn fleet_wait_reply(client: &Client, args: &Value) -> Value {
             add_fleet_observation(&mut pending, current.as_ref());
             json_result(&pending)
         }
-        Err(error) => {
-            pending["reason"] = json!("wait_failed");
-            pending["error"] = json!(error);
-            add_fleet_observation(&mut pending, None);
-            json_result(&pending)
-        }
+        Err(error) => fleet_wait_error(pending, error),
     }
 }
 
