@@ -219,6 +219,7 @@ struct TaskFinishRow: View {
     var targetID: String { "\(remote ?? "")|\(identity.id)|\(candidates.map(\.alias).joined(separator: ","))" }
 
     var body: some View {
+        Text(verbatim: "C6D-PROBE resolving=\(resolving) owner=\(owner?.alias ?? "nil") accepted=\(finish.accepted) candidates=\(candidates.map { "\($0.alias):\($0.local)" }) host=\(host.map { "\($0.alias):\($0.local)" } ?? "nil")").font(.caption2) // C6D-PROBE
         Group {
             if resolving, !finish.ambiguousOwners.isEmpty {
                 Label(
