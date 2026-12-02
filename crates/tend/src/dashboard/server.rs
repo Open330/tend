@@ -540,6 +540,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/decisions/keep", post(super::decisions::keep_handler))
         .route("/api/decisions/seen", post(super::decisions::seen_handler))
         .route("/api/decisions/later", post(super::home::later_handler))
+        .route("/api/decisions/outside", post(super::outside::handler))
         .route("/api/decisions/older", post(super::older::handler))
         .route("/api/decisions/turn", get(super::home::turn_handler))
         .route(
@@ -1467,7 +1468,8 @@ async fn fleet_command_handler(
     // send them.
     if matches!(
         request.operation,
-        FleetOperation::DecisionKeep { .. }
+        FleetOperation::DecisionOutside { .. }
+            | FleetOperation::DecisionKeep { .. }
             | FleetOperation::DecisionCloseUnanswerable { .. }
             | FleetOperation::DecisionSeen { .. }
     ) {
@@ -3814,6 +3816,86 @@ mod tests {
         let approval = outcome.reply.unwrap().operator_approval.unwrap();
         assert_eq!(approval.decision, ApprovalDecision::Approved);
         assert_eq!(approval.credential, ApprovalCredential::OperatorToken);
+    }
+
+    #[tokio::test]
+    async fn outside_route_moves_the_question_for_every_surface_and_why_returns_only_counts() {
+        use crate::collaboration::{HumanAction, NewRequest};
+        use crate::review::ReviewStore;
+        let state = state_with_token("older-test").with_reviews(ReviewStore::in_memory());
+        let sender = collaboration_participant("%1", "private-session", "@1");
+        let q = state
+            .collaboration
+            .create(
+                sender.clone(),
+                Participant::console(sender.room.clone()),
+                NewRequest {
+                    body: "private words".into(),
+                    human_action: Some(HumanAction::Information),
+                    ..NewRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        let board = crate::dashboard::home::scoped_board(&state, 100, "owner", false).await;
+        let card = crate::home_board::cards(&board, "needs_you")
+            .find(|v| v["entry"]["request_id"] == q.id)
+            .unwrap();
+        let app = router(state.clone());
+        let before = crate::dashboard::older::why(&state, None).await.unwrap();
+        assert_eq!(before["decide_now"], 1);
+        let change = json!({"authority":card["authority"], "generation":0, "waiting":{"note":"private note",
+            "recheck_at": (time::OffsetDateTime::now_utc() + time::Duration::days(1)).format(&time::format_description::well_known::Rfc3339).unwrap()}});
+        let path = "/api/decisions/outside";
+        assert_eq!(
+            app.clone()
+                .oneshot(older_request(path, &change, false))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(older_request(path, &change, true))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(older_request(path, &change, true))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        let report = crate::dashboard::older::why(&state, None).await.unwrap();
+        assert_eq!(report["decide_now"], 0);
+        assert_eq!(report["waiting_on_you"], 1);
+        assert_eq!(report["by_action"]["information"], 1);
+        assert!(!report.to_string().contains("private"));
+        assert!(!report.to_string().contains(&q.id));
+        let scoped = crate::dashboard::home::scoped_board(&state, 100, "owner", true).await;
+        let device = crate::dashboard::devices::turn_board(&scoped);
+        let waiting = crate::home_board::cards(&device, "waiting_on_you")
+            .next()
+            .unwrap();
+        assert_eq!(waiting["request_id"], q.id);
+        assert!(waiting.get("from_socket").is_none());
+        let clear = json!({"authority":waiting["authority"],"generation":waiting["generation"],"waiting":null});
+        assert_eq!(
+            app.oneshot(older_request(path, &clear, true))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            crate::dashboard::older::why(&state, None).await.unwrap()["decide_now"],
+            1
+        );
     }
 
     fn older_request(path: &str, body: &Value, authenticated: bool) -> Request<Body> {

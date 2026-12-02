@@ -647,6 +647,13 @@ async fn handle_request(
                 result: Box::new(FleetCommandResult::decision_seen(outcome)),
             })
         }
+        RelayRequest::DecisionOutside { request_id, action } => {
+            client.decision_outside(&action).await?;
+            Ok(RelayFrame::Result {
+                request_id,
+                result: Box::new(FleetCommandResult::accepted("waiting status recorded")),
+            })
+        }
         RelayRequest::DecisionOlder { request_id, action } => {
             let receipts = client.decision_older(&action).await?;
             Ok(RelayFrame::Result {
@@ -1277,6 +1284,9 @@ fn relays_over_daemon(capability: &str, daemon: &[String]) -> bool {
         return daemon.iter().any(|d| d == capability);
     }
     let needs = match capability {
+        tend::collaboration::outside::CAPABILITY => {
+            return cfg!(unix) && daemon.iter().any(|d| d == capability)
+        }
         tend::fleet::FLEET_DECISION_OLDER_CAPABILITY => {
             return cfg!(unix)
                 && daemon

@@ -590,6 +590,8 @@ struct DeviceHome: Decodable, Hashable, Sendable {
     let reviewedMarks: Bool
     let turnTargeting: Bool
     let bulkOlder: Bool
+    let olderSuggestions: Bool
+    let waitingOnYou: [BoardItem]
     let older: [BoardItem]
     let deferred: [BoardItem]
     let needsAccount: [BoardItem]
@@ -600,6 +602,7 @@ struct DeviceHome: Decodable, Hashable, Sendable {
         case reviewedMarks = "reviewed_marks"
         case turnTargeting = "turn_targeting"
         case bulkOlder = "bulk_older"
+        case olderSuggestions = "older_suggestions"
     }
 
     private struct RawLane: Decodable { let groups: [RawGroup]? }
@@ -673,10 +676,12 @@ struct DeviceHome: Decodable, Hashable, Sendable {
         let fyi: RawLane?
         let deferred: RawLane?
         let needsAccount: RawLane?
+        let waitingOnYou: RawLane?
         enum CodingKeys: String, CodingKey {
             case running, finished, fyi, deferred
             case needsYou = "needs_you"
             case needsAccount = "needs_account"
+            case waitingOnYou = "waiting_on_you"
         }
     }
 
@@ -692,6 +697,7 @@ struct DeviceHome: Decodable, Hashable, Sendable {
         scheduled = (try? values.decode([TendLenient<ScheduledStart>].self, forKey: .scheduled))?.compactMap(\.value) ?? []
         counts = (try? values.decodeIfPresent(BoardCounts.self, forKey: .counts)) ?? nil
         turnTargeting = (try? values.decode(Bool.self, forKey: .turnTargeting)) ?? false
+        olderSuggestions = (try? values.decode(Bool.self, forKey: .olderSuggestions)) ?? false
         bulkOlder = (try? values.decode(Bool.self, forKey: .bulkOlder)) ?? false
         reviewedMarks = (try? values.decodeIfPresent(Bool.self, forKey: .reviewedMarks)) ?? nil ?? false
         // The lanes are the board: without them this is not a board.
@@ -714,6 +720,7 @@ struct DeviceHome: Decodable, Hashable, Sendable {
             }
         }
         deferred = items(raw.deferred)
+        waitingOnYou = items(raw.waitingOnYou)
         needsAccount = items(raw.needsAccount)
         // FYI first: a question in Your turn that says it only tells (an
         // in-between tendd) joins these, after them.
@@ -935,7 +942,7 @@ struct DeviceHome: Decodable, Hashable, Sendable {
 
     /// Every decision the board lists, in any lane.
     var allDecisions: [PendingDecision] {
-        (Lane.board.flatMap(items) + older + deferred).compactMap { if case .decision(let d) = $0 { d } else { nil } }
+        (Lane.board.flatMap(items) + older + deferred + waitingOnYou).compactMap { if case .decision(let d) = $0 { d } else { nil } }
     }
 
     /// "Nothing needs you" only when nothing is listed, Your turn's
@@ -943,7 +950,7 @@ struct DeviceHome: Decodable, Hashable, Sendable {
     /// app's own reading: every host's queue read in full, every entry
     /// decoded.
     var allClear: Bool {
-        items(.yourTurn).isEmpty && older.isEmpty && deferred.isEmpty && needsAccount.isEmpty
+        items(.yourTurn).isEmpty && older.isEmpty && deferred.isEmpty && needsAccount.isEmpty && waitingOnYou.isEmpty
             && count(.yourTurn) == 0 && !yourTurnMayBeMore
     }
 }

@@ -41,6 +41,7 @@ const state = {
   turnFilter: "all",
   allTurns: false,
   olderBatch: null,
+  olderSuggestion: null,
   layout: "emphasis",
   /// Which page of the shell is showing: home, explore or settings.
   route: "home",
@@ -1265,16 +1266,64 @@ function laterMenu(unit) {
   return menu;
 }
 
+function outsideMenu(unit) {
+  const recheckLabel = unit.waitingOutside && unit.recheckAt
+    ? el("span", "meta", S.recheck + " · " + new Date(unit.recheckAt).toLocaleString()) : null;
+  if (!unit.canWaitOutside || unit.deferred || !canDecide()) return recheckLabel;
+  const box = el("div", "row");
+  const problem = el("span", "flag");
+  const save = async (control, waiting) => {
+    control.disabled = true;
+    try {
+      await write("/api/decisions/outside", { authority: unit.laterID, generation: unit.generation, waiting });
+      box.querySelector("details")?.removeAttribute("open");
+      await refresh();
+    } catch (error) {
+      if (error.auth) return lostAccess(error);
+      problem.textContent = error.message;
+    } finally { control.disabled = false; }
+  };
+  if (unit.waitingOutside) {
+    if (recheckLabel) box.append(recheckLabel);
+    box.append(button(S.returnNow, (event) => save(event.currentTarget, null), "btn small"));
+  } else {
+    const menu = el("details");
+    const form = el("form", "composer");
+    const date = el("input");
+    date.type = "datetime-local";
+    date.required = true;
+    const note = el("input");
+    note.maxLength = 1024;
+    const dateLabel = el("label", null, S.recheck);
+    dateLabel.append(date);
+    const noteLabel = el("label", null, S.outsideNote);
+    noteLabel.append(note);
+    const submit = el("button", "btn small", S.save);
+    submit.type = "submit";
+    form.append(dateLabel, noteLabel, submit);
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      save(submit, { recheck_at: new Date(date.value).toISOString(), note: note.value.trim() || null });
+    });
+    menu.append(el("summary", "btn ghost small", S.outside), form);
+    box.append(menu);
+  }
+  box.append(problem);
+  return box;
+}
+
 function unitCard(unit) {
   const permissions = permissionCards(unit);
   const card = state.layout === "compact" ? compactRow(unit)
     : unit.type === "decision" ? decisionCard(unit)
     : unit.type === "decided" ? decidedCard(unit)
     : workCard(unit);
-  const later = laterMenu(unit);
-  if (!later && !permissions.length) return card;
+  const later = unit.waitingOutside ? null : laterMenu(unit);
+  const outside = outsideMenu(unit);
+  if (!later && !outside && !permissions.length) return card;
   const group = el("div", "permission-cards");
   group.append(card, ...permissions);
+  if (outside) group.append(outside);
   if (later) group.append(later);
   return group;
 }
@@ -1326,6 +1375,7 @@ function filterTurnLane(data) {
     overdue: matching(data.overdue),
     deferred: matching(data.deferred),
     account: matching(data.account),
+    waiting: matching(data.waiting),
     cantAnswer: null,
     fyi: null,
   };
@@ -1336,7 +1386,7 @@ function renderLane(lane, data) {
   // Anything to show, folded or not: Finished's count is its main list
   // only, so a lane of folded units is not empty.
   const folded = [data.older, data.olderDecided, ...Object.values(data.folds || {})].some((list) => list?.length);
-  const any = Boolean(data.count || data.groups.length || folded || data.deferred?.length || data.account?.length);
+  const any = Boolean(data.count || data.groups.length || folded || data.deferred?.length || data.account?.length || data.waiting?.length);
   const section = el("section", `lane ${lane}${any ? " has-items" : ""} ${state.layout}`);
   section.setAttribute("aria-label", S[title]);
   const head = el("header", "lane-head");
@@ -1374,7 +1424,7 @@ function renderLane(lane, data) {
     line.append(el("span", null, noteText(note)));
     body.append(line);
   }
-  if (filtered && !data.groups.length && ![data.older, data.overdue, data.deferred, data.account].some((units) => units?.length)) {
+  if (filtered && !data.groups.length && ![data.older, data.overdue, data.deferred, data.account, data.waiting].some((units) => units?.length)) {
     body.append(el("div", "lane-empty", S.noMatchingDecisions));
   }
   const several = data.groups.length > 1;
@@ -1409,6 +1459,10 @@ function renderLane(lane, data) {
   fold(data.folds?.empty, open.empty, S.foldEmpty, S.hideEmpty, () => (open.empty = !open.empty));
   // One "Earlier" row: everything idle over a day, folded, never closed.
   if (lane === "needsYou") {
+    if (state.board?.olderSuggestions && canDecide() && state.route === "home") {
+      const offer = olderSuggestion(data.older || []);
+      if (offer) body.append(offer);
+    }
     fold(data.older, open.older, S.olderCount, S.hideOlder, () => (open.older = !open.older));
     if (state.board?.bulkOlder && ((open.older && data.older?.length && canDecide()) || state.olderBatch)) {
       body.append(olderBatch(data.older || []));
@@ -1429,6 +1483,7 @@ function renderLane(lane, data) {
         }
       }
     }
+    fold(data.waiting, open.waiting, S.waitingCount, S.hideWaiting, () => (open.waiting = !open.waiting));
     fold(data.account, open.account, S.accountCount, S.hideAccount, () => (open.account = !open.account));
   } else {
     fold(data.older, open.older, S.earlierCount, S.hideEarlier, () => (open.older = !open.older), data.earlier ?? data.older?.length);
@@ -1564,6 +1619,31 @@ function cantAnswerReport() {
 
 function clearOlderPreview() {
   if (state.olderBatch?.request.action === "preview") state.olderBatch = null;
+}
+
+function olderSuggestion(older) {
+  if (older.length < 5) { state.olderSuggestion = null; return null; }
+  const selection = older.map(({ host, id }) => ({ host, id }));
+  const key = JSON.stringify([new Date().toDateString(), selection, older.map((unit) => unit.generation)]);
+  if (state.olderSuggestion?.key !== key) {
+    const offer = { key, selection };
+    state.olderSuggestion = offer;
+    write("/api/decisions/older", { action: "suggest", selection }).then((outcome) => {
+      if (state.olderSuggestion !== offer || !canDecide()) return;
+      const count = (outcome.hosts || []).flatMap((host) => host.items).filter((item) => item.status === "eligible").length;
+      if (count >= 5) {
+        Object.assign(offer, { count, outcome });
+        if (!composing()) render();
+      }
+    }).catch((error) => { if (error.auth) lostAccess(error); });
+  }
+  const offer = state.olderSuggestion;
+  if (!offer.count || state.olderBatch) return null;
+  return button(S.safeOlder(offer.count), () => {
+    state.olderBatch = { request: { action: "preview", selection }, outcome: offer.outcome, excluded: 0 };
+    offer.count = 0;
+    render();
+  }, "btn ghost small");
 }
 
 function olderBatch(older) {
@@ -2306,7 +2386,7 @@ function findWhere(board, match) {
     for (const list of Object.values(data.folds || {})) for (const unit of list) if (match(unit)) return unit;
     for (const unit of data.cantAnswer?.units || []) if (match(unit)) return unit;
     for (const unit of data.fyi?.units || []) if (match(unit)) return unit;
-    for (const unit of [...(data.deferred || []), ...(data.account || [])]) if (match(unit)) return unit;
+    for (const unit of [...(data.deferred || []), ...(data.account || []), ...(data.waiting || [])]) if (match(unit)) return unit;
   }
   return null;
 }
@@ -3583,6 +3663,7 @@ function dropPrivate() {
   state.replyDrafts.clear();
   state.results.clear();
   state.olderBatch = null;
+  state.olderSuggestion = null;
   state.allTurns = false;
   // Signed out, expired or downgraded: what this browser kept goes too.
   clearPending(storage());
@@ -3755,6 +3836,7 @@ async function poll() {
   if (narrowed && !canWrite()) {
     state.composer = null;
     state.olderBatch = null;
+    state.olderSuggestion = null;
     $("start-dialog").close?.();
   }
   // Explore and Settings need the full dashboard (operator reads): where

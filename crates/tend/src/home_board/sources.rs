@@ -78,6 +78,13 @@ impl HomeSources {
         self.later.apply(board, actor, decide_only).await
     }
 
+    pub(crate) async fn suggested_older(&self, actor: &str) -> bool {
+        self.later.suggested_older(actor).await
+    }
+    pub(crate) async fn claim_older_suggestion(&self, actor: &str) -> Result<bool, String> {
+        self.later.claim_older_suggestion(actor).await
+    }
+
     pub(crate) async fn record_later(
         &self,
         board: &Value,

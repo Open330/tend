@@ -427,6 +427,18 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
+    /// Mark a question as waiting on you outside Tend, or return it now.
+    Waiting {
+        /// Request ID or full Home card ID (from status --all).
+        id: String,
+        /// Re-check instant, for example 2026-12-10T09:00:00+09:00.
+        #[arg(long, required_unless_present = "clear", conflicts_with = "clear")]
+        recheck: Option<String>,
+        #[arg(long, requires = "recheck")]
+        note: Option<String>,
+        #[arg(long)]
+        clear: bool,
+    },
     /// Put a Your turn card aside, or bring it back.
     Later {
         /// Request ID, review ID, or the card ID shown in status --all.
@@ -508,6 +520,38 @@ pub(crate) async fn run(args: Args, client: &Client) -> Result<()> {
                     );
                 }
             }
+            Ok(())
+        }
+        Action::Waiting {
+            id,
+            recheck,
+            note,
+            clear: _,
+        } => {
+            let board = client.home_turn().await?;
+            let (_, card) = find_card(&board, &id)?;
+            let waiting = recheck
+                .map(|date| {
+                    time::OffsetDateTime::parse(
+                        &date,
+                        &time::format_description::well_known::Rfc3339,
+                    )
+                })
+                .transpose()?
+                .map(|recheck_at| tend::collaboration::outside::Plan { recheck_at, note });
+            client
+                .home_outside(&tend::collaboration::outside::Change {
+                    authority: card["authority"]
+                        .as_str()
+                        .context("upgrade tendd to set waiting status")?
+                        .into(),
+                    generation: card["generation"]
+                        .as_u64()
+                        .context("the question has no generation")?,
+                    waiting,
+                })
+                .await?;
+            println!("Waiting status updated.");
             Ok(())
         }
         Action::Queue(args) => show_queue(client, args).await,
@@ -865,6 +909,42 @@ pub(crate) async fn show_queue(client: &Client, args: QueueArgs) -> Result<()> {
     Ok(())
 }
 
+fn render_waiting_groups(
+    out: &mut String,
+    waiting: &[&PendingItem],
+    fyi: &[&PendingItem],
+    now: OffsetDateTime,
+) {
+    if !waiting.is_empty() {
+        let _ = writeln!(out, "Waiting on you ({})", waiting.len());
+        for item in waiting {
+            if let PendingItem::HumanRequest(entry) = item {
+                let mut line = render_human_request(entry, now);
+                if let Some(date) = entry.waiting_on_you.as_ref().and_then(|plan| {
+                    plan.recheck_at
+                        .format(&time::format_description::well_known::Rfc3339)
+                        .ok()
+                }) {
+                    let _ = write!(line, " · re-check {date}");
+                }
+                let _ = writeln!(out, "  {line}");
+            }
+        }
+    }
+    if !fyi.is_empty() {
+        let _ = writeln!(
+            out,
+            "FYI ({}): not your turn; `tend review seen ID` clears one",
+            fyi.len()
+        );
+        for item in fyi {
+            if let PendingItem::HumanRequest(entry) = item {
+                let _ = writeln!(out, "  i fyi     {}", render_human_request(entry, now));
+            }
+        }
+    }
+}
+
 fn render_queue(queue: &PendingQueue, now: OffsetDateTime) -> String {
     let mut out = String::new();
     let folded = queue
@@ -879,14 +959,24 @@ fn render_queue(queue: &PendingQueue, now: OffsetDateTime) -> String {
             if entry.unanswerable.is_none() && entry.attention.is_some_and(Attention::is_fyi))
     };
     let fyi: Vec<&PendingItem> = queue.items.iter().filter(|item| is_fyi(item)).collect();
-    let live = queue.items.len() - folded - fyi.len();
+    let is_waiting = |item: &PendingItem| {
+        matches!(item, PendingItem::HumanRequest(q) if q.unanswerable.is_none() && !is_fyi(item)
+        && q.waiting_on_you.as_ref().is_some_and(|p| p.recheck_at > now)
+        && q.decision.as_ref().and_then(|d| d.deadline).is_none_or(|due| due > now))
+    };
+    let waiting: Vec<_> = queue.items.iter().filter(|item| is_waiting(item)).collect();
+    let live = queue.items.len() - folded - fyi.len() - waiting.len();
     if live == 0 {
         out.push_str("nothing is waiting on you\n");
     } else {
         let _ = writeln!(out, "{live} waiting on you:");
     }
     let mut group = false;
-    for item in queue.items.iter().filter(|item| !is_fyi(item)) {
+    for item in queue
+        .items
+        .iter()
+        .filter(|item| !is_fyi(item) && !is_waiting(item))
+    {
         match item {
             PendingItem::HumanRequest(entry) if entry.unanswerable.is_some() => {
                 if !group {
@@ -943,18 +1033,7 @@ fn render_queue(queue: &PendingQueue, now: OffsetDateTime) -> String {
             }
         }
     }
-    if !fyi.is_empty() {
-        let _ = writeln!(
-            out,
-            "FYI ({}): not your turn; `tend review seen ID` clears one",
-            fyi.len()
-        );
-        for item in fyi {
-            if let PendingItem::HumanRequest(entry) = item {
-                let _ = writeln!(out, "  i fyi     {}", render_human_request(entry, now));
-            }
-        }
-    }
+    render_waiting_groups(&mut out, &waiting, &fyi, now);
     if queue.truncated {
         out.push_str("… more than shown: --limit N\n");
     }
@@ -1149,15 +1228,14 @@ async fn seen(client: &Client, host: Option<&str>, id: &str, json: bool) -> Resu
     Ok(())
 }
 
-async fn later(client: &Client, id: &str, when: LaterWhen) -> Result<()> {
-    let board = client
-        .home_turn()
-        .await
-        .context("reading Your turn from tendd")?;
+fn find_card<'a>(
+    board: &'a serde_json::Value,
+    id: &str,
+) -> Result<(&'a String, &'a serde_json::Value)> {
     let cards = board["cards"]
         .as_object()
         .context("tendd sent no Home cards")?;
-    let (id, card) = if let Some(found) = cards.get_key_value(id) {
+    Ok(if let Some(found) = cards.get_key_value(id) {
         found
     } else {
         let mut matches = cards
@@ -1170,7 +1248,15 @@ async fn later(client: &Client, id: &str, when: LaterWhen) -> Result<()> {
             bail!("more than one host has that ID; use its full card ID from tend status --all");
         }
         found
-    };
+    })
+}
+
+async fn later(client: &Client, id: &str, when: LaterWhen) -> Result<()> {
+    let board = client
+        .home_turn()
+        .await
+        .context("reading Your turn from tendd")?;
+    let (id, card) = find_card(&board, id)?;
     let revision = card["revision"]
         .as_str()
         .context("tendd sent no card revision")?;
@@ -1844,6 +1930,8 @@ mod tests {
         let entry = HumanRequestEntry {
             attention: None,
             seen: None,
+            waiting_on_you: None,
+            source_wait_since: None,
             request_id: "rq_1".into(),
             action: None,
             body: "Merge #12?\nmore".into(),
@@ -1853,6 +1941,7 @@ mod tests {
                 ..Decision::default()
             }),
             from_session_id: "s".into(),
+            from_socket: None,
             from_pane: "%3".into(),
             from_alias: Some("impl".into()),
             workspace_id: Some("tend".into()),
@@ -1871,6 +1960,23 @@ mod tests {
         };
         let out = render_queue(&queue, now);
         assert!(out.contains("1 waiting on you:"), "{out}");
+        let mut waiting = entry.clone();
+        waiting.waiting_on_you = Some(Box::new(tend::collaboration::outside::Plan {
+            note: None,
+            recheck_at: datetime!(2026-11-13 12:00 UTC),
+        }));
+        let outside = render_queue(
+            &PendingQueue {
+                items: vec![PendingItem::HumanRequest(waiting)],
+                ..PendingQueue::default()
+            },
+            now,
+        );
+        assert!(outside.contains("Waiting on you (1)"));
+        assert!(
+            outside.contains("re-check 2026-11-13T12:00:00Z"),
+            "{outside}"
+        );
         // An FYI is listed apart and never counted as waiting on you.
         let mut note = entry.clone();
         note.request_id = "rq_fyi".into();

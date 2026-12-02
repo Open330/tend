@@ -30,18 +30,26 @@ struct BoardItemView: View {
     /// The project group it is listed in, for a decision's meta row.
     var project: String?
     var deferred = false
+    var waiting = false
+    @Environment(AppModel.self) private var model
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 3) {
             switch item {
             case .decision(let decision):
                 DecisionWithChanges(decision: decision, project: project)
+                if !deferred, case .question(let entry) = decision.kind, waiting || entry.canWaitOutside == true,
+                   let generation = entry.generation, let authority = decision.later?.id {
+                    TendOutsideAction(card: TendOutsideCard(authority: authority, generation: generation, waiting: waiting, canChange: entry.canWaitOutside == true, recheckAt: entry.waitingOnYou?.recheck_at)) { card, date, note in
+                        try await model.setOutside(card, recheck: date, note: note)
+                    }
+                }
             case .unit(let unit):
                 UnitLink(unit: unit)
             }
             if deferred, let card = item.later {
                 ReturnLaterButton(card: card)
-            } else {
+            } else if !waiting {
                 LaterButton(card: item.later)
             }
         }
@@ -90,7 +98,7 @@ private struct ReturnLaterButton: View {
 
 extension EnvironmentValues {
     @Entry var showLater: (LaterCard) -> Void = { _ in }
-    @Entry var showOlderBatch: ([TendOlderSelection]) -> Void = { _ in }
+    @Entry var showOlderBatch: ([TendOlderSelection], TendOlderOutcome?) -> Void = { _, _ in }
 }
 
 struct LaterOptions: View {
@@ -282,6 +290,7 @@ struct BoardYourTurn: View {
     @Environment(\.showOlderBatch) private var showOlderBatch
     @State private var showsOlder = false
     @State private var showsDeferred = false
+    @State private var showsWaiting = false
     @State private var showsAccount = false
 
     var body: some View {
@@ -332,8 +341,9 @@ struct BoardYourTurn: View {
         let overdue = board.overdue.filter(matches)
         let deferred = board.deferred.filter(matches)
         let account = board.needsAccount.filter(matches)
+        let waiting = board.waitingOnYou.filter(matches)
         let rows = self.rows
-        if (filter != .all || model.yourTurnShowsMine), !board.allClear, rows.isEmpty, older.isEmpty, overdue.isEmpty, deferred.isEmpty, account.isEmpty {
+        if (filter != .all || model.yourTurnShowsMine), !board.allClear, rows.isEmpty, older.isEmpty, overdue.isEmpty, deferred.isEmpty, account.isEmpty, waiting.isEmpty {
             Empty(text: String(localized: "No matching decisions"))
         }
         ForEach(rows) { row in
@@ -344,22 +354,27 @@ struct BoardYourTurn: View {
                 BoardItemView(item: item, project: project)
             }
         }
+        if !waiting.isEmpty {
+            fold("Waiting on you (\(waiting.count))", isExpanded: $showsWaiting)
+            if showsWaiting { ForEach(waiting) { BoardItemView(item: $0, waiting: true) } }
+        }
+        let selection: [TendOlderSelection] = older.compactMap { entry in
+            guard case .decision(let decision) = entry else { return nil }
+            switch decision.kind {
+            case .question(let question): return TendOlderSelection(host: decision.host, id: question.requestID)
+            case .result(let result): return TendOlderSelection(host: decision.host, id: result.id)
+            case .waiting: return nil
+            }
+        }
+        if board.olderSuggestions, selection.count >= 5 {
+            TendOlderSuggestion(selection: selection, perform: { try await model.older($0) }, review: { showOlderBatch(selection, $0) })
+        }
         if !older.isEmpty {
             fold("Older (\(older.count))", isExpanded: $showsOlder)
             if showsOlder {
                 if board.bulkOlder {
                     Button("Close up to \(older.count)…") {
-                        let selection: [TendOlderSelection] = older.compactMap { entry in
-                            guard case .decision(let decision) = entry else { return nil }
-                            let id: String
-                            switch decision.kind {
-                            case .question(let question): id = question.requestID
-                            case .result(let result): id = result.id
-                            case .waiting: return nil
-                            }
-                            return TendOlderSelection(host: decision.host, id: id)
-                        }
-                        showOlderBatch(selection)
+                        showOlderBatch(selection, nil)
                     }
                     .accessibilityIdentifier("olderPreview")
                 }

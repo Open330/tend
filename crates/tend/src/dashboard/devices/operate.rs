@@ -1003,6 +1003,8 @@ fn device_decision(item: &Map<String, Value>) -> Value {
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
+    entry.remove("from_socket");
+    entry.remove("source_wait_since");
     for field in [
         "host",
         "actionable",
@@ -1022,6 +1024,13 @@ fn device_decision(item: &Map<String, Value>) -> Value {
     }
     Value::Object(entry)
 }
+
+const TRIAGE_FIELDS: &[&str] = &[
+    "scheduled",
+    "turn_targeting",
+    "bulk_older",
+    "older_suggestions",
+];
 
 /// The board as an `operate` device sees it: units with only the fields
 /// the app shows and no pane ids or sockets in their agent references, decisions as the queue lists
@@ -1126,12 +1135,12 @@ pub(super) fn device_board(board: &Value, history: Option<&Value>) -> Value {
         // counts every finished unit.
         "reviewed_marks": board.get("reviewed_marks"),
     });
-    for field in ["scheduled", "turn_targeting", "bulk_older"] {
+    for &field in TRIAGE_FIELDS {
         if let Some(value) = board.get(field) {
             projected[field] = bounded_tree(value);
         }
     }
-    for name in ["deferred", "needs_account"] {
+    for name in ["deferred", "needs_account", "waiting_on_you"] {
         if board["lanes"].get(name).is_some() {
             projected["lanes"][name] = lane(name);
         }

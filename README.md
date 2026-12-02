@@ -508,6 +508,7 @@ the tour. `--print` emits the same sixteen-step workflow without starting tmux.
 | Command | Purpose |
 | --- | --- |
 | `tend status [--all\|--flat\|--json] [-v]` | What needs you: your turn (decisions and agents waiting on you), working agents, and one `Idle (N): … today · Earlier (M)` line for the rest (Earlier = idle over a day, as on Home). A prompt that is tend's own delivery marker reads as the task's title or sender. `--all`: every agent as a session / window / pane tree; `--flat`: one row per agent; `--json`: the versioned snapshot, unchanged. `-v` shows prompts as delivered and lists where each row's state came from (`hook`, `provider_record`, `~screen`, `~timing`, …; `~` marks a heuristic). |
+| `tend review waiting ID --recheck RFC3339 [--note TEXT]` | Record work happening outside Tend. The asker sees the update. The re-check is the earliest of the chosen date, 30 days from now, and the decision deadline. The question also returns when the asker updates it or with `tend review waiting ID --clear`. |
 | `tend your-turn [--filter questions\|approvals\|results]` | Show the decision queue or one category. `tend review queue` also opens this queue. |
 | `tend messages list --mailbox sent` | See sent commands and their replies. `tend msg` is also available. |
 | `tend watch [--view session\|window\|pane] [--fold-earlier]` | Live workspace → work → agent TUI picker/dashboard. Older sessions and their agents appear by default. Shift+E toggles the age fold, and Shift+P toggles agents without panes. |
@@ -624,6 +625,7 @@ independent last-known cache per node. `observe` is the default, while
 `control` must be granted per host. No remote TCP listener is opened.
 
 ```bash
+tend fleet status --why --json            # queue counts by kind, action, age and host
 tend fleet status                         # local is already present
 tend fleet status -L environment,region   # opt-in label columns
 tend fleet status -o wide                 # hostname/version/latency when space permits

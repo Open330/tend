@@ -1600,7 +1600,7 @@ fn decisions(input: &BoardInput, agents: &[Hosted]) -> Vec<Decision> {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        for item in items {
+        for mut item in items {
             let (id, since, system, actionable) = match str_of(&item, "kind") {
                 Some("human_request") => (
                     format!("human:{host}:{}", str_of(&item, "request_id").unwrap_or("")),
@@ -1687,6 +1687,17 @@ fn decisions(input: &BoardInput, agents: &[Hosted]) -> Vec<Decision> {
             let fyi = str_of(&item, "kind") == Some("human_request")
                 && str_of(&item, "attention") == Some("fyi")
                 && item.get("unanswerable").is_none();
+            if (local || section["node_id"].as_str() == Some(node))
+                && section["outside"] == true
+                && actionable
+                && !system
+                && !fyi
+                && item["kind"] == "human_request"
+                && !item["unanswerable"].is_object()
+                && item["generation"].is_u64()
+            {
+                item["can_wait_outside"] = json!(true);
+            }
             let decision = Decision {
                 id,
                 authority: authority.clone(),
@@ -1769,6 +1780,44 @@ fn turn_unit(
         item["scoped_waiting"] = (*entry).clone();
     }
     Some(item)
+}
+
+/// Only a standalone pane whose exact question episode was recorded when
+/// the ask was filed. Work, additional stages and permissions have their
+/// own actions. Ambiguous or legacy evidence leaves both cards visible.
+fn matching_question<'a>(unit: &Value, questions: &'a [Decision]) -> Option<&'a Decision> {
+    let wait = unit.get("scoped_waiting")?;
+    let pane = non_empty(wait, "pane")?;
+    let socket = non_empty(wait, "tmux_socket")?;
+    let session = non_empty(wait, "session_id")?;
+    let since = parse_time(str_of(wait, "since"))?;
+    let focus = &unit["focus"];
+    if unit["source"]["kind"] != "agent"
+        || unit["has_provider_approval"] == true
+        || unit["needs_account"] == true
+        || wait["state"] != "idle"
+        || focus["state"] != "idle"
+        || focus["session_id"] != session
+        || focus["pane"] != pane
+        || focus["socket"] != socket
+        || unit["agents"].as_array()?.len() != 1
+        || !unit["helpers"].as_array()?.is_empty()
+    {
+        return None;
+    }
+    let mut matches = questions.iter().filter(|q| {
+        !q.fyi
+            && !q.system
+            && focus["host"] == q.host
+            && q.entry["kind"] == "human_request"
+            && !q.entry["unanswerable"].is_object()
+            && q.entry["from_session_id"] == session
+            && q.entry["from_pane"] == pane
+            && q.entry["from_socket"] == socket
+            && parse_time(str_of(&q.entry, "source_wait_since")) == Some(since)
+    });
+    let question = matches.next()?;
+    matches.next().is_none().then_some(question)
 }
 
 fn unit_json(
@@ -2332,6 +2381,12 @@ impl BoardDraft<'_> {
             else {
                 continue;
             };
+            if let Some(question) = matching_question(&item, &decisions) {
+                if let Some(row) = turn.iter_mut().find(|row| row.4["id"] == question.id) {
+                    row.4["folded_wait"] = item["scoped_waiting"].clone();
+                    continue;
+                }
+            }
             turn.push((
                 false,
                 unit.since,
@@ -2499,7 +2554,7 @@ pub fn host_from_snapshot(snapshot: &Value) -> BoardHost {
 #[cfg(feature = "dashboard")]
 mod later;
 #[cfg(feature = "dashboard")]
-pub(crate) use later::cards;
+pub(crate) use later::{cards, queue_counts};
 #[cfg(feature = "dashboard")]
 pub use later::{turn_summary, LaterChoice, LaterRequest};
 mod sources;

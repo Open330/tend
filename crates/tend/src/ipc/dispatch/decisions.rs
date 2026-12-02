@@ -130,6 +130,42 @@ pub(super) async fn older(
                 None => Response::err("Home is not available"),
             }
         }
+        #[cfg(feature = "dashboard")]
+        RequestBody::HomeOutside { request } => {
+            turn.kind = "home_outside";
+            if let Some(error) = refuse_agent_caller(ctx, conn, "Waiting outside Tend").await {
+                return Ok(Flow::Respond(Response::err(error)));
+            }
+            match &ctx.home_state {
+                Some(state) => match Box::pin(crate::dashboard::outside::set(
+                    state, "owner", false, request,
+                ))
+                .await
+                {
+                    Ok(()) => Response::ok(),
+                    Err(error) => Response::err(error),
+                },
+                None => Response::err("Home is not available"),
+            }
+        }
+        RequestBody::DecisionOutside { action } => {
+            turn.kind = "decision_outside";
+            if let Some(error) = refuse_agent_caller(ctx, conn, "Waiting outside Tend").await {
+                return Ok(Flow::Respond(Response::err(error)));
+            }
+            if let Err(error) = action.verify_node(crate::worktree_change::local_node().as_deref())
+            {
+                return Ok(Flow::Respond(Response::err(error)));
+            }
+            match ctx
+                .collaboration
+                .set_waiting_outside(&action.id, action.generation, action.waiting)
+                .await
+            {
+                Ok(()) => Response::ok(),
+                Err(error) => Response::err(error.to_string()),
+            }
+        }
         RequestBody::DecisionOlder { action } => {
             turn.kind = "decision_older";
             if let Some(error) = refuse_agent_caller(ctx, conn, "Bulk Older").await {
@@ -185,6 +221,22 @@ pub(super) async fn handle(
     let kind = &mut turn.kind;
     let pending_audit = &mut turn.pending_audit;
     let response = match body {
+        #[cfg(feature = "dashboard")]
+        RequestBody::HomeWhy { hosts } => {
+            *kind = "home_why";
+            match &ctx.home_state {
+                Some(state) => {
+                    match Box::pin(crate::dashboard::older::why(state, hosts.as_deref())).await {
+                        Ok(report) => Response {
+                            home_turn: Some(report),
+                            ..Response::ok()
+                        },
+                        Err(error) => Response::err(error),
+                    }
+                }
+                None => Response::err("Home is not available"),
+            }
+        }
         #[cfg(feature = "dashboard")]
         RequestBody::HomeTurn { details } => {
             *kind = "home_turn";

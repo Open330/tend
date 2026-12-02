@@ -17,6 +17,7 @@ struct HomeView: View {
     @State private var revealTaskUntil = Date.distantPast
     @State private var selectedTask: BoardUnit?
     @State private var later: LaterCard?
+    @State private var suggestedOlder: TendOlderOutcome?
     @State private var olderSelection: [TendOlderSelection]?
 
     var body: some View {
@@ -56,10 +57,13 @@ struct HomeView: View {
             }
         }
         .environment(\.showLater, { later = $0 })
-        .environment(\.showOlderBatch, { olderSelection = $0 })
+        .environment(\.showOlderBatch, { selection, preview in
+            suggestedOlder = preview
+            olderSelection = selection
+        })
         .sheet(isPresented: Binding(get: { olderSelection != nil }, set: { if !$0 { olderSelection = nil } })) {
             if let olderSelection {
-                TendOlderSheet(selection: olderSelection) { try await model.older($0) }
+                TendOlderSheet(selection: olderSelection, suggested: suggestedOlder) { try await model.older($0) }
             }
         }
         .sheet(item: $later) { card in

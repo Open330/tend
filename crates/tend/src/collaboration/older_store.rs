@@ -12,6 +12,9 @@ fn exclusion(request: &CollaborationRequest, now: OffsetDateTime) -> Option<&'st
     if !request.needs_human_response() {
         return Some("no longer open");
     }
+    if request.waiting_outside(now) {
+        return Some("the person is handling this outside Tend");
+    }
     if system_asks::system_ask_kind(request).is_some() || request.interruption.is_some() {
         return Some("requires its own decision");
     }
