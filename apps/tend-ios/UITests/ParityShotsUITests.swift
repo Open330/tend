@@ -289,12 +289,13 @@ final class ParityShotsUITests: XCTestCase {
     /// Locate the card inside this scroll view before looking up its action.
     /// A whole-app containing query repeatedly snapshots the full iPad board.
     private func card(_ app: XCUIApplication, list: XCUIElement, identifier: String, button: String, name: String) {
-        let card = list.descendants(matching: .any)[identifier].firstMatch
+        let card = list.otherElements[identifier].firstMatch
         let action = card.buttons[button].firstMatch
         _ = card.waitForExistence(timeout: 3)
         for _ in 0..<10 where !action.isHittable { list.swipeUp(velocity: .slow) }
         guard action.isHittable else {
             missing.append("\(name): no card with \(button) in Your turn")
+            XCTFail("No visible \(identifier) with \(button) in Your turn")
             backToTop(list)
             return
         }
