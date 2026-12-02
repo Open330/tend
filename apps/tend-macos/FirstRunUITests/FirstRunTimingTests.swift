@@ -155,6 +155,15 @@ final class FirstRunTimingTests: XCTestCase {
         shot("result")
         click(accept)
         let createPR = app.buttons["Create PR…"].firstMatch
+        if !createPR.waitForExistence(timeout: 10) {
+            // Accept on Home closes the task and its card moves to Recent
+            // activity; Create PR… is in the task's own panel, which opens
+            // when the card is clicked.
+            note("after Accept on Home, Create PR… was only in the task's panel: opened it from Recent activity")
+            let card = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "greeting.txt says hello")).firstMatch
+            require(card.waitForExistence(timeout: 30), "the accepted task is not under Recent activity")
+            click(card)
+        }
         require(createPR.waitForExistence(timeout: 60), "no Create PR… after Accept")
         phase("accepted")
 
