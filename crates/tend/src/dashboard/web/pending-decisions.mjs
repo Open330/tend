@@ -123,9 +123,9 @@ function valid(entry) {
 /// Keep one decision under its own key. Older decisions kept for the same
 /// card are superseded and removed; a newer one (another tab's) stays.
 export function putPending(storage, identity, entry) {
-  if (!identity || !valid(entry)) return false;
+  if (!storage || !identity || !valid(entry)) return false;
   try {
-    storage?.setItem(keyOf(identity, entry.card, entry.submission), JSON.stringify({ identity, entry }));
+    storage.setItem(keyOf(identity, entry.card, entry.submission), JSON.stringify({ identity, entry }));
   } catch {
     // Storage full or blocked: the decision is still sent; it is only not
     // kept across a reload.
@@ -165,7 +165,7 @@ export function clearPending(storage) {
 /// The kept form of one decision about to be sent. `sent` is the body as
 /// sent (host, generation and submission included); `draft` is the
 /// composer's {key, text, mode, option}, if it had one.
-export function pendingEntry({ card, path, sent, title, draft = null, startRecovery = false, now = Date.now() }) {
+export function pendingEntry({ card, path, sent, title, draft = null, startRecovery = false, hostNode = null, now = Date.now() }) {
   const match = /^\/api\/decisions\/(requests|reviews)\/([^/]+)$/.exec(path);
   if (!match || !sent?.submission) return null;
   return {
@@ -176,6 +176,7 @@ export function pendingEntry({ card, path, sent, title, draft = null, startRecov
     kind: match[1] === "requests" ? "request" : "review",
     id: decodeURIComponent(match[2]),
     host: sent.host || null,
+    ...(sent.host && hostNode ? { hostNode } : {}),
     ...(startRecovery ? { startRecovery: true } : {}),
     generation: Number.isInteger(sent.generation) ? sent.generation : null,
     title: String(title || "").slice(0, 200),
@@ -188,6 +189,7 @@ export function pendingEntry({ card, path, sent, title, draft = null, startRecov
 export function checkBody(entry) {
   const body = { kind: entry.kind, id: entry.id, submission: entry.submission };
   if (entry.host) body.host = entry.host;
+  if (entry.hostNode) body.host_node = entry.hostNode;
   if (Number.isInteger(entry.generation)) body.generation = entry.generation;
   return body;
 }

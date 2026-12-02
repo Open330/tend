@@ -172,15 +172,19 @@ function storage() {
   }
 }
 
+const inMemoryPending = new WeakSet();
+
 /// Keep a card's decision across a reload, or (with `null`) forget the
 /// one under `submission`. Each submission is its own storage key: another
 /// tab's records are never read back and rewritten, and a newer decision
 /// on the same card is never forgotten for an older one.
 function keep(card, entry, submission = null) {
   const { identity } = state.kept;
-  if (!identity) return;
-  if (entry) putPending(storage(), identity, entry);
-  else dropPending(storage(), identity, card, submission);
+  if (entry) {
+    if (!putPending(storage(), identity, entry)) inMemoryPending.add(entry);
+  } else {
+    dropPending(storage(), identity, card, submission);
+  }
 }
 
 /// The card's in-memory key, dropped only when it is this submission's.
@@ -191,14 +195,16 @@ function dropSubmission(card, submission) {
 /// The page opened (or the identity changed) with decisions still kept:
 /// load this identity's — anyone else's are dropped — and ask what became
 /// of each. Asking never sends a decision again.
-function openKept(access) {
+function openKept(access, queueAuthorized = false) {
   let token = null;
   try {
     token = storage()?.getItem(TOKEN_KEY) || null;
   } catch {
     // ignore
   }
-  const identity = identityOf(access, token, window.location.origin);
+  // A paired device can read its decision queue even when /api/access
+  // refuses its token. Scope its receipts to that accepted credential.
+  const identity = identityOf(access || (queueAuthorized && token ? {} : null), token, window.location.origin);
   if (!identity || identity === state.kept.identity) return;
   state.kept = { identity };
   state.notices = [];
@@ -211,6 +217,7 @@ function openKept(access) {
 /// Whether `entry` is still what is kept for its card (here or by another
 /// tab): a newer decision, or one already settled, supersedes it.
 function stillKept(entry) {
+  if (inMemoryPending.has(entry)) return state.submissions.get(entry.card)?.key === entry.submission;
   return loadPending(storage(), state.kept.identity).some((e) => e.card === entry.card && e.submission === entry.submission);
 }
 
@@ -252,10 +259,12 @@ function settleKept(entry, receipt) {
     unknown: S.keptUnknown,
   };
   const recheck = entry.startRecovery === true && plan.notice === "unknown";
+  const earlierRecovery = entry.startRecovery === true && receipt?.state === "recorded_earlier";
   const text = recheck ? S.startUnconfirmed(entry.host)
+    : earlierRecovery ? receiptText(receipt, S.recorded)
     : entry.startRecovery && receipt?.host && plan.notice === "recorded" ? S.startRecorded(receipt.host)
     : plan.notice === "elsewhere" ? receiptText(receipt, S.answeredElsewhere("")) : words[plan.notice];
-  const notice = { card: entry.card, entry, text, ok: plan.notice === "recorded", resend: plan.resend && !recheck, recheck };
+  const notice = { card: entry.card, entry, text, ok: plan.notice === "recorded" && !earlierRecovery, resend: plan.resend && !recheck, recheck, earlierRecovery };
   state.notices = [...state.notices.filter((n) => n.card !== entry.card), notice];
 }
 
@@ -323,7 +332,7 @@ function keptNotices() {
     if (notice.resend) {
       const busy = state.busy.has(notice.card);
       const again = button(busy ? S.sending : S.sendAgain, () => sendKept(notice), "btn small");
-      again.disabled = busy || !canWrite();
+      again.disabled = busy || (notice.entry.startRecovery ? !canOperate() : !canWrite());
       actions.append(again);
     }
     const dismiss = button(notice.resend ? S.keptDiscard : S.dismissReport, () => {
@@ -522,7 +531,7 @@ async function decide(unit, path, body, done) {
     const text = typeof body.answer === "string" ? body.answer : typeof body.note === "string" ? body.note : "";
     const open = state.composer?.key === key ? state.composer : null;
     const draft = open && text ? { key: draftKey(key, open.mode, open.option), mode: open.mode, option: open.option || null, text } : null;
-    entry = pendingEntry({ card: key, path, sent, title: unit.title, draft, startRecovery });
+    entry = pendingEntry({ card: key, path, sent, title: unit.title, draft, startRecovery, hostNode: unit.hostNode });
     keep(key, entry);
   }
   try {
@@ -952,7 +961,7 @@ function answering(unit, surface = "board") {
   }
   if (unit.remote && unit.startRecovery) {
     if (!canOperate()) return [el("div", "flag", S.needsOperator)];
-    if (state.notices.some((notice) => notice.card === key && (notice.recheck || notice.ok))) return nodes;
+    if (state.notices.some((notice) => notice.card === key && (notice.recheck || notice.ok || notice.earlierRecovery))) return nodes;
     const path = `/api/decisions/requests/${encodeURIComponent(unit.id)}`;
     const row = el("div", "row");
     row.append(
@@ -3622,6 +3631,7 @@ async function poll() {
   narrowed ||= Boolean(state.data.access && (!accessNow || (state.data.access.write_authorized !== false && accessNow.write_authorized === false)));
   state.data.access = accessNow;
   if (accessNow && operatorAccess(accessNow)) openKept(accessNow);
+  else if (access.status === "rejected" && access.reason.auth && decisions.status === "fulfilled" && decisions.value) openKept(null, true);
   $("status").textContent = state.connection === "failed" ? S.disconnected : "";
   // Before anything waits on a composer: a diff this page may no longer
   // read leaves now.

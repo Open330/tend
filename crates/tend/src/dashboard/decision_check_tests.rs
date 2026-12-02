@@ -331,6 +331,50 @@ fn fleet_host(alias: &str) -> crate::fleet::FleetHostSnapshot {
 }
 
 #[tokio::test]
+async fn a_receipt_check_cannot_settle_on_the_replacement_for_a_fleet_alias() {
+    let f = fixture().await;
+    let store = Arc::new(crate::fleet::FleetStore::new());
+    let original = crate::fleet::NodeId::generate();
+    let mut host = fleet_host("mini");
+    host.node_id = Some(original.clone());
+    host.capabilities
+        .push(crate::decision::SUBMISSION_CHECK_CAPABILITY.into());
+    store.upsert_host(host.clone()).await;
+    let (runtime, mut commands) = FleetRuntime::new(store.clone());
+    let state = f.state.with_fleet(Some(runtime));
+    let ask = json!({ "kind": "review", "id": f.review, "host": "mini",
+        "host_node": original, "submission": K1, "generation": 1 });
+    let original_reply = async {
+        let command = commands.recv().await.unwrap();
+        assert_eq!(command.expected_node.as_ref(), host.node_id.as_ref());
+        assert!(matches!(
+            command.operation,
+            FleetOperation::ReviewSubmissionCheck { .. }
+        ));
+        command
+            .reply
+            .send(Ok(FleetCommandResult::review_submission_check(
+                json!({ "state": "pending", "generation": 1 }),
+            )))
+            .unwrap();
+    };
+    let ((status, body), ()) = tokio::join!(check(&state, ask.clone()), original_reply);
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["receipt"]["state"], "pending", "{body}");
+
+    host.node_id = Some(crate::fleet::NodeId::generate());
+    store.upsert_host(host).await;
+    let (status, body) = check(&state, ask).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["receipt"]["state"], "unknown", "{body}");
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(20), commands.recv())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn over_fleet_the_hosts_own_record_is_read() {
     let remote = CollaborationStore::in_memory(CollaborationOptions::default());
     let question = ask(&remote).await;
@@ -389,4 +433,121 @@ async fn over_fleet_the_hosts_own_record_is_read() {
     assert_eq!(body["receipt"]["state"], "recorded", "{body}");
     let unknown = json!({ "kind": "request", "id": question, "host": "nowhere", "submission": K1 });
     assert_eq!(check(&state, unknown).await.0, StatusCode::NOT_FOUND);
+}
+
+fn run_review_check_relay(
+    mut commands: crate::fleet::FleetCommandReceiver,
+    reviews: ReviewStore,
+    mailbox: Arc<CollaborationStore>,
+) -> tokio::task::JoinHandle<()> {
+    use crate::decision_queue::{read_history, read_pending};
+    tokio::spawn(async move {
+        while let Some(command) = commands.recv().await {
+            let result = match (command.host.as_str(), command.operation) {
+                ("legacy", FleetOperation::DecisionQueue { limit }) => {
+                    FleetCommandResult::decision_queue(
+                        read_pending(&reviews, &mailbox, &[], limit, true).await,
+                    )
+                }
+                (
+                    "legacy",
+                    FleetOperation::DecisionHistory {
+                        limit,
+                        include_closures: false,
+                    },
+                ) => FleetCommandResult::decision_history(
+                    read_history(&reviews, &mailbox, limit, true, false).await,
+                ),
+                ("upgraded", FleetOperation::ReviewSubmissionCheck { check }) => {
+                    FleetCommandResult::review_submission_check(check.read(&reviews).await.unwrap())
+                }
+                other => panic!("unexpected Fleet operation {other:?}"),
+            };
+            command.reply.send(Ok(result)).unwrap();
+        }
+    })
+}
+
+#[tokio::test]
+async fn fleet_review_check_uses_legacy_lists_or_the_exact_receipt() {
+    use crate::decision::SUBMISSION_CHECK_CAPABILITY;
+    use crate::fleet::{FLEET_DECISION_HISTORY_CAPABILITY, FLEET_DECISION_QUEUE_CAPABILITY};
+
+    let remote = fixture().await;
+    let store = Arc::new(crate::fleet::FleetStore::new());
+    let mut legacy = fleet_host("legacy");
+    legacy.capabilities.extend([
+        FLEET_DECISION_QUEUE_CAPABILITY.into(),
+        FLEET_DECISION_HISTORY_CAPABILITY.into(),
+    ]);
+    let mut upgraded = legacy.clone();
+    upgraded.alias = "upgraded".into();
+    let upgraded_node = crate::fleet::NodeId::generate();
+    upgraded.node_id = Some(upgraded_node.clone());
+    upgraded
+        .capabilities
+        .push(SUBMISSION_CHECK_CAPABILITY.into());
+    store.upsert_host(legacy).await;
+    store.upsert_host(upgraded).await;
+    let (runtime, commands) = FleetRuntime::new(store);
+    let reviews = remote.state.reviews.clone();
+    let mailbox = Arc::clone(&remote.mailbox);
+    let relay = run_review_check_relay(commands, reviews, mailbox);
+    let state = dashboard().with_fleet(Some(runtime));
+    let receipt = async |host: &str, id: &str, generation: u64, key: &str, actor: &str| {
+        let check = super::SubmissionCheck {
+            kind: super::CheckKind::Review,
+            id: id.into(),
+            host: Some(host.into()),
+            host_node: (host == "upgraded").then(|| upgraded_node.clone()),
+            submission: key.into(),
+            generation: Some(generation),
+        };
+        let mine = Submission {
+            key: key.into(),
+            actor: actor.into(),
+            by: None,
+        };
+        let (status, body) = super::check_submission(&state, &check, &mine).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["receipt"].clone()
+    };
+
+    let id = &remote.review;
+    let actor = "web:token";
+    assert_eq!(
+        receipt("legacy", id, 1, K1, actor).await,
+        json!({"state": "pending", "generation": 1})
+    );
+    let (status, _) = post(
+        &remote.state,
+        &format!("/api/decisions/reviews/{id}"),
+        &json!({"disposition": "accepted", "generation": 1, "submission": K1}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    for host in ["legacy", "upgraded"] {
+        assert_eq!(
+            receipt(host, id, 1, K1, actor).await,
+            json!({"state": "recorded", "submission": K1})
+        );
+        assert_eq!(
+            receipt(host, id, 2, K1, actor).await,
+            json!({"state": "changed", "generation": 1})
+        );
+        for (key, sender, expected) in [
+            (K2, actor, "recorded_earlier"),
+            (K1, "device:other", "answered_elsewhere"),
+        ] {
+            assert_eq!(receipt(host, id, 1, key, sender).await["state"], expected);
+        }
+    }
+    for (host, expected) in [("legacy", "unknown"), ("upgraded", "gone")] {
+        assert_eq!(
+            receipt(host, "missing", 1, K1, actor).await["state"],
+            expected
+        );
+    }
+    drop(state);
+    relay.await.unwrap();
 }

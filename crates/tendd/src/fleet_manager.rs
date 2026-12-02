@@ -357,6 +357,10 @@ impl LocalTask {
                 }
                 command = self.commands.recv() => {
                     let Some(command) = command else { break; };
+                    if command.expected_node.is_some() {
+                        let _ = command.reply.send(Err("this Fleet command requires a remote relay".into()));
+                        continue;
+                    }
                     // A `work` child may run for its whole budget; never let
                     // it stall local refreshes and transition handling.
                     let Some(command) = self.spawn_work_command(command) else { continue; };
@@ -1390,6 +1394,7 @@ fn local_boot_id() -> String {
 }
 
 struct HostCommand {
+    expected_node: Option<NodeId>,
     operation: FleetOperation,
     reply: oneshot::Sender<Result<FleetCommandResult, String>>,
 }
@@ -1397,6 +1402,7 @@ struct HostCommand {
 impl From<FleetCommandEnvelope> for HostCommand {
     fn from(value: FleetCommandEnvelope) -> Self {
         Self {
+            expected_node: value.expected_node,
             operation: value.operation,
             reply: value.reply,
         }
@@ -1636,6 +1642,12 @@ impl HostTask {
         command: HostCommand,
         relay_capabilities: Option<&[String]>,
     ) -> Option<HostCommand> {
+        if relay_capabilities.is_none() && command.expected_node.is_some() {
+            let _ = command
+                .reply
+                .send(Err("host is offline; command was not sent".into()));
+            return None;
+        }
         let FleetOperation::WorkCommand { args, stdin } = command.operation else {
             return Some(command);
         };
@@ -1646,6 +1658,7 @@ impl HostTask {
         }
         if relay_capabilities.is_some_and(relay_supports_work_command) {
             return Some(HostCommand {
+                expected_node: command.expected_node,
                 operation: FleetOperation::WorkCommand { args, stdin },
                 reply,
             });
@@ -1777,6 +1790,10 @@ impl HostTask {
                         *desired = false;
                         break Ok(());
                     };
+                    if command.expected_node.as_ref().is_some_and(|node| node != &connected.hello.node_id) {
+                        let _ = command.reply.send(Err("fleet host is connected to a different node".into()));
+                        continue;
+                    }
                     let Some(command) = self.intercept_work_command(
                         command,
                         Some(&connected.hello.capabilities),
@@ -3032,6 +3049,7 @@ mod tests {
         route_host_command(
             &busy,
             HostCommand {
+                expected_node: None,
                 operation: FleetOperation::Refresh,
                 reply,
             },
@@ -3040,6 +3058,7 @@ mod tests {
         route_host_command(
             &busy,
             HostCommand {
+                expected_node: None,
                 operation: FleetOperation::Refresh,
                 reply,
             },
@@ -3049,6 +3068,7 @@ mod tests {
         route_host_command(
             &free,
             HostCommand {
+                expected_node: None,
                 operation: FleetOperation::Refresh,
                 reply,
             },
@@ -3062,6 +3082,7 @@ mod tests {
         route_host_command(
             &free,
             HostCommand {
+                expected_node: None,
                 operation: FleetOperation::Refresh,
                 reply,
             },
@@ -3097,6 +3118,7 @@ mod tests {
         let (reply, receiver) = oneshot::channel();
         (
             HostCommand {
+                expected_node: None,
                 operation: FleetOperation::WorkCommand {
                     args: args.iter().map(ToString::to_string).collect(),
                     stdin: None,
@@ -3136,6 +3158,7 @@ mod tests {
         let (reply, _receiver) = oneshot::channel();
         let passthrough = observe.intercept_work_command(
             HostCommand {
+                expected_node: None,
                 operation: FleetOperation::Refresh,
                 reply,
             },

@@ -21,7 +21,8 @@
 //!
 //! The item may have left Your turn long before: a question is read from
 //! its store (on a Fleet host, `CollaborationGet`), and a review item by
-//! exact id in the owning daemon's review store.
+//! exact id in the owning daemon's review store. Older Fleet relays can
+//! confirm a review while it is visible in their queue or history.
 use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
@@ -34,6 +35,10 @@ use super::{console, console_route, fleet_hosts, local_alias, FLEET_READ_TIMEOUT
 use crate::dashboard::decision_submit;
 use crate::dashboard::server::AppState;
 use crate::decision::{ReviewSubmissionCheck, Submission};
+use crate::fleet::{
+    FleetCommandResult, FleetHostSnapshot, FleetHostState, FleetOperation, FleetRuntime,
+    HostAccessMode, NodeId,
+};
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -48,6 +53,8 @@ pub(in crate::dashboard) struct SubmissionCheck {
     id: String,
     #[serde(default)]
     host: Option<String>,
+    #[serde(default)]
+    host_node: Option<NodeId>,
     submission: String,
     #[serde(default)]
     generation: Option<u64>,
@@ -138,19 +145,28 @@ pub(in crate::dashboard) async fn check_submission(
         .host
         .as_deref()
         .filter(|alias| *alias != local_alias(&hosts) && *alias != "this host");
+    if remote.is_none() && check.host_node.is_some() {
+        return ok(json!({ "state": "unknown" }));
+    }
     match (check.kind, remote) {
         (CheckKind::Request, None) => request_local(state, check, mine).await,
         (CheckKind::Review, None) => review_local(state, check, mine).await,
         (kind, Some(alias)) => {
+            let host = hosts.iter().find(|host| host.alias == alias && !host.local);
+            if check.host_node.as_ref().is_some_and(|expected| {
+                host.and_then(|host| host.node_id.as_ref()) != Some(expected)
+            }) {
+                return ok(json!({ "state": "unknown" }));
+            }
             let Some(fleet) = &state.fleet else {
                 return refused(StatusCode::NOT_FOUND, "Fleet is not enabled here");
             };
-            if !hosts.iter().any(|host| host.alias == alias && !host.local) {
+            let Some(host) = host else {
                 return refused(StatusCode::NOT_FOUND, format!("no Fleet host {alias}"));
-            }
+            };
             match kind {
-                CheckKind::Request => request_remote(fleet, alias, check, mine).await,
-                CheckKind::Review => review_remote(fleet, alias, check, mine).await,
+                CheckKind::Request => request_remote(fleet, host, check, mine).await,
+                CheckKind::Review => review_remote(fleet, host, check, mine).await,
             }
         }
     }
@@ -182,22 +198,21 @@ fn review_check(check: &SubmissionCheck, mine: &Submission) -> ReviewSubmissionC
 }
 
 async fn request_remote(
-    fleet: &crate::fleet::FleetRuntime,
-    alias: &str,
+    fleet: &FleetRuntime,
+    host: &FleetHostSnapshot,
     check: &SubmissionCheck,
     mine: &Submission,
 ) -> Checked {
-    use crate::fleet::FleetOperation;
-    let read = fleet
-        .execute(
-            alias.to_owned(),
-            FleetOperation::CollaborationGet {
-                pane: console_route(),
-                request_id: check.id.clone(),
-            },
-            FLEET_READ_TIMEOUT,
-        )
-        .await;
+    let alias = &host.alias;
+    let read = read_on_host(
+        fleet,
+        host,
+        FleetOperation::CollaborationGet {
+            pane: console_route(),
+            request_id: check.id.clone(),
+        },
+    )
+    .await;
     match read {
         Ok(result) => match result.collaboration_request {
             Some(request) if request.id == check.id => {
@@ -228,26 +243,134 @@ async fn request_remote(
 }
 
 async fn review_remote(
-    fleet: &crate::fleet::FleetRuntime,
-    alias: &str,
+    fleet: &FleetRuntime,
+    host: &FleetHostSnapshot,
     check: &SubmissionCheck,
     mine: &Submission,
 ) -> Checked {
-    let result = fleet
-        .execute(
-            alias,
-            crate::fleet::FleetOperation::ReviewSubmissionCheck {
-                check: review_check(check, mine),
-            },
-            FLEET_READ_TIMEOUT,
-        )
-        .await;
+    if !host
+        .capabilities
+        .iter()
+        .any(|capability| capability == crate::decision::SUBMISSION_CHECK_CAPABILITY)
+    {
+        if host.state == FleetHostState::Online && host.mode == HostAccessMode::Control {
+            return review_from_lists(fleet, host, check, mine).await;
+        }
+        return ok(json!({ "state": "unknown" }));
+    }
+    let result = read_on_host(
+        fleet,
+        host,
+        FleetOperation::ReviewSubmissionCheck {
+            check: review_check(check, mine),
+        },
+    )
+    .await;
     ok(result
         .ok()
         .and_then(|result| result.review_submission_check)
         .map(|receipt| *receipt)
-        .filter(|receipt| receipt["state"] != "recorded" || receipt["submission"] == mine.key)
+        .filter(|receipt| match receipt["state"].as_str() {
+            Some("recorded") => receipt["submission"] == mine.key,
+            // An older client has no owner to prove a missing exact row against.
+            Some("gone") => check.host_node.is_some(),
+            _ => true,
+        })
         .unwrap_or_else(|| json!({ "state": "unknown" })))
+}
+
+async fn read_on_host(
+    fleet: &FleetRuntime,
+    host: &FleetHostSnapshot,
+    operation: FleetOperation,
+) -> Result<FleetCommandResult, String> {
+    if let Some(node) = &host.node_id {
+        fleet
+            .execute_on_node(&host.alias, node.clone(), operation, FLEET_READ_TIMEOUT)
+            .await
+    } else {
+        fleet
+            .execute(&host.alias, operation, FLEET_READ_TIMEOUT)
+            .await
+    }
+}
+
+async fn review_from_lists(
+    fleet: &FleetRuntime,
+    host: &FleetHostSnapshot,
+    check: &SubmissionCheck,
+    mine: &Submission,
+) -> Checked {
+    use crate::decision_queue::{DecidedItem, PendingItem, MAX_QUEUE_LIMIT};
+
+    let queue = read_on_host(
+        fleet,
+        host,
+        FleetOperation::DecisionQueue {
+            limit: MAX_QUEUE_LIMIT,
+        },
+    )
+    .await;
+    if let Ok(FleetCommandResult {
+        accepted: true,
+        decision_queue: Some(queue),
+        ..
+    }) = queue
+    {
+        if let Some(generation) = queue.items.iter().find_map(|entry| match entry {
+            PendingItem::Review(item) if item.id == check.id && item.is_open() => {
+                Some(item.generation)
+            }
+            _ => None,
+        }) {
+            return undecided(check.generation, generation);
+        }
+    }
+
+    // Either list can be incomplete. A history hit can still confirm the
+    // disposition when the queue read failed or the item was past its cut.
+    let history = read_on_host(
+        fleet,
+        host,
+        FleetOperation::DecisionHistory {
+            limit: MAX_QUEUE_LIMIT,
+            include_closures: false,
+        },
+    )
+    .await;
+    if let Ok(FleetCommandResult {
+        accepted: true,
+        decision_history: Some(history),
+        ..
+    }) = history
+    {
+        for entry in &history.items {
+            let DecidedItem::Review(item) = entry else {
+                continue;
+            };
+            if item.id != check.id {
+                continue;
+            }
+            let Some(recorded) = &item.disposition else {
+                continue;
+            };
+            if check.generation.is_some_and(|seen| seen != item.generation) {
+                return ok(decision_submit::changed(item.generation));
+            }
+            if is_mine(recorded.submission.as_ref(), mine) {
+                return ok(decision_submit::recorded(Some(mine)));
+            }
+            // A relay predating keyed submissions can omit the stored key.
+            if recorded.submission.is_some() || super::checks_submissions(host) {
+                return settled(decision_submit::disposed(
+                    recorded,
+                    Some(mine),
+                    format!("review {} is already decided", item.id),
+                ));
+            }
+        }
+    }
+    ok(json!({ "state": "unknown" }))
 }
 
 #[cfg(test)]

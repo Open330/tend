@@ -146,6 +146,31 @@ final class KeptDecisionTests: XCTestCase {
         XCTAssertEqual(bodies(Self.path).count, 1, "checking never submits")
     }
 
+    func testRemoteRetryReportsTheEarlierDiscardInsteadOfSuccess() async throws {
+        let operate = Self.device.replacingOccurrences(of: #""decide""#, with: #""operate""#)
+        let queue = Self.queue
+            .replacingOccurrences(of: #""local":true"#, with: #""local":false,"recovers_starts":true"#)
+            .replacingOccurrences(of: "s1", with: PendingDecision.startFailedSession)
+        pair(features: operate, scope: .operate, queue: queue)
+        StubProtocol.on("/api/device/fleet", .init(status: 200, body: #"{"hosts":[]}"#))
+        StubProtocol.on(Self.path, Self.drop)
+        let model = await launch()
+        let decision = try XCTUnwrap(model.pending.first)
+        _ = await model.answer(decision, text: "Retry")
+        let notice = try XCTUnwrap(model.keptNotices.first)
+
+        StubProtocol.on(Self.check, .init(status: 200, body: #"{"receipt":{"state":"recorded_earlier","host":"here","answer":"Discard"}}"#))
+        await model.recheckRecovery(notice)
+
+        let settled = try XCTUnwrap(model.keptNotices.first)
+        XCTAssertEqual(settled.text, "Your earlier answer was recorded: Discard")
+        XCTAssertFalse(settled.ok)
+        XCTAssertFalse(settled.resend)
+        XCTAssertTrue(model.recoveryNeedsCheck(decision.id))
+        XCTAssertTrue(KeptDecisionStore.load(scope: storedScope).isEmpty)
+        XCTAssertEqual(bodies(Self.path).count, 1)
+    }
+
     func testKilledBeforeItLandedReadsStillPendingAndOnlyThePersonSendsItAgain() async throws {
         let key = try await killedMidSubmit()
         pair()
