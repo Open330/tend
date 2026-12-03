@@ -308,11 +308,16 @@ struct TendHumanRequestEntry: Decodable, Hashable, Sendable {
     /// When the person saw this FYI; only on history entries, where Seen
     /// answered it.
     var seen: TendSeenMark?
+    var canWaitOutside: Bool?
+    var waitingOnYou: OutsidePlan?
+    struct OutsidePlan: Decodable, Hashable, Sendable { let recheck_at: String }
 
     /// The asker declared it FYI: not the person's turn, cleared by Seen.
     var isFYI: Bool { attention == .fyi }
 
     enum CodingKeys: String, CodingKey {
+        case canWaitOutside = "can_wait_outside"
+        case waitingOnYou = "waiting_on_you"
         case action, body, decision, system, unanswerable, generation, updates, attention, seen
         case requestID = "request_id"
         case fromSessionID = "from_session_id"
@@ -346,6 +351,8 @@ extension TendHumanRequestEntry {
         attention = (try? values.decodeIfPresent(String.self, forKey: .attention))
             .flatMap { $0 }.map { TendRequestAttention(wire: $0) }
         seen = (try? values.decodeIfPresent(TendSeenMark.self, forKey: .seen)) ?? nil
+        canWaitOutside = try? values.decode(Bool.self, forKey: .canWaitOutside)
+        waitingOnYou = try? values.decode(OutsidePlan.self, forKey: .waitingOnYou)
     }
 }
 

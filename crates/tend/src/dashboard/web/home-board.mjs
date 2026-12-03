@@ -500,12 +500,23 @@ export function buildBoard({ decisions = null, history = null, fleet = null, now
   const index = agentIndex(fleet);
   const lanes = { needsYou: [], running: [], finished: [] };
   const notes = { needsYou: [], running: [], finished: [] };
+  const turnTargeting = decisions?.person_targeting === true;
+  const mine = Boolean(turnTargeting && filter.mine);
+  const waiting = [];
   const queueHosts = Array.isArray(decisions?.hosts) ? decisions.hosts : [];
 
   for (const host of ordered(queueHosts)) {
     for (const item of host.queue?.items || []) {
       const unit = item?.kind === "agent_waiting" ? waitingUnit(item, host, index) : decisionUnit(item, host, index);
-      if (unit) lanes.needsYou.push(unit);
+      if (!unit) continue;
+      unit.mine = item.mine === true;
+      const recheck = item.waiting_on_you?.recheck_at;
+      const deadline = instant(item.decision?.deadline);
+      if (!unit.unanswerable && instant(recheck) > now && (!deadline || deadline > now)) {
+        waiting.push({ ...unit, waitingOutside: true, recheckAt: recheck });
+      } else {
+        lanes.needsYou.push(unit);
+      }
     }
     if (host.queue?.truncated) notes.needsYou.push({ key: "more", host: host.alias });
     for (const source of host.unavailable || []) notes.needsYou.push({ key: "unavailable", host: host.alias, what: source });
@@ -550,11 +561,11 @@ export function buildBoard({ decisions = null, history = null, fleet = null, now
   lanes.running.sort((a, b) => instant(b.since) - instant(a.since));
   lanes.finished.sort((a, b) => instant(b.since) - instant(a.since));
 
-  const projects = [...new Set(LANES.flatMap((lane) => lanes[lane].map((u) => u.project)).filter((p) => p && p !== TEND_PROJECT))].sort();
+  const projects = [...new Set([...LANES.flatMap((lane) => lanes[lane]), ...waiting].map((u) => u.project).filter((p) => p && p !== TEND_PROJECT))].sort();
   const keep = (unit) => (!filter.host || unit.host === filter.host) && (!filter.project || unit.project === filter.project);
   const result = {};
   for (const lane of LANES) {
-    const all = lanes[lane].filter(keep);
+    const all = lanes[lane].filter((unit) => keep(unit) && (lane !== "needsYou" || !mine || unit.mine));
     const visible = all.filter((u) => !u.unanswerable);
     // apps/shared/Design/COUNTS.md: decided history never counts, and
     // Finished's header counts only its main list; its folds count their own.
@@ -568,8 +579,9 @@ export function buildBoard({ decisions = null, history = null, fleet = null, now
       notes: notes[lane],
     };
     if (lane === "needsYou") {
-      result[lane].cantAnswer = cantAnswerGroup(all, queueHosts, filter);
-      result[lane].fyi = fyiGroup(fyi.filter(keep), filter, null);
+      result[lane].waiting = waiting.filter((unit) => keep(unit) && (!mine || unit.mine));
+      result[lane].cantAnswer = cantAnswerGroup(all, mine ? [] : queueHosts, filter);
+      result[lane].fyi = fyiGroup(fyi.filter((unit) => keep(unit) && (!mine || unit.mine)), filter, null);
     }
     if (lane === "finished") result[lane].earlier = result[lane].older.length;
   }
@@ -581,13 +593,14 @@ export function buildBoard({ decisions = null, history = null, fleet = null, now
   }
   return {
     lanes: result,
-    // The badge: Your turn, never narrowed by a filter.
-    yourTurn: lanes.needsYou.filter((u) => !u.unanswerable).length,
+    turnTargeting,
+    allTurn: lanes.needsYou.filter((u) => !u.unanswerable).length,
+    yourTurn: lanes.needsYou.filter((u) => !u.unanswerable && (!mine || u.mine)).length,
     partial: LANES.some((lane) => notes[lane].some((note) => note.key === "more" || note.key === "unavailable")),
     projects,
     hosts: hostList(fleet, decisions),
     agentCount: hostsOf(fleet).reduce((sum, host) => sum + agentsOf(host).length, 0),
-    empty: LANES.every((lane) => lanes[lane].length === 0) && !fyi.length,
+    empty: LANES.every((lane) => lanes[lane].length === 0) && !fyi.length && !waiting.length,
   };
 }
 
@@ -706,6 +719,8 @@ function serverDecision(item, sections) {
   const asker = item.asker && item.asker.local ? { pane: item.asker.pane || unit.pane, socket: item.asker.socket || null } : null;
   return {
     ...unit,
+    canWaitOutside: item.entry?.can_wait_outside === true,
+    recheckAt: item.entry?.waiting_on_you?.recheck_at,
     laterID: item.authority || item.id,
     laterRevision: item.later_revision,
     older: item.older === true,
@@ -739,6 +754,7 @@ export function fromServerBoard(server, { history = null, filter = {}, now = Dat
     (group.items || []).map((item) => item.type === "decision" ? serverDecision(item, sections) : serverUnit(item)).filter(Boolean));
   const deferred = extra("deferred").map((unit) => ({ ...unit, deferred: true }));
   const account = extra("needs_account");
+  const waiting = extra("waiting_on_you").map((unit) => ({ ...unit, waitingOutside: true }));
   const fyi = [];
   for (const group of server?.lanes?.fyi?.groups || []) {
     for (const item of group.items || []) {
@@ -771,7 +787,7 @@ export function fromServerBoard(server, { history = null, filter = {}, now = Dat
   const result = {};
   const allTurn = Number.isInteger(server?.counts?.your_turn)
     ? server.counts.your_turn : lanes.needsYou.filter((unit) => !unit.unanswerable).length;
-  const mine = filter.mine === true && server?.turn_targeting === true;
+  const mine = filter.mine === true && server?.person_targeting === true;
   const keepTurn = (unit) => keep(unit) && (!mine || unit.mine === true);
   for (const lane of LANES) {
     const all = lanes[lane].filter(lane === "needsYou" ? keepTurn : keep);
@@ -811,6 +827,7 @@ export function fromServerBoard(server, { history = null, filter = {}, now = Dat
     if (lane === "needsYou") {
       result[lane].deferred = deferred.filter(keepTurn);
       result[lane].overdue = visible.filter((unit) => unit.overdue);
+      result[lane].waiting = waiting.filter(keepTurn);
       result[lane].account = account.filter(keepTurn);
       // The host's total can include items outside Mine. Only the visible
       // rows establish a count for that scope.
@@ -841,8 +858,9 @@ export function fromServerBoard(server, { history = null, filter = {}, now = Dat
   const local = (server?.hosts || []).find((host) => host.local);
   return {
     server: true,
-    turnTargeting: server?.turn_targeting === true,
+    turnTargeting: server?.person_targeting === true,
     bulkOlder: server?.bulk_older === true,
+    olderSuggestions: server?.older_suggestions === true,
     allTurn,
     scheduled: scheduled.filter((item) => (!filter.host || filter.host === local?.alias)
       && (!filter.project || item.project === filter.project)),
@@ -859,7 +877,7 @@ export function fromServerBoard(server, { history = null, filter = {}, now = Dat
     backlog: (Array.isArray(server?.backlog) ? server.backlog : []).filter((item) =>
       (!filter.host || filter.host === local?.alias) && (!filter.project || item.project === filter.project)),
     reviewedCount,
-    empty: LANES.every((lane) => lanes[lane].length === 0) && !fyi.length && !deferred.length && !account.length && !(server?.backlog || []).length && !scheduled.length,
+    empty: LANES.every((lane) => lanes[lane].length === 0) && !fyi.length && !deferred.length && !account.length && !waiting.length && !(server?.backlog || []).length && !scheduled.length,
   };
 }
 

@@ -45,6 +45,7 @@ pub(super) async fn handle(
                 // questions: over this socket an agent could close them.
                 FleetOperation::DecisionKeep { .. }
                 | FleetOperation::DecisionCloseUnanswerable { .. }
+                | FleetOperation::DecisionOutside { .. }
                 | FleetOperation::DecisionOlder { .. } => Some(
                     "Keep and Close all over Fleet are taken from the dashboard's Needs you page"
                         .into(),

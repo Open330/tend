@@ -2,8 +2,8 @@ name: iOS app
 
 # Tend for iPhone and iPad (apps/tend-ios) compiles the decision models it
 # shares with Tend for Mac (apps/shared), so a change on either side is
-# built and unit-tested for iOS here. The UI tests need a scratch tendd and
-# run locally (apps/tend-ios/README.md).
+# built and unit-tested for iOS here. The timed decision test pairs an iPhone
+# with two scratch daemons and the real Fleet relay on the hosted runner.
 on:
   push:
     branches: [main]
@@ -11,12 +11,20 @@ on:
       - "apps/tend-ios/**"
       - "apps/shared/**"
       - ".github/workflows/ios-app.yml"
+      - "scripts/mobile-decision/**"
+      - "scripts/fleet_fixture.py"
+      - "crates/tend/src/dashboard/**"
+      - "crates/tend/src/home_board/**"
   pull_request:
     branches: [main]
     paths:
       - "apps/tend-ios/**"
       - "apps/shared/**"
       - ".github/workflows/ios-app.yml"
+      - "scripts/mobile-decision/**"
+      - "scripts/fleet_fixture.py"
+      - "crates/tend/src/dashboard/**"
+      - "crates/tend/src/home_board/**"
   workflow_dispatch:
 
 concurrency:
@@ -57,6 +65,28 @@ jobs:
             -only-testing:TendTests \
             CODE_SIGN_IDENTITY=- \
             test > "$RUNNER_TEMP/xcodebuild.log" 2>&1 && status=0 || status=$?
-          grep -E ': (error|warning): |Test Case .* failed|Executed [0-9]+ test|\*\* (TEST|BUILD) ' \
-            "$RUNNER_TEMP/xcodebuild.log" | sort -u | head -200 || true
+          grep -E ': error: |Test Case .* failed|Executed [0-9]+ test|\*\* (TEST|BUILD) ' \
+            "$RUNNER_TEMP/xcodebuild.log" | sort -u || true
+          grep ': warning: ' "$RUNNER_TEMP/xcodebuild.log" | sort -u | head -100 || true
           exit "$status"
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: tend-macos-app
+          save-if: false
+      - name: Build the scratch Fleet
+        env:
+          CARGO_INCREMENTAL: 0
+        run: |
+          brew install tmux
+          cargo build --locked -p tend-cli -p tendd --bins
+      - name: Time an iPhone decision across a lost reply and relaunch
+        run: |
+          udid=$(xcrun simctl list devices available -j | jq -er '[.devices[][] | select(.name | startswith("iPhone"))][0].udid')
+          python3 scripts/mobile-decision/fixture.py target/debug/tend target/debug/tendd \
+            xcodebuild -project apps/tend-ios/TendiOS.xcodeproj -scheme Tend \
+            -derivedDataPath apps/tend-ios/.build/DerivedData -destination "id=$udid" \
+            -parallel-testing-enabled NO \
+            -only-testing:TendUITests/DecideFlowUITests/testTimedRemoteDecisionAfterLostReply \
+            CODE_SIGN_IDENTITY=- test

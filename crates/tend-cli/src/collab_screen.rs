@@ -623,6 +623,8 @@ mod tests {
             subject_bindings: std::collections::BTreeMap::default(),
             fyi: false,
             seen: None,
+            waiting_on_you: None,
+            source_wait_since: None,
             closure: None,
             user_authorized: false,
             task_contract: None,

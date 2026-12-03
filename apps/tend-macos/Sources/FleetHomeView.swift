@@ -22,6 +22,7 @@ struct FleetHomeView: View {
     @State private var approvalSeed: FleetApprovalSeed?
     @State private var quickLook: FleetQuickLookTarget?
     @State private var showsReview = false
+    @State private var suggestedOlder: TendOlderOutcome?
     @State private var olderSelection: [TendOlderSelection]?
     @State private var showsLeftovers = false
     /// The daemon's decision queue, read while Home is on screen. The
@@ -131,7 +132,7 @@ struct FleetHomeView: View {
         .background(TendWindowVisibilityReader(board: homeBoard))
         .sheet(isPresented: Binding(get: { olderSelection != nil }, set: { if !$0 { olderSelection = nil } })) {
             if let olderSelection {
-                TendOlderSheet(selection: olderSelection) { request in
+                TendOlderSheet(selection: olderSelection, suggested: suggestedOlder) { request in
                     let result = try await model.client.homeOlder(request)
                     if case .confirm = request {
                         await decisionFeed.loadTurn(model.client)
@@ -455,8 +456,12 @@ struct FleetHomeView: View {
         return turn.cards[id]?.lane == lane
     }
 
+    @MainActor @Sendable private func suggestOlder(_ request: TendOlderRequest) async throws -> TendOlderOutcome {
+        try await model.client.homeOlder(request)
+    }
+
     private func laterMenu(_ id: String) -> FleetLaterMenu? {
-        guard let card = decisionFeed.turn?.cards[id] else { return nil }
+        guard let card = decisionFeed.turn?.cards[id], card.lane != "waiting_on_you" else { return nil }
         return FleetLaterMenu(deferred: card.lane == "deferred") { choice in
             Task { await decisionFeed.later(model.client, id: id, choice: choice) }
         }
@@ -703,9 +708,10 @@ struct FleetHomeView: View {
             let overdue = decisions.filter { turn[$0.id]?.overdue == true }
             let deferred = filteredDecisions.filter { turn[$0.id]?.lane == "deferred" }.map(FleetTurnItem.decision)
                 + turnWorks.filter { turn[$0.id]?.lane == "deferred" }.map(FleetTurnItem.work)
+            let waiting = filteredDecisions.filter { turn[$0.id]?.lane == "waiting_on_you" }
             let account = turnWorks.filter { turn[$0.id]?.lane == "needs_account" }
             if FleetBoard.showsEmptyBoard(
-                visible: works.count + decisions.count + deferred.count + account.count + backlog.count + queued.count
+                visible: works.count + decisions.count + deferred.count + waiting.count + account.count + backlog.count + queued.count
                     + olderFYI.count + problem + (cantAnswer == nil ? 0 : 1) + (fyi == nil ? 0 : 1),
                 reviewed: reviewedCount
             ) {
@@ -736,7 +742,20 @@ struct FleetHomeView: View {
                             fyi: lane == .needsYou ? fyi : nil,
                             olderAsks: lane == .needsYou ? older : [],
                             olderFYI: lane == .needsYou ? fyiGroup(olderFYI) : nil,
-                            previewOlder: decisionFeed.turn?.bulkOlder == true ? { olderSelection = $0 } : nil,
+                            previewOlder: decisionFeed.turn?.bulkOlder == true ? { selection, preview in
+                                suggestedOlder = preview
+                                olderSelection = selection
+                            } : nil,
+                            suggestOlder: decisionFeed.turn?.olderSuggestions == true ? suggestOlder : nil,
+                            waiting: lane == .needsYou ? waiting : [],
+                            outside: { id in
+                                guard let card = turn[id]?.outside else { return nil }
+                                return TendOutsideAction(card: card) { target, date, note in
+                                    try await model.client.setOutside(target, recheck: date, note: note)
+                                    await decisionFeed.loadTurn(model.client)
+                                    await decisionFeed.load(model.client)
+                                }
+                            },
                             overdue: lane == .needsYou ? overdue : [],
                             deferred: lane == .needsYou ? deferred : [],
                             account: lane == .needsYou ? account : [],
@@ -819,7 +838,10 @@ struct FleetLaneColumn: View {
     var fyi: FleetFYIGroup?
     var olderAsks: [FleetDecision] = []
     var olderFYI: FleetFYIGroup?
-    var previewOlder: (([TendOlderSelection]) -> Void)?
+    var previewOlder: (([TendOlderSelection], TendOlderOutcome?) -> Void)?
+    var suggestOlder: (@MainActor (TendOlderRequest) async throws -> TendOlderOutcome)?
+    var waiting: [FleetDecision] = []
+    var outside: (String) -> TendOutsideAction? = { _ in nil }
     var overdue: [FleetDecision] = []
     var deferred: [FleetTurnItem] = []
     var account: [FleetWork] = []
@@ -952,7 +974,7 @@ struct FleetLaneColumn: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.horizontal, 4)
                     }
-                    if works.isEmpty && decisions.isEmpty && deferred.isEmpty && account.isEmpty {
+                    if works.isEmpty && decisions.isEmpty && deferred.isEmpty && account.isEmpty && waiting.isEmpty {
                         Text(empty)
                             .font(TendType.detail)
                             .foregroundStyle(TendInk.secondary(colorScheme))
@@ -965,6 +987,7 @@ struct FleetLaneColumn: View {
                         let olderAsks = self.olderAsks.filter { matches(.decision($0)) }
                         let overdue = self.overdue.filter { matches(.decision($0)) }
                         let deferred = self.deferred.filter(matches)
+                        let waiting = self.waiting.filter { matches(.decision($0)) }
                         let account = self.account.filter { matches(.work($0)) }
                         let olderIDs = Set(olderAsks.map(\.id))
                         let items = FleetBoard.yourTurn(
@@ -972,7 +995,7 @@ struct FleetLaneColumn: View {
                         ).filter(matches)
                         let groups = FleetBoard.byProject(items)
                         if turnFilter != .all && items.isEmpty && olderAsks.isEmpty
-                            && overdue.isEmpty && deferred.isEmpty && account.isEmpty
+                            && overdue.isEmpty && deferred.isEmpty && account.isEmpty && waiting.isEmpty
                             && !(works.isEmpty && decisions.isEmpty && self.deferred.isEmpty && self.account.isEmpty) {
                             Text("No matching decisions")
                                 .font(TendType.detail)
@@ -990,18 +1013,25 @@ struct FleetLaneColumn: View {
                         }
                         let olderFYI = turnFilter == .all ? self.olderFYI : nil
                         let olderItems = olderAsks + (olderFYI?.decisions ?? [])
+                        if !waiting.isEmpty {
+                            DisclosureGroup("Waiting on you (\(waiting.count))") {
+                                ForEach(waiting) { turnCard(.decision($0)) }
+                            }
+                        }
+                        let selection = olderItems.map { decision in
+                            switch decision.source {
+                            case .humanRequest(let id): TendOlderSelection(host: decision.host.alias, id: id)
+                            case .review(let item): TendOlderSelection(host: decision.host.alias, id: item.id)
+                            }
+                        }
+                        if let suggestOlder, selection.count >= 5 {
+                            TendOlderSuggestion(selection: selection, perform: suggestOlder, review: { previewOlder?(selection, $0) })
+                        }
                         if !olderItems.isEmpty {
                             DisclosureGroup("Older (\(olderItems.count))") {
                                 if let previewOlder {
                                     Button("Close up to \(olderItems.count)…") {
-                                        previewOlder(olderItems.map { decision in
-                                            let id: String
-                                            switch decision.source {
-                                            case .humanRequest(let requestID): id = requestID
-                                            case .review(let item): id = item.id
-                                            }
-                                            return TendOlderSelection(host: decision.host.alias, id: id)
-                                        })
+                                        previewOlder(selection, nil)
                                     }
                                     .buttonStyle(.tendGhost)
                                 }
@@ -1103,6 +1133,7 @@ struct FleetLaneColumn: View {
                 } else {
                     decisionCard?(decision)
                 }
+                outside(decision.id)
                 later(decision.id)
             case .work(let work):
                 workCard(work)

@@ -33,6 +33,16 @@ impl Client {
         field(&response, "home_turn")
     }
 
+    pub async fn home_why(
+        &self,
+        hosts: Option<&[String]>,
+    ) -> Result<serde_json::Value, RuntimeError> {
+        let request =
+            serde_json::json!({"protocol": PROTOCOL_VERSION, "kind": "home_why", "hosts": hosts});
+        self.older_response(&request, "home_turn", Duration::from_secs(35))
+            .await
+    }
+
     pub async fn home_older(
         &self,
         request: &crate::collaboration::older::Request,
@@ -43,6 +53,33 @@ impl Client {
         });
         self.older_response(&request, "home_older", Duration::from_secs(35))
             .await
+    }
+
+    pub async fn home_outside(
+        &self,
+        change: &crate::collaboration::outside::Change,
+    ) -> Result<(), RuntimeError> {
+        let request = serde_json::json!({"protocol": PROTOCOL_VERSION, "kind": "home_outside", "request": change});
+        self.waiting_response(&request).await
+    }
+
+    pub async fn decision_outside(
+        &self,
+        action: &crate::collaboration::outside::OnHost,
+    ) -> Result<(), RuntimeError> {
+        let request = serde_json::json!({"protocol": PROTOCOL_VERSION, "kind": "decision_outside", "action": action});
+        self.waiting_response(&request).await
+    }
+
+    async fn waiting_response(&self, request: &serde_json::Value) -> Result<(), RuntimeError> {
+        let response = self
+            .call_with_timeout(request, Duration::from_secs(35))
+            .await?;
+        if response["ok"] == true {
+            Ok(())
+        } else {
+            Err(super::response_error(&response))
+        }
     }
 
     pub async fn decision_older(

@@ -6,11 +6,14 @@ struct TendOlderSelection: Hashable, Sendable {
 }
 
 enum TendOlderRequest: Sendable {
+    case suggest([TendOlderSelection])
     case preview([TendOlderSelection])
     case confirm([TendOlderOutcome.Target], confirmation: String)
 
     var wire: [String: Any] {
         switch self {
+        case .suggest(let selection):
+            return ["action": "suggest", "selection": selection.map { ["host": $0.host, "id": $0.id] }]
         case .preview(let selection):
             return ["action": "preview", "selection": selection.map { ["host": $0.host, "id": $0.id] }]
         case .confirm(let targets, let confirmation):
@@ -92,6 +95,7 @@ struct TendOlderOutcome: Decodable, Sendable {
 
 struct TendOlderSheet: View {
     let selection: [TendOlderSelection]
+    var suggested: TendOlderOutcome? = nil
     let perform: @MainActor (TendOlderRequest) async throws -> TendOlderOutcome
 
     @Environment(\.dismiss) private var dismiss
@@ -149,7 +153,7 @@ struct TendOlderSheet: View {
         #endif
         .task {
             do {
-                preview = try await perform(.preview(selection))
+                if let suggested { preview = suggested } else { preview = try await perform(.preview(selection)) }
             } catch {
                 self.error = error.localizedDescription
             }
@@ -186,6 +190,31 @@ struct TendOlderSheet: View {
             result = try await perform(.confirm(items, confirmation: confirmation))
         } catch {
             self.error = error.localizedDescription
+        }
+    }
+}
+
+/// Home receives a signed preview only when this operator can be offered it today.
+struct TendOlderSuggestion: View {
+    let selection: [TendOlderSelection]
+    let perform: @MainActor (TendOlderRequest) async throws -> TendOlderOutcome
+    @State private var offer: TendOlderOutcome?
+    let review: (TendOlderOutcome) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading) {
+            if let offer {
+                Button("\(offer.eligible.count) Older can be closed safely — Review") {
+                    self.offer = nil
+                    review(offer)
+                }
+            }
+        }
+        .task(id: selection) {
+            offer = nil
+            guard selection.count >= 5 else { return }
+            let result = try? await perform(.suggest(selection))
+            if !Task.isCancelled, let result, result.eligible.count >= 5 { offer = result }
         }
     }
 }

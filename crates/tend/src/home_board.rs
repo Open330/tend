@@ -1577,6 +1577,22 @@ struct Decision {
     asker: Option<Value>,
 }
 
+fn queue_actionable(entry: &Value, section: &Value) -> bool {
+    if section["local"] == true {
+        return true;
+    }
+    section["control"] == true
+        && match str_of(entry, "kind") {
+            Some("review") => section["decides_reviews"] == true,
+            Some("human_request") => {
+                str_of(entry, "from_session_id")
+                    != Some(crate::collaboration::start_failed::START_FAILED_SESSION)
+                    || section["recovers_starts"] == true
+            }
+            _ => false,
+        }
+}
+
 #[allow(clippy::too_many_lines)] // Two queue entry types share the same relay reconciliation.
 fn decisions(input: &BoardInput, agents: &[Hosted]) -> Vec<Decision> {
     let mut positions: HashMap<String, usize> = HashMap::new();
@@ -1587,32 +1603,20 @@ fn decisions(input: &BoardInput, agents: &[Hosted]) -> Vec<Decision> {
             .get("local")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let control = section
-            .get("control")
-            .and_then(Value::as_bool)
-            .unwrap_or(local);
-        let decides = section
-            .get("decides_reviews")
-            .and_then(Value::as_bool)
-            .unwrap_or(local);
         let items = section
             .pointer("/queue/items")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        for item in items {
-            let (id, since, system, actionable) = match str_of(&item, "kind") {
+        for mut item in items {
+            let actionable = queue_actionable(&item, section);
+            let (id, since, system) = match str_of(&item, "kind") {
                 Some("human_request") => (
                     format!("human:{host}:{}", str_of(&item, "request_id").unwrap_or("")),
                     parse_time(str_of(&item, "created_at")),
                     item.get("system").and_then(Value::as_bool) == Some(true)
                         || str_of(&item, "from_session_id")
                             .is_some_and(|s| TEND_SERVICES.contains(&s)),
-                    local
-                        || (control
-                            && (str_of(&item, "from_session_id")
-                                != Some(crate::collaboration::start_failed::START_FAILED_SESSION)
-                                || section["recovers_starts"] == true)),
                 ),
                 // Review ids are per host: another host's item is keyed by
                 // that host too, so one id on two hosts is two items.
@@ -1620,13 +1624,11 @@ fn decisions(input: &BoardInput, agents: &[Hosted]) -> Vec<Decision> {
                     format!("review:{}", str_of(&item, "id").unwrap_or("")),
                     parse_time(str_of(&item, "requested_at")),
                     false,
-                    true,
                 ),
                 Some("review") => (
                     format!("review:{host}:{}", str_of(&item, "id").unwrap_or("")),
                     parse_time(str_of(&item, "requested_at")),
                     false,
-                    control && decides,
                 ),
                 // Waiting agents are units already.
                 _ => continue,
@@ -1687,6 +1689,17 @@ fn decisions(input: &BoardInput, agents: &[Hosted]) -> Vec<Decision> {
             let fyi = str_of(&item, "kind") == Some("human_request")
                 && str_of(&item, "attention") == Some("fyi")
                 && item.get("unanswerable").is_none();
+            if (local || section["node_id"].as_str() == Some(node))
+                && section["outside"] == true
+                && actionable
+                && !system
+                && !fyi
+                && item["kind"] == "human_request"
+                && !item["unanswerable"].is_object()
+                && item["generation"].is_u64()
+            {
+                item["can_wait_outside"] = json!(true);
+            }
             let decision = Decision {
                 id,
                 authority: authority.clone(),
@@ -1769,6 +1782,44 @@ fn turn_unit(
         item["scoped_waiting"] = (*entry).clone();
     }
     Some(item)
+}
+
+/// Only a standalone pane whose exact question episode was recorded when
+/// the ask was filed. Work, additional stages and permissions have their
+/// own actions. Ambiguous or legacy evidence leaves both cards visible.
+fn matching_question<'a>(unit: &Value, questions: &'a [Decision]) -> Option<&'a Decision> {
+    let wait = unit.get("scoped_waiting")?;
+    let pane = non_empty(wait, "pane")?;
+    let socket = non_empty(wait, "tmux_socket")?;
+    let session = non_empty(wait, "session_id")?;
+    let since = parse_time(str_of(wait, "since"))?;
+    let focus = &unit["focus"];
+    if unit["source"]["kind"] != "agent"
+        || unit["has_provider_approval"] == true
+        || unit["needs_account"] == true
+        || wait["state"] != "idle"
+        || focus["state"] != "idle"
+        || focus["session_id"] != session
+        || focus["pane"] != pane
+        || focus["socket"] != socket
+        || unit["agents"].as_array()?.len() != 1
+        || !unit["helpers"].as_array()?.is_empty()
+    {
+        return None;
+    }
+    let mut matches = questions.iter().filter(|q| {
+        !q.fyi
+            && !q.system
+            && focus["host"] == q.host
+            && q.entry["kind"] == "human_request"
+            && !q.entry["unanswerable"].is_object()
+            && q.entry["from_session_id"] == session
+            && q.entry["from_pane"] == pane
+            && q.entry["from_socket"] == socket
+            && parse_time(str_of(&q.entry, "source_wait_since")) == Some(since)
+    });
+    let question = matches.next()?;
+    matches.next().is_none().then_some(question)
 }
 
 fn unit_json(
@@ -2332,6 +2383,12 @@ impl BoardDraft<'_> {
             else {
                 continue;
             };
+            if let Some(question) = matching_question(&item, &decisions) {
+                if let Some(row) = turn.iter_mut().find(|row| row.4["id"] == question.id) {
+                    row.4["folded_wait"] = item["scoped_waiting"].clone();
+                    continue;
+                }
+            }
             turn.push((
                 false,
                 unit.since,
@@ -2417,6 +2474,7 @@ impl BoardDraft<'_> {
                 "decides_reviews": section.get("decides_reviews"),
                 "approval_dashboard": section.get("approval_dashboard"),
                 "covers": section.get("covers"),
+                "turn_people": section.pointer("/queue/turn_people"),
                 "truncated": section.pointer("/queue/truncated"),
                 "unavailable": section.get("unavailable"),
                 // `subject_check_v1`: folded questions can be kept here, and
@@ -2499,7 +2557,7 @@ pub fn host_from_snapshot(snapshot: &Value) -> BoardHost {
 #[cfg(feature = "dashboard")]
 mod later;
 #[cfg(feature = "dashboard")]
-pub(crate) use later::cards;
+pub(crate) use later::{cards, queue_counts, scope_queue};
 #[cfg(feature = "dashboard")]
 pub use later::{turn_summary, LaterChoice, LaterRequest};
 mod sources;

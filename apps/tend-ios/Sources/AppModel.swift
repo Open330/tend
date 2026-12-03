@@ -1571,6 +1571,13 @@ final class AppModel {
         }
     }
 
+    func setOutside(_ card: TendOutsideCard, recheck: Date?, note: String) async throws {
+        guard let client else { throw DashboardError.signedOut }
+        let started = session
+        try await client.setOutside(card, recheck: recheck, note: note)
+        if session == started { await refresh() }
+    }
+
     func older(_ request: TendOlderRequest) async throws -> TendOlderOutcome {
         guard let client else { throw DashboardError.signedOut }
         let started = session

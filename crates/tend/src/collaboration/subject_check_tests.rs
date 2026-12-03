@@ -2651,3 +2651,96 @@ async fn older_preview_keeps_live_deadline_and_changed_questions_and_acknowledge
     assert_eq!(seen.reply.unwrap().body, fyi::SEEN_REPLY);
     assert!(seen.seen.is_some());
 }
+
+#[tokio::test]
+async fn outside_status_is_nonterminal_fenced_and_returns_on_update_date_or_demand() {
+    use crate::collaboration::outside::Plan;
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let sender = participant("outside-asker", "%9", "private");
+    let ask = question(&store, &sender).await;
+    let now = OffsetDateTime::now_utc();
+    let plan = Plan {
+        note: Some("Waiting for the order".into()),
+        recheck_at: now + Duration::days(1),
+    };
+    store
+        .set_waiting_outside(&ask.id, 0, Some(plan.clone()))
+        .await
+        .unwrap();
+    let waiting = get(&store, &ask.id).await;
+    assert!(waiting.needs_human_response());
+    assert!(waiting.waiting_outside(now));
+    assert!(!waiting.waiting_outside(plan.recheck_at));
+    assert!(waiting.reply.is_none());
+    assert!(waiting
+        .updates
+        .last()
+        .unwrap()
+        .body
+        .contains("Waiting for the order"));
+    assert!(store.set_waiting_outside(&ask.id, 0, None).await.is_err());
+    let changed = store
+        .update_request(&sender, &ask.id, "The order arrived".into())
+        .await
+        .unwrap();
+    assert!(changed.waiting_on_you.is_none());
+    store
+        .set_waiting_outside(&ask.id, changed.generation(), Some(plan))
+        .await
+        .unwrap();
+    let marked = get(&store, &ask.id).await;
+    store
+        .set_waiting_outside(&ask.id, marked.generation(), None)
+        .await
+        .unwrap();
+    assert!(get(&store, &ask.id).await.waiting_on_you.is_none());
+}
+
+#[tokio::test]
+async fn outside_recheck_uses_the_chosen_date_thirty_day_limit_or_earlier_deadline() {
+    use crate::collaboration::outside::Plan;
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let sender = participant("outside-dates", "%9", "private");
+    let now = OffsetDateTime::now_utc();
+    for (chosen, deadline) in [
+        (2, None),
+        (100, None),
+        (100, Some(4)),
+        (100, Some(90)),
+        (2, Some(4)),
+    ] {
+        let ask = question(&store, &sender).await;
+        let mut row = get(&store, &ask.id).await;
+        let deadline = deadline.map(|days| now + Duration::days(days));
+        row.decision = Some(crate::decision::Decision {
+            deadline,
+            ..Default::default()
+        });
+        let generation = row.generation();
+        put(&store, row).await;
+        let chosen = now + Duration::days(chosen);
+        store
+            .set_waiting_outside(
+                &ask.id,
+                generation,
+                Some(Plan {
+                    note: None,
+                    recheck_at: chosen,
+                }),
+            )
+            .await
+            .unwrap();
+        let saved = get(&store, &ask.id).await;
+        let update = saved.updates.last().unwrap();
+        let expected = chosen
+            .min(update.at + Duration::days(30))
+            .min(deadline.unwrap_or(chosen));
+        assert_eq!(saved.waiting_on_you.as_ref().unwrap().recheck_at, expected);
+        assert!(update.body.contains(
+            &expected
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap()
+        ));
+        assert!(!saved.waiting_outside(expected));
+    }
+}

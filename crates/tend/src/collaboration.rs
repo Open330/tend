@@ -862,6 +862,16 @@ pub struct CollaborationRequest {
     /// ([`fyi::FYI_CAPABILITY`]). It leaves the queue on every client.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seen: Option<fyi::SeenMark>,
+    /// An open question the person is handling outside Tend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_on_you: Option<outside::Plan>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub source_wait_since: Option<OffsetDateTime>,
+
     pub id: String,
     pub from: Participant,
     pub to: Participant,
@@ -1071,6 +1081,10 @@ impl CollaborationRequest {
     }
 
     fn append_update(&mut self, author: Participant, body: String, at: OffsetDateTime) {
+        self.waiting_on_you = None;
+        if !author.console {
+            self.source_wait_since = None;
+        }
         let sequence = self.generation().saturating_add(1);
         self.updates.push(CollaborationUpdate {
             sequence,
@@ -1606,6 +1620,9 @@ impl CollaborationReadView {
 impl CollaborationRequest {
     /// A display-only projection. Exact get/claim/reply paths retain their full contract.
     pub fn omit_list_bodies(&mut self) {
+        if let Some(plan) = &mut self.waiting_on_you {
+            plan.note = None;
+        }
         self.body.clear();
         if let Some(retirement) = &mut self.retirement {
             retirement.reason.clear();
@@ -3326,7 +3343,6 @@ impl CollaborationStore {
     /// [`Self::create_with_provenance`], also recording the durable Work
     /// (`workspace_id`, `work_id`) of the sender's pane, so a reply wake can
     /// follow the sender's slot into a recreated window of the same Work.
-    #[allow(clippy::too_many_lines)] // request construction and persistence rollback form one transaction
     pub async fn create_with_sender_work(
         &self,
         from: Participant,
@@ -3334,6 +3350,19 @@ impl CollaborationStore {
         input: NewRequest,
         provenance: Option<CollaborationProvenance>,
         sender_work: Option<(String, String)>,
+    ) -> Result<CollaborationRequest, CollaborationError> {
+        Box::pin(self.create_from_pane(from, to, input, provenance, sender_work, None)).await
+    }
+
+    #[allow(clippy::too_many_lines)] // request construction and persistence rollback form one transaction
+    pub(crate) async fn create_from_pane(
+        &self,
+        from: Participant,
+        to: Participant,
+        input: NewRequest,
+        provenance: Option<CollaborationProvenance>,
+        sender_work: Option<(String, String)>,
+        source_wait_since: Option<OffsetDateTime>,
     ) -> Result<CollaborationRequest, CollaborationError> {
         self.ensure_enabled()?;
         let body = input.body.trim().to_string();
@@ -3503,6 +3532,8 @@ impl CollaborationStore {
             retirement: None,
             fyi: input.fyi,
             seen: None,
+            waiting_on_you: None,
+            source_wait_since,
             human_action: input.human_action,
             id,
             from,
@@ -10964,6 +10995,7 @@ mod tests {
 #[cfg(test)]
 mod database_tests;
 pub mod older;
+pub mod outside;
 pub mod protected_review;
 #[cfg(test)]
 mod purpose_promote_tests;

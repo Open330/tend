@@ -137,6 +137,17 @@ pub struct HumanRequestEntry {
     /// When the person saw this FYI. Only in history: Seen answers it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seen: Option<Box<crate::collaboration::fyi::SeenMark>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_on_you: Option<Box<crate::collaboration::outside::Plan>>,
+    /// The source socket for exact wait-episode matching.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_socket: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub source_wait_since: Option<OffsetDateTime>,
 }
 
 /// The most updates a queue entry lists.
@@ -194,6 +205,9 @@ impl HumanRequestEntry {
             unanswerable: None,
             attention: Some(crate::collaboration::fyi::attention_of(request)),
             seen: request.seen.clone().map(Box::new),
+            waiting_on_you: request.waiting_on_you.clone().map(Box::new),
+            from_socket: request.from.socket.clone(),
+            source_wait_since: request.source_wait_since,
         }
     }
 }
@@ -220,6 +234,10 @@ pub struct AgentWaitingEntry {
 /// The queue, bounded; `truncated` says a source had more than was read.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PendingQueue {
+    /// Authenticated recipients and Work owners, keyed by queue kind and source ID or live Work session.
+    /// Consumed by the controller before the queue reaches a dashboard or device.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub turn_people: std::collections::BTreeMap<String, Vec<String>>,
     pub items: Vec<PendingItem>,
     #[serde(default)]
     pub truncated: bool,
@@ -613,6 +631,7 @@ pub fn assemble_queue_folded(
             limit,
         );
     PendingQueue {
+        turn_people: std::collections::BTreeMap::new(),
         truncated,
         items,
         unavailable: Vec::new(),

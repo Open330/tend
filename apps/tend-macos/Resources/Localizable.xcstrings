@@ -1,6 +1,66 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "Waiting on me (outside Tend)": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "내가 Tend 밖에서 처리 중"
+          }
+        }
+      }
+    },
+    "Waiting on you (%lld)": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "내가 처리 중 (%lld)"
+          }
+        }
+      }
+    },
+    "%lld Older can be closed safely — Review": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "오래된 항목 %lld개를 안전하게 닫을 수 있습니다 — 검토"
+          }
+        }
+      }
+    },
+    "Optional note": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "메모 (선택 사항)"
+          }
+        }
+      }
+    },
+    "Re-check": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "다시 확인할 날짜"
+          }
+        }
+      }
+    },
+    "Re-check: %@": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "다시 확인할 날짜: %@"
+          }
+        }
+      }
+    },
     "%@ asks once whether it may work in this folder. Run it here in a shell tab and answer yes, or answer it in the agent's tab after Start." : {
       "localizations" : {
         "ko" : {

@@ -618,7 +618,7 @@ async fn run() -> Result<()> {
     .map_err(anyhow::Error::msg)?;
     let local_home = tend::dashboard::AppState::new(
         store.clone(),
-        Arc::new(tend::dashboard::DashboardConfig::loopback_default()),
+        Arc::new(dash_cfg.clone()),
         Arc::new(PaneCache::new(dash_cfg.pane_cache_ttl)),
         sessions.clone(),
     )

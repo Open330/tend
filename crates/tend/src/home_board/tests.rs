@@ -987,3 +987,39 @@ fn a_start_that_did_not_start_is_decided_on_its_own_host() {
     assert_eq!(b["counts"]["your_turn"], 3, "{}", b["counts"]);
     assert_eq!(b["counts"]["actionable"], 2, "{}", b["counts"]);
 }
+
+#[test]
+fn folds_only_a_unique_question_from_the_exact_pane_episode() {
+    let mut asker = agent("source", "%2", "idle", "inspect", 8);
+    asker["awaiting_reply"] = json!({"question":"Approve?","since":at(3)});
+    let wait = json!({"kind":"agent_waiting","session_id":"source","pane":"%2","tmux_socket":"s","state":"idle","since":at(3)});
+    let ask = json!({"kind":"human_request","request_id":"Q","from_session_id":"source","from_pane":"%2","from_socket":"s","source_wait_since":at(3),"created_at":at(2)});
+    let build = |questions: Vec<Value>| {
+        let rows: Vec<_> = questions.into_iter().chain([wait.clone()]).collect();
+        items(
+            &board(BoardInput {
+                hosts: vec![host("local", true, vec![asker.clone()], vec![])],
+                decisions: vec![json!({"alias":"local","local":true,"queue":{"items":rows}})],
+                ..Default::default()
+            }),
+            "needs_you",
+        )
+    };
+    let folded = build(vec![ask.clone()]);
+    assert_eq!(folded.len(), 1);
+    assert_eq!(folded[0]["folded_wait"], wait);
+    for (key, value) in [
+        ("from_socket", json!("other")),
+        ("from_pane", json!("%3")),
+        ("from_session_id", json!("reused")),
+        ("source_wait_since", json!(at(4))),
+        ("source_wait_since", Value::Null),
+    ] {
+        let mut different = ask.clone();
+        different[key] = value;
+        assert_eq!(build(vec![different]).len(), 2, "{key}");
+    }
+    let mut independent = ask.clone();
+    independent["request_id"] = json!("Q2");
+    assert_eq!(build(vec![ask, independent]).len(), 3);
+}
