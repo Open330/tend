@@ -212,52 +212,40 @@ final class FirstRunTimingTests: XCTestCase {
     // MARK: - The person's hands
 
     private func click(_ element: XCUIElement) {
-        // A row that appears in a scrolling panel after the panel drew can
-        // keep a stale accessibility frame (on screen, but "not hittable"
-        // where XCTest thinks it is). A small scroll there and back makes
-        // the panel report it again; the person sees no difference.
-        for attempt in 0..<4 where element.exists && !element.isHittable {
-            let scroller = app.scrollViews.containing(NSPredicate(format: "label == %@", element.label)).firstMatch
-            guard scroller.exists else { break }
-            scroller.scroll(byDeltaX: 0, deltaY: attempt.isMultiple(of: 2) ? -40 : 40)
+        if element.exists, !element.isHittable, let frame = drawnFrame(of: element) {
+            // XCTest can keep the element's frame from before the panel
+            // grew a section above it, while a fresh snapshot of the window
+            // has it where it is drawn. Click where it is drawn.
+            note("\(element.label): XCTest kept a stale frame \(element.frame); clicked it where the window draws it \(frame)")
+            let window = app.windows.firstMatch
+            window.coordinate(withNormalizedOffset: .zero)
+                .withOffset(CGVector(dx: frame.midX - window.frame.minX, dy: frame.midY - window.frame.minY))
+                .click()
+            clicks += 1
             usleep(300_000)
-        }
-        if element.exists, !element.isHittable {
-            if !dumpedStaleFrame {
-                dumpedStaleFrame = true
-                print("MAC-FIRST-RUN stale-begin\n\(app.debugDescription)\nMAC-FIRST-RUN stale-end")
-                note("ax trusted: \(axRun(["trusted"]))")
-                note("ax find \(element.label): \(axRun(["find", "@PID", element.label, "AXButton"]))")
-            }
-            let pressed = axRun(["press", "@PID", element.label, "AXButton"])
-            if pressed.hasPrefix("exit 0") {
-                note("\(element.label): drawn, but its accessibility frame \(element.frame) is stale; pressed it through accessibility")
-                clicks += 1
-                usleep(300_000)
-                return
-            }
-            note("\(element.label): accessibility press failed: \(pressed)")
+            return
         }
         element.click()
         clicks += 1
         usleep(300_000)
     }
 
-    private var dumpedStaleFrame = false
-
-    /// Runs scripts/demo-video/ax.swift with `@PID` as the app's pid;
-    /// "exit N: output".
-    private func axRun(_ arguments: [String]) -> String {
-        guard let ax = env["MAC_FIRST_RUN_AX"] else { return "no helper" }
-        let run = Process()
-        let out = Pipe()
-        run.executableURL = URL(fileURLWithPath: "/bin/sh")
-        run.arguments = ["-c", "pid=$(pgrep -x Tend | head -1); a=\"$1\"; shift; for x in \"$@\"; do [ \"$x\" = @PID ] && x=$pid; set -- \"$@\" \"$x\"; shift; done; \"$a\" \"$@\" 2>&1", "sh", ax] + arguments
-        run.standardOutput = out
-        guard (try? run.run()) != nil else { return "did not start" }
-        run.waitUntilExit()
-        let text = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        return "exit \(run.terminationStatus): \(text.trimmingCharacters(in: .whitespacesAndNewlines))"
+    /// The button's frame in a fresh snapshot of the whole app, when that
+    /// differs from the element's own (possibly cached) frame.
+    private func drawnFrame(of element: XCUIElement) -> CGRect? {
+        let label = element.label
+        guard !label.isEmpty else { return nil }
+        let number = #"(-?[0-9.]+)"#
+        let pattern = #"^\s*Button, 0x[0-9a-f]+, \{\{"# + number + ", " + number + #"\}, \{"# + number + ", " + number + #"\}\}.*label: '"#
+            + NSRegularExpression.escapedPattern(for: label) + "'"
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: .anchorsMatchLines) else { return nil }
+        let tree = app.debugDescription
+        let matches = regex.matches(in: tree, range: NSRange(tree.startIndex..., in: tree))
+        guard matches.count == 1, let match = matches.first else { return nil }
+        let values = (1...4).compactMap { Range(match.range(at: $0), in: tree).flatMap { Double(tree[$0]) } }
+        guard values.count == 4 else { return nil }
+        let frame = CGRect(x: values[0], y: values[1], width: values[2], height: values[3])
+        return frame == element.frame ? nil : frame
     }
 
     private func type(_ text: String) {

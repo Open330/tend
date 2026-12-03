@@ -142,10 +142,7 @@ cleanup() {
 }
 trap cleanup EXIT
 log "running the UI test against $APP"
-# Presses a button through accessibility when its frame is stale.
-swiftc -O "$REPO/scripts/demo-video/ax.swift" -o "$ROOT/ax"
 env TEST_RUNNER_MAC_FIRST_RUN_APP="$APP" \
-    TEST_RUNNER_MAC_FIRST_RUN_AX="$ROOT/ax" \
     TEST_RUNNER_MAC_FIRST_RUN_PROJECT="$PROJECT" \
     TEST_RUNNER_MAC_FIRST_RUN_EVENTS="$EVENTS" \
   xcodebuild test \
