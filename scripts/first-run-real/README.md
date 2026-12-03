@@ -45,3 +45,25 @@ not done. Nothing is signed in; the real CLIs are used, never an `aas` shim;
 allowlisted environment (none of this host's provider keys), and only the
 matched steps and their times are kept (`OUT/<agent>/result.json`), never
 the screen.
+
+## Tend arriving in a tmux someone already uses
+
+```bash
+scripts/first-run-real/existing-tmux.sh --tag v0.10.52 --claude-token-file T --codex-auth A OUT
+scripts/first-run-real/existing-tmux.sh --bin target/debug --hooks --claude-token-file T --codex-auth A OUT
+```
+
+Before Tend is installed, the person's own tmux (`tmux -L person -f
+/dev/null`, inside the scratch root) gets 7 panes in 2 sessions: vim, a
+shell, `tail -f`, `top`, `less`, and Claude and Codex started by hand (their
+first-run dialogs answered; Claude set to manual mode). A terminal stand-in
+is attached. Then Tend is installed and the person types `tend status` in
+their shell. Each provider is asked something that makes it ask first
+(Claude: a shell command; Codex: a network command its sandbox must
+approve), and `existing.py` times the question on screen, the pane in Your
+turn, `tend go` (typed in the person's shell) landing the client on that
+pane, and the row leaving Your turn once answered. `--hooks` then runs
+`tend init --component claude-hooks,codex-hooks` (preview, Yes) and asks
+once more. Pane ids, PIDs, window names, every tmux option and key, and the
+agents' PIDs must match a snapshot taken before Tend existed.
+`OUT/result.json` has the times and checks.

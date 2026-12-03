@@ -1,4 +1,16 @@
-# Startup gates exist before Claude's attention hooks can report them.
+# Startup gates exist before Claude's attention hooks can report them, and a
+# Claude started by hand in a shell before Tend was set up has no hooks at
+# all: its permission prompt is only on screen (C7-C, Claude Code 2.1.335):
+#
+#      Do you want to proceed?
+#      ❯ 1. Yes
+#        2. Yes, and always allow access to … from this project
+#        4. No
+#      Esc to cancel · Tab to amend
+#
+# Each rule needs the dialog's own footer at the very end of the screen, so a
+# transcript that merely quotes it never matches. Hook-owned panes are never
+# classified from the screen (docs/SCREEN_DETECTION.md).
 # This manifest only observes: it never accepts trust or permission choices.
 [agent]
 name = "claude"
@@ -8,6 +20,19 @@ command = ["claude"]
 blocked = [
   '(?m)^[ \t]*[❯›>][ \t]*(?:[12]\.[ \t]*)?(?:No, exit(?: Claude Code)?|Yes, I\s+trust\s+(?:this\s+folder|these\s+settings))\s*\n[ \t]*(?:[12]\.[ \t]*)?(?:No, exit(?: Claude Code)?|Yes, I\s+trust\s+(?:this\s+folder|these\s+settings))\s*\n[ \t]*Enter to confirm\s*·\s*Esc to cancel\s*\z',
   '(?m)^[ \t]*(?:[12]\.[ \t]*)?(?:No, exit(?: Claude Code)?|Yes, I\s+trust\s+(?:this\s+folder|these\s+settings))\s*\n[ \t]*[❯›>][ \t]*(?:[12]\.[ \t]*)?(?:No, exit(?: Claude Code)?|Yes, I\s+trust\s+(?:this\s+folder|these\s+settings))\s*\n[ \t]*Enter to confirm\s*·\s*Esc to cancel\s*\z',
+  # A permission prompt: the question, its first answer, the footer last.
+  '(?m)^[ \t]*Do you want to [^?]{1,400}\?[ \t]*\n[ \t]*(?:[❯›>][ \t]*)?1\.[ \t]*Yes\b[^\n]*\n(?:[^\n]*\n){0,12}?[ \t]*Esc to cancel\b[^\n]*\s*\z',
 ]
-working = []
-idle = ['(?m)^[ \t]*❯[ \t\x{a0}]*$']
+# Working and idle both end on the composer, a rule and the mode footer;
+# while a turn runs the footer says "esc to interrupt" (2.1.335):
+#
+#      ❯ commit stamp.txt            <- composer, maybe a ghost suggestion
+#      ─────────
+#        ⏸ manual mode on · esc to interrupt     (idle: · ? for shortcuts)
+working = [
+  '(?m)^[ \t]*❯[^\n]*\n[ \t]*─{3,}[^\n]*\n(?:[^\n]*\n){0,2}?[^\n]*\besc to interrupt\b[^\n]*\s*\z',
+]
+idle = [
+  '(?m)^[ \t]*❯[ \t\x{a0}]*$',
+  '(?m)^[ \t]*❯[^\n]*\n[ \t]*─{3,}[^\n]*\n(?:[^\n]*\n){0,2}?[^\n]*\S[^\n]*\s*\z',
+]

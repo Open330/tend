@@ -13,6 +13,7 @@ CLAUDE_TOKEN_FILE=${1:?claude token file}; CODEX_AUTH=${2:?codex auth.json}
 claude_bin=$(readlink -f "$(command -v claude)")
 codex_bin=$(readlink -f "$(command -v codex)")
 tmux_bin=$(command -v tmux); git_bin=$(command -v git)
+node_bin=$(command -v node || true)
 
 # A new, unique root, short enough for tmux's socket path.
 FRR=$(cd "$(mktemp -d /tmp/frr.XXXXXX)" && pwd -P)
@@ -26,6 +27,7 @@ ln -s "$claude_bin" "$FRR/bin/claude"
 ln -s "$codex_bin" "$FRR/bin/codex"
 ln -s "$tmux_bin" "$FRR/bin/tmux"
 ln -s "$git_bin" "$FRR/bin/git"
+[ -n "$node_bin" ] && ln -s "$node_bin" "$FRR/bin/node"   # codex can be a node script
 for c in launchctl brew open osascript aas; do
   cat > "$FRR/bin/$c" <<SH
 #!/bin/sh

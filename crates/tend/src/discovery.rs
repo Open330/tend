@@ -99,14 +99,7 @@ fn classify_pane_root(pane: &PaneInfo) -> Option<AgentKind> {
     classify_command(&pane.current_command).or_else(|| {
         // Claude's native installer execs e.g. claude/versions/2.1.333.
         // tmux can report the version filename even when argv[0] is claude.
-        let version = command_name(&pane.current_command);
-        let parts: Vec<_> = version.split('.').collect();
-        if pane.pane_pid == 0
-            || parts.len() != 3
-            || !parts
-                .iter()
-                .all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit()))
-        {
+        if pane.pane_pid == 0 || !is_version_named(&pane.current_command) {
             return None;
         }
         let argv = crate::process_snapshot::process_argv(pane.pane_pid)?;
@@ -119,10 +112,24 @@ fn classify_pane_root(pane: &PaneInfo) -> Option<AgentKind> {
     })
 }
 
+/// A foreground command named like a version (`2.1.333`): what tmux on
+/// macOS reports for Claude's native install (`claude/versions/2.1.333`).
+fn is_version_named(cmd: &str) -> bool {
+    let parts: Vec<_> = command_name(cmd).split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit()))
+}
+
 // The private Codex approval relay remains the pane process while its TUI
-// runs as a child. Other Tend commands may spawn headless agents.
+// runs as a child. Other Tend commands may spawn headless agents. A
+// version-named foreground command whose pane root is not the agent is
+// Claude typed into a shell by hand (C7-C): the shell is the pane process
+// and `claude` its child, so the pane is walked like a wrapper.
 fn is_agent_wrapper(pane: &PaneInfo) -> bool {
     is_wrapper_command(&pane.current_command)
+        || is_version_named(&pane.current_command)
         || (command_name(&pane.current_command) == "tend"
             && crate::process_snapshot::process_argv(pane.pane_pid).is_some_and(|argv| {
                 matches!(argv.get(1..3), Some([hook, sub]) if hook == "hook" && sub == "codex-task")
@@ -766,6 +773,55 @@ mod tests {
             pane_pid: 100,
             ..pane("%1", "aas")
         }
+    }
+
+    #[test]
+    fn claude_typed_into_a_shell_is_walked_like_a_wrapper() {
+        // tmux on macOS names the foreground process by its file, and
+        // Claude's native install runs `claude/versions/2.1.335`.
+        let by_hand = PaneInfo {
+            pane_pid: 4_000_000,
+            ..pane("%2", "2.1.335")
+        };
+        assert!(is_agent_wrapper(&by_hand));
+        assert!(!is_agent_wrapper(&pane("%3", "bash")));
+        assert!(!is_agent_wrapper(&pane("%4", "1.2")));
+        assert!(!is_agent_wrapper(&pane("%5", "v1.2.3")));
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn claude_typed_into_a_shell_is_discovered() {
+        use crate::process_snapshot::ProcessInfo;
+        // C7-C: the person's shell is the pane process (pid 4_000_000, so
+        // no real process answers for it) and `claude` is its child.
+        let read = || {
+            ProcessTable::from_processes(vec![
+                ProcessInfo {
+                    pid: 4_000_000,
+                    parent_pid: 1,
+                    depth: 0,
+                    comm: "bash".into(),
+                    cmdline: "bash -i".into(),
+                },
+                ProcessInfo {
+                    pid: 4_000_001,
+                    parent_pid: 4_000_000,
+                    depth: 0,
+                    comm: "claude".into(),
+                    cmdline: "claude".into(),
+                },
+            ])
+        };
+        let panes = [PaneInfo {
+            pane_pid: 4_000_000,
+            ..pane("%2", "2.1.335")
+        }];
+        let cache = std::sync::Mutex::new(WrapperCache::default());
+        let found =
+            discover_from_panes_cached(&panes, &cache, std::time::Instant::now(), &|_| true, &read);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].kind, AgentKind::ClaudeCode);
     }
 
     #[cfg(not(target_os = "linux"))]

@@ -6,6 +6,52 @@ use super::{
     MAX_STATUS_PROMPT_WIDTH, MIN_STATUS_PROMPT_WIDTH, STATUS_LINE_IPC_TIMEOUT, UTF8_BORDERS_ONLY,
 };
 
+/// A first `tend status` or `tend watch` right after installing starts
+/// Tend's daemon, as `tend` and `tend new` do, instead of failing with
+/// "daemon not reachable" (C7-C: the README's first command is `tend
+/// watch`). With `settle`, it then waits up to one screen-detection pass
+/// (plus slack) for the panes that already wait on the person, so the first
+/// `tend status` does not say "nothing needs you" while one does.
+pub(super) async fn start_daemon_for_first_look(
+    client: &Client,
+    cfg: &Config,
+    socket: &std::path::Path,
+    config_path: Option<&std::path::Path>,
+    settle: bool,
+) -> Result<()> {
+    if crate::daemon::socket_responding(socket) {
+        return Ok(());
+    }
+    crate::daemon::run(
+        crate::daemon::Action::Start { quiet: true },
+        client,
+        socket,
+        config_path,
+    )
+    .await?;
+    eprintln!("Started Tend's daemon (tendd); it watches your tmux panes from now on.");
+    if !settle {
+        return Ok(());
+    }
+    let budget = std::time::Duration::from_secs(cfg.screen_detect.interval_secs.clamp(1, 8) + 2);
+    let started = std::time::Instant::now();
+    while started.elapsed() < budget {
+        let waiting = client.snapshot().await.is_ok_and(|agents| {
+            agents.iter().any(|agent| {
+                matches!(
+                    agent.state,
+                    AgentState::WaitingInput | AgentState::WaitingChoice | AgentState::Error
+                )
+            })
+        });
+        if waiting {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 pub(super) async fn cmd_status(
     client: &Client,
