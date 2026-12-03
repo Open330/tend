@@ -112,19 +112,21 @@ pub(crate) fn groups(board: &Value, expanded: bool, include: impl Fn(&Value) -> 
         if card["counted"] != true || !include(card) {
             continue;
         }
-        let project = if card["system"] == true {
-            "From tend itself"
-        } else {
-            card["project"].as_str().unwrap_or("No project")
-        };
+        let system = card["system"] == true;
+        let project = card["project"].as_str().filter(|_| !system);
         let host = card["host"].as_str().unwrap_or("local");
         groups
-            .entry((project, host))
+            .entry((system, project, host))
             .or_insert_with(Vec::new)
             .push((id, card));
     }
     let mut out = String::new();
-    for ((project, host), cards) in groups {
+    for ((system, project, host), cards) in groups {
+        let label = if system {
+            "From tend itself"
+        } else {
+            project.unwrap_or("No project")
+        };
         let urgent = cards
             .iter()
             .filter(|(_, card)| card["urgent"] == true)
@@ -137,7 +139,7 @@ pub(crate) fn groups(board: &Value, expanded: bool, include: impl Fn(&Value) -> 
         let _ = writeln!(
             out,
             "  {} · {} ({}){urgency}",
-            clean(project),
+            clean(label),
             clean(host),
             cards.len()
         );
@@ -146,7 +148,6 @@ pub(crate) fn groups(board: &Value, expanded: bool, include: impl Fn(&Value) -> 
                 let reason = match card["snooze_wake"]["reason"].as_str() {
                     Some("your_turn") => " · Returned because Your turn changed in this project.",
                     Some("fyi") => " · Returned because a project FYI changed.",
-                    Some("result") => " · Returned because a project result arrived.",
                     Some("backlog") => " · Returned because the project backlog changed.",
                     Some("scheduled") => " · Returned because scheduled project work changed.",
                     Some("cap") => " · Returned at the deadline or 30-day limit.",

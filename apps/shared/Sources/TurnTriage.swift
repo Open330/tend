@@ -24,7 +24,6 @@ struct TurnSnoozeWake: Decodable, Hashable, Sendable {
         switch reason {
         case "your_turn": String(localized: "Returned because Your turn changed in this project.")
         case "fyi": String(localized: "Returned because a project FYI changed.")
-        case "result": String(localized: "Returned because a project result arrived.")
         case "backlog": String(localized: "Returned because the project backlog changed.")
         case "scheduled": String(localized: "Returned because scheduled project work changed.")
         case "cap": String(localized: "Returned at the deadline or 30-day limit.")

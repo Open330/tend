@@ -70,10 +70,9 @@ def test(root, tend, tendd):
         assert all("error" not in r for r in receipts), receipts
 
     try:
-        origins = {}
         for h in hosts[1:]:
             h.start(common, "--no-dashboard")
-            origins[h.root.name] = seed_agents(h, h.root.name)
+            seed_agents(h, h.root.name)
             for i in range(8):
                 h.ipc("review_create", review={"target": {"kind": "work", "workspace": "release", "work": f"task-{i}"},
                                                "summary": f"Review {i}", "requested_by": {"kind": "agent"}})
@@ -86,6 +85,7 @@ def test(root, tend, tendd):
         wait_for(lambda: board()["agent_count"] == 208 and why()["decide_now"] == 73, "208 agents and 73 cards", seconds=45)
         before = why()
         assert "9 urgent" in cli("fleet", "status")
+        assert "Scratch question" in cli("status", "--verbose")
         cards = [c for g in board()["lanes"]["needs_you"]["groups"] for c in g["items"]]
         information = [c["triage"] for c in cards if c["entry"].get("action") == "information"]
         assert len(information) == 40
@@ -106,19 +106,27 @@ def test(root, tend, tendd):
         agent = {"kind": "claude_code", "agent_session_id": "build-51", "cwd": str(owner.root / "release")}
         for event in ("heartbeat", "tool_started", "tool_completed"):
             owner.ipc("ingest", event={"type": event, "id": agent, "at": now(), "tool": "Read", "success": True})
-        def working():
+
+        def agent_in(lane):
             return any(card["focus"].get("session_id") == "build-51" and card["project"] == "release"
-                       for group in board()["lanes"]["running"]["groups"] for card in group["items"] if card["focus"])
-        wait_for(working, "working agent in snoozed project")
-        assert why()["deferred"] == 24
-        owner.ipc("collaboration_send", origin=origins["build"], target="human", request={
-            "kind": "question", "body": "New release question", "expects_reply": True, "notify": False,
-            "work_mode": "read_only", "human_action": "choice", "paths": []})
+                       for group in board()["lanes"][lane]["groups"] for card in group["items"] if card["focus"])
+
+        def assert_snoozed():
+            counts = why()
+            assert (counts["decide_now"], counts["waiting_on_you"], counts["deferred"]) == (9, 40, 24), counts
+
+        wait_for(lambda: agent_in("running"), "working agent in snoozed project")
+        assert_snoozed()
+        owner.ipc("ingest", event={"type": "turn_stopped", "id": agent, "at": now(), "idle_confirmed": True})
+        wait_for(lambda: agent_in("finished"), "ordinary turn finished in snoozed project")
+        assert_snoozed()
+        owner.ipc("review_create", review={"target": {"kind": "work", "workspace": "release", "work": "new-result"},
+                                          "summary": "Review the new release result", "requested_by": {"kind": "agent"}})
         wait_for(lambda: why()["decide_now"] == 34 and why()["deferred"] == 0, "whole project returns across hosts")
         assert why()["recently_woke"] == 24
         assert sum(c.get("snooze_wake", {}).get("reason") == "your_turn"
                    for g in board()["lanes"]["needs_you"]["groups"] for c in g["items"]) == 24
-        print("Four hosts, 208 agents; outage and recovery observed; project activity returned all 24 snoozes.")
+        print("Four hosts and 208 agents recovered from an outage. All 24 cards stayed snoozed through an ordinary turn and returned on a filed review.")
     finally:
         for host in reversed(hosts):
             host.close()

@@ -21,16 +21,6 @@
         }
       }
     },
-    "Returned because a project result arrived.": {
-      "localizations": {
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "프로젝트 결과가 도착하여 다시 표시되었습니다."
-          }
-        }
-      }
-    },
     "Returned because the project backlog changed.": {
       "localizations": {
         "ko": {

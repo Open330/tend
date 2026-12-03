@@ -222,8 +222,9 @@ tend fleet status --why
 
 Outside waits appear under **Waiting on you**. Project snoozes appear under
 **Later**. A new, updated, or removed Your turn or FYI card on any host
-wakes that project's snoozes. A new result or a change in queued or scheduled
-work also wakes them. Running-agent output and heartbeats leave them asleep.
+wakes that project's snoozes. Filing a result for review adds a Your turn card.
+Changes to queued or scheduled work also wake the project. An agent can send
+heartbeats, use tools, and finish an ordinary turn while the project stays snoozed.
 Returning cards show the reason. Both actions expire by the earlier of the
 card's deadline and 30 days.
 

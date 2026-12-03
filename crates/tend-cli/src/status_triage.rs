@@ -281,11 +281,9 @@ pub(crate) fn render_triage(
         .as_ref()
         .filter(|board| board["batch_triage"] == true)
         .map(|board| {
-            crate::turn_batch::groups(board, decisions.expand_turn || raw, |card| {
-                card["local"] == true
-            })
+            crate::turn_batch::groups(board, decisions.expand_turn, |card| card["local"] == true)
         });
-    if here > 0 && groups.is_none() {
+    if here > 0 && (groups.is_none() || raw) {
         for filter in [TurnFilter::Questions, TurnFilter::Approvals] {
             let asks = asks
                 .iter()

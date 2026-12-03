@@ -14,7 +14,6 @@ pub(super) struct Sample {
 struct HostSample {
     turn: BTreeSet<String>,
     fyi: BTreeSet<String>,
-    results: BTreeSet<String>,
     backlog: BTreeSet<String>,
     scheduled: BTreeSet<String>,
 }
@@ -52,7 +51,8 @@ impl Snooze {
 impl Activity {
     pub(super) fn read(board: &Value) -> Self {
         let mut projects: HashMap<String, Sample> = HashMap::new();
-        for lane in ["needs_you", "fyi", "finished"] {
+        // Filed reviews appear in needs_you. An ordinary completed turn has no decision.
+        for lane in ["needs_you", "fyi"] {
             for card in cards(board, lane) {
                 let Some(project) = str_of(card, "project") else {
                     continue;
@@ -67,23 +67,13 @@ impl Activity {
                     .hosts
                     .entry(host.to_owned())
                     .or_default();
-                if lane == "finished" {
-                    // A new completed turn, not an idle agent's last heartbeat or a disappearing result.
-                    if let Some(at) = str_of(card, "last_turn") {
-                        sample
-                            .results
-                            .insert(public_id(&json!([identity(card), at]).to_string()));
-                    }
+                let event = public_id(
+                    &json!([identity(card), revision(card), card["entry"]["updates"]]).to_string(),
+                );
+                if lane == "fyi" {
+                    sample.fyi.insert(event);
                 } else {
-                    let event = public_id(
-                        &json!([identity(card), revision(card), card["entry"]["updates"]])
-                            .to_string(),
-                    );
-                    if lane == "fyi" {
-                        sample.fyi.insert(event);
-                    } else {
-                        sample.turn.insert(event);
-                    }
+                    sample.turn.insert(event);
                 }
             }
         }
@@ -165,9 +155,6 @@ impl Activity {
             }
             if changed(&before.fyi, &after.fyi) {
                 return Some("fyi");
-            }
-            if !after.results.is_subset(&before.results) {
-                return Some("result");
             }
             if before.backlog != after.backlog {
                 return Some("backlog");
