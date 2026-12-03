@@ -207,7 +207,7 @@ struct TaskFinishScrollView<Content: View>: View {
 }
 
 private struct TaskFinishScrollerKey: EnvironmentKey {
-    static let defaultValue: ScrollViewProxy? = nil
+    static var defaultValue: ScrollViewProxy? { nil }
 }
 
 extension EnvironmentValues {
