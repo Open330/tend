@@ -222,15 +222,21 @@ final class FirstRunTimingTests: XCTestCase {
             scroller.scroll(byDeltaX: 0, deltaY: attempt.isMultiple(of: 2) ? -40 : 40)
             usleep(300_000)
         }
-        if element.exists, !element.isHittable, pressThroughAccessibility(element.label) {
-            note("\(element.label): drawn, but its accessibility frame \(element.frame) is stale; pressed it through accessibility")
+        if element.exists, !element.isHittable {
             if !dumpedStaleFrame {
                 dumpedStaleFrame = true
                 print("MAC-FIRST-RUN stale-begin\n\(app.debugDescription)\nMAC-FIRST-RUN stale-end")
+                note("ax trusted: \(axRun(["trusted"]))")
+                note("ax find \(element.label): \(axRun(["find", "@PID", element.label, "AXButton"]))")
             }
-            clicks += 1
-            usleep(300_000)
-            return
+            let pressed = axRun(["press", "@PID", element.label, "AXButton"])
+            if pressed.hasPrefix("exit 0") {
+                note("\(element.label): drawn, but its accessibility frame \(element.frame) is stale; pressed it through accessibility")
+                clicks += 1
+                usleep(300_000)
+                return
+            }
+            note("\(element.label): accessibility press failed: \(pressed)")
         }
         element.click()
         clicks += 1
@@ -239,16 +245,19 @@ final class FirstRunTimingTests: XCTestCase {
 
     private var dumpedStaleFrame = false
 
-    /// AXPress on the app's button with this label (scripts/demo-video/ax.swift),
-    /// which needs no frame.
-    private func pressThroughAccessibility(_ label: String) -> Bool {
-        guard let ax = env["MAC_FIRST_RUN_AX"], !label.isEmpty else { return false }
-        let press = Process()
-        press.executableURL = URL(fileURLWithPath: "/bin/sh")
-        press.arguments = ["-c", "\"$0\" press \"$(pgrep -x Tend | head -1)\" \"$1\" AXButton", ax, label]
-        guard (try? press.run()) != nil else { return false }
-        press.waitUntilExit()
-        return press.terminationStatus == 0
+    /// Runs scripts/demo-video/ax.swift with `@PID` as the app's pid;
+    /// "exit N: output".
+    private func axRun(_ arguments: [String]) -> String {
+        guard let ax = env["MAC_FIRST_RUN_AX"] else { return "no helper" }
+        let run = Process()
+        let out = Pipe()
+        run.executableURL = URL(fileURLWithPath: "/bin/sh")
+        run.arguments = ["-c", "pid=$(pgrep -x Tend | head -1); a=\"$1\"; shift; for x in \"$@\"; do [ \"$x\" = @PID ] && x=$pid; set -- \"$@\" \"$x\"; shift; done; \"$a\" \"$@\" 2>&1", "sh", ax] + arguments
+        run.standardOutput = out
+        guard (try? run.run()) != nil else { return "did not start" }
+        run.waitUntilExit()
+        let text = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        return "exit \(run.terminationStatus): \(text.trimmingCharacters(in: .whitespacesAndNewlines))"
     }
 
     private func type(_ text: String) {
