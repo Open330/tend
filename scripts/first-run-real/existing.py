@@ -19,8 +19,9 @@
    and one more question each: the hook must own the pane (one row).
 6. Snapshot again: everything must be as the person left it.
 
-Only Tend's output and the walk's own steps are kept, never the agents'
-screens beyond the last dialog lines (`OUT/result.json`, `OUT/walk.log`).
+Only Tend's own output and the walk's steps are kept (`OUT/result.json`,
+`OUT/walk.log`, Tend's screens), never a provider's screen. The walk and the
+person's tmux get an allowlisted environment (no host provider keys).
 """
 import json
 import os
@@ -160,8 +161,14 @@ def finish():
 # 1. The person's tmux, before Tend exists.
 (HOME / "notes.txt").write_text("todo: ship it\n")
 (HOME / "app.log").write_text("".join(f"{i}\n" for i in range(200)))
+# The person's tmux server (and so every shell, Claude and Codex in it)
+# gets only these variables, as in signin.sh: none of this host's provider
+# keys can stand in for the dedicated test accounts.
+ALLOWED = ("HOME", "PATH", "LANG", "TERM", "TMPDIR", "TMUX_TMPDIR", "XDG_CONFIG_HOME",
+           "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR", "FRR")
+CLEAN = {k: os.environ[k] for k in ALLOWED if k in os.environ}
 subprocess.run([*P, "-f", "/dev/null", "new-session", "-d", "-s", "work", "-n", "api",
-                "-x", "200", "-y", "50", "-c", str(HOME), SHELL], check=True)
+                "-x", "200", "-y", "50", "-c", str(HOME), SHELL], check=True, env=CLEAN)
 tm("set", "-g", "default-command", SHELL)
 tm("split-window", "-h", "-t", "work:api", "-c", str(HOME))
 tm("new-window", "-t", "work", "-n", "claude", "-c", str(HOME / "greet-claude"))
@@ -180,7 +187,7 @@ keys(ids["work:3.1"], "top -o cpu", "Enter")
 keys(ids["notes:0.0"], "less notes.txt", "Enter")
 # A terminal attached to the person's session (the stand-in for their app).
 subprocess.run([*TERM, "-f", "/dev/null", "new-session", "-d", "-s", "term", "-x", "200", "-y", "50",
-                "env -u TMUX tmux -L person attach -t work"], check=True)
+                "env -u TMUX tmux -L person attach -t work"], check=True, env=CLEAN)
 
 # Each provider started by hand, its first-run dialogs answered.
 FIRST_RUN = {
@@ -216,7 +223,6 @@ for name in AGENTS:
         return re.search(READY[name], text) and not re.search(r"Trust this folder|Yes, I trust", text)
 
     if not wait(ready, 90, step=0.5):
-        (OUT / f"{name}-screen.txt").write_text(screen(pane, 20))
         check(f"{name} started by hand", False, "never reached its prompt")
         finish()
 if "claude" in AGENTS:
@@ -267,7 +273,6 @@ def ask(name, leg):
     keys(pane, "Enter")
     shown = wait(lambda: re.search(dialog, screen(pane, 25)), 120)
     if not shown:
-        (OUT / f"{name}-{leg}-screen.txt").write_text(screen(pane, 12))
         check(f"{name} {leg}: asks a question", False, "the provider never asked")
         return
     mark(f"{name}_{leg}_question_on_screen", round(time.time() - base, 1))
@@ -287,7 +292,16 @@ def ask(name, leg):
     check(f"{name} {leg}: `tend go` lands on {pane}", landed, f"client on {client_pane()}")
     keys(pane, *answer)
     answered = time.time()
-    cleared = wait(lambda: pane_state(pane) not in ("waiting_input", "waiting_choice"), 30)
+    # Cleared means the same pane is seen in a state that is not waiting
+    # (a failed read or a vanished pane is not "cleared"), and no row
+    # waits on it any more.
+    def gone():
+        state = pane_state(pane)
+        rows = waiting_rows()
+        return (state is not None and state not in ("waiting_input", "waiting_choice")
+                and rows is not None and not any(pane in json.dumps(r) for r in rows))
+
+    cleared = wait(gone, 30)
     mark(f"{name}_{leg}_cleared", round(time.time() - answered, 1))
     if seen:
         check(f"{name} {leg}: leaves Your turn once answered", cleared, f"state={pane_state(pane)}")

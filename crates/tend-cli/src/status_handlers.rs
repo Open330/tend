@@ -34,22 +34,25 @@ pub(super) async fn start_daemon_for_first_look(
         return Ok(());
     }
     let budget = std::time::Duration::from_secs(cfg.screen_detect.interval_secs.clamp(1, 8) + 2);
-    let started = std::time::Instant::now();
-    while started.elapsed() < budget {
-        let waiting = client.snapshot().await.is_ok_and(|agents| {
-            agents.iter().any(|agent| {
-                matches!(
-                    agent.state,
-                    AgentState::WaitingInput | AgentState::WaitingChoice | AgentState::Error
-                )
-            })
-        });
-        if waiting {
-            break;
+    let deadline = tokio::time::Instant::now() + budget;
+    loop {
+        // Each read and each pause ends by the deadline, whatever the IPC
+        // call's own timeout is.
+        let snapshot = tokio::time::timeout_at(deadline, client.snapshot()).await;
+        let waiting = matches!(&snapshot, Ok(Ok(agents)) if agents.iter().any(|agent| {
+            matches!(
+                agent.state,
+                AgentState::WaitingInput | AgentState::WaitingChoice | AgentState::Error
+            )
+        }));
+        if waiting || tokio::time::Instant::now() >= deadline {
+            return Ok(());
         }
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        tokio::time::sleep_until(
+            deadline.min(tokio::time::Instant::now() + std::time::Duration::from_millis(250)),
+        )
+        .await;
     }
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]

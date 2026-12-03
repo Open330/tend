@@ -46,8 +46,13 @@ _tmux=\$TMUX _pane=\$TMUX_PANE
 export TMUX=\$_tmux TMUX_PANE=\$_pane; unset _tmux _pane
 PS1='person\$ '
 RC
-export EXISTING_AGENTS="$AGENTS" EXISTING_HOOKS="$HOOKS" EXISTING_TAG="$TAG" EXISTING_BIN="$BIN"
 status=0
-python3 "$HERE/existing.py" "$OUT" || status=1
+# The walk (and every tend it runs) sees only an allowlisted environment.
+env -i HOME="$HOME" PATH="$PATH" LANG="$LANG" TERM="$TERM" TMPDIR="$TMPDIR" \
+  TMUX_TMPDIR="$TMUX_TMPDIR" XDG_CONFIG_HOME="$XDG_CONFIG_HOME" \
+  XDG_DATA_HOME="$XDG_DATA_HOME" XDG_STATE_HOME="$XDG_STATE_HOME" \
+  XDG_CACHE_HOME="$XDG_CACHE_HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" FRR="$FRR" \
+  EXISTING_AGENTS="$AGENTS" EXISTING_HOOKS="$HOOKS" EXISTING_TAG="$TAG" EXISTING_BIN="$BIN" \
+  python3 "$HERE/existing.py" "$OUT" || status=1
 cp "$FRR/log/"*.log "$OUT/" 2>/dev/null || true
 exit $status

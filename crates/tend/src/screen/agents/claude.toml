@@ -34,5 +34,8 @@ working = [
 ]
 idle = [
   '(?m)^[ \t]*❯[ \t\x{a0}]*$',
-  '(?m)^[ \t]*❯[^\n]*\n[ \t]*─{3,}[^\n]*\n(?:[^\n]*\n){0,2}?[^\n]*\S[^\n]*\s*\z',
+  # Idle needs a footer Claude shows at rest: "? for shortcuts" or a
+  # permission-mode marker ("manual mode on", "accept edits on", …). Any
+  # other text keeps the row's state.
+  '(?m)^[ \t]*❯[^\n]*\n[ \t]*─{3,}[^\n]*\n(?:[^\n]*\n){0,2}?[^\n]*(?:\?[ \t]*for shortcuts|\b(?:mode|edits) on\b)[^\n]*\s*\z',
 ]

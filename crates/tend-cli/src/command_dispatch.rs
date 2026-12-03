@@ -142,8 +142,8 @@ pub(super) async fn main(args: Args) -> Result<()> {
             verbose,
         } => {
             // A person's first look starts Tend's daemon; a script or widget
-            // (`--json`, piped) still gets the plain "not reachable" error.
-            if !json && std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+            // (`--json`, redirected) still gets the plain "not reachable" error.
+            if !json && start::interactive() {
                 super::status_handlers::start_daemon_for_first_look(
                     &client,
                     &cfg,
@@ -292,14 +292,16 @@ pub(super) async fn main(args: Args) -> Result<()> {
                 )
                 .await;
             }
-            super::status_handlers::start_daemon_for_first_look(
-                &client,
-                &cfg,
-                &socket,
-                config_path.as_deref(),
-                false,
-            )
-            .await?;
+            if start::interactive() {
+                super::status_handlers::start_daemon_for_first_look(
+                    &client,
+                    &cfg,
+                    &socket,
+                    config_path.as_deref(),
+                    false,
+                )
+                .await?;
+            }
             cmd_watch(
                 &client,
                 cfg,

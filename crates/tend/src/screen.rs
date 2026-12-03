@@ -929,6 +929,23 @@ working = ['CUSTOM-SPINNER']
                 Some(ScreenState::Idle)
             );
         }
+        for footer in [
+            "  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents",
+            "  ⏵⏵ accept edits on (shift+tab to cycle)",
+            "? for shortcuts",
+        ] {
+            assert_eq!(
+                claude.classify(&format!("──────\n❯ fix it\n──────\n{footer}")),
+                Some(ScreenState::Idle),
+                "{footer}"
+            );
+        }
+        // Something shaped like a composer over an unknown footer: no
+        // verdict, so a waiting row stays waiting.
+        assert_eq!(
+            claude.classify("──────\n❯ fix it\n──────\n  build output 42 files"),
+            None
+        );
         assert_eq!(
             claude.classify(&format!(
                 "{ask}\n──────\n❯ \n──────\n  ⏸ manual mode on · esc to interrupt"
