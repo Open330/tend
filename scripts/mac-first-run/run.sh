@@ -77,13 +77,22 @@ sed -e "s#@TEND@#$TEND#" -e "s#@DIALOGS@#$HERE/dialogs#" -e "s#@EVENTS@#$EVENTS#
   "$HERE/claude" > "$ROOT/claude"
 sudo mkdir -p /usr/local/bin
 sudo install -m 0755 "$ROOT/claude" /usr/local/bin/claude || fail "could not install the stand-in claude"
-# gh: first on the PATH Tend reads from the login shell (after path_helper).
+# gh: tendd runs whichever `gh` its PATH finds first, and the runner ships a
+# real (signed-out) one; stand in for every gh on the usual paths and put
+# the real ones back when the run ends.
 cat > "$ROOT/bin/gh" <<SH
 #!/bin/sh
 GATE_GH_LOG="$ROOT/gh.log" exec "$REPO/scripts/first-run-gate/gh" "\$@"
 SH
 chmod +x "$ROOT/bin/gh"
-printf '\n# mac-first-run (CI): the stand-in gh\nexport PATH="%s:$PATH"\n' "$ROOT/bin" >> "$HOME/.zprofile"
+GH_DIRS="/usr/local/bin /opt/homebrew/bin"
+for dir in $GH_DIRS; do
+  [ -d "$dir" ] || continue
+  if [ -e "$dir/gh" ] && [ ! -e "$dir/gh.mac-first-run" ]; then
+    sudo mv "$dir/gh" "$dir/gh.mac-first-run" || fail "could not set $dir/gh aside"
+  fi
+  sudo install -m 0755 "$ROOT/bin/gh" "$dir/gh" || fail "could not install the stand-in gh in $dir"
+done
 
 git init -q --bare "$ROOT/remote.git"
 git init -q -b main "$PROJECT"
@@ -139,6 +148,9 @@ cleanup() {
   pkill -x Tend 2>/dev/null || true
   pkill -x tendd 2>/dev/null || true
   command -v tmux >/dev/null 2>&1 && env -u TMUX tmux -L default kill-server 2>/dev/null || true
+  for dir in $GH_DIRS; do
+    [ -e "$dir/gh.mac-first-run" ] && sudo mv -f "$dir/gh.mac-first-run" "$dir/gh" || true
+  done
 }
 trap cleanup EXIT
 log "running the UI test against $APP"

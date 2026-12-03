@@ -192,7 +192,8 @@ final class FirstRunTimingTests: XCTestCase {
         click(confirm)
         let opened = app.buttons["Open Pull Request"].firstMatch
         let link = element("https://github.com/tend-gate/greeting/pull/1")
-        require(waitAny([opened, link, text("pull request"), app.staticTexts.matching(NSPredicate(format: "value CONTAINS %@", "pull request")).firstMatch], 60), "Create PR showed no pull request")
+        // Only a made pull request counts: a refusal mentions "pull request" too.
+        require(waitAny([opened, link, shown("Opened a pull request"), shown("A pull request from this branch is already open")], 60), "Create PR showed no pull request")
         phase("pr_created")
         shot("pr")
 
@@ -207,44 +208,50 @@ final class FirstRunTimingTests: XCTestCase {
         require(waitGone(cleanConfirm, 60), "Clean up did not finish")
         phase("cleaned_up")
         shot("cleaned-up")
+        if testTime > 0 {
+            note(String(format: "%.1f s the test spent on buttons XCTest could not hit are left off every time above", testTime))
+        }
     }
 
     // MARK: - The person's hands
 
     private func click(_ element: XCUIElement) {
-        // XCTest can keep a button's frame from before the panel grew a
-        // section above it ("not hittable" where it thinks the button is).
-        // A small scroll there and back refreshes the window's snapshot.
-        for attempt in 0..<2 where element.exists && !element.isHittable {
-            let scroller = app.scrollViews.containing(NSPredicate(format: "label == %@", element.label)).firstMatch
-            guard scroller.exists else { break }
-            scroller.scroll(byDeltaX: 0, deltaY: attempt.isMultiple(of: 2) ? -40 : 40)
-            usleep(300_000)
-        }
         if element.exists, !element.isHittable {
-            let lines = app.debugDescription.split(separator: "\n").filter { $0.contains("'\(element.label)'") }
-            if snapshotFrame(of: element) == nil {
-                note("\(element.label): not hittable at \(element.frame); snapshot: \(lines.map { $0.trimmingCharacters(in: .whitespaces) })")
+            // "Not hittable" where the button is drawn: XCTest can keep its
+            // frame from before the panel grew a section above it, and its
+            // hit test lands on the board under the floating task panel (a
+            // narrow window). The mouse goes to the panel drawn on top, so
+            // refresh the snapshot (a small scroll there and back) and click
+            // where the window draws it. The time this takes is the test's,
+            // not the person's: it is left off the clock.
+            let began = Date()
+            let scroller = app.scrollViews.containing(NSPredicate(format: "label == %@", element.label)).firstMatch
+            if scroller.exists {
+                scroller.scroll(byDeltaX: 0, deltaY: -40)
+                scroller.scroll(byDeltaX: 0, deltaY: 40)
+                usleep(300_000)
             }
-        }
-        if element.exists, !element.isHittable, let frame = snapshotFrame(of: element) {
-            // Still "not hittable": either the element kept a stale frame,
-            // or the accessibility hit test there lands on the board under
-            // the floating task panel (a narrow window). The mouse goes to
-            // the panel drawn on top, so click where the window draws it.
-            note("\(element.label): not hittable at \(element.frame); clicked it where the window draws it \(frame)")
-            let window = app.windows.firstMatch
-            window.coordinate(withNormalizedOffset: .zero)
-                .withOffset(CGVector(dx: frame.midX - window.frame.minX, dy: frame.midY - window.frame.minY))
-                .click()
-            clicks += 1
-            usleep(300_000)
-            return
+            if !element.isHittable, let frame = snapshotFrame(of: element) {
+                let window = app.windows.firstMatch
+                window.coordinate(withNormalizedOffset: .zero)
+                    .withOffset(CGVector(dx: frame.midX - window.frame.minX, dy: frame.midY - window.frame.minY))
+                    .click()
+                testTime += Date().timeIntervalSince(began)
+                note(String(format: "%@: not hittable at %@; clicked where the window draws it %@ (%.1f s of the test's, off the clock)",
+                            element.label, "\(element.frame)", "\(frame)", Date().timeIntervalSince(began)))
+                clicks += 1
+                usleep(300_000)
+                return
+            }
+            testTime += Date().timeIntervalSince(began)
         }
         element.click()
         clicks += 1
         usleep(300_000)
     }
+
+    /// Seconds the test spent working around XCTest, kept off the clock.
+    private var testTime: TimeInterval = 0
 
     /// The button's frame in a fresh snapshot of the whole app (the
     /// element's own frame can be cached from an older layout).
@@ -273,6 +280,11 @@ final class FirstRunTimingTests: XCTestCase {
 
     private func element(_ identifier: String) -> XCUIElement {
         app.descendants(matching: .any).matching(identifier: identifier).firstMatch
+    }
+
+    /// Static text whose words contain `fragment`.
+    private func shown(_ fragment: String) -> XCUIElement {
+        app.staticTexts.matching(NSPredicate(format: "value CONTAINS %@", fragment)).firstMatch
     }
 
     private func text(_ fragment: String) -> XCUIElement {
@@ -330,7 +342,7 @@ final class FirstRunTimingTests: XCTestCase {
     // MARK: - Recording
 
     private func phase(_ name: String) {
-        let at = Date().timeIntervalSince(start)
+        let at = Date().timeIntervalSince(start) - testTime
         phases.append((name, at))
         print(String(format: "MAC-FIRST-RUN phase %@ %.1f clicks=%d keys=%d", name, at, clicks, keys))
     }
