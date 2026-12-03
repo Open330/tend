@@ -472,6 +472,51 @@ fn claude_hook_round_trip() {
     );
 }
 
+/// Init's notify-only Claude `PermissionRequest` hook sits on Claude's
+/// permission path for every session: whatever happens it exits 0 with
+/// empty stdout and stderr, so Claude shows its own dialog (C7-C).
+#[test]
+fn claude_permission_notice_never_answers_or_fails() {
+    let d = Daemon::spawn();
+    let run = |socket: &Path, payload: &[u8]| {
+        let mut hook = d
+            .cli()
+            .args(["hook", "claude", "--event", "permission_notice"])
+            .env("TEND_SOCKET", socket)
+            .env("TMUX_PANE", "%98")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn tend hook");
+        hook.stdin.as_mut().unwrap().write_all(payload).unwrap();
+        let out = hook.wait_with_output().expect("hook exit");
+        assert!(out.status.success(), "hook failed: {out:?}");
+        assert!(out.stdout.is_empty(), "a decision was printed: {out:?}");
+        assert!(
+            out.stderr.is_empty(),
+            "Claude would show a hook error: {out:?}"
+        );
+    };
+    let missing = d.socket.with_file_name("no-daemon.sock");
+    run(&d.socket, b"not json at all");
+    run(
+        &missing,
+        br#"{"session_id":"sess-notice","tool_name":"Bash"}"#,
+    );
+    run(
+        &d.socket,
+        br#"{"session_id":"sess-notice","tool_name":"Bash"}"#,
+    );
+
+    let out = d.cli().args(["agents", "--json"]).output().expect("agents");
+    let agents = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        agents.contains("sess-notice") && agents.contains("waiting_choice"),
+        "the notice did not reach the daemon:\n{agents}"
+    );
+}
+
 /// End-to-end test for the disk-backed prompt history pipeline:
 ///
 /// 1. Spawn daemon with an isolated history file under a tempdir.

@@ -146,6 +146,12 @@ pub enum Event {
     PreToolUse,
     PostToolUse,
     Notification,
+    /// `PermissionRequest`, notify only: Claude opened its permission
+    /// dialog. Fires as the dialog opens, where `Notification` comes some
+    /// seconds later (C7-C: 8 s to Your turn). Returns nothing, so Claude
+    /// shows its own dialog as usual; the deciding handler
+    /// (`permission_request`) stays with Tend-launched tasks.
+    PermissionNotice,
     Stop,
     StopFailure,
     SessionEnd,
@@ -163,6 +169,7 @@ impl HookAdapter for ClaudeAdapter {
             "pre_tool_use" => Event::PreToolUse,
             "post_tool_use" => Event::PostToolUse,
             "notification" => Event::Notification,
+            "permission_notice" => Event::PermissionNotice,
             "stop" => Event::Stop,
             "stop_failure" => Event::StopFailure,
             "session_end" => Event::SessionEnd,
@@ -218,6 +225,16 @@ impl HookAdapter for ClaudeAdapter {
                     at,
                 }
             }
+            Event::PermissionNotice => AgentEvent::NotificationFired {
+                id,
+                level: NotificationLevel::NeedsChoice,
+                // Claude's own `Notification` wording for the same dialog.
+                message: format!(
+                    "{APPROVAL_NOTIFICATION_PREFIX}Claude needs your permission to use {}",
+                    input.tool_name.as_deref().unwrap_or("a tool")
+                ),
+                at,
+            },
             Event::Stop => {
                 // Walk the transcript tail. If the last recognizable
                 // entry is a rate-limit synthetic, treat the Stop hook
@@ -728,6 +745,27 @@ mod tests {
                 }
                 other => panic!("expected NotificationFired, got {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn a_permission_notice_is_an_approval_as_the_dialog_opens() {
+        assert!(matches!(
+            ClaudeAdapter::parse_event("permission_notice"),
+            Ok(Event::PermissionNotice)
+        ));
+        match ClaudeAdapter::normalize(Event::PermissionNotice, pretool_input("Bash"), None) {
+            AgentEvent::NotificationFired { level, message, .. } => {
+                assert_eq!(level, NotificationLevel::NeedsChoice);
+                // The prefix collaboration recovery reads as an approval.
+                assert_eq!(
+                    message,
+                    format!(
+                        "{APPROVAL_NOTIFICATION_PREFIX}Claude needs your permission to use Bash"
+                    )
+                );
+            }
+            other => panic!("expected NotificationFired, got {other:?}"),
         }
     }
 

@@ -84,15 +84,26 @@ fn reason(agent: &Agent) -> Option<&'static str> {
         AgentState::Stopped => Some("stopped"),
         AgentState::WaitingChoice
             if agent.kind == AgentKind::ClaudeCode
-                && agent.last_notification.as_deref().is_some_and(|message| {
-                    message.starts_with(crate::adapters::claude::APPROVAL_NOTIFICATION_PREFIX)
-                }) =>
+                && agent
+                    .last_notification
+                    .as_deref()
+                    .is_some_and(is_claude_approval) =>
         {
             Some("approval_required")
         }
         AgentState::WaitingInput if agent.last_notification.is_some() => Some("input_required"),
         _ => None,
     }
+}
+
+/// A Claude row's notification says a permission dialog is open: Claude's
+/// own wording (`Notification`, or Tend's notify-only `PermissionRequest`
+/// hook), or Tend's approval card for a Tend-launched task, which is also
+/// the instruction once that card expires. On a Tend task the card and the
+/// notice fire in parallel, so whichever lands last, it reads the same.
+fn is_claude_approval(message: &str) -> bool {
+    message.starts_with(crate::adapters::claude::APPROVAL_NOTIFICATION_PREFIX)
+        || message == crate::provider_approval::OPEN_AGENT
 }
 
 fn missing_binding_reason(
@@ -818,6 +829,108 @@ mod tests {
             .await
             .unwrap()
             .peer_interrupted());
+    }
+
+    #[tokio::test]
+    async fn a_managed_claude_permission_card_reads_as_an_approval_in_either_hook_order() {
+        use crate::adapters::claude::{ClaudeAdapter, Event as ClaudeEvent, Input};
+        use crate::adapters::hook::HookAdapter;
+        use crate::decision_queue::{assemble_queue, PendingItem};
+        use crate::event::NotificationLevel;
+        use crate::provider_approval::{self, Choice};
+        // On a Tend-launched Claude both PermissionRequest hooks run in
+        // parallel: the deciding one (a card, and the row's OPEN_AGENT
+        // notice) and init's notify-only one. Either may land last.
+        for (n, notice_last) in [(0, true), (1, false)] {
+            let store = crate::state::Store::default();
+            let now = OffsetDateTime::now_utc();
+            let id = AgentId {
+                kind: AgentKind::ClaudeCode,
+                session_id: format!("managed-permission-order-{n}"),
+                surface: None,
+                pane: Some(format!("%8{n}")),
+                tmux_socket: None,
+                cwd: None,
+            };
+            store
+                .apply(&AgentEvent::Started {
+                    id: id.clone(),
+                    at: now,
+                })
+                .await;
+            let (lease, answer) =
+                provider_approval::register(id.clone(), "Bash".into(), "{}".into()).unwrap();
+            let card = AgentEvent::NotificationFired {
+                id: id.clone(),
+                level: NotificationLevel::NeedsChoice,
+                message: provider_approval::OPEN_AGENT.into(),
+                at: now,
+            };
+            let input: Input = serde_json::from_value(serde_json::json!({
+                "session_id": id.session_id, "tool_name": "Bash",
+            }))
+            .unwrap();
+            let notice =
+                ClaudeAdapter::normalize(ClaudeEvent::PermissionNotice, input, id.pane.clone());
+            let (first, last) = if notice_last {
+                (&card, &notice)
+            } else {
+                (&notice, &card)
+            };
+            store.apply(first).await;
+            store.apply(last).await;
+
+            let agents = store.snapshot().await;
+            let agent = agents
+                .iter()
+                .find(|a| a.session_id == id.session_id)
+                .unwrap();
+            assert_eq!(agent.state, AgentState::WaitingChoice, "order {n}");
+            assert_eq!(reason(agent), Some("approval_required"), "order {n}");
+            let queue = assemble_queue(&[], &agents, Vec::new(), 10);
+            assert!(
+                queue.items.iter().any(|item| matches!(item,
+                    PendingItem::AgentWaiting(entry) if entry.session_id == id.session_id)),
+                "order {n}: the agent waits in the queue"
+            );
+            let cards = provider_approval::for_agent(agent);
+            assert_eq!(cards.len(), 1, "order {n}: its card, once");
+
+            // The person answers in Tend; Claude runs the tool.
+            assert!(provider_approval::decide(
+                lease.id(),
+                &id.session_id,
+                Choice::AllowOnce
+            ));
+            assert_eq!(answer.await.unwrap(), Choice::AllowOnce);
+            drop(lease);
+            store
+                .apply(&AgentEvent::ToolCompleted {
+                    id: id.clone(),
+                    tool: "Bash".into(),
+                    success: true,
+                    at: now,
+                })
+                .await;
+            let agents = store.snapshot().await;
+            let agent = agents
+                .iter()
+                .find(|a| a.session_id == id.session_id)
+                .unwrap();
+            assert_ne!(agent.state, AgentState::WaitingChoice, "order {n}");
+            assert_eq!(reason(agent), None, "order {n}");
+            assert!(provider_approval::for_agent(agent).is_empty(), "order {n}");
+            let queue = assemble_queue(&[], &agents, Vec::new(), 10);
+            assert!(!queue.items.iter().any(|item| matches!(item,
+                PendingItem::AgentWaiting(entry) if entry.session_id == id.session_id)));
+        }
+        // A card that outlived its hook leaves OPEN_AGENT on the row (and
+        // Claude's own dialog open): still an approval.
+        let mut expired = actor("%9", "expired").await.1;
+        expired.kind = AgentKind::ClaudeCode;
+        expired.state = AgentState::WaitingChoice;
+        expired.last_notification = Some(crate::provider_approval::OPEN_AGENT.into());
+        assert_eq!(reason(&expired), Some("approval_required"));
     }
 
     #[tokio::test]
