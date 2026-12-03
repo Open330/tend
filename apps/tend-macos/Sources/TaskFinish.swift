@@ -216,69 +216,83 @@ struct TaskFinishRow: View {
         guard let owner, !owner.local else { return String(localized: "this Mac") }
         return owner.alias
     }
+    private var bottomID: String { "task-finish|\(identity.id)" }
+    /// Whether a preview, a result or a refusal is open under the buttons.
+    private var shownBelow: Bool { finish.panel != nil || finish.outcome != nil || finish.failure != nil }
+
     var targetID: String { "\(remote ?? "")|\(identity.id)|\(candidates.map(\.alias).joined(separator: ","))" }
 
     var body: some View {
         // A stack, not a Group: a Group's modifiers go to its children, and
         // until the owner answers there are none, so the `.task` that asks
         // it never ran and Create PR… never showed.
-        VStack(alignment: .leading, spacing: 0) {
-            if resolving, !finish.ambiguousOwners.isEmpty {
-                Label(
-                    String(localized: "This task has a record on \(finish.ambiguousOwners.joined(separator: ", ")). Finish it on the host that started it."),
-                    systemImage: "questionmark.circle"
-                )
-                .font(TendType.meta)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            } else if finish.accepted, !resolving || owner != nil {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(.green)
-                        Text("Accepted on \(destination). This task is done.")
-                            .font(TendType.detail.weight(.medium))
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        if finish.loading { ProgressView().controlSize(.small) }
-                        if remote == nil || owner?.mode == "control" {
-                            Button("Create PR…") { Task { await finish.preview("pr", identity, host: remote, model: model) } }
-                                .buttonStyle(.tendSecondary)
-                                .controlSize(.small)
-                                .disabled(finish.loading)
-                                .help(String(localized: "See where the task's branch would be pushed, then open a pull request"))
-                            Button("Clean up…") { Task { await finish.preview("cleanup", identity, host: remote, model: model) } }
-                                .buttonStyle(.tendGhost)
-                                .controlSize(.small)
-                                .disabled(finish.loading)
-                                .help(String(localized: "See what would close and what stays, then close the agents tend started and remove the clean worktree"))
-                        } else {
-                            Text("Ask an operator on \(destination) to finish this task.")
-                                .font(TendType.meta)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    if remote == nil || owner?.mode == "control", let panel = finish.panel { panelView(panel) }
-                    if let outcome = finish.outcome {
-                        HStack(spacing: 6) {
-                            Text(outcome)
-                                .font(TendType.meta)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                            if let url = finish.openedURL {
-                                TaskPullRequestLink(url: url)
+        ScrollViewReader { scroller in
+            VStack(alignment: .leading, spacing: 0) {
+                if resolving, !finish.ambiguousOwners.isEmpty {
+                    Label(
+                        String(localized: "This task has a record on \(finish.ambiguousOwners.joined(separator: ", ")). Finish it on the host that started it."),
+                        systemImage: "questionmark.circle"
+                    )
+                    .font(TendType.meta)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                } else if finish.accepted, !resolving || owner != nil {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(.green)
+                            Text("Accepted on \(destination). This task is done.")
+                                .font(TendType.detail.weight(.medium))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            if finish.loading { ProgressView().controlSize(.small) }
+                            if remote == nil || owner?.mode == "control" {
+                                Button("Create PR…") { Task { await finish.preview("pr", identity, host: remote, model: model) } }
+                                    .buttonStyle(.tendSecondary)
+                                    .controlSize(.small)
+                                    .disabled(finish.loading)
+                                    .help(String(localized: "See where the task's branch would be pushed, then open a pull request"))
+                                Button("Clean up…") { Task { await finish.preview("cleanup", identity, host: remote, model: model) } }
+                                    .buttonStyle(.tendGhost)
+                                    .controlSize(.small)
+                                    .disabled(finish.loading)
+                                    .help(String(localized: "See what would close and what stays, then close the agents tend started and remove the clean worktree"))
+                            } else {
+                                Text("Ask an operator on \(destination) to finish this task.")
+                                    .font(TendType.meta)
+                                    .foregroundStyle(.secondary)
                             }
                         }
+                        if remote == nil || owner?.mode == "control", let panel = finish.panel { panelView(panel) }
+                        if let outcome = finish.outcome {
+                            HStack(spacing: 6) {
+                                Text(outcome)
+                                    .font(TendType.meta)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                if let url = finish.openedURL {
+                                    TaskPullRequestLink(url: url)
+                                }
+                            }
+                        }
+                        if let failure = finish.failure {
+                            Text(failure)
+                                .font(TendType.meta)
+                                .foregroundStyle(.red)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
-                    if let failure = finish.failure {
-                        Text(failure)
-                            .font(TendType.meta)
-                            .foregroundStyle(.red)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .id(bottomID)
                 }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+            // The preview, the result and a refusal open under the row, often
+            // below the panel's fold: bring them (and Commit Them / Create PR)
+            // into view instead of leaving the person to scroll for them.
+            .onChange(of: shownBelow) { shown in
+                guard shown else { return }
+                withAnimation(.easeOut(duration: 0.2)) { scroller.scrollTo(bottomID, anchor: .bottom) }
             }
         }
         .task(id: "\(identity.id)|\(host?.alias ?? "")|\(host?.state ?? "")|\(candidates.map { "\($0.alias):\($0.state)" })|\(refresh)") {
