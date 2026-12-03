@@ -898,6 +898,61 @@ working = ['CUSTOM-SPINNER']
         let wrapped =
             " ❯ No, exit\n   Yes, I trust this\n   folder\n Enter to confirm ·\n Esc to cancel";
         assert_eq!(claude.classify(wrapped), Some(ScreenState::Blocked));
+        // C7-C: a Claude started by hand before Tend was set up has no hooks;
+        // its permission prompt is only on screen (Claude Code 2.1.335).
+        let ask = " ⎿  $ date > stamp.txt\n Bash command\n Write current date to stamp.txt\n╌╌╌╌\n date > stamp.txt\n╌╌╌╌\n Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and always allow access to /tmp/p from this project\n   3. Yes, and switch to auto mode · auto mode handles these prompts for you\n   4. No\n Esc to cancel · Tab to amend";
+        assert_eq!(claude.classify(ask), Some(ScreenState::Blocked));
+        let moved = ask
+            .replace(" ❯ 1. Yes", "   1. Yes")
+            .replace("   4. No", " ❯ 4. No");
+        assert_eq!(claude.classify(&moved), Some(ScreenState::Blocked));
+        let edit = " Do you want to make this edit to a/very/long/path/that/wraps/\n greeting.txt?\n ❯ 1. Yes\n   2. Yes, allow all edits during this session (shift+tab)\n   3. No\n\n Esc to cancel";
+        assert_eq!(claude.classify(edit), Some(ScreenState::Blocked));
+        // Answered, or only quoted in the transcript: the composer is last.
+        let quoted =
+            format!("{ask}\n⏺ Done.\n──────\n❯ \n──────\n  ⏸ manual mode on · ? for shortcuts");
+        assert_ne!(claude.classify(&quoted), Some(ScreenState::Blocked));
+        let prose = "⏺ Do you want to proceed?\n  1. Yes, rename it\n  2. No\n──────\n❯ \n──────\n Esc to cancel? no";
+        assert_ne!(claude.classify(prose), Some(ScreenState::Blocked));
+        // After the answer the composer may hold a ghost suggestion; the
+        // footer tells a running turn from an idle one.
+        let composer = |input: &str, footer: &str| {
+            format!("✻ Drizzling… (1s · ↓ 5 tokens)\n──────\n❯ {input}\n──────\n  ⏸ manual mode on · {footer}")
+        };
+        for input in ["", "commit stamp.txt"] {
+            assert_eq!(
+                claude.classify(&composer(input, "esc to interrupt")),
+                Some(ScreenState::Working)
+            );
+            assert_eq!(
+                claude.classify(&composer(input, "? for shortcuts")),
+                Some(ScreenState::Idle)
+            );
+        }
+        for footer in [
+            "  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents",
+            "  ⏵⏵ accept edits on (shift+tab to cycle)",
+            "? for shortcuts",
+        ] {
+            assert_eq!(
+                claude.classify(&format!("──────\n❯ fix it\n──────\n{footer}")),
+                Some(ScreenState::Idle),
+                "{footer}"
+            );
+        }
+        // Something shaped like a composer over an unknown footer: no
+        // verdict, so a waiting row stays waiting.
+        assert_eq!(
+            claude.classify("──────\n❯ fix it\n──────\n  build output 42 files"),
+            None
+        );
+        assert_eq!(
+            claude.classify(&format!(
+                "{ask}\n──────\n❯ \n──────\n  ⏸ manual mode on · esc to interrupt"
+            )),
+            Some(ScreenState::Working),
+            "an answered prompt in the transcript is not a question"
+        );
         let codex = set.manifest_for_name("codex").unwrap();
         for gate in [
             "Hooks need review\n6 hooks are new or changed.\n› 1. Review hooks\n  2. Trust all and continue\n  3. Continue without trusting\n enter confirm · esc skip",

@@ -67,6 +67,12 @@ choose **Start task**, view existing terminals, or try the demo. First-time
 setup previews and backs up hook and tmux changes. Cancelling setup also
 cancels the launch. The agent keeps its own permission prompts and Tend
 opens its pane when a first-run or trust question needs an answer.
+Already working in tmux? `tend watch` and `tend status` start Tend's
+daemon on first use and pick up the Claude Code and Codex you started
+yourself, with no setup: their questions reach Your turn and `tend go`
+takes you to the pane. Nothing in your tmux is renamed or restarted.
+`tend init --component claude-hooks,codex-hooks` (shown before it is
+applied) adds their hooks for richer detail.
 Run `tend --help --all` for the full command list. MCP is optional. The
 terminal tools need tmux 3.x (or herdr) on macOS or Linux, or
 rmux on Windows 11; see [Platforms](#platforms).

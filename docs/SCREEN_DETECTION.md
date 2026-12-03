@@ -141,6 +141,27 @@ task drives that synthetic row to `Stopped` via `synthetic::stop_synthetic_row`
 (the shell is alive, so the reconciler won't reap it; the row isn't `Stopped`,
 so GC won't evict it). Pane *close* is still handled by the reconciler as usual.
 
+## Agents started before Tend (C7-C)
+
+A Claude Code or Codex someone typed into their own shell before installing
+Tend has no hooks, so the screen is its only signal until `tend init
+--component claude-hooks,codex-hooks` (Claude picks the hooks up live; Codex
+asks to trust them and needs a restart). For these panes:
+
+- **Discovery.** The pane process is the person's shell. tmux on macOS names
+  the foreground process by its file, so Claude's native install shows as
+  `2.1.335` (`claude/versions/2.1.335`); a version-named foreground command
+  is walked like a wrapper and its `claude` child found. npm Codex shows as
+  `node` and is found the same way.
+- **The bundled `claude` manifest** reads Claude's permission prompt
+  (`Do you want to …?` / `1. Yes` / `Esc to cancel` last on screen) as
+  `blocked`, and the composer with its mode footer as `working`
+  (`esc to interrupt`) or `idle`, so an answered question leaves Your turn
+  even when the composer holds a suggestion.
+
+`scripts/first-run-real/existing-tmux.sh` checks this with real providers in
+a private tmux: names, PIDs, tmux options and keys must be unchanged.
+
 ## Attention refinement (the one exception)
 
 Hook-authoritative precedence has exactly one carve-out. An agent CLI whose
