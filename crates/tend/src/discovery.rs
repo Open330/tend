@@ -224,9 +224,7 @@ fn discover_from_panes_cached(
     foreground: &dyn Fn(&PaneInfo) -> Option<u32>,
 ) -> Vec<Discovered> {
     let wrapper = |p: &PaneInfo| {
-        classify_command(&p.current_command).is_none()
-            && p.pane_pid != 0
-            && (is_agent_wrapper(p) || is_version_named(&p.current_command))
+        classify_command(&p.current_command).is_none() && p.pane_pid != 0 && is_agent_wrapper(p)
     };
     // Answer what the cache can, and walk the table only for the rest.
     let mut known: HashMap<&str, Option<AgentKind>> = HashMap::new();
@@ -245,23 +243,13 @@ fn discover_from_panes_cached(
         .filter(|p| wrapper(p) && !known.contains_key(p.pane_id.as_str()))
         .collect();
     if !missing.is_empty() {
-        // A version-named pane asks its own tty, never the whole table.
-        let table = missing
-            .iter()
-            .any(|p| !is_version_named(&p.current_command))
-            .then(read_table);
+        let table = read_table();
         let mut cache = cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         cache.expire(now);
         for p in missing {
-            let found = if is_version_named(&p.current_command) {
-                foreground(p).map(|pid| (AgentKind::ClaudeCode, pid))
-            } else {
-                table
-                    .as_ref()
-                    .and_then(|table| classify_descendants_in_table(p.pane_pid, table))
-            };
+            let found = classify_descendants_in_table(p.pane_pid, &table);
             cache.record(p.pane_pid, &p.current_command, found, now);
             known.insert(p.pane_id.as_str(), found.map(|(kind, _)| kind));
         }
@@ -272,6 +260,15 @@ fn discover_from_panes_cached(
         .filter_map(|p| {
             classify_pane_root(p)
                 .or_else(|| known.get(p.pane_id.as_str()).copied().flatten())
+                // Claude typed into a shell: asked of the pane's own tty on
+                // every pass, never cached, since the foreground job can
+                // change while the same shell and version name stay.
+                .or_else(|| {
+                    (p.pane_pid != 0 && is_version_named(&p.current_command))
+                        .then(|| foreground(p))
+                        .flatten()
+                        .map(|_| AgentKind::ClaudeCode)
+                })
                 .map(|kind| Discovered {
                     pane: p.clone(),
                     kind,
@@ -882,6 +879,34 @@ mod tests {
         let cache = std::sync::Mutex::new(WrapperCache::default());
         assert!(
             discover_from_panes_cached(&panes, &cache, now, &|_| true, &read, &|_| None).is_empty()
+        );
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn a_version_named_pane_is_checked_again_on_every_pass() {
+        use std::cell::Cell;
+        // Claude in front, then sent to the background while another job of
+        // the same version name comes to the front: same shell pid, same
+        // command, the old Claude pid still alive.
+        let in_front = Cell::new(true);
+        let foreground = |_: &PaneInfo| in_front.get().then_some(4_000_001);
+        let panes = [PaneInfo {
+            pane_pid: 4_000_000,
+            ..pane("%2", "2.1.335")
+        }];
+        let cache = std::sync::Mutex::new(WrapperCache::default());
+        let start = std::time::Instant::now();
+        let read = ProcessTable::default;
+        assert_eq!(
+            discover_from_panes_cached(&panes, &cache, start, &|_| true, &read, &foreground).len(),
+            1
+        );
+        in_front.set(false);
+        let later = start + std::time::Duration::from_secs(3);
+        assert!(
+            discover_from_panes_cached(&panes, &cache, later, &|_| true, &read, &foreground)
+                .is_empty()
         );
     }
 

@@ -112,14 +112,24 @@ def pane_state(pane):
 
 
 def waiting_rows():
-    """Every agent row waiting on the person, paneless ones included."""
+    """Every agent row waiting on the person, paneless ones included; None
+    when the read fails or is not the expected list of rows."""
     code, text = tend("agents", "--json")
+    if code != 0:
+        return None
     try:
-        rows = json.loads(text) if code == 0 else []
+        rows = json.loads(text)
     except json.JSONDecodeError:
         return None
-    rows = rows.get("agents", []) if isinstance(rows, dict) else rows
-    return [r for r in rows if r.get("state") in ("waiting_input", "waiting_choice")]
+    if not isinstance(rows, list) or not all(isinstance(r, dict) and "state" in r for r in rows):
+        return None
+    return [r for r in rows if r["state"] in ("waiting_input", "waiting_choice")]
+
+
+def on_pane(row, pane):
+    """The row is the person's pane: same pane id on the person's server."""
+    socket = row.get("tmux_socket") or ""
+    return row.get("pane") == pane and (socket == "person" or socket.endswith("/person"))
 
 
 def client_pane():
@@ -279,9 +289,11 @@ def ask(name, leg):
     seen = wait(lambda: pane_state(pane) in ("waiting_input", "waiting_choice"), 30)
     mark(f"{name}_{leg}_in_your_turn", round(time.time() - base, 1))
     check(f"{name} {leg}: question reaches Your turn", seen)
-    rows = waiting_rows() or []
-    check(f"{name} {leg}: one waiting row, on the pane", len(rows) == 1 and pane in json.dumps(rows[0]),
-          f"{len(rows)} waiting: " + ", ".join(str(r.get("pane_id") or r.get("pane")) for r in rows))
+    rows = waiting_rows()
+    check(f"{name} {leg}: one waiting row, on the pane",
+          rows is not None and len(rows) == 1 and on_pane(rows[0], pane),
+          "read failed" if rows is None else f"{len(rows)} waiting: " + ", ".join(
+              f"{r.get('tmux_socket')}:{r.get('pane')}" for r in rows))
     # The person is back in their shell and asks Tend to take them there.
     tm("select-window", "-t", SHELL_PANE)
     tm("select-pane", "-t", SHELL_PANE)
@@ -299,7 +311,7 @@ def ask(name, leg):
         state = pane_state(pane)
         rows = waiting_rows()
         return (state is not None and state not in ("waiting_input", "waiting_choice")
-                and rows is not None and not any(pane in json.dumps(r) for r in rows))
+                and rows is not None and not any(on_pane(r, pane) for r in rows))
 
     cleared = wait(gone, 30)
     mark(f"{name}_{leg}_cleared", round(time.time() - answered, 1))
