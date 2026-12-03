@@ -28,6 +28,9 @@ const HOOK_EVENTS: &[(&str, &str)] = &[
     ("PreToolUse", "pre_tool_use"),
     ("PostToolUse", "post_tool_use"),
     ("Notification", "notification"),
+    // Notify only (C7-C): the dialog reaches Your turn as it opens, and
+    // `Notification` stays as the fallback for a Claude without this event.
+    ("PermissionRequest", "permission_notice"),
     ("Stop", "stop"),
     ("SessionEnd", "session_end"),
 ];
