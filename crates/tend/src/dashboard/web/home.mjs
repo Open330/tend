@@ -41,6 +41,8 @@ const state = {
   turnFilter: "all",
   allTurns: false,
   olderBatch: null,
+  turnBatch: null,
+  collapsedTurn: new Set(),
   olderSuggestion: null,
   layout: "emphasis",
   /// Which page of the shell is showing: home, explore or settings.
@@ -1381,6 +1383,110 @@ function filterTurnLane(data) {
   };
 }
 
+function openTurnBatch(units, label) {
+  const cards = units.filter(u => u.triage).map(u => ({
+    target: u.triage, title: tx(u.title), waiting: u.canWaitOutside,
+  }));
+  state.turnBatch = { cards, label, selected: new Set(cards.map(c => c.target.authority)),
+    recheck: "", busy: false, receipts: new Map() };
+  render();
+}
+
+async function submitTurnBatch(batch, action) {
+  const cards = batch.cards.filter(c => batch.selected.has(c.target.authority));
+  batch.busy = true;
+  render();
+  try {
+    for (let i = 0; i < cards.length; i += 8) {
+      const receipts = await write("/api/decisions/triage", { cards: cards.slice(i, i + 8).map(c => c.target), action });
+      if (state.turnBatch !== batch) return;
+      for (const receipt of receipts) batch.receipts.set(receipt.authority, receipt.error || S.triageSaved);
+    }
+  } catch (error) {
+    if (error.auth) return lostAccess(error);
+    batch.error = error.message;
+  } finally {
+    batch.busy = false;
+    if (state.turnBatch === batch) { await refresh(); render(); }
+  }
+}
+
+function turnBatchPanel(batch) {
+  const box = el("section", "composer");
+  box.append(el("strong", null, batch.label));
+  if (batch.receipts.size || batch.error) {
+    for (const card of batch.cards) {
+      const receipt = batch.receipts.get(card.target.authority);
+      if (receipt) box.append(el("div", "meta", card.title + " · " + receipt));
+    }
+    if (batch.error) box.append(el("div", "flag", batch.error));
+  } else {
+    const selectAll = batch.selected.size !== batch.cards.length;
+    box.append(button(selectAll ? S.selectAllCards : S.clearCards, () => {
+      batch.selected = new Set(selectAll ? batch.cards.map(c => c.target.authority) : []);
+      render();
+    }, "btn ghost small"));
+    for (const card of batch.cards) {
+      const label = el("label", "row");
+      const check = el("input");
+      check.type = "checkbox";
+      check.checked = batch.selected.has(card.target.authority);
+      check.onchange = () => {
+        if (check.checked) batch.selected.add(card.target.authority);
+        else batch.selected.delete(card.target.authority);
+        render();
+      };
+      label.append(check, el("span", null, card.title));
+      box.append(label);
+    }
+    const date = el("input");
+    date.type = "datetime-local";
+    date.value = batch.recheck;
+    date.oninput = () => { batch.recheck = date.value; };
+    const label = el("label", null, S.recheck);
+    label.append(date);
+    const picked = batch.cards.filter(c => batch.selected.has(c.target.authority));
+    const wait = button(S.outside, () => submitTurnBatch(batch, { waiting: {
+      recheck_at: (batch.recheck ? new Date(batch.recheck) : new Date(Date.now() + 30 * 86400000)).toISOString(),
+    } }), "btn small");
+    wait.disabled = !picked.some(c => c.waiting);
+    const snooze = button(S.snoozeProject, () => submitTurnBatch(batch, "snooze_project"), "btn small");
+    snooze.disabled = !picked.some(c => c.target.project_revision);
+    box.append(label, wait, snooze, el("small", null, S.projectReturns));
+  }
+  box.append(button(S.pairClose, () => { state.turnBatch = null; render(); }, "btn ghost small"));
+  if (batch.busy) for (const control of box.querySelectorAll("input,button")) control.disabled = true;
+  return box;
+}
+
+function renderTurnGroup(body, group) {
+  const project = group.project === TEND_PROJECT ? S.fromTend : group.project || S.noProject;
+  const hosts = new Map();
+  for (const unit of group.units) {
+    if (!hosts.has(unit.host)) hosts.set(unit.host, []);
+    hosts.get(unit.host).push(unit);
+  }
+  for (const [host, units] of hosts) {
+    const key = JSON.stringify([group.project, host]);
+    const label = [project, host].filter(Boolean).join(" · ");
+    const closed = state.collapsedTurn.has(key);
+    const header = el("div", "project");
+    const toggle = button(label + " (" + units.length + ")", () => {
+      if (closed) state.collapsedTurn.delete(key); else state.collapsedTurn.add(key);
+      render();
+    }, "btn ghost small", closed ? "right" : "down");
+    toggle.setAttribute("aria-expanded", String(!closed));
+    header.append(toggle);
+    if (units.some(u => u.triage) && canDecide()) {
+      const triage = button(S.triage, () => openTurnBatch(units, label), "btn ghost small");
+      triage.disabled = Boolean(state.turnBatch?.busy);
+      header.append(triage);
+    }
+    body.append(header);
+    if (!closed) for (const unit of units) body.append(unitCard(unit));
+  }
+}
+
 function renderLane(lane, data) {
   const [title, sub, empty] = LANE_WORDS[lane];
   // Anything to show, folded or not: Finished's count is its main list
@@ -1427,8 +1533,16 @@ function renderLane(lane, data) {
   if (filtered && !data.groups.length && ![data.older, data.overdue, data.deferred, data.account, data.waiting].some((units) => units?.length)) {
     body.append(el("div", "lane-empty", S.noMatchingDecisions));
   }
+  if (lane === "needsYou" && state.turnBatch && canDecide()) body.append(turnBatchPanel(state.turnBatch));
   const several = data.groups.length > 1;
+  if (lane === "needsYou" && canDecide() && !state.turnBatch) {
+    const shown = data.groups.flatMap(g => g.units);
+    if (shown.some(u => u.triage) && new Set(shown.map(u => JSON.stringify([u.project, u.host]))).size > 1) {
+      body.append(button(S.selectCards, () => openTurnBatch(shown, S.yourTurn), "btn ghost small"));
+    }
+  }
   for (const group of data.groups) {
+    if (lane === "needsYou") { renderTurnGroup(body, group); continue; }
     if (several) {
       const header = el("div", "project");
       const system = group.project === TEND_PROJECT;
@@ -1618,6 +1732,7 @@ function cantAnswerReport() {
 }
 
 function clearOlderPreview() {
+  if (!state.turnBatch?.busy) state.turnBatch = null;
   if (state.olderBatch?.request.action === "preview") state.olderBatch = null;
 }
 
@@ -3647,6 +3762,7 @@ function showReadOnly(access, fleet) {
   const hadPrivate = !state.readOnly && Boolean(state.data.server || state.data.decisions || state.data.history || operatorAccess(state.data.access));
   if (hadPrivate) dropPrivate();
   state.lost = false;
+  state.turnBatch = null;
   state.readOnly = true;
   state.data = { decisions: null, history: null, fleet: fleet?.status === "fulfilled" ? fleet.value : null, access, server: null };
   state.errors = { decisions: null, history: null, fleet: fleet?.status === "rejected" && !fleet.reason?.auth ? fleet.reason.message : null };
@@ -3681,6 +3797,7 @@ function dropPrivate() {
   state.evidence.clear();
   evidenceBoxes.clear();
   unfiltered = { key: null, generation: null, decisions: [] };
+  state.turnBatch = null;
   state.lost = true;
   state.drafts.clear();
   state.replyDrafts.clear();

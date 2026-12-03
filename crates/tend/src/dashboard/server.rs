@@ -540,6 +540,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/decisions/keep", post(super::decisions::keep_handler))
         .route("/api/decisions/seen", post(super::decisions::seen_handler))
         .route("/api/decisions/later", post(super::home::later_handler))
+        .route("/api/decisions/triage", post(super::outside::batch_handler))
         .route("/api/decisions/outside", post(super::outside::handler))
         .route("/api/decisions/older", post(super::older::handler))
         .route("/api/decisions/turn", get(super::home::turn_handler))

@@ -561,6 +561,7 @@ impl Hosted<'_> {
             "owner": self.owner(),
             "state": str_of(self.agent, "state"),
             "state_entered_at": str_of(self.agent, "state_entered_at"),
+            "last_activity_at": str_of(self.agent, "last_activity_at"),
             "status": self.status.label(self.agent),
             "needs_attention": self.status.needs_attention(),
             "pane": self.pane_id(),
@@ -2556,6 +2557,7 @@ pub fn host_from_snapshot(snapshot: &Value) -> BoardHost {
 
 #[cfg(feature = "dashboard")]
 mod later;
+pub mod triage;
 #[cfg(feature = "dashboard")]
 pub(crate) use later::{cards, queue_counts, scope_queue};
 #[cfg(feature = "dashboard")]

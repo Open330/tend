@@ -1083,12 +1083,13 @@ struct FleetTurnSummary: Decodable, Equatable, Sendable {
         let revision: String
         let older: Bool?
         let overdue: Bool?
+        var triage: TurnTriageTarget?
         var canWaitOutside: Bool?
         var authority: String?
         var generation: UInt64?
         var recheckAt: String?
         enum CodingKeys: String, CodingKey {
-            case lane, revision, older, overdue, authority, generation
+            case lane, revision, older, overdue, authority, generation, triage
             case canWaitOutside = "can_wait_outside"
             case recheckAt = "recheck_at"
         }
@@ -1159,6 +1160,7 @@ struct TendIPCResponse: Decodable, Sendable {
     let reviewItem: TendReviewItem?
     let decisionQueue: TendLenient<TendPendingQueue>?
     var homeTurn: TendLenient<FleetTurnSummary>? = nil
+    var homeTriage: [TurnTriageReceipt]? = nil
     var homeOlder: TendLenient<TendOlderOutcome>? = nil
     let decisionHistory: TendLenient<TendDecisionHistory>?
     /// `review_evidence_diff`'s answer (`review_evidence_diff_v1`).
@@ -1191,6 +1193,7 @@ struct TendIPCResponse: Decodable, Sendable {
         case reviewItem = "review_item"
         case decisionQueue = "decision_queue"
         case homeTurn = "home_turn"
+        case homeTriage = "home_triage"
         case homeOlder = "home_older"
         case decisionHistory = "decision_history"
         case reviewEvidenceDiff = "review_evidence_diff"
@@ -1767,6 +1770,15 @@ actor TendIPCClient {
     func setOutside(_ card: TendOutsideCard, recheck: Date?, note: String) async throws {
         _ = try await call(["protocol": Self.protocolVersion, "kind": "home_outside",
                             "request": card.wire(recheck: recheck, note: note)], timeout: 35)
+    }
+
+    func homeTriage(_ cards: [TurnTriageTarget], action: TurnTriageAction) async throws -> [TurnTriageReceipt] {
+        let response = try await call(["protocol": Self.protocolVersion, "kind": "home_triage",
+                                       "request": action.wire(cards: cards)], timeout: 35)
+        guard let receipts = response.homeTriage else {
+            throw TendIPCError.server(String(localized: "Missing triage receipts"))
+        }
+        return receipts
     }
 
     func homeOlder(_ request: TendOlderRequest) async throws -> TendOlderOutcome {

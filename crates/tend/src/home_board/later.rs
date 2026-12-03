@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use time::{Duration, OffsetDateTime};
 use tokio::sync::Mutex;
 
+use super::triage::{Receipt, Target};
 use super::{format_time, grouped, parse_time, str_of};
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
@@ -131,6 +132,66 @@ impl Store {
         .map_err(|error| error.to_string())?
     }
 
+    /// Save all eligible project snoozes in one atomic operator-store update.
+    pub(super) async fn snooze(
+        &self,
+        board: &Value,
+        actor: &str,
+        targets: Vec<Target>,
+    ) -> Result<Vec<Receipt>, String> {
+        let now = OffsetDateTime::now_utc();
+        let eligible: HashMap<_, _> = cards(board, "needs_you")
+            .filter_map(|card| Some((str_of(&card["triage"], "authority")?, card)))
+            .collect();
+        let mut changes = Vec::new();
+        let mut receipts = Vec::new();
+        for target in targets {
+            let mark = eligible.get(target.authority.as_str()).and_then(|card| {
+                let stamp = str_of(&card["triage"], "project_revision")?;
+                if target.project_revision.as_deref() != Some(stamp)
+                    || card["later_revision"] != target.revision
+                {
+                    return None;
+                }
+                let until = (now + Duration::days(30))
+                    .min(deadline(card).unwrap_or(now + Duration::days(30)));
+                (until > now).then(|| Mark {
+                    revision: stamp.to_owned(),
+                    until: Some(until),
+                })
+            });
+            let error = if let Some(mark) = mark {
+                changes.push((target.authority.clone(), mark));
+                None
+            } else {
+                Some("project changed or this card cannot be snoozed; refresh Your turn".into())
+            };
+            receipts.push(Receipt {
+                authority: target.authority,
+                error,
+            });
+        }
+        if !changes.is_empty() {
+            let store = self.clone();
+            let actor = actor.to_owned();
+            tokio::spawn(async move {
+                let mut operators = store.operators.lock().await;
+                let mut updated = operators.clone();
+                let marks = updated.entry(actor).or_default();
+                marks.retain(|_, mark| mark.until.is_none_or(|end| end > now));
+                for (authority, mark) in changes {
+                    marks.insert(format!("snooze:{authority}"), mark);
+                }
+                store.persist(&updated).await?;
+                *operators = updated;
+                Ok::<_, String>(())
+            })
+            .await
+            .map_err(|error| error.to_string())??;
+        }
+        Ok(receipts)
+    }
+
     pub(super) async fn record(
         &self,
         board: &Value,
@@ -178,6 +239,7 @@ impl Store {
             let mut updated = operators.clone();
             let marks = updated.entry(actor).or_default();
             marks.retain(|_, mark| mark.until.is_none_or(|end| end > now));
+            marks.remove(&format!("snooze:{}", public_id(&authority)));
             if request.choice.is_some() {
                 marks.insert(authority, Mark { revision, until });
             } else {
@@ -218,7 +280,7 @@ fn project_for_scope(mut card: Value, decide_only: bool) -> Value {
             "type": "decision", "id": authority, "authority": authority,
             "later_revision": card["later_revision"], "deferred_until": card["deferred_until"],
             "host": card["focus"]["host"], "local": card["focus"]["local"],
-            "mine": card["mine"],
+            "mine": card["mine"], "triage": card["triage"],
             "entry": waiting, "actionable": false, "needs_account": card["needs_account"],
         });
     }
@@ -227,6 +289,13 @@ fn project_for_scope(mut card: Value, decide_only: bool) -> Value {
         fields.remove("project");
         fields.remove("asker");
         fields.remove("folded_wait");
+    }
+    if let Some(project) = card["entry"]["workspace_id"]
+        .as_str()
+        .or_else(|| card["entry"]["target"]["workspace"].as_str())
+        .map(str::to_owned)
+    {
+        card["project"] = json!(project);
     }
     card
 }
@@ -294,6 +363,75 @@ fn older(card: &Value, now: OffsetDateTime) -> bool {
             .or_else(|| str_of(card, "since")),
     )
     .is_some_and(|at| crate::collaboration::older::is_old(at, now))
+}
+
+// Sort by identity so a relay refresh or a different listing order cannot wake a project.
+fn project_activity(board: &Value) -> HashMap<String, String> {
+    let mut projects: HashMap<&str, Vec<String>> = HashMap::new();
+    for lane in ["needs_you", "fyi", "running", "finished"] {
+        for card in cards(board, lane) {
+            let Some(project) = str_of(card, "project") else {
+                continue;
+            };
+            let agents = ["agents", "helpers"]
+                .into_iter()
+                .flat_map(|field| card[field].as_array().into_iter().flatten())
+                .map(|agent| {
+                    json!([
+                        agent["id"],
+                        agent["state"],
+                        agent["state_entered_at"],
+                        agent["last_activity_at"]
+                    ])
+                    .to_string()
+                });
+            projects.entry(project).or_default().extend(agents);
+            projects.entry(project).or_default().push(
+                json!([
+                    lane,
+                    identity(card),
+                    revision(card),
+                    card["last_change"],
+                    card["entry"]["updates"],
+                    card["last_turn"],
+                    card["folded_wait"],
+                    card["revision"]
+                ])
+                .to_string(),
+            );
+        }
+    }
+    for item in ["backlog", "scheduled"]
+        .into_iter()
+        .flat_map(|key| board[key].as_array().into_iter().flatten())
+    {
+        if let Some(project) = str_of(item, "project") {
+            projects.entry(project).or_default().push(item.to_string());
+        }
+    }
+    projects
+        .into_iter()
+        .map(|(project, mut events)| {
+            events.sort_unstable();
+            (
+                project.to_owned(),
+                public_id(&json!([project, events]).to_string()),
+            )
+        })
+        .collect()
+}
+
+fn project_mark<'a>(
+    marks: Option<&'a Marks>,
+    card: &Value,
+    stamp: Option<&String>,
+    now: OffsetDateTime,
+) -> Option<&'a Mark> {
+    let mark = marks?.get(&format!("snooze:{}", public_id(identity(card)?)))?;
+    (Some(&mark.revision) == stamp
+        && mark.until.is_some_and(|at| at > now)
+        && deadline(card).is_none_or(|at| at > now))
+    .then_some(mark)
 }
 
 fn active_mark<'a>(
@@ -428,6 +566,35 @@ fn take_host_audiences(board: &mut Value) -> HashMap<String, Value> {
     audiences
 }
 
+fn attach_triage(
+    card: &mut Value,
+    project: Option<&String>,
+    decide_only: bool,
+    now: OffsetDateTime,
+) {
+    // A decide-only device groups by a workspace already declared in the question or review.
+    // It never learns a project inferred from private agent or checkout metadata.
+    let declared = card["entry"]["workspace_id"]
+        .as_str()
+        .or_else(|| card["entry"]["target"]["workspace"].as_str());
+    let can_snooze = !card["system"].as_bool().unwrap_or(false)
+        && card["entry"]["action"] != "approval"
+        && card["focus"]["state"] != "error"
+        && card["focus"]["state"] != "waiting_choice"
+        && card["provider_approvals"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+        && deadline(card).is_none_or(|at| at > now)
+        && (!decide_only || declared.is_some_and(|name| card["project"] == name));
+    if card.pointer("/entry/unanswerable").is_none() && card["needs_account"] != true {
+        card["triage"] = json!(Target {
+            authority: public_id(identity(card).unwrap_or_default()),
+            revision: revision(card),
+            project_revision: project.filter(|_| can_snooze).cloned(),
+        });
+    }
+}
+
 fn apply(
     board: &mut Value,
     marks: Option<&Marks>,
@@ -435,6 +602,7 @@ fn apply(
     person: Option<&str>,
     now: OffsetDateTime,
 ) {
+    let projects = project_activity(board);
     let audiences = take_host_audiences(board);
     let mut deferred = Vec::new();
     let mut turn = Vec::new();
@@ -466,9 +634,13 @@ fn apply(
             let audience = host.as_str().and_then(|h| audiences.get(h));
             card["mine"] = json!(in_mine(&card, audience, person, decide_only, now));
         }
+        let project = str_of(&card, "project").and_then(|name| projects.get(name));
+        attach_triage(&mut card, project, decide_only, now);
         if waits_outside(&card, now) {
             waiting.push(project_for_scope(card, decide_only));
-        } else if let Some(mark) = active_mark(marks, &card, now) {
+        } else if let Some(mark) =
+            active_mark(marks, &card, now).or_else(|| project_mark(marks, &card, project, now))
+        {
             card["deferred_until"] = json!(format_time(
                 mark.until.into_iter().chain(deadline(&card)).min()
             ));
@@ -501,6 +673,7 @@ fn apply(
     board["turn_targeting"] = json!(person.is_some());
     board["person_targeting"] = json!(person.is_some());
     board["bulk_older"] = json!(true);
+    board["batch_triage"] = json!(true);
     board["older_suggestions"] = json!(true);
     board["counts"]["your_turn"] = json!(your_turn);
     board["counts"]["actionable"] = json!(actionable);
@@ -554,6 +727,7 @@ pub fn turn_summary(board: &Value, details: bool) -> Value {
             let entry = &card["entry"];
             let mut summary = json!({
                 "lane": lane, "revision": card["later_revision"],
+                "triage": card["triage"], "project": card["project"], "system": card["system"],
                 "older": card["older"],
                 "overdue": card["overdue"],
                 "request_id": entry["request_id"],
@@ -605,7 +779,7 @@ pub fn turn_summary(board: &Value, details: bool) -> Value {
         .collect();
     json!({
         "bulk_older": board["bulk_older"], "older_suggestions": board["older_suggestions"],
-        "counts": board["counts"], "cards": cards, "partial_hosts": partial_hosts,
+        "batch_triage": board["batch_triage"], "counts": board["counts"], "cards": cards, "partial_hosts": partial_hosts,
         "has_remote_hosts": has_remote_hosts, "local_partial": local_partial,
     })
 }
@@ -627,6 +801,7 @@ pub(crate) fn queue_counts(
     let mut hosts = BTreeMap::new();
     let mut waiting = 0;
     let mut decide_now = 0;
+    let mut deferred = 0;
     for lane in [
         "needs_you",
         "fyi",
@@ -670,6 +845,7 @@ pub(crate) fn queue_counts(
             *actions.entry(action).or_insert(0usize) += 1;
             *ages.entry(age).or_insert(0usize) += 1;
             waiting += usize::from(lane == "waiting_on_you");
+            deferred += usize::from(lane == "deferred");
             decide_now += usize::from(lane == "needs_you" && entry.get("unanswerable").is_none());
         }
     }
@@ -681,7 +857,7 @@ pub(crate) fn queue_counts(
             str_of(host, "alias").is_some_and(selected) && incomplete_decision_host(host)
         })
         .count();
-    json!({"decide_now": decide_now, "waiting_on_you": waiting, "safe_older": eligible, "partial_hosts": partial,
+    json!({"decide_now": decide_now, "deferred": deferred, "waiting_on_you": waiting, "safe_older": eligible, "partial_hosts": partial,
            "by_kind": kinds, "by_action": actions, "by_age": ages, "by_host": hosts})
 }
 

@@ -222,6 +222,27 @@ pub(super) async fn handle(
     let pending_audit = &mut turn.pending_audit;
     let response = match body {
         #[cfg(feature = "dashboard")]
+        RequestBody::HomeTriage { request } => {
+            *kind = "home_triage";
+            if let Some(error) = refuse_agent_caller(ctx, conn, "Batch triage").await {
+                return Ok(Flow::Respond(Response::err(error)));
+            }
+            match &ctx.home_state {
+                Some(state) => match Box::pin(crate::dashboard::outside::batch(
+                    state, "owner", false, request,
+                ))
+                .await
+                {
+                    Ok(receipts) => Response {
+                        home_triage: Some(receipts.into_boxed_slice()),
+                        ..Response::ok()
+                    },
+                    Err(error) => Response::err(error),
+                },
+                None => Response::err("Home is not available"),
+            }
+        }
+        #[cfg(feature = "dashboard")]
         RequestBody::HomeWhy { hosts } => {
             *kind = "home_why";
             match &ctx.home_state {

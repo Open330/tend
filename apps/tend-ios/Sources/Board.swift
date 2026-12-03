@@ -186,6 +186,7 @@ struct BoardSource: Decodable, Hashable, Sendable {
 struct LaterCard: Identifiable, Hashable, Sendable {
     let id: String
     let revision: String
+    var triage: TurnTriageTarget? = nil
 }
 
 struct BoardRun: Decodable, Hashable, Sendable {
@@ -236,7 +237,7 @@ struct BoardUnit: Decodable, Hashable, Sendable, Identifiable {
     let mine: Bool
 
     enum CodingKeys: String, CodingKey {
-        case id, lane, title, headline, stages, repo, agents, helpers, focus, since, recent, reviewed, source, authority, runs, mine
+        case id, lane, title, headline, stages, repo, agents, helpers, focus, since, recent, reviewed, source, authority, runs, mine, triage
         case laterRevision = "later_revision"
         case providerApprovals = "provider_approvals"
         case hasProviderApproval = "has_provider_approval"
@@ -267,7 +268,8 @@ struct BoardUnit: Decodable, Hashable, Sendable, Identifiable {
         id = decodedID
         let authority = (try? values.decodeIfPresent(String.self, forKey: .authority)) ?? nil
         let laterRevision = (try? values.decodeIfPresent(String.self, forKey: .laterRevision)) ?? nil
-        later = laterRevision.map { LaterCard(id: authority ?? decodedID, revision: $0) }
+        let triage = try? values.decode(TurnTriageTarget.self, forKey: .triage)
+        later = laterRevision.map { LaterCard(id: authority ?? decodedID, revision: $0, triage: triage) }
         lane = switch (try? values.decodeIfPresent(String.self, forKey: .lane)) ?? nil {
         case "needs_you": .yourTurn
         case "finished": .finished
@@ -477,6 +479,23 @@ enum BoardItem: Hashable, Sendable, Identifiable {
         }
     }
 
+    var triageHost: String {
+        switch self {
+        case .unit(let unit): unit.hosts.first ?? "local"
+        case .decision(let decision): decision.host
+        }
+    }
+
+    var triageRow: TurnTriageRow? {
+        guard let target = later?.triage else { return nil }
+        switch self {
+        case .unit(let unit): return TurnTriageRow(target: target, title: unit.titleText, canWait: false)
+        case .decision(let decision):
+            let canWait = if case .question(let q) = decision.kind { q.canWaitOutside == true } else { false }
+            return TurnTriageRow(target: target, title: decision.title, canWait: canWait)
+        }
+    }
+
     var later: LaterCard? {
         switch self {
         case .unit(let unit): unit.later
@@ -497,7 +516,8 @@ struct BoardGroup: Hashable, Sendable, Identifiable {
     let system: Bool
     let items: [BoardItem]
 
-    var id: String { system ? "\u{0}system" : project ?? "" }
+    var host: String? = nil
+    var id: String { (system ? "\u{0}system" : project ?? "") + (host.map { "\u{0}" + $0 } ?? "") }
 }
 
 /// Home's numbers as tendd counts them (`counts`, apps/shared/Design/
@@ -639,7 +659,7 @@ struct DeviceHome: Decodable, Hashable, Sendable {
         }
 
         private enum Keys: String, CodingKey {
-            case kind, host, actionable, attention, authority, older, overdue, mine
+            case kind, host, actionable, attention, authority, older, overdue, mine, triage
             case laterRevision = "later_revision"
         }
 
@@ -647,7 +667,8 @@ struct DeviceHome: Decodable, Hashable, Sendable {
             let values = try decoder.container(keyedBy: Keys.self)
             let authority = (try? values.decodeIfPresent(String.self, forKey: .authority)) ?? nil
             let revision = (try? values.decodeIfPresent(String.self, forKey: .laterRevision)) ?? nil
-            later = authority.flatMap { id in revision.map { LaterCard(id: id, revision: $0) } }
+            let triage = try? values.decode(TurnTriageTarget.self, forKey: .triage)
+            later = authority.flatMap { id in revision.map { LaterCard(id: id, revision: $0, triage: triage) } }
             older = (try? values.decodeIfPresent(Bool.self, forKey: .older)) ?? false
             mine = (try? values.decodeIfPresent(Bool.self, forKey: .mine)) ?? false
             overdue = (try? values.decodeIfPresent(Bool.self, forKey: .overdue)) ?? false

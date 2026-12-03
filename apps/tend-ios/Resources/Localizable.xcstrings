@@ -1,6 +1,86 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "Triage group…": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "그룹 정리…"
+          }
+        }
+      }
+    },
+    "Select cards…": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "카드 선택…"
+          }
+        }
+      }
+    },
+    "Snooze this project until I’m back": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "돌아올 때까지 이 프로젝트 미루기"
+          }
+        }
+      }
+    },
+    "Returns on project activity, the deadline, or after 30 days.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "프로젝트 활동이 있거나 마감 시각 또는 30일이 지나면 다시 표시됩니다."
+          }
+        }
+      }
+    },
+    "Select all": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "모두 선택"
+          }
+        }
+      }
+    },
+    "Clear selection": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "선택 해제"
+          }
+        }
+      }
+    },
+    "Saved": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "저장됨"
+          }
+        }
+      }
+    },
+    "Missing triage receipts": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "정리 결과를 받지 못했습니다"
+          }
+        }
+      }
+    },
     "Waiting on me (outside Tend)": {
       "localizations": {
         "ko": {

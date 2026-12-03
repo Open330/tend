@@ -756,6 +756,12 @@ struct FleetHomeView: View {
                                     await decisionFeed.load(model.client)
                                 }
                             },
+                            triageCards: turn,
+                            performTriage: { cards, action in
+                                let receipts = try await model.client.homeTriage(cards, action: action)
+                                await decisionFeed.loadTurn(model.client)
+                                return receipts
+                            },
                             overdue: lane == .needsYou ? overdue : [],
                             deferred: lane == .needsYou ? deferred : [],
                             account: lane == .needsYou ? account : [],
@@ -842,6 +848,8 @@ struct FleetLaneColumn: View {
     var suggestOlder: (@MainActor (TendOlderRequest) async throws -> TendOlderOutcome)?
     var waiting: [FleetDecision] = []
     var outside: (String) -> TendOutsideAction? = { _ in nil }
+    var triageCards: [String: FleetTurnSummary.Card] = [:]
+    var performTriage: PerformTurnTriage?
     var overdue: [FleetDecision] = []
     var deferred: [FleetTurnItem] = []
     var account: [FleetWork] = []
@@ -856,6 +864,8 @@ struct FleetLaneColumn: View {
     var movedFrom: [String: FleetLane] = [:]
     var layout: FleetCardLayout = .emphasis
     var approvalSessions: [String: Set<String>] = [:]
+    @State private var collapsedTurn: Set<String> = []
+    @State private var batch: TurnTriageSelection?
     @State private var turnFilter: TurnFilter = .all
     @State private var showsEarlier = false
     @State private var showsProbable = false
@@ -1003,12 +1013,31 @@ struct FleetLaneColumn: View {
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 24)
                         }
+                        if groups.count > 1, items.contains(where: { triageCards[$0.cardID]?.triage != nil }) {
+                            Button("Select cards…") { selectBatch(items, title: String(localized: "Your turn")) }
+                        }
                         ForEach(groups) { group in
-                            if groups.count > 1 {
-                                FleetProjectHeader(project: group.project, count: group.items.count, isSystem: group.isSystem)
-                            }
-                            ForEach(group.items) { item in
-                                turnCard(item)
+                            let hosts = Dictionary(grouping: group.items, by: \.triageHost)
+                            ForEach(hosts.keys.sorted(), id: \.self) { host in
+                                let items = hosts[host] ?? []
+                                let project = group.isSystem ? String(localized: "From tend itself") : group.project ?? String(localized: "No project")
+                                let key = group.id + "\u{0}" + host
+                                HStack {
+                                    Button {
+                                        if !collapsedTurn.insert(key).inserted { collapsedTurn.remove(key) }
+                                    } label: {
+                                        Label("\(project) · \(host) (\(items.count))", systemImage: collapsedTurn.contains(key) ? "chevron.right" : "chevron.down")
+                                    }
+                                    Spacer()
+                                    if items.contains(where: { triageCards[$0.cardID]?.triage != nil }) {
+                                        Button("Triage group…") { selectBatch(items, title: "\(project) · \(host)") }
+                                    }
+                                }
+                                .buttonStyle(.borderless)
+                                .font(.caption)
+                                if !collapsedTurn.contains(key) {
+                                    ForEach(items) { item in turnCard(item) }
+                                }
                             }
                         }
                         let olderFYI = turnFilter == .all ? self.olderFYI : nil
@@ -1121,6 +1150,17 @@ struct FleetLaneColumn: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(TendSurface.lane(colorScheme), in: RoundedRectangle(cornerRadius: TendRadius.lane, style: .continuous))
+        .sheet(item: $batch) { selection in
+            if let performTriage { TurnTriageSheet(selection: selection, perform: performTriage) }
+        }
+    }
+
+    private func selectBatch(_ items: [FleetTurnItem], title: String) {
+        let cards = items.compactMap { item -> TurnTriageRow? in
+            guard let card = triageCards[item.cardID], let target = card.triage else { return nil }
+            return TurnTriageRow(target: target, title: item.triageTitle, canWait: card.canWaitOutside == true)
+        }
+        batch = TurnTriageSelection(title: title, cards: cards)
     }
 
     @ViewBuilder

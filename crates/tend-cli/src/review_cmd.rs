@@ -427,6 +427,8 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
+    /// Triage specific card IDs or every currently listed card in a project/host group.
+    Triage(crate::turn_batch::Args),
     /// Mark a question as waiting on you outside Tend, or return it now.
     Waiting {
         /// Request ID or full Home card ID (from status --all).
@@ -458,6 +460,7 @@ enum Action {
 pub(crate) async fn run(args: Args, client: &Client) -> Result<()> {
     require_capability(client).await?;
     match args.action {
+        Action::Triage(args) => crate::turn_batch::run(client, args).await,
         Action::Later { id, when } => later(client, &id, when).await,
         Action::Request {
             summary,
@@ -1228,7 +1231,7 @@ async fn seen(client: &Client, host: Option<&str>, id: &str, json: bool) -> Resu
     Ok(())
 }
 
-fn find_card<'a>(
+pub(crate) fn find_card<'a>(
     board: &'a serde_json::Value,
     id: &str,
 ) -> Result<(&'a String, &'a serde_json::Value)> {

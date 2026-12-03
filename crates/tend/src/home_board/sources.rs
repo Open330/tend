@@ -91,6 +91,15 @@ impl HomeSources {
         self.later.claim_older_suggestion(actor).await
     }
 
+    pub(crate) async fn snooze(
+        &self,
+        board: &Value,
+        actor: &str,
+        cards: Vec<super::triage::Target>,
+    ) -> Result<Vec<super::triage::Receipt>, String> {
+        self.later.snooze(board, actor, cards).await
+    }
+
     pub(crate) async fn record_later(
         &self,
         board: &Value,

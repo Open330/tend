@@ -55,6 +55,15 @@ impl Client {
             .await
     }
 
+    pub async fn home_triage(
+        &self,
+        batch: &crate::home_board::triage::Batch,
+    ) -> Result<Vec<crate::home_board::triage::Receipt>, RuntimeError> {
+        let request = serde_json::json!({"protocol": PROTOCOL_VERSION, "kind": "home_triage", "request": batch});
+        self.older_response(&request, "home_triage", Duration::from_secs(35))
+            .await
+    }
+
     pub async fn home_outside(
         &self,
         change: &crate::collaboration::outside::Change,
