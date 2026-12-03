@@ -2,13 +2,15 @@
 use super::{home, server::AppState};
 use crate::collaboration::outside::{Change, OnHost};
 use crate::fleet::{FleetHostState, FleetOperation, HostAccessMode};
+use crate::home_board::triage::{Action, Batch, Receipt};
 use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
-use serde_json::json;
+use futures::{stream, StreamExt};
+use serde_json::{json, Value};
 
 pub(super) async fn handler(
     State(state): State<AppState>,
@@ -41,6 +43,17 @@ pub(crate) async fn set(
                 && card["entry"]["generation"].as_u64() == Some(request.generation)
         })
         .ok_or("question changed or cannot be updated here; refresh Your turn")?;
+    set_card(state, &board, card, request).await?;
+    *state.home_sources.last_board.lock().await = None;
+    Ok(())
+}
+
+async fn set_card(
+    state: &AppState,
+    board: &Value,
+    card: &Value,
+    request: Change,
+) -> Result<(), String> {
     let id = card["entry"]["request_id"]
         .as_str()
         .ok_or("missing question ID")?;
@@ -88,6 +101,83 @@ pub(crate) async fn set(
                 .unwrap_or_else(|| "host refused waiting status".into()));
         }
     }
-    *state.home_sources.last_board.lock().await = None;
     Ok(())
+}
+
+pub(super) async fn batch_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    device: Option<axum::Extension<super::devices::DeviceAuth>>,
+    Json(request): Json<Batch>,
+) -> Response {
+    let Some((actor, decide_only)) = home::later_scope(&state, &headers, device.as_deref()) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    match batch(&state, &actor, decide_only, request).await {
+        Ok(receipts) => Json(receipts).into_response(),
+        Err(error) => (StatusCode::CONFLICT, Json(json!({"error":error}))).into_response(),
+    }
+}
+
+pub(crate) async fn batch(
+    state: &AppState,
+    actor: &str,
+    decide_only: bool,
+    request: Batch,
+) -> Result<Vec<Receipt>, String> {
+    use std::collections::{HashMap, HashSet};
+    let mut seen = HashSet::new();
+    if request.cards.is_empty()
+        || request.cards.len() > 200
+        || !request.cards.iter().all(|t| seen.insert(&t.authority))
+    {
+        return Err("select from 1 to 200 distinct cards".into());
+    }
+    let raw = home::board(state, home::DEFAULT_LIMIT).await;
+    let board = state
+        .home_sources
+        .operator_board(raw.clone(), actor, decide_only, None)
+        .await;
+    let Action::Waiting(plan) = request.action else {
+        return state
+            .home_sources
+            .snooze(&board, actor, request.cards, &raw)
+            .await;
+    };
+    let eligible: HashMap<_, _> = crate::home_board::cards(&board, "needs_you")
+        .filter(|card| card["entry"]["can_wait_outside"] == true)
+        .filter_map(|card| Some((card["authority"].as_str()?, card)))
+        .collect();
+    let apply = |target: crate::home_board::triage::Target| {
+        let card = eligible
+            .get(target.authority.as_str())
+            .copied()
+            .filter(|card| card["later_revision"] == target.revision);
+        let waiting = Some(plan.clone());
+        let board = &board;
+        async move {
+            let result = if let Some((card, generation)) =
+                card.and_then(|c| Some((c, c["entry"]["generation"].as_u64()?)))
+            {
+                let change = Change {
+                    authority: target.authority.clone(),
+                    generation,
+                    waiting,
+                };
+                set_card(state, board, card, change).await
+            } else {
+                Err("question changed or cannot wait outside Tend; refresh Your turn".into())
+            };
+            Receipt {
+                authority: target.authority,
+                error: result.err(),
+            }
+        }
+    };
+    let receipts = stream::iter(request.cards.into_iter().map(apply))
+        .buffered(8)
+        .collect()
+        .await;
+    *state.home_sources.last_board.lock().await = None;
+    Ok(receipts)
 }

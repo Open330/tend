@@ -2556,6 +2556,7 @@ pub fn host_from_snapshot(snapshot: &Value) -> BoardHost {
 
 #[cfg(feature = "dashboard")]
 mod later;
+pub mod triage;
 #[cfg(feature = "dashboard")]
 pub(crate) use later::{cards, queue_counts, scope_queue};
 #[cfg(feature = "dashboard")]

@@ -1962,6 +1962,7 @@ fn status_json_cli_flag_parses_and_conflicts_with_theme() {
     assert!(matches!(
         args.cmd.expect("explicit subcommand"),
         Cmd::Status {
+            expand_turn: false,
             json: true,
             theme: None,
             all: false,

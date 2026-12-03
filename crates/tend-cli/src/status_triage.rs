@@ -102,6 +102,7 @@ pub(crate) struct Decisions {
     pub(crate) unavailable: Vec<String>,
     pub(crate) board: Option<serde_json::Value>,
     pub(crate) unobserved: usize,
+    pub(crate) expand_turn: bool,
 }
 
 impl From<crate::attend::PendingDecisions> for Decisions {
@@ -275,7 +276,14 @@ pub(crate) fn render_triage(
         .collect();
     let here = asks.len() + waiting.len() + reviews;
     let mut rows = 0;
-    if here > 0 {
+    let groups = decisions
+        .board
+        .as_ref()
+        .filter(|board| board["batch_triage"] == true)
+        .map(|board| {
+            crate::turn_batch::groups(board, decisions.expand_turn, |card| card["local"] == true)
+        });
+    if here > 0 && (groups.is_none() || raw) {
         for filter in [TurnFilter::Questions, TurnFilter::Approvals] {
             let asks = asks
                 .iter()
@@ -355,6 +363,9 @@ pub(crate) fn render_triage(
         "{} ({local_turn}{suffix})\n",
         crate::review_cmd::turn_title()
     );
+    if let Some(groups) = groups {
+        out.push_str(&groups);
+    }
     if rows > 0 {
         let _ = writeln!(out, "{table}");
     } else if local_partial {

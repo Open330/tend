@@ -91,6 +91,20 @@ impl HomeSources {
         self.later.claim_older_suggestion(actor).await
     }
 
+    pub(crate) async fn preview_turn(&self, board: Value, actor: &str) -> Value {
+        self.later.preview(board, actor).await
+    }
+
+    pub(crate) async fn snooze(
+        &self,
+        board: &Value,
+        actor: &str,
+        cards: Vec<super::triage::Target>,
+        raw: &Value,
+    ) -> Result<Vec<super::triage::Receipt>, String> {
+        self.later.snooze(board, actor, cards, raw).await
+    }
+
     pub(crate) async fn record_later(
         &self,
         board: &Value,

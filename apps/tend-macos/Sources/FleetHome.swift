@@ -755,6 +755,27 @@ enum FleetTurnItem: Identifiable, Sendable {
         })
     }
 
+    var triageHost: String {
+        switch self {
+        case .decision(let decision): decision.host.alias
+        case .work(let work): work.focus?.host.alias ?? work.hostAliases.first ?? "local"
+        }
+    }
+
+    var cardID: String {
+        switch self {
+        case .decision(let decision): decision.id
+        case .work(let work): work.id
+        }
+    }
+
+    var triageTitle: String {
+        switch self {
+        case .decision(let decision): decision.title
+        case .work(let work): work.title
+        }
+    }
+
     var isSystemAsk: Bool {
         if case .decision(let decision) = self { return decision.isSystemAsk }
         return false

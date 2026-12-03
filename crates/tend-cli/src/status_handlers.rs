@@ -64,6 +64,7 @@ pub(super) async fn cmd_status(
     flat: bool,
     json: bool,
     verbose: bool,
+    expand_turn: bool,
 ) -> Result<()> {
     let agents = client.snapshot().await?;
     if json {
@@ -102,11 +103,18 @@ pub(super) async fn cmd_status(
         let panes = tend::tmux::canonical_panes(&panes);
         let (pending, turn, unobserved) = tokio::join!(
             crate::attend::pending_decisions(client),
-            client.home_turn(),
+            async {
+                if expand_turn {
+                    client.home_turn_details().await
+                } else {
+                    client.home_turn().await
+                }
+            },
             crate::doctor::observe::unobserved_panes(&panes, &agents, now),
         );
         let mut decisions: crate::status_triage::Decisions = pending.into();
-        decisions.board = turn.ok();
+        decisions.board = if expand_turn { Some(turn?) } else { turn.ok() };
+        decisions.expand_turn = expand_turn;
         decisions.unobserved = unobserved;
         println!(
             "{}",

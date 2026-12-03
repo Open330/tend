@@ -170,6 +170,10 @@ pub(super) enum RequestBody {
         surface: String,
     },
     #[cfg(feature = "dashboard")]
+    HomeTriage {
+        request: crate::home_board::triage::Batch,
+    },
+    #[cfg(feature = "dashboard")]
     HomeOutside {
         request: collaboration::outside::Change,
     },
@@ -1731,6 +1735,8 @@ pub struct Response {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub home_turn: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_triage: Option<Box<[crate::home_board::triage::Receipt]>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_older: Option<Box<collaboration::older::Outcome>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_older: Option<Box<[collaboration::older::Receipt]>>,
@@ -1897,6 +1903,7 @@ impl Response {
             #[cfg(feature = "dashboard")]
             home_turn: None,
             home_older: None,
+            home_triage: None,
             decision_older: None,
             decision_history: None,
             system_ask_cleanup: None,

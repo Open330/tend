@@ -35,6 +35,7 @@ struct BoardItemView: View {
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 3) {
+            if let wake = item.later?.snoozeWake { Text(verbatim: wake.label).font(.caption) }
             switch item {
             case .decision(let decision):
                 DecisionWithChanges(decision: decision, project: project)
@@ -290,6 +291,8 @@ struct BoardYourTurn: View {
     @Environment(\.showOlderBatch) private var showOlderBatch
     @State private var showsOlder = false
     @State private var showsDeferred = false
+    @State private var collapsed: Set<String> = []
+    @State private var batch: TurnTriageSelection?
     @State private var showsWaiting = false
     @State private var showsAccount = false
 
@@ -346,12 +349,43 @@ struct BoardYourTurn: View {
         if (filter != .all || model.yourTurnShowsMine), !board.allClear, rows.isEmpty, older.isEmpty, overdue.isEmpty, deferred.isEmpty, account.isEmpty, waiting.isEmpty {
             Empty(text: String(localized: "No matching decisions"))
         }
+        let headings = rows.compactMap { row -> BoardGroup? in
+            if case .heading(let group) = row { return group }
+            return nil
+        }
+        let selectable = (headings.flatMap(\.items) + board.older.filter(matches)).compactMap(\.triageRow)
+        if selectable.count > 1 {
+            Button("Select cards…") {
+                batch = TurnTriageSelection(title: String(localized: "Your turn"), cards: selectable)
+            }
+        }
         ForEach(rows) { row in
             switch row {
             case .heading(let group):
-                BoardGroupHeader(group: group)
+                let project = group.system ? String(localized: "From tend itself") : group.project ?? String(localized: "No project")
+                let name = [project, group.host].compactMap { $0 }.joined(separator: " · ")
+                HStack {
+                    Button {
+                        if !collapsed.insert(group.id).inserted { collapsed.remove(group.id) }
+                    } label: {
+                        Label("\(name) (\(group.items.count))", systemImage: collapsed.contains(group.id) ? "chevron.right" : "chevron.down")
+                    }
+                    Spacer()
+                    if group.items.contains(where: { $0.later?.triage != nil }) {
+                        Button("Triage group…") {
+                            batch = TurnTriageSelection(title: name, cards: group.items.compactMap(\.triageRow))
+                        }
+                    }
+                }
+                .font(TendType.meta)
+                .buttonStyle(.borderless)
             case .card(let item, let project):
                 BoardItemView(item: item, project: project)
+            }
+        }
+        .sheet(item: $batch) { selection in
+            TurnTriageSheet(selection: selection) { cards, action in
+                try await model.triage(cards, action: action)
             }
         }
         if !waiting.isEmpty {
@@ -438,8 +472,12 @@ struct BoardYourTurn: View {
             return items.isEmpty ? nil : BoardGroup(project: group.project, system: group.system, items: items)
         }
         return groups.flatMap { group in
-            let cards = group.items.map { Row.card($0, project: group.project) }
-            return groups.count > 1 ? [.heading(group)] + cards : cards
+            let hosts = Dictionary(grouping: group.items, by: \.triageHost)
+            return hosts.keys.sorted().flatMap { host -> [Row] in
+                let items = hosts[host] ?? []
+                let section = BoardGroup(project: group.project, system: group.system, items: items, host: host)
+                return [.heading(section)] + (collapsed.contains(section.id) ? [] : items.map { Row.card($0, project: group.project) })
+            }
         }
     }
 

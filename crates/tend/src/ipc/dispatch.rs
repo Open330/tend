@@ -317,7 +317,8 @@ fn route<'a>(
             Box::pin(decisions::older(ctx, conn, turn, body))
         }
         #[cfg(feature = "dashboard")]
-        body @ (RequestBody::HomeWhy { .. }
+        body @ (RequestBody::HomeTriage { .. }
+        | RequestBody::HomeWhy { .. }
         | RequestBody::HomeTurn { .. }
         | RequestBody::HomeLater { .. }) => Box::pin(decisions::handle(ctx, conn, turn, body)),
         body @ (RequestBody::ReviewCreate { .. }

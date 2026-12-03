@@ -157,6 +157,9 @@ enum Cmd {
     /// agents, plus counts of idle agents and sessions idle > 1 day.
     /// `--all` shows every agent in the session / window / pane tree.
     Status {
+        /// Expand the project and host groups in Your turn.
+        #[arg(long, conflicts_with_all = ["all", "flat", "json"])]
+        expand_turn: bool,
         /// One-shot visual theme override.
         #[arg(long, value_enum, conflicts_with = "json")]
         theme: Option<ThemeArg>,
@@ -1382,6 +1385,7 @@ use hook_handlers::handle_hook;
 
 mod status_handlers;
 mod status_triage;
+mod turn_batch;
 use status_handlers::{
     cmd_panes, cmd_recap, cmd_status, cmd_status_line, icon_set, pane_display, relative_time,
     set_icon_set, state_icon, state_style, terminal_width, truncate_cell, use_colors,

@@ -855,6 +855,12 @@ struct DashboardClient: Sendable {
         try check(status, data)
     }
 
+    func triage(_ cards: [TurnTriageTarget], action: TurnTriageAction) async throws -> [TurnTriageReceipt] {
+        let (status, data) = try await send("POST", "/api/decisions/triage", body: action.wire(cards: cards), authorized: true, timeout: 35)
+        try check(status, data)
+        return try decode([TurnTriageReceipt].self, data)
+    }
+
     func older(_ request: TendOlderRequest) async throws -> TendOlderOutcome {
         let (status, data) = try await send("POST", "/api/decisions/older", body: request.wire, authorized: true, timeout: 35)
         try check(status, data)

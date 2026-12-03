@@ -135,6 +135,7 @@ pub(super) async fn main(args: Args) -> Result<()> {
             Ok(())
         }
         Cmd::Status {
+            expand_turn,
             theme,
             all,
             flat,
@@ -153,7 +154,7 @@ pub(super) async fn main(args: Args) -> Result<()> {
                 )
                 .await?;
             }
-            cmd_status(&client, &cfg, theme, all, flat, json, verbose).await
+            cmd_status(&client, &cfg, theme, all, flat, json, verbose, expand_turn).await
         }
         Cmd::StatusLine {
             pane,

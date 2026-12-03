@@ -1583,6 +1583,17 @@ final class AppModel {
         if session == started { await refresh() }
     }
 
+    func triage(_ cards: [TurnTriageTarget], action: TurnTriageAction) async throws -> [TurnTriageReceipt] {
+        guard let client else { throw DashboardError.signedOut }
+        let started = session
+        let scope = capability
+        let receipts = try await client.triage(cards, action: action)
+        guard started == session, scope == capability else { throw DashboardError.signedOut }
+        await refresh()
+        guard started == session, scope == capability else { throw DashboardError.signedOut }
+        return receipts
+    }
+
     func older(_ request: TendOlderRequest) async throws -> TendOlderOutcome {
         guard let client else { throw DashboardError.signedOut }
         let started = session

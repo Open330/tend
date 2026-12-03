@@ -181,7 +181,10 @@ pub(crate) async fn why(state: &AppState, aliases: Option<&[String]>) -> Result<
         credential: "local_socket",
         surface: "cli",
     };
-    let board = home::scoped_board(state, 100, operator.profile, false, None).await;
+    let board = state
+        .home_sources
+        .preview_turn(home::shared_board(state, 100).await, operator.profile)
+        .await;
     let preview = run_with_board(
         state,
         &operator,

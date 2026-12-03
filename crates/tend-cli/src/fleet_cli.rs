@@ -146,6 +146,9 @@ enum FleetCommand {
     Host(HostArgs),
     /// Print the aggregated host/session/window/pane state.
     Status {
+        /// List the cards in each project and host group.
+        #[arg(long, conflicts_with = "why")]
+        expand_turn: bool,
         /// Explain the decision queue using counts only.
         #[arg(long)]
         why: bool,
@@ -409,7 +412,11 @@ pub(crate) async fn run_fleet(
         FleetCommand::Sync(args) => crate::fleet_sync::run(args, client, cfg).await,
         FleetCommand::SyncReceive => crate::fleet_sync::receive(client).await,
         FleetCommand::Host(host) => Box::pin(run_host(host, client, cfg, config_path)).await,
-        FleetCommand::Status { table, why } => {
+        FleetCommand::Status {
+            table,
+            why,
+            expand_turn,
+        } => {
             let selector = parse_selector(table.selector.as_deref())?;
             if why {
                 let aliases = match selector.as_deref() {
@@ -435,6 +442,8 @@ pub(crate) async fn run_fleet(
                         ("decide_now", "Your turn"),
                         ("waiting_on_you", "Waiting on you"),
                         ("safe_older", "Safe Older"),
+                        ("deferred", "Later"),
+                        ("recently_woke", "Project snoozes returned in the last hour"),
                         ("partial_hosts", "Hosts with partial coverage"),
                     ] {
                         println!("{label} ({})", counts[key]);
@@ -457,7 +466,11 @@ pub(crate) async fn run_fleet(
                 .fleet_snapshot(selector.as_deref())
                 .await
                 .context("reading fleet state from tendd")?;
-            let board = client.home_turn().await.ok();
+            let board = if expand_turn {
+                Some(client.home_turn_details().await?)
+            } else {
+                client.home_turn().await.ok()
+            };
             match table.output() {
                 HostOutputArg::Json => {
                     let mut json = serde_json::to_value(&snapshot)?;
@@ -478,6 +491,15 @@ pub(crate) async fn run_fleet(
                             ""
                         };
                         println!("Your turn ({count}{suffix})");
+                        if board["batch_triage"] == true {
+                            print!(
+                                "{}",
+                                crate::turn_batch::groups(board, expand_turn, |card| snapshot
+                                    .hosts
+                                    .iter()
+                                    .any(|h| card["host"] == h.alias))
+                            );
+                        }
                         if let Some(n) = counts["waiting_on_you"].as_u64().filter(|&n| n > 0) {
                             println!("Waiting on you ({n})");
                         }
