@@ -141,6 +141,9 @@ pub(super) async fn handle_hook(client: &Client, cmd: HookCmd) -> Result<()> {
         HookCmd::Claude { event } if event == "permission_request" => {
             claude_permission(client, &mut std::io::stdin()).await;
         }
+        HookCmd::Claude { event } if event == "permission_notice" => {
+            claude_permission_notice(client, &mut std::io::stdin()).await;
+        }
         HookCmd::Claude { event } => {
             let ev = run_hook::<ClaudeAdapter, _>(&event, &mut std::io::stdin())?;
             if let Some(output) = ingest_and_deliver(client, &ev, &event).await {
@@ -329,6 +332,25 @@ fn copilot_stop_output(stop_output: &str) -> Option<String> {
 const COPILOT_TEND_CLI_NOTE: &str = "This session has no tend_* tools; use the `tend` command in \
 the shell instead. Claim a request with `tend msg accept ID --json`, reply with \
 `tend msg reply ID BODY`, and read a ready reply with `tend msg wait ID`.";
+
+/// How long the notify-only permission hook may take, inside the timeout
+/// `tend init` gives it ([`crate::init`]'s Claude `PermissionRequest`).
+const PERMISSION_NOTICE_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Claude's `PermissionRequest`, notify only (C7-C): record that the dialog
+/// opened, and never answer it. It sits on Claude's permission path for
+/// every session, so whatever happens (unreadable input, no daemon, a slow
+/// one) it prints nothing and returns success: Claude then shows its own
+/// dialog as it would without Tend.
+async fn claude_permission_notice(client: &Client, input: &mut impl std::io::Read) {
+    let Ok(ev) = tend::adapters::hook::run_hook::<ClaudeAdapter, _>(
+        "permission_notice",
+        &mut input.take(1024 * 1024),
+    ) else {
+        return;
+    };
+    let _ = tokio::time::timeout(PERMISSION_NOTICE_BUDGET, best_effort_ingest(client, &ev)).await;
+}
 
 /// Record the hook event and ask for turn-boundary offers. At `stop` the
 /// offers are asked for first, while the session still reads as working:
