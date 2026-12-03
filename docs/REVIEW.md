@@ -44,6 +44,25 @@ tend review withdraw rv_… [--note "…"]
 Every command takes `--json`. `request` and the dispositions take
 `--as user|agent` (default `user`) and an optional `--label`.
 
+## Task patches
+
+When a Git task files a result, its host saves the patch and a SHA-256 digest
+of the changed paths, modes and blob IDs. Tracked and untracked changes
+participate. The host leaves out ignored untracked files and paths that
+already had edits at task start. Review shows the filed copy, including
+after a restart or checkout removal. Patch text uses the existing review
+evidence permissions.
+
+Accept records the digest and review generation. Create PR checks both a
+proposed commit and the commit to push against the accepted changes. A
+rebase can pass when the task changes still match on the new base.
+
+An incomplete capture shows its reason and omissions. The reviewer can
+choose **Accept without a complete patch** or run
+`tend review accept ID --without-complete-patch`. The acceptance records
+the exception and Create PR records the commit selected through its usual
+preview and confirmation. Historical and non-Git results remain reviewable.
+
 ## From agents
 
 An agent files a result record with the `tend_file_result` MCP tool (target:

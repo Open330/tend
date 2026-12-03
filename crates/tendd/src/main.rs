@@ -353,16 +353,16 @@ async fn run() -> Result<()> {
     let automation = build_automation(&cfg, config_path.clone());
     let pipeline_runs = PipelineRunStore::load(paths::default_pipeline_run_file())
         .context("loading durable pipeline Runs")?;
-    // One review store for IPC and the dashboard's decision queue.
-    let reviews = build_reviews();
-    // A result filed with its completion that a crash interrupted: finish
-    // it before IPC or the reconciler can touch the alias.
-    recover_completions(&pipeline_runs, &reviews, owns_data_dir).await;
     // One Work store for IPC (the backlog) and the dashboard, so a save
     // from either never drops the other's records.
     let work_store = Arc::new(tokio::sync::Mutex::new(
         tend::dashboard::work_store::WorkStore::load(paths::default_dashboard_work_file()),
     ));
+    // One review store for IPC and the dashboard's decision queue.
+    let reviews = build_reviews().with_work_store(work_store.clone());
+    // A result filed with its completion that a crash interrupted: finish
+    // it before IPC or the reconciler can touch the alias.
+    recover_completions(&pipeline_runs, &reviews, owns_data_dir).await;
     // A task whose result was accepted before a crash closed it: close it
     // now (`work_accept_done_v1`). Same rule as the completions above.
     if owns_data_dir {

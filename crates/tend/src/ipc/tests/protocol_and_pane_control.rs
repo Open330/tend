@@ -1503,7 +1503,7 @@ async fn fleet_snapshot_selector_and_command_round_trip_over_ipc() {
                     generation: None,
                     submission: None,
                     id: "rv_1".into(),
-                    disposition: crate::review::DispositionKind::Accepted,
+                    disposition: crate::review::ReviewAction::Accepted,
                     by: "web:someone".into(),
                     option: None,
                     note: None,

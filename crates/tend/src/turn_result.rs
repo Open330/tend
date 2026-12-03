@@ -130,6 +130,7 @@ pub async fn file(
     // Held across the final checks and the filing, so the Work is not
     // closed in between; the review transaction refuses a turn an
     // acceptance, the agent's own result or a later turn has overtaken.
+    let patch = reviews.capture_patch(&review).await;
     let works = works.lock().await;
     if works.get(&work)?.metadata.stage == WorkStage::Done || !current(store, agent).await {
         return None;
@@ -140,7 +141,7 @@ pub async fn file(
         ended: agent.state_entered_at.unix_timestamp_nanos(),
     };
     let filed = reviews
-        .create_turn_result(review, verification, Some(binding), claim)
+        .file_turn_result(review, verification, Some(binding), claim, patch)
         .await;
     drop(works);
     let item = match filed {

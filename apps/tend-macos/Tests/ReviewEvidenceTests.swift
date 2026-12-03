@@ -7,6 +7,7 @@ import Testing
         let json = """
         {"ok":true,"review_evidence_diff":{"review_id":"rv_1","host":"rtzr","status":"available",
          "base_revision":"\(String(repeating: "a", count: 40))","revision":"\(String(repeating: "b", count: 40))",
+         "patch_digest":"\(String(repeating: "e", count: 64))",
          "summary":{"files":3,"added":12,"deleted":4,"binary":1},
          "files":[{"path":"src/a.rs","status":"M","added":10,"deleted":4},
                   {"path":"new.rs","old_path":"old.rs","status":"R"},
@@ -16,6 +17,7 @@ import Testing
         let response = try JSONDecoder().decode(TendIPCResponse.self, from: Data(json.utf8))
         let evidence = try #require(response.reviewEvidenceDiff?.value)
         #expect(evidence.isAvailable)
+        #expect(evidence.patchDigest == String(repeating: "e", count: 64))
         #expect(evidence.host == "rtzr")
         #expect(evidence.summary == TendReviewEvidence.Summary(files: 3, added: 12, deleted: 4, binary: 1))
         #expect(evidence.files.map(\.name) == ["src/a.rs", "old.rs → new.rs"])

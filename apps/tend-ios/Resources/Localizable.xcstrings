@@ -71,6 +71,16 @@
         }
       }
     },
+    "Accept without a complete patch": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "불완전한 패치로 수락"
+          }
+        }
+      }
+    },
     "A notification shows the question or result and who asked. The text passes through Apple and shows on the lock screen as far as iOS's Show Previews allows; turning this off stops later ones only. Accept result, Return for changes and Answer work from the notification once the phone is unlocked.": {
       "localizations": {
         "ko": {
@@ -391,6 +401,16 @@
         }
       }
     },
+    "Filed patch %@ on %@": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%2$@에 제출된 패치 %1$@"
+          }
+        }
+      }
+    },
     "Feedback sent": {
       "localizations": {
         "ko": {
@@ -497,6 +517,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "이미 전송되었을 수 있습니다. 에이전트를 확인하세요"
+          }
+        }
+      }
+    },
+    "No bound patch": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "연결된 패치 없음"
           }
         }
       }

@@ -673,7 +673,7 @@ extension FleetDecisionFeed {
             answer: { [self] text in await answer(decision, text: text, model: model) },
             decide: { [self] disposition, note in
                 let decided = await decide(decision, disposition, note: note, model: model)
-                if decided, disposition == .accepted { accepted?() }
+                if decided, disposition == .accepted || disposition == .acceptIncomplete { accepted?() }
                 return decided
             },
             openAsker: openAsker,

@@ -1107,7 +1107,7 @@ pub enum FleetOperation {
 #[serde(deny_unknown_fields)]
 pub struct FleetReviewDispose {
     pub id: String,
-    pub disposition: crate::review::DispositionKind,
+    pub disposition: crate::review::ReviewAction,
     /// Who decided, as the controller authenticated them (`web:<email>`).
     pub by: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

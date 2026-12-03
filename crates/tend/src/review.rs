@@ -22,7 +22,7 @@ pub const REVIEW_CAPABILITY: &str = "review_items_v1";
 /// ([`ReviewStore::record`]).
 pub const REVIEW_RECORD_CAPABILITY: &str = "review_record_v1";
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS review_items (
     id TEXT PRIMARY KEY,
@@ -33,6 +33,13 @@ CREATE TABLE IF NOT EXISTS review_items (
     disposed_at_ns INTEGER,
     body TEXT NOT NULL,
     UNIQUE (target_key, generation)
+);
+CREATE TABLE IF NOT EXISTS filed_patches (
+    item_id TEXT PRIMARY KEY REFERENCES review_items(id),
+    evidence TEXT NOT NULL,
+    omissions TEXT NOT NULL,
+    digest TEXT,
+    checkout_digest TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS review_items_open
     ON review_items (disposed_at_ns, requested_at_ns);
@@ -219,6 +226,38 @@ impl DispositionKind {
     }
 }
 
+/// An operator's requested action. Older hosts reject the explicit exception
+/// as an unknown action, and a saved disposition always has its ordinary kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewAction {
+    Accepted,
+    AcceptWithoutCompletePatch,
+    Returned,
+    Withdrawn,
+}
+
+impl ReviewAction {
+    #[must_use]
+    pub fn kind(self) -> DispositionKind {
+        match self {
+            Self::Accepted | Self::AcceptWithoutCompletePatch => DispositionKind::Accepted,
+            Self::Returned => DispositionKind::Returned,
+            Self::Withdrawn => DispositionKind::Withdrawn,
+        }
+    }
+}
+
+impl From<DispositionKind> for ReviewAction {
+    fn from(kind: DispositionKind) -> Self {
+        match kind {
+            DispositionKind::Accepted => Self::Accepted,
+            DispositionKind::Returned => Self::Returned,
+            DispositionKind::Withdrawn => Self::Withdrawn,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewDisposition {
     pub kind: DispositionKind,
@@ -231,6 +270,9 @@ pub struct ReviewDisposition {
     /// decided through the operator routes with one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submission: Option<crate::decision::Submission>,
+    /// The owning host binds these changes in the same transaction as Accept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_patch: Option<crate::review_evidence::filed::AcceptedPatch>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -245,6 +287,9 @@ pub struct ReviewItem {
     /// Set only by tendd (`work_verify_v1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<crate::work_verify::Verification>,
+    /// Only the reason travels with the card. The evidence endpoint holds the patch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch_incomplete: Option<String>,
     /// What to inspect, in the claimer's words.
     pub summary: String,
     /// Optional caller-supplied pointer to the evidence (a commit, a log
@@ -466,12 +511,14 @@ fn nanos(at: OffsetDateTime) -> i64 {
 #[derive(Clone)]
 pub struct ReviewStore {
     inner: Result<Arc<Mutex<Connection>>, String>,
+    works: Option<crate::dashboard::work_store::SharedWorkStore>,
 }
 
 impl std::fmt::Debug for ReviewStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReviewStore")
             .field("available", &self.inner.is_ok())
+            .field("captures_patches", &self.works.is_some())
             .finish()
     }
 }
@@ -516,6 +563,7 @@ impl ReviewStore {
     pub fn unavailable(reason: impl Into<String>) -> Self {
         Self {
             inner: Err(reason.into()),
+            works: None,
         }
     }
 
@@ -538,6 +586,7 @@ impl ReviewStore {
         }
         Ok(Self {
             inner: Ok(Arc::new(Mutex::new(connection))),
+            works: None,
         })
     }
 
@@ -554,6 +603,53 @@ impl ReviewStore {
         })
         .await
         .map_err(|error| ReviewError::Storage(error.to_string()))?
+    }
+
+    #[must_use]
+    pub fn with_work_store(mut self, works: crate::dashboard::work_store::SharedWorkStore) -> Self {
+        self.works = Some(works);
+        self
+    }
+
+    pub(crate) async fn capture_patch(
+        &self,
+        new: &NewReview,
+    ) -> Option<crate::review_evidence::filed::FiledPatch> {
+        let ReviewTarget::Work {
+            workspace, work, ..
+        } = &new.target
+        else {
+            return None;
+        };
+        let checkout = self
+            .works
+            .as_ref()?
+            .lock()
+            .await
+            .get(&crate::work::WorkIdentity::new(workspace, work))?
+            .plan?
+            .checkout?;
+        checkout.source.as_ref()?;
+        Some(crate::review_evidence::filed::capture(&checkout).await)
+    }
+
+    pub(crate) async fn filed_patch(
+        &self,
+        id: String,
+    ) -> Result<Option<crate::review_evidence::DiffStatus>, ReviewError> {
+        self.with(move |db| {
+            let evidence: Option<String> = db
+                .query_row(
+                    "SELECT evidence FROM filed_patches WHERE item_id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            evidence
+                .map(|body| serde_json::from_str(&body).map_err(Into::into))
+                .transpose()
+        })
+        .await
     }
 
     /// Record a claim. A retry with the same idempotency key and target
@@ -580,10 +676,14 @@ impl ReviewStore {
         binding: Option<crate::launch_identity::LaunchBinding>,
     ) -> Result<ReviewItem, ReviewError> {
         new.validate()?;
+        let filed = Filing {
+            patch: self.capture_patch(&new).await,
+            new,
+        };
         self.with(move |connection| {
             create(
                 connection,
-                new,
+                filed,
                 verification,
                 binding,
                 OffsetDateTime::now_utc(),
@@ -604,11 +704,24 @@ impl ReviewStore {
         binding: Option<crate::launch_identity::LaunchBinding>,
         claim: TurnClaim,
     ) -> Result<Option<ReviewItem>, ReviewError> {
+        let patch = self.capture_patch(&new).await;
+        self.file_turn_result(new, verification, binding, claim, patch)
+            .await
+    }
+
+    pub(crate) async fn file_turn_result(
+        &self,
+        new: NewReview,
+        verification: Option<crate::work_verify::Verification>,
+        binding: Option<crate::launch_identity::LaunchBinding>,
+        claim: TurnClaim,
+        patch: Option<crate::review_evidence::filed::FiledPatch>,
+    ) -> Result<Option<ReviewItem>, ReviewError> {
         new.validate()?;
         self.with(move |connection| {
             create_turn_result(
                 connection,
-                new,
+                Filing { new, patch },
                 verification,
                 binding,
                 &claim,
@@ -654,10 +767,14 @@ impl ReviewStore {
         note: String,
     ) -> Result<ReviewItem, ReviewError> {
         new.validate()?;
+        let filed = Filing {
+            patch: self.capture_patch(&new).await,
+            new,
+        };
         self.with(move |connection| {
             create_superseding(
                 connection,
-                new,
+                filed,
                 verification,
                 binding,
                 prefix,
@@ -827,8 +944,14 @@ impl ReviewStore {
         if let Some(note) = &note {
             bounded("note", note, MAX_NOTE_BYTES, Text::Prose)?;
         }
-        self.with(move |connection| record(connection, new, kind, note, OffsetDateTime::now_utc()))
-            .await
+        let filed = Filing {
+            patch: self.capture_patch(&new).await,
+            new,
+        };
+        self.with(move |connection| {
+            record(connection, filed, kind, note, OffsetDateTime::now_utc())
+        })
+        .await
     }
 
     /// Record a disposition. Repeating the same disposition is idempotent;
@@ -848,7 +971,7 @@ impl ReviewStore {
             dispose(
                 connection,
                 &id,
-                kind,
+                kind.into(),
                 by,
                 note,
                 Exact::Kind,
@@ -1030,7 +1153,7 @@ impl ReviewStore {
     pub async fn dispose_exact(
         &self,
         id: String,
-        kind: DispositionKind,
+        kind: impl Into<ReviewAction>,
         by: ReviewActor,
         note: Option<String>,
     ) -> Result<(ReviewItem, bool), ReviewError> {
@@ -1038,6 +1161,7 @@ impl ReviewStore {
         if let Some(note) = &note {
             bounded("note", note, MAX_NOTE_BYTES, Text::Prose)?;
         }
+        let kind = kind.into();
         self.with(move |connection| {
             dispose(
                 connection,
@@ -1060,7 +1184,7 @@ impl ReviewStore {
     pub async fn dispose_closing(
         &self,
         id: String,
-        kind: DispositionKind,
+        kind: impl Into<ReviewAction>,
         by: ReviewActor,
         note: Option<String>,
         exact: bool,
@@ -1070,6 +1194,7 @@ impl ReviewStore {
         if let Some(note) = &note {
             bounded("note", note, MAX_NOTE_BYTES, Text::Prose)?;
         }
+        let kind = kind.into();
         self.with(move |connection| {
             dispose(
                 connection,
@@ -1095,7 +1220,7 @@ impl ReviewStore {
     pub async fn dispose_submitted(
         &self,
         id: String,
-        kind: DispositionKind,
+        kind: impl Into<ReviewAction>,
         by: ReviewActor,
         note: Option<String>,
         generation: Option<u64>,
@@ -1109,6 +1234,7 @@ impl ReviewStore {
         if !submission.valid() {
             return Err(ReviewError::Invalid("invalid submission".into()));
         }
+        let kind = kind.into();
         self.with(move |connection| {
             dispose(
                 connection,
@@ -1321,13 +1447,54 @@ fn load(connection: &Connection, id: &str) -> Result<Option<ReviewItem>, ReviewE
         .transpose()
 }
 
+struct Filing {
+    new: NewReview,
+    patch: Option<crate::review_evidence::filed::FiledPatch>,
+}
+
+fn accepted_patch(
+    tx: &rusqlite::Transaction<'_>,
+    item: &ReviewItem,
+    action: ReviewAction,
+) -> Result<Option<crate::review_evidence::filed::AcceptedPatch>, ReviewError> {
+    if action.kind() != DispositionKind::Accepted {
+        return Ok(None);
+    }
+    let row: Option<(Option<String>, String)> = tx
+        .query_row(
+            "SELECT digest, checkout_digest FROM filed_patches WHERE item_id = ?1",
+            [&item.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((digest, checkout_digest)) = row else {
+        return Ok(None);
+    };
+    let incomplete = item.patch_incomplete.clone();
+    if digest.is_none()
+        && (action != ReviewAction::AcceptWithoutCompletePatch || incomplete.is_none())
+    {
+        return Err(ReviewError::Invalid(
+            "Patch incomplete. Review the omissions and confirm Accept without a complete patch."
+                .into(),
+        ));
+    }
+    Ok(Some(crate::review_evidence::filed::AcceptedPatch {
+        digest,
+        incomplete,
+        generation: item.generation,
+        checkout_digest,
+    }))
+}
+
 fn create(
     connection: &mut Connection,
-    new: NewReview,
+    filing: Filing,
     verification: Option<crate::work_verify::Verification>,
     binding: Option<crate::launch_identity::LaunchBinding>,
     now: OffsetDateTime,
 ) -> Result<ReviewItem, ReviewError> {
+    let new = &filing.new;
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     refuse_if_held(&new.target)?;
     if let Some(key) = &new.idempotency_key {
@@ -1349,18 +1516,19 @@ fn create(
             return Ok(item);
         }
     }
-    let item = insert(&tx, new, verification, binding, now)?;
+    let item = insert(&tx, filing, verification, binding, now)?;
     tx.commit()?;
     Ok(item)
 }
 
 fn insert(
     tx: &rusqlite::Transaction<'_>,
-    new: NewReview,
+    filing: Filing,
     verification: Option<crate::work_verify::Verification>,
     binding: Option<crate::launch_identity::LaunchBinding>,
     now: OffsetDateTime,
 ) -> Result<ReviewItem, ReviewError> {
+    let Filing { new, patch } = filing;
     let target_key = new.target.key();
     let previous: i64 = tx.query_row(
         "SELECT COALESCE(MAX(generation), 0) FROM review_items WHERE target_key = ?1",
@@ -1372,6 +1540,12 @@ fn insert(
         target: new.target,
         generation: u64::try_from(previous).unwrap_or(0) + 1,
         verification,
+        patch_incomplete: patch.as_ref().and_then(|p| match &p.evidence {
+            crate::review_evidence::DiffStatus::Unavailable { message, .. } => {
+                Some(message.clone())
+            }
+            crate::review_evidence::DiffStatus::Available { .. } => None,
+        }),
         summary: new.summary,
         anchor: new.anchor,
         idempotency_key: new.idempotency_key,
@@ -1401,6 +1575,16 @@ fn insert(
         "INSERT INTO review_events (item_id, at_ns, event, actor_kind) VALUES (?1, ?2, 'requested', ?3)",
         params![item.id, nanos(now), item.requested_by.kind.as_str()],
     )?;
+    if let Some(patch) = patch {
+        let digest = match &patch.evidence {
+            crate::review_evidence::DiffStatus::Available { patch_digest, .. } => {
+                patch_digest.as_deref()
+            }
+            crate::review_evidence::DiffStatus::Unavailable { .. } => None,
+        };
+        tx.execute("INSERT INTO filed_patches (item_id, evidence, omissions, digest, checkout_digest) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![item.id, serde_json::to_string(&patch.evidence)?, serde_json::to_string(&patch.omissions)?, digest, patch.checkout_digest])?;
+    }
     Ok(item)
 }
 
@@ -1452,6 +1636,7 @@ fn withdraw_in(
             at: now,
             note: Some(note.to_owned()),
             submission: None,
+            accepted_patch: None,
         });
         tx.execute(
             "UPDATE review_items SET disposed_at_ns = ?2, body = ?3 WHERE id = ?1",
@@ -1473,12 +1658,13 @@ fn withdraw_in(
 /// [`ReviewStore::create_turn_result`] in one transaction.
 fn create_turn_result(
     connection: &mut Connection,
-    new: NewReview,
+    filing: Filing,
     verification: Option<crate::work_verify::Verification>,
     binding: Option<crate::launch_identity::LaunchBinding>,
     claim: &TurnClaim,
     now: OffsetDateTime,
 ) -> Result<Option<ReviewItem>, ReviewError> {
+    let new = &filing.new;
     let ReviewTarget::Work {
         workspace, work, ..
     } = &new.target
@@ -1503,7 +1689,7 @@ fn create_turn_result(
         return Ok(None);
     }
     let by = new.requested_by.clone();
-    let item = insert(&tx, new, verification, binding, now)?;
+    let item = insert(&tx, filing, verification, binding, now)?;
     let older = items
         .into_iter()
         .filter(|old| turn_end(old, claim.prefix).is_some());
@@ -1535,13 +1721,14 @@ fn withdraw_turn_results(
 /// [`ReviewStore::create_superseding`] in one transaction.
 fn create_superseding(
     connection: &mut Connection,
-    new: NewReview,
+    filing: Filing,
     verification: Option<crate::work_verify::Verification>,
     binding: Option<crate::launch_identity::LaunchBinding>,
     prefix: &str,
     note: &str,
     now: OffsetDateTime,
 ) -> Result<ReviewItem, ReviewError> {
+    let new = &filing.new;
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     refuse_if_held(&new.target)?;
     if let Some(key) = &new.idempotency_key {
@@ -1564,7 +1751,7 @@ fn create_superseding(
             return Ok(item);
         }
     }
-    let item = insert(&tx, new, verification, binding, now)?;
+    let item = insert(&tx, filing, verification, binding, now)?;
     let own_result =
         item.requested_by.kind == ActorKind::Agent && turn_end(&item, prefix).is_none();
     if let (
@@ -1588,11 +1775,12 @@ fn create_superseding(
 
 fn record(
     connection: &mut Connection,
-    new: NewReview,
+    filing: Filing,
     kind: DispositionKind,
     note: Option<String>,
     now: OffsetDateTime,
 ) -> Result<ReviewItem, ReviewError> {
+    let new = &filing.new;
     let by = new.requested_by.clone();
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     refuse_if_held(&new.target)?;
@@ -1624,50 +1812,11 @@ fn record(
         }
         item
     } else {
-        let target_key = new.target.key();
-        let previous: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(generation), 0) FROM review_items WHERE target_key = ?1",
-            params![target_key],
-            |row| row.get(0),
-        )?;
-        let item = ReviewItem {
-            id: format!("rv_{}", uuid::Uuid::new_v4().simple()),
-            target: new.target,
-            generation: u64::try_from(previous).unwrap_or(0) + 1,
-            verification: None,
-            summary: new.summary,
-            anchor: new.anchor,
-            idempotency_key: new.idempotency_key,
-            requested_at: now,
-            requested_by: new.requested_by,
-            decision: new
-                .decision
-                .and_then(crate::decision::Decision::into_option),
-            disposition: None,
-            work_close: None,
-            bound_by_launch: None,
-        };
-        tx.execute(
-            "INSERT INTO review_items
-                   (id, target_key, generation, idempotency_key, requested_at_ns, body)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                item.id,
-                target_key,
-                i64::try_from(item.generation).unwrap_or(i64::MAX),
-                item.idempotency_key,
-                nanos(now),
-                serde_json::to_string(&item)?,
-            ],
-        )?;
-        tx.execute(
-                "INSERT INTO review_events (item_id, at_ns, event, actor_kind) VALUES (?1, ?2, 'requested', ?3)",
-                params![item.id, nanos(now), item.requested_by.kind.as_str()],
-            )?;
-        item
+        insert(&tx, filing, None, None, now)?
     };
     let actor_kind = by.kind;
     item.disposition = Some(ReviewDisposition {
+        accepted_patch: accepted_patch(&tx, &item, kind.into())?,
         kind,
         by,
         at: now,
@@ -1690,13 +1839,14 @@ fn record(
 fn dispose(
     connection: &mut Connection,
     id: &str,
-    kind: DispositionKind,
+    action: ReviewAction,
     by: ReviewActor,
     note: Option<String>,
     exact: Exact,
     may_close: bool,
     now: OffsetDateTime,
 ) -> Result<(ReviewItem, bool), ReviewError> {
+    let kind = action.kind();
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut item = load(&tx, id)?.ok_or_else(|| ReviewError::NotFound(id.to_owned()))?;
     if let Some(existing) = &item.disposition {
@@ -1746,6 +1896,7 @@ fn dispose(
     };
     let actor_kind = by.kind;
     item.disposition = Some(ReviewDisposition {
+        accepted_patch: accepted_patch(&tx, &item, action)?,
         kind,
         by,
         at: now,
@@ -1832,7 +1983,10 @@ mod tests {
                 let at = OffsetDateTime::now_utc() - time::Duration::days(4);
                 let plain = create(
                     connection,
-                    claim(session("standalone"), None),
+                    Filing {
+                        new: claim(session("standalone"), None),
+                        patch: None,
+                    },
                     None,
                     None,
                     at,
@@ -1842,7 +1996,16 @@ mod tests {
                     options: vec!["Deploy".into()],
                     ..crate::decision::Decision::default()
                 });
-                let blocking = create(connection, options, None, None, at)?;
+                let blocking = create(
+                    connection,
+                    Filing {
+                        new: options,
+                        patch: None,
+                    },
+                    None,
+                    None,
+                    at,
+                )?;
                 Ok([plain, blocking])
             })
             .await

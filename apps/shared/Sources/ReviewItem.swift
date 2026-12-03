@@ -6,6 +6,7 @@ import Foundation
 
 enum TendReviewDisposition: String, Sendable {
     case accepted, returned, withdrawn
+    case acceptIncomplete = "accept_without_complete_patch"
 }
 
 /// An explicit request that one result be looked at (`tend review`).
@@ -59,6 +60,7 @@ struct TendReviewItem: Decodable, Hashable, Identifiable, Sendable {
     /// What tendd ran itself (the Work's declared checks) before the item
     /// reached the person; nil when it ran nothing.
     var verification: TendVerification? = nil
+    var patchIncomplete: String? = nil
     /// What accepting this result did to its task (`work_accept_done_v1`):
     /// nil from an older daemon or for a result that names no task.
     var workClose: WorkClose? = nil
@@ -80,6 +82,7 @@ struct TendReviewItem: Decodable, Hashable, Identifiable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case id, target, generation, summary, anchor, decision, disposition, verification
+        case patchIncomplete = "patch_incomplete"
         case workClose = "work_close"
         case requestedAt = "requested_at"
         case requestedBy = "requested_by"
@@ -101,6 +104,7 @@ struct TendReviewItem: Decodable, Hashable, Identifiable, Sendable {
         // A verification record this app cannot read leaves the item
         // visible, without its checks.
         verification = (try? values.decodeIfPresent(TendLenient<TendVerification>.self, forKey: .verification))?.value
+        patchIncomplete = try? values.decodeIfPresent(String.self, forKey: .patchIncomplete)
         workClose = try? values.decodeIfPresent(WorkClose.self, forKey: .workClose)
     }
 

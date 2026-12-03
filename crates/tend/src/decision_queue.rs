@@ -709,6 +709,7 @@ mod tests {
             },
             generation: 1,
             verification: None,
+            patch_incomplete: None,
             summary: "check".into(),
             anchor: None,
             idempotency_key: None,
@@ -719,6 +720,7 @@ mod tests {
             },
             decision: None,
             disposition: decided.map(|at| ReviewDisposition {
+                accepted_patch: None,
                 kind: DispositionKind::Accepted,
                 by: ReviewActor {
                     kind: ActorKind::User,

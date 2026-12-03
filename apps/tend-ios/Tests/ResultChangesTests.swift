@@ -116,7 +116,7 @@ final class ResultChangesTests: XCTestCase {
                {"path": "docs/new.md", "old_path": "docs/old.md", "status": "R", "added": 2, "deleted": 0},
                {"path": "logo.png", "status": "A"},
                {"status": "M"}],
-     "files_omitted": 3, "private_paths_omitted": 1,
+     "patch_digest": "0123456789abcdef", "files_omitted": 3, "private_paths_omitted": 1,
      "diff": "diff --git a/src/login.rs b/src/login.rs\n+**not markdown**", "truncated": true}
     """#
 
@@ -155,13 +155,13 @@ final class ResultChangesTests: XCTestCase {
         let evidence = try JSONDecoder().decode(ReviewEvidence.self, from: Data(Self.available.utf8))
         XCTAssertEqual(evidence.summaryText, "3 files · +7 −1")
         XCTAssertEqual(evidence.binaryText, "1 binary")
-        XCTAssertEqual(evidence.sourceText(fallbackHost: "x"), "On mba at bbbbbbbbbbbb")
+        XCTAssertEqual(evidence.sourceText(fallbackHost: "x"), "Filed patch 0123456789ab on mba")
         XCTAssertEqual(evidence.filesOmittedText, "3 more files not listed")
         XCTAssertEqual(evidence.privatePathsText, "1 path changed before the task started is left out")
         let one = try JSONDecoder().decode(ReviewEvidence.self, from: Data(#"{"status": "available", "revision": "abc", "summary": {"files": 1, "added": 3, "deleted": 0, "binary": 0}, "files_omitted": 1, "private_paths_omitted": 2}"#.utf8))
         XCTAssertEqual(one.summaryText, "1 file · +3 −0")
         XCTAssertNil(one.binaryText)
-        XCTAssertEqual(one.sourceText(fallbackHost: "mini"), "On mini at abc")
+        XCTAssertEqual(one.sourceText(fallbackHost: "mini"), "No bound patch · On mini at abc")
         XCTAssertEqual(one.filesOmittedText, "1 more file not listed")
         XCTAssertEqual(one.privatePathsText, "2 paths changed before the task started are left out")
         let none = try JSONDecoder().decode(ReviewEvidence.self, from: Data(#"{"status": "available"}"#.utf8))
