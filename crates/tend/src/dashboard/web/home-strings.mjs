@@ -3,6 +3,7 @@
 // browser's language; anything not Korean reads English.
 
 const EN = {
+  snoozeWake: {"your_turn": "Returned because Your turn changed in this project.", "fyi": "Returned because a project FYI changed.", "result": "Returned because a project result arrived.", "backlog": "Returned because the project backlog changed.", "scheduled": "Returned because scheduled project work changed.", "cap": "Returned at the deadline or 30-day limit."},
   triage: "Triage group…",
   selectCards: "Select cards…",
   snoozeProject: "Snooze this project until I’m back",
@@ -651,6 +652,7 @@ const KO_STATES = {
 };
 
 const KO = {
+  snoozeWake: {"your_turn": "이 프로젝트의 내 차례 항목이 변경되어 다시 표시되었습니다.", "fyi": "프로젝트의 참고 항목이 변경되어 다시 표시되었습니다.", "result": "프로젝트 결과가 도착하여 다시 표시되었습니다.", "backlog": "프로젝트 대기 작업이 변경되어 다시 표시되었습니다.", "scheduled": "프로젝트 예약 작업이 변경되어 다시 표시되었습니다.", "cap": "마감 시각 또는 30일 한도에 도달하여 다시 표시되었습니다."},
   triage: "그룹 정리…",
   selectCards: "카드 선택…",
   snoozeProject: "돌아올 때까지 이 프로젝트 미루기",

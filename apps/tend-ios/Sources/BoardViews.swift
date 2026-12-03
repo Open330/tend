@@ -35,6 +35,7 @@ struct BoardItemView: View {
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 3) {
+            if let wake = item.later?.snoozeWake { Text(verbatim: wake.label).font(.caption) }
             switch item {
             case .decision(let decision):
                 DecisionWithChanges(decision: decision, project: project)

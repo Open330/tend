@@ -12,12 +12,21 @@ from urllib.request import Request, urlopen
 from fleet_fixture import Host, executable, wait_for
 
 
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
 def seed_agents(host, name):
     pane = host.tmux("list-panes", "-F", "#{pane_id}").splitlines()[0]
     for i in range(52):
         agent = {"kind": "claude_code", "agent_session_id": f"{name}-{i}", "cwd": str(host.root / "app")}
+        if name == "build" and i in (0, 51):
+            agent["cwd"] = str(host.root / "release")
         if i == 0:
             agent.update(pane=pane, tmux_socket=host.env["TEND_TMUX_SOCKET"])
+        if name == "build" and i == 51:
+            host.ipc("ingest", event={"id": agent, "type": "prompt_submitted", "prompt": "Build", "at": now()})
+            continue
         for event in ("started", "turn_stopped"):
             host.ipc("ingest", event={"id": agent, "type": event, "idle_confirmed": True,
                                       "at": datetime.datetime.now(datetime.timezone.utc).isoformat()})
@@ -61,9 +70,10 @@ def test(root, tend, tendd):
         assert all("error" not in r for r in receipts), receipts
 
     try:
+        origins = {}
         for h in hosts[1:]:
             h.start(common, "--no-dashboard")
-            seed_agents(h, h.root.name)
+            origins[h.root.name] = seed_agents(h, h.root.name)
             for i in range(8):
                 h.ipc("review_create", review={"target": {"kind": "work", "workspace": "release", "work": f"task-{i}"},
                                                "summary": f"Review {i}", "requested_by": {"kind": "agent"}})
@@ -75,6 +85,7 @@ def test(root, tend, tendd):
                 "work_mode": "read_only", "human_action": "information" if i < 40 else "approval", "paths": []})
         wait_for(lambda: board()["agent_count"] == 208 and why()["decide_now"] == 73, "208 agents and 73 cards", seconds=45)
         before = why()
+        assert "9 urgent" in cli("fleet", "status")
         cards = [c for g in board()["lanes"]["needs_you"]["groups"] for c in g["items"]]
         information = [c["triage"] for c in cards if c["entry"].get("action") == "information"]
         assert len(information) == 40
@@ -91,9 +102,22 @@ def test(root, tend, tendd):
         wait_for(lambda: why()["partial_hosts"] >= 1, "partial coverage during outage")
         cli("fleet", "connect", "qa")
         wait_for(lambda: why()["partial_hosts"] == 0, "recovered coverage")
-        hosts[1].ipc("review_create", review={"target": {"kind": "work", "workspace": "release", "work": "new"},
-                                              "summary": "New project activity", "requested_by": {"kind": "agent"}})
+        owner = hosts[1]
+        agent = {"kind": "claude_code", "agent_session_id": "build-51", "cwd": str(owner.root / "release")}
+        for event in ("heartbeat", "tool_started", "tool_completed"):
+            owner.ipc("ingest", event={"type": event, "id": agent, "at": now(), "tool": "Read", "success": True})
+        def working():
+            return any(card["focus"].get("session_id") == "build-51" and card["project"] == "release"
+                       for group in board()["lanes"]["running"]["groups"] for card in group["items"] if card["focus"])
+        wait_for(working, "working agent in snoozed project")
+        assert why()["deferred"] == 24
+        owner.ipc("collaboration_send", origin=origins["build"], target="human", request={
+            "kind": "question", "body": "New release question", "expects_reply": True, "notify": False,
+            "work_mode": "read_only", "human_action": "choice", "paths": []})
         wait_for(lambda: why()["decide_now"] == 34 and why()["deferred"] == 0, "whole project returns across hosts")
+        assert why()["recently_woke"] == 24
+        assert sum(c.get("snooze_wake", {}).get("reason") == "your_turn"
+                   for g in board()["lanes"]["needs_you"]["groups"] for c in g["items"]) == 24
         print("Four hosts, 208 agents; outage and recovery observed; project activity returned all 24 snoozes.")
     finally:
         for host in reversed(hosts):

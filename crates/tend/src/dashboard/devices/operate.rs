@@ -905,6 +905,7 @@ async fn run_and_record(
 /// A unit's fields an `operate` device reads: no pane ids or sockets (a
 /// capture names the agent by host and session).
 const UNIT_FIELDS: &[&str] = &[
+    "snooze_wake",
     "triage",
     "authority",
     "later_revision",
@@ -1032,6 +1033,7 @@ fn device_decision(item: &Map<String, Value>) -> Value {
         "system",
         "authority",
         "triage",
+        "snooze_wake",
         "later_revision",
         "older",
         "overdue",

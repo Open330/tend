@@ -1083,6 +1083,7 @@ struct FleetTurnSummary: Decodable, Equatable, Sendable {
         let revision: String
         let older: Bool?
         let overdue: Bool?
+        var snoozeWake: TurnSnoozeWake?
         var triage: TurnTriageTarget?
         var canWaitOutside: Bool?
         var authority: String?
@@ -1090,6 +1091,7 @@ struct FleetTurnSummary: Decodable, Equatable, Sendable {
         var recheckAt: String?
         enum CodingKeys: String, CodingKey {
             case lane, revision, older, overdue, authority, generation, triage
+            case snoozeWake = "snooze_wake"
             case canWaitOutside = "can_wait_outside"
             case recheckAt = "recheck_at"
         }

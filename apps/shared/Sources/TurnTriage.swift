@@ -17,6 +17,22 @@ struct TurnTriageTarget: Decodable, Hashable, Sendable {
     }
 }
 
+struct TurnSnoozeWake: Decodable, Hashable, Sendable {
+    let reason: String
+
+    var label: String {
+        switch reason {
+        case "your_turn": String(localized: "Returned because Your turn changed in this project.")
+        case "fyi": String(localized: "Returned because a project FYI changed.")
+        case "result": String(localized: "Returned because a project result arrived.")
+        case "backlog": String(localized: "Returned because the project backlog changed.")
+        case "scheduled": String(localized: "Returned because scheduled project work changed.")
+        case "cap": String(localized: "Returned at the deadline or 30-day limit.")
+        default: String(localized: "Project snooze ended.")
+        }
+    }
+}
+
 struct TurnTriageReceipt: Decodable, Sendable {
     let authority: String
     let error: String?

@@ -103,7 +103,7 @@ pub(crate) async fn run(client: &Client, args: Args) -> Result<()> {
 }
 
 fn clean(text: &str) -> String {
-    tend::fleet::sanitize_terminal_text(text)
+    tend::fleet::sanitize_terminal_text(text).replace(['\n', '\t'], " ")
 }
 
 pub(crate) fn groups(board: &Value, expanded: bool, include: impl Fn(&Value) -> bool) -> String {
@@ -125,18 +125,36 @@ pub(crate) fn groups(board: &Value, expanded: bool, include: impl Fn(&Value) -> 
     }
     let mut out = String::new();
     for ((project, host), cards) in groups {
+        let urgent = cards
+            .iter()
+            .filter(|(_, card)| card["urgent"] == true)
+            .count();
+        let urgency = if urgent > 0 {
+            format!(" · {urgent} urgent")
+        } else {
+            String::new()
+        };
         let _ = writeln!(
             out,
-            "  {} · {} ({})",
+            "  {} · {} ({}){urgency}",
             clean(project),
             clean(host),
             cards.len()
         );
         if expanded {
             for (id, card) in cards {
+                let reason = match card["snooze_wake"]["reason"].as_str() {
+                    Some("your_turn") => " · Returned because Your turn changed in this project.",
+                    Some("fyi") => " · Returned because a project FYI changed.",
+                    Some("result") => " · Returned because a project result arrived.",
+                    Some("backlog") => " · Returned because the project backlog changed.",
+                    Some("scheduled") => " · Returned because scheduled project work changed.",
+                    Some("cap") => " · Returned at the deadline or 30-day limit.",
+                    _ => "",
+                };
                 let _ = writeln!(
                     out,
-                    "    {}  {}",
+                    "    {}  {}{reason}",
                     clean(id),
                     clean(card["title"].as_str().unwrap_or(""))
                 );

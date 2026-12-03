@@ -136,12 +136,12 @@ pub(crate) async fn batch(
     let raw = home::board(state, home::DEFAULT_LIMIT).await;
     let board = state
         .home_sources
-        .operator_board(raw, actor, decide_only, None)
+        .operator_board(raw.clone(), actor, decide_only, None)
         .await;
     let Action::Waiting(plan) = request.action else {
         return state
             .home_sources
-            .snooze(&board, actor, request.cards)
+            .snooze(&board, actor, request.cards, &raw)
             .await;
     };
     let eligible: HashMap<_, _> = crate::home_board::cards(&board, "needs_you")

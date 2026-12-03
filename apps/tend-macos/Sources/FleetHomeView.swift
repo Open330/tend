@@ -1166,6 +1166,7 @@ struct FleetLaneColumn: View {
     @ViewBuilder
     private func turnCard(_ item: FleetTurnItem) -> some View {
         VStack(alignment: .trailing, spacing: 3) {
+            if let wake = triageCards[item.cardID]?.snoozeWake { Text(verbatim: wake.label).font(.caption) }
             switch item {
             case .decision(let decision):
                 if layout == .compact {

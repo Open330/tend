@@ -187,6 +187,7 @@ struct LaterCard: Identifiable, Hashable, Sendable {
     let id: String
     let revision: String
     var triage: TurnTriageTarget? = nil
+    var snoozeWake: TurnSnoozeWake? = nil
 }
 
 struct BoardRun: Decodable, Hashable, Sendable {
@@ -238,6 +239,7 @@ struct BoardUnit: Decodable, Hashable, Sendable, Identifiable {
 
     enum CodingKeys: String, CodingKey {
         case id, lane, title, headline, stages, repo, agents, helpers, focus, since, recent, reviewed, source, authority, runs, mine, triage
+        case snoozeWake = "snooze_wake"
         case laterRevision = "later_revision"
         case providerApprovals = "provider_approvals"
         case hasProviderApproval = "has_provider_approval"
@@ -268,8 +270,9 @@ struct BoardUnit: Decodable, Hashable, Sendable, Identifiable {
         id = decodedID
         let authority = (try? values.decodeIfPresent(String.self, forKey: .authority)) ?? nil
         let laterRevision = (try? values.decodeIfPresent(String.self, forKey: .laterRevision)) ?? nil
+        let wake = try? values.decode(TurnSnoozeWake.self, forKey: .snoozeWake)
         let triage = try? values.decode(TurnTriageTarget.self, forKey: .triage)
-        later = laterRevision.map { LaterCard(id: authority ?? decodedID, revision: $0, triage: triage) }
+        later = laterRevision.map { LaterCard(id: authority ?? decodedID, revision: $0, triage: triage, snoozeWake: wake) }
         lane = switch (try? values.decodeIfPresent(String.self, forKey: .lane)) ?? nil {
         case "needs_you": .yourTurn
         case "finished": .finished
@@ -660,6 +663,7 @@ struct DeviceHome: Decodable, Hashable, Sendable {
 
         private enum Keys: String, CodingKey {
             case kind, host, actionable, attention, authority, older, overdue, mine, triage
+            case snoozeWake = "snooze_wake"
             case laterRevision = "later_revision"
         }
 
@@ -667,8 +671,9 @@ struct DeviceHome: Decodable, Hashable, Sendable {
             let values = try decoder.container(keyedBy: Keys.self)
             let authority = (try? values.decodeIfPresent(String.self, forKey: .authority)) ?? nil
             let revision = (try? values.decodeIfPresent(String.self, forKey: .laterRevision)) ?? nil
+            let wake = try? values.decode(TurnSnoozeWake.self, forKey: .snoozeWake)
             let triage = try? values.decode(TurnTriageTarget.self, forKey: .triage)
-            later = authority.flatMap { id in revision.map { LaterCard(id: id, revision: $0, triage: triage) } }
+            later = authority.flatMap { id in revision.map { LaterCard(id: id, revision: $0, triage: triage, snoozeWake: wake) } }
             older = (try? values.decodeIfPresent(Bool.self, forKey: .older)) ?? false
             mine = (try? values.decodeIfPresent(Bool.self, forKey: .mine)) ?? false
             overdue = (try? values.decodeIfPresent(Bool.self, forKey: .overdue)) ?? false

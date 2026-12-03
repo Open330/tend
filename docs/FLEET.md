@@ -206,6 +206,27 @@ several relays, and adds `+` when coverage is partial. Host selection
 narrows the table. `ATTN` shows each host's share of the fleet count.
 Older daemons report per-host queue counts.
 
+Your turn groups cards by project and host. Expand a group in Home or use
+`tend fleet status --expand-turn` to see its card IDs. `tend status --expand-turn`
+shows the local groups. Collapsed CLI groups report how many items have an
+approval, an error, or a deadline.
+
+Use **Triage group…** in Home to select cards. The terminal accepts a list
+of card IDs or a project and host. Each card gets a receipt.
+
+```sh
+tend review triage waiting CARD_ID_1 CARD_ID_2 --recheck 2026-12-10T09:00:00Z
+tend review triage snooze-project --host build --project release
+tend fleet status --why
+```
+
+Outside waits appear under **Waiting on you**. Project snoozes appear under
+**Later**. A new, updated, or removed Your turn or FYI card on any host
+wakes that project's snoozes. A new result or a change in queued or scheduled
+work also wakes them. Running-agent output and heartbeats leave them asleep.
+Returning cards show the reason. Both actions expire by the earlier of the
+card's deadline and 30 days.
+
 When the selector contains only the controller's `local` node, Fleet watch
 delegates to the full native `tend watch` surface. There is no redundant host
 row, and all existing inspectors, tree/swarm modes, collaboration/mailbox,

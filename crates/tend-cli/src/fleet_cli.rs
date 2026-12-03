@@ -443,6 +443,7 @@ pub(crate) async fn run_fleet(
                         ("waiting_on_you", "Waiting on you"),
                         ("safe_older", "Safe Older"),
                         ("deferred", "Later"),
+                        ("recently_woke", "Project snoozes returned in the last hour"),
                         ("partial_hosts", "Hosts with partial coverage"),
                     ] {
                         println!("{label} ({})", counts[key]);

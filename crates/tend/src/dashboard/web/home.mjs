@@ -1322,9 +1322,11 @@ function unitCard(unit) {
     : workCard(unit);
   const later = unit.waitingOutside ? null : laterMenu(unit);
   const outside = outsideMenu(unit);
-  if (!later && !outside && !permissions.length) return card;
+  const wake = S.snoozeWake[unit.snoozeWake];
+  if (!later && !outside && !permissions.length && !wake) return card;
   const group = el("div", "permission-cards");
   group.append(card, ...permissions);
+  if (wake) group.append(el("div", "meta", wake));
   if (outside) group.append(outside);
   if (later) group.append(later);
   return group;

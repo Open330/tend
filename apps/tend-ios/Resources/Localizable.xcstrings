@@ -1,6 +1,76 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "Returned because Your turn changed in this project.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이 프로젝트의 내 차례 항목이 변경되어 다시 표시되었습니다."
+          }
+        }
+      }
+    },
+    "Returned because a project FYI changed.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "프로젝트의 참고 항목이 변경되어 다시 표시되었습니다."
+          }
+        }
+      }
+    },
+    "Returned because a project result arrived.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "프로젝트 결과가 도착하여 다시 표시되었습니다."
+          }
+        }
+      }
+    },
+    "Returned because the project backlog changed.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "프로젝트 대기 작업이 변경되어 다시 표시되었습니다."
+          }
+        }
+      }
+    },
+    "Returned because scheduled project work changed.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "프로젝트 예약 작업이 변경되어 다시 표시되었습니다."
+          }
+        }
+      }
+    },
+    "Returned at the deadline or 30-day limit.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "마감 시각 또는 30일 한도에 도달하여 다시 표시되었습니다."
+          }
+        }
+      }
+    },
+    "Project snooze ended.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "프로젝트 미루기가 종료되었습니다."
+          }
+        }
+      }
+    },
     "Triage group…": {
       "localizations": {
         "ko": {
