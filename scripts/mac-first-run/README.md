@@ -30,3 +30,28 @@ Runs nightly on main and by hand (`macos-app.yml`), on a pull request
 labelled `mac-first-run`, and on each release's DMG (`release.yml`). It is
 CI only: it writes into the runner's home and drives the real mouse and
 keyboard.
+
+## What the first runs found (C6-D)
+
+Before → after, on the same hosted runner:
+
+- **Accept on Home** moved the card to Recent activity; Create PR… was only
+  in the task's panel, one more click away (Accept at 10 clicks, the panel
+  at 11). Accept on a Home Your-turn card now opens that task's panel
+  (a single local Accept only; never for bulk actions or a pending remote
+  receipt, and not if the person has already moved on): 1 click saved.
+- **Create PR… never showed** in the task's panel: its row was a `Group`
+  whose `.task` (which asks whether the result was accepted) had no child
+  to run on. It is a stack now.
+- **Commit Them opened below the panel's fold** after Create PR…; the
+  preview (and its result or refusal) now scrolls into view.
+- The guide's "What you'll see next" needed an extra click to open; fixed.
+
+First full pass (run 47031958947): launch to Clean up in **65.5 s**, 15
+clicks and 6 key presses; Accept → Done at 52.7 s, Create PR at 60.6 s.
+About 9 s of it is Start → the agent's tab showing the first dialog.
+
+XCTest reports the task panel's buttons as not hittable (its hit test lands
+on the board under the floating panel in a narrow window); the test clicks
+them where the window draws them and keeps that time (about 3 s each) off
+the clock.

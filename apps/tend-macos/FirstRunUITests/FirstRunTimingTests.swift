@@ -159,7 +159,7 @@ final class FirstRunTimingTests: XCTestCase {
         // card itself moves to Recent activity).
         let panel = app.buttons.matching(NSPredicate(format: "identifier == %@ AND label == %@", "xmark", "Close")).firstMatch
         if panel.waitForExistence(timeout: 5) {
-            note("Accept opened the task's panel")
+            note("Accept opened the task's panel: no click on its Recent activity card (1 click saved)")
         } else {
             note("Accept did not open the task's panel: opened it from Recent activity")
             let card = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "greeting.txt says hello")).firstMatch
