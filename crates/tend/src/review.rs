@@ -621,6 +621,22 @@ impl ReviewStore {
         else {
             return None;
         };
+        // Review rows are immutable by key and never deleted. The write
+        // transaction still checks for conflicting targets and concurrent filings.
+        if let Some(key) = new.idempotency_key.clone() {
+            let filed = self
+                .with(move |db| {
+                    Ok(db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM review_items WHERE idempotency_key = ?1)",
+                        [key],
+                        |row| row.get::<_, bool>(0),
+                    )?)
+                })
+                .await;
+            if matches!(filed, Ok(true)) {
+                return None;
+            }
+        }
         let checkout = self
             .works
             .as_ref()?

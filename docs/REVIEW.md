@@ -61,7 +61,11 @@ An incomplete capture shows its reason and omissions. The reviewer can
 choose **Accept without a complete patch** or run
 `tend review accept ID --without-complete-patch`. The acceptance records
 the exception and Create PR records the commit selected through its usual
-preview and confirmation. Historical and non-Git results remain reviewable.
+preview and confirmation. A task that edited an already-dirty path uses this
+flow so its private changes stay out of the displayed patch.
+
+Historical and non-Git results remain reviewable. For a task accepted before
+the upgrade, file and accept a fresh result to enable Create PR.
 
 ## From agents
 

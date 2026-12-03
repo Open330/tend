@@ -55,6 +55,8 @@ pub enum DiffStatus {
         /// For a filed incomplete capture, the number of private baseline paths omitted.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         private_paths_omitted: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        changed_private_paths: Option<usize>,
         reason: Reason,
         message: String,
     },
@@ -90,6 +92,7 @@ pub enum Reason {
     NoBaseCommit,
     NotFromTask,
     PrivateBaselineUnavailable,
+    DirtyPathsChanged,
     NoRevision,
     CheckoutMissing,
     RevisionMissing,
@@ -105,12 +108,19 @@ pub enum Reason {
 }
 
 impl Reason {
-    fn evidence_message(self, private: Option<usize>) -> String {
+    fn evidence_message(self, private: Option<usize>, overlap: Option<usize>) -> String {
         if let Some(count) = private {
             let mut message = format!(
                 "Patch incomplete: {} Omitted: the task patch.",
                 self.message()
             );
+            if let Some(changed) = overlap {
+                use std::fmt::Write as _;
+                let _ = write!(
+                    message,
+                    " Paths edited both before and during the task: {changed}."
+                );
+            }
             if count > 0 {
                 use std::fmt::Write as _;
                 let _ = write!(message, " {count} paths already had changes at task start.");
@@ -139,6 +149,7 @@ impl Reason {
             Self::PrivateBaselineUnavailable => {
                 "The source host could not safely exclude private changes in the starting snapshot."
             }
+            Self::DirtyPathsChanged => "Task edits overlap pre-existing changes.",
             Self::NoRevision => "This review does not specify one full Git commit ID.",
             Self::CheckoutMissing => "The recorded checkout is missing or inaccessible.",
             Self::RevisionMissing => "A recorded commit is missing from the checkout.",
@@ -207,9 +218,13 @@ pub(crate) async fn fetch(
                                     reason,
                                     message,
                                     private_paths_omitted,
+                                    changed_private_paths,
                                 } = &mut response.evidence
                                 {
-                                    *message = reason.evidence_message(*private_paths_omitted);
+                                    *message = reason.evidence_message(
+                                        *private_paths_omitted,
+                                        *changed_private_paths,
+                                    );
                                 }
                                 return Ok(*response);
                             }
@@ -303,8 +318,9 @@ fn result(
         host,
         evidence: evidence.unwrap_or_else(|reason| DiffStatus::Unavailable {
             private_paths_omitted: None,
+            changed_private_paths: None,
             reason,
-            message: reason.evidence_message(None),
+            message: reason.evidence_message(None, None),
         }),
     }
 }

@@ -1806,7 +1806,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    async fn accept_task(client: &Client, identity: &WorkIdentity) {
+    async fn accept_task(client: &Client, identity: &WorkIdentity, incomplete: bool) {
         use tend::review::{ActorKind, DispositionKind, NewReview, ReviewActor, ReviewTarget};
         client
             .work_edit(
@@ -1837,18 +1837,32 @@ mod tests {
             })
             .await
             .unwrap();
-        client
-            .review_dispose(
-                &item.id,
-                DispositionKind::Accepted,
-                &ReviewActor {
-                    kind: ActorKind::User,
-                    label: None,
-                },
-                None,
-            )
+        let person = ReviewActor {
+            kind: ActorKind::User,
+            label: None,
+        };
+        let action = if incomplete {
+            let issue = item.patch_incomplete.as_deref().unwrap();
+            assert!(
+                issue.contains("Paths edited both before and during the task: 1"),
+                "{issue}"
+            );
+            assert!(!issue.contains("private.txt"));
+            assert!(client
+                .review_dispose(&item.id, DispositionKind::Accepted, &person, None)
+                .await
+                .is_err());
+            tend::review::ReviewAction::AcceptWithoutCompletePatch
+        } else {
+            tend::review::ReviewAction::Accepted
+        };
+        let recorded = client
+            .review_dispose(&item.id, action, &person, None)
             .await
             .unwrap();
+        let receipt = recorded.disposition.unwrap().accepted_patch.unwrap();
+        assert_eq!(receipt.incomplete.is_some(), incomplete);
+        assert_eq!(receipt.digest.is_none(), incomplete);
     }
 
     /// "Commit them as <title>": a task whose agent left its edits
@@ -1936,7 +1950,7 @@ mod tests {
         // The agent files its uncommitted edits, then the person accepts them.
         std::fs::write(repo.join("greet.txt"), "안녕\n").unwrap();
         std::fs::write(repo.join("ko.txt"), "ko\n").unwrap();
-        accept_task(&client, &identity).await;
+        accept_task(&client, &identity, false).await;
         let tools = Tools { gh: "true".into() };
 
         let preview = pr_preview_with(&client, &identity, &tools).await.unwrap();
@@ -2056,6 +2070,10 @@ mod tests {
             ],
         );
         run(&repo, &["checkout", "-q", "-b", "task/fix"]);
+        std::fs::write(repo.join("private.txt"), "dirty when the task began\n").unwrap();
+        let start = git::snapshot(&repo, Some(&base)).unwrap();
+        std::fs::write(repo.join("private.txt"), "the task edited it again\n").unwrap();
+        run(&repo, &["add", "private.txt"]);
         commit("fix the login");
         // `gh`: `pr list` finds an open PR once `pr create` made one.
         let log = dir.path().join("gh.log");
@@ -2109,8 +2127,8 @@ mod tests {
                         path: path.clone(),
                         branch: Some("task/fix".into()),
                         base: Some("main".into()),
-                        base_commit: Some(base.clone()),
-                        start_snapshot: Some(base),
+                        base_commit: Some(base),
+                        start_snapshot: Some(start),
                     }),
                     ..tend::work::WorkEdit::default()
                 },
@@ -2119,7 +2137,7 @@ mod tests {
             .await
             .unwrap();
 
-        accept_task(&client, &identity).await;
+        accept_task(&client, &identity, true).await;
 
         let preview = pr_preview_with(&client, &identity, &tools).await.unwrap();
         assert!(preview.enabled, "{:?}", preview.reason);
@@ -2146,6 +2164,7 @@ mod tests {
         let created = pr_create_with(&client, &identity, &preview.token, &tools)
             .await
             .unwrap();
+        assert!(preview.incomplete_patch_confirmed && created.incomplete_patch_confirmed);
         assert!(created.created);
         assert_eq!(created.url, "https://github.com/me/app/pull/7");
         assert!(created.link_warning.is_none(), "{:?}", created.link_warning);
@@ -2153,6 +2172,7 @@ mod tests {
         let pushed = run(&remote_dir, &["rev-parse", "refs/heads/task/fix"]);
         assert_eq!(Some(pushed), preview.head_commit);
         let asked = std::fs::read_to_string(&log).unwrap();
+        assert!(asked.contains("The reviewer accepted an incomplete patch for result generation 1"));
         assert!(
             asked.contains(
                 "pr create --repo me/app --head task/fix --base main --title Fix the login"

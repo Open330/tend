@@ -66,8 +66,9 @@ async fn capture_with_deadline(
     .unwrap_or(Err(Reason::TimedOut));
     let evidence = result.unwrap_or_else(|reason| DiffStatus::Unavailable {
         reason,
-        message: reason.evidence_message(Some(omissions.len())),
+        message: reason.evidence_message(Some(omissions.len()), None),
         private_paths_omitted: Some(omissions.len()),
+        changed_private_paths: None,
     });
     FiledPatch {
         evidence,
@@ -168,6 +169,58 @@ async fn digest(
     ))
 }
 
+// tempfile's default directory mode follows the caller's umask. Git writes
+// objects there (including omitted paths during comparison), so set the mode
+// at creation before the first file is opened.
+fn private_tempdir() -> Result<tempfile::TempDir, Reason> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("tend-patch-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir().map_err(|_| Reason::SnapshotFailed)
+}
+
+async fn object_store(root: &Path, head: &str) -> Result<tempfile::TempDir, Reason> {
+    let temp = private_tempdir()?;
+    if tokio::fs::canonicalize(temp.path())
+        .await
+        .map_err(|_| Reason::SnapshotFailed)?
+        .starts_with(root)
+    {
+        return Err(Reason::SnapshotFailed);
+    }
+    let format = if head.len() == 64 {
+        "--object-format=sha256"
+    } else {
+        "--object-format=sha1"
+    };
+    bytes(temp.path(), &["init", "--bare", "--template=", format], &[]).await?;
+    let objects = line(
+        root,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "objects",
+        ],
+        &[],
+    )
+    .await?;
+    if objects.contains(['\r', '\n']) {
+        return Err(Reason::NotGit);
+    }
+    tokio::fs::write(
+        temp.path().join("objects/info/alternates"),
+        format!("{objects}\n"),
+    )
+    .await
+    .map_err(|_| Reason::SnapshotFailed)?;
+    Ok(temp)
+}
+
 async fn snapshot(
     checkout: &WorkCheckout,
     omissions: &mut Vec<String>,
@@ -197,43 +250,25 @@ async fn snapshot(
     // Use a private object store as well as a private index. No repository
     // clean filter, hook, or fsmonitor runs, and no review objects are left
     // in the person's repository. The real index determines file membership.
-    let temp = tempfile::tempdir().map_err(|_| Reason::SnapshotFailed)?;
-    let format = if head.len() == 64 {
-        "--object-format=sha256"
-    } else {
-        "--object-format=sha1"
-    };
-    bytes(temp.path(), &["init", "--bare", "--template=", format], &[]).await?;
-    let objects = line(
-        &root,
-        &[
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-path",
-            "objects",
-        ],
-        &[],
-    )
-    .await?;
-    if objects.contains(['\r', '\n']) {
-        return Err(Reason::NotGit);
-    }
-    tokio::fs::write(
-        temp.path().join("objects/info/alternates"),
-        format!("{objects}\n"),
-    )
-    .await
-    .map_err(|_| Reason::SnapshotFailed)?;
+    let temp = object_store(&root, &head).await?;
     let env: Env<'_> = &[
         ("GIT_DIR", temp.path().as_os_str()),
         ("GIT_WORK_TREE", root.as_os_str()),
     ];
     bytes(&root, &["read-tree", &head], env).await?;
-    let mut update = vec!["add", "-u", "--"];
-    update.extend(excludes.iter().map(String::as_str));
-    bytes(&root, &update, env).await?;
-    stage_new(&root, &head, omissions, env, temp.path()).await?;
+    bytes(&root, &["add", "-u", "--"], env).await?;
+    stage_new(&root, &head, env, temp.path()).await?;
     let tree = line(&root, &["write-tree"], env).await?;
+    let overlap = changed_private_paths(&root, start, &tree, omissions, env).await?;
+    if overlap > 0 {
+        let reason = Reason::DirtyPathsChanged;
+        return Ok(DiffStatus::Unavailable {
+            reason,
+            message: reason.evidence_message(Some(omissions.len()), Some(overlap)),
+            private_paths_omitted: Some(omissions.len()),
+            changed_private_paths: Some(overlap),
+        });
+    }
     let hash = digest(&root, &base, &tree, &excludes, env).await?;
     let mut evidence = render(checkout, &root, base, tree, &excludes, env).await?;
     if let DiffStatus::Available {
@@ -275,13 +310,42 @@ async fn snapshot(
     Ok(evidence)
 }
 
-async fn stage_new(
+/// Both trees are immutable here. Query only path names; the protected
+/// baseline and later edits to it must never appear in the stored diff.
+async fn changed_private_paths(
     root: &Path,
-    head: &str,
+    start: &str,
+    tree: &str,
     omissions: &[String],
     env: Env<'_>,
-    temp: &Path,
-) -> Result<(), Reason> {
+) -> Result<usize, Reason> {
+    if omissions.is_empty() {
+        return Ok(0);
+    }
+    let mut args = vec![
+        "--literal-pathspecs",
+        "diff-tree",
+        "-r",
+        "--no-commit-id",
+        "--name-only",
+        "--no-renames",
+        "-z",
+        start,
+        tree,
+        "--",
+    ];
+    args.extend(omissions.iter().map(String::as_str));
+    let names = bytes(root, &args, env).await?;
+    let paths = std::str::from_utf8(&names).map_err(|_| Reason::PrivateBaselineUnavailable)?;
+    let private: std::collections::HashSet<_> = omissions.iter().map(Path::new).collect();
+    let changed: std::collections::HashSet<_> = paths
+        .split_terminator('\0')
+        .filter_map(|name| Path::new(name).ancestors().find(|p| private.contains(p)))
+        .collect();
+    Ok(changed.len())
+}
+
+async fn stage_new(root: &Path, head: &str, env: Env<'_>, temp: &Path) -> Result<(), Reason> {
     let mut names = bytes(
         root,
         &["ls-files", "--others", "--exclude-standard", "-z", "--"],
@@ -308,12 +372,6 @@ async fn stage_new(
     let mut add = Vec::new();
     for name in names.split(|b| *b == 0).filter(|n| !n.is_empty()) {
         let path = std::str::from_utf8(name).map_err(|_| Reason::SnapshotFailed)?;
-        if omissions
-            .iter()
-            .any(|omitted| Path::new(path).starts_with(omitted))
-        {
-            continue;
-        }
         match tokio::fs::symlink_metadata(root.join(path)).await {
             Ok(m) if m.is_file() || m.is_symlink() => {
                 add.extend(name);
