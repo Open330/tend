@@ -235,7 +235,7 @@ t = time.time()
 subprocess.run([str(HERE / "install.sh"), os.environ.get("EXISTING_TAG") or "latest",
                 os.environ.get("EXISTING_BIN") or ""], check=True)
 mark("install", round(time.time() - t, 1))
-notes.append("tend " + tend("--version")[1].strip())
+notes.append(tend("--version")[1].strip())
 T0 = time.time()
 keys(SHELL_PANE, "clear; tend status", "Enter")
 first = wait(lambda: (lambda s: s if re.search(r"Your turn|not reachable|Nothing needs", s) and
