@@ -7,9 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.52] - 2026-12-03
+
+### Added
+
+- `tend fleet status --why` counts the decision queue by kind, action, age, host, outside waits and safe Older eligibility, without showing item contents.
+- Mark a question as **Waiting on me (outside Tend)** with an optional note and re-check date. It leaves the Your turn count for a visible Waiting on you line and returns on the earliest of the chosen date, 30 days or its deadline, or when the asker updates it.
+- Home suggests reviewing Older items that can be closed safely, at most once a day, using the same signed preview and receipts. Nothing closes automatically.
+- A measured Mac first run (release app, clean HOME) runs nightly and on release, and uploads phase timings.
+
 ### Changed
 
+- After Accept on a Home Your turn card, the Mac opens that task's panel, so Create PR and Clean up are in view.
 - On web and iOS, Mine shows Fleet decisions addressed to your signed-in account or attached to Work you started or assigned to yourself. Unassigned urgent decisions stay visible. Token-only sessions and devices paired by a token open in All.
+- Fleet send and wait distinguish a claimed request from one observed running, and show a linked pending approval on the original request.
+
+### Fixed
+
+- Task rows whose launch has ended with no live process or output show as Unknown instead of Working. A waiting-pane notice folds into its question only when the source and episode match exactly.
+- The Mac finish row now shows Create PR, and its preview scrolls into view.
 
 ## [0.10.51] - 2026-12-02
 
