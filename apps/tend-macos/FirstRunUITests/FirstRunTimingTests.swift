@@ -223,15 +223,16 @@ final class FirstRunTimingTests: XCTestCase {
         }
         if element.exists, !element.isHittable {
             let lines = app.debugDescription.split(separator: "\n").filter { $0.contains("'\(element.label)'") }
-            if drawnFrame(of: element) == nil {
+            if snapshotFrame(of: element) == nil {
                 note("\(element.label): not hittable at \(element.frame); snapshot: \(lines.map { $0.trimmingCharacters(in: .whitespaces) })")
             }
         }
-        if element.exists, !element.isHittable, let frame = drawnFrame(of: element) {
-            // XCTest can keep the element's frame from before the panel
-            // grew a section above it, while a fresh snapshot of the window
-            // has it where it is drawn. Click where it is drawn.
-            note("\(element.label): XCTest kept a stale frame \(element.frame); clicked it where the window draws it \(frame)")
+        if element.exists, !element.isHittable, let frame = snapshotFrame(of: element) {
+            // Still "not hittable": either the element kept a stale frame,
+            // or the accessibility hit test there lands on the board under
+            // the floating task panel (a narrow window). The mouse goes to
+            // the panel drawn on top, so click where the window draws it.
+            note("\(element.label): not hittable at \(element.frame); clicked it where the window draws it \(frame)")
             let window = app.windows.firstMatch
             window.coordinate(withNormalizedOffset: .zero)
                 .withOffset(CGVector(dx: frame.midX - window.frame.minX, dy: frame.midY - window.frame.minY))
@@ -245,9 +246,9 @@ final class FirstRunTimingTests: XCTestCase {
         usleep(300_000)
     }
 
-    /// The button's frame in a fresh snapshot of the whole app, when that
-    /// differs from the element's own (possibly cached) frame.
-    private func drawnFrame(of element: XCUIElement) -> CGRect? {
+    /// The button's frame in a fresh snapshot of the whole app (the
+    /// element's own frame can be cached from an older layout).
+    private func snapshotFrame(of element: XCUIElement) -> CGRect? {
         let label = element.label
         guard !label.isEmpty else { return nil }
         let number = #"(-?[0-9.]+)"#
@@ -259,8 +260,7 @@ final class FirstRunTimingTests: XCTestCase {
         guard matches.count == 1, let match = matches.first else { return nil }
         let values = (1...4).compactMap { Range(match.range(at: $0), in: tree).flatMap { Double(tree[$0]) } }
         guard values.count == 4 else { return nil }
-        let frame = CGRect(x: values[0], y: values[1], width: values[2], height: values[3])
-        return frame == element.frame ? nil : frame
+        return CGRect(x: values[0], y: values[1], width: values[2], height: values[3])
     }
 
     private func type(_ text: String) {
