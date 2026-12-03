@@ -269,6 +269,7 @@ function decisionUnit(item, host, index) {
     return {
       type: "decision",
       decision: "review",
+      patchIncomplete: item.patch_incomplete || null,
       lane: "needsYou",
       id: item.id,
       host: host.alias,

@@ -15,6 +15,8 @@ use crate::fleet::{FleetHostState, FleetOperation, FleetRuntime, HostAccessMode}
 use crate::review::{ReviewError, ReviewStore, ReviewTarget};
 use crate::work::WorkCheckout;
 
+pub mod filed;
+
 pub const CAPABILITY: &str = "review_evidence_diff_v1";
 const PATCH_BYTES: usize = 96 * 1024;
 const METADATA_BYTES: usize = 512 * 1024;
@@ -36,6 +38,8 @@ pub struct ReviewEvidenceDiff {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum DiffStatus {
     Available {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        patch_digest: Option<String>,
         base_revision: String,
         revision: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -48,6 +52,11 @@ pub enum DiffStatus {
         truncated: bool,
     },
     Unavailable {
+        /// For a filed incomplete capture, the number of private baseline paths omitted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        private_paths_omitted: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        changed_private_paths: Option<usize>,
         reason: Reason,
         message: String,
     },
@@ -83,11 +92,13 @@ pub enum Reason {
     NoBaseCommit,
     NotFromTask,
     PrivateBaselineUnavailable,
+    DirtyPathsChanged,
     NoRevision,
     CheckoutMissing,
     RevisionMissing,
     NotGit,
     TooLarge,
+    SnapshotFailed,
     HostUnreachable,
     Unsupported,
     TimedOut,
@@ -97,6 +108,34 @@ pub enum Reason {
 }
 
 impl Reason {
+    fn evidence_message(self, private: Option<usize>, overlap: Option<usize>) -> String {
+        if let Some(count) = private {
+            let mut message = format!(
+                "Patch incomplete: {} Omitted: the task patch.",
+                self.message()
+            );
+            if let Some(changed) = overlap {
+                use std::fmt::Write as _;
+                let _ = write!(
+                    message,
+                    " Paths edited both before and during the task: {changed}."
+                );
+            }
+            if count > 0 {
+                use std::fmt::Write as _;
+                let _ = write!(message, " {count} paths already had changes at task start.");
+            }
+            message
+        } else if matches!(
+            self,
+            Self::NoStartSnapshot | Self::NoCheckoutRecord | Self::NoRevision | Self::NoBaseCommit
+        ) {
+            format!("No bound patch. {}", self.message())
+        } else {
+            self.message().into()
+        }
+    }
+
     fn message(self) -> &'static str {
         match self {
             Self::ReviewNotFound => "The source host has no review with this ID.",
@@ -110,14 +149,16 @@ impl Reason {
             Self::PrivateBaselineUnavailable => {
                 "The source host could not safely exclude private changes in the starting snapshot."
             }
+            Self::DirtyPathsChanged => "Task edits overlap pre-existing changes.",
             Self::NoRevision => "This review does not specify one full Git commit ID.",
             Self::CheckoutMissing => "The recorded checkout is missing or inaccessible.",
             Self::RevisionMissing => "A recorded commit is missing from the checkout.",
             Self::NotGit => "The recorded folder is no longer a Git checkout.",
-            Self::TooLarge => "The diff has too much file metadata to summarize.",
+            Self::SnapshotFailed => "The task checkout could not be safely captured. File a fresh result after checking the checkout.",
+            Self::TooLarge => "The diff exceeds the capture limits (96 KiB of patch, 200 files, 512 KiB of metadata or 4 MiB of path records).",
             Self::HostUnreachable => "The source host could not be reached.",
             Self::Unsupported => "Upgrade Tend on the source host to open this diff.",
-            Self::TimedOut => "The source host timed out while reading the diff.",
+            Self::TimedOut => "The source host exceeded the 4-second diff deadline.",
             Self::SourceMismatch => {
                 "The source host returned an invalid or mismatched review diff."
             }
@@ -173,10 +214,17 @@ pub(crate) async fn fetch(
                         match response.review_evidence_diff {
                             Some(mut response) if valid_response(&response, &review_id) => {
                                 alias.clone_into(&mut response.host);
-                                if let DiffStatus::Unavailable { reason, message } =
-                                    &mut response.evidence
+                                if let DiffStatus::Unavailable {
+                                    reason,
+                                    message,
+                                    private_paths_omitted,
+                                    changed_private_paths,
+                                } = &mut response.evidence
                                 {
-                                    reason.message().clone_into(message);
+                                    *message = reason.evidence_message(
+                                        *private_paths_omitted,
+                                        *changed_private_paths,
+                                    );
                                 }
                                 return Ok(*response);
                             }
@@ -202,6 +250,7 @@ fn valid_response(response: &ReviewEvidenceDiff, review_id: &str) -> bool {
     let DiffStatus::Available {
         base_revision,
         revision,
+        patch_digest,
         summary,
         files,
         files_omitted,
@@ -211,7 +260,10 @@ fn valid_response(response: &ReviewEvidenceDiff, review_id: &str) -> bool {
     else {
         return true;
     };
-    if !full_oid(base_revision)
+    if patch_digest
+        .as_ref()
+        .is_some_and(|v| v.len() != 64 || !full_oid(v))
+        || !full_oid(base_revision)
         || !full_oid(revision)
         || diff.len() > PATCH_BYTES
         || files.len() > FILE_LIMIT
@@ -265,8 +317,10 @@ fn result(
         review_id,
         host,
         evidence: evidence.unwrap_or_else(|reason| DiffStatus::Unavailable {
+            private_paths_omitted: None,
+            changed_private_paths: None,
             reason,
-            message: reason.message().into(),
+            message: reason.evidence_message(None, None),
         }),
     }
 }
@@ -283,6 +337,13 @@ async fn read(
             ReviewError::NotFound(_) => Reason::ReviewNotFound,
             _ => Reason::StoreUnavailable,
         })?;
+    if let Some(filed) = reviews
+        .filed_patch(review_id.to_owned())
+        .await
+        .map_err(|_| Reason::StoreUnavailable)?
+    {
+        return Ok(filed);
+    }
     let ReviewTarget::Work {
         workspace, work, ..
     } = item.target
@@ -361,13 +422,25 @@ async fn compare(
     )
     .await?;
     let excludes = private_paths(path, committed, &base_revision).await?;
+    render(checkout, path, base_revision, revision, &excludes, &[]).await
+}
+
+async fn render(
+    checkout: &WorkCheckout,
+    path: &Path,
+    base_revision: String,
+    revision: String,
+    excludes: &[String],
+    env: &[(&str, &std::ffi::OsStr)],
+) -> Result<DiffStatus, Reason> {
     let (metadata, too_large) = comparison(
         path,
         &base_revision,
         &revision,
         &["--raw", "--numstat", "-z"],
-        &excludes,
+        excludes,
         METADATA_BYTES,
+        env,
     )
     .await?;
     if too_large {
@@ -379,11 +452,15 @@ async fn compare(
         path,
         &base_revision,
         &revision,
-        &["--patch", "--unified=3"],
-        &excludes,
+        &["--patch", "--unified=3", "--binary", "--full-index"],
+        excludes,
         PATCH_BYTES,
+        env,
     )
     .await?;
+    if !env.is_empty() && std::str::from_utf8(&patch_bytes).is_err() {
+        return Err(Reason::SnapshotFailed);
+    }
     let mut diff = String::from_utf8_lossy(&patch_bytes).into_owned();
     if diff.len() > PATCH_BYTES {
         let mut boundary = PATCH_BYTES;
@@ -394,6 +471,7 @@ async fn compare(
         truncated = true;
     }
     Ok(DiffStatus::Available {
+        patch_digest: None,
         base_revision,
         revision,
         checkout_name: Path::new(&checkout.path)
@@ -510,6 +588,7 @@ async fn comparison(
     mode: &[&str],
     excludes: &[String],
     limit: usize,
+    env: &[(&str, &std::ffi::OsStr)],
 ) -> Result<(Vec<u8>, bool), Reason> {
     let mut args = vec![
         "diff-tree",
@@ -529,7 +608,7 @@ async fn comparison(
     args.extend_from_slice(mode);
     args.extend_from_slice(&[base, revision, "--"]);
     args.extend(excludes.iter().map(String::as_str));
-    git(path, &args, limit, Reason::DiffFailed).await
+    git_env(path, &args, limit, Reason::DiffFailed, env).await
 }
 
 async fn git(
@@ -537,6 +616,16 @@ async fn git(
     args: &[&str],
     limit: usize,
     failure: Reason,
+) -> Result<(Vec<u8>, bool), Reason> {
+    git_env(path, args, limit, failure, &[]).await
+}
+
+async fn git_env(
+    path: &Path,
+    args: &[&str],
+    limit: usize,
+    failure: Reason,
+    env: &[(&str, &std::ffi::OsStr)],
 ) -> Result<(Vec<u8>, bool), Reason> {
     let mut command = Command::new("git");
     // Ignore repository overrides inherited by the daemon. Git may read
@@ -552,19 +641,26 @@ async fn git(
         }
     }
     let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    // File discovery uses the owner's global excludes (including core.excludesFile).
+    // Every command that can stage or transform content runs in an isolated Git dir.
+    if args.first() != Some(&"ls-files") {
+        command.env("GIT_CONFIG_GLOBAL", null);
+    }
     let mut child = command
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", null)
         .env("GIT_GRAFT_FILE", null)
         .env("GIT_ATTR_NOSYSTEM", "1")
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_ALLOW_PROTOCOL", "")
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .envs(env.iter().copied())
         .args([
             "--no-pager",
             "--no-replace-objects",
             "-c",
             "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
             "-c",
             "core.bigFileThreshold=1m",
         ])
@@ -786,6 +882,7 @@ mod tests {
         assert_eq!(result.review_id, item.id);
         let DiffStatus::Available {
             base_revision,
+            patch_digest: _,
             revision: served,
             checkout_name,
             summary,

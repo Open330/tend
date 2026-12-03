@@ -997,6 +997,7 @@ struct ReviewEvidence: Decodable, Hashable, Sendable {
     let reason: String?
     let message: String?
     let baseRevision: String?
+    let patchDigest: String?
     let revision: String?
     let checkoutName: String?
     let summary: Summary
@@ -1009,6 +1010,7 @@ struct ReviewEvidence: Decodable, Hashable, Sendable {
     enum CodingKeys: String, CodingKey {
         case host, status, reason, message, revision, summary, files, diff, truncated
         case reviewID = "review_id"
+        case patchDigest = "patch_digest"
         case baseRevision = "base_revision"
         case checkoutName = "checkout_name"
         case filesOmitted = "files_omitted"
@@ -1027,6 +1029,7 @@ struct ReviewEvidence: Decodable, Hashable, Sendable {
         reason = text(.reason)
         message = text(.message)
         baseRevision = text(.baseRevision)
+        patchDigest = text(.patchDigest)
         revision = text(.revision)
         checkoutName = text(.checkoutName)
         var summary = Summary()
@@ -1077,6 +1080,7 @@ struct ReviewEvidence: Decodable, Hashable, Sendable {
     /// "On <host> at <revision's first 12>".
     func sourceText(fallbackHost: String) -> String {
         let place = host.nonEmpty ?? fallbackHost
-        return String(localized: "On \(place) at \(String((revision ?? "").prefix(12)))")
+        if let patchDigest { return String(localized: "Filed patch \(String(patchDigest.prefix(12))) on \(place)") }
+        return String(localized: "No bound patch") + " · " + String(localized: "On \(place) at \(String((revision ?? "").prefix(12)))")
     }
 }

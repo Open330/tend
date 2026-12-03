@@ -63,6 +63,8 @@ def seed(host):
     git(host, repo, "remote", "add", "origin", "https://github.com/fixture/app.git")
     git(host, repo, "remote", "set-url", "--push", "origin", str(remote))
     git(host, repo, "worktree", "add", "-q", "-b", "task/fleet", str(tree))
+    (tree / "result.txt").write_text("filed on the owner\n")
+    git(host, tree, "add", "result.txt")
     git(host, tree, *commit, "Fix")
     head = git(host, tree, "rev-parse", "HEAD")
     # Fixture provenance is local to B, using the same marker and record that
@@ -80,7 +82,7 @@ def seed(host):
     }))
     host.ipc("work_edit", identity=IDENTITY, edit={"title": "Fix", "stage": "review",
              "checkout": {"mode": "worktree", "selected": str(repo), "source": str(repo),
-                          "path": str(tree), "branch": "task/fleet", "base": "main", "base_commit": base}})
+                          "path": str(tree), "branch": "task/fleet", "base": "main", "base_commit": base, "start_snapshot": base}})
     review = host.ipc("review_create", review={
         "target": {"kind": "work", "workspace": "app", "work": IDENTITY["work_id"]},
         "summary": "Fixed", "requested_by": {"kind": "agent"},
@@ -263,10 +265,17 @@ token = "{KEY}"
         decide = pair(port, "decide")
         recover_start(a, b, port, dropped, decide, pair(port, "operate"))
         path = f"/api/decisions/reviews/{review}"
+        (tree / "result.txt").write_text("working tree moved on\n")
+        evidence = a.ipc("review_evidence_diff", host="owner", review_id=review)["review_evidence_diff"]
+        assert evidence["host"] == "owner" and "+filed on the owner" in evidence["diff"], evidence
+        assert "working tree moved on" not in evidence["diff"], evidence
+        git(b, tree, "restore", "result.txt")
         key = str(uuid.uuid4())
         accept = {"host": "owner", "disposition": "accepted", "submission": key, "generation": 1}
         # The submitting client never receives the Accept response body.
         post(port, path, accept, lose_reply=True)
+        binding = b.ipc("review_get", id=review)["review_item"]["disposition"]["accepted_patch"]
+        assert binding["digest"] == evidence["patch_digest"] and binding["generation"] == 1, binding
         queue = b.ipc("decision_queue", origin={"console": True, "pane": ""})["decision_queue"]
         assert all(item.get("id") != review for item in queue["items"]), queue
         receipt = review_receipt(port, review, key)

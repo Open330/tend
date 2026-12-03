@@ -101,6 +101,16 @@
         }
       }
     },
+    "Accept without a complete patch" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "불완전한 패치로 수락"
+          }
+        }
+      }
+    },
     "A pull request from this branch is already open." : {
       "localizations" : {
         "ko" : {
@@ -471,6 +481,16 @@
         }
       }
     },
+    "Filed patch %@ on %@" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%2$@에 제출된 패치 %1$@"
+          }
+        }
+      }
+    },
     "Feedback sent" : {
       "localizations" : {
         "ko" : {
@@ -527,6 +547,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Hooks need review: Review hooks를 선택하세요. 모든 훅이 `tend hook`을 실행한다면 Trust all and continue를 고르세요. Tend가 에이전트의 질문과 결과를 보려면 필요합니다."
+          }
+        }
+      }
+    },
+    "No bound patch" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "연결된 패치 없음"
           }
         }
       }

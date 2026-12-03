@@ -795,10 +795,11 @@ function composer(unit) {
   } else if (unit.decision === "question") {
     primary = button(S.send, () => decide(unit, questionPath, { answer: area.value }, S.answered), "btn primary");
     row.append(cancel, primary);
-  } else if (option) {
+  } else if (option || mode === "accept") {
     // An option chosen: accept with it (docs: apps/shared/Design/CARDS.md).
-    primary = button(S.accept, () => {
-      const body = { disposition: "accepted", option };
+    if (unit.patchIncomplete) box.append(el("div", "sub", unit.patchIncomplete));
+    primary = button(unit.patchIncomplete ? S.acceptIncomplete : S.accept, () => {
+      const body = { disposition: unit.patchIncomplete ? "accept_without_complete_patch" : "accepted", option };
       if (area.value.trim()) body.note = area.value;
       decide(unit, reviewPath, body, S.accepted);
     }, "btn primary");
@@ -1004,7 +1005,7 @@ function answering(unit, surface = "board") {
   } else {
     const row = el("div", "row");
     row.append(
-      button(S.accept, () => decide(unit, `/api/decisions/reviews/${encodeURIComponent(unit.id)}`, { disposition: "accepted" }, S.accepted), "btn"),
+      button(S.accept, () => unit.patchIncomplete ? open(unit, "accept", null, null) : decide(unit, `/api/decisions/reviews/${encodeURIComponent(unit.id)}`, { disposition: "accepted" }, S.accepted), "btn"),
       button(S.returnForChanges, () => open(unit, "return", null, null), "btn ghost"),
     );
     nodes.push(row);
@@ -2745,7 +2746,10 @@ function fillChanges(box, unit, autoLoad) {
     entry.openIn = open ? null : surface;
     refillEvidence(key);
   }, "btn small"));
-  nodes.push(line, el("div", "sub", S.changesSource(String(data.host || unit.host), String(data.revision || "").slice(0, 12))));
+  const host = String(data.host || unit.host);
+  const source = data.patch_digest ? S.filedPatch(host, String(data.patch_digest).slice(0, 12))
+    : `${S.noBoundPatch} · ${S.changesSource(host, String(data.revision || "").slice(0, 12))}`;
+  nodes.push(line, el("div", "sub", source));
   if (data.checkout_name) nodes.push(el("div", "sub", S.reviewCheckout(String(data.checkout_name))));
   if (data.private_paths_omitted) nodes.push(el("div", "sub", S.changesPrivateOmitted(data.private_paths_omitted)));
   if (open) {

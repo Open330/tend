@@ -2958,7 +2958,7 @@ mod tests {
                 generation: None,
                 submission: None,
                 id: "rv_1".into(),
-                disposition: tend::review::DispositionKind::Accepted,
+                disposition: tend::review::ReviewAction::Accepted,
                 by: "web:token".into(),
                 option: None,
                 note: None,

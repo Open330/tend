@@ -447,7 +447,13 @@ enum Action {
         when: LaterWhen,
     },
     /// Record that the result was looked at and accepted.
-    Accept(DisposeArgs),
+    Accept {
+        #[command(flatten)]
+        args: DisposeArgs,
+        /// Accept an incomplete task patch and allow a confirmed PR preview.
+        #[arg(long)]
+        without_complete_patch: bool,
+    },
     /// Record that the result was sent back for more work.
     Return(DisposeArgs),
     /// Record that the item no longer needs review.
@@ -577,7 +583,17 @@ pub(crate) async fn run(args: Args, client: &Client) -> Result<()> {
             json,
         } => close_older(client, preview, confirm, json).await,
         Action::Show { id, json } => show(client, &id, json).await,
-        Action::Accept(a) => dispose(client, DispositionKind::Accepted, a).await,
+        Action::Accept {
+            args,
+            without_complete_patch,
+        } => {
+            let action = if without_complete_patch {
+                tend::review::ReviewAction::AcceptWithoutCompletePatch
+            } else {
+                tend::review::ReviewAction::Accepted
+            };
+            dispose(client, action, args).await
+        }
         Action::Return(a) => dispose(client, DispositionKind::Returned, a).await,
         Action::Withdraw(a) => dispose(client, DispositionKind::Withdrawn, a).await,
     }
@@ -1592,7 +1608,11 @@ fn target(
     bail!("name what to review: --session, --work or --request")
 }
 
-async fn dispose(client: &Client, kind: DispositionKind, args: DisposeArgs) -> Result<()> {
+async fn dispose(
+    client: &Client,
+    kind: impl Into<tend::review::ReviewAction>,
+    args: DisposeArgs,
+) -> Result<()> {
     let by = ReviewActor {
         kind: args.actor.into(),
         label: args.label,
@@ -1731,6 +1751,24 @@ fn render_item(item: &ReviewItem, now: OffsetDateTime) -> String {
             (tend::review::WorkCloseState::LeftOpen, None) => "left open".to_owned(),
         };
         let _ = writeln!(out, "task:       {line}");
+    }
+    if let Some(issue) = &item.patch_incomplete {
+        let _ = writeln!(out, "{issue}");
+    }
+    if let Some(receipt) = item
+        .disposition
+        .as_ref()
+        .and_then(|d| d.accepted_patch.as_ref())
+    {
+        let state = receipt
+            .digest
+            .as_deref()
+            .unwrap_or("accepted without a complete patch");
+        let _ = writeln!(
+            out,
+            "patch:      {state} (generation {})",
+            receipt.generation
+        );
     }
     if let Some(verification) = &item.verification {
         render_verification(&mut out, verification, now);

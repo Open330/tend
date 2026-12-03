@@ -25,6 +25,7 @@ use tend::work::{CheckoutMode, WorkCheckout, WorkIdentity, WorkRecord};
 
 use crate::task_checkout as git;
 use crate::task_commit::{self, CommitPlan};
+use tend::review_evidence::filed::{self, AcceptedPatch};
 
 /// What Create PR would do.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -67,6 +68,8 @@ pub struct PrPreview {
     /// there are any to tell apart from the person's.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commit: Option<CommitOffer>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete_patch_confirmed: bool,
     pub title: String,
     /// Pass back with the action; a different plan is refused.
     pub token: String,
@@ -96,6 +99,8 @@ pub struct CommitDone {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PrCreated {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete_patch_confirmed: bool,
     pub url: String,
     /// False when the PR already existed and nothing was pushed.
     pub created: bool,
@@ -230,7 +235,7 @@ async fn pr_preview_with(
     identity: &WorkIdentity,
     tools: &Tools,
 ) -> Result<PrPreview> {
-    let (fence, blocked, record) = finish_fence(client, identity).await?;
+    let (fence, blocked, record, accepted) = finish_fence(client, identity).await?;
     let checkout = record.plan.as_ref().and_then(|plan| plan.checkout.clone());
     let title = pr_title(&record);
     let mut preview = PrPreview {
@@ -252,13 +257,17 @@ async fn pr_preview_with(
         commit: None,
         title,
         token: String::new(),
+        incomplete_patch_confirmed: accepted.as_ref().is_some_and(|p| p.incomplete.is_some()),
         fence,
     };
-    let checkout = checkout.as_ref();
-    let result = blocked.map_or(Ok(()), |reason| Err(reason.to_owned()))
-        .and_then(|()| checkout
-        .ok_or_else(|| "This task has no checkout record; Create PR works on tasks started with Start a task or `tend new`.".to_owned())
-        .and_then(|checkout| inspect_pr(checkout, tools, &mut preview)));
+    let result = match (blocked, checkout.as_ref()) {
+        (Some(reason), _) => Err(reason.to_owned()),
+        (None, None) => Err("This task has no checkout record; Create PR works on tasks started with Start a task or `tend new`.".into()),
+        (None, Some(checkout)) => {
+            let inspected = inspect_pr(checkout, tools, &mut preview);
+            check_pr_patch(checkout, &mut preview, accepted.as_ref()).await.and(inspected)
+        }
+    };
     match result {
         Ok(()) => preview.enabled = true,
         Err(reason) => preview.reason = Some(reason),
@@ -303,6 +312,45 @@ async fn pr_preview_with(
         ]);
     }
     Ok(preview)
+}
+
+/// Check both possible outputs of the preview. Only offer a commit if that
+/// immutable tree would produce the accepted task changes.
+async fn check_pr_patch(
+    checkout: &WorkCheckout,
+    preview: &mut PrPreview,
+    accepted: Option<&AcceptedPatch>,
+) -> Result<(), String> {
+    let Some(head) = preview.head_commit.as_deref() else {
+        return Ok(());
+    };
+    let Some(accepted) = accepted else {
+        preview.commit = None;
+        return Err("This acceptance has no filed task patch. File and accept a fresh result before creating a PR.".into());
+    };
+    if accepted.permits_preview(checkout) {
+        return Ok(());
+    }
+    let mut can_commit = false;
+    if let Some(offer) = &preview.commit {
+        if !offer.plan.files.is_empty() {
+            can_commit = filed::verify(checkout, head, &offer.plan.tree, accepted)
+                .await
+                .is_ok();
+            if !can_commit {
+                preview.commit = None;
+            }
+        }
+    }
+    filed::verify(checkout, head, head, accepted)
+        .await
+        .map_err(|reason| {
+            if can_commit {
+                "Commit them first to put the accepted task patch on the branch.".into()
+            } else {
+                reason
+            }
+        })
 }
 
 /// The commands Create PR runs, so tests can stand in for `gh`.
@@ -579,6 +627,7 @@ async fn pr_create_held(
 ) -> Result<PrCreated> {
     if let Some(url) = &preview.existing_url {
         return Ok(PrCreated {
+            incomplete_patch_confirmed: preview.incomplete_patch_confirmed,
             url: url.clone(),
             created: false,
             link_warning: None,
@@ -598,11 +647,7 @@ async fn pr_create_held(
     // name: an edit of the remote after the preview cannot move the push.
     // The URL resolves to itself (checked again here, just before), so no
     // `insteadOf` rewrites it either. Never forced.
-    let record = record(client, identity).await?;
-    let body = pr_body(&record, identity);
-    fence_holds(client, identity, &preview.fence)
-        .await
-        .map_err(anyhow::Error::msg)?;
+    let body = verified_pr_body(client, identity, &preview.fence, head).await?;
     renew(client, identity, hold)
         .await
         .map_err(anyhow::Error::msg)?;
@@ -658,10 +703,43 @@ async fn pr_create_held(
         .err()
         .map(|error| format!("{error:#}"));
     Ok(PrCreated {
+        incomplete_patch_confirmed: preview.incomplete_patch_confirmed,
         url,
         created: true,
         link_warning,
     })
+}
+
+/// Check the exact commit under the finish hold immediately before push.
+async fn verified_pr_body(
+    client: &Client,
+    identity: &WorkIdentity,
+    expected_fence: &str,
+    head: &str,
+) -> Result<String> {
+    let (fence, blocked, record, accepted) = finish_fence(client, identity).await?;
+    if blocked.is_some() || fence != expected_fence {
+        bail!("The task changed since you looked; check again.");
+    }
+    let checkout = record
+        .plan
+        .as_ref()
+        .and_then(|plan| plan.checkout.as_ref())
+        .context("No task checkout.")?;
+    let accepted = accepted.context("No accepted patch.")?;
+    if accepted.digest.is_some() {
+        filed::verify(checkout, head, head, &accepted)
+            .await
+            .map_err(anyhow::Error::msg)?;
+    } else if !accepted.permits_preview(checkout) {
+        bail!("The task checkout changed since the incomplete patch was accepted.");
+    }
+    let mut body = pr_body(&record, identity);
+    if accepted.incomplete.is_some() {
+        use std::fmt::Write as _;
+        let _ = write!(body, "\n\nThe reviewer accepted an incomplete patch for result generation {}. Create PR used the confirmed preview of commit `{head}`.", accepted.generation);
+    }
+    Ok(body)
 }
 
 /// Record the PR on the task, like `tend work link` would.
@@ -699,7 +777,7 @@ async fn link_pr(
 /// The task record or the tmux layout cannot be read.
 #[allow(clippy::too_many_lines)] // the fence, the panes and the worktree: one plan, one token
 pub async fn cleanup_preview(client: &Client, identity: &WorkIdentity) -> Result<CleanupPreview> {
-    let (fence, blocked, record) = finish_fence(client, identity).await?;
+    let (fence, blocked, record, _) = finish_fence(client, identity).await?;
     if let Some(reason) = blocked {
         return Ok(CleanupPreview {
             workspace_id: identity.workspace_id.clone(),
@@ -818,7 +896,12 @@ pub async fn cleanup_preview(client: &Client, identity: &WorkIdentity) -> Result
 async fn finish_fence(
     client: &Client,
     identity: &WorkIdentity,
-) -> Result<(String, Option<&'static str>, WorkRecord)> {
+) -> Result<(
+    String,
+    Option<&'static str>,
+    WorkRecord,
+    Option<AcceptedPatch>,
+)> {
     let show = client
         .work_record_show_newest(identity, Some(1))
         .await
@@ -864,14 +947,23 @@ async fn finish_fence(
         client.socket().display().to_string(),
     ]
     .join("|");
-    Ok((fence, blocked, record))
+    let patch = accepted
+        .and_then(|item| {
+            item.disposition
+                .as_ref()?
+                .accepted_patch
+                .as_ref()
+                .filter(|p| p.generation == item.generation)
+        })
+        .cloned();
+    Ok((fence, blocked, record, patch))
 }
 
 /// Whether the fence still holds now, else why not.
 async fn fence_holds(client: &Client, identity: &WorkIdentity, fence: &str) -> Result<(), String> {
     match finish_fence(client, identity).await {
-        Ok((now, None, _)) if now == fence => Ok(()),
-        Ok((_, Some(reason), _)) => Err(reason.to_owned()),
+        Ok((now, None, _, _)) if now == fence => Ok(()),
+        Ok((_, Some(reason), _, _)) => Err(reason.to_owned()),
         Ok(_) => Err("The task changed since you looked; check again.".into()),
         Err(error) => Err(format!("{error:#}")),
     }
@@ -1540,6 +1632,7 @@ mod tests {
             remote_url: None,
             push_url: None,
             repo: None,
+            incomplete_patch_confirmed: false,
             head_commit: None,
             commits: 0,
             uncommitted: false,
@@ -1713,7 +1806,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    async fn accept_task(client: &Client, identity: &WorkIdentity) {
+    async fn accept_task(client: &Client, identity: &WorkIdentity, incomplete: bool) {
         use tend::review::{ActorKind, DispositionKind, NewReview, ReviewActor, ReviewTarget};
         client
             .work_edit(
@@ -1744,18 +1837,32 @@ mod tests {
             })
             .await
             .unwrap();
-        client
-            .review_dispose(
-                &item.id,
-                DispositionKind::Accepted,
-                &ReviewActor {
-                    kind: ActorKind::User,
-                    label: None,
-                },
-                None,
-            )
+        let person = ReviewActor {
+            kind: ActorKind::User,
+            label: None,
+        };
+        let action = if incomplete {
+            let issue = item.patch_incomplete.as_deref().unwrap();
+            assert!(
+                issue.contains("Paths edited both before and during the task: 1"),
+                "{issue}"
+            );
+            assert!(!issue.contains("private.txt"));
+            assert!(client
+                .review_dispose(&item.id, DispositionKind::Accepted, &person, None)
+                .await
+                .is_err());
+            tend::review::ReviewAction::AcceptWithoutCompletePatch
+        } else {
+            tend::review::ReviewAction::Accepted
+        };
+        let recorded = client
+            .review_dispose(&item.id, action, &person, None)
             .await
             .unwrap();
+        let receipt = recorded.disposition.unwrap().accepted_patch.unwrap();
+        assert_eq!(receipt.incomplete.is_some(), incomplete);
+        assert_eq!(receipt.digest.is_none(), incomplete);
     }
 
     /// "Commit them as <title>": a task whose agent left its edits
@@ -1840,10 +1947,10 @@ mod tests {
             )
             .await
             .unwrap();
-        accept_task(&client, &identity).await;
-        // The agent's edits, never committed.
+        // The agent files its uncommitted edits, then the person accepts them.
         std::fs::write(repo.join("greet.txt"), "안녕\n").unwrap();
         std::fs::write(repo.join("ko.txt"), "ko\n").unwrap();
+        accept_task(&client, &identity, false).await;
         let tools = Tools { gh: "true".into() };
 
         let preview = pr_preview_with(&client, &identity, &tools).await.unwrap();
@@ -1963,6 +2070,10 @@ mod tests {
             ],
         );
         run(&repo, &["checkout", "-q", "-b", "task/fix"]);
+        std::fs::write(repo.join("private.txt"), "dirty when the task began\n").unwrap();
+        let start = git::snapshot(&repo, Some(&base)).unwrap();
+        std::fs::write(repo.join("private.txt"), "the task edited it again\n").unwrap();
+        run(&repo, &["add", "private.txt"]);
         commit("fix the login");
         // `gh`: `pr list` finds an open PR once `pr create` made one.
         let log = dir.path().join("gh.log");
@@ -2017,7 +2128,7 @@ mod tests {
                         branch: Some("task/fix".into()),
                         base: Some("main".into()),
                         base_commit: Some(base),
-                        start_snapshot: None,
+                        start_snapshot: Some(start),
                     }),
                     ..tend::work::WorkEdit::default()
                 },
@@ -2026,7 +2137,7 @@ mod tests {
             .await
             .unwrap();
 
-        accept_task(&client, &identity).await;
+        accept_task(&client, &identity, true).await;
 
         let preview = pr_preview_with(&client, &identity, &tools).await.unwrap();
         assert!(preview.enabled, "{:?}", preview.reason);
@@ -2053,6 +2164,7 @@ mod tests {
         let created = pr_create_with(&client, &identity, &preview.token, &tools)
             .await
             .unwrap();
+        assert!(preview.incomplete_patch_confirmed && created.incomplete_patch_confirmed);
         assert!(created.created);
         assert_eq!(created.url, "https://github.com/me/app/pull/7");
         assert!(created.link_warning.is_none(), "{:?}", created.link_warning);
@@ -2060,6 +2172,7 @@ mod tests {
         let pushed = run(&remote_dir, &["rev-parse", "refs/heads/task/fix"]);
         assert_eq!(Some(pushed), preview.head_commit);
         let asked = std::fs::read_to_string(&log).unwrap();
+        assert!(asked.contains("The reviewer accepted an incomplete patch for result generation 1"));
         assert!(
             asked.contains(
                 "pr create --repo me/app --head task/fix --base main --title Fix the login"

@@ -468,7 +468,7 @@ async fn review_dispose(
     ctx: &ServerCtx,
     conn: &mut Conn,
     id: String,
-    disposition: crate::review::DispositionKind,
+    disposition: crate::review::ReviewAction,
     by: crate::review::ReviewActor,
     note: Option<String>,
     submitted: Option<(Option<u64>, crate::decision::Submission)>,
@@ -481,7 +481,7 @@ async fn review_dispose(
             "invalid review request: an agent cannot record the person's decision",
         );
     }
-    let may_close = disposition == crate::review::DispositionKind::Accepted
+    let may_close = disposition.kind() == crate::review::DispositionKind::Accepted
         && by.kind == crate::review::ActorKind::User;
     // A person's Accept of a turn result its agent moved past is refused, in
     // step with the agent's prompts (`turn_result::accept_fenced`).

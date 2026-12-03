@@ -52,6 +52,7 @@ struct TendReviewEvidence: Decodable, Equatable, Sendable {
     var host: String
     /// `available`, or `unavailable` with `reason` and `message`.
     var status: String
+    var patchDigest: String?
     var baseRevision: String?
     var revision: String?
     var checkoutName: String?
@@ -69,6 +70,7 @@ struct TendReviewEvidence: Decodable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case host, status, revision, summary, files, diff, truncated, reason, message
         case reviewID = "review_id"
+        case patchDigest = "patch_digest"
         case baseRevision = "base_revision"
         case checkoutName = "checkout_name"
         case filesOmitted = "files_omitted"
@@ -100,6 +102,7 @@ struct TendReviewEvidence: Decodable, Equatable, Sendable {
         reviewID = try values.decode(String.self, forKey: .reviewID)
         host = (try? values.decodeIfPresent(String.self, forKey: .host)) ?? ""
         status = try values.decode(String.self, forKey: .status)
+        patchDigest = try? values.decodeIfPresent(String.self, forKey: .patchDigest)
         baseRevision = try? values.decodeIfPresent(String.self, forKey: .baseRevision)
         revision = try? values.decodeIfPresent(String.self, forKey: .revision)
         checkoutName = try? values.decodeIfPresent(String.self, forKey: .checkoutName)
@@ -326,7 +329,12 @@ struct ResultChangesView: View {
                 .controlSize(.small)
         }
         if let name = evidence.checkoutName { line(String(localized: "Checkout · \(name)")) }
-        line(String(localized: "On \(evidence.host.isEmpty ? host.alias : evidence.host) at \(String((evidence.revision ?? "").prefix(12)))"))
+        let place = evidence.host.isEmpty ? host.alias : evidence.host
+        if let digest = evidence.patchDigest {
+            line(String(localized: "Filed patch \(String(digest.prefix(12))) on \(place)"))
+        } else {
+            line(String(localized: "No bound patch") + " · " + String(localized: "On \(place) at \(String((evidence.revision ?? "").prefix(12)))"))
+        }
         if evidence.privatePathsOmitted > 0 {
             line(String(localized: "\(evidence.privatePathsOmitted) paths changed before the task started are left out"))
         }

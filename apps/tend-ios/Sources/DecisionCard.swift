@@ -339,8 +339,11 @@ struct DecisionCard: View {
                     Button(String(localized: "Decline…")) { open(.decline) }
                         .buttonStyle(.card)
                         .accessibilityIdentifier("declineButton")
-                case .result:
-                    Button("Accept result") { Task { await model.review(decision, .accepted) } }
+                case .result(let item):
+                    Button("Accept result") {
+                        if item.patchIncomplete != nil { open(.accept) }
+                        else { Task { await model.review(decision, .accepted) } }
+                    }
                         .buttonStyle(.card)
                         .accessibilityIdentifier("acceptButton")
                     Button("Return for changes") { open(.returnNote) }
@@ -361,6 +364,9 @@ struct DecisionCard: View {
         case .returnNote, .accept: String(localized: "Note for the asker (optional)")
         }
         return VStack(alignment: .leading, spacing: 8) {
+            if kind == .accept, let issue = decision.patchIncomplete {
+                Text(verbatim: issue).font(TendType.detail)
+            }
             if kind == .accept, let chosenOption {
                 Label(String(localized: "Accept with: \(chosenOption)"), systemImage: "checkmark.circle")
                     .font(TendType.body)
@@ -399,8 +405,9 @@ struct DecisionCard: View {
                         .buttonStyle(.cardPrimary)
                         .accessibilityIdentifier("confirmReturn")
                 case .accept:
-                    Button("Accept result") {
-                        submit { await model.review(decision, .accepted, note: empty ? nil : text, option: chosenOption) }
+                    let issue = decision.patchIncomplete
+                    Button(issue == nil ? String(localized: "Accept result") : String(localized: "Accept without a complete patch")) {
+                        submit { await model.review(decision, issue == nil ? .accepted : .acceptIncomplete, note: empty ? nil : text, option: chosenOption) }
                     }
                     .buttonStyle(.cardPrimary)
                     .accessibilityIdentifier("confirmAccept")

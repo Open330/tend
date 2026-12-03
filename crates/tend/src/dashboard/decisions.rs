@@ -552,7 +552,7 @@ pub(in crate::dashboard) async fn try_audit(
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ReviewDecision {
-    disposition: crate::review::DispositionKind,
+    disposition: crate::review::ReviewAction,
     #[serde(default)]
     note: Option<String>,
     /// The option chosen from the item's decision, recorded in the note.
@@ -731,7 +731,7 @@ fn generation_changed(
     decision: &ReviewDecision,
     note: Option<&str>,
 ) -> Option<ReviewResult> {
-    let decided = item.decided_as(decision.disposition, note);
+    let decided = item.decided_as(decision.disposition.kind(), note);
     decision
         .generation
         .is_some_and(|seen| !decided && seen != item.generation)
@@ -806,15 +806,16 @@ async fn review_local(
     };
     // A person's Accept of a turn result its agent moved past is refused, in
     // step with the agent's prompts (`turn_result::accept_fenced`).
-    let result =
-        if decision.disposition == crate::review::DispositionKind::Accepted && item.is_open() {
-            match crate::turn_result::accept_fenced(&state.store, &item, record).await {
-                Ok(result) => result,
-                Err(refusal) => return review_failure(StatusCode::CONFLICT, refusal.into()),
-            }
-        } else {
-            record.await
-        };
+    let result = if decision.disposition.kind() == crate::review::DispositionKind::Accepted
+        && item.is_open()
+    {
+        match crate::turn_result::accept_fenced(&state.store, &item, record).await {
+            Ok(result) => result,
+            Err(refusal) => return review_failure(StatusCode::CONFLICT, refusal.into()),
+        }
+    } else {
+        record.await
+    };
     let result = settle_accepted(state, result).await;
     match result {
         Ok((item, replay)) => (
@@ -966,7 +967,7 @@ async fn review_remote(
                     }),
                 _ => true,
             };
-            if !item.decided_as(decision.disposition, note.as_deref())
+            if !item.decided_as(decision.disposition.kind(), note.as_deref())
                 || (!replay && !ours)
                 || !proven
             {

@@ -60,7 +60,10 @@ impl Server {
             restart: self.restart.clone(),
             fleet: self.fleet.clone(),
             pipeline_runs: self.pipeline_runs.clone(),
-            reviews: self.reviews.clone(),
+            reviews: self
+                .reviews
+                .clone()
+                .with_work_store(self.work_store.clone()),
             #[cfg(feature = "dashboard")]
             home_state: self.home_state.clone(),
             work_store: self.work_store.clone(),

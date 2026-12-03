@@ -1509,8 +1509,11 @@ struct FleetDecisionCard: View {
                         .buttonStyle(decision.asksUnlisted(at: Date()) ? TendButtonStyle.tendSecondary : TendButtonStyle.tendGhost)
                         .help(String(localized: "Close this question without answering it"))
                 }
-            case .review:
-                Button("Accept result") { Task { _ = await decide(.accepted, nil) } }
+            case .review(let item):
+                Button("Accept result") {
+                    if item.patchIncomplete != nil { compose(.answer) }
+                    else { Task { _ = await decide(.accepted, nil) } }
+                }
                     .buttonStyle(.tendSecondary)
                 Button("Return for changes") { compose(.decline) }
                     .buttonStyle(.tendGhost)
@@ -1542,6 +1545,9 @@ struct FleetDecisionCard: View {
                 .foregroundStyle(TendInk.label(colorScheme))
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
+            if case .review(let item) = decision.source, mode == .answer, let issue = item.patchIncomplete {
+                Text(verbatim: issue).font(TendType.detail).fixedSize(horizontal: false, vertical: true)
+            }
             TextField(composerPlaceholder, text: text, axis: .vertical)
                 .textFieldStyle(.roundedBorder)
                 .lineLimit(1...5)
@@ -1559,8 +1565,10 @@ struct FleetDecisionCard: View {
                     Button("Decline") { submit { await decline?(answerText) ?? false } }
                         .buttonStyle(.tendPrimary)
                         .keyboardShortcut(.return, modifiers: .command)
-                case (.review, .answer):
-                    Button("Accept result") { submit { await decide(.accepted, FleetDecisions.decisionNote(option: chosenOption, note: answerText)) } }
+                case (.review(let item), .answer):
+                    Button(item.patchIncomplete == nil ? String(localized: "Accept result") : String(localized: "Accept without a complete patch")) {
+                        submit { await decide(item.patchIncomplete == nil ? .accepted : .acceptIncomplete, FleetDecisions.decisionNote(option: chosenOption, note: answerText)) }
+                    }
                         .buttonStyle(.tendPrimary)
                         .keyboardShortcut(.return, modifiers: .command)
                 case (.review, .decline):

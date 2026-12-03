@@ -10,6 +10,11 @@ import UIKit
 
 /// One item waiting on the person, as the app draws it.
 struct PendingDecision: Identifiable, Hashable, Sendable {
+    var patchIncomplete: String? {
+        guard case .result(let item) = kind else { return nil }
+        return item.patchIncomplete
+    }
+
     enum Kind: Hashable, Sendable {
         case question(TendHumanRequestEntry)
         case result(TendReviewItem)
@@ -1664,7 +1669,7 @@ final class AppModel {
         guard case .result(let item) = decision.kind else { return false }
         let host = decision.hostIsLocal ? nil : decision.host
         let done = switch disposition {
-        case .accepted: String(localized: "Accepted.")
+        case .accepted, .acceptIncomplete: String(localized: "Accepted.")
         case .returned: String(localized: "Returned.")
         case .withdrawn: String(localized: "Withdrawn.")
         }

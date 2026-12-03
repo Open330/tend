@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Accept binds a Git task’s filed patch and review generation. Create PR checks the committed changes against that patch. An incomplete capture requires explicit confirmation. For tasks accepted before upgrading, file and accept a fresh result to use Create PR.
+
 ## [0.10.52] - 2026-12-03
 
 ### Added

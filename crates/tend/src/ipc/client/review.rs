@@ -254,7 +254,7 @@ impl Client {
     pub async fn review_dispose(
         &self,
         id: &str,
-        disposition: DispositionKind,
+        disposition: impl Into<crate::review::ReviewAction>,
         by: &ReviewActor,
         note: Option<&str>,
     ) -> Result<ReviewItem, RuntimeError> {
@@ -262,7 +262,7 @@ impl Client {
             "protocol": PROTOCOL_VERSION,
             "kind": "review_dispose",
             "id": id,
-            "disposition": disposition,
+            "disposition": disposition.into(),
             "by": by,
             "note": note,
         });
@@ -274,7 +274,7 @@ impl Client {
     pub async fn review_dispose_submitted(
         &self,
         id: &str,
-        disposition: DispositionKind,
+        disposition: impl Into<crate::review::ReviewAction>,
         by: &ReviewActor,
         note: Option<&str>,
         generation: Option<u64>,
@@ -284,7 +284,7 @@ impl Client {
             "protocol": PROTOCOL_VERSION,
             "kind": "review_dispose_submitted",
             "id": id,
-            "disposition": disposition,
+            "disposition": disposition.into(),
             "by": by,
             "note": note,
             "generation": generation,
@@ -551,7 +551,7 @@ impl Client {
                 .review_dispose_under(request, &before, note.as_deref(), submission)
                 .await;
         }
-        if before.decided_as(request.disposition, note.as_deref()) {
+        if before.decided_as(request.disposition.kind(), note.as_deref()) {
             return Ok(Outcome::Recorded {
                 item: Box::new(before),
                 replay: true,
@@ -592,32 +592,34 @@ impl Client {
                 request.id, after.id
             )));
         }
-        Ok(if after.decided_as(request.disposition, note.as_deref()) {
-            // The same decision by someone else won the race: a replay of
-            // theirs, not a new one in this person's name.
-            let replay = after
-                .disposition
-                .as_ref()
-                .is_some_and(|existing| existing.by != by);
-            Outcome::Recorded {
-                item: Box::new(after),
-                replay,
-            }
-        } else {
-            Outcome::Conflict {
-                item: None,
-                message: match &after.disposition {
-                    Some(existing) => {
-                        format!(
-                            "review {} is already {}",
-                            request.id,
-                            existing.kind.as_str()
-                        )
-                    }
-                    None => format!("review {} was not decided", request.id),
-                },
-            }
-        })
+        Ok(
+            if after.decided_as(request.disposition.kind(), note.as_deref()) {
+                // The same decision by someone else won the race: a replay of
+                // theirs, not a new one in this person's name.
+                let replay = after
+                    .disposition
+                    .as_ref()
+                    .is_some_and(|existing| existing.by != by);
+                Outcome::Recorded {
+                    item: Box::new(after),
+                    replay,
+                }
+            } else {
+                Outcome::Conflict {
+                    item: None,
+                    message: match &after.disposition {
+                        Some(existing) => {
+                            format!(
+                                "review {} is already {}",
+                                request.id,
+                                existing.kind.as_str()
+                            )
+                        }
+                        None => format!("review {} was not decided", request.id),
+                    },
+                }
+            },
+        )
     }
 }
 

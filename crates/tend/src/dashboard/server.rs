@@ -4815,6 +4815,7 @@ mod tests {
                 review_id,
                 host: "local".into(),
                 evidence: DiffStatus::Available {
+                    patch_digest: None,
                     base_revision: "a".repeat(40),
                     revision: "b".repeat(40),
                     checkout_name: Some("result-checkout".into()),
@@ -5085,7 +5086,7 @@ mod tests {
                     generation: None,
                     submission: None,
                     id: "rv_ok".into(),
-                    disposition: crate::review::DispositionKind::Accepted,
+                    disposition: crate::review::ReviewAction::Accepted,
                     by: "web:token".into(),
                     option: Some("ship".into()),
                     note: Some(" looks fine ".into()),

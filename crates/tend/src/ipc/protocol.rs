@@ -109,7 +109,7 @@ pub(super) enum RequestBody {
     ReviewSummary,
     ReviewDispose {
         id: String,
-        disposition: crate::review::DispositionKind,
+        disposition: crate::review::ReviewAction,
         by: crate::review::ReviewActor,
         #[serde(default)]
         note: Option<String>,
@@ -119,7 +119,7 @@ pub(super) enum RequestBody {
     /// its own kind, so an older daemon refuses it outright.
     ReviewDisposeSubmitted {
         id: String,
-        disposition: crate::review::DispositionKind,
+        disposition: crate::review::ReviewAction,
         by: crate::review::ReviewActor,
         #[serde(default)]
         note: Option<String>,

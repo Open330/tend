@@ -3178,14 +3178,16 @@ async fn a_fleet_review_decision_is_applied_exactly_or_reported_as_it_stands() {
         }),
     };
     let item = client.review_create(&new("one")).await.unwrap();
-    let dispose = |disposition, option: Option<&str>, note: Option<&str>| FleetReviewDispose {
-        generation: None,
-        submission: None,
-        id: item.id.clone(),
-        disposition,
-        by: "web:op@example.com".into(),
-        option: option.map(str::to_owned),
-        note: note.map(str::to_owned),
+    let dispose = |disposition: DispositionKind, option: Option<&str>, note: Option<&str>| {
+        FleetReviewDispose {
+            generation: None,
+            submission: None,
+            id: item.id.clone(),
+            disposition: disposition.into(),
+            by: "web:op@example.com".into(),
+            option: option.map(str::to_owned),
+            note: note.map(str::to_owned),
+        }
     };
 
     // An option the item does not offer changes nothing.
@@ -3872,7 +3874,7 @@ async fn a_keyed_fleet_review_decision_is_checked_by_the_store() {
     const K1: &str = "6f1c2b3a-0000-4000-8000-000000000001";
     const K2: &str = "6f1c2b3a-0000-4000-8000-000000000002";
     use crate::fleet::{FleetReviewDispose, FleetReviewOutcome as Outcome};
-    use crate::review::{ActorKind, DispositionKind, NewReview, ReviewActor, ReviewTarget};
+    use crate::review::{ActorKind, NewReview, ReviewActor, ReviewTarget};
     let dir = tempdir().unwrap();
     let sock = dir.path().join("tend-fleet-review-keyed.sock");
     let reviews = crate::review::ReviewStore::open(&dir.path().join("reviews.sqlite3")).unwrap();
@@ -3900,7 +3902,7 @@ async fn a_keyed_fleet_review_decision_is_checked_by_the_store() {
         .unwrap();
     let keyed = |key: &str, generation| FleetReviewDispose {
         id: item.id.clone(),
-        disposition: DispositionKind::Accepted,
+        disposition: crate::review::ReviewAction::Accepted,
         by: "web:token".into(),
         option: None,
         note: None,
