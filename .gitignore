@@ -11,6 +11,7 @@
 /apps/tend-macos/.qa-derived/
 /apps/tend-macos/*.xcresult/
 /apps/tend-macos/Tend.xcodeproj/
+/apps/tend-macos/FirstRunUITests/TendFirstRun.xcodeproj/
 /apps/tend-ios/.build/
 /apps/tend-ios/TendiOS.xcodeproj/
 /apps/tend-ios/*.xcresult/

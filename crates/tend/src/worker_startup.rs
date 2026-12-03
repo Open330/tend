@@ -812,6 +812,37 @@ mod tests {
         assert!(first_run_guide(AgentKind::Opencode).is_empty());
     }
 
+    /// The Mac first-run timing (scripts/mac-first-run) draws these screens
+    /// from its stand-in Claude: each must be the guide's dialog, in order,
+    /// so the timed run meets what a person meets.
+    #[test]
+    fn mac_first_run_stand_in_draws_the_guided_dialogs() {
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../scripts/mac-first-run/dialogs/"
+        );
+        let screens = [
+            "claude-theme.txt",
+            "claude-security.txt",
+            "claude-trust.txt",
+        ]
+        .map(|name| {
+            std::fs::read_to_string(format!("{dir}{name}"))
+                .unwrap_or_else(|err| panic!("{name}: {err}"))
+                .replace("{folder}", "/tmp/greeting")
+        });
+        let guide = first_run_guide(AgentKind::ClaudeCode);
+        assert_eq!(guide.len(), screens.len());
+        for (step, screen) in guide.iter().zip(&screens) {
+            assert_eq!(
+                operator_startup_prompt(AgentKind::ClaudeCode, screen),
+                Some(step.blocker),
+                "{}",
+                step.id
+            );
+        }
+    }
+
     struct FakeClock {
         base: Instant,
         elapsed: Cell<Duration>,

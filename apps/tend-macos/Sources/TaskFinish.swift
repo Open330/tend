@@ -191,6 +191,32 @@ final class TaskFinishModel: ObservableObject {
     }
 }
 
+/// A vertical scroll view whose `TaskFinishRow`s can bring what opens
+/// under them (a preview, a result, a refusal) into view. The reader has
+/// to contain the scroll view, so it is provided here and read by the row.
+struct TaskFinishScrollView<Content: View>: View {
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                content.environment(\.taskFinishScroller, proxy)
+            }
+        }
+    }
+}
+
+private struct TaskFinishScrollerKey: EnvironmentKey {
+    static var defaultValue: ScrollViewProxy? { nil }
+}
+
+extension EnvironmentValues {
+    var taskFinishScroller: ScrollViewProxy? {
+        get { self[TaskFinishScrollerKey.self] }
+        set { self[TaskFinishScrollerKey.self] = newValue }
+    }
+}
+
 /// On a task whose result was accepted: Create PR… and Clean up…, each
 /// previewed before it runs on the owning host.
 struct TaskFinishRow: View {
@@ -207,6 +233,9 @@ struct TaskFinishRow: View {
     /// holder is written to.
     var candidates: [TendFleetHostIdentity] = []
     @StateObject private var finish = TaskFinishModel()
+    /// The scroll view this row sits in, when it offers one
+    /// (`TaskFinishScrollView`).
+    @Environment(\.taskFinishScroller) private var scroller
     private var resolving: Bool { host == nil && !candidates.isEmpty }
     /// Where finishing runs: the given host, the one that answered, or
     /// this Mac.
@@ -216,10 +245,17 @@ struct TaskFinishRow: View {
         guard let owner, !owner.local else { return String(localized: "this Mac") }
         return owner.alias
     }
+    private var bottomID: String { "task-finish|\(identity.id)" }
+    /// Whether a preview, a result or a refusal is open under the buttons.
+    private var shownBelow: Bool { finish.panel != nil || finish.outcome != nil || finish.failure != nil }
+
     var targetID: String { "\(remote ?? "")|\(identity.id)|\(candidates.map(\.alias).joined(separator: ","))" }
 
     var body: some View {
-        Group {
+        // A stack, not a Group: a Group's modifiers go to its children, and
+        // until the owner answers there are none, so the `.task` that asks
+        // it never ran and Create PR… never showed.
+        VStack(alignment: .leading, spacing: 0) {
             if resolving, !finish.ambiguousOwners.isEmpty {
                 Label(
                     String(localized: "This task has a record on \(finish.ambiguousOwners.joined(separator: ", ")). Finish it on the host that started it."),
@@ -276,7 +312,16 @@ struct TaskFinishRow: View {
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .id(bottomID)
             }
+        }
+        // The preview, the result and a refusal open under the row, often
+        // below the panel's fold: bring them (and Commit Them / Create PR)
+        // into view instead of leaving the person to scroll for them.
+        .onChange(of: shownBelow) { shown in
+            guard shown else { return }
+            guard let scroller else { return }
+            withAnimation(.easeOut(duration: 0.2)) { scroller.scrollTo(bottomID, anchor: .bottom) }
         }
         .task(id: "\(identity.id)|\(host?.alias ?? "")|\(host?.state ?? "")|\(candidates.map { "\($0.alias):\($0.state)" })|\(refresh)") {
             if resolving {

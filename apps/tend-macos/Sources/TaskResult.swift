@@ -662,7 +662,8 @@ extension FleetDecisionFeed {
         model: AppModel,
         openRevision: @escaping (FleetRevisionTarget) -> Void,
         openAsker: (() -> Void)?,
-        autoLoadChanges: Bool = false
+        autoLoadChanges: Bool = false,
+        accepted: (() -> Void)? = nil
     ) -> FleetDecisionCard {
         FleetDecisionCard(
             decision: decision,
@@ -670,7 +671,11 @@ extension FleetDecisionFeed {
             failure: failures[decision.id],
             openRevision: openRevision,
             answer: { [self] text in await answer(decision, text: text, model: model) },
-            decide: { [self] disposition, note in await decide(decision, disposition, note: note, model: model) },
+            decide: { [self] disposition, note in
+                let decided = await decide(decision, disposition, note: note, model: model)
+                if decided, disposition == .accepted { accepted?() }
+                return decided
+            },
             openAsker: openAsker,
             decline: decision.isHumanRequest ? { [self] reason in await decline(decision, reason: reason, model: model) } : nil,
             dashboard: dashboard,

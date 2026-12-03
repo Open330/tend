@@ -1,0 +1,374 @@
+import AppKit
+import XCTest
+
+/// The measured Mac first run (C6-D), as a person does it in Tend.app:
+///
+///   Start task → type the task, pick the folder → "Answer it in the agent's
+///   tab" → What you'll see next → separate worktree → Start → the agent's
+///   tab shows the provider's first-run dialogs (a stand-in Claude draws the
+///   captured real ones) → answer each in the pane → the result on Home →
+///   Accept → Create PR… → Commit Them → Create PR (stand-in gh) → Clean up.
+///
+/// Every phase is timed from launch, and every click and key the person
+/// makes is counted. scripts/mac-first-run/run.sh prepares the runner (clean
+/// profile, stand-ins, scratch project) and reads the phases from this
+/// test's output. It never runs on a person's Mac: it drives the real mouse
+/// and keyboard.
+@MainActor
+final class FirstRunTimingTests: XCTestCase {
+    private var app: XCUIApplication!
+    private var start = Date()
+    private var phases: [(String, Double)] = []
+    private var clicks = 0
+    private var keys = 0
+    private var notes: [String] = []
+    private var env: [String: String] { ProcessInfo.processInfo.environment }
+
+    func testMeasuredFirstRun() throws {
+        guard let appPath = env["MAC_FIRST_RUN_APP"], let project = env["MAC_FIRST_RUN_PROJECT"],
+              let events = env["MAC_FIRST_RUN_EVENTS"]
+        else {
+            throw XCTSkip("run through scripts/mac-first-run/run.sh (CI only)")
+        }
+        let draft = "Write a greeting in greeting.txt"
+        continueAfterFailure = false
+        app = XCUIApplication(url: URL(fileURLWithPath: appPath))
+        app.launchArguments = [
+            "-AppleLanguages", "(en)",
+            "-NSQuitAlwaysKeepsWindows", "NO",
+            "-tend.notifications.attention", "NO",
+            "-tend.notifications.finished", "NO",
+            "-tend.notifications.usage", "NO",
+            "-tend.notifications.sound", "NO",
+        ]
+        start = Date()
+        app.launch()
+        phase("launched")
+        defer { report() }
+
+        // Home → Start task.
+        let open = app.buttons["tend.startTask.open"]
+        require(open.waitForExistence(timeout: 90), "Home never showed Start task")
+        require(waitEnabled(open, 60), "Start task never became available")
+        phase("home")
+        click(open)
+        let draftField = app.textViews["tend.startTask.draft"].exists
+            ? app.textViews["tend.startTask.draft"] : element("tend.startTask.draft")
+        require(draftField.waitForExistence(timeout: 10), "the task composer did not open")
+        click(draftField)
+        type(draft)
+        let folder = element("tend.startTask.folder")
+        click(folder)
+        app.typeKey("a", modifierFlags: .command); keys += 1
+        type(project)
+        app.typeKey(.tab, modifierFlags: []); keys += 1
+        phase("typed")
+
+        // Sign-in was done before (timed on its own: the real sign-in leg).
+        // The folder trust: answered in the agent's tab, where the guide
+        // says the dialog will come.
+        let inTab = app.buttons["Answer it in the agent's tab"]
+        if inTab.waitForExistence(timeout: 30) {
+            phase("trust_blocker")
+            click(inTab)
+        } else {
+            note("no trust blocker before Start (the folder already counted as trusted)")
+        }
+        let worktree = app.buttons["Use a separate worktree"]
+        require(worktree.waitForExistence(timeout: 30), "no worktree choice")
+        click(worktree)
+
+        // What you'll see next: the three dialogs, with the safe answers.
+        let guide = text("What you'll see next")
+        require(guide.waitForExistence(timeout: 30), "the Start box shows no \"What you'll see next\"")
+        click(guide)
+        if !seesText("Choose the text style", 3) {
+            // The words did not open it: the small triangle at their left.
+            note("clicking \"What you'll see next\" did not open it; used its triangle")
+            guide.coordinate(withNormalizedOffset: CGVector(dx: 0.02, dy: 0.5)).click()
+            clicks += 1
+        }
+        for dialog in ["Choose the text style", "Security notes", "Do you trust the files in this folder?"] {
+            require(seesText(dialog, 5), "the guide does not name \(dialog)")
+        }
+        phase("guide")
+        shot("guide")
+
+        let startButton = app.buttons["tend.startTask.start"]
+        require(waitEnabled(startButton, 60), "Start never became available")
+        click(startButton)
+        phase("start")
+
+        // The agent's tab and the provider's first-run dialogs, answered in
+        // the pane the way a person does.
+        require(waitEvent(events, "show claude-theme", 90), "the agent never drew its first-run dialog")
+        phase("first_dialog_drawn")
+        if seesText("Choose the text style that looks best", 20) {
+            phase("first_dialog_in_app")
+        } else {
+            note("the app did not show the agent's first dialog within 20 s")
+        }
+        shot("first-dialog")
+        let typeHere = app.buttons["Click to Type"]
+        if typeHere.waitForExistence(timeout: 15) {
+            click(typeHere)
+            sleep(2)
+        } else {
+            note("no Click to Type on the agent's tab")
+        }
+        for (dialog, presses) in [
+            ("claude-theme", [XCUIKeyboardKey.return]),
+            ("claude-security", [.return]),
+            ("claude-trust", [.downArrow, .return]),
+        ] {
+            require(waitEvent(events, "show \(dialog)", 30), "\(dialog) was never drawn")
+            for press in presses {
+                app.typeKey(press, modifierFlags: []); keys += 1
+                usleep(400_000)
+            }
+            if !waitEvent(events, "answered \(dialog)", 10) {
+                // Focus may be elsewhere: click into the pane once, as a
+                // person would, and answer again.
+                note("\(dialog): the keys did not reach the pane; clicked into it")
+                shot("\(dialog)-unfocused")
+                click(app.windows.firstMatch)
+                for press in presses {
+                    app.typeKey(press, modifierFlags: []); keys += 1
+                    usleep(400_000)
+                }
+                require(waitEvent(events, "answered \(dialog)", 10), "could not answer \(dialog) in the agent's tab")
+            }
+            phase("answered_\(dialog)")
+        }
+        require(waitEvent(events, "prompt", 60), "the task's prompt never reached the agent")
+        phase("prompt_reached")
+        require(waitEvent(events, "result", 60), "the agent never filed its result")
+        phase("agent_done")
+
+        // Home: the result, Accept.
+        // The sidebar's Home (the tab bar has a "Home" tab too).
+        let home = app.buttons.matching(identifier: "house").firstMatch
+        if home.waitForExistence(timeout: 10) { click(home) } else { click(app.buttons["Home"].firstMatch) }
+        let accept = app.buttons["Accept result"].firstMatch
+        require(accept.waitForExistence(timeout: 120), "the result never showed on Home")
+        phase("result_on_home")
+        shot("result")
+        click(accept)
+        let createPR = app.buttons["Create PR…"].firstMatch
+        // Accept on Home opens the task's panel, where Create PR… is (the
+        // card itself moves to Recent activity).
+        let panel = app.buttons.matching(NSPredicate(format: "identifier == %@ AND label == %@", "xmark", "Close")).firstMatch
+        if panel.waitForExistence(timeout: 5) {
+            note("Accept opened the task's panel: no click on its Recent activity card (1 click saved)")
+        } else {
+            note("Accept did not open the task's panel: opened it from Recent activity")
+            let card = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "greeting.txt says hello")).firstMatch
+            require(card.waitForExistence(timeout: 30), "the accepted task is not under Recent activity")
+            click(card)
+        }
+        require(createPR.waitForExistence(timeout: 60), "no Create PR… after Accept")
+        phase("accepted")
+
+        // Create PR: the agent left greeting.txt uncommitted.
+        click(createPR)
+        let commit = app.buttons["Commit Them"].firstMatch
+        // The stand-in leaves its change uncommitted, as real agents do:
+        // Commit Them is a step of this flow, not optional.
+        require(commit.waitForExistence(timeout: 30), "Create PR… offered no Commit Them")
+        phase("commit_offered")
+        shot("commit-offer")
+        click(commit)
+        phase("committed")
+        var confirm = app.buttons.matching(NSPredicate(format: "label == %@", "Create PR")).firstMatch
+        if !confirm.waitForExistence(timeout: 30) {
+            // The commit closed the preview: open it again.
+            note("Create PR had to be opened again after Commit Them")
+            click(createPR)
+            confirm = app.buttons.matching(NSPredicate(format: "label == %@", "Create PR")).firstMatch
+        }
+        require(confirm.waitForExistence(timeout: 30), "no Create PR to confirm")
+        require(waitEnabled(confirm, 30), "Create PR stayed disabled")
+        click(confirm)
+        let opened = app.buttons["Open Pull Request"].firstMatch
+        let link = element("https://github.com/tend-gate/greeting/pull/1")
+        // Only a made pull request counts: a refusal mentions "pull request" too.
+        require(waitAny([opened, link, shown("Opened a pull request"), shown("A pull request from this branch is already open")], 60), "Create PR showed no pull request")
+        phase("pr_created")
+        shot("pr")
+
+        // Clean up.
+        let cleanup = app.buttons["Clean up…"].firstMatch
+        require(cleanup.waitForExistence(timeout: 30), "no Clean up…")
+        click(cleanup)
+        let cleanConfirm = app.buttons.matching(NSPredicate(format: "label == %@", "Clean up")).firstMatch
+        require(cleanConfirm.waitForExistence(timeout: 30), "no Clean up to confirm")
+        require(waitEnabled(cleanConfirm, 30), "Clean up stayed disabled")
+        click(cleanConfirm)
+        require(waitGone(cleanConfirm, 60), "Clean up did not finish")
+        phase("cleaned_up")
+        shot("cleaned-up")
+        if testTime > 0 {
+            note(String(format: "%.1f s the test spent on buttons XCTest could not hit are left off every time above", testTime))
+        }
+    }
+
+    // MARK: - The person's hands
+
+    private func click(_ element: XCUIElement) {
+        if element.exists, !element.isHittable {
+            // "Not hittable" where the button is drawn: XCTest can keep its
+            // frame from before the panel grew a section above it, and its
+            // hit test lands on the board under the floating task panel (a
+            // narrow window). The mouse goes to the panel drawn on top, so
+            // refresh the snapshot (a small scroll there and back) and click
+            // where the window draws it. The time this takes is the test's,
+            // not the person's: it is left off the clock.
+            let began = Date()
+            let scroller = app.scrollViews.containing(NSPredicate(format: "label == %@", element.label)).firstMatch
+            if scroller.exists {
+                scroller.scroll(byDeltaX: 0, deltaY: -40)
+                scroller.scroll(byDeltaX: 0, deltaY: 40)
+                usleep(300_000)
+            }
+            if !element.isHittable, let frame = snapshotFrame(of: element) {
+                let window = app.windows.firstMatch
+                window.coordinate(withNormalizedOffset: .zero)
+                    .withOffset(CGVector(dx: frame.midX - window.frame.minX, dy: frame.midY - window.frame.minY))
+                    .click()
+                testTime += Date().timeIntervalSince(began)
+                note(String(format: "%@: not hittable at %@; clicked where the window draws it %@ (%.1f s of the test's, off the clock)",
+                            element.label, "\(element.frame)", "\(frame)", Date().timeIntervalSince(began)))
+                clicks += 1
+                usleep(300_000)
+                return
+            }
+            testTime += Date().timeIntervalSince(began)
+        }
+        element.click()
+        clicks += 1
+        usleep(300_000)
+    }
+
+    /// Seconds the test spent working around XCTest, kept off the clock.
+    private var testTime: TimeInterval = 0
+
+    /// The button's frame in a fresh snapshot of the whole app (the
+    /// element's own frame can be cached from an older layout).
+    private func snapshotFrame(of element: XCUIElement) -> CGRect? {
+        let label = element.label
+        guard !label.isEmpty else { return nil }
+        let number = #"(-?[0-9.]+)"#
+        let pattern = #"^\s*Button, 0x[0-9a-f]+, \{\{"# + number + ", " + number + #"\}, \{"# + number + ", " + number + #"\}\}.*label: '"#
+            + NSRegularExpression.escapedPattern(for: label) + "'"
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: .anchorsMatchLines) else { return nil }
+        let tree = app.debugDescription
+        let matches = regex.matches(in: tree, range: NSRange(tree.startIndex..., in: tree))
+        guard matches.count == 1, let match = matches.first else { return nil }
+        let values = (1...4).compactMap { Range(match.range(at: $0), in: tree).flatMap { Double(tree[$0]) } }
+        guard values.count == 4 else { return nil }
+        return CGRect(x: values[0], y: values[1], width: values[2], height: values[3])
+    }
+
+    private func type(_ text: String) {
+        // Typing the task and the folder is the work itself, not a detour:
+        // it is not counted as key presses.
+        app.typeText(text)
+    }
+
+    // MARK: - Finding things
+
+    private func element(_ identifier: String) -> XCUIElement {
+        app.descendants(matching: .any).matching(identifier: identifier).firstMatch
+    }
+
+    /// Static text whose words contain `fragment`.
+    private func shown(_ fragment: String) -> XCUIElement {
+        app.staticTexts.matching(NSPredicate(format: "value CONTAINS %@", fragment)).firstMatch
+    }
+
+    private func text(_ fragment: String) -> XCUIElement {
+        app.descendants(matching: .any)
+            .matching(NSPredicate(format: "label CONTAINS %@ OR title CONTAINS %@", fragment, fragment))
+            .firstMatch
+    }
+
+    /// Static text keeps its words in `value`, controls in `label`.
+    private func seesText(_ fragment: String, _ seconds: Double) -> Bool {
+        let value = app.staticTexts.matching(NSPredicate(format: "value CONTAINS %@", fragment)).firstMatch
+        return waitAny([value, text(fragment)], seconds)
+    }
+
+    private func waitEnabled(_ element: XCUIElement, _ seconds: Double) -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline {
+            if element.exists, element.isEnabled { return true }
+            usleep(250_000)
+        }
+        return false
+    }
+
+    private func waitGone(_ element: XCUIElement, _ seconds: Double) -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline {
+            if !element.exists { return true }
+            usleep(250_000)
+        }
+        return false
+    }
+
+    private func waitAny(_ elements: [XCUIElement], _ seconds: Double) -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline {
+            if elements.contains(where: \.exists) { return true }
+            usleep(250_000)
+        }
+        return false
+    }
+
+    /// The stand-in agent's own record of what it drew and what it got.
+    private func waitEvent(_ path: String, _ event: String, _ seconds: Double) -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline {
+            if let lines = try? String(contentsOfFile: path, encoding: .utf8),
+               lines.split(separator: "\n").contains(where: { $0.hasSuffix(" \(event)") }) {
+                return true
+            }
+            usleep(250_000)
+        }
+        return false
+    }
+
+    // MARK: - Recording
+
+    private func phase(_ name: String) {
+        let at = Date().timeIntervalSince(start) - testTime
+        phases.append((name, at))
+        print(String(format: "MAC-FIRST-RUN phase %@ %.1f clicks=%d keys=%d", name, at, clicks, keys))
+    }
+
+    private func note(_ text: String) {
+        notes.append(text)
+        print("MAC-FIRST-RUN note \(text)")
+    }
+
+    private func require(_ condition: Bool, _ failure: String) {
+        guard !condition else { return }
+        shot("failed")
+        print("MAC-FIRST-RUN fail \(failure)")
+        if let tree = app?.debugDescription {
+            print("MAC-FIRST-RUN tree-begin\n\(tree)\nMAC-FIRST-RUN tree-end")
+        }
+        XCTFail(failure)
+    }
+
+    private func shot(_ name: String) {
+        let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        attachment.name = String(format: "%02d-%@", phases.count, name)
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    private func report() {
+        print(String(format: "MAC-FIRST-RUN total clicks=%d keys=%d", clicks, keys))
+    }
+}

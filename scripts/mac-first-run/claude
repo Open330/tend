@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""A Claude Code stand-in for the measured Mac first run: no account, no network.
+
+It draws the first-run dialogs real Claude Code drew (dialogs/*.txt, held to
+Tend's matchers by a Rust test) and waits for the keys a person presses:
+Enter for the theme and the security notes, Down then Enter for "Yes, I trust
+this folder" (Enter alone picks "No, exit" and quits, as the real one does).
+Then it takes the task's prompt, writes greeting.txt and, like real agents,
+leaves it uncommitted, so the person meets Commit Them before Create PR.
+
+run.sh installs it with @TEND@ (the app's own tend), @DIALOGS@ and @EVENTS@
+filled in. Each screen it draws and each answer is a line in @EVENTS@, which
+the UI test reads to know what the agent's tab shows.
+"""
+import json
+import os
+import signal
+import subprocess
+import sys
+import termios
+import time
+import tty
+import uuid
+from pathlib import Path
+
+PROMPT = "Write a greeting in greeting.txt"
+RESULT = "greeting.txt says hello"
+TEND = "@TEND@"
+DIALOGS = Path("@DIALOGS@")
+EVENTS = Path("@EVENTS@")
+DOWN = b"\x1b[B"
+UP = b"\x1b[A"
+
+args = sys.argv[1:]
+if args[:1] in (["--version"], ["-v"]):
+    print("2.1.333 (Claude Code stand-in)")
+    sys.exit(0)
+session = args[args.index("--session-id") + 1] if "--session-id" in args else str(uuid.uuid4())
+project = Path.cwd()
+
+
+def event(name):
+    with EVENTS.open("a") as out:
+        out.write(f"{time.time():.3f} {name}\n")
+
+
+def record(hook, **fields):
+    subprocess.run(
+        [TEND, "hook", "claude", "--event", hook],
+        input=json.dumps(dict(session_id=session, cwd=str(project), **fields)),
+        text=True,
+        check=False,
+    )
+
+
+def draw(text):
+    sys.stdout.write("\x1b[2J\x1b[H" + text.replace("\n", "\r\n"))
+    sys.stdout.flush()
+
+
+def key():
+    """One key press: a byte, or a whole escape sequence."""
+    first = os.read(0, 1)
+    if first == b"":
+        sys.exit("stand-in input closed")
+    if first != b"\x1b":
+        return first
+    return first + os.read(0, 2)
+
+
+def dialog(name, menu=False):
+    """Draw one dialog and wait for Enter. A menu starts on "No, exit"; Down
+    moves to "Yes, I trust this folder"; Enter on "No, exit" quits."""
+    text = (DIALOGS / f"{name}.txt").read_text().replace("{folder}", str(project))
+    yes = text.replace(" ❯ No, exit", "   No, exit").replace("   Yes, I trust", " ❯ Yes, I trust")
+    on_yes = False
+    draw(text)
+    event(f"show {name}")
+    while True:
+        pressed = key()
+        if pressed in (b"\r", b"\n"):
+            if menu and not on_yes:
+                event(f"refused {name}")
+                draw(" Claude Code exited: the folder was not trusted.\n")
+                sys.exit(1)
+            event(f"answered {name}")
+            return
+        if menu and pressed in (DOWN, UP):
+            on_yes = pressed == DOWN
+            draw(yes if on_yes else text)
+
+
+def trust_folder():
+    """What the real CLI writes when the folder is trusted."""
+    path = Path.home() / ".claude.json"
+    try:
+        state = json.loads(path.read_text())
+    except (OSError, ValueError):
+        state = {}
+    state.setdefault("projects", {}).setdefault(str(project), {})["hasTrustDialogAccepted"] = True
+    path.write_text(json.dumps(state))
+
+
+def composer():
+    draw("Claude Code\n─────────────────\n❯ \n─────────────────\n? for shortcuts")
+
+
+saved = termios.tcgetattr(0) if os.isatty(0) else None
+if saved is not None:
+    tty.setraw(0)
+try:
+    event(f"launched pid={os.getpid()} ppid={os.getppid()} pane={os.environ.get('TMUX_PANE', '')} args={json.dumps(args)}")
+    for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda n, _f: (event(f"signal {n}"), sys.exit(128 + n)))
+    dialog("claude-theme")
+    dialog("claude-security")
+    dialog("claude-trust", menu=True)
+    trust_folder()
+    record("session_start")
+    composer()
+    event("composer")
+    if not any(PROMPT in arg for arg in args):
+        line = b""
+        while True:
+            pressed = key()
+            if pressed in (b"\r", b"\n"):
+                if PROMPT.encode() in line:
+                    break
+                line = b""
+            else:
+                line += pressed
+    event("prompt")
+    record("user_prompt_submit", prompt=PROMPT)
+    (project / "greeting.txt").write_text("Hello from Tend.\n")
+    record("stop", last_assistant_message=RESULT)
+finally:
+    if saved is not None:
+        termios.tcsetattr(0, termios.TCSADRAIN, saved)
+
+
+def pane_option(name):
+    pane = os.environ.get("TMUX_PANE", "")
+    if not pane:
+        return ""
+    out = subprocess.run(["tmux", "show-options", "-pqv", "-t", pane, name],
+                         capture_output=True, text=True, check=False)
+    return out.stdout.strip()
+
+
+# File the result the way a real agent's `tend_file_result` does: a task's
+# own agent targets its Work, so accepting it closes the task.
+workspace = pane_option("@tend_agent_workspace_id")
+work = pane_option("@tend_agent_work_id")
+target = ["--work", f"{workspace}/{work}"] if workspace and work else ["--session", session]
+subprocess.run(
+    [TEND, "review", "request", *target, "--as", "agent",
+     "--label", "first run", "--summary", RESULT],
+    check=False,
+)
+event("result")
+print("\r\n● I wrote greeting.txt. I haven't committed it.\r\n", flush=True)
+while True:
+    signal.pause()

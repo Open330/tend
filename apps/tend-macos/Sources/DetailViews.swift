@@ -40,7 +40,7 @@ struct WorkDetailView: View {
     }
 
     private var overview: some View {
-        ScrollView {
+        TaskFinishScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 VStack(alignment: .leading, spacing: 5) {
                     Text("Project · \(work.workspaceID)")

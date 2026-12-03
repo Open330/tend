@@ -92,6 +92,7 @@ struct FleetStartTaskBox: View {
     private var isConnected: Bool { model.isConnected }
     @FocusState private var promptFocused: Bool
     @State private var showsOptions = false
+    @State private var showsFirstRun = false
     @AppStorage(TendPreferences.workDirectoryKey) private var workDirectory = ""
     private var folder: String { launcher.taskDraftFolder }
     @State private var program: TendAgentProgram?
@@ -487,7 +488,7 @@ struct FleetStartTaskBox: View {
     /// "What you'll see next": the provider dialogs a first start may
     /// show, each with its safe answer. Tend never answers them.
     private func firstRunGuide(_ steps: [TendFirstRun.Step]) -> some View {
-        DisclosureGroup {
+        DisclosureGroup(isExpanded: $showsFirstRun) {
             VStack(alignment: .leading, spacing: TendSpace.xs) {
                 Text("The first time the agent starts in a folder, its provider may ask these. Tend never answers them for you.")
                     .foregroundStyle(.secondary)
@@ -500,9 +501,13 @@ struct FleetStartTaskBox: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.top, TendSpace.xs)
         } label: {
+            // The words open it too, not only the small triangle: the
+            // measured first run (C6-D) clicked them and nothing happened.
             Text("What you'll see next")
                 .font(TendType.detail)
                 .foregroundStyle(.secondary)
+                .contentShape(Rectangle())
+                .onTapGesture { withAnimation { showsFirstRun.toggle() } }
         }
     }
 

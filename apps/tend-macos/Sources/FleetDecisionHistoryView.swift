@@ -232,7 +232,7 @@ struct FleetDecisionHistoryView: View {
                 if rows.isEmpty && filteredTasks.isEmpty {
                     empty(history.items.isEmpty ? String(localized: "Nothing decided yet.") : String(localized: "No matching decisions."))
                 } else {
-                    ScrollView {
+                    TaskFinishScrollView {
                         LazyVStack(alignment: .leading, spacing: 0) {
                             ForEach(filteredTasks) { task in
                                 VStack(alignment: .leading, spacing: 0) {

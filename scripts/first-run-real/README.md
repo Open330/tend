@@ -29,3 +29,19 @@ scripts/first-run-real/run.sh --bin target/debug --claude-token-file T --codex-a
   trust prompts). Each answer is a detour in `OUT/<agent>/result.json`, with
   the phase times: started, first prompt, first result, accepted, PR,
   cleaned up.
+
+## Sign-in, up to the step that needs a person
+
+```bash
+scripts/first-run-real/signin.sh OUT
+```
+
+Runs what Tend's Start box tells a newcomer to run (`claude`, `codex login`)
+in a fresh profile with no token or auth.json, answers what comes before
+the sign-in (Claude's theme and login method), and stops at the sign-in
+URL: approving it needs a person in a browser, so that step is recorded,
+not done. Nothing is signed in; the real CLIs are used, never an `aas` shim;
+`open` is refused, so no browser opens. The terminal starts with only an
+allowlisted environment (none of this host's provider keys), and only the
+matched steps and their times are kept (`OUT/<agent>/result.json`), never
+the screen.

@@ -427,7 +427,28 @@ struct FleetHomeView: View {
     /// card's host view presents Changes in.
     func decisionCard(_ decision: FleetDecision, autoLoadChanges: Bool = false, openRevision: @escaping (FleetRevisionTarget) -> Void) -> FleetDecisionCard {
         let asker = decision.askerAgentID.flatMap(model.hostedAgent(id:))
-        return decisionFeed.card(decision, model: model, openRevision: openRevision, openAsker: asker.map { hosted in { open(hosted) } }, autoLoadChanges: autoLoadChanges)
+        return decisionFeed.card(
+            decision, model: model, openRevision: openRevision,
+            openAsker: asker.map { hosted in { open(hosted) } },
+            autoLoadChanges: autoLoadChanges,
+            accepted: acceptedTask(decision)
+        )
+    }
+
+    /// After the person accepts one task's result on this Mac, its panel
+    /// opens: that is where Create PR… and Clean up… are, and the card that
+    /// was clicked leaves Your turn. Not when the person has since looked
+    /// elsewhere, and never for another host's result.
+    private func acceptedTask(_ decision: FleetDecision) -> (() -> Void)? {
+        guard case .review = decision.source, decision.host.local, !decision.decidedElsewhere,
+              let workspaceID = decision.workspaceID, !workspaceID.isEmpty,
+              let workID = decision.workID, !workID.isEmpty else { return nil }
+        let unit = "work:\(TendWorkIdentity(workspaceID: workspaceID, workID: workID).id)"
+        let shown = selectedID
+        return {
+            guard selectedID == shown, allWorks.contains(where: { $0.id == unit }) else { return }
+            selectedID = unit
+        }
     }
 
     private func shownIn(_ id: String, lane: String) -> Bool {
@@ -1314,7 +1335,9 @@ private struct FleetWorkInspector: View {
             }
             .padding(16)
             Divider()
-            ScrollView {
+            // Create PR…'s preview opens below the fold: the finish row
+            // scrolls it into view through this.
+            TaskFinishScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     if work.lane == .finished {
                         HStack(spacing: 8) {
