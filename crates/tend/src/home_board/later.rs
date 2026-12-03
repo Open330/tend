@@ -581,12 +581,19 @@ fn attach_triage(
         && card["entry"]["action"] != "approval"
         && card["focus"]["state"] != "error"
         && card["focus"]["state"] != "waiting_choice"
+        && card["folded_wait"]["provider_approvals"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+        && card["has_provider_approval"] != true
         && card["provider_approvals"]
             .as_array()
             .is_none_or(Vec::is_empty)
         && deadline(card).is_none_or(|at| at > now)
         && (!decide_only || declared.is_some_and(|name| card["project"] == name));
-    if card.pointer("/entry/unanswerable").is_none() && card["needs_account"] != true {
+    if card.pointer("/entry/unanswerable").is_none()
+        && card["attention"] != "fyi"
+        && card["needs_account"] != true
+    {
         card["triage"] = json!(Target {
             authority: public_id(identity(card).unwrap_or_default()),
             revision: revision(card),
@@ -988,6 +995,91 @@ mod tests {
         assert!(active_mark(Some(&marks), &unchanged, now).is_some());
         unchanged["entry"]["generation"] = json!(1);
         assert!(active_mark(Some(&marks), &unchanged, now).is_none());
+    }
+
+    #[tokio::test]
+    async fn scale_keeps_mine_small_and_wakes_only_the_selected_project() {
+        let now = OffsetDateTime::now_utc();
+        let mut input = BoardInput::default();
+        let mut stale = Vec::new();
+        for h in 0..4 {
+            let host = format!("host-{h}");
+            let mut agents = Vec::new();
+            for i in 0..52 {
+                agents.push(json!({"agent_session_id": format!("{h}-{i}"), "kind":"codex",
+                    "state":"idle", "cwd":"/scratch/project", "last_activity_at":format_time(Some(now))}));
+            }
+            input.hosts.push(host_from_snapshot(
+                &json!({"alias":host,"node_id":host,"local":h==0,
+                "state":"online","mode":"control","remote":{"agents":agents}}),
+            ));
+            let mut items = Vec::new();
+            let mut people = serde_json::Map::new();
+            for i in 0..if h == 0 { 19 } else { 18 } {
+                let id = format!("q{h}-{i}");
+                let action = if i == 1 && h == 0 {
+                    "approval"
+                } else {
+                    "information"
+                };
+                items.push(json!({"kind":"human_request","request_id":id,"generation":0,"body":id,
+                    "from_session_id":format!("{h}-{i}"),"action":action,"workspace_id":"project","work_id":"work"}));
+                if i == 0 {
+                    people.insert(format!("human_request:{id}"), json!(["alice"]));
+                }
+            }
+            input
+                .decisions
+                .push(json!({"alias":host,"control":true,"local":h==0,
+                "covers":["questions","waiting agents","review items"],"queue":{"items":items,"turn_people":people}}));
+        }
+        let store = Store::default();
+        let original = build(&input);
+        let visible = store
+            .apply(original.clone(), "alice", false, Some("alice"))
+            .await;
+        assert_eq!(visible["agent_count"], 208);
+        assert_eq!(visible["counts"]["your_turn"], 73);
+        let mine: Vec<_> = cards(&visible, "needs_you")
+            .filter(|c| c["mine"] == true)
+            .collect();
+        assert_eq!(mine.len(), 5);
+        assert!(mine.iter().any(|c| c["entry"]["action"] == "approval"));
+        let targets: Vec<Target> = cards(&visible, "needs_you")
+            .filter(|c| c["mine"] != true)
+            .map(|c| serde_json::from_value(c["triage"].clone()).unwrap())
+            .collect();
+        stale.push(targets[0].clone());
+        let receipts = store.snooze(&visible, "alice", targets).await.unwrap();
+        assert!(receipts.iter().all(|r| r.error.is_none()));
+        let snoozed = store
+            .apply(original.clone(), "alice", true, Some("alice"))
+            .await;
+        assert_eq!(snoozed["counts"]["your_turn"], 5);
+        assert_eq!(snoozed["counts"]["deferred"], 68);
+        assert!(cards(&snoozed, "needs_you").all(|c| c["mine"] == true));
+        assert_eq!(
+            store.apply(original, "bob", false, None).await["counts"]["your_turn"],
+            73
+        );
+        input.hosts[3].state = "offline".into();
+        input.decisions[3]["unavailable"] = json!(["offline"]);
+        let outage = store
+            .apply(build(&input), "alice", false, Some("alice"))
+            .await;
+        assert_eq!(outage["counts"]["coverage"], "partial");
+        assert!(cards(&outage, "needs_you")
+            .any(|c| c["mine"] == true && c["entry"]["action"] == "approval"));
+        input.hosts[3].state = "online".into();
+        input.decisions[3]["unavailable"] = json!([]);
+        input.hosts[3].agents[45]["last_activity_at"] =
+            json!(format_time(Some(now + Duration::minutes(1))));
+        let recovered = store.apply(build(&input), "alice", false, None).await;
+        assert_eq!(recovered["counts"]["coverage"], "complete");
+        assert_eq!(recovered["counts"]["your_turn"], 73);
+        assert!(store.snooze(&recovered, "alice", stale).await.unwrap()[0]
+            .error
+            .is_some());
     }
 
     #[tokio::test]

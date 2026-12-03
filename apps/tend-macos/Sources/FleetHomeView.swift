@@ -1013,8 +1013,8 @@ struct FleetLaneColumn: View {
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 24)
                         }
-                        if groups.count > 1, items.contains(where: { triageCards[$0.cardID]?.triage != nil }) {
-                            Button("Select cards…") { selectBatch(items, title: String(localized: "Your turn")) }
+                        if items.count > 1 || !olderAsks.isEmpty, (items + olderAsks.map(FleetTurnItem.decision)).contains(where: { triageCards[$0.cardID]?.triage != nil }) {
+                            Button("Select cards…") { selectBatch(items + olderAsks.map(FleetTurnItem.decision), title: String(localized: "Your turn")) }
                         }
                         ForEach(groups) { group in
                             let hosts = Dictionary(grouping: group.items, by: \.triageHost)

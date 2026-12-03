@@ -1536,8 +1536,8 @@ function renderLane(lane, data) {
   if (lane === "needsYou" && state.turnBatch && canDecide()) body.append(turnBatchPanel(state.turnBatch));
   const several = data.groups.length > 1;
   if (lane === "needsYou" && canDecide() && !state.turnBatch) {
-    const shown = data.groups.flatMap(g => g.units);
-    if (shown.some(u => u.triage) && new Set(shown.map(u => JSON.stringify([u.project, u.host]))).size > 1) {
+    const shown = [...data.groups.flatMap(g => g.units), ...(data.older || []).filter(u => !u.fyi)];
+    if (shown.filter(u => u.triage).length > 1) {
       body.append(button(S.selectCards, () => openTurnBatch(shown, S.yourTurn), "btn ghost small"));
     }
   }

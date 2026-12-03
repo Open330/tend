@@ -352,9 +352,10 @@ struct BoardYourTurn: View {
             if case .heading(let group) = row { return group }
             return nil
         }
-        if headings.count > 1, headings.contains(where: { $0.items.contains { $0.later?.triage != nil } }) {
+        let selectable = (headings.flatMap(\.items) + board.older.filter(matches)).compactMap(\.triageRow)
+        if selectable.count > 1 {
             Button("Select cards…") {
-                batch = TurnTriageSelection(title: String(localized: "Your turn"), cards: headings.flatMap(\.items).compactMap(\.triageRow))
+                batch = TurnTriageSelection(title: String(localized: "Your turn"), cards: selectable)
             }
         }
         ForEach(rows) { row in
