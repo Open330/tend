@@ -41,5 +41,7 @@ in a fresh profile with no token or auth.json, answers what comes before
 the sign-in (Claude's theme and login method), and stops at the sign-in
 URL: approving it needs a person in a browser, so that step is recorded,
 not done. Nothing is signed in; the real CLIs are used, never an `aas` shim;
-`open` is refused, so no browser opens; URLs and codes are redacted from
-`OUT/<agent>/screen-last.txt`.
+`open` is refused, so no browser opens. The terminal starts with only an
+allowlisted environment (none of this host's provider keys), and only the
+matched steps and their times are kept (`OUT/<agent>/result.json`), never
+the screen.

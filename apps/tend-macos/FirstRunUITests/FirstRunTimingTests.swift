@@ -172,14 +172,13 @@ final class FirstRunTimingTests: XCTestCase {
         // Create PR: the agent left greeting.txt uncommitted.
         click(createPR)
         let commit = app.buttons["Commit Them"].firstMatch
-        if commit.waitForExistence(timeout: 30) {
-            phase("commit_offered")
-            shot("commit-offer")
-            click(commit)
-            phase("committed")
-        } else {
-            note("Create PR offered no Commit Them")
-        }
+        // The stand-in leaves its change uncommitted, as real agents do:
+        // Commit Them is a step of this flow, not optional.
+        require(commit.waitForExistence(timeout: 30), "Create PR… offered no Commit Them")
+        phase("commit_offered")
+        shot("commit-offer")
+        click(commit)
+        phase("committed")
         var confirm = app.buttons.matching(NSPredicate(format: "label == %@", "Create PR")).firstMatch
         if !confirm.waitForExistence(timeout: 30) {
             // The commit closed the preview: open it again.

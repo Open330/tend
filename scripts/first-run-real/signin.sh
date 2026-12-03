@@ -65,7 +65,13 @@ RC
 status=0
 for agent in $AGENTS; do
   sock="$FRR/term-$agent.sock"
-  tmux -S "$sock" -f /dev/null new-session -d -s term -x 160 -y 48 \
+  # The server (and so the newcomer's shell) gets only these variables:
+  # nothing of this host's environment, provider keys included, gets in.
+  env -i HOME="$HOME" PATH="$PATH" LANG="$LANG" TERM="$TERM" TMPDIR="$TMPDIR" \
+    TMUX_TMPDIR="$TMUX_TMPDIR" XDG_CONFIG_HOME="$XDG_CONFIG_HOME" \
+    XDG_DATA_HOME="$XDG_DATA_HOME" XDG_STATE_HOME="$XDG_STATE_HOME" \
+    XDG_CACHE_HOME="$XDG_CACHE_HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" FRR="$FRR" \
+    "$tmux_bin" -S "$sock" -f /dev/null new-session -d -s term -x 160 -y 48 \
     "bash --noprofile --rcfile $FRR/term-rc -i"
   python3 - "$agent" "$sock" "$OUT/$agent" "$FRR" <<'PY' || status=1
 import json, re, subprocess, sys, time
@@ -109,11 +115,8 @@ while time.time() < deadline and needs_person is None:
             keys(*press)
         break
     time.sleep(0.3)
-last = screen()
-# Never keep a URL or code: they are one-time sign-in secrets.
-redacted = re.sub(r"https://\S+", "https://<redacted>", last)
-redacted = re.sub(r"\b[A-Z0-9]{4}-[A-Z0-9]{4,5}\b", "<code>", redacted)
-(out / "screen-last.txt").write_text(redacted)
+# Only the matched steps and their times are kept: no screen text, which
+# can hold one-time sign-in URLs, codes or other provider output.
 keys("C-c")
 result = {
     "agent": agent,

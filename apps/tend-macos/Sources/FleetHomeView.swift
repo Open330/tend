@@ -1335,7 +1335,9 @@ private struct FleetWorkInspector: View {
             }
             .padding(16)
             Divider()
-            ScrollView {
+            // Create PR…'s preview opens below the fold: the finish row
+            // scrolls it into view through this.
+            TaskFinishScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     if work.lane == .finished {
                         HStack(spacing: 8) {
