@@ -212,6 +212,21 @@ final class FirstRunTimingTests: XCTestCase {
     // MARK: - The person's hands
 
     private func click(_ element: XCUIElement) {
+        // XCTest can keep a button's frame from before the panel grew a
+        // section above it ("not hittable" where it thinks the button is).
+        // A small scroll there and back refreshes the window's snapshot.
+        for attempt in 0..<2 where element.exists && !element.isHittable {
+            let scroller = app.scrollViews.containing(NSPredicate(format: "label == %@", element.label)).firstMatch
+            guard scroller.exists else { break }
+            scroller.scroll(byDeltaX: 0, deltaY: attempt.isMultiple(of: 2) ? -40 : 40)
+            usleep(300_000)
+        }
+        if element.exists, !element.isHittable {
+            let lines = app.debugDescription.split(separator: "\n").filter { $0.contains("'\(element.label)'") }
+            if drawnFrame(of: element) == nil {
+                note("\(element.label): not hittable at \(element.frame); snapshot: \(lines.map { $0.trimmingCharacters(in: .whitespaces) })")
+            }
+        }
         if element.exists, !element.isHittable, let frame = drawnFrame(of: element) {
             // XCTest can keep the element's frame from before the panel
             // grew a section above it, while a fresh snapshot of the window
