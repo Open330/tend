@@ -7442,19 +7442,14 @@ mod tests {
         crate::peer_cli::run(
             &client,
             &tend::config::Config::default(),
-            crate::peer_cli::Args {
-                target: "%3".into(),
-                body: Some("CLI worker routing regression".into()),
-                preview: false,
-                intent: "question".into(),
-                execute: false,
-                context_bound: false,
-                user_authorized: false,
-                no_spawn: true,
-                wait: false,
-                timeout_secs: 60,
-                paths: vec![],
-            },
+            clap::Parser::parse_from([
+                "peer",
+                "%3",
+                "--intent",
+                "question",
+                "--no-spawn",
+                "CLI worker routing regression",
+            ]),
         )
         .await
         .unwrap();

@@ -17,6 +17,11 @@ PROVIDER = r"""
 #include <stdlib.h>
 #include <string.h>
 
+static void draw_prompt(void) {
+    puts("Claude Code\n────────\n❯ \n────────\n ? for shortcuts");
+    fflush(stdout);
+}
+
 int main(int argc, char **argv) {
     const char *session = NULL;
     for (int i = 1; i + 1 < argc; i++) {
@@ -30,8 +35,7 @@ int main(int argc, char **argv) {
             session, getenv("TEND_TEST_ROOT"));
     if (pclose(hook) != 0) return 4;
 
-    puts("Claude Code\n❯ \n ? for shortcuts");
-    fflush(stdout);
+    draw_prompt();
     char path[2048];
     snprintf(path, sizeof(path), "%s/received-%s", getenv("TEND_TEST_ROOT"), session);
     char line[8192];
@@ -39,6 +43,7 @@ int main(int argc, char **argv) {
         if (strncmp(line, "! ", 2) == 0) {
             int status = system(line + 2);
             if (status != 0) fprintf(stderr, "fixture command failed: %d\n", status);
+            draw_prompt();
         } else {
             FILE *log = fopen(path, "a");
             if (!log) return 5;
@@ -182,6 +187,24 @@ class Fixture:
         record = json.loads((self.root / "data/tend/spawns" / f"{launch_id}.json").read_text())
         return result["pane"], launch_id, record["expected_session"]
 
+    def hand_start(self):
+        session = str(uuid.uuid4())
+        pane = self.tmux(
+            "split-window", "-d", "-t", self.seed, "-P", "-F", "#{pane_id}",
+            f"exec claude --session-id {session}",
+        ).strip()
+        self.state(session, "idle")
+        return pane, session
+
+    def review_opt_in(self, pane, setting):
+        output = self.root / f"opt-in-{uuid.uuid4().hex}.txt"
+        self.command_in(pane, shlex.join(
+            [str(self.cli), "peer", "accept-reviews", setting],
+        ) + f" > {shlex.quote(str(output))}")
+        until(f"review opt-in {setting}", lambda: (
+            output.exists() and f"Review wake is {setting} for {pane}" in output.read_text()
+        ))
+
     def review(self, sender, target):
         return self.json_in(sender, ["peer", target, "--intent", "review", "Private fixture review body"])
 
@@ -207,6 +230,52 @@ class Fixture:
     def received(self, session):
         path = self.root / f"received-{session}"
         return path.read_text().splitlines() if path.exists() else []
+
+
+def verify_opt_in(fixture, sender):
+    pane, session = fixture.hand_start()
+    held = fixture.review(sender, pane)
+    assert held["route"] == "your_turn", held
+    fixture.accept(pane, held["request_id"])
+
+    fixture.tmux("resize-pane", "-Z", "-t", pane)
+    fixture.review_opt_in(pane, "on")
+    fixture.attach_client()
+    idle = fixture.review(sender, pane)
+    assert idle["route"] == "review_notice", idle
+    until("idle opted-in review wake", lambda: len(fixture.received(session)) == 1)
+    first, = fixture.received(session)
+    assert "Read-only review" in first and idle["request_id"] in first, first
+    assert "Private fixture review body" not in first, first
+    fixture.accept(pane, idle["request_id"])
+    fixture.state(session, "working")
+
+    # A running turn stays undisturbed and the next idle generation wakes
+    # exactly one time for the second request.
+    busy = fixture.review(sender, pane)
+    assert busy["route"] == "review_notice", busy
+    assert fixture.received(session) == [first]
+    fixture.hook(pane, session, "stop")
+    until("queued opted-in review wake", lambda: len(fixture.received(session)) == 2)
+    second = fixture.received(session)[1]
+    assert busy["request_id"] in second, second
+    fixture.state(session, "working")
+
+    revoked = fixture.review(sender, pane)
+    assert revoked["route"] == "review_notice", revoked
+    fixture.review_opt_in(pane, "off")
+    fixture.hook(pane, session, "stop")
+    fixture.state(session, "idle")
+    fixture.turn(1)
+    assert fixture.received(session) == [first, second]
+    fixture.accept(pane, revoked["request_id"])
+
+    disabled = fixture.review(sender, pane)
+    assert disabled["route"] == "your_turn", disabled
+    assert fixture.received(session) == [first, second]
+    fixture.accept(pane, disabled["request_id"])
+    fixture.accept(pane, busy["request_id"])
+    fixture.detach_client()
 
 
 def verify(fixture):
@@ -251,6 +320,8 @@ def verify(fixture):
     fixture.accept(reviewer, attached["request_id"])
     fixture.turn(0)
     fixture.detach_client()
+
+    verify_opt_in(fixture, sender)
 
     fixture.start_daemon("never")
     fixture.hook(sender, sender_session, "session_start")

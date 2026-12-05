@@ -1,18 +1,26 @@
-//! A protected reviewer receives a mailbox pointer only with positive
-//! creation evidence. Otherwise the operator gets a durable handoff.
+//! A protected reviewer can receive a mailbox pointer with a pane opt-in
+//! or positive launch evidence. Other reviews get a durable operator handoff.
 use super::{
     CollaborationError, CollaborationRequest, CollaborationStore, NewRequest, Participant,
-    RequestKind, RequestStatus,
+    ProcessFence, RequestKind, RequestStatus, WorkMode,
 };
 use crate::{launch_identity, AgentState};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "route", rename_all = "snake_case")]
 pub enum Route {
     Notice { launch_id: String },
+    OptedIn,
     Held,
+}
+
+impl Route {
+    pub fn can_wake(&self) -> bool {
+        matches!(self, Self::Notice { .. } | Self::OptedIn)
+    }
 }
 
 pub(super) const SERVICE_SESSION: &str = "tend:review-handoff";
@@ -61,6 +69,9 @@ impl CollaborationStore {
         {
             return Some(Route::Held);
         }
+        if input.work_mode == WorkMode::ReadOnly && review_opted_in(to).await {
+            return Some(Route::OptedIn);
+        }
         Some(
             agent_owned_launch(to)
                 .await
@@ -72,13 +83,14 @@ impl CollaborationStore {
         &self,
         id: &str,
         to: &Participant,
-        launch_id: &str,
+        route: &Route,
     ) -> bool {
         self.requests.read().await.get(id).is_some_and(|request| {
             request.status == RequestStatus::Queued
                 && request.to.same_endpoint(to)
                 && request.to.same_session(to)
-                && matches!(&request.protected_review, Some(Route::Notice { launch_id: saved }) if saved == launch_id)
+                && (*route != Route::OptedIn || request.notified_at.is_none())
+                && request.protected_review.as_ref() == Some(route)
         })
     }
 
@@ -96,7 +108,10 @@ impl CollaborationStore {
                 request.status == RequestStatus::Queued
                     && request.to.same_endpoint(recipient)
                     && request.to.same_session(recipient)
-                    && matches!(request.protected_review, Some(Route::Notice { .. }))
+                    && request
+                        .protected_review
+                        .as_ref()
+                        .is_some_and(Route::can_wake)
             }) else {
                 return Ok(());
             };
@@ -161,6 +176,113 @@ pub(super) fn handoff(parent: &CollaborationRequest, now: OffsetDateTime) -> Col
     card
 }
 
+const REVIEW_OPT_IN: &str = "@tend_accept_reviews";
+
+/// Set a pane-local opt-in for this live session. The option survives a
+/// daemon restart, but a different session or a new pane process must opt in.
+pub fn set_review_opt_in(recipient: &Participant, enabled: bool) -> Result<(), String> {
+    let (pane, endpoint) = review_endpoint(recipient)
+        .ok_or_else(|| "review wake requires a registered tmux or rmux agent pane".to_owned())?;
+    let capture = |args: &[&str]| pane_control(recipient, endpoint, args).ok();
+    let (token, _) = review_opt_in_token(recipient, pane, capture, enabled)
+        .ok_or_else(|| "the current agent process in this pane could not be verified".to_owned())?;
+    let value = if enabled { token.as_str() } else { "off" };
+    pane_control(
+        recipient,
+        endpoint,
+        &["set-option", "-p", "-t", pane, REVIEW_OPT_IN, value],
+    )?;
+    Ok(())
+}
+
+pub async fn review_opted_in(recipient: &Participant) -> bool {
+    let recipient = recipient.clone();
+    tokio::task::spawn_blocking(move || {
+        let Some((pane, endpoint)) = review_endpoint(&recipient) else {
+            return false;
+        };
+        review_opt_in_token(
+            &recipient,
+            pane,
+            |args| pane_control(&recipient, endpoint, args).ok(),
+            false,
+        )
+        .is_some_and(|(token, saved)| token == saved)
+    })
+    .await
+    .unwrap_or(false)
+}
+
+fn review_endpoint(recipient: &Participant) -> Option<(&str, &str)> {
+    if recipient.console
+        || recipient.agent_session_id.is_empty()
+        || super::is_pending_session(&recipient.agent_session_id)
+        || recipient
+            .agent_session_id
+            .starts_with(crate::state::SYNTHETIC_SESSION_PREFIX)
+        || recipient.state == AgentState::Stopped
+    {
+        return None;
+    }
+    let pane = recipient
+        .pane
+        .strip_prefix("rmux:")
+        .unwrap_or(&recipient.pane);
+    let digits = pane.strip_prefix('%')?;
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some((pane, recipient.socket.as_deref()?))
+}
+
+fn pane_control(recipient: &Participant, endpoint: &str, args: &[&str]) -> Result<String, String> {
+    if recipient.pane.starts_with("rmux:") {
+        crate::RmuxBackend::with_endpoint(endpoint).capture_control(args)
+    } else {
+        crate::tmux::capture_control_on(Some(endpoint), args).map_err(|error| error.to_string())
+    }
+}
+
+fn review_opt_in_token(
+    recipient: &Participant,
+    pane: &str,
+    capture: impl Fn(&[&str]) -> Option<String>,
+    verify_provider: bool,
+) -> Option<(String, String)> {
+    let format = format!(
+        "#{{pane_id}}\t#{{window_id}}\t#{{pane_pid}}\t#{{pane_dead}}\t#{{pane_current_command}}\t#{{{REVIEW_OPT_IN}}}"
+    );
+    let live = capture(&["display-message", "-p", "-t", pane, &format])?;
+    let [actual_pane, window, pid, "0", command, saved] = live
+        .trim_end_matches(['\r', '\n'])
+        .split('\t')
+        .collect::<Vec<_>>()[..]
+    else {
+        return None;
+    };
+    if actual_pane != pane || window != recipient.room.window_id {
+        return None;
+    }
+    let pid = pid.parse().ok()?;
+    if verify_provider && foreground_provider(command, pid) != Some(recipient.agent_kind) {
+        return None;
+    }
+    let process = ProcessFence::capture(pid)?;
+    let token = Sha256::digest(format!(
+        "{pane}\n{window}\n{pid}\n{}\n{}",
+        process.birth, recipient.agent_session_id
+    ));
+    Some((format!("{token:x}"), saved.to_owned()))
+}
+
+fn foreground_provider(command: &str, pid: u32) -> Option<crate::AgentKind> {
+    crate::discovery::classify_command(command).or_else(|| {
+        crate::discovery::is_wrapper_command(command)
+            .then(|| crate::discovery::classify_descendants(pid))
+            .flatten()
+    })
+}
+
 /// Read from the recipient's exact multiplexer server. A live launch mark
 /// alone is insufficient: check the archive, birth of the created pane's
 /// process, foreground provider, and the clients viewing this window.
@@ -189,15 +311,7 @@ fn probe_agent_owned_launch(recipient: &Participant) -> Option<String> {
     if !pane.starts_with('%') {
         return None;
     }
-    let capture = |args: &[&str]| {
-        if recipient.pane.starts_with("rmux:") {
-            crate::RmuxBackend::with_endpoint(endpoint)
-                .capture_control(args)
-                .ok()
-        } else {
-            crate::tmux::capture_control_on(Some(endpoint), args).ok()
-        }
-    };
+    let capture = |args: &[&str]| pane_control(recipient, endpoint, args).ok();
     verify_launch(recipient, &launch_identity::archive_directory()?, capture)
 }
 
@@ -229,12 +343,7 @@ fn verify_launch(
         return None;
     }
     let pid = pid.parse().ok()?;
-    let provider = crate::discovery::classify_command(command).or_else(|| {
-        crate::discovery::is_wrapper_command(command)
-            .then(|| crate::discovery::classify_descendants(pid))
-            .flatten()
-    });
-    if provider != Some(recipient.agent_kind) {
+    if foreground_provider(command, pid) != Some(recipient.agent_kind) {
         return None;
     }
     let record = launch_identity::read_archive(archive, launch_id)?;

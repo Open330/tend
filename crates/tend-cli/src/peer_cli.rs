@@ -1,17 +1,19 @@
 //! CLI access to the same worker routing and permission contract as `tend_call_peer`.
 use anyhow::{bail, Context, Result};
-use clap::Parser;
+use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{json, Value};
 use tend::{config::Config, ipc::Client};
 
 #[derive(Debug, Parser)]
+#[command(subcommand_negates_reqs = true, args_conflicts_with_subcommands = true)]
 #[allow(clippy::struct_excessive_bools)] // independent CLI switches, not internal state
 pub(crate) struct Args {
     /// Worker provider (codex/claude), auto for an opposite-provider review, or @alias.
     ///
     /// Advanced targeting accepts an exact pane, role:<role>, or
     /// a project/task/role[@alias] path.
-    pub target: String,
+    #[arg(required = true)]
+    pub target: Option<String>,
     /// Bounded instructions. Review and question requests are read-only.
     #[arg(required_unless_present = "preview")]
     pub body: Option<String>,
@@ -41,11 +43,46 @@ pub(crate) struct Args {
     pub timeout_secs: u64,
     #[arg(long = "path")]
     pub paths: Vec<String>,
+    #[command(subcommand)]
+    action: Option<Action>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Action {
+    /// Allow read-only reviews to wake this agent's pane when idle.
+    AcceptReviews { setting: ReviewSetting },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ReviewSetting {
+    On,
+    Off,
+}
+
+async fn set_review_opt_in(client: &Client, setting: ReviewSetting) -> Result<()> {
+    let origin = crate::mcp::resolve_collaboration_origin(client)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    let room = client.collaboration_context(&origin).await?;
+    let enabled = matches!(setting, ReviewSetting::On);
+    let pane = room.current.pane.clone();
+    tokio::task::spawn_blocking(move || {
+        tend::collaboration::protected_review::set_review_opt_in(&room.current, enabled)
+    })
+    .await?
+    .map_err(anyhow::Error::msg)?;
+    let setting = if enabled { "on" } else { "off" };
+    println!("Review wake is {setting} for {pane}");
+    Ok(())
 }
 
 pub(crate) async fn run(client: &Client, config: &Config, args: Args) -> Result<()> {
+    if let Some(Action::AcceptReviews { setting }) = args.action {
+        return set_review_opt_in(client, setting).await;
+    }
+    let target = args.target.context("missing peer target")?;
     let mut request = json!({
-        "target": args.target, "body": args.body, "intent": args.intent,
+        "target": target, "body": args.body, "intent": args.intent,
         "execute": args.execute, "context_bound": args.context_bound,
         "wait": args.wait, "timeout_secs": args.timeout_secs, "paths": args.paths,
     });
@@ -108,6 +145,17 @@ mod tests {
         let args = Args::try_parse_from(["delegate", "codex", "--preview"]).unwrap();
         assert!(args.preview && args.body.is_none());
         assert!(Args::try_parse_from(["delegate", "codex"]).is_err());
+    }
+
+    #[test]
+    fn review_opt_in_is_a_separate_command() {
+        for value in ["on", "off"] {
+            let args = Args::try_parse_from(["peer", "accept-reviews", value]).unwrap();
+            assert!(matches!(args.action, Some(Action::AcceptReviews { .. })));
+            assert!(args.target.is_none());
+        }
+        assert!(Args::try_parse_from(["peer", "accept-reviews", "yes"]).is_err());
+        assert!(Args::try_parse_from(["peer", "accept-reviews", "on", "--execute"]).is_err());
     }
 
     #[test]
