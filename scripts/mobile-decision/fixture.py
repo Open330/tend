@@ -134,11 +134,35 @@ def exercise(owner, port, token, review, command):
     with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as ledger:
         events = ledger.execute("SELECT event FROM review_events WHERE item_id=? ORDER BY rowid", (review,)).fetchall()
     assert events == [("requested",), ("accepted",)], events
+    # The iPhone test gates the app's own times: "detail" splits app ready
+    # from receipt restore, and "harness" is the test's clock (with XCTest's
+    # launch work), reported but not gated. The browser posts only phases.
+    detail, harness = timings.pop("detail", None), timings.pop("harness", None)
+    if Path(command[0]).name == "xcodebuild":
+        assert {"first_ready", "first_card", "relaunch_ready", "relaunch_receipt",
+                "terminate_and_reopen"} <= set(detail or {}), detail
+        assert {"find", "relaunch_and_receipt", "total"} <= set(harness or {}), harness
     assert set(timings) == {"find", "decide_and_drop", "relaunch_and_receipt"}
     assert all(isinstance(t, (int, float)) and t >= 0 for t in timings.values())
     total = sum(timings.values())
-    print(json.dumps({"seconds": timings, "total": total, "durable_accepts": 1}), flush=True)
+    report = {"seconds": timings, "total": total, "durable_accepts": 1}
+    if detail is not None:
+        report.update(app=detail, test_clock=harness)
+    print(json.dumps(report), flush=True)
+    if detail is not None and (summary := os.environ.get("GITHUB_STEP_SUMMARY")):
+        with open(summary, "a") as out:
+            out.write("### iPhone lost-reply timings (s)\n\n| | seconds |\n|---|---|\n"
+                      f"| App: process start → board ready (relaunch) | {detail['relaunch_ready']:.2f} |\n"
+                      f"| App: process start → receipt (relaunch) | {detail['relaunch_receipt']:.2f} |\n"
+                      f"| Gated relaunch: terminate + reopen + process start → receipt | {timings['relaunch_and_receipt']:.2f} |\n"
+                      f"| Gated total, app times (< 60) | {total:.2f} |\n"
+                      f"| Test clock: lost reply → receipt found | {harness['relaunch_and_receipt']:.2f} |\n"
+                      f"| Excluded harness time (XCTest launch, queries) | {harness['total'] - total:.2f} |\n"
+                      f"| Test clock total (cap 150) | {harness['total']:.2f} |\n")
     assert total < 60, f"interaction took {total:.2f}s"
+    # A hung run still fails even when the app's own times are fine.
+    if harness is not None:
+        assert harness["total"] < 150, f"test clock took {harness['total']:.2f}s"
 
 
 if __name__ == "__main__":

@@ -1051,7 +1051,10 @@ final class AppModel {
             let seen = seenHeld.intersection(listed)
             if seen != seenHeld { seenHeld = seen }
             pruneEvidence(read.map { ($0.alias, $0.local, $0.control) })
-            if !loaded { loaded = true }
+            if !loaded {
+                loaded = true
+                LaunchTimings.shared.mark("ready")
+            }
             if problem != nil { problem = nil }
         } catch is CancellationError {
             await fleetRead
@@ -1102,7 +1105,10 @@ final class AppModel {
             if seen != seenHeld { seenHeld = seen }
             if board != read { board = read }
             pruneEvidence(read.decisionHosts.map { ($0.alias, $0.local, $0.control) })
-            if !loaded { loaded = true }
+            if !loaded {
+                loaded = true
+                LaunchTimings.shared.mark("ready")
+            }
             if !boardIsCurrent { boardIsCurrent = true }
             if problem != nil { problem = nil }
         } catch DashboardError.notAllowed {
