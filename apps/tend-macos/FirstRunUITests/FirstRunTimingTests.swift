@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import XCTest
 
 /// The measured Mac first run (C6-D), as a person does it in Tend.app:
@@ -207,66 +208,23 @@ final class FirstRunTimingTests: XCTestCase {
         require(waitGone(cleanConfirm, 60), "Clean up did not finish")
         phase("cleaned_up")
         shot("cleaned-up")
-        if testTime > 0 {
-            note(String(format: "%.1f s the test spent on buttons XCTest could not hit are left off every time above", testTime))
-        }
     }
 
     // MARK: - The person's hands
 
+    /// Every control the person clicks must be hittable where it is drawn:
+    /// no coordinate fallback, so a control that accessibility (XCTest,
+    /// Voice Control) cannot reach fails the run (C8-C). A panel that is
+    /// still sliding or scrolling in gets a moment to settle.
     private func click(_ element: XCUIElement) {
         if element.exists, !element.isHittable {
-            // "Not hittable" where the button is drawn: XCTest can keep its
-            // frame from before the panel grew a section above it, and its
-            // hit test lands on the board under the floating task panel (a
-            // narrow window). The mouse goes to the panel drawn on top, so
-            // refresh the snapshot (a small scroll there and back) and click
-            // where the window draws it. The time this takes is the test's,
-            // not the person's: it is left off the clock.
-            let began = Date()
-            let scroller = app.scrollViews.containing(NSPredicate(format: "label == %@", element.label)).firstMatch
-            if scroller.exists {
-                scroller.scroll(byDeltaX: 0, deltaY: -40)
-                scroller.scroll(byDeltaX: 0, deltaY: 40)
-                usleep(300_000)
-            }
-            if !element.isHittable, let frame = snapshotFrame(of: element) {
-                let window = app.windows.firstMatch
-                window.coordinate(withNormalizedOffset: .zero)
-                    .withOffset(CGVector(dx: frame.midX - window.frame.minX, dy: frame.midY - window.frame.minY))
-                    .click()
-                testTime += Date().timeIntervalSince(began)
-                note(String(format: "%@: not hittable at %@; clicked where the window draws it %@ (%.1f s of the test's, off the clock)",
-                            element.label, "\(element.frame)", "\(frame)", Date().timeIntervalSince(began)))
-                clicks += 1
-                usleep(300_000)
-                return
-            }
-            testTime += Date().timeIntervalSince(began)
+            let deadline = Date().addingTimeInterval(5)
+            while Date() < deadline, !element.isHittable { usleep(200_000) }
+            require(element.isHittable, "\(element.label) is not hittable at \(element.frame)")
         }
         element.click()
         clicks += 1
         usleep(300_000)
-    }
-
-    /// Seconds the test spent working around XCTest, kept off the clock.
-    private var testTime: TimeInterval = 0
-
-    /// The button's frame in a fresh snapshot of the whole app (the
-    /// element's own frame can be cached from an older layout).
-    private func snapshotFrame(of element: XCUIElement) -> CGRect? {
-        let label = element.label
-        guard !label.isEmpty else { return nil }
-        let number = #"(-?[0-9.]+)"#
-        let pattern = #"^\s*Button, 0x[0-9a-f]+, \{\{"# + number + ", " + number + #"\}, \{"# + number + ", " + number + #"\}\}.*label: '"#
-            + NSRegularExpression.escapedPattern(for: label) + "'"
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: .anchorsMatchLines) else { return nil }
-        let tree = app.debugDescription
-        let matches = regex.matches(in: tree, range: NSRange(tree.startIndex..., in: tree))
-        guard matches.count == 1, let match = matches.first else { return nil }
-        let values = (1...4).compactMap { Range(match.range(at: $0), in: tree).flatMap { Double(tree[$0]) } }
-        guard values.count == 4 else { return nil }
-        return CGRect(x: values[0], y: values[1], width: values[2], height: values[3])
     }
 
     private func type(_ text: String) {
@@ -341,7 +299,7 @@ final class FirstRunTimingTests: XCTestCase {
     // MARK: - Recording
 
     private func phase(_ name: String) {
-        let at = Date().timeIntervalSince(start) - testTime
+        let at = Date().timeIntervalSince(start)
         phases.append((name, at))
         print(String(format: "MAC-FIRST-RUN phase %@ %.1f clicks=%d keys=%d", name, at, clicks, keys))
     }
