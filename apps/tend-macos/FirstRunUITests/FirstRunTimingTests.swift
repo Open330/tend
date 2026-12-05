@@ -211,6 +211,17 @@ final class FirstRunTimingTests: XCTestCase {
         require(cleanup.waitForExistence(timeout: 30), "no Clean up…")
         click(cleanup)
         let cleanConfirm = app.buttons.matching(NSPredicate(format: "label == %@", "Clean up")).firstMatch
+        // Right after Create PR the preview can still count the task's own
+        // agent as live ("A live agent still holds this worktree"): a person
+        // cancels and asks again. Recorded, with the agents tendd sees.
+        var retries = 0
+        while retries < 6, !cleanConfirm.waitForExistence(timeout: 5), seesText("A live agent still holds this worktree", 1) {
+            retries += 1
+            note("Clean up… said a live agent still holds the worktree (try \(retries)); tend agents: \(tendAgents())")
+            click(app.buttons["Cancel"].firstMatch)
+            sleep(5)
+            click(cleanup)
+        }
         require(cleanConfirm.waitForExistence(timeout: 30), "no Clean up to confirm")
         require(waitEnabled(cleanConfirm, 30), "Clean up stayed disabled")
         click(cleanConfirm)
@@ -250,6 +261,22 @@ final class FirstRunTimingTests: XCTestCase {
         let corner = window.coordinate(withNormalizedOffset: CGVector(dx: 1, dy: 1)).withOffset(CGVector(dx: -1, dy: -1))
         corner.press(forDuration: 0.3, thenDragTo: corner.withOffset(CGVector(dx: 1024 - width, dy: 0)))
         require(window.frame.width < 1080, "could not narrow the \(window.frame.width) pt window so the task panel floats")
+    }
+
+    /// What tendd says about the agents, one line (for a note).
+    private func tendAgents() -> String {
+        guard let appPath = env["MAC_FIRST_RUN_APP"] else { return "-" }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: appPath + "/Contents/Helpers/tend")
+        process.arguments = ["agents"]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        guard (try? process.run()) != nil else { return "could not run tend" }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        let text = String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline).joined(separator: " ")
+        return String(text.prefix(1500))
     }
 
     private func type(_ text: String) {
