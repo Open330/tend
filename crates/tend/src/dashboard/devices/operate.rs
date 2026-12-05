@@ -1055,6 +1055,28 @@ const TRIAGE_FIELDS: &[&str] = &[
     "older_suggestions",
 ];
 
+fn device_group(group: &Value) -> Value {
+    let items: Vec<_> = group["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .map(|item| match item.get("type").and_then(Value::as_str) {
+            Some("decision") => device_decision(item),
+            _ => device_unit(item),
+        })
+        .collect();
+    let mut projected = json!({
+        "project": group.get("project"),
+        "system": group.get("system"),
+        "items": items,
+    });
+    if let Some(id) = group.get("project_id").and_then(Value::as_str) {
+        projected["project_id"] = json!(id);
+    }
+    projected
+}
+
 /// The board as an `operate` device sees it: units with only the fields
 /// the app shows and no pane ids or sockets in their agent references, decisions as the queue lists
 /// them (`kind` `human_request` / `review`), units as `kind: unit`, and the
@@ -1064,36 +1086,7 @@ pub(super) fn device_board(board: &Value, history: Option<&Value>) -> Value {
         let groups: Vec<Value> = board
             .pointer(&format!("/lanes/{name}/groups"))
             .and_then(Value::as_array)
-            .map(|groups| {
-                groups
-                    .iter()
-                    .map(|group| {
-                        let items: Vec<Value> = group
-                            .get("items")
-                            .and_then(Value::as_array)
-                            .map(|items| {
-                                items
-                                    .iter()
-                                    .filter_map(Value::as_object)
-                                    .map(|item| match item.get("type").and_then(Value::as_str) {
-                                        Some("decision") => device_decision(item),
-                                        _ => device_unit(item),
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let mut projected = json!({
-                            "project": group.get("project"),
-                            "system": group.get("system"),
-                            "items": items,
-                        });
-                        if let Some(id) = group.get("project_id").and_then(Value::as_str) {
-                            projected["project_id"] = json!(id);
-                        }
-                        projected
-                    })
-                    .collect()
-            })
+            .map(|groups| groups.iter().map(device_group).collect())
             .unwrap_or_default();
         json!({"count": board.pointer(&format!("/lanes/{name}/count")), "groups": groups})
     };
