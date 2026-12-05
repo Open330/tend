@@ -13,7 +13,7 @@ use time::OffsetDateTime;
 pub(crate) struct Args {
     #[arg(value_enum)]
     action: Choice,
-    /// Card IDs from status --expand-turn.
+    /// ID@REVISION selections from status --expand-turn. Plain IDs fetch the current revision.
     ids: Vec<String>,
     /// Select the displayed group on this host. Without --project, selects the unprojected group.
     #[arg(long)]
@@ -40,19 +40,28 @@ pub(crate) async fn run(client: &Client, args: Args) -> Result<()> {
         .as_object()
         .context("Home cards unavailable")?;
     let mut selected = Vec::new();
+    let mut refused = 0;
     if let Some(host) = args.host {
-        selected.extend(cards.iter().filter(|(_, card)| {
-            card["host"] == host
-                && card["counted"] == true
-                && (card["system"] == true) == args.system
-                && (args.system || card["project"].as_str() == args.project.as_deref())
-        }));
+        selected = group_selection(cards, &host, args.project.as_deref(), args.system)?;
+        warn_current_revisions();
     } else {
-        for id in &args.ids {
-            selected.push(crate::review_cmd::find_card(&board, id)?);
+        if args.ids.iter().any(|id| split_selection(id).is_none()) {
+            warn_current_revisions();
+        }
+        for selection in &args.ids {
+            if let Some((id, seen)) = split_selection(selection) {
+                if let Some(found) = displayed_card(cards, id, seen) {
+                    selected.push(found);
+                } else {
+                    eprintln!("{}  changed since shown", clean(id));
+                    refused += 1;
+                }
+            } else {
+                selected.push(crate::review_cmd::find_card(&board, selection)?);
+            }
         }
     }
-    if selected.is_empty() {
+    if selected.is_empty() && refused == 0 {
         bail!("no cards in that group");
     }
     let mut named = BTreeMap::new();
@@ -70,7 +79,6 @@ pub(crate) async fn run(client: &Client, args: Args) -> Result<()> {
         bail!("--recheck applies to waiting");
     }
     let until = recheck_at.unwrap_or_else(|| OffsetDateTime::now_utc() + time::Duration::days(30));
-    let mut refused = 0;
     let targets: Vec<_> = named.values().map(|(_, target)| target.clone()).collect();
     for chunk in targets.chunks(8) {
         let action = match args.action {
@@ -102,8 +110,89 @@ pub(crate) async fn run(client: &Client, args: Args) -> Result<()> {
     Ok(())
 }
 
+fn group_selection<'a>(
+    cards: &'a serde_json::Map<String, Value>,
+    host: &str,
+    project: Option<&str>,
+    system: bool,
+) -> Result<Vec<(&'a String, &'a Value)>> {
+    let candidates: Vec<_> = cards
+        .iter()
+        .filter(|(_, card)| {
+            card["host"] == host && card["counted"] == true && (card["system"] == true) == system
+        })
+        .collect();
+    let project_id = project
+        .map(|project| {
+            if candidates
+                .iter()
+                .any(|(_, card)| card["project_id"] == project)
+            {
+                return Ok(project);
+            }
+            let ids: std::collections::BTreeSet<_> = candidates
+                .iter()
+                .filter(|(_, card)| card["project"] == project)
+                .filter_map(|(_, card)| project_key(card))
+                .collect();
+            if ids.len() > 1 {
+                bail!("multiple projects share that name on {host}; select cards with ID@REVISION");
+            }
+            Ok(ids.first().copied().unwrap_or(project))
+        })
+        .transpose()?;
+    Ok(candidates
+        .into_iter()
+        .filter(|(_, card)| system || project_key(card) == project_id)
+        .collect())
+}
+
+fn split_selection(selection: &str) -> Option<(&str, &str)> {
+    selection
+        .rsplit_once('@')
+        .filter(|(_, seen)| seen.len() == 64 && seen.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+fn displayed_card<'a>(
+    cards: &'a serde_json::Map<String, Value>,
+    id: &str,
+    revision: &str,
+) -> Option<(&'a String, &'a Value)> {
+    cards
+        .get_key_value(id)
+        .filter(|(_, card)| card["revision"] == revision)
+}
+
+fn warn_current_revisions() {
+    eprintln!("Warning: selection uses current card revisions. Use ID@REVISION from tend status --expand-turn to bind the selection to what you saw.");
+}
+
+fn project_key(card: &Value) -> Option<&str> {
+    card["project_id"]
+        .as_str()
+        .or_else(|| card["project"].as_str())
+}
+
 fn clean(text: &str) -> String {
     tend::fleet::sanitize_terminal_text(text).replace(['\n', '\t'], " ")
+}
+
+pub(crate) fn shown_cards(board: &Value) -> Value {
+    Value::Array(
+        board["cards"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, card)| card["counted"] == true)
+            .map(|(id, card)| {
+                serde_json::json!({
+                    "id": id,
+                    "revision": card["revision"],
+                    "title": card["title"],
+                })
+            })
+            .collect(),
+    )
 }
 
 pub(crate) fn groups(board: &Value, expanded: bool, include: impl Fn(&Value) -> bool) -> String {
@@ -113,7 +202,7 @@ pub(crate) fn groups(board: &Value, expanded: bool, include: impl Fn(&Value) -> 
             continue;
         }
         let system = card["system"] == true;
-        let project = card["project"].as_str().filter(|_| !system);
+        let project = project_key(card).filter(|_| !system);
         let host = card["host"].as_str().unwrap_or("local");
         groups
             .entry((system, project, host))
@@ -121,11 +210,14 @@ pub(crate) fn groups(board: &Value, expanded: bool, include: impl Fn(&Value) -> 
             .push((id, card));
     }
     let mut out = String::new();
-    for ((system, project, host), cards) in groups {
+    for ((system, _, host), cards) in groups {
         let label = if system {
             "From tend itself"
         } else {
-            project.unwrap_or("No project")
+            cards
+                .first()
+                .and_then(|(_, card)| card["project"].as_str())
+                .unwrap_or("No project")
         };
         let urgent = cards
             .iter()
@@ -153,10 +245,13 @@ pub(crate) fn groups(board: &Value, expanded: bool, include: impl Fn(&Value) -> 
                     Some("cap") => " · Returned at the deadline or 30-day limit.",
                     _ => "",
                 };
+                let selection = card["revision"]
+                    .as_str()
+                    .map_or_else(|| id.to_string(), |rev| format!("{id}@{rev}"));
                 let _ = writeln!(
                     out,
                     "    {}  {}{reason}",
-                    clean(id),
+                    clean(&selection),
                     clean(card["title"].as_str().unwrap_or(""))
                 );
             }
@@ -166,4 +261,32 @@ pub(crate) fn groups(board: &Value, expanded: bool, include: impl Fn(&Value) -> 
         out.push_str("  --expand-turn lists the cards in each group\n");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn expanded_selection_refuses_a_revised_card() {
+        let revision = "a".repeat(64);
+        let mut board = json!({"cards": {
+            "human:local:rq_1": {"counted": true, "revision": revision, "title": "Approve?",
+                "project": "app", "host": "local"}
+        }});
+        let expanded = groups(&board, true, |_| true);
+        let selection = expanded
+            .split_whitespace()
+            .find(|word| word.contains('@'))
+            .unwrap();
+        let (id, seen) = split_selection(selection).unwrap();
+        assert_eq!(
+            shown_cards(&board)[0],
+            json!({"id": id, "revision": seen, "title": "Approve?"})
+        );
+        assert!(displayed_card(board["cards"].as_object().unwrap(), id, seen).is_some());
+        board["cards"][id]["revision"] = json!("b".repeat(64));
+        assert!(displayed_card(board["cards"].as_object().unwrap(), id, seen).is_none());
+    }
 }

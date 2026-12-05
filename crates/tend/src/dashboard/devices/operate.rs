@@ -1082,7 +1082,7 @@ pub(super) fn device_board(board: &Value, history: Option<&Value>) -> Value {
                                     .collect()
                             })
                             .unwrap_or_default();
-                        json!({"project": group.get("project"), "system": group.get("system"), "items": items})
+                        json!({"project": group.get("project"), "project_id": group.get("project_id"), "system": group.get("system"), "items": items})
                     })
                     .collect()
             })

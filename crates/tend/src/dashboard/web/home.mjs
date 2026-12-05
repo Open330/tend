@@ -1470,7 +1470,7 @@ function renderTurnGroup(body, group) {
     hosts.get(unit.host).push(unit);
   }
   for (const [host, units] of hosts) {
-    const key = JSON.stringify([group.project, host]);
+    const key = JSON.stringify([group.projectID ?? group.project, host]);
     const label = [project, host].filter(Boolean).join(" · ");
     const closed = state.collapsedTurn.has(key);
     const header = el("div", "project");

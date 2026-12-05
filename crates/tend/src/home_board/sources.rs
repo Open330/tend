@@ -129,7 +129,7 @@ impl std::fmt::Debug for HomeSources {
 
 impl HomeSources {
     /// Everything the board needs besides the reviewed marks, read now.
-    pub async fn gather(&self, hosts: Vec<BoardHost>, decisions: Vec<Value>) -> BoardInput {
+    pub async fn gather(&self, mut hosts: Vec<BoardHost>, decisions: Vec<Value>) -> BoardInput {
         let now = time::OffsetDateTime::now_utc();
         let runs = match &self.pipeline_runs {
             Some(store) => store
@@ -144,17 +144,44 @@ impl HomeSources {
             Some(store) => serde_json::to_value(store.views(now).await).ok(),
             None => None,
         };
-        let backlog = match &self.work_store {
+        let records = match &self.work_store {
             Some(store) => {
                 let mut records = store.lock().await.records();
                 crate::work::sort_backlog(&mut records);
-                records
-                    .iter()
-                    .filter_map(|record| serde_json::to_value(record).ok())
-                    .collect()
+                Some(records)
             }
-            None => Vec::new(),
+            None => None,
         };
+        let schedule = match &self.schedule {
+            Some(store) => Some(store.snapshot(false).await),
+            None => None,
+        };
+        if let Some(local) = hosts.iter_mut().find(|host| host.local) {
+            let paths = local
+                .agents
+                .iter()
+                .filter_map(|a| super::non_empty(a, "cwd"))
+                .chain(
+                    local
+                        .panes
+                        .iter()
+                        .filter_map(|p| super::non_empty(p, "current_path")),
+                )
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            local.projects = super::ProjectObservation {
+                roots: tokio::task::spawn_blocking(|| super::checkout_roots(paths))
+                    .await
+                    .unwrap_or_default(),
+                backlog: records.as_deref().map(super::backlog_events),
+                scheduled: schedule.as_ref().and_then(super::scheduled_events),
+            };
+        }
+        let backlog = records
+            .iter()
+            .flatten()
+            .filter_map(|record| serde_json::to_value(record).ok())
+            .collect();
         BoardInput {
             hosts,
             runs,
@@ -163,19 +190,16 @@ impl HomeSources {
             swap_ready: self.swap_ready().await,
             reviewed: None,
             backlog,
-            scheduled: self.scheduled().await,
+            scheduled: Self::scheduled(schedule),
             now: Some(now),
         }
     }
 
-    async fn scheduled(&self) -> Vec<Value> {
+    fn scheduled(snapshot: Option<crate::work_queue::QueueSnapshot>) -> Vec<Value> {
         use crate::work_queue::{QueueState, QueueTarget};
         use serde_json::json;
 
-        let Some(queue) = &self.schedule else {
-            return Vec::new();
-        };
-        queue.snapshot(false).await.items.into_iter().map(|view| {
+        snapshot.into_iter().flat_map(|queue| queue.items).map(|view| {
             let item = view.item;
             let title = item.title.as_deref().map(str::trim).filter(|title| !title.is_empty())
                 .or_else(|| item.prompt.lines().map(str::trim).find(|line| !line.is_empty()))

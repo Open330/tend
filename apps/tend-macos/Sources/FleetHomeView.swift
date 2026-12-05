@@ -757,6 +757,12 @@ struct FleetHomeView: View {
                                 }
                             },
                             triageCards: turn,
+                            refreshTriage: { action in
+                                guard let current = try await model.client.homeTurn() else { throw TurnTriageUnavailable() }
+                                return current.cards.values.filter {
+                                    $0.lane == "needs_you" && action.allows(canWait: $0.canWaitOutside == true)
+                                }.compactMap(\.triage)
+                            },
                             performTriage: { cards, action in
                                 let receipts = try await model.client.homeTriage(cards, action: action)
                                 await decisionFeed.loadTurn(model.client)
@@ -849,6 +855,7 @@ struct FleetLaneColumn: View {
     var waiting: [FleetDecision] = []
     var outside: (String) -> TendOutsideAction? = { _ in nil }
     var triageCards: [String: FleetTurnSummary.Card] = [:]
+    var refreshTriage: RefreshTurnTriage?
     var performTriage: PerformTurnTriage?
     var overdue: [FleetDecision] = []
     var deferred: [FleetTurnItem] = []
@@ -1003,7 +1010,7 @@ struct FleetLaneColumn: View {
                         let items = FleetBoard.yourTurn(
                             works: shown, decisions: decisionCard == nil ? [] : decisions.filter { !olderIDs.contains($0.id) }
                         ).filter(matches)
-                        let groups = FleetBoard.byProject(items)
+                        let groups = FleetBoard.byProject(items, cards: triageCards)
                         if turnFilter != .all && items.isEmpty && olderAsks.isEmpty
                             && overdue.isEmpty && deferred.isEmpty && account.isEmpty && waiting.isEmpty
                             && !(works.isEmpty && decisions.isEmpty && self.deferred.isEmpty && self.account.isEmpty) {
@@ -1151,7 +1158,9 @@ struct FleetLaneColumn: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(TendSurface.lane(colorScheme), in: RoundedRectangle(cornerRadius: TendRadius.lane, style: .continuous))
         .sheet(item: $batch) { selection in
-            if let performTriage { TurnTriageSheet(selection: selection, perform: performTriage) }
+            if let refreshTriage, let performTriage {
+                TurnTriageSheet(selection: selection, refresh: refreshTriage, perform: performTriage)
+            }
         }
     }
 

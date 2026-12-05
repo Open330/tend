@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 struct TurnTriageTarget: Decodable, Hashable, Sendable {
@@ -54,6 +55,21 @@ enum TurnTriageAction: Sendable {
     case waiting(Date)
     case snoozeProject
 
+    func allows(canWait: Bool) -> Bool {
+        switch self {
+        case .waiting: return canWait
+        case .snoozeProject: return true
+        }
+    }
+
+    func canRetry(_ shown: TurnTriageTarget, current: TurnTriageTarget) -> Bool {
+        guard shown.authority == current.authority, shown.revision == current.revision else { return false }
+        switch self {
+        case .waiting: return true
+        case .snoozeProject: return shown.projectRevision != nil && shown.projectRevision == current.projectRevision
+        }
+    }
+
     func wire(cards: [TurnTriageTarget]) -> [String: Any] {
         let action: Any
         switch self {
@@ -68,18 +84,82 @@ enum TurnTriageAction: Sendable {
 
 typealias PerformTurnTriage = @MainActor ([TurnTriageTarget], TurnTriageAction) async throws -> [TurnTriageReceipt]
 
+typealias RefreshTurnTriage = @MainActor (TurnTriageAction) async throws -> [TurnTriageTarget]
+
+struct TurnTriageUnavailable: LocalizedError {
+    var errorDescription: String? { String(localized: "Could not refresh Your turn.") }
+}
+
+enum TurnTriageResult: Equatable {
+    case saved
+    case failed(String)
+    case notSent
+    case reconcile
+
+    var label: String {
+        switch self {
+        case .saved: String(localized: "Saved")
+        case .failed(let message): String(localized: "Failed: \(message)")
+        case .notSent: String(localized: "Not sent")
+        case .reconcile: String(localized: "Needs reconciliation")
+        }
+    }
+}
+
+@MainActor
+final class TurnTriageProgress: ObservableObject {
+    @Published private(set) var results: [String: TurnTriageResult] = [:]
+    @Published private(set) var failure: String?
+
+    func run(_ targets: [TurnTriageTarget], action: TurnTriageAction, retry: Bool,
+             refresh: RefreshTurnTriage, perform: PerformTurnTriage) async {
+        failure = nil
+        do {
+            var eligible = targets
+            if retry {
+                let current = try await refresh(action)
+                eligible = eligible.filter { shown in
+                    let unchanged = current.contains { action.canRetry(shown, current: $0) }
+                    if !unchanged { results[shown.authority] = .reconcile }
+                    return unchanged
+                }
+                if eligible.count < targets.count {
+                    failure = String(localized: "Some cards changed or left Your turn. Review them before taking another action.")
+                }
+            }
+            for start in stride(from: 0, to: eligible.count, by: 8) {
+                let chunk = Array(eligible[start..<min(start + 8, eligible.count)])
+                for target in chunk { results[target.authority] = .reconcile }
+                let receipts = try await perform(chunk, action)
+                let requested = Set(chunk.map(\.authority))
+                for receipt in receipts where requested.contains(receipt.authority) {
+                    results[receipt.authority] = receipt.error.map(TurnTriageResult.failed) ?? .saved
+                }
+                if chunk.contains(where: { results[$0.authority] == .reconcile }) {
+                    failure = String(localized: "Some cards have no receipt. Retry checks Your turn before sending again.")
+                    break
+                }
+            }
+        } catch {
+            failure = error.localizedDescription
+        }
+    }
+}
+
 struct TurnTriageSheet: View {
     let selection: TurnTriageSelection
+    let refresh: RefreshTurnTriage
     let perform: PerformTurnTriage
     @Environment(\.dismiss) private var dismiss
     @State private var selected: Set<String>
     @State private var recheck = Date().addingTimeInterval(86400)
-    @State private var receipts: [String: String] = [:]
-    @State private var failure: String?
+    @StateObject private var progress = TurnTriageProgress()
+    @State private var submittedAction: TurnTriageAction?
     @State private var busy = false
 
-    init(selection: TurnTriageSelection, perform: @escaping PerformTurnTriage) {
+    init(selection: TurnTriageSelection, refresh: @escaping RefreshTurnTriage, perform: @escaping PerformTurnTriage) {
         self.selection = selection
+        self.refresh = refresh
         self.perform = perform
         _selected = State(initialValue: Set(selection.cards.map(\.id)))
     }
@@ -91,7 +171,7 @@ struct TurnTriageSheet: View {
                 Spacer()
                 Button("Done") { dismiss() }
             }
-            if receipts.isEmpty && failure == nil {
+            if submittedAction == nil {
                 Button(selected.count == selection.cards.count ? String(localized: "Clear selection") : String(localized: "Select all")) {
                     selected = selected.count == selection.cards.count ? [] : Set(selection.cards.map(\.id))
                 }
@@ -99,9 +179,10 @@ struct TurnTriageSheet: View {
             ScrollView {
                 LazyVStack(alignment: .leading) {
                     ForEach(selection.cards) { card in
-                        if let receipt = receipts[card.id] {
-                            Text(verbatim: "\(card.title) · \(receipt)").font(.callout)
-                        } else if receipts.isEmpty && failure == nil {
+                        if submittedAction != nil {
+                            let result = progress.results[card.id] ?? .notSent
+                            Text(verbatim: "\(card.title) · \(result.label)").font(.callout)
+                        } else {
                             Toggle(isOn: Binding(get: { selected.contains(card.id) }, set: { on in
                                 if on { selected.insert(card.id) } else { selected.remove(card.id) }
                             })) { Text(verbatim: card.title) }
@@ -109,8 +190,13 @@ struct TurnTriageSheet: View {
                     }
                 }
             }
-            if let failure { Text(verbatim: failure).font(.callout) }
-            if receipts.isEmpty && failure == nil {
+            if let failure = progress.failure { Text(verbatim: failure).font(.callout) }
+            if let action = submittedAction {
+                let rest = selection.cards.filter { selected.contains($0.id) && progress.results[$0.id] != .saved }
+                if !rest.isEmpty {
+                    Button("Retry the rest") { submit(rest, action: action, retry: true) }
+                }
+            } else {
                 let picked = selection.cards.filter { selected.contains($0.id) }
                 DatePicker("Re-check", selection: $recheck, in: Date()...)
                 Button("Waiting on me (outside Tend)") { submit(picked, action: .waiting(recheck)) }
@@ -129,19 +215,13 @@ struct TurnTriageSheet: View {
         .interactiveDismissDisabled(busy)
     }
 
-    private func submit(_ cards: [TurnTriageRow], action: TurnTriageAction) {
+    private func submit(_ cards: [TurnTriageRow], action: TurnTriageAction, retry: Bool = false) {
         guard !busy else { return }
         busy = true
+        submittedAction = action
         Task {
             defer { busy = false }
-            do {
-                for start in stride(from: 0, to: cards.count, by: 8) {
-                    let end = min(start + 8, cards.count)
-                    for receipt in try await perform(cards[start..<end].map(\.target), action) {
-                        receipts[receipt.authority] = receipt.error ?? String(localized: "Saved")
-                    }
-                }
-            } catch { failure = error.localizedDescription }
+            await progress.run(cards.map(\.target), action: action, retry: retry, refresh: refresh, perform: perform)
         }
     }
 }

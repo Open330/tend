@@ -21,6 +21,8 @@ struct HostSample {
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Snooze {
     project: String,
+    #[serde(default)]
+    host_scoped: bool,
     baseline: Sample,
     #[serde(with = "time::serde::rfc3339")]
     observed: OffsetDateTime,
@@ -38,6 +40,9 @@ pub(super) struct Wake {
 pub(super) struct Activity {
     projects: HashMap<String, Sample>,
     partial: HashSet<String>,
+    backlog_observed: HashSet<String>,
+    scheduled_observed: HashSet<String>,
+    card_projects: HashMap<String, String>,
     observed: OffsetDateTime,
 }
 
@@ -51,12 +56,16 @@ impl Snooze {
 impl Activity {
     pub(super) fn read(board: &Value) -> Self {
         let mut projects: HashMap<String, Sample> = HashMap::new();
+        let mut card_projects = HashMap::new();
         // Filed reviews appear in needs_you. An ordinary completed turn has no decision.
         for lane in ["needs_you", "fyi"] {
             for card in cards(board, lane) {
-                let Some(project) = str_of(card, "project") else {
+                let Some(project) = super::project_id(card) else {
                     continue;
                 };
+                if let Some(id) = identity(card) {
+                    card_projects.insert(format!("snooze:{}", public_id(id)), project.to_owned());
+                }
                 let host = str_of(card, "host")
                     .or_else(|| str_of(&card["focus"], "host"))
                     .or_else(|| card["host_aliases"].get(0)?.as_str())
@@ -77,25 +86,40 @@ impl Activity {
                 }
             }
         }
-        for lane in ["backlog", "scheduled"] {
-            for item in board[lane].as_array().into_iter().flatten() {
-                let Some(project) = str_of(item, "project") else {
+        let mut backlog_observed = HashSet::new();
+        let mut scheduled_observed = HashSet::new();
+        for host in board["project_activity"].as_array().into_iter().flatten() {
+            let Some(alias) = str_of(host, "host") else {
+                continue;
+            };
+            for (lane, observed) in [
+                ("backlog", &mut backlog_observed),
+                ("scheduled", &mut scheduled_observed),
+            ] {
+                let Some(items) = host[lane].as_object() else {
                     continue;
                 };
-                let sample = projects
-                    .entry(project.to_owned())
-                    .or_default()
-                    .hosts
-                    .entry(String::new())
-                    .or_default();
-                if lane == "backlog" {
-                    sample.backlog.insert(public_id(
-                        &json!([item["workspace"], item["work"]]).to_string(),
-                    ));
-                } else {
-                    sample
-                        .scheduled
-                        .insert(public_id(&json!([item["id"], item["state"]]).to_string()));
+                observed.insert(alias.to_owned());
+                for (project, events) in items {
+                    let sample = projects
+                        .entry(project.clone())
+                        .or_default()
+                        .hosts
+                        .entry(alias.to_owned())
+                        .or_default();
+                    let set = if lane == "backlog" {
+                        &mut sample.backlog
+                    } else {
+                        &mut sample.scheduled
+                    };
+                    set.extend(
+                        events
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned),
+                    );
                 }
             }
         }
@@ -109,6 +133,9 @@ impl Activity {
         Self {
             projects,
             partial,
+            backlog_observed,
+            scheduled_observed,
+            card_projects,
             observed: super::parse_time(str_of(board, "generated_at"))
                 .unwrap_or_else(OffsetDateTime::now_utc),
         }
@@ -129,14 +156,32 @@ impl Activity {
     pub(super) fn snooze(&self, project: &str) -> Option<Snooze> {
         Some(Snooze {
             project: project.to_owned(),
+            host_scoped: true,
             baseline: self.projects.get(project)?.clone(),
             observed: self.observed,
             wake: None,
         })
     }
 
+    /// Older snoozes used a display name and an unscoped local queue sample.
+    /// Establish a baseline for the original card under the new identity.
+    pub(super) fn migrate(&self, key: &str, mark: &mut Snooze) -> bool {
+        if mark.host_scoped || self.observed < mark.observed {
+            return false;
+        }
+        let Some(replacement) = self
+            .card_projects
+            .get(key)
+            .and_then(|project| self.snooze(project))
+        else {
+            return false;
+        };
+        *mark = replacement;
+        true
+    }
+
     pub(super) fn wake_reason(&self, mark: &Snooze) -> Option<&'static str> {
-        if self.observed < mark.observed {
+        if !mark.host_scoped || self.observed < mark.observed {
             return None;
         }
         let empty = Sample::default();
@@ -156,10 +201,10 @@ impl Activity {
             if changed(&before.fyi, &after.fyi) {
                 return Some("fyi");
             }
-            if before.backlog != after.backlog {
+            if self.backlog_observed.contains(host) && before.backlog != after.backlog {
                 return Some("backlog");
             }
-            if before.scheduled != after.scheduled {
+            if self.scheduled_observed.contains(host) && before.scheduled != after.scheduled {
                 return Some("scheduled");
             }
         }

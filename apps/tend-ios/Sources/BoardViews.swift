@@ -384,7 +384,7 @@ struct BoardYourTurn: View {
             }
         }
         .sheet(item: $batch) { selection in
-            TurnTriageSheet(selection: selection) { cards, action in
+            TurnTriageSheet(selection: selection, refresh: { try await model.refreshTriage($0) }) { cards, action in
                 try await model.triage(cards, action: action)
             }
         }
@@ -469,13 +469,13 @@ struct BoardYourTurn: View {
     private var rows: [Row] {
         let groups = (board.lanes[.yourTurn] ?? []).compactMap { group -> BoardGroup? in
             let items = group.items.filter(matches)
-            return items.isEmpty ? nil : BoardGroup(project: group.project, system: group.system, items: items)
+            return items.isEmpty ? nil : BoardGroup(project: group.project, system: group.system, items: items, projectID: group.projectID)
         }
         return groups.flatMap { group in
             let hosts = Dictionary(grouping: group.items, by: \.triageHost)
             return hosts.keys.sorted().flatMap { host -> [Row] in
                 let items = hosts[host] ?? []
-                let section = BoardGroup(project: group.project, system: group.system, items: items, host: host)
+                let section = BoardGroup(project: group.project, system: group.system, items: items, host: host, projectID: group.projectID)
                 return [.heading(section)] + (collapsed.contains(section.id) ? [] : items.map { Row.card($0, project: group.project) })
             }
         }
