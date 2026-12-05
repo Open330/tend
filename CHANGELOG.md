@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.54] - 2026-12-05
+
+### Fixed
+
+- A project snooze now wakes on backlog or scheduled-work changes from other hosts, and projects are matched by a stable ID instead of the folder name.
+- Batch triage on Mac, web and iOS keeps cards visible when only part of a batch fails, and `tend` CLI batch selections reject stale revisions instead of overwriting newer decisions.
+- In a narrow Mac window, the finish controls in the floating task panel (Create PR, Commit Them, Clean up, Mark reviewed) are reachable by accessibility clicks.
+- Reviewer panes that opt in are woken for held review requests, and `tend swap` dismisses Claude's startup announcement dialog.
+- The iPhone lost-reply check is timed by the app's own clock, so simulator launch overhead no longer fails it.
+
 ## [0.10.53] - 2026-12-05
 
 ### Added
