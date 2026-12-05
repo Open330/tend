@@ -247,7 +247,7 @@ pub(crate) fn groups(board: &Value, expanded: bool, include: impl Fn(&Value) -> 
                 };
                 let selection = card["revision"]
                     .as_str()
-                    .map_or_else(|| id.to_string(), |rev| format!("{id}@{rev}"));
+                    .map_or_else(|| id.clone(), |rev| format!("{id}@{rev}"));
                 let _ = writeln!(
                     out,
                     "    {}  {}{reason}",
