@@ -153,9 +153,11 @@ def exercise(owner, port, token, review, command):
         with open(summary, "a") as out:
             out.write("### iPhone lost-reply timings (s)\n\n| | seconds |\n|---|---|\n"
                       f"| App: process start → board ready (relaunch) | {detail['relaunch_ready']:.2f} |\n"
-                      f"| App: lost reply → durable receipt | {timings['relaunch_and_receipt']:.2f} |\n"
-                      f"| App total (gated < 60) | {total:.2f} |\n"
-                      f"| XCTest launch overhead | {harness['total'] - total:.2f} |\n"
+                      f"| App: process start → receipt (relaunch) | {detail['relaunch_receipt']:.2f} |\n"
+                      f"| Gated relaunch: terminate + reopen + process start → receipt | {timings['relaunch_and_receipt']:.2f} |\n"
+                      f"| Gated total, app times (< 60) | {total:.2f} |\n"
+                      f"| Test clock: lost reply → receipt found | {harness['relaunch_and_receipt']:.2f} |\n"
+                      f"| Excluded harness time (XCTest launch, queries) | {harness['total'] - total:.2f} |\n"
                       f"| Test clock total (cap 150) | {harness['total']:.2f} |\n")
     assert total < 60, f"interaction took {total:.2f}s"
     # A hung run still fails even when the app's own times are fine.
