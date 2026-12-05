@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.53] - 2026-12-05
+
+### Added
+
+- Your turn groups decisions by project and host on CLI, Mac, web and iOS. Select cards or a whole group to mark them Waiting on me (outside Tend) or snooze a project until it changes. A snoozed project returns on a new or changed decision, a new result, or backlog or scheduled work, with the reason shown.
+- Hand-started Claude and Codex in an existing tmux session reach Your turn without setup. `tend status` and `tend watch` start tendd on first use.
+- `tend init claude-hooks` also installs Claude's PermissionRequest as a notify-only hook, so permission prompts reach Your turn in about 1.5 s.
+
 ### Changed
 
 - Accept binds a Git task’s filed patch and review generation. Create PR checks the committed changes against that patch. An incomplete capture requires explicit confirmation. For tasks accepted before upgrading, file and accept a fresh result to use Create PR.
