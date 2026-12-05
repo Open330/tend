@@ -209,7 +209,8 @@ Older daemons report per-host queue counts.
 Your turn groups cards by project and host. Expand a group in Home or use
 `tend fleet status --expand-turn` to see each card's `ID@REVISION` and title.
 `tend status --expand-turn` shows the local groups. `tend status --json`
-lists `id`, `revision` and `title` in `your_turn_cards`. Collapsed CLI groups report how many items have an
+lists `id`, `revision` and `title` in `your_turn_cards` for local operators.
+Add `--expand-turn` to JSON status to require access to card details. Collapsed CLI groups report how many items have an
 approval, an error, or a deadline.
 
 Use **Triage group…** in Home to select cards. The terminal accepts a list

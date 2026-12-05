@@ -1970,6 +1970,16 @@ fn status_json_cli_flag_parses_and_conflicts_with_theme() {
             verbose: false,
         }
     ));
+    assert!(matches!(
+        Args::try_parse_from(["tend", "status", "--json", "--expand-turn"])
+            .unwrap()
+            .cmd,
+        Some(Cmd::Status {
+            json: true,
+            expand_turn: true,
+            ..
+        })
+    ));
     assert!(Args::try_parse_from(["tend", "status", "--json", "--theme", "minimal"]).is_err());
     assert!(matches!(
         Args::try_parse_from(["tend", "status", "--flat"])

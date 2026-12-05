@@ -158,7 +158,7 @@ enum Cmd {
     /// `--all` shows every agent in the session / window / pane tree.
     Status {
         /// Expand the project and host groups in Your turn.
-        #[arg(long, conflicts_with_all = ["all", "flat", "json"])]
+        #[arg(long, conflicts_with_all = ["all", "flat"])]
         expand_turn: bool,
         /// One-shot visual theme override.
         #[arg(long, value_enum, conflicts_with = "json")]

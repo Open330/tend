@@ -74,14 +74,18 @@ pub(super) async fn cmd_status(
             .collect();
         let mut snapshot =
             serde_json::to_value(status_json(&agents, inputs, OffsetDateTime::now_utc()))?;
-        match client.home_turn_details().await {
+        let board = match client.home_turn_details().await {
             Ok(board) => {
-                snapshot["your_turn"] = board["counts"]["your_turn"].clone();
-                snapshot["your_turn_coverage"] = board["counts"]["coverage"].clone();
                 snapshot["your_turn_cards"] = crate::turn_batch::shown_cards(&board);
+                Some(board)
             }
             Err(error) if expand_turn => return Err(error).context("reading Your turn"),
-            Err(_) => {}
+            // The daemon lets agent callers read counts without exposing card bodies.
+            Err(_) => client.home_turn().await.ok(),
+        };
+        if let Some(board) = board {
+            snapshot["your_turn"] = board["counts"]["your_turn"].clone();
+            snapshot["your_turn_coverage"] = board["counts"]["coverage"].clone();
         }
         println!("{}", serde_json::to_string(&snapshot)?);
         return Ok(());
