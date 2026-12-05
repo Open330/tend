@@ -237,18 +237,19 @@ final class FirstRunTimingTests: XCTestCase {
         usleep(300_000)
     }
 
-    /// Home floats the task panel over the board below 1040 pt of board.
-    /// The hosted runner's screen gives a 1024 pt window; a wider one is
-    /// narrowed (by its corner, as a person would) so the floating panel is
-    /// what this run measures.
+    /// Home floats the task panel over the board below 1040 pt of board
+    /// (the window less its 47 pt sidebar). The hosted runner's screen
+    /// gives a 1024 pt window, which floats it; a window wide enough to set
+    /// the panel beside the board is narrowed to 1024 pt by its corner, so
+    /// the floating panel is what this run measures.
     private func narrowWindow() {
         let window = app.windows.firstMatch
         let width = window.frame.width
-        guard width > 1000 else { return }
-        note(String(format: "narrowed the %.0f pt window to 1000 pt so the task panel floats", width))
-        let corner = window.coordinate(withNormalizedOffset: CGVector(dx: 1, dy: 1)).withOffset(CGVector(dx: -2, dy: -2))
-        corner.press(forDuration: 0.2, thenDragTo: corner.withOffset(CGVector(dx: 1000 - width, dy: 0)))
-        require(window.frame.width <= 1000, "could not narrow the window (\(window.frame.width) pt)")
+        guard width >= 1080 else { return }
+        note(String(format: "narrowed the %.0f pt window to 1024 pt so the task panel floats", width))
+        let corner = window.coordinate(withNormalizedOffset: CGVector(dx: 1, dy: 1)).withOffset(CGVector(dx: -1, dy: -1))
+        corner.press(forDuration: 0.3, thenDragTo: corner.withOffset(CGVector(dx: 1024 - width, dy: 0)))
+        require(window.frame.width < 1080, "could not narrow the \(window.frame.width) pt window so the task panel floats")
     }
 
     private func type(_ text: String) {
