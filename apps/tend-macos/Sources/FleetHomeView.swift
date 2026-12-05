@@ -507,6 +507,14 @@ struct FleetHomeView: View {
             ZStack(alignment: .trailing) {
                 HStack(spacing: 0) {
                     lanes(works, turnWorks: all.filter { $0.lane == .needsYou }, decisions: decisions, numbers: numbers, reviewedCount: hiddenCount)
+                        // While the panel floats over the board, the board is
+                        // out of the accessibility tree. With it in, the
+                        // panel's scroll area answered accessibility's hit
+                        // test itself and never reached its controls, so
+                        // XCTest and Voice Control could not press Create PR…,
+                        // Commit Them or Clean up… where the mouse can. Close
+                        // (or Esc) brings the board back.
+                        .accessibilityHidden(shownID != nil && floats)
                     if shownID != nil, !floats {
                         Divider()
                         detailPanel(work: selected, decision: selectedDecision)

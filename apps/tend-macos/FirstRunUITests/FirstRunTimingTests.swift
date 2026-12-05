@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import XCTest
 
 /// The measured Mac first run (C6-D), as a person does it in Tend.app:
@@ -51,6 +52,7 @@ final class FirstRunTimingTests: XCTestCase {
         require(open.waitForExistence(timeout: 90), "Home never showed Start task")
         require(waitEnabled(open, 60), "Start task never became available")
         phase("home")
+        narrowWindow()
         click(open)
         let draftField = app.textViews["tend.startTask.draft"].exists
             ? app.textViews["tend.startTask.draft"] : element("tend.startTask.draft")
@@ -168,6 +170,14 @@ final class FirstRunTimingTests: XCTestCase {
         }
         require(createPR.waitForExistence(timeout: 60), "no Create PR… after Accept")
         phase("accepted")
+        // C8-C: the task panel floats over the board here (the narrow
+        // window), the case where its controls were not hittable. The
+        // board under it is out of the accessibility tree; Close is not.
+        // Your turn's Questions filter: a lane control the panel never
+        // covers, so it only leaves the tree with the board.
+        let laneControl = app.radioButtons["Questions"].firstMatch
+        require(waitGone(laneControl, 5), "the task panel does not float over the board (or the board under it is still in the accessibility tree)")
+        require(waitHittable(panel, 5), "the floating task panel's Close is not hittable")
 
         // Create PR: the agent left greeting.txt uncommitted.
         click(createPR)
@@ -201,72 +211,72 @@ final class FirstRunTimingTests: XCTestCase {
         require(cleanup.waitForExistence(timeout: 30), "no Clean up…")
         click(cleanup)
         let cleanConfirm = app.buttons.matching(NSPredicate(format: "label == %@", "Clean up")).firstMatch
+        // Right after Create PR the preview can still count the task's own
+        // agent as live ("A live agent still holds this worktree"): a person
+        // cancels and asks again. Recorded, with the agents tendd sees.
+        var retries = 0
+        while retries < 6, !cleanConfirm.waitForExistence(timeout: 5), seesText("A live agent still holds this worktree", 1) {
+            retries += 1
+            note("Clean up… said a live agent still holds the worktree (try \(retries)); tend agents: \(tendAgents())")
+            click(app.buttons["Cancel"].firstMatch)
+            sleep(5)
+            click(cleanup)
+        }
         require(cleanConfirm.waitForExistence(timeout: 30), "no Clean up to confirm")
         require(waitEnabled(cleanConfirm, 30), "Clean up stayed disabled")
         click(cleanConfirm)
         require(waitGone(cleanConfirm, 60), "Clean up did not finish")
         phase("cleaned_up")
         shot("cleaned-up")
-        if testTime > 0 {
-            note(String(format: "%.1f s the test spent on buttons XCTest could not hit are left off every time above", testTime))
-        }
+
+        // Closing the panel puts the board back in the accessibility tree
+        // (not the person's work: a check, off the click count).
+        if panel.exists { panel.click() }
+        require(waitHittable(laneControl, 10), "the board's Your turn filter did not come back to accessibility after closing the panel")
     }
 
     // MARK: - The person's hands
 
+    /// Every control the person clicks must be hittable where it is drawn:
+    /// no coordinate fallback, so a control that accessibility (XCTest,
+    /// Voice Control) cannot reach fails the run (C8-C). A panel that is
+    /// still sliding or scrolling in gets a moment to settle.
     private func click(_ element: XCUIElement) {
-        if element.exists, !element.isHittable {
-            // "Not hittable" where the button is drawn: XCTest can keep its
-            // frame from before the panel grew a section above it, and its
-            // hit test lands on the board under the floating task panel (a
-            // narrow window). The mouse goes to the panel drawn on top, so
-            // refresh the snapshot (a small scroll there and back) and click
-            // where the window draws it. The time this takes is the test's,
-            // not the person's: it is left off the clock.
-            let began = Date()
-            let scroller = app.scrollViews.containing(NSPredicate(format: "label == %@", element.label)).firstMatch
-            if scroller.exists {
-                scroller.scroll(byDeltaX: 0, deltaY: -40)
-                scroller.scroll(byDeltaX: 0, deltaY: 40)
-                usleep(300_000)
-            }
-            if !element.isHittable, let frame = snapshotFrame(of: element) {
-                let window = app.windows.firstMatch
-                window.coordinate(withNormalizedOffset: .zero)
-                    .withOffset(CGVector(dx: frame.midX - window.frame.minX, dy: frame.midY - window.frame.minY))
-                    .click()
-                testTime += Date().timeIntervalSince(began)
-                note(String(format: "%@: not hittable at %@; clicked where the window draws it %@ (%.1f s of the test's, off the clock)",
-                            element.label, "\(element.frame)", "\(frame)", Date().timeIntervalSince(began)))
-                clicks += 1
-                usleep(300_000)
-                return
-            }
-            testTime += Date().timeIntervalSince(began)
-        }
+        require(waitHittable(element, 5), "\(element.label) is not hittable at \(element.frame)")
         element.click()
         clicks += 1
         usleep(300_000)
     }
 
-    /// Seconds the test spent working around XCTest, kept off the clock.
-    private var testTime: TimeInterval = 0
+    /// Home floats the task panel over the board below 1040 pt of board
+    /// (the window less its 47 pt sidebar). The hosted runner's screen
+    /// gives a 1024 pt window, which floats it; a window wide enough to set
+    /// the panel beside the board is narrowed to 1024 pt by its corner, so
+    /// the floating panel is what this run measures.
+    private func narrowWindow() {
+        let window = app.windows.firstMatch
+        let width = window.frame.width
+        guard width >= 1080 else { return }
+        note(String(format: "narrowed the %.0f pt window to 1024 pt so the task panel floats", width))
+        let corner = window.coordinate(withNormalizedOffset: CGVector(dx: 1, dy: 1)).withOffset(CGVector(dx: -1, dy: -1))
+        corner.press(forDuration: 0.3, thenDragTo: corner.withOffset(CGVector(dx: 1024 - width, dy: 0)))
+        require(window.frame.width < 1080, "could not narrow the \(window.frame.width) pt window so the task panel floats")
+    }
 
-    /// The button's frame in a fresh snapshot of the whole app (the
-    /// element's own frame can be cached from an older layout).
-    private func snapshotFrame(of element: XCUIElement) -> CGRect? {
-        let label = element.label
-        guard !label.isEmpty else { return nil }
-        let number = #"(-?[0-9.]+)"#
-        let pattern = #"^\s*Button, 0x[0-9a-f]+, \{\{"# + number + ", " + number + #"\}, \{"# + number + ", " + number + #"\}\}.*label: '"#
-            + NSRegularExpression.escapedPattern(for: label) + "'"
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: .anchorsMatchLines) else { return nil }
-        let tree = app.debugDescription
-        let matches = regex.matches(in: tree, range: NSRange(tree.startIndex..., in: tree))
-        guard matches.count == 1, let match = matches.first else { return nil }
-        let values = (1...4).compactMap { Range(match.range(at: $0), in: tree).flatMap { Double(tree[$0]) } }
-        guard values.count == 4 else { return nil }
-        return CGRect(x: values[0], y: values[1], width: values[2], height: values[3])
+    /// What tendd says about the agents, one line (for a note).
+    private func tendAgents() -> String {
+        guard let appPath = env["MAC_FIRST_RUN_APP"] else { return "-" }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: appPath + "/Contents/Helpers/tend")
+        process.arguments = ["agents"]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        guard (try? process.run()) != nil else { return "could not run tend" }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        let text = String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline).joined(separator: " ")
+        return String(text.prefix(1500))
     }
 
     private func type(_ text: String) {
@@ -307,6 +317,15 @@ final class FirstRunTimingTests: XCTestCase {
         return false
     }
 
+    private func waitHittable(_ element: XCUIElement, _ seconds: Double) -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        repeat {
+            if element.exists, element.isHittable { return true }
+            usleep(200_000)
+        } while Date() < deadline
+        return false
+    }
+
     private func waitGone(_ element: XCUIElement, _ seconds: Double) -> Bool {
         let deadline = Date().addingTimeInterval(seconds)
         while Date() < deadline {
@@ -341,7 +360,7 @@ final class FirstRunTimingTests: XCTestCase {
     // MARK: - Recording
 
     private func phase(_ name: String) {
-        let at = Date().timeIntervalSince(start) - testTime
+        let at = Date().timeIntervalSince(start)
         phases.append((name, at))
         print(String(format: "MAC-FIRST-RUN phase %@ %.1f clicks=%d keys=%d", name, at, clicks, keys))
     }
