@@ -346,7 +346,7 @@ struct DecisionCard: View {
                     }
                         .buttonStyle(.card)
                         .accessibilityIdentifier("acceptButton")
-                        .launchTiming("card")
+                        .launchTiming("card", for: decision.id)
                     Button("Return for changes") { open(.returnNote) }
                         .buttonStyle(.card)
                         .accessibilityIdentifier("returnButton")

@@ -3,10 +3,12 @@
 // XCUIApplication.launch() also waits for XCTest's automation session and
 // for the app to idle. On a hosted simulator that wait alone has taken
 // 49 s while the app had drawn the receipt long before. With this launch
-// argument the app measures itself from its own process start ("ready": Your
-// turn's first answer; "card", "receipt": when each first appeared). An
-// element marked with `launchTiming` carries every mark as its
-// accessibility value, so the test can time the app and XCTest separately.
+// argument the app measures itself from its own process start: "ready" is
+// Your turn's first answer, and a marked element records when it first
+// appeared in the state its caller names (one decision's card; that
+// decision's receipt once it says Recorded earlier). The element carries
+// its own mark and "ready" as its accessibility value, so the test times
+// the app and XCTest separately.
 // Without the argument nothing is recorded and no view changes.
 import Darwin
 import Foundation
@@ -27,10 +29,11 @@ final class LaunchTimings {
         marks[name] = Date().timeIntervalSince(start)
     }
 
-    /// "card=1.234;ready=0.981", sorted by name.
-    var value: String {
-        marks.sorted { $0.key < $1.key }
-            .map { "\($0.key)=\(String(format: "%.3f", $0.value))" }
+    /// "card=1.234;ready=0.981": this element's own mark (`key`, shown as
+    /// `name`) and "ready", each once recorded.
+    func value(_ name: String, key: String) -> String {
+        [(name, marks[key]), ("ready", marks["ready"])]
+            .compactMap { label, seconds in seconds.map { "\(label)=\(String(format: "%.3f", $0))" } }
             .joined(separator: ";")
     }
 
@@ -45,12 +48,13 @@ final class LaunchTimings {
 }
 
 extension View {
-    /// Under `-TendLaunchTimings`: mark `name` when this first appears and
-    /// carry every mark as this element's accessibility value.
+    /// Under `-TendLaunchTimings`: record `name` for `id` when this first
+    /// appears with `active` true, and carry that mark and "ready" as this
+    /// element's accessibility value.
     @ViewBuilder
-    func launchTiming(_ name: String) -> some View {
+    func launchTiming(_ name: String, for id: String, when active: Bool = true) -> some View {
         if LaunchTimings.enabled {
-            modifier(LaunchTimingMark(name: name))
+            modifier(LaunchTimingMark(name: name, key: name + ":" + id, active: active))
         } else {
             self
         }
@@ -59,10 +63,14 @@ extension View {
 
 private struct LaunchTimingMark: ViewModifier {
     let name: String
+    let key: String
+    let active: Bool
 
     func body(content: Content) -> some View {
         content
-            .onAppear { LaunchTimings.shared.mark(name) }
-            .accessibilityValue(LaunchTimings.shared.value)
+            .onChange(of: active, initial: true) { _, now in
+                if now { LaunchTimings.shared.mark(key) }
+            }
+            .accessibilityValue(LaunchTimings.shared.value(name, key: key))
     }
 }

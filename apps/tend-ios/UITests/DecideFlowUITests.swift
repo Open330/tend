@@ -235,8 +235,8 @@ final class DecideFlowUITests: XCTestCase {
                       "relaunch_and_receipt": (relaunching - dropped) + receiptAt]
         var detail: [String: Double] = ["first_card": cardAt, "relaunch_receipt": receiptAt,
                                         "terminate_and_reopen": relaunching - dropped]
-        detail["first_ready"] = first["ready"]
-        detail["relaunch_ready"] = second["ready"]
+        detail["first_ready"] = try XCTUnwrap(first["ready"])
+        detail["relaunch_ready"] = try XCTUnwrap(second["ready"])
         // Reported, not gated: the test's clock, and XCTest's share of it.
         let harness = ["find": found - start, "relaunch_and_receipt": end - dropped,
                        "launch": launched - start, "relaunch": relaunched - relaunching,
@@ -250,8 +250,9 @@ final class DecideFlowUITests: XCTestCase {
     }
 
     /// The app's own launch marks on `element` (`-TendLaunchTimings`):
-    /// seconds from its process start, by name. Waits briefly for `needs`,
-    /// which the element records as it first appears.
+    /// seconds from its process start, by name. The element carries only
+    /// its own mark (`needs`, recorded for its decision as it first appears
+    /// in the right state) and "ready"; waits briefly for both.
     @MainActor
     private func launchMarks(_ element: XCUIElement, needs: String) throws -> [String: Double] {
         let limit = ProcessInfo.processInfo.systemUptime + 5
@@ -261,10 +262,10 @@ final class DecideFlowUITests: XCTestCase {
                 guard parts.count == 2, let seconds = Double(parts[1]) else { return nil }
                 return (String(parts[0]), seconds)
             }, uniquingKeysWith: { first, _ in first })
-            if marks[needs] != nil { return marks }
+            if marks[needs] != nil, marks["ready"] != nil { return marks }
             Thread.sleep(forTimeInterval: 0.2)
         } while ProcessInfo.processInfo.systemUptime < limit
-        XCTFail("no \(needs) launch mark on \(element)")
+        XCTFail("no \(needs) and ready launch marks on \(element)")
         return [:]
     }
 
