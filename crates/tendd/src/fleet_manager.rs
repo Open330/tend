@@ -1172,7 +1172,7 @@ async fn collect_local_snapshot(
         backends: local_backend_info(backends),
         pipeline_runs: Vec::new(),
         owned_tasks: Vec::new(),
-        projects: Default::default(),
+        projects: tend::home_board::ProjectObservation::default(),
     }
 }
 
@@ -1762,7 +1762,7 @@ impl HostTask {
                     backends: hello.backends.clone(),
                     pipeline_runs: Vec::new(),
                     owned_tasks: Vec::new(),
-                    projects: Default::default(),
+                    projects: tend::home_board::ProjectObservation::default(),
                 });
             })
             .await;
@@ -3022,7 +3022,7 @@ mod tests {
             backends: Vec::new(),
             pipeline_runs: Vec::new(),
             owned_tasks: Vec::new(),
-            projects: Default::default(),
+            projects: tend::home_board::ProjectObservation::default(),
         };
         let host = local_host(&cfg, NodeId::generate(), 9, remote, None);
         assert!(host.local);
@@ -3059,7 +3059,7 @@ mod tests {
                     backends: Vec::new(),
                     pipeline_runs: Vec::new(),
                     owned_tasks: Vec::new(),
-                    projects: Default::default(),
+                    projects: tend::home_board::ProjectObservation::default(),
                 },
                 None,
             ))
@@ -3315,7 +3315,7 @@ mod tests {
             backends: Vec::new(),
             pipeline_runs: Vec::new(),
             owned_tasks: Vec::new(),
-            projects: Default::default(),
+            projects: tend::home_board::ProjectObservation::default(),
         };
         let stale_scan = tend::fleet::RemoteSnapshot {
             revision: 1,
@@ -3326,7 +3326,7 @@ mod tests {
             backends: Vec::new(),
             pipeline_runs: Vec::new(),
             owned_tasks: Vec::new(),
-            projects: Default::default(),
+            projects: tend::home_board::ProjectObservation::default(),
         };
 
         let merged = merge_remote_snapshot(Some(current), stale_scan);

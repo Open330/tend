@@ -4832,7 +4832,7 @@ mod tests {
                 }],
                 pipeline_runs: Vec::new(),
                 owned_tasks: Vec::new(),
-                projects: Default::default(),
+                projects: tend::home_board::ProjectObservation::default(),
             }),
         }
     }

@@ -74,16 +74,14 @@ pub(super) async fn cmd_status(
             .collect();
         let mut snapshot =
             serde_json::to_value(status_json(&agents, inputs, OffsetDateTime::now_utc()))?;
-        let board = client.home_turn_details().await;
-        if expand_turn && board.is_err() {
-            board
-                .as_ref()
-                .map_err(|error| anyhow::anyhow!("reading Your turn: {error}"))?;
-        }
-        if let Ok(board) = board {
-            snapshot["your_turn"] = board["counts"]["your_turn"].clone();
-            snapshot["your_turn_coverage"] = board["counts"]["coverage"].clone();
-            snapshot["your_turn_cards"] = crate::turn_batch::shown_cards(&board);
+        match client.home_turn_details().await {
+            Ok(board) => {
+                snapshot["your_turn"] = board["counts"]["your_turn"].clone();
+                snapshot["your_turn_coverage"] = board["counts"]["coverage"].clone();
+                snapshot["your_turn_cards"] = crate::turn_batch::shown_cards(&board);
+            }
+            Err(error) if expand_turn => return Err(error).context("reading Your turn"),
+            Err(_) => {}
         }
         println!("{}", serde_json::to_string(&snapshot)?);
         return Ok(());

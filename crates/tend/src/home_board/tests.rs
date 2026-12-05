@@ -36,7 +36,7 @@ fn host(alias: &str, local: bool, agents: Vec<Value>, panes: Vec<Value>) -> Boar
         tend_version: None,
         agents,
         panes,
-        projects: Default::default(),
+        projects: ProjectObservation::default(),
     }
 }
 

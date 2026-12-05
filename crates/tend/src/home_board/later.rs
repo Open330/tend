@@ -75,6 +75,9 @@ impl Store {
         person: Option<&str>,
     ) -> Value {
         let activity = Activity::read(&board);
+        if let Some(fields) = board.as_object_mut() {
+            fields.remove("project_activity");
+        }
         let now = OffsetDateTime::now_utc();
         let mut operators = self.operators.clone().lock_owned().await;
         let changed = operators
@@ -613,7 +616,7 @@ fn attach_triage(
             .as_array()
             .is_none_or(Vec::is_empty)
         && deadline(card).is_none_or(|at| at > now)
-        && (!decide_only || declared.is_some_and(|name| card["project"] == name));
+        && (!decide_only || declared.is_some_and(|name| project_id(card) == Some(name)));
     if card.pointer("/entry/unanswerable").is_none()
         && card["attention"] != "fyi"
         && card["needs_account"] != true
@@ -664,9 +667,6 @@ fn apply_projection(
     activity: &Activity,
 ) {
     let projects = activity.stamps();
-    if let Some(fields) = board.as_object_mut() {
-        fields.remove("project_activity");
-    }
     let audiences = take_host_audiences(board);
     let mut deferred = Vec::new();
     let mut turn = Vec::new();
@@ -1165,7 +1165,7 @@ mod tests {
             let subdir = format!("{root}/src");
             host.agents[0]["cwd"] = json!(subdir);
             host.projects.roots.insert(subdir, root);
-            let queue = &mut input.decisions[i]["queue"]["items"].as_array_mut().unwrap();
+            let queue = input.decisions[i]["queue"]["items"].as_array_mut().unwrap();
             queue.truncate(1);
             queue[0].as_object_mut().unwrap().remove("workspace_id");
         }

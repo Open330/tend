@@ -65,7 +65,7 @@ async fn board_hosts(state: &AppState) -> Vec<BoardHost> {
         error: None,
         mode: None,
         tend_version: None,
-        projects: Default::default(),
+        projects: home_board::ProjectObservation::default(),
         agents: agents
             .iter()
             .filter_map(|a| serde_json::to_value(a).ok())
