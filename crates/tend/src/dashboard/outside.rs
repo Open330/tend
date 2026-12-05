@@ -145,19 +145,18 @@ pub(crate) async fn batch(
             .await;
     };
     let eligible: HashMap<_, _> = crate::home_board::cards(&board, "needs_you")
-        .filter(|card| card["entry"]["can_wait_outside"] == true)
         .filter_map(|card| Some((card["authority"].as_str()?, card)))
         .collect();
     let apply = |target: crate::home_board::triage::Target| {
-        let card = eligible
-            .get(target.authority.as_str())
-            .copied()
-            .filter(|card| card["later_revision"] == target.revision);
+        let card = eligible.get(target.authority.as_str()).copied();
         let waiting = Some(plan.clone());
         let board = &board;
         async move {
-            let result = if let Some((card, generation)) =
-                card.and_then(|c| Some((c, c["entry"]["generation"].as_u64()?)))
+            let result = if card.is_none_or(|card| card["later_revision"] != target.revision) {
+                Err("changed since shown".into())
+            } else if let Some((card, generation)) = card
+                .filter(|card| card["entry"]["can_wait_outside"] == true)
+                .and_then(|c| Some((c, c["entry"]["generation"].as_u64()?)))
             {
                 let change = Change {
                     authority: target.authority.clone(),
@@ -166,7 +165,7 @@ pub(crate) async fn batch(
                 };
                 set_card(state, board, card, change).await
             } else {
-                Err("question changed or cannot wait outside Tend; refresh Your turn".into())
+                Err("this card cannot wait outside Tend; refresh Your turn".into())
             };
             Receipt {
                 authority: target.authority,

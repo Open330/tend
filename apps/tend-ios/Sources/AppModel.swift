@@ -1589,6 +1589,16 @@ final class AppModel {
         if session == started { await refresh() }
     }
 
+    func refreshTriage(_ action: TurnTriageAction) async throws -> [TurnTriageTarget] {
+        guard let client else { throw DashboardError.signedOut }
+        let started = session
+        let generation = capability
+        let current = try await (operates ? client.home() : client.decisionBoard())
+        guard started == session, generation == capability else { throw DashboardError.signedOut }
+        return (current.items(.yourTurn) + current.older).compactMap(\.triageRow)
+            .filter { action.allows(canWait: $0.canWait) }.map(\.target)
+    }
+
     func triage(_ cards: [TurnTriageTarget], action: TurnTriageAction) async throws -> [TurnTriageReceipt] {
         guard let client else { throw DashboardError.signedOut }
         let started = session

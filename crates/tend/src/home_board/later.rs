@@ -75,6 +75,9 @@ impl Store {
         person: Option<&str>,
     ) -> Value {
         let activity = Activity::read(&board);
+        if let Some(fields) = board.as_object_mut() {
+            fields.remove("project_activity");
+        }
         let now = OffsetDateTime::now_utc();
         let mut operators = self.operators.clone().lock_owned().await;
         let changed = operators
@@ -185,7 +188,8 @@ impl Store {
         let mut changes = Vec::new();
         let mut receipts = Vec::new();
         for target in targets {
-            let mark = eligible.get(target.authority.as_str()).and_then(|card| {
+            let card = eligible.get(target.authority.as_str());
+            let mark = card.and_then(|card| {
                 let stamp = str_of(&card["triage"], "project_revision")?;
                 if target.project_revision.as_deref() != Some(stamp)
                     || card["later_revision"] != target.revision
@@ -194,7 +198,7 @@ impl Store {
                 }
                 let until = (now + Duration::days(30))
                     .min(deadline(card).unwrap_or(now + Duration::days(30)));
-                let snooze = activity.snooze(str_of(card, "project")?)?;
+                let snooze = activity.snooze(project_id(card)?)?;
                 (until > now).then(|| Mark {
                     snooze: Some(snooze),
                     revision: stamp.to_owned(),
@@ -205,7 +209,14 @@ impl Store {
                 changes.push((target.authority.clone(), mark));
                 None
             } else {
-                Some("project changed or this card cannot be snoozed; refresh Your turn".into())
+                Some(
+                    if card.is_none_or(|card| card["later_revision"] != target.revision) {
+                        "changed since shown"
+                    } else {
+                        "project changed or this card cannot be snoozed; refresh Your turn"
+                    }
+                    .into(),
+                )
             };
             receipts.push(Receipt {
                 authority: target.authority,
@@ -312,10 +323,12 @@ impl Store {
 
 fn record_wakes(marks: &mut Marks, activity: &Activity, now: OffsetDateTime) -> bool {
     let mut changed = false;
-    for mark in marks.values_mut() {
+    for (key, mark) in marks {
         let Some(snooze) = mark.snooze.as_mut().filter(|s| s.wake.is_none()) else {
             continue;
         };
+        changed |= activity.migrate(key, snooze);
+        changed |= activity.observe_queues(snooze);
         let wake = if let Some(at) = mark.until.filter(|at| *at <= now) {
             Some(("cap", at))
         } else {
@@ -365,6 +378,7 @@ fn project_for_scope(mut card: Value, decide_only: bool) -> Value {
     if let Some(fields) = card.as_object_mut() {
         fields.remove("repo");
         fields.remove("project");
+        fields.remove("project_id");
         fields.remove("asker");
         fields.remove("folded_wait");
     }
@@ -373,9 +387,14 @@ fn project_for_scope(mut card: Value, decide_only: bool) -> Value {
         .or_else(|| card["entry"]["target"]["workspace"].as_str())
         .map(str::to_owned)
     {
+        card["project_id"] = json!(project);
         card["project"] = json!(project);
     }
     card
+}
+
+fn project_id(card: &Value) -> Option<&str> {
+    str_of(card, "project_id").or_else(|| str_of(card, "project"))
 }
 
 fn identity(card: &Value) -> Option<&str> {
@@ -598,7 +617,7 @@ fn attach_triage(
             .as_array()
             .is_none_or(Vec::is_empty)
         && deadline(card).is_none_or(|at| at > now)
-        && (!decide_only || declared.is_some_and(|name| card["project"] == name));
+        && (!decide_only || declared.is_some_and(|name| project_id(card) == Some(name)));
     if card.pointer("/entry/unanswerable").is_none()
         && card["attention"] != "fyi"
         && card["needs_account"] != true
@@ -680,7 +699,7 @@ fn apply_projection(
             let audience = host.as_str().and_then(|h| audiences.get(h));
             card["mine"] = json!(in_mine(&card, audience, person, decide_only, now));
         }
-        let project = str_of(&card, "project").and_then(|name| projects.get(name));
+        let project = project_id(&card).and_then(|id| projects.get(id));
         attach_triage(&mut card, project, decide_only, now);
         let mark = card_deferral(&mut card, marks, now);
         if waits_outside(&card, now) {
@@ -772,7 +791,7 @@ pub fn turn_summary(board: &Value, details: bool) -> Value {
             let entry = &card["entry"];
             let mut summary = json!({
                 "lane": lane, "revision": card["later_revision"],
-                "snooze_wake": card["snooze_wake"], "triage": card["triage"], "project": card["project"], "system": card["system"],
+                "snooze_wake": card["snooze_wake"], "triage": card["triage"], "project": card["project"], "project_id": card["project_id"], "system": card["system"],
                 "older": card["older"],
                 "overdue": card["overdue"],
                 "request_id": entry["request_id"],
@@ -798,8 +817,11 @@ pub fn turn_summary(board: &Value, details: bool) -> Value {
                     .or_else(|| str_of(entry, "body"))
                     .or_else(|| str_of(entry, "summary"))
                     .or_else(|| str_of(card, "headline"))
-                    .or_else(|| str_of(card, "title"))
-                    .and_then(super::first_line));
+                    .and_then(super::first_line)
+                    .or_else(|| super::line_of(card, "title"))
+                    .or_else(|| super::line_of(card, "headline"))
+                    .or_else(|| super::line_of(&card["focus"], "owner"))
+                    .or_else(|| Some("Untitled card".to_owned())));
                 summary["deferred_until"] = card["deferred_until"].clone();
             }
             Some((id.to_owned(), summary))
@@ -1083,6 +1105,105 @@ mod tests {
                 "covers":["questions","waiting agents","review items"],"queue":{"items":items,"turn_people":people}}));
         }
         input
+    }
+
+    async fn snooze_card(store: &Store, input: &BoardInput, id: &str) {
+        let raw = build(input);
+        let visible = store.apply(raw.clone(), "alice", false, None).await;
+        let target =
+            serde_json::from_value(card(&visible, "needs_you", id)["triage"].clone()).unwrap();
+        let receipts = store
+            .snooze(&visible, "alice", vec![target], &raw)
+            .await
+            .unwrap();
+        assert!(receipts[0].error.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_remote_backlog_or_schedule_change_independently_wakes_a_local_snooze() {
+        for lane in ["backlog", "scheduled"] {
+            let mut input = fleet_input(OffsetDateTime::now_utc());
+            input.hosts.truncate(2);
+            input.decisions.truncate(2);
+            let remote = |state, revision| {
+                let events = json!({"project": [format!("item:{revision}")]});
+                let activity = if lane == "backlog" {
+                    json!({"backlog": events, "scheduled": {"workspaces": {}}})
+                } else {
+                    json!({"backlog": {}, "scheduled": {"workspaces": events}})
+                };
+                host_from_snapshot(&json!({
+                    "alias": "host-1", "node_id": "host-1", "state": state,
+                    "remote": {"projects": activity}
+                }))
+            };
+            for coverage in ["online", "offline", "legacy"] {
+                input.hosts[1] = if coverage == "legacy" {
+                    host_from_snapshot(
+                        &json!({"alias": "host-1", "node_id": "host-1", "state": "online"}),
+                    )
+                } else {
+                    remote(coverage, 1)
+                };
+                let store = Store::default();
+                snooze_card(&store, &input, "q0-0").await;
+                input.hosts[1] = remote("online", 1);
+                let reconnected = store.apply(build(&input), "alice", false, None).await;
+                assert_eq!(
+                    card(&reconnected, "deferred", "q0-0")["snooze_wake"],
+                    Value::Null,
+                    "{coverage} {lane}"
+                );
+                input.hosts[1] = remote("offline", 1);
+                let offline = store.apply(build(&input), "alice", false, None).await;
+                assert_eq!(
+                    card(&offline, "deferred", "q0-0")["snooze_wake"],
+                    Value::Null
+                );
+                input.hosts[1] = remote("online", 2);
+                let changed = store.apply(build(&input), "alice", false, None).await;
+                assert_eq!(
+                    card(&changed, "needs_you", "q0-0")["snooze_wake"]["reason"],
+                    lane
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn same_basename_checkouts_neither_group_nor_wake_each_other() {
+        let mut input = fleet_input(OffsetDateTime::now_utc());
+        input.hosts.truncate(2);
+        input.decisions.truncate(2);
+        for (i, host) in input.hosts.iter_mut().enumerate() {
+            host.agents.truncate(1);
+            let root = format!("/scratch/{i}/app");
+            let subdir = format!("{root}/src");
+            host.agents[0]["cwd"] = json!(subdir);
+            host.projects.roots.insert(subdir, root);
+            let queue = input.decisions[i]["queue"]["items"].as_array_mut().unwrap();
+            queue.truncate(1);
+            queue[0].as_object_mut().unwrap().remove("workspace_id");
+        }
+        let raw = build(&input);
+        let groups = raw["lanes"]["needs_you"]["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 2);
+        assert!(groups.iter().all(|group| group["project"] == "app"));
+        assert_ne!(groups[0]["project_id"], groups[1]["project_id"]);
+        let store = Store::default();
+        snooze_card(&store, &input, "q0-0").await;
+        input.decisions[1]["queue"]["items"][0]["body"] = json!("Unrelated change");
+        let unchanged = store.apply(build(&input), "alice", false, None).await;
+        assert_eq!(
+            card(&unchanged, "deferred", "q0-0")["snooze_wake"],
+            Value::Null
+        );
+        input.decisions[0]["queue"]["items"][0]["body"] = json!("Same checkout change");
+        let changed = store.apply(build(&input), "alice", false, None).await;
+        assert_eq!(
+            card(&changed, "needs_you", "q0-0")["snooze_wake"]["reason"],
+            "your_turn"
+        );
     }
 
     #[tokio::test]

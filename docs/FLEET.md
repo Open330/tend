@@ -207,15 +207,19 @@ narrows the table. `ATTN` shows each host's share of the fleet count.
 Older daemons report per-host queue counts.
 
 Your turn groups cards by project and host. Expand a group in Home or use
-`tend fleet status --expand-turn` to see its card IDs. `tend status --expand-turn`
-shows the local groups. Collapsed CLI groups report how many items have an
+`tend fleet status --expand-turn` to see each card's `ID@REVISION` and title.
+`tend status --expand-turn` shows the local groups. `tend status --json`
+lists `id`, `revision` and `title` in `your_turn_cards` for local operators.
+Add `--expand-turn` to JSON status to require access to card details. Collapsed CLI groups report how many items have an
 approval, an error, or a deadline.
 
 Use **Triage group…** in Home to select cards. The terminal accepts a list
-of card IDs or a project and host. Each card gets a receipt.
+of `ID@REVISION` selections or a project and host. A stale selection reports
+`changed since shown`. Plain IDs and project-and-host selections use current
+revisions and print a warning. Each submitted card gets a receipt.
 
 ```sh
-tend review triage waiting CARD_ID_1 CARD_ID_2 --recheck 2026-12-10T09:00:00Z
+tend review triage waiting CARD_ID_1@REVISION_1 CARD_ID_2@REVISION_2 --recheck 2026-12-10T09:00:00Z
 tend review triage snooze-project --host build --project release
 tend fleet status --why
 ```

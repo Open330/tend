@@ -1204,3 +1204,39 @@ private func fleetHomeRun() -> [String: Any] { [
     #expect(work.ownerHost?.alias == "jiun-mini")
     #expect(work.lane == .finished)
 }
+
+@Test @MainActor func batchRetainsEveryOutcomeAndRetriesOnlyUnchangedCards() async {
+    struct LostReply: Error {}
+    let progress = TurnTriageProgress()
+    let targets = (0..<17).map { TurnTriageTarget(authority: "\($0)", revision: "shown", projectRevision: "project") }
+    let action = TurnTriageAction.snoozeProject
+    var requests: [[String]] = []
+    await progress.run(targets, action: action, retry: false, refresh: { _ in
+        Issue.record("An initial submission should use its displayed revisions")
+        return []
+    }, perform: { chunk, _ in
+        requests.append(chunk.map(\.authority))
+        if requests.count == 2 { throw LostReply() }
+        return chunk.map { TurnTriageReceipt(authority: $0.authority, error: $0.authority == "0" ? "refused" : nil) }
+    })
+    let firstTwoChunks = [targets[..<8].map(\.authority), targets[8..<16].map(\.authority)]
+    #expect(requests == firstTwoChunks)
+    #expect(progress.results["0"] == .failed("refused"))
+    #expect(progress.results["1"] == .saved)
+    #expect(progress.results["8"] == .reconcile)
+    #expect(progress.results["16"] == nil)
+
+    let rest = targets.filter { progress.results[$0.authority] != .saved }
+    await progress.run(rest, action: action, retry: true, refresh: { _ in
+        // 8 left Your turn after the reply was lost. 9 changed while it was open.
+        [targets[0], TurnTriageTarget(authority: "9", revision: "changed", projectRevision: "project"), targets[16]]
+    }, perform: { chunk, _ in
+        requests.append(chunk.map(\.authority))
+        return chunk.map { TurnTriageReceipt(authority: $0.authority, error: nil) }
+    })
+    #expect(requests.last == ["0", "16"])
+    #expect(progress.results["0"] == .saved)
+    #expect(progress.results["8"] == .reconcile)
+    #expect(progress.results["9"] == .reconcile)
+    #expect(progress.results["16"] == .saved)
+}

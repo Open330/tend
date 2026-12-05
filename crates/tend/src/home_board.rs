@@ -79,6 +79,7 @@ pub struct BoardHost {
     pub tend_version: Option<String>,
     pub agents: Vec<Value>,
     pub panes: Vec<Value>,
+    pub projects: ProjectObservation,
 }
 
 /// What the board is built from.
@@ -527,6 +528,20 @@ impl Hosted<'_> {
     fn owner(&self) -> String {
         format!("{} · {}", kind_name(self.kind()), self.host.alias)
     }
+    fn checkout(&self) -> Option<(&str, String)> {
+        let path = non_empty(self.agent, "cwd")
+            .or_else(|| self.pane.and_then(|pane| non_empty(pane, "current_path")))?;
+        let root = self
+            .host
+            .projects
+            .roots
+            .get(path)
+            .map_or(path, String::as_str);
+        let node = self.host.node_id.as_deref().unwrap_or(&self.host.alias);
+        let key = json!([node, root.trim_end_matches('/')]).to_string();
+        Some((root, format!("checkout:{:x}", Sha256::digest(key))))
+    }
+
     fn work_identity(&self) -> Option<(String, String)> {
         let pane = self.pane?;
         Some((
@@ -834,6 +849,7 @@ struct Unit {
     runs: Vec<RunContext>,
     title: Text,
     repo: Option<String>,
+    checkout_project: Option<String>,
     lane: Lane,
     stages: Vec<Stage>,
     headline: Text,
@@ -854,6 +870,10 @@ struct Unit {
 impl Unit {
     fn project(&self) -> Option<&str> {
         non_empty(&self.source, "workspace").or(self.repo.as_deref())
+    }
+
+    fn project_id(&self) -> Option<&str> {
+        non_empty(&self.source, "workspace").or(self.checkout_project.as_deref())
     }
 }
 
@@ -1166,6 +1186,7 @@ fn managed_unit(group: &Group, agents: &[Hosted], input: &BoardInput) -> Unit {
         runs: run_contexts(group, &participants, input),
         title: Text::plain(group.work.clone()),
         repo: cwd.as_deref().and_then(repo_name),
+        checkout_project: None,
         lane,
         stages,
         headline,
@@ -1206,17 +1227,14 @@ fn solo_unit(index: usize, agents: &[Hosted]) -> Unit {
                 ],
             )
         });
-    let repo = hosted
-        .pane
-        .and_then(|p| non_empty(p, "current_path"))
-        .and_then(repo_name)
-        .or_else(|| non_empty(hosted.agent, "cwd").and_then(repo_name));
+    let checkout = hosted.checkout();
     Unit {
         id: format!("agent:{}:{}", hosted.host.alias, hosted.session()),
         source: json!({"kind": "agent", "host": hosted.host.alias, "session_id": hosted.session()}),
         runs: Vec::new(),
         title,
-        repo,
+        repo: checkout.as_ref().and_then(|(path, _)| repo_name(path)),
+        checkout_project: checkout.map(|(_, key)| key),
         lane,
         stages: vec![stage],
         headline: if hosted.status.needs_attention() {
@@ -1567,6 +1585,7 @@ struct Decision {
     since: Option<OffsetDateTime>,
     repo: Option<String>,
     project: Option<String>,
+    project_id: Option<String>,
     entry: Value,
     actionable: bool,
     /// Declared FYI (`collaboration/fyi.rs`): information, not a decision.
@@ -1665,9 +1684,8 @@ fn decisions(input: &BoardInput, agents: &[Hosted]) -> Vec<Decision> {
                     .iter()
                     .find(|h| h.host.alias == host && h.session() == session)
             });
-            let repo = asking
-                .and_then(|h| non_empty(h.agent, "cwd"))
-                .and_then(repo_name);
+            let checkout = asking.and_then(Hosted::checkout);
+            let repo = checkout.as_ref().and_then(|(path, _)| repo_name(path));
             let project = match kind {
                 "review" => item
                     .get("target")
@@ -1675,14 +1693,13 @@ fn decisions(input: &BoardInput, agents: &[Hosted]) -> Vec<Decision> {
                     .and_then(|target| non_empty(target, "workspace")),
                 _ => non_empty(&item, "work_id").and_then(|_| non_empty(&item, "workspace_id")),
             };
-            let project = project
-                .map(str::to_owned)
-                .or_else(|| {
-                    asking
-                        .and_then(Hosted::work_identity)
-                        .map(|(workspace, _)| workspace)
-                })
-                .or_else(|| repo.clone());
+            let project = project.map(str::to_owned).or_else(|| {
+                asking
+                    .and_then(Hosted::work_identity)
+                    .map(|(workspace, _)| workspace)
+            });
+            let project_id = project.clone().or_else(|| checkout.map(|(_, key)| key));
+            let project = project.or_else(|| repo.clone());
             let asker = asking.map(Hosted::reference);
             // Only what the asker declared; an older tendd sends no
             // `attention`, and has no FYI.
@@ -1709,6 +1726,7 @@ fn decisions(input: &BoardInput, agents: &[Hosted]) -> Vec<Decision> {
                 since,
                 repo,
                 project,
+                project_id,
                 entry: item,
                 actionable,
                 fyi,
@@ -1892,6 +1910,7 @@ fn unit_json(
         "title": unit.title,
         "repo": unit.repo,
         "project": unit.project(),
+        "project_id": unit.project_id(),
         "lane": unit.lane,
         "stages": unit.stages,
         "headline": unit.headline,
@@ -2004,6 +2023,7 @@ fn decision_json(decision: &Decision) -> Value {
         "system": decision.system,
         "repo": decision.repo,
         "project": decision.project,
+        "project_id": decision.project_id,
         "since": format_time(decision.since),
         "actionable": decision.actionable,
         "attention": if decision.fyi { "fyi" } else { "decide" },
@@ -2148,21 +2168,28 @@ fn counts_json(
 /// is, tend's own asks last in their own group.
 fn grouped(items: Vec<(Option<String>, bool, Value)>) -> Vec<Value> {
     let mut order: Vec<Option<String>> = Vec::new();
-    let mut groups: HashMap<Option<String>, Vec<Value>> = HashMap::new();
+    let mut groups: HashMap<Option<String>, (Option<String>, Vec<Value>)> = HashMap::new();
     let mut system = Vec::new();
     for (repo, is_system, item) in items {
         if is_system {
             system.push(item);
             continue;
         }
-        if !groups.contains_key(&repo) {
-            order.push(repo.clone());
-        }
-        groups.entry(repo).or_default().push(item);
+        let key = str_of(&item, "project_id")
+            .map(str::to_owned)
+            .or_else(|| repo.clone());
+        let (_, items) = groups.entry(key.clone()).or_insert_with(|| {
+            order.push(key);
+            (repo, Vec::new())
+        });
+        items.push(item);
     }
     let mut out: Vec<Value> = order
         .into_iter()
-        .map(|repo| json!({"project": repo, "system": false, "items": groups.remove(&repo).unwrap_or_default()}))
+        .filter_map(|key| {
+            let (label, items) = groups.remove(&key)?;
+            Some(json!({"project": label, "project_id": key, "system": false, "items": items}))
+        })
         .collect();
     if !system.is_empty() {
         out.push(json!({"project": null, "system": true, "items": system}));
@@ -2216,6 +2243,32 @@ fn backlog_json(input: &BoardInput, units: &[Unit]) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+fn project_activity(host: &BoardHost, agents: &[Hosted]) -> Value {
+    if !host.local && host.state != "online" {
+        return json!({"host": host.alias});
+    }
+    let scheduled = host.projects.scheduled.as_ref().map(|scheduled| {
+        let mut projects = scheduled.workspaces.clone();
+        for agent in agents.iter().filter(|agent| agent.host.alias == host.alias) {
+            let Some(events) = scheduled.agents.get(agent.session()) else {
+                continue;
+            };
+            let project = agent
+                .work_identity()
+                .map(|(workspace, _)| workspace)
+                .or_else(|| agent.checkout().map(|(_, project)| project));
+            if let Some(project) = project {
+                projects
+                    .entry(project)
+                    .or_default()
+                    .extend(events.iter().cloned());
+            }
+        }
+        projects
+    });
+    json!({"host": host.alias, "backlog": host.projects.backlog, "scheduled": scheduled})
 }
 
 /// One Your turn entry: system ask, wait start, original position,
@@ -2458,6 +2511,7 @@ impl BoardDraft<'_> {
             },
             "backlog": backlog,
             "scheduled": input.scheduled,
+            "project_activity": input.hosts.iter().map(|host| project_activity(host, &agents)).collect::<Vec<_>>(),
             "projects": projects,
             "reviewed_marks": reviewed.is_some(),
             // The numbers every client shows, one meaning each (PARITY P3,
@@ -2551,6 +2605,7 @@ pub fn host_from_snapshot(snapshot: &Value) -> BoardHost {
         tend_version: str_of(snapshot, "tend_version").map(str::to_owned),
         agents: list("agents"),
         panes: list("panes"),
+        projects: serde_json::from_value(remote["projects"].clone()).unwrap_or_default(),
     }
 }
 
@@ -2561,6 +2616,8 @@ pub mod triage;
 pub(crate) use later::{cards, queue_counts, scope_queue};
 #[cfg(feature = "dashboard")]
 pub use later::{turn_summary, LaterChoice, LaterRequest};
+mod observation;
+pub use observation::{backlog_events, checkout_roots, scheduled_events, ProjectObservation};
 mod sources;
 pub use sources::{accepted, HomeSources, BOARD_REUSE};
 

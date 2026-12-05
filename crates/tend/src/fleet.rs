@@ -473,6 +473,12 @@ pub struct RemoteSnapshot {
     /// Empty from an older relay.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub owned_tasks: Vec<crate::work::WorkIdentity>,
+    /// Local-only observations used by Home project triage.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::home_board::ProjectObservation::is_empty"
+    )]
+    pub projects: crate::home_board::ProjectObservation,
 }
 
 /// How long an accepted task stays in [`RemoteSnapshot::owned_tasks`]:

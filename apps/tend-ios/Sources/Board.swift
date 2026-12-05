@@ -520,7 +520,8 @@ struct BoardGroup: Hashable, Sendable, Identifiable {
     let items: [BoardItem]
 
     var host: String? = nil
-    var id: String { (system ? "\u{0}system" : project ?? "") + (host.map { "\u{0}" + $0 } ?? "") }
+    var projectID: String? = nil
+    var id: String { (system ? "\u{0}system" : projectID ?? project ?? "") + (host.map { "\u{0}" + $0 } ?? "") }
 }
 
 /// Home's numbers as tendd counts them (`counts`, apps/shared/Design/
@@ -633,6 +634,12 @@ struct DeviceHome: Decodable, Hashable, Sendable {
         let project: String?
         let system: Bool?
         let items: [RawItem]?
+        let projectID: String?
+
+        enum CodingKeys: String, CodingKey {
+            case project, system, items
+            case projectID = "project_id"
+        }
     }
 
     /// A unit, or a decision exactly as the queue lists it plus its host
@@ -786,7 +793,7 @@ struct DeviceHome: Decodable, Hashable, Sendable {
                     }
                 }
                 if !items.isEmpty || group.items?.isEmpty != false {
-                    groups.append(BoardGroup(project: group.project, system: group.system ?? false, items: items))
+                    groups.append(BoardGroup(project: group.project, system: group.system ?? false, items: items, projectID: group.projectID))
                 }
             }
             lanes[lane] = groups
@@ -938,7 +945,7 @@ struct DeviceHome: Decodable, Hashable, Sendable {
                     if unit.ageGroup == "stale" { stale += 1 } else if !unit.recent { older += 1 } else { shown += 1 }
                 }
                 return .unit(unit)
-            })
+            }, projectID: group.projectID)
         }
         if moved > 0, var counts = copy.counts {
             counts.finished = counts.finished.map { max(0, $0 - moved) }
@@ -1010,7 +1017,7 @@ struct FoldedLane: Sendable {
                 else if unit.ageGroup == "stale" || !unit.recent { earlier.append(unit) }
                 else { shown.append(item) }
             }
-            if !shown.isEmpty { groups.append(BoardGroup(project: group.project, system: group.system, items: shown)) }
+            if !shown.isEmpty { groups.append(BoardGroup(project: group.project, system: group.system, items: shown, projectID: group.projectID)) }
         }
         count = board.listedCount(lane)
     }

@@ -488,11 +488,11 @@ function ordered(hosts) {
 export function groupByProject(units) {
   const groups = new Map();
   for (const unit of units) {
-    const key = unit.project || "";
+    const key = unit.projectID || unit.project || "";
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(unit);
   }
-  const all = [...groups.entries()].map(([project, list]) => ({ project, units: list }));
+  const all = [...groups.entries()].map(([projectID, list]) => ({ project: list[0].project || "", projectID, units: list }));
   return [...all.filter((g) => g.project !== TEND_PROJECT), ...all.filter((g) => g.project === TEND_PROJECT)];
 }
 
@@ -683,6 +683,7 @@ function serverUnit(item) {
     product: productOf(item.agent_kinds?.[0] || focus?.kind),
     products: [...new Set((item.agent_kinds || []).map(productOf).filter(Boolean))],
     project: item.project || item.source?.workspace || item.repo || "",
+    projectID: item.project_id,
     since: item.shown_time || item.since || null,
     pane: focus?.local ? focus.pane || null : null,
     socket: focus?.local ? focus.socket || null : null,
@@ -732,6 +733,7 @@ function serverDecision(item, sections) {
     mine: item.mine === true,
     overdue: item.overdue === true,
     project: item.system ? TEND_PROJECT : item.project || unit.project || item.repo || "",
+    projectID: item.system ? TEND_PROJECT : item.project_id,
     actionable: item.actionable !== false,
     system: item.system === true,
     pane: asker ? asker.pane : unit.pane,
@@ -971,8 +973,8 @@ export function withLater(queue, later = []) {
 export function byProject(units) {
   const groups = new Map();
   for (const unit of units) {
-    const key = unit.project || "";
-    if (!groups.has(key)) groups.set(key, { project: unit.project || null, units: [] });
+    const key = unit.projectID || unit.project || "";
+    if (!groups.has(key)) groups.set(key, { project: unit.project || null, projectID: key, units: [] });
     groups.get(key).units.push(unit);
   }
   return [...groups.values()];

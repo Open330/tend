@@ -982,12 +982,15 @@ async fn collect_snapshot(
         .context("reading local agent snapshot")?;
     // The Runs this host owns; an older daemon without the read leaves
     // them out rather than failing the snapshot.
-    let pipeline_runs = client.pipeline_runs().await.unwrap_or_default();
+    let (pipeline_runs, owned_tasks, backlog, scheduled) = tokio::join!(
+        client.pipeline_runs(),
+        client.work_backlog(Some(tend::work::WorkStage::Done)),
+        client.work_backlog(Some(tend::work::WorkStage::Queued)),
+        client.work_queue_list(false),
+    );
     // Accepted tasks it holds the record of, for tasks that ran without a
     // Run; likewise left out by an older daemon.
-    let owned_tasks = client
-        .work_backlog(Some(tend::work::WorkStage::Done))
-        .await
+    let owned_tasks = owned_tasks
         .map(|records| tend::fleet::accepted_tasks(&records, OffsetDateTime::now_utc()))
         .unwrap_or_default();
     let mut panes = Vec::new();
@@ -998,6 +1001,23 @@ async fn collect_snapshot(
     for task in session_tasks {
         sessions.extend(task.await.context("session scan task panicked")?);
     }
+    let paths = agents
+        .iter()
+        .filter_map(|a| a.cwd.clone())
+        .chain(panes.iter().map(|pane| pane.current_path.clone()))
+        .collect::<Vec<_>>();
+    let roots = tokio::task::spawn_blocking(move || tend::home_board::checkout_roots(paths))
+        .await
+        .unwrap_or_default();
+    let projects = tend::home_board::ProjectObservation {
+        roots,
+        backlog: backlog
+            .ok()
+            .map(|records| tend::home_board::backlog_events(&records)),
+        scheduled: scheduled
+            .ok()
+            .and_then(|queue| tend::home_board::scheduled_events(&queue)),
+    };
     Ok(RemoteSnapshot {
         revision: snapshot_revision,
         observed_at: OffsetDateTime::now_utc(),
@@ -1005,8 +1025,9 @@ async fn collect_snapshot(
         panes,
         sessions,
         backends: backend_info(backends),
-        pipeline_runs,
+        pipeline_runs: pipeline_runs.unwrap_or_default(),
         owned_tasks,
+        projects,
     })
 }
 
