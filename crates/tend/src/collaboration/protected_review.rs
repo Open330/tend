@@ -17,12 +17,6 @@ pub enum Route {
     Held,
 }
 
-impl Route {
-    pub fn can_wake(&self) -> bool {
-        matches!(self, Self::Notice { .. } | Self::OptedIn)
-    }
-}
-
 pub(super) const SERVICE_SESSION: &str = "tend:review-handoff";
 pub(super) const SERVICE_PANE: &str = "tend-review-handoff";
 
@@ -30,6 +24,14 @@ impl CollaborationRequest {
     #[must_use]
     pub fn review_held(&self) -> bool {
         self.protected_review == Some(Route::Held)
+    }
+
+    #[must_use]
+    pub fn review_can_wake(&self) -> bool {
+        matches!(
+            self.protected_review,
+            Some(Route::Notice { .. } | Route::OptedIn)
+        )
     }
 
     #[must_use]
@@ -108,10 +110,7 @@ impl CollaborationStore {
                 request.status == RequestStatus::Queued
                     && request.to.same_endpoint(recipient)
                     && request.to.same_session(recipient)
-                    && request
-                        .protected_review
-                        .as_ref()
-                        .is_some_and(Route::can_wake)
+                    && request.review_can_wake()
             }) else {
                 return Ok(());
             };

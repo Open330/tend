@@ -255,11 +255,7 @@ async fn wake_idle_collaboration_peers_with_inflight(
 
     let mut ready_pending = std::collections::HashMap::new();
     for request in requests {
-        if request
-            .protected_review
-            .as_ref()
-            .is_some_and(ReviewRoute::can_wake)
-        {
+        if request.review_can_wake() {
             let wake_key = collaboration_wake_key(&request.to);
             if !wake_inflight.contains(&wake_key)
                 && Box::pin(send_mailbox_wake(
