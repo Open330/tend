@@ -134,10 +134,16 @@ def exercise(owner, port, token, review, command):
     with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as ledger:
         events = ledger.execute("SELECT event FROM review_events WHERE item_id=? ORDER BY rowid", (review,)).fetchall()
     assert events == [("requested",), ("accepted",)], events
+    # The gated phases are the app's own times; "detail" splits app ready
+    # from receipt restore, and "harness" is the test's clock (with XCTest's
+    # launch work), reported but not gated.
+    detail, harness = timings.pop("detail"), timings.pop("harness")
+    assert {"first_card", "relaunch_receipt", "terminate_and_reopen"} <= set(detail), detail
     assert set(timings) == {"find", "decide_and_drop", "relaunch_and_receipt"}
     assert all(isinstance(t, (int, float)) and t >= 0 for t in timings.values())
     total = sum(timings.values())
-    print(json.dumps({"seconds": timings, "total": total, "durable_accepts": 1}), flush=True)
+    print(json.dumps({"seconds": timings, "total": total, "app": detail, "test_clock": harness,
+                      "durable_accepts": 1}), flush=True)
     assert total < 60, f"interaction took {total:.2f}s"
 
 

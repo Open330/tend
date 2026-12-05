@@ -195,6 +195,7 @@ struct KeptNoticesView: View {
                         }
                         .accessibilityElement(children: .combine)
                         .accessibilityIdentifier("keptNotice")
+                        .launchTiming("receipt")
                         HStack(spacing: 8) {
                             if notice.resend {
                                 let busy = model.busy.contains(notice.id)
