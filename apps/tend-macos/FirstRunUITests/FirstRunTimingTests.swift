@@ -52,6 +52,7 @@ final class FirstRunTimingTests: XCTestCase {
         require(open.waitForExistence(timeout: 90), "Home never showed Start task")
         require(waitEnabled(open, 60), "Start task never became available")
         phase("home")
+        narrowWindow()
         click(open)
         let draftField = app.textViews["tend.startTask.draft"].exists
             ? app.textViews["tend.startTask.draft"] : element("tend.startTask.draft")
@@ -169,6 +170,14 @@ final class FirstRunTimingTests: XCTestCase {
         }
         require(createPR.waitForExistence(timeout: 60), "no Create PR… after Accept")
         phase("accepted")
+        // C8-C: the task panel floats over the board here (the narrow
+        // window), the case where its controls were not hittable. The
+        // board under it is out of the accessibility tree; Close is not.
+        // Your turn's Questions filter: a lane control the panel never
+        // covers, so it only leaves the tree with the board.
+        let laneControl = app.radioButtons["Questions"].firstMatch
+        require(waitGone(laneControl, 5), "the task panel does not float over the board (or the board under it is still in the accessibility tree)")
+        require(waitHittable(panel, 5), "the floating task panel's Close is not hittable")
 
         // Create PR: the agent left greeting.txt uncommitted.
         click(createPR)
@@ -208,6 +217,11 @@ final class FirstRunTimingTests: XCTestCase {
         require(waitGone(cleanConfirm, 60), "Clean up did not finish")
         phase("cleaned_up")
         shot("cleaned-up")
+
+        // Closing the panel puts the board back in the accessibility tree
+        // (not the person's work: a check, off the click count).
+        if panel.exists { panel.click() }
+        require(waitHittable(laneControl, 10), "the board's Your turn filter did not come back to accessibility after closing the panel")
     }
 
     // MARK: - The person's hands
@@ -217,14 +231,24 @@ final class FirstRunTimingTests: XCTestCase {
     /// Voice Control) cannot reach fails the run (C8-C). A panel that is
     /// still sliding or scrolling in gets a moment to settle.
     private func click(_ element: XCUIElement) {
-        if element.exists, !element.isHittable {
-            let deadline = Date().addingTimeInterval(5)
-            while Date() < deadline, !element.isHittable { usleep(200_000) }
-            require(element.isHittable, "\(element.label) is not hittable at \(element.frame)")
-        }
+        require(waitHittable(element, 5), "\(element.label) is not hittable at \(element.frame)")
         element.click()
         clicks += 1
         usleep(300_000)
+    }
+
+    /// Home floats the task panel over the board below 1040 pt of board.
+    /// The hosted runner's screen gives a 1024 pt window; a wider one is
+    /// narrowed (by its corner, as a person would) so the floating panel is
+    /// what this run measures.
+    private func narrowWindow() {
+        let window = app.windows.firstMatch
+        let width = window.frame.width
+        guard width > 1000 else { return }
+        note(String(format: "narrowed the %.0f pt window to 1000 pt so the task panel floats", width))
+        let corner = window.coordinate(withNormalizedOffset: CGVector(dx: 1, dy: 1)).withOffset(CGVector(dx: -2, dy: -2))
+        corner.press(forDuration: 0.2, thenDragTo: corner.withOffset(CGVector(dx: 1000 - width, dy: 0)))
+        require(window.frame.width <= 1000, "could not narrow the window (\(window.frame.width) pt)")
     }
 
     private func type(_ text: String) {
@@ -262,6 +286,15 @@ final class FirstRunTimingTests: XCTestCase {
             if element.exists, element.isEnabled { return true }
             usleep(250_000)
         }
+        return false
+    }
+
+    private func waitHittable(_ element: XCUIElement, _ seconds: Double) -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        repeat {
+            if element.exists, element.isHittable { return true }
+            usleep(200_000)
+        } while Date() < deadline
         return false
     }
 
