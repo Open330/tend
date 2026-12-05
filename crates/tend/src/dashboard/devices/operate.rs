@@ -1082,7 +1082,15 @@ pub(super) fn device_board(board: &Value, history: Option<&Value>) -> Value {
                                     .collect()
                             })
                             .unwrap_or_default();
-                        json!({"project": group.get("project"), "project_id": group.get("project_id"), "system": group.get("system"), "items": items})
+                        let mut projected = json!({
+                            "project": group.get("project"),
+                            "system": group.get("system"),
+                            "items": items,
+                        });
+                        if let Some(id) = group.get("project_id").and_then(Value::as_str) {
+                            projected["project_id"] = json!(id);
+                        }
+                        projected
                     })
                     .collect()
             })
