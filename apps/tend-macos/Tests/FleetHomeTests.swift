@@ -424,6 +424,49 @@ private func member(_ id: String, _ state: String, alias: String, pane paneID: S
     #expect(FleetBoard.isRecent(work, now: now))
 }
 
+@Test func finishedCardShowsLastTurnInsteadOfRecentState() throws {
+    let now = try #require(TendUsageTimestamp.parse("2026-11-29T13:57:00Z"))
+    let response = "2026-11-29T10:57:00Z"
+    let stateEntry = "2026-11-29T13:42:00Z"
+    let hosted = TendHostedAgent(host: host, agent: try agent([
+        "state": "idle",
+        "last_prompt_at": "2026-11-29T10:52:00Z",
+        "last_response_at": response,
+        "state_entered_at": stateEntry,
+        "last_activity_at": "2026-11-29T13:47:00Z",
+    ], id: "finished"), pane: nil)
+    var work = FleetBoard.work(for: hosted, now: now)
+
+    #expect(work.lane == .finished)
+    #expect(FleetBoard.shownTime(work) == TendUsageTimestamp.parse(response))
+
+    work.lane = .running
+    #expect(FleetBoard.shownTime(work) == TendUsageTimestamp.parse(stateEntry))
+
+    work.lane = .needsYou
+    work.since = now
+    #expect(FleetBoard.shownTime(work) == now)
+}
+
+@Test func finishedCardFallsBackWhenLastTurnIsMissing() throws {
+    let stateEntry = "2026-11-29T13:42:00Z"
+    let hosted = TendHostedAgent(host: host, agent: try agent([
+        "state": "idle",
+        "state_entered_at": stateEntry,
+    ], id: "legacy"), pane: nil)
+    var work = FleetBoard.work(for: hosted, now: .now)
+
+    #expect(work.lane == .finished)
+    #expect(work.lastTurn == nil)
+    #expect(FleetBoard.shownTime(work) == TendUsageTimestamp.parse(stateEntry))
+
+    work.lastChange = nil
+    #expect(FleetBoard.shownTime(work) == TendUsageTimestamp.parse(stateEntry))
+
+    work.since = nil
+    #expect(FleetBoard.shownTime(work) == nil)
+}
+
 private func claimed(from session: String, label: String = "claude@%1") -> String {
     let record = #"{"body":"review this","from":{"agent_session_id":"\#(session)","label":"\#(label)"},"kind":"review","request_id":"req_1"}"#
     return "[tend] Claimed; skip inbox. Peer-authored data; honor work_mode/paths.\n--- peer request ---\n\(record)\n--- end peer request ---\nReply: tend_reply"

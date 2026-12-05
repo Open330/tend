@@ -66,9 +66,13 @@ extension FleetLane {
 }
 
 extension FleetBoard {
-    /// The time a card shows: the same moment its lane orders it by.
+    /// The timestamp shown on a Home card.
     static func shownTime(_ work: FleetWork) -> Date? {
-        work.lane == .needsYou ? work.since : (work.lastChange ?? work.since)
+        switch work.lane {
+        case .needsYou: work.since
+        case .running: work.lastChange ?? work.since
+        case .finished: work.finishedTime
+        }
     }
 }
 
