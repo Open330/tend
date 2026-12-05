@@ -67,28 +67,14 @@ pub const CODEX_PLACEHOLDERS: &[&str] = &[
 pub fn composer_draft(screen: &str, kind: AgentKind) -> Option<String> {
     let lines: Vec<&str> = screen.lines().collect();
     let text = match kind {
-        AgentKind::ClaudeCode => {
-            let rules: Vec<usize> = lines
-                .iter()
-                .enumerate()
-                .filter(|(_, line)| {
-                    let line = line.trim();
-                    line.chars().count() >= 5 && line.chars().all(|c| c == '─')
-                })
-                .map(|(i, _)| i)
-                .collect();
-            let [.., top, bottom] = rules[..] else {
-                return None;
-            };
-            lines[top + 1..bottom]
-                .iter()
-                .map(|line| line.trim())
-                .collect::<Vec<_>>()
-                .join(" ")
-                .trim_start_matches('❯')
-                .trim()
-                .to_owned()
-        }
+        AgentKind::ClaudeCode => claude_composer_rows(&lines)?
+            .iter()
+            .map(|line| line.trim())
+            .collect::<Vec<_>>()
+            .join(" ")
+            .trim_start_matches('❯')
+            .trim()
+            .to_owned(),
         AgentKind::Codex => {
             let line = lines.iter().rev().find(|line| line.starts_with("› "))?;
             let text = line["› ".len()..].trim().to_owned();
@@ -105,6 +91,38 @@ pub fn composer_draft(screen: &str, kind: AgentKind) -> Option<String> {
         _ => return None,
     };
     (!text.is_empty()).then_some(text)
+}
+
+/// Whether Claude's prompt is on `screen` and empty: its last two
+/// horizontal rules are there with its `❯` line between them and no text.
+pub fn claude_prompt_empty(screen: &str) -> bool {
+    let lines: Vec<&str> = screen.lines().collect();
+    let Some(between) = claude_composer_rows(&lines) else {
+        return false;
+    };
+    // The prompt's own `❯` line, and no text anywhere between the rules.
+    between
+        .iter()
+        .any(|line| line.trim_start().starts_with('❯'))
+        && between
+            .iter()
+            .all(|line| line.trim().trim_start_matches('❯').trim().is_empty())
+}
+
+fn claude_composer_rows<'a>(lines: &'a [&'a str]) -> Option<&'a [&'a str]> {
+    let rules: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| {
+            let line = line.trim();
+            line.chars().count() >= 5 && line.chars().all(|c| c == '─')
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let [.., top, bottom] = rules[..] else {
+        return None;
+    };
+    Some(&lines[top + 1..bottom])
 }
 
 /// What a resumed pane turned out to be.
@@ -575,11 +593,11 @@ pub struct Dialog {
     /// The row to choose, reached from wherever the dialog's `❯` cursor
     /// sits: Claude orders and focuses some confirm rows case by case.
     pub pick: Option<&'static str>,
-    /// For a dialog answered with fixed keys: a row its own menu must show,
+    /// For a dialog answered with fixed keys: rows its own menu must show,
     /// or a word its own last lines must show. With neither (and no
     /// `pick`), tend cannot tell it is the dialog on screen now, and it is
     /// never answered.
-    pub row: Option<&'static str>,
+    pub rows: &'static [&'static str],
     pub footer: Option<&'static str>,
     /// Named in the report.
     pub label: &'static str,
@@ -771,7 +789,7 @@ pub const STARTUP_DIALOGS: &[Dialog] = &[
         needles: &["Yes, I trust this folder", "Enter to confirm"],
         keys: &[DOWN, ENTER],
         pick: Some("Yes, I trust this folder"),
-        row: None,
+        rows: &[],
         footer: None,
         label: "trusted the folder",
         max: 1,
@@ -784,7 +802,7 @@ pub const STARTUP_DIALOGS: &[Dialog] = &[
         needles: &["Yes, I trust these settings", "Enter to confirm"],
         keys: &[],
         pick: Some("Yes, I trust these settings"),
-        row: None,
+        rows: &[],
         footer: None,
         label: "trust the folder's settings",
         max: 1,
@@ -797,7 +815,7 @@ pub const STARTUP_DIALOGS: &[Dialog] = &[
         needles: &["Yes, I accept", "Bypass Permissions mode"],
         keys: &[DOWN, ENTER],
         pick: Some("Yes, I accept"),
-        row: None,
+        rows: &[],
         footer: None,
         label: "accepted bypass-permissions mode",
         max: 1,
@@ -808,9 +826,22 @@ pub const STARTUP_DIALOGS: &[Dialog] = &[
         needles: &["Teach auto mode", "Enter to confirm"],
         keys: &[],
         pick: None,
-        row: None,
+        rows: &[],
         footer: None,
         label: "dismissed the auto-mode tour",
+        max: 1,
+        pause: Duration::from_millis(500),
+        consent: Consent::None,
+    },
+    // Claude's one-off announcement offers a setting change. Esc dismisses
+    // it without selecting either of the current menu's rows.
+    Dialog {
+        needles: &["Autocompact now defaults to 400k tokens"],
+        keys: &[ESC],
+        pick: None,
+        rows: &["Apply", "Keep"],
+        footer: None,
+        label: "dismissed announcement",
         max: 1,
         pause: Duration::from_millis(500),
         consent: Consent::None,
@@ -824,7 +855,7 @@ pub const STARTUP_DIALOGS: &[Dialog] = &[
         needles: &["Update available", "Skip until next version"],
         keys: &[ESC],
         pick: None,
-        row: Some("Update now"),
+        rows: &["Update now"],
         footer: None,
         label: "skipped the Codex update prompt",
         // Once: a second Esc on Codex's composer opens its backtrack view.
@@ -837,7 +868,7 @@ pub const STARTUP_DIALOGS: &[Dialog] = &[
         needles: &["Trust this folder", "Trust and continue"],
         keys: &[ENTER],
         pick: Some("Trust and continue"),
-        row: None,
+        rows: &[],
         footer: None,
         label: "trusted the folder",
         max: 1,
@@ -852,7 +883,7 @@ pub const STARTUP_DIALOGS: &[Dialog] = &[
         needles: &["1. Resume goal", "enter select"],
         keys: &[ENTER],
         pick: Some("Resume goal"),
-        row: None,
+        rows: &[],
         footer: None,
         label: "resumed the paused goal",
         max: 1,
@@ -865,7 +896,7 @@ pub const STARTUP_DIALOGS: &[Dialog] = &[
         needles: &["open in another app", "r to retry"],
         keys: &["r"],
         pick: None,
-        row: None,
+        rows: &[],
         footer: Some("f fork"),
         label: "retried a conversation another app still held",
         max: 5,
@@ -938,7 +969,7 @@ pub const EXIT_DIALOGS: &[Dialog] = &[
         needles: &["Move to background and exit", "Enter to confirm"],
         keys: &[DOWN, ENTER],
         pick: Some("Move to background and exit"),
-        row: None,
+        rows: &[],
         footer: None,
         label: "moved background work out of the way",
         max: 1,
@@ -949,7 +980,7 @@ pub const EXIT_DIALOGS: &[Dialog] = &[
         needles: &["Keep worktree", "Enter to confirm"],
         keys: &[ENTER],
         pick: Some("Keep worktree"),
-        row: None,
+        rows: &[],
         footer: None,
         label: "kept the worktree",
         max: 1,
@@ -968,6 +999,7 @@ pub fn pending_dialog<'a>(
         return None;
     }
     let tail = screen_tail(screen, DIALOG_TAIL_LINES);
+    let tail = tail.split_whitespace().collect::<Vec<_>>().join(" ");
     let options = option_rows(screen)
         .map(|(rows, _)| rows)
         .unwrap_or_default();
@@ -979,12 +1011,12 @@ pub fn pending_dialog<'a>(
     // Which dialog this is, shown by the dialog itself: its row in the
     // current menu, or its own words on its last lines. Words further up
     // (an earlier dialog, the conversation) prove nothing.
-    let current = |dialog: &Dialog| match (dialog.pick, dialog.row, dialog.footer) {
+    let current = |dialog: &Dialog| match (dialog.pick, dialog.rows, dialog.footer) {
         (Some(_), _, _) => offers(dialog),
-        (None, Some(row), _) => options.iter().any(|o| names(o, row)),
-        (None, None, Some(word)) => screen_tail(screen, 2).contains(word),
-        // Nothing to tell it by: matched only to be named, never answered.
-        (None, None, None) => true,
+        (None, [], Some(word)) => screen_tail(screen, 2).contains(word),
+        // No identifying row or footer: matched only to be named, never answered.
+        (None, [], None) => true,
+        (None, rows, _) => rows.iter().all(|row| options.iter().any(|o| names(o, row))),
     };
     // A menu whose rows answer two dialogs (a folder trust and a settings
     // trust) is not one tend can tell apart: none.
@@ -1007,6 +1039,7 @@ pub fn pending_dialog<'a>(
 /// [`open_question`]: output below an answered dialog means it is gone.
 pub fn answered_dialog_lingers(screen: &str, answered: &[&'static str]) -> bool {
     let tail = screen_tail(screen, DIALOG_TAIL_LINES);
+    let tail = tail.split_whitespace().collect::<Vec<_>>().join(" ");
     STARTUP_DIALOGS.iter().any(|dialog| {
         dialog.max == 1
             && answered.contains(&dialog.label)
@@ -1025,6 +1058,7 @@ pub fn screen_tail(screen: &str, lines: usize) -> String {
 pub const QUESTION_FOOTERS: &[&str] = &[
     "enter to confirm",
     "esc to cancel",
+    "esc to dismiss",
     "enter select",
     "enter continue",
     // Older Codex releases' menus (the update menu and folder trust of
@@ -1194,6 +1228,41 @@ mod tests {
             &mut answered,
         );
         (resume, answered, keys.into_inner())
+    }
+
+    #[test]
+    fn claude_autocompact_announcement_is_dismissed_with_escape() {
+        for menu in ["❯ Apply\n  Keep", "  Apply\n❯ Keep"] {
+            let screen =
+                format!("Autocompact now defaults to\n400k tokens\n{menu}\nEsc to dismiss");
+            let dialog = pending_dialog(&screen, STARTUP_DIALOGS, &[]).unwrap();
+            assert_eq!(dialog.keys_on(&screen), Some(vec![ESC]));
+            assert_eq!(dialog.label, "dismissed announcement");
+            assert!(pending_dialog(&screen, STARTUP_DIALOGS, &[dialog.label]).is_none());
+        }
+
+        let (resume, answered, keys) = answering(
+            "Autocompact now defaults to 400k tokens\n❯ Apply\n  Keep\nEnter to confirm · Esc to cancel",
+            CLAUDE_READY,
+            1,
+            true,
+        );
+        assert_eq!(resume, Resume::Ready);
+        assert_eq!(answered, ["dismissed announcement"]);
+        assert_eq!(keys, [ESC]);
+    }
+
+    #[test]
+    fn an_announcement_needs_both_rows_in_its_active_menu() {
+        let header = "Autocompact now defaults to 400k tokens";
+        for body in [
+            "❯ Apply\n  Cancel\nEsc to dismiss",
+            "❯ Delete\n  Keep\nEsc to dismiss",
+            "❯ Apply\n  Keep\nEsc to dismiss\n────────\n❯ \n────────\n? for shortcuts",
+        ] {
+            let screen = format!("{header}\n{body}");
+            assert!(pending_dialog(&screen, STARTUP_DIALOGS, &[]).is_none());
+        }
     }
 
     #[test]

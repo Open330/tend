@@ -30,9 +30,9 @@ use serde::Deserialize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tend::agent_tui::{
-    claude_switch, composer_draft, open_question, pending_dialog, screen_tail, turn_running,
-    type_keys, wait_for_resume_answering, Consent, Resume, BYPASS_SWITCH, CLAUDE_VALUE_OPTIONS,
-    DIALOG_TAIL_LINES, EXIT_DIALOGS, READY_QUIET,
+    claude_prompt_empty, claude_switch, composer_draft, open_question, pending_dialog, screen_tail,
+    turn_running, type_keys, wait_for_resume_answering, Consent, Resume, BYPASS_SWITCH,
+    CLAUDE_VALUE_OPTIONS, DIALOG_TAIL_LINES, EXIT_DIALOGS, READY_QUIET,
 };
 use tend::backend::SharedBackend;
 use tend::event::{AgentKind, AgentState};
@@ -3856,32 +3856,6 @@ fn clear_read(before: Option<&str>, now: &str, kind: AgentKind) -> bool {
     }
     let tail = |screen: &str| screen_tail(screen, DIALOG_TAIL_LINES).contains(ANSWER);
     !tail(before) && tail(now)
-}
-
-/// Whether Claude's prompt is on `screen` and empty: its last two
-/// horizontal rules are there with its `❯` line between them and no text.
-fn claude_prompt_empty(screen: &str) -> bool {
-    let lines: Vec<&str> = screen.lines().collect();
-    let rules: Vec<usize> = lines
-        .iter()
-        .enumerate()
-        .filter(|(_, line)| {
-            let line = line.trim();
-            line.chars().count() >= 5 && line.chars().all(|c| c == '─')
-        })
-        .map(|(i, _)| i)
-        .collect();
-    let [.., top, bottom] = rules[..] else {
-        return false;
-    };
-    let between = &lines[top + 1..bottom];
-    // The prompt's own `❯` line, and no text anywhere between the rules.
-    between
-        .iter()
-        .any(|line| line.trim_start().starts_with('❯'))
-        && between
-            .iter()
-            .all(|line| line.trim().trim_start_matches('❯').trim().is_empty())
 }
 
 /// Whether `now` shows that Esc, pressed on `before`, stopped the turn:

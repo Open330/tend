@@ -1652,6 +1652,42 @@ fn a_startup_dialog_of_an_unbound_relaunch_is_not_answered() {
         .any(|(effect, _)| effect.purpose == Purpose::StartupDialog));
 }
 
+#[test]
+fn swap_dismisses_the_announcement_and_reports_it() {
+    const ANNOUNCEMENT: &str = "Autocompact now defaults to 400k tokens\n\
+        ❯ Apply\n  Keep\nEnter to confirm · Esc to cancel";
+    let io = FakeIo::new(
+        CLAUDE_IDLE,
+        Box::new(|io, line| match (line, io.previous().as_deref()) {
+            ("text \"\\r\"", Some(EXIT)) => {
+                io.kill(AGENT);
+                io.kill(WRAPPER);
+                io.show("$ ");
+            }
+            ("text \"\\r\"", Some("text \"RELAUNCH\"")) => {
+                io.agent_appears_in(Duration::from_secs(1));
+                io.show(ANNOUNCEMENT);
+            }
+            (ESC, _) => io.show(CLAUDE_IDLE),
+            _ => {}
+        }),
+    );
+    let (result, log, _) = run(
+        &io,
+        &target(AgentKind::ClaudeCode, false, false),
+        &claude_launch(),
+        None,
+        &mut NoObserver,
+    );
+    assert_eq!(result.unwrap(), "resumed (dismissed announcement)");
+    let keys: Vec<_> = log
+        .iter()
+        .filter(|(effect, _)| effect.purpose == Purpose::StartupDialog)
+        .map(|(effect, _)| &effect.op)
+        .collect();
+    assert_eq!(keys, [&Op::Key(Key::Esc)]);
+}
+
 /// Bypass mode is accepted only when the stopped agent ran with it AND the
 /// relaunch bound to the conversation does too, both read from their own
 /// arguments.

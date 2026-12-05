@@ -5,6 +5,7 @@
 #![allow(clippy::wildcard_imports)] // moved from `main.rs`; uses the daemon's imports
 
 use super::*;
+use tend::collaboration::protected_review::Route as ReviewRoute;
 
 pub(super) fn spawn_collaboration_waker_task(
     cfg: &Config,
@@ -254,15 +255,14 @@ async fn wake_idle_collaboration_peers_with_inflight(
 
     let mut ready_pending = std::collections::HashMap::new();
     for request in requests {
-        use tend::collaboration::protected_review::Route;
-        if matches!(request.protected_review, Some(Route::Notice { .. })) {
+        if request.review_can_wake() {
             let wake_key = collaboration_wake_key(&request.to);
             if !wake_inflight.contains(&wake_key)
                 && Box::pin(send_mailbox_wake(
                     collaboration,
                     &request.to,
                     &request,
-                    &request.protected_review_prompt(),
+                    &protected_review_wake_prompt(&request),
                     backends,
                     store,
                 ))
@@ -766,6 +766,18 @@ fn collaboration_reply_instruction(request: &CollaborationRequest) -> String {
     }
 }
 
+fn protected_review_wake_prompt(request: &CollaborationRequest) -> String {
+    if request.protected_review != Some(ReviewRoute::OptedIn) {
+        return request.protected_review_prompt();
+    }
+    format!(
+        "[tend:{}] Read-only review. Claim once for instructions with `tend msg accept {0} --json`. \
+         Honor kind/work_mode/paths. {}",
+        request.id,
+        collaboration_reply_instruction(request)
+    )
+}
+
 fn mailbox_collaboration_request_prompt(request: &CollaborationRequest) -> String {
     let represented = request.from.label();
     let source = if request.provenance.as_ref().is_some_and(|p| {
@@ -886,7 +898,7 @@ async fn send_mailbox_wake(
     if !redelivery_still_due(collaboration, &agents, recipient, request).await {
         return false;
     }
-    if let Some(tend::collaboration::protected_review::Route::Notice { launch_id }) =
+    if let Some(route @ (ReviewRoute::Notice { .. } | ReviewRoute::OptedIn)) =
         &request.protected_review
     {
         if !Box::pin(protected_review_ready(
@@ -894,9 +906,14 @@ async fn send_mailbox_wake(
             &agents,
             recipient,
             &request.id,
-            launch_id,
+            route,
         ))
         .await
+        {
+            return false;
+        }
+        if *route == ReviewRoute::OptedIn
+            && !Box::pin(opted_in_review_composer_clear(recipient, backends)).await
         {
             return false;
         }
@@ -932,10 +949,16 @@ async fn send_mailbox_wake(
         .as_ref()
         .is_some_and(|delivery| delivery.submitted);
     if let Some(delivered) = delivered {
-        if let Err(error) = collaboration
-            .mark_wake_notified(&request.id, attempt_started_at)
-            .await
-        {
+        let marked = if request.protected_review == Some(ReviewRoute::OptedIn) {
+            // Opted-in primaries receive one notice. Leave the request in the
+            // mailbox if the notice was typed but the agent did not claim it.
+            collaboration.mark_notified(&request.id).await
+        } else {
+            collaboration
+                .mark_wake_notified(&request.id, attempt_started_at)
+                .await
+        };
+        if let Err(error) = marked {
             tracing::warn!(request_id = request.id, %error, "failed to persist wake marker");
         }
         tracing::debug!(
@@ -972,8 +995,9 @@ async fn protected_review_ready(
     agents: &[tend::state::Agent],
     recipient: &tend::collaboration::Participant,
     request_id: &str,
-    launch_id: &str,
+    route: &ReviewRoute,
 ) -> bool {
+    use tend::collaboration::protected_review::{agent_owned_launch, review_opted_in};
     let idle = tend::prompt_delivery::idle_gate(
         &recipient.pane,
         agents,
@@ -989,11 +1013,14 @@ async fn protected_review_ready(
                     .is_some_and(|source| source.source.is_deterministic())
                 && !tend::decision_queue::agent_needs_person(agent)
         });
-    if tend::collaboration::protected_review::agent_owned_launch(recipient)
-        .await
-        .as_deref()
-        != Some(launch_id)
-    {
+    let allowed = match route {
+        ReviewRoute::Notice { launch_id } => {
+            agent_owned_launch(recipient).await.as_ref() == Some(launch_id)
+        }
+        ReviewRoute::OptedIn => review_opted_in(recipient).await,
+        ReviewRoute::Held => false,
+    };
+    if !allowed {
         if let Err(error) = collaboration
             .hold_protected_review(request_id, recipient)
             .await
@@ -1005,8 +1032,38 @@ async fn protected_review_ready(
 
     idle && !recipient.draining
         && collaboration
-            .protected_review_still_queued(request_id, recipient, launch_id)
+            .protected_review_still_queued(request_id, recipient, route)
             .await
+}
+
+/// An opted-in human pane may have a draft even while its hooks report Idle.
+async fn opted_in_review_composer_clear(
+    recipient: &tend::collaboration::Participant,
+    backends: &[tend::SharedBackend],
+) -> bool {
+    let Some(backend) = text_backend(backends, &recipient.pane) else {
+        return false;
+    };
+    let recipient = recipient.clone();
+    tokio::task::spawn_blocking(move || {
+        backend
+            .capture_pane_on(recipient.socket.as_deref(), &recipient.pane)
+            .is_some_and(|screen| {
+                use tend::agent_tui::{
+                    agent_prompt_visible, claude_prompt_empty, composer_draft, open_question,
+                    turn_running,
+                };
+                agent_prompt_visible(&screen)
+                    && !turn_running(&screen)
+                    && open_question(&screen).is_none()
+                    && match recipient.agent_kind {
+                        tend::AgentKind::ClaudeCode => claude_prompt_empty(&screen),
+                        kind => composer_draft(&screen, kind).is_none(),
+                    }
+            })
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// False when `request` is a scheduled re-delivery whose recipient has moved

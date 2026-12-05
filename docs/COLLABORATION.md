@@ -509,6 +509,14 @@ viewing its window. The configured wake policy applies. Otherwise a held
 receipt points the sender to a Your turn card on the recipient host. The
 recipient can accept the original review by ID from its pane.
 
+In a hand-started tmux or rmux agent, run `tend peer accept-reviews on` to
+allow new read-only reviews to wake that pane. Tend queues reviews while the
+agent is busy and sends one mailbox prompt when the agent is idle with a clear
+composer. The agent claims the review by ID from that prompt. The setting
+survives a Tend daemon restart and is tied to the current pane and agent
+session. Run `tend peer accept-reviews off` from the same agent to revoke it.
+The configured wake policy still applies.
+
 `session:<agent session id>` addresses one exact agent session wherever it
 runs (in this room, or any room with `scope = "host"`). If that session is gone
 the send fails rather than reaching whoever holds its pane now. An origin may
