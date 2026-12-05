@@ -24,6 +24,10 @@ pub(super) struct Snooze {
     #[serde(default)]
     host_scoped: bool,
     baseline: Sample,
+    #[serde(default)]
+    backlog_observed: BTreeSet<String>,
+    #[serde(default)]
+    scheduled_observed: BTreeSet<String>,
     #[serde(with = "time::serde::rfc3339")]
     observed: OffsetDateTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -50,6 +54,8 @@ impl Snooze {
     pub(super) fn returned(&mut self, wake: Wake) {
         self.wake = Some(wake);
         self.baseline = Sample::default();
+        self.backlog_observed.clear();
+        self.scheduled_observed.clear();
     }
 }
 
@@ -158,6 +164,8 @@ impl Activity {
             project: project.to_owned(),
             host_scoped: true,
             baseline: self.projects.get(project)?.clone(),
+            backlog_observed: self.backlog_observed.iter().cloned().collect(),
+            scheduled_observed: self.scheduled_observed.iter().cloned().collect(),
             observed: self.observed,
             wake: None,
         })
@@ -178,6 +186,42 @@ impl Activity {
         };
         *mark = replacement;
         true
+    }
+
+    /// The first readable queue establishes its baseline. Reconnection
+    /// alone is not evidence that pending work changed while it was unseen.
+    pub(super) fn observe_queues(&self, mark: &mut Snooze) -> bool {
+        if !mark.host_scoped || self.observed < mark.observed {
+            return false;
+        }
+        let mut changed = false;
+        let current = self.projects.get(&mark.project);
+        for (backlog, observed, covered) in [
+            (true, &self.backlog_observed, &mut mark.backlog_observed),
+            (
+                false,
+                &self.scheduled_observed,
+                &mut mark.scheduled_observed,
+            ),
+        ] {
+            for host in observed {
+                if covered.insert(host.clone()) {
+                    changed = true;
+                    if let Some(new) = current.and_then(|sample| sample.hosts.get(host)) {
+                        let baseline = mark.baseline.hosts.entry(host.clone()).or_default();
+                        if backlog {
+                            baseline.backlog.clone_from(&new.backlog);
+                        } else {
+                            baseline.scheduled.clone_from(&new.scheduled);
+                        }
+                    }
+                }
+            }
+        }
+        if changed {
+            mark.observed = self.observed;
+        }
+        changed
     }
 
     pub(super) fn wake_reason(&self, mark: &Snooze) -> Option<&'static str> {

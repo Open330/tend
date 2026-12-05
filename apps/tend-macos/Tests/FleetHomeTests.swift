@@ -1219,7 +1219,8 @@ private func fleetHomeRun() -> [String: Any] { [
         if requests.count == 2 { throw LostReply() }
         return chunk.map { TurnTriageReceipt(authority: $0.authority, error: $0.authority == "0" ? "refused" : nil) }
     })
-    #expect(requests == [(0..<8).map(String.init), (8..<16).map(String.init)])
+    let firstTwoChunks = [targets[..<8].map(\.authority), targets[8..<16].map(\.authority)]
+    #expect(requests == firstTwoChunks)
     #expect(progress.results["0"] == .failed("refused"))
     #expect(progress.results["1"] == .saved)
     #expect(progress.results["8"] == .reconcile)

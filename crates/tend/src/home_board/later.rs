@@ -328,6 +328,7 @@ fn record_wakes(marks: &mut Marks, activity: &Activity, now: OffsetDateTime) -> 
             continue;
         };
         changed |= activity.migrate(key, snooze);
+        changed |= activity.observe_queues(snooze);
         let wake = if let Some(at) = mark.until.filter(|at| *at <= now) {
             Some(("cap", at))
         } else {
@@ -1136,21 +1137,36 @@ mod tests {
                     "remote": {"projects": activity}
                 }))
             };
-            input.hosts[1] = remote("online", 1);
-            let store = Store::default();
-            snooze_card(&store, &input, "q0-0").await;
-            input.hosts[1] = remote("offline", 1);
-            let offline = store.apply(build(&input), "alice", false, None).await;
-            assert_eq!(
-                card(&offline, "deferred", "q0-0")["snooze_wake"],
-                Value::Null
-            );
-            input.hosts[1] = remote("online", 2);
-            let changed = store.apply(build(&input), "alice", false, None).await;
-            assert_eq!(
-                card(&changed, "needs_you", "q0-0")["snooze_wake"]["reason"],
-                lane
-            );
+            for coverage in ["online", "offline", "legacy"] {
+                input.hosts[1] = if coverage == "legacy" {
+                    host_from_snapshot(
+                        &json!({"alias": "host-1", "node_id": "host-1", "state": "online"}),
+                    )
+                } else {
+                    remote(coverage, 1)
+                };
+                let store = Store::default();
+                snooze_card(&store, &input, "q0-0").await;
+                input.hosts[1] = remote("online", 1);
+                let reconnected = store.apply(build(&input), "alice", false, None).await;
+                assert_eq!(
+                    card(&reconnected, "deferred", "q0-0")["snooze_wake"],
+                    Value::Null,
+                    "{coverage} {lane}"
+                );
+                input.hosts[1] = remote("offline", 1);
+                let offline = store.apply(build(&input), "alice", false, None).await;
+                assert_eq!(
+                    card(&offline, "deferred", "q0-0")["snooze_wake"],
+                    Value::Null
+                );
+                input.hosts[1] = remote("online", 2);
+                let changed = store.apply(build(&input), "alice", false, None).await;
+                assert_eq!(
+                    card(&changed, "needs_you", "q0-0")["snooze_wake"]["reason"],
+                    lane
+                );
+            }
         }
     }
 
