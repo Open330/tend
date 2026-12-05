@@ -247,6 +247,8 @@ final class DecideFlowUITests: XCTestCase {
         XCTAssertEqual(try operatorCall("POST", "/__fixture/timings", body: body).0, 200)
         let total = phases.values.reduce(0, +)
         XCTAssertLessThan(total, 60, "App timings in seconds: \(phases) \(detail); test clock: \(harness)")
+        // XCTest's own launch work is not gated, but a hung run still fails.
+        XCTAssertLessThan(end - start, 150, "Test clock in seconds: \(harness); app: \(phases) \(detail)")
     }
 
     /// The app's own launch marks on `element` (`-TendLaunchTimings`):

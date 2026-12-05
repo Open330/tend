@@ -9,7 +9,8 @@
 // decision's receipt once it says Recorded earlier). The element carries
 // its own mark and "ready" as its accessibility value, so the test times
 // the app and XCTest separately.
-// Without the argument nothing is recorded and no view changes.
+// Without the argument, and in any release build, nothing is recorded and
+// no view changes.
 import Darwin
 import Foundation
 import SwiftUI
@@ -18,7 +19,12 @@ import SwiftUI
 @Observable
 final class LaunchTimings {
     static let shared = LaunchTimings()
+    /// Debug builds only: a release build ignores the argument.
+    #if DEBUG
     nonisolated static let enabled = ProcessInfo.processInfo.arguments.contains("-TendLaunchTimings")
+    #else
+    nonisolated static let enabled = false
+    #endif
 
     @ObservationIgnored private let start: Date? = LaunchTimings.enabled ? LaunchTimings.processStart() : nil
     private(set) var marks: [String: Double] = [:]

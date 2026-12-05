@@ -149,7 +149,18 @@ def exercise(owner, port, token, review, command):
     if detail is not None:
         report.update(app=detail, test_clock=harness)
     print(json.dumps(report), flush=True)
+    if detail is not None and (summary := os.environ.get("GITHUB_STEP_SUMMARY")):
+        with open(summary, "a") as out:
+            out.write("### iPhone lost-reply timings (s)\n\n| | seconds |\n|---|---|\n"
+                      f"| App: process start → board ready (relaunch) | {detail['relaunch_ready']:.2f} |\n"
+                      f"| App: lost reply → durable receipt | {timings['relaunch_and_receipt']:.2f} |\n"
+                      f"| App total (gated < 60) | {total:.2f} |\n"
+                      f"| XCTest launch overhead | {harness['total'] - total:.2f} |\n"
+                      f"| Test clock total (cap 150) | {harness['total']:.2f} |\n")
     assert total < 60, f"interaction took {total:.2f}s"
+    # A hung run still fails even when the app's own times are fine.
+    if harness is not None:
+        assert harness["total"] < 150, f"test clock took {harness['total']:.2f}s"
 
 
 if __name__ == "__main__":
