@@ -206,16 +206,17 @@ struct TurnTriageSheet: View {
                 }
             } else {
                 let picked = selection.cards.filter { selected.contains($0.id) }
+                let waiting = picked.filter(\.canWait)
+                let snoozable = picked.filter { $0.target.projectRevision != nil }
                 DatePicker("Re-check", selection: $recheck, in: Date()...)
                 Button("Waiting on me (outside Tend)") {
-                    submit(selection.stale ? picked.filter(\.canWait) : picked, action: .waiting(recheck))
+                    submit(selection.stale ? waiting : picked, action: .waiting(recheck))
                 }
-                    .disabled(!picked.contains(where: \.canWait))
+                .disabled(waiting.isEmpty)
                 Button("Snooze this project until I’m back") {
-                    let eligible = selection.stale ? picked.filter { $0.target.projectRevision != nil } : picked
-                    submit(eligible, action: .snoozeProject)
+                    submit(selection.stale ? snoozable : picked, action: .snoozeProject)
                 }
-                    .disabled(!picked.contains { $0.target.projectRevision != nil })
+                .disabled(snoozable.isEmpty)
                 Text("Returns on project activity, the deadline, or after 30 days.").font(.caption)
                 if selection.stale, close != nil {
                     Button("Close (dismiss)…") { showsClose = true }
@@ -239,7 +240,8 @@ struct TurnTriageSheet: View {
     }
 
     private func submit(_ cards: [TurnTriageRow], action: TurnTriageAction, retry: Bool = false) {
-        guard !busy else { return }
+        guard !busy, !cards.isEmpty else { return }
+        if !retry { selected = Set(cards.map(\.id)) }
         busy = true
         submittedAction = action
         Task {
