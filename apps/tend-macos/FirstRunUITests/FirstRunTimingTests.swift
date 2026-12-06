@@ -112,13 +112,11 @@ final class FirstRunTimingTests: XCTestCase {
         // task's panel on Home (no click on Home).
         require(waitEvent(events, "show claude-theme", 90), "the agent never drew its first-run dialog")
         phase("first_dialog_drawn")
-        if seesText("Choose the text style that looks best", 20) {
-            phase("first_dialog_in_app")
-        } else {
-            note("the app did not show the agent's first dialog within 20 s")
-        }
-        shot("first-dialog")
+        // The attached terminal draws the dialog; its text is not in the
+        // accessibility tree (the read-only preview's was), so the
+        // screenshot shows it.
         requireHandoff("Start")
+        shot("first-dialog")
         answer([
             ("claude-theme", [XCUIKeyboardKey.return]),
             ("claude-security", [.return]),

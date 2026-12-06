@@ -8,7 +8,8 @@ import Foundation
 
 struct TendDialogHandoff: Equatable {
     enum Origin: Equatable {
-        /// Start opened the agent's tab: its first dialog may still come.
+        /// Start opened the agent's tab: back to the task once the agent is
+        /// live past its startup dialogs.
         case start
         /// The person chose Answer in Agent for a dialog on screen.
         case action
@@ -53,7 +54,7 @@ struct TendDialogHandoff: Equatable {
     /// security notes, trust) redraw one after another, and the screen is
     /// read between them.
     static let settle: TimeInterval = 1.5
-    /// A start that meets no dialog in this long had none to answer.
+    /// A start whose agent is not live in this long is left as it is.
     static let startWindow: TimeInterval = 120
 
     init(pane: TendWatchPaneIdentity, origin: Origin, agentSessionID: String? = nil, at now: Date = Date()) {
@@ -87,9 +88,9 @@ struct TendDialogHandoff: Equatable {
 
     mutating func observe(_ look: Look, at now: Date) -> Step {
         switch look {
-        case .ended where origin == .start && !seenDialog:
-            // A start's agent may not be listed, or may still be starting,
-            // before its first dialog: only the window ends that wait.
+        case .ended where origin == .start && agentSessionID == nil:
+            // A start's agent is not listed during its startup dialogs, or
+            // is still starting: until it is, only the window ends the wait.
             return now.timeIntervalSince(startedAt) > Self.startWindow ? .drop : .wait
         case .ended:
             return .drop
@@ -98,7 +99,10 @@ struct TendDialogHandoff: Equatable {
             clearSince = nil
             return .wait
         case .past:
-            guard seenDialog else {
+            // A start is over once its agent is live past any dialog: the
+            // startup dialogs come before the agent is listed (its row
+            // appears with the session, after them), so they are not seen.
+            guard seenDialog || origin == .start else {
                 return now.timeIntervalSince(startedAt) > Self.startWindow ? .drop : .wait
             }
             // Not before the person is at the agent's tab.

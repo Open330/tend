@@ -76,25 +76,33 @@ private func step(_ handoff: inout TendDialogHandoff, _ agent: (sessionID: Strin
     }
 }
 
-@Test func aStartWaitsForItsFirstDialogAndNeverReturnsWithoutOne() {
+@Test func aStartReturnsOnceItsAgentIsLivePastTheStartupDialogs() {
     let start = Date(timeIntervalSince1970: 1_000)
     var handoff = TendDialogHandoff(pane: pane, origin: .start, at: start)
-    // Not listed yet, then starting: a start waits for its agent.
+    // The startup dialogs are drawn before the agent is listed: no row,
+    // then a starting one. A start waits for its agent.
     #expect(step(&handoff, nil, start + 1) == .wait)
     #expect(step(&handoff, agentOnPane("starting"), start + 2) == .wait)
+    // Live, but the tab is not in front yet: no clock.
+    #expect(step(&handoff, agentOnPane("idle"), start + 3) == .wait)
     handoff.markShown()
     #expect(step(&handoff, agentOnPane("idle"), start + 10) == .wait)
-    #expect(step(&handoff, agentOnPane("working"), start + 20) == .wait)
-    // A start that never met a dialog had none: it ends, without a return.
-    var quiet = handoff
-    #expect(step(&quiet, agentOnPane("working"), start + TendDialogHandoff.startWindow + 1) == .drop)
-    // The startup dialogs come, are answered, and stay gone.
-    #expect(step(&handoff, agentOnPane("waiting_input", setup), start + 21) == .wait)
-    #expect(step(&handoff, agentOnPane("idle"), start + 30) == .wait)
-    #expect(step(&handoff, agentOnPane("working"), start + 32) == .returnToTask)
-    // Bound to that agent: another one on the pane ends it.
-    var replaced = handoff
-    #expect(step(&replaced, agentOnPane("working", id: "other"), start + 33) == .drop)
+    #expect(step(&handoff, agentOnPane("working"), start + 10 + TendDialogHandoff.settle) == .returnToTask)
+    // A dialog seen in between restarts the clock.
+    var again = TendDialogHandoff(pane: pane, origin: .start, at: start)
+    again.markShown()
+    #expect(step(&again, agentOnPane("idle"), start + 1) == .wait)
+    #expect(step(&again, agentOnPane("waiting_input", setup), start + 2) == .wait)
+    #expect(step(&again, agentOnPane("working"), start + 3) == .wait)
+    #expect(step(&again, agentOnPane("working"), start + 5) == .returnToTask)
+    // An agent that never comes up is left alone after the window.
+    var quiet = TendDialogHandoff(pane: pane, origin: .start, at: start)
+    quiet.markShown()
+    #expect(step(&quiet, nil, start + TendDialogHandoff.startWindow + 1) == .drop)
+    // Bound to the first live agent: another one on the pane ends it.
+    var replaced = TendDialogHandoff(pane: pane, origin: .start, at: start)
+    #expect(step(&replaced, agentOnPane("idle"), start + 1) == .wait)
+    #expect(step(&replaced, agentOnPane("waiting_input", setup, id: "other"), start + 2) == .drop)
 }
 
 @Test func theHandoffAttachWaitsForTheSlotAndStopsOnFailure() {
