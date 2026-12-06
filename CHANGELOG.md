@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.56] - 2026-12-07
+
+### Added
+
+- **Stale** in Your turn offers Waiting on me, Snooze project, or Close on the CLI, Mac, web, and iOS after seven days without asker activity by default. Closing requires a preview and confirmation. ([#804](https://github.com/Open330/tend/pull/804))
+- **Dismiss seen** hides Older cards on Mac and web and Older or Unknown rows in the CLI, with receipts and undo. Dismissed rows return on new activity. ([#807](https://github.com/Open330/tend/pull/807))
+
+### Fixed
+
+- Task patches include separate edits in files that were already dirty when the task started. Overlapping edits still require explicit confirmation, and Create PR verifies the accepted patch after a rebase. Home keeps unrelated checkouts with the same folder name separate. ([#803](https://github.com/Open330/tend/pull/803))
+
 ## [0.10.55] - 2026-12-06
 
 ### Added
