@@ -1173,11 +1173,33 @@ impl ReviewStore {
         by: ReviewActor,
         note: Option<String>,
     ) -> Result<(ReviewItem, bool), ReviewError> {
+        self.dispose_content(id, kind.into(), by, note, None).await
+    }
+
+    pub(crate) async fn dispose_exact_at_generation(
+        &self,
+        id: String,
+        kind: impl Into<ReviewAction>,
+        by: ReviewActor,
+        note: Option<String>,
+        generation: u64,
+    ) -> Result<(ReviewItem, bool), ReviewError> {
+        self.dispose_content(id, kind.into(), by, note, Some(generation))
+            .await
+    }
+
+    async fn dispose_content(
+        &self,
+        id: String,
+        kind: ReviewAction,
+        by: ReviewActor,
+        note: Option<String>,
+        generation: Option<u64>,
+    ) -> Result<(ReviewItem, bool), ReviewError> {
         by.validate_client()?;
         if let Some(note) = &note {
             bounded("note", note, MAX_NOTE_BYTES, Text::Prose)?;
         }
-        let kind = kind.into();
         self.with(move |connection| {
             dispose(
                 connection,
@@ -1185,7 +1207,7 @@ impl ReviewStore {
                 kind,
                 by,
                 note,
-                Exact::Content,
+                Exact::Content { generation },
                 true,
                 OffsetDateTime::now_utc(),
             )
@@ -1218,7 +1240,11 @@ impl ReviewStore {
                 kind,
                 by,
                 note,
-                if exact { Exact::Content } else { Exact::Kind },
+                if exact {
+                    Exact::Content { generation: None }
+                } else {
+                    Exact::Kind
+                },
                 may_close,
                 OffsetDateTime::now_utc(),
             )
@@ -1390,7 +1416,7 @@ enum Exact {
     /// The same kind.
     Kind,
     /// The same kind and note.
-    Content,
+    Content { generation: Option<u64> },
     /// The same kind, note and submission; and the item at `generation`.
     Submitted {
         generation: Option<u64>,
@@ -1869,7 +1895,7 @@ fn dispose(
     if let Some(existing) = &item.disposition {
         let same = match &exact {
             Exact::Kind => existing.kind == kind,
-            Exact::Content => existing.kind == kind && existing.note == note,
+            Exact::Content { .. } => existing.kind == kind && existing.note == note,
             Exact::Submitted { submission, .. } => {
                 existing.kind == kind
                     && existing.note == note
@@ -1902,6 +1928,9 @@ fn dispose(
         Exact::Submitted {
             generation: Some(seen),
             ..
+        }
+        | Exact::Content {
+            generation: Some(seen),
         } if seen != item.generation => {
             return Err(ReviewError::Changed {
                 id: id.to_owned(),
@@ -1909,7 +1938,7 @@ fn dispose(
             });
         }
         Exact::Submitted { submission, .. } => Some(submission),
-        Exact::Kind | Exact::Content => None,
+        Exact::Kind | Exact::Content { .. } => None,
     };
     let actor_kind = by.kind;
     item.disposition = Some(ReviewDisposition {

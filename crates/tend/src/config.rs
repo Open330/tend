@@ -677,12 +677,15 @@ pub struct ReviewConfig {
     /// `false` hides Close all. Folding the questions into their own group
     /// and Keep work either way.
     pub close_unanswerable: bool,
+    /// Days without asker activity before Your turn offers stale triage.
+    pub stale_after_days: std::num::NonZeroU32,
 }
 
 impl Default for ReviewConfig {
     fn default() -> Self {
         Self {
             close_unanswerable: true,
+            stale_after_days: std::num::NonZeroU32::new(7).expect("positive default"),
         }
     }
 }

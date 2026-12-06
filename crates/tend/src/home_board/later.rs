@@ -19,6 +19,8 @@ use super::{format_time, grouped, parse_time, str_of};
 use projects::{Activity, Snooze, Wake};
 pub(super) use seen::{current as seen_current, preview as seen_preview, rows as seen_rows};
 
+const DEFAULT_STALE_AGE: Duration = Duration::days(7);
+
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LaterChoice {
@@ -62,6 +64,7 @@ type Operators = HashMap<String, Marks>;
 #[derive(Clone, Default)]
 pub(super) struct Store {
     path: Option<PathBuf>,
+    pub(super) stale_after: Option<Duration>,
     operators: Arc<Mutex<Operators>>,
 }
 
@@ -75,6 +78,7 @@ impl Store {
         };
         Ok(Self {
             path,
+            stale_after: None,
             operators: Arc::new(Mutex::new(operators)),
         })
     }
@@ -102,6 +106,7 @@ impl Store {
             person,
             now,
             &activity,
+            self.stale_after.unwrap_or(DEFAULT_STALE_AGE),
         );
         if changed {
             // Hold the lock through the atomic file replacement even if the reader disconnects.
@@ -128,7 +133,15 @@ impl Store {
             .cloned()
             .unwrap_or_default();
         record_wakes(&mut marks, &activity, now);
-        apply_projection(&mut board, Some(&marks), false, None, now, &activity);
+        apply_projection(
+            &mut board,
+            Some(&marks),
+            false,
+            None,
+            now,
+            &activity,
+            self.stale_after.unwrap_or(DEFAULT_STALE_AGE),
+        );
         board
     }
 
@@ -385,6 +398,7 @@ fn project_for_scope(mut card: Value, decide_only: bool) -> Value {
             "host": card["focus"]["host"], "local": card["focus"]["local"],
             "mine": card["mine"], "triage": card["triage"], "snooze_wake": card["snooze_wake"],
             "entry": waiting, "actionable": false, "needs_account": card["needs_account"],
+            "stale": card["stale"],
         });
     }
     if let Some(fields) = card.as_object_mut() {
@@ -463,15 +477,32 @@ fn older(card: &Value, now: OffsetDateTime) -> bool {
     if !eligible_kind || deadline(card).is_some() {
         return false;
     }
+    turn_activity(card).is_some_and(|at| crate::collaboration::older::is_old(at, now))
+}
+
+fn turn_activity(card: &Value) -> Option<OffsetDateTime> {
     let update = card["entry"]["updates"]
         .as_array()
         .and_then(|updates| updates.last());
-    parse_time(
-        update
-            .and_then(|u| str_of(u, "at"))
-            .or_else(|| str_of(card, "since")),
-    )
-    .is_some_and(|at| crate::collaboration::older::is_old(at, now))
+    parse_time(update.and_then(|u| str_of(u, "at"))).or_else(|| parse_time(str_of(card, "since")))
+}
+
+fn mark_turn_age(card: &mut Value, now: OffsetDateTime, stale_after: Duration) {
+    if older(card, now) {
+        card["older"] = json!(true);
+    }
+    if turn_activity(card).is_some_and(|at| now - at > stale_after) {
+        card["stale"] = json!(true);
+        if card["older"] == true
+            && card["entry"]["action"] != "approval"
+            && card["actionable"] == true
+        {
+            card["stale_close"] = json!(true);
+        }
+    }
+    if deadline(card).is_some_and(|at| at <= now) {
+        card["overdue"] = json!(true);
+    }
 }
 
 fn active_mark<'a>(
@@ -651,7 +682,15 @@ fn apply(
     now: OffsetDateTime,
 ) {
     let activity = Activity::read(board);
-    apply_projection(board, marks, decide_only, person, now, &activity);
+    apply_projection(
+        board,
+        marks,
+        decide_only,
+        person,
+        now,
+        &activity,
+        DEFAULT_STALE_AGE,
+    );
 }
 
 fn card_deferral<'a>(
@@ -679,6 +718,7 @@ fn apply_projection(
     person: Option<&str>,
     now: OffsetDateTime,
     activity: &Activity,
+    stale_after: Duration,
 ) {
     let projects = activity.stamps();
     let audiences = take_host_audiences(board);
@@ -690,6 +730,7 @@ fn apply_projection(
     let mut your_turn = 0;
     let mut actionable = 0;
     let mut older_count = 0;
+    let mut stale_count = 0;
     let mut overdue_count = 0;
     let mut cant_answer = 0;
     let mut dismissed = Vec::new();
@@ -741,14 +782,10 @@ fn apply_projection(
             if card.pointer("/entry/unanswerable").is_none() {
                 your_turn += 1;
                 actionable += usize::from(card["actionable"] == true);
-                if older(&card, now) {
-                    card["older"] = json!(true);
-                    older_count += 1;
-                }
-                if deadline(&card).is_some_and(|at| at <= now) {
-                    card["overdue"] = json!(true);
-                    overdue_count += 1;
-                }
+                mark_turn_age(&mut card, now, stale_after);
+                older_count += usize::from(card["older"] == true);
+                stale_count += usize::from(card["stale"] == true);
+                overdue_count += usize::from(card["overdue"] == true);
             } else {
                 cant_answer += 1;
             }
@@ -764,6 +801,7 @@ fn apply_projection(
     board["counts"]["actionable"] = json!(actionable);
     board["counts"]["fyi"] = json!(fyi.len());
     board["counts"]["older"] = json!(older_count);
+    board["counts"]["stale"] = json!(stale_count);
     board["counts"]["overdue"] = json!(overdue_count);
     board["counts"]["deferred"] = json!(deferred.len());
     let waiting_count = waiting.len();
@@ -819,7 +857,7 @@ pub fn turn_summary(board: &Value, details: bool) -> Value {
             let mut summary = json!({
                 "lane": lane, "revision": card["later_revision"],
                 "snooze_wake": card["snooze_wake"], "triage": card["triage"], "project": card["project"], "project_id": card["project_id"], "system": card["system"],
-                "older": card["older"],
+                "older": card["older"], "stale": card["stale"], "stale_close": card["stale_close"],
                 "overdue": card["overdue"],
                 "request_id": entry["request_id"],
                 "authority": card["authority"], "generation": entry["generation"],
@@ -1018,6 +1056,27 @@ mod tests {
         cards(board, lane)
             .find(|card| card["entry"]["request_id"] == id)
             .unwrap()
+    }
+
+    #[test]
+    fn stale_age_uses_the_last_asker_update_and_the_configured_cutoff() {
+        let now = time::macros::datetime!(2026-12-01 12:00 UTC);
+        let mut question = json!({
+            "since": "2026-11-23T12:00:00Z", "actionable": true,
+            "entry": { "kind": "human_request", "generation": 2 }
+        });
+        let mut default = question.clone();
+        mark_turn_age(&mut default, now, DEFAULT_STALE_AGE);
+        assert_eq!(default["stale_close"], true);
+
+        let mut longer = question.clone();
+        mark_turn_age(&mut longer, now, Duration::days(8));
+        assert_eq!(longer["older"], true);
+        assert!(longer["stale"].is_null());
+
+        question["entry"]["updates"] = json!([{ "at": "2026-11-30T12:00:00Z" }]);
+        mark_turn_age(&mut question, now, DEFAULT_STALE_AGE);
+        assert!(question["stale"].is_null());
     }
 
     #[test]

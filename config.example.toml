@@ -441,6 +441,7 @@
 # `false` hides Close all. See docs/REVIEW.md.
 [review]
 # close_unanswerable = true
+# stale_after_days = 7  # Offer stale triage after this many days in Your turn
 
 # CLI flags / env vars override these values per-field:
 #   --dashboard / --no-dashboard

@@ -442,6 +442,21 @@ The terminal offers the same preview with `tend review close-older`. Use
 `--preview --json` to save a preview and `--confirm PREVIEW_FILE` to confirm
 the eligible items from it within an hour.
 
+**Stale** offers a triage pass for Your turn cards after seven days without
+asker activity. Set `[review] stale_after_days` to a different positive
+number on the daemon that serves Home. The prompt appears on Mac, web and
+iOS and leaves the cards in Your turn until you choose an action. Waiting
+on me saves a re-check time. Snooze project uses the project activity,
+deadline and 30-day return rules. Close (dismiss) opens a signed preview
+under the same eligibility rules as Older. Confirm the preview to close
+eligible questions or mark eligible standalone results reviewed.
+
+`tend status` points to `tend review stale`. Use the displayed
+`ID@REVISION` with `tend review triage waiting`, `tend review triage
+snooze-project`, or `tend review stale --close`. For a saved close preview,
+add `--json` and pass the output file to `tend review stale --confirm`.
+Each pass preserves the partial-coverage indicator for unread hosts.
+
 Web and iOS open **Mine** for a signed-in operator or a device paired by
 that account. Each host maps its console asks to its configured
 `[dashboard.login].owner_subject` at that issuer. Mine also includes

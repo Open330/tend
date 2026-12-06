@@ -169,7 +169,60 @@ pub(crate) async fn run(
         }
         return Ok(Outcome::new(Vec::new()));
     }
+    if let Request::PreviewStale { cards } = request {
+        let board =
+            home::scoped_board(state, 100, operator.profile, operator.decide_only, None).await;
+        let selection = stale_selection(&board, cards)?;
+        return run_with_board(
+            state,
+            operator,
+            Request::Preview {
+                selection: Some(selection),
+            },
+            Some(&board),
+            None,
+        )
+        .await;
+    }
     run_with_board(state, operator, request, None, None).await
+}
+
+fn stale_selection(
+    board: &Value,
+    targets: Vec<crate::home_board::triage::Target>,
+) -> Result<Vec<Selection>, String> {
+    let eligible: std::collections::HashMap<_, _> = crate::home_board::cards(board, "needs_you")
+        .filter(|card| card["stale_close"] == true)
+        .filter_map(|card| Some((card["authority"].as_str()?, card)))
+        .collect();
+    if targets.is_empty() || targets.len() > 200 {
+        return Err("Select from 1 to 200 Stale cards to preview.".into());
+    }
+    let mut seen = HashSet::new();
+    targets
+        .iter()
+        .map(|target| {
+            let card = eligible
+                .get(target.authority.as_str())
+                .filter(|card| {
+                    card["later_revision"] == target.revision && seen.insert(&target.authority)
+                })
+                .ok_or("The Stale selection changed or cannot be closed. Refresh Your turn.")?;
+            let entry = &card["entry"];
+            let id = entry[if entry["kind"] == "review" {
+                "id"
+            } else {
+                "request_id"
+            }]
+            .as_str()
+            .ok_or("Missing decision ID")?;
+            let host = card["host"].as_str().ok_or("Missing decision host")?;
+            Ok(Selection {
+                host: host.into(),
+                id: id.into(),
+            })
+        })
+        .collect()
 }
 
 /// Count safe items from the same board sample and signing budget as Review.
@@ -214,7 +267,7 @@ async fn run_with_board(
     };
     let local = local_alias(&hosts);
     let (confirmation, groups) = match request {
-        Request::Suggest { .. } => unreachable!("handled by run"),
+        Request::Suggest { .. } | Request::PreviewStale { .. } => unreachable!("handled by run"),
         Request::Preview { selection } => {
             let fetched;
             let board = if let Some(board) = board {
@@ -286,6 +339,7 @@ async fn run_with_board(
     .await;
     let mut outcome = Outcome::new(replies);
     if confirmation.is_some() {
+        *state.home_sources.last_board.lock().await = None;
         decisions::audit(state.decision_audit.as_ref(), json!({
             "at": time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).ok(),
             "by": operator.actor, "action": "close_older", "surface": operator.surface, "outcome": outcome,
@@ -526,6 +580,23 @@ fn exact_receipts(action: &OnHost, receipts: &[Receipt]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_preview_requires_the_exact_visible_revision() {
+        let mut board = json!({ "lanes": { "needs_you": { "groups": [{ "items": [{
+            "authority": "authority", "later_revision": "shown", "stale_close": true, "host": "local",
+            "entry": { "kind": "review", "id": "rv_1", "generation": 7 }
+        }] }] } } });
+        let target = crate::home_board::triage::Target {
+            authority: "authority".into(),
+            revision: "shown".into(),
+            project_revision: None,
+        };
+        let selected = stale_selection(&board, vec![target.clone()]).unwrap();
+        assert_eq!(selected[0].id, "rv_1");
+        board["lanes"]["needs_you"]["groups"][0]["items"][0]["later_revision"] = json!("changed");
+        assert!(stale_selection(&board, vec![target]).is_err());
+    }
 
     #[test]
     fn older_preview_accounts_for_every_explicit_selection() {

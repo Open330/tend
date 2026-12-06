@@ -354,6 +354,12 @@ struct BoardYourTurn: View {
             return nil
         }
         let selectable = (headings.flatMap(\.items) + board.older.filter(matches)).compactMap(\.triageRow)
+        let stale = selectable.filter(\.stale)
+        if !stale.isEmpty {
+            Button("Stale (\(stale.count))…") {
+                batch = TurnTriageSelection(title: String(localized: "Stale"), cards: stale, stale: true)
+            }
+        }
         if selectable.count > 1 {
             Button("Select cards…") {
                 batch = TurnTriageSelection(title: String(localized: "Your turn"), cards: selectable)
@@ -384,7 +390,7 @@ struct BoardYourTurn: View {
             }
         }
         .sheet(item: $batch) { selection in
-            TurnTriageSheet(selection: selection, refresh: { try await model.refreshTriage($0) }) { cards, action in
+            TurnTriageSheet(selection: selection, refresh: { try await model.refreshTriage($0) }, close: { try await model.older($0) }) { cards, action in
                 try await model.triage(cards, action: action)
             }
         }

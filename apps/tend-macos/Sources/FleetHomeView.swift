@@ -133,15 +133,7 @@ struct FleetHomeView: View {
         .background(TendWindowVisibilityReader(board: homeBoard))
         .sheet(isPresented: Binding(get: { olderSelection != nil }, set: { if !$0 { olderSelection = nil } })) {
             if let olderSelection {
-                TendOlderSheet(selection: olderSelection, suggested: suggestedOlder) { request in
-                    let result = try await model.client.homeOlder(request)
-                    if case .confirm = request {
-                        await decisionFeed.loadTurn(model.client)
-                        await decisionFeed.load(model.client)
-                        await model.refreshOperatorInbox(force: true)
-                    }
-                    return result
-                }
+                TendOlderSheet(selection: olderSelection, suggested: suggestedOlder, perform: performOlder)
             }
         }
         .sheet(item: $approvalSeed) { seed in
@@ -457,8 +449,14 @@ struct FleetHomeView: View {
         return turn.cards[id]?.lane == lane
     }
 
-    @MainActor @Sendable private func suggestOlder(_ request: TendOlderRequest) async throws -> TendOlderOutcome {
-        try await model.client.homeOlder(request)
+    @MainActor @Sendable private func performOlder(_ request: TendOlderRequest) async throws -> TendOlderOutcome {
+        let outcome = try await model.client.homeOlder(request)
+        if case .confirm = request {
+            await decisionFeed.loadTurn(model.client)
+            await decisionFeed.load(model.client)
+            await model.refreshOperatorInbox(force: true)
+        }
+        return outcome
     }
 
     private func laterMenu(_ id: String) -> FleetLaterMenu? {
@@ -755,7 +753,7 @@ struct FleetHomeView: View {
                                 suggestedOlder = preview
                                 olderSelection = selection
                             } : nil,
-                            suggestOlder: decisionFeed.turn?.olderSuggestions == true ? suggestOlder : nil,
+                            suggestOlder: decisionFeed.turn?.olderSuggestions == true ? performOlder : nil,
                             dismissSeen: lane == .needsYou && decisionFeed.turn?.dismissSeen == true ? dismissSeen : nil,
                             performDismissSeen: { request in
                                 Task {
@@ -782,6 +780,7 @@ struct FleetHomeView: View {
                                     $0.lane == "needs_you" && action.allows(canWait: $0.canWaitOutside == true)
                                 }.compactMap(\.triage)
                             },
+                            closeStale: performOlder,
                             performTriage: { cards, action in
                                 let receipts = try await model.client.homeTriage(cards, action: action)
                                 await decisionFeed.loadTurn(model.client)
@@ -878,6 +877,7 @@ struct FleetLaneColumn: View {
     var triageCards: [String: FleetTurnSummary.Card] = [:]
     var workProjectIDs: [String: String] = [:]
     var refreshTriage: RefreshTurnTriage?
+    var closeStale: (@MainActor (TendOlderRequest) async throws -> TendOlderOutcome)?
     var performTriage: PerformTurnTriage?
     var overdue: [FleetDecision] = []
     var deferred: [FleetTurnItem] = []
@@ -1042,8 +1042,15 @@ struct FleetLaneColumn: View {
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 24)
                         }
-                        if items.count > 1 || !olderAsks.isEmpty, (items + olderAsks.map(FleetTurnItem.decision)).contains(where: { triageCards[$0.cardID]?.triage != nil }) {
-                            Button("Select cards…") { selectBatch(items + olderAsks.map(FleetTurnItem.decision), title: String(localized: "Your turn")) }
+                        let selectable = items + olderAsks.map(FleetTurnItem.decision)
+                        let stale = selectable.filter { triageCards[$0.cardID]?.stale == true }
+                        if !stale.isEmpty {
+                            Button("Stale (\(stale.count))…") {
+                                selectBatch(stale, title: String(localized: "Stale"), stale: true)
+                            }
+                        }
+                        if items.count > 1 || !olderAsks.isEmpty, selectable.contains(where: { triageCards[$0.cardID]?.triage != nil }) {
+                            Button("Select cards…") { selectBatch(selectable, title: String(localized: "Your turn")) }
                         }
                         ForEach(groups) { group in
                             let hosts = Dictionary(grouping: group.items, by: \.triageHost)
@@ -1188,17 +1195,17 @@ struct FleetLaneColumn: View {
         .background(TendSurface.lane(colorScheme), in: RoundedRectangle(cornerRadius: TendRadius.lane, style: .continuous))
         .sheet(item: $batch) { selection in
             if let refreshTriage, let performTriage {
-                TurnTriageSheet(selection: selection, refresh: refreshTriage, perform: performTriage)
+                TurnTriageSheet(selection: selection, refresh: refreshTriage, close: closeStale, perform: performTriage)
             }
         }
     }
 
-    private func selectBatch(_ items: [FleetTurnItem], title: String) {
+    private func selectBatch(_ items: [FleetTurnItem], title: String, stale: Bool = false) {
         let cards = items.compactMap { item -> TurnTriageRow? in
             guard let card = triageCards[item.cardID], let target = card.triage else { return nil }
-            return TurnTriageRow(target: target, title: item.triageTitle, canWait: card.canWaitOutside == true)
+            return TurnTriageRow(target: target, title: item.triageTitle, canWait: card.canWaitOutside == true, canClose: card.staleClose == true)
         }
-        batch = TurnTriageSelection(title: title, cards: cards)
+        batch = TurnTriageSelection(title: title, cards: cards, stale: stale)
     }
 
     @ViewBuilder

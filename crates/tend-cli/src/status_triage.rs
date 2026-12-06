@@ -441,6 +441,14 @@ pub(crate) fn render_triage(
             let _ = writeln!(out, "Fleet Your turn ({total}{suffix})");
         }
     }
+    if let Some(count) = decisions
+        .board
+        .as_ref()
+        .and_then(|board| board["counts"]["stale"].as_u64())
+        .filter(|count| *count > 0)
+    {
+        let _ = writeln!(out, "Stale ({count}) · tend review stale");
+    }
     out.trim_end().to_string()
 }
 

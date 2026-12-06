@@ -42,6 +42,8 @@ struct TurnTriageRow: Identifiable {
     let target: TurnTriageTarget
     let title: String
     let canWait: Bool
+    var canClose = false
+    var stale = false
     var id: String { target.authority }
 }
 
@@ -49,6 +51,7 @@ struct TurnTriageSelection: Identifiable {
     let id = UUID()
     let title: String
     let cards: [TurnTriageRow]
+    var stale = false
 }
 
 enum TurnTriageAction: Sendable {
@@ -150,14 +153,19 @@ struct TurnTriageSheet: View {
     let selection: TurnTriageSelection
     let refresh: RefreshTurnTriage
     let perform: PerformTurnTriage
+    let close: (@MainActor (TendOlderRequest) async throws -> TendOlderOutcome)?
     @Environment(\.dismiss) private var dismiss
     @State private var selected: Set<String>
     @State private var recheck = Date().addingTimeInterval(86400)
     @StateObject private var progress = TurnTriageProgress()
     @State private var submittedAction: TurnTriageAction?
     @State private var busy = false
+    @State private var showsClose = false
 
-    init(selection: TurnTriageSelection, refresh: @escaping RefreshTurnTriage, perform: @escaping PerformTurnTriage) {
+    init(selection: TurnTriageSelection, refresh: @escaping RefreshTurnTriage,
+         close: (@MainActor (TendOlderRequest) async throws -> TendOlderOutcome)? = nil,
+         perform: @escaping PerformTurnTriage) {
+        self.close = close
         self.selection = selection
         self.refresh = refresh
         self.perform = perform
@@ -198,12 +206,22 @@ struct TurnTriageSheet: View {
                 }
             } else {
                 let picked = selection.cards.filter { selected.contains($0.id) }
+                let waiting = picked.filter(\.canWait)
+                let snoozable = picked.filter { $0.target.projectRevision != nil }
                 DatePicker("Re-check", selection: $recheck, in: Date()...)
-                Button("Waiting on me (outside Tend)") { submit(picked, action: .waiting(recheck)) }
-                    .disabled(!picked.contains(where: \.canWait))
-                Button("Snooze this project until I’m back") { submit(picked, action: .snoozeProject) }
-                    .disabled(!picked.contains { $0.target.projectRevision != nil })
+                Button("Waiting on me (outside Tend)") {
+                    submit(selection.stale ? waiting : picked, action: .waiting(recheck))
+                }
+                .disabled(waiting.isEmpty)
+                Button("Snooze this project until I’m back") {
+                    submit(selection.stale ? snoozable : picked, action: .snoozeProject)
+                }
+                .disabled(snoozable.isEmpty)
                 Text("Returns on project activity, the deadline, or after 30 days.").font(.caption)
+                if selection.stale, close != nil {
+                    Button("Close (dismiss)…") { showsClose = true }
+                        .disabled(!picked.contains(where: \.canClose))
+                }
             }
             if busy { ProgressView() }
         }
@@ -213,10 +231,17 @@ struct TurnTriageSheet: View {
         #endif
         .disabled(busy)
         .interactiveDismissDisabled(busy)
+        .sheet(isPresented: $showsClose) {
+            if let close {
+                let targets = selection.cards.filter { selected.contains($0.id) && $0.canClose }.map(\.target)
+                TendOlderSheet(selection: [], staleCards: targets, perform: close)
+            }
+        }
     }
 
     private func submit(_ cards: [TurnTriageRow], action: TurnTriageAction, retry: Bool = false) {
-        guard !busy else { return }
+        guard !busy, !cards.isEmpty else { return }
+        if !retry { selected = Set(cards.map(\.id)) }
         busy = true
         submittedAction = action
         Task {

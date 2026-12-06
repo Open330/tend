@@ -610,6 +610,7 @@ async fn run() -> Result<()> {
         Some(work_store.clone()),
     )
     .with_schedule(work_queue.clone())
+    .with_stale_after_days(cfg.review.stale_after_days)
     .with_later_store(if owns_data_dir {
         paths::data_dir().map(|dir| dir.join("tend").join("later.json"))
     } else {

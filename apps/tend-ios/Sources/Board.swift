@@ -188,6 +188,8 @@ struct LaterCard: Identifiable, Hashable, Sendable {
     let revision: String
     var triage: TurnTriageTarget? = nil
     var snoozeWake: TurnSnoozeWake? = nil
+    var stale = false
+    var staleClose = false
 }
 
 struct BoardRun: Decodable, Hashable, Sendable {
@@ -239,6 +241,7 @@ struct BoardUnit: Decodable, Hashable, Sendable, Identifiable {
 
     enum CodingKeys: String, CodingKey {
         case id, lane, title, headline, stages, repo, agents, helpers, focus, since, recent, reviewed, source, authority, runs, mine, triage
+        case stale
         case snoozeWake = "snooze_wake"
         case laterRevision = "later_revision"
         case providerApprovals = "provider_approvals"
@@ -272,7 +275,9 @@ struct BoardUnit: Decodable, Hashable, Sendable, Identifiable {
         let laterRevision = (try? values.decodeIfPresent(String.self, forKey: .laterRevision)) ?? nil
         let wake = try? values.decode(TurnSnoozeWake.self, forKey: .snoozeWake)
         let triage = try? values.decode(TurnTriageTarget.self, forKey: .triage)
-        later = laterRevision.map { LaterCard(id: authority ?? decodedID, revision: $0, triage: triage, snoozeWake: wake) }
+        later = laterRevision.map {
+            LaterCard(id: authority ?? decodedID, revision: $0, triage: triage, snoozeWake: wake, stale: flag(.stale))
+        }
         lane = switch (try? values.decodeIfPresent(String.self, forKey: .lane)) ?? nil {
         case "needs_you": .yourTurn
         case "finished": .finished
@@ -492,10 +497,10 @@ enum BoardItem: Hashable, Sendable, Identifiable {
     var triageRow: TurnTriageRow? {
         guard let target = later?.triage else { return nil }
         switch self {
-        case .unit(let unit): return TurnTriageRow(target: target, title: unit.titleText, canWait: false)
+        case .unit(let unit): return TurnTriageRow(target: target, title: unit.titleText, canWait: false, stale: later?.stale == true)
         case .decision(let decision):
             let canWait = if case .question(let q) = decision.kind { q.canWaitOutside == true } else { false }
-            return TurnTriageRow(target: target, title: decision.title, canWait: canWait)
+            return TurnTriageRow(target: target, title: decision.title, canWait: canWait, canClose: later?.staleClose == true, stale: later?.stale == true)
         }
     }
 
@@ -669,7 +674,8 @@ struct DeviceHome: Decodable, Hashable, Sendable {
         }
 
         private enum Keys: String, CodingKey {
-            case kind, host, actionable, attention, authority, older, overdue, mine, triage
+            case kind, host, actionable, attention, authority, older, stale, overdue, mine, triage
+            case staleClose = "stale_close"
             case snoozeWake = "snooze_wake"
             case laterRevision = "later_revision"
         }
@@ -680,7 +686,11 @@ struct DeviceHome: Decodable, Hashable, Sendable {
             let revision = (try? values.decodeIfPresent(String.self, forKey: .laterRevision)) ?? nil
             let wake = try? values.decode(TurnSnoozeWake.self, forKey: .snoozeWake)
             let triage = try? values.decode(TurnTriageTarget.self, forKey: .triage)
-            later = authority.flatMap { id in revision.map { LaterCard(id: id, revision: $0, triage: triage, snoozeWake: wake) } }
+            let stale = (try? values.decodeIfPresent(Bool.self, forKey: .stale)) ?? false
+            let staleClose = (try? values.decodeIfPresent(Bool.self, forKey: .staleClose)) ?? false
+            later = authority.flatMap { id in
+                revision.map { LaterCard(id: id, revision: $0, triage: triage, snoozeWake: wake, stale: stale, staleClose: staleClose) }
+            }
             older = (try? values.decodeIfPresent(Bool.self, forKey: .older)) ?? false
             mine = (try? values.decodeIfPresent(Bool.self, forKey: .mine)) ?? false
             overdue = (try? values.decodeIfPresent(Bool.self, forKey: .overdue)) ?? false

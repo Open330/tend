@@ -1,6 +1,46 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "Stale": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "오래된 항목"
+          }
+        }
+      }
+    },
+    "Stale (%lld)…": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "오래된 항목 (%lld)…"
+          }
+        }
+      }
+    },
+    "Close (dismiss)…": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "닫기(기각)…"
+          }
+        }
+      }
+    },
+    "Review Stale items": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "오래된 항목 검토"
+          }
+        }
+      }
+    },
     "Returned because Your turn changed in this project.": {
       "localizations": {
         "ko": {

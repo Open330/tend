@@ -85,6 +85,7 @@ pub(super) async fn cmd_status(
         };
         if let Some(board) = board {
             snapshot["your_turn"] = board["counts"]["your_turn"].clone();
+            snapshot["your_turn_stale"] = board["counts"]["stale"].clone();
             snapshot["your_turn_coverage"] = board["counts"]["coverage"].clone();
         }
         println!("{}", serde_json::to_string(&snapshot)?);

@@ -1388,17 +1388,18 @@ function filterTurnLane(data) {
   };
 }
 
-function openTurnBatch(units, label) {
+function openTurnBatch(units, label, stale = false) {
   const cards = units.filter(u => u.triage).map(u => ({
-    target: u.triage, title: tx(u.title), waiting: u.canWaitOutside,
+    target: u.triage, title: tx(u.title), waiting: u.canWaitOutside, canClose: u.staleClose,
   }));
-  state.turnBatch = { cards, label, selected: new Set(cards.map(c => c.target.authority)),
+  state.turnBatch = { cards, label, stale, selected: new Set(cards.map(c => c.target.authority)),
     recheck: "", busy: false, receipts: new Map() };
   render();
 }
 
 async function submitTurnBatch(batch, action) {
-  const cards = batch.cards.filter(c => batch.selected.has(c.target.authority));
+  const cards = batch.cards.filter(c => batch.selected.has(c.target.authority) &&
+    (!batch.stale || (action === "snooze_project" ? c.target.project_revision : c.waiting)));
   batch.busy = true;
   render();
   try {
@@ -1458,6 +1459,14 @@ function turnBatchPanel(batch) {
     const snooze = button(S.snoozeProject, () => submitTurnBatch(batch, "snooze_project"), "btn small");
     snooze.disabled = !picked.some(c => c.target.project_revision);
     box.append(label, wait, snooze, el("small", null, S.projectReturns));
+    if (batch.stale) {
+      const close = button(S.staleClose, () => {
+        state.turnBatch = null;
+        loadOlder({ action: "preview_stale", cards: picked.filter(c => c.canClose).map(c => c.target) }, 0, true);
+      }, "btn small");
+      close.disabled = !picked.some(c => c.canClose) || Boolean(state.olderBatch);
+      box.append(close);
+    }
   }
   box.append(button(S.pairClose, () => { state.turnBatch = null; render(); }, "btn ghost small"));
   if (batch.busy) for (const control of box.querySelectorAll("input,button")) control.disabled = true;
@@ -1542,6 +1551,12 @@ function renderLane(lane, data) {
   const several = data.groups.length > 1;
   if (lane === "needsYou" && canDecide() && !state.turnBatch) {
     const shown = [...data.groups.flatMap(g => g.units), ...(data.older || []).filter(u => !u.fyi)];
+    const stale = [...new Map([...shown, ...(data.overdue || [])]
+      .filter(u => u.stale && u.triage).map(u => [u.triage.authority, u])).values()];
+    if (state.olderBatch?.stale) body.append(olderBatch([]));
+    else if (stale.length) {
+      body.append(button(S.stalePrompt(stale.length), () => openTurnBatch(stale, S.staleTriage, true), "btn ghost small"));
+    }
     if (shown.filter(u => u.triage).length > 1) {
       body.append(button(S.selectCards, () => openTurnBatch(shown, S.yourTurn), "btn ghost small"));
     }
@@ -1583,7 +1598,7 @@ function renderLane(lane, data) {
       if (offer) body.append(offer);
     }
     fold(data.older, open.older, S.olderCount, S.hideOlder, () => (open.older = !open.older));
-    if (state.board?.bulkOlder && ((open.older && data.older?.length && canDecide()) || state.olderBatch)) {
+    if (state.board?.bulkOlder && !state.olderBatch?.stale && ((open.older && data.older?.length && canDecide()) || state.olderBatch)) {
       body.append(olderBatch(data.older || []));
     }
     if (state.board?.dismissSeen && canDecide() && state.route === "home") {
@@ -1791,7 +1806,7 @@ async function runDismissSeen(request) {
 
 function clearOlderPreview() {
   if (!state.turnBatch?.busy) state.turnBatch = null;
-  if (state.olderBatch?.request.action === "preview") state.olderBatch = null;
+  if (state.olderBatch && state.olderBatch.request.action !== "confirm") state.olderBatch = null;
 }
 
 function olderSuggestion(older) {
@@ -1832,11 +1847,12 @@ function olderBatch(older) {
     return box;
   }
   const outcome = batch.outcome;
-  const isPreview = batch.request.action === "preview";
+  if (batch.stale) box.append(el("strong", null, S.staleReview));
+  const isPreview = batch.request.action !== "confirm";
   if (batch.error) box.append(el("p", "lane-note", batch.error));
   const items = [];
   for (const host of outcome?.hosts || []) {
-    const shown = isPreview ? host.items.filter((item) => item.status === "eligible") : host.items;
+    const shown = isPreview && !batch.stale ? host.items.filter((item) => item.status === "eligible") : host.items;
     if (!shown.length) continue;
     const counts = Object.keys(S.olderKinds).flatMap((kind) => {
       const n = shown.filter((item) => item.kind === kind).length;
@@ -1845,9 +1861,11 @@ function olderBatch(older) {
     box.append(el("strong", "project", `${host.host} · ${counts.join(" · ")}`));
     const rows = el("ul", "older-receipts");
     for (const item of shown) {
-      items.push({ host: host.host, node_id: host.node_id, item: { id: item.id, kind: item.kind, generation: item.generation } });
+      if (isPreview && item.status === "eligible") {
+        items.push({ host: host.host, node_id: host.node_id, item: { id: item.id, kind: item.kind, generation: item.generation } });
+      }
       const receipt = [item.title || item.id, item.title ? item.id : null,
-        isPreview ? null : S.olderStatuses[item.status], item.reason].filter(Boolean);
+        isPreview && !batch.stale ? null : S.olderStatuses[item.status], item.reason].filter(Boolean);
       rows.append(el("li", null, receipt.join(" · ")));
     }
     box.append(rows);
@@ -1860,10 +1878,10 @@ function olderBatch(older) {
   if (isPreview && items.length && outcome?.confirmation && canDecide()) {
     actions.append(button(S.olderApply(items.length), () => loadOlder({
       action: "confirm", items, confirmation: outcome.confirmation,
-    }, outcome.kept), "btn small"));
+    }, outcome.kept, batch.stale), "btn small"));
   }
   if (!isPreview && (batch.error || outcome?.unconfirmed > 0) && canDecide()) {
-    actions.append(button(S.retry, () => loadOlder(batch.request, batch.excluded), "btn small"));
+    actions.append(button(S.retry, () => loadOlder(batch.request, batch.excluded, batch.stale), "btn small"));
   }
   actions.append(button(isPreview ? S.cancel : S.dismissReport, () => {
     state.olderBatch = null;
@@ -1873,9 +1891,9 @@ function olderBatch(older) {
   return box;
 }
 
-async function loadOlder(request, excluded = 0) {
+async function loadOlder(request, excluded = 0, stale = false) {
   if (!canDecide()) return;
-  const batch = { request, excluded, busy: true };
+  const batch = { request, excluded, stale, busy: true };
   state.olderBatch = batch;
   render();
   try {

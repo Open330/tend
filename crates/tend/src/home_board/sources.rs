@@ -69,12 +69,20 @@ impl HomeSources {
         self
     }
 
+    #[must_use]
+    pub fn with_stale_after_days(mut self, days: std::num::NonZeroU32) -> Self {
+        self.later.stale_after = Some(time::Duration::days(i64::from(days.get())));
+        self
+    }
+
     /// Configure operator triage persistence in the daemon's own data directory.
     pub fn with_later_store(mut self, path: Option<std::path::PathBuf>) -> Result<Self, String> {
         self.people = crate::dashboard::turn_people::Store::open(
             path.as_ref().map(|p| p.with_extension("people.json")),
         )?;
+        let stale_after = self.later.stale_after;
         self.later = super::later::Store::open(path)?;
+        self.later.stale_after = stale_after;
         Ok(self)
     }
 
