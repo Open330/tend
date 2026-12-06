@@ -15,7 +15,7 @@ use super::{format_time, grouped, parse_time, str_of};
 use projects::{Activity, Snooze, Wake};
 pub(super) use seen::{current as seen_current, preview as seen_preview, rows as seen_rows};
 
-pub(super) const DEFAULT_STALE_AGE: Duration = Duration::days(7);
+const DEFAULT_STALE_AGE: Duration = Duration::days(7);
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -60,6 +60,7 @@ type Operators = HashMap<String, Marks>;
 #[derive(Clone, Default)]
 pub(super) struct Store {
     path: Option<PathBuf>,
+    pub(super) stale_after: Option<Duration>,
     operators: Arc<Mutex<Operators>>,
 }
 
@@ -73,6 +74,7 @@ impl Store {
         };
         Ok(Self {
             path,
+            stale_after: None,
             operators: Arc::new(Mutex::new(operators)),
         })
     }
@@ -83,7 +85,6 @@ impl Store {
         actor: &str,
         decide_only: bool,
         person: Option<&str>,
-        stale_after: Duration,
     ) -> Value {
         let activity = Activity::read(&board);
         if let Some(fields) = board.as_object_mut() {
@@ -101,7 +102,7 @@ impl Store {
             person,
             now,
             &activity,
-            stale_after,
+            self.stale_after.unwrap_or(DEFAULT_STALE_AGE),
         );
         if changed {
             // Hold the lock through the atomic file replacement even if the reader disconnects.
@@ -117,12 +118,7 @@ impl Store {
     }
 
     /// Counts-only diagnostics sample clock and activity without writing operator state.
-    pub(super) async fn preview(
-        &self,
-        mut board: Value,
-        actor: &str,
-        stale_after: Duration,
-    ) -> Value {
+    pub(super) async fn preview(&self, mut board: Value, actor: &str) -> Value {
         let activity = Activity::read(&board);
         let now = OffsetDateTime::now_utc();
         let mut marks = self
@@ -140,7 +136,7 @@ impl Store {
             None,
             now,
             &activity,
-            stale_after,
+            self.stale_after.unwrap_or(DEFAULT_STALE_AGE),
         );
         board
     }
@@ -1196,9 +1192,7 @@ mod tests {
 
     async fn snooze_card(store: &Store, input: &BoardInput, id: &str) {
         let raw = build(input);
-        let visible = store
-            .apply(raw.clone(), "alice", false, None, DEFAULT_STALE_AGE)
-            .await;
+        let visible = store.apply(raw.clone(), "alice", false, None).await;
         let target =
             serde_json::from_value(card(&visible, "needs_you", id)["triage"].clone()).unwrap();
         let receipts = store
@@ -1237,26 +1231,20 @@ mod tests {
                 let store = Store::default();
                 snooze_card(&store, &input, "q0-0").await;
                 input.hosts[1] = remote("online", 1);
-                let reconnected = store
-                    .apply(build(&input), "alice", false, None, DEFAULT_STALE_AGE)
-                    .await;
+                let reconnected = store.apply(build(&input), "alice", false, None).await;
                 assert_eq!(
                     card(&reconnected, "deferred", "q0-0")["snooze_wake"],
                     Value::Null,
                     "{coverage} {lane}"
                 );
                 input.hosts[1] = remote("offline", 1);
-                let offline = store
-                    .apply(build(&input), "alice", false, None, DEFAULT_STALE_AGE)
-                    .await;
+                let offline = store.apply(build(&input), "alice", false, None).await;
                 assert_eq!(
                     card(&offline, "deferred", "q0-0")["snooze_wake"],
                     Value::Null
                 );
                 input.hosts[1] = remote("online", 2);
-                let changed = store
-                    .apply(build(&input), "alice", false, None, DEFAULT_STALE_AGE)
-                    .await;
+                let changed = store.apply(build(&input), "alice", false, None).await;
                 assert_eq!(
                     card(&changed, "needs_you", "q0-0")["snooze_wake"]["reason"],
                     lane
@@ -1288,17 +1276,13 @@ mod tests {
         let store = Store::default();
         snooze_card(&store, &input, "q0-0").await;
         input.decisions[1]["queue"]["items"][0]["body"] = json!("Unrelated change");
-        let unchanged = store
-            .apply(build(&input), "alice", false, None, DEFAULT_STALE_AGE)
-            .await;
+        let unchanged = store.apply(build(&input), "alice", false, None).await;
         assert_eq!(
             card(&unchanged, "deferred", "q0-0")["snooze_wake"],
             Value::Null
         );
         input.decisions[0]["queue"]["items"][0]["body"] = json!("Same checkout change");
-        let changed = store
-            .apply(build(&input), "alice", false, None, DEFAULT_STALE_AGE)
-            .await;
+        let changed = store.apply(build(&input), "alice", false, None).await;
         assert_eq!(
             card(&changed, "needs_you", "q0-0")["snooze_wake"]["reason"],
             "your_turn"
@@ -1312,13 +1296,7 @@ mod tests {
         let store = Store::default();
         let original = build(&input);
         let visible = store
-            .apply(
-                original.clone(),
-                "alice",
-                false,
-                Some("alice"),
-                DEFAULT_STALE_AGE,
-            )
+            .apply(original.clone(), "alice", false, Some("alice"))
             .await;
         assert_eq!(visible["agent_count"], 208);
         assert_eq!(visible["counts"]["your_turn"], 73);
@@ -1338,33 +1316,19 @@ mod tests {
             .unwrap();
         assert!(receipts.iter().all(|r| r.error.is_none()));
         let snoozed = store
-            .apply(
-                original.clone(),
-                "alice",
-                true,
-                Some("alice"),
-                DEFAULT_STALE_AGE,
-            )
+            .apply(original.clone(), "alice", true, Some("alice"))
             .await;
         assert_eq!(snoozed["counts"]["your_turn"], 5);
         assert_eq!(snoozed["counts"]["deferred"], 68);
         assert!(cards(&snoozed, "needs_you").all(|c| c["mine"] == true));
         assert_eq!(
-            store
-                .apply(original, "bob", false, None, DEFAULT_STALE_AGE)
-                .await["counts"]["your_turn"],
+            store.apply(original, "bob", false, None).await["counts"]["your_turn"],
             73
         );
         input.hosts[3].state = "offline".into();
         input.decisions[3]["unavailable"] = json!(["offline"]);
         let outage = store
-            .apply(
-                build(&input),
-                "alice",
-                false,
-                Some("alice"),
-                DEFAULT_STALE_AGE,
-            )
+            .apply(build(&input), "alice", false, Some("alice"))
             .await;
         assert_eq!(outage["counts"]["coverage"], "partial");
         assert!(cards(&outage, "needs_you")
@@ -1373,19 +1337,13 @@ mod tests {
         input.decisions[3]["unavailable"] = json!([]);
         input.hosts[3].agents[45]["last_activity_at"] =
             json!(format_time(Some(now + Duration::minutes(1))));
-        let unchanged = store
-            .apply(build(&input), "alice", false, None, DEFAULT_STALE_AGE)
-            .await;
+        let unchanged = store.apply(build(&input), "alice", false, None).await;
         assert_eq!(unchanged["counts"]["deferred"], 68);
         let first = input.decisions[0]["queue"]["items"][0].clone();
         input.decisions[0]["queue"]["items"][0]["body"] = json!("Changed decision");
-        let recovered = store
-            .apply(build(&input), "alice", false, None, DEFAULT_STALE_AGE)
-            .await;
+        let recovered = store.apply(build(&input), "alice", false, None).await;
         input.decisions[0]["queue"]["items"][0] = first;
-        let reverted = store
-            .apply(build(&input), "alice", false, None, DEFAULT_STALE_AGE)
-            .await;
+        let reverted = store.apply(build(&input), "alice", false, None).await;
         assert_eq!(reverted["counts"]["deferred"], 0);
         assert_eq!(
             cards(&reverted, "needs_you")
@@ -1435,15 +1393,9 @@ mod tests {
             .await
             .unwrap();
         let reopened = Store::open(Some(path)).unwrap();
-        let operate = reopened
-            .apply(board.clone(), "alice", false, None, DEFAULT_STALE_AGE)
-            .await;
-        let decide = reopened
-            .apply(board.clone(), "alice", true, None, DEFAULT_STALE_AGE)
-            .await;
-        let other = reopened
-            .apply(board.clone(), "bob", false, None, DEFAULT_STALE_AGE)
-            .await;
+        let operate = reopened.apply(board.clone(), "alice", false, None).await;
+        let decide = reopened.apply(board.clone(), "alice", true, None).await;
+        let other = reopened.apply(board.clone(), "bob", false, None).await;
         assert_eq!(operate["counts"]["your_turn"], 3);
         assert_eq!(decide["counts"]["your_turn"], 3);
         assert_eq!(other["counts"]["your_turn"], 4);
@@ -1457,9 +1409,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            reopened
-                .apply(board, "alice", false, None, DEFAULT_STALE_AGE)
-                .await["counts"]["deferred"],
+            reopened.apply(board, "alice", false, None).await["counts"]["deferred"],
             0
         );
     }
