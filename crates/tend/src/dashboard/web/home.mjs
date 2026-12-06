@@ -41,6 +41,8 @@ const state = {
   turnFilter: "all",
   allTurns: false,
   olderBatch: null,
+  /// Dismiss seen on the Older fold: { busy } | { outcome } | { error }.
+  dismissSeen: null,
   turnBatch: null,
   collapsedTurn: new Set(),
   olderSuggestion: null,
@@ -1584,6 +1586,10 @@ function renderLane(lane, data) {
     if (state.board?.bulkOlder && ((open.older && data.older?.length && canDecide()) || state.olderBatch)) {
       body.append(olderBatch(data.older || []));
     }
+    if (state.board?.dismissSeen && canDecide() && state.route === "home") {
+      const row = dismissSeenRow(data.older || []);
+      if (row) body.append(row);
+    }
     const deferred = data.deferred || [];
     const overdue = data.overdue || [];
     if (deferred.length || overdue.length) {
@@ -1732,6 +1738,55 @@ function cantAnswerReport() {
     render();
   }, "btn ghost small"));
   return box;
+}
+
+/// "Dismiss seen": fold the Older cards shown until they change, with a
+/// receipt per card and Undo. Nothing is answered or closed.
+function dismissSeenRow(older) {
+  const current = state.dismissSeen;
+  const targets = older
+    .filter((unit) => unit.laterID && unit.laterRevision)
+    .map((unit) => ({ kind: "card", id: unit.laterID, revision: unit.laterRevision }));
+  if (!targets.length && !current) return null;
+  const box = el("div", "dismiss-seen");
+  if (current?.outcome) {
+    const outcome = current.outcome;
+    const line = el("p", "result ok");
+    line.setAttribute("role", "status");
+    line.append(icon("check"), el("span", null, outcome.restored
+      ? S.dismissRestored(outcome.restored)
+      : S.dismissedSeen(outcome.dismissed, outcome.kept)));
+    box.append(line);
+    const list = el("ul", "dismiss-receipts");
+    for (const item of outcome.items || []) {
+      const word = { dismissed: S.receiptDismissed, kept: S.receiptKept, restored: S.receiptRestored }[item.status] || item.status;
+      list.append(el("li", null, `${word} · ${item.title || item.id}${item.reason ? ` — ${item.reason}` : ""}`));
+    }
+    box.append(list);
+    if (outcome.batch) box.append(button(S.undo, () => runDismissSeen({ action: "undo", batch: outcome.batch }), "btn small ghost"));
+  }
+  if (current?.error) box.append(el("p", "result error", current.error));
+  if (targets.length) {
+    const action = button(current?.busy ? S.sending : S.dismissSeen(targets.length),
+      () => runDismissSeen({ action: "dismiss", targets }), "btn small ghost");
+    action.disabled = current?.busy === true;
+    box.append(action);
+  }
+  return box;
+}
+
+async function runDismissSeen(request) {
+  if (state.dismissSeen?.busy) return;
+  state.dismissSeen = { busy: true };
+  render();
+  try {
+    state.dismissSeen = { outcome: await write("/api/home/dismiss-seen", request) };
+  } catch (error) {
+    if (error.auth) return lostAccess(error);
+    state.dismissSeen = { error: error.message };
+  }
+  render();
+  refresh();
 }
 
 function clearOlderPreview() {

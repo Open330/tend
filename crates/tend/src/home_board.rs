@@ -2609,6 +2609,7 @@ pub fn host_from_snapshot(snapshot: &Value) -> BoardHost {
     }
 }
 
+pub mod dismiss;
 #[cfg(feature = "dashboard")]
 mod later;
 pub mod triage;

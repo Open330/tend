@@ -194,7 +194,16 @@ pub(crate) fn render_triage(
     terminal_width: usize,
     raw: bool,
 ) -> String {
-    let triage = triage(agents, now);
+    let mut triage = triage(agents, now);
+    // Unknown rows the person dismissed stay folded until they change.
+    let hidden_unknown = decisions.board.as_ref().map_or(0, |board| {
+        let before = triage.unknown.len();
+        triage.unknown.retain(|agent| {
+            board["dismissed_agents"][agent.session_id.as_str()]
+                != tend::home_board::dismiss::agent_revision(agent).as_str()
+        });
+        before - triage.unknown.len()
+    });
     let (mut table, layout, name_width, prompt_width) = status_tree_table(theme, terminal_width);
     let agent_row = |agent: &Agent| -> Vec<Cell> {
         let state = if agent.awaiting_reply().is_some() {
@@ -386,6 +395,7 @@ pub(crate) fn render_triage(
             }
         }
     }
+    push_dismiss_seen(&mut out, decisions, triage.unknown.len(), hidden_unknown);
     let idle_sessions = if triage.earlier > 0 && !panes.is_empty() {
         let topology = crate::status_handlers::status_json(
             agents,
@@ -469,6 +479,27 @@ pub(crate) fn folded_cards(board: &serde_json::Value) -> String {
         }
     }
     out
+}
+
+/// The Dismiss seen offer while Older or Unknown rows show, and the count
+/// of rows already folded.
+fn push_dismiss_seen(out: &mut String, decisions: &Decisions, unknown: usize, hidden: usize) {
+    let Some(board) = decisions
+        .board
+        .as_ref()
+        .filter(|board| board["dismiss_seen"] == true)
+    else {
+        return;
+    };
+    let older = board["counts"]["older"].as_u64().unwrap_or(0);
+    let dismissed = board["counts"]["dismissed"].as_u64().unwrap_or(0)
+        + u64::try_from(hidden).unwrap_or(u64::MAX);
+    if dismissed > 0 {
+        let _ = writeln!(out, "Dismissed ({dismissed}): back when they change");
+    }
+    if older > 0 || unknown > 0 {
+        out.push_str("Seen the Older and Unknown rows? `tend status --dismiss-seen` folds them\n");
+    }
 }
 
 pub(crate) fn idle_session_label(count: usize) -> String {
@@ -583,6 +614,54 @@ mod tests {
         assert!(output.contains("Working (1)"), "{output}");
         assert!(output.contains("Unknown (1)"), "{output}");
         assert!(output.contains("tend doctor --observe"), "{output}");
+    }
+
+    #[test]
+    fn a_dismissed_unknown_row_stays_folded_until_it_changes() {
+        let now = OffsetDateTime::now_utc();
+        let mut silent = agent("silent", AgentState::Working, Duration::hours(50), "resume");
+        silent.working_unverified_since = Some(now - Duration::minutes(5));
+        let panes = [crate::tests::pane("%1", "project")];
+        let board = |revision: String| Decisions {
+            board: Some(serde_json::json!({
+                "dismiss_seen": true,
+                "counts": {"older": 0, "dismissed": 2},
+                "cards": {},
+                "dismissed_agents": {"silent": revision},
+            })),
+            ..Decisions::default()
+        };
+        let render = |agent: &Agent, decisions: &Decisions| {
+            render_triage(
+                std::slice::from_ref(agent),
+                &panes,
+                decisions,
+                now,
+                CliTheme::plain(),
+                120,
+                false,
+            )
+        };
+        let folded = render(
+            &silent,
+            &board(tend::home_board::dismiss::agent_revision(&silent)),
+        );
+        assert!(!folded.contains("Unknown (1)"), "{folded}");
+        assert!(
+            folded.contains("Dismissed (3): back when they change"),
+            "{folded}"
+        );
+        assert!(!folded.contains("--dismiss-seen"), "{folded}");
+
+        // New activity: a new revision, and the row is back with the offer.
+        silent.last_activity_at = now;
+        let back = render(&silent, &board("old".into()));
+        assert!(back.contains("Unknown (1)"), "{back}");
+        assert!(back.contains("Dismissed (2)"), "{back}");
+        assert!(
+            back.contains("`tend status --dismiss-seen` folds them"),
+            "{back}"
+        );
     }
 
     #[test]

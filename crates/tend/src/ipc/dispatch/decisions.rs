@@ -243,6 +243,27 @@ pub(super) async fn handle(
             }
         }
         #[cfg(feature = "dashboard")]
+        RequestBody::HomeDismissSeen { request } => {
+            *kind = "home_dismiss_seen";
+            if let Some(error) = refuse_agent_caller(ctx, conn, "Dismiss seen").await {
+                return Ok(Flow::Respond(Response::err(error)));
+            }
+            match &ctx.home_state {
+                Some(state) => match Box::pin(crate::dashboard::dismiss_seen::run(
+                    state, "owner", false, request,
+                ))
+                .await
+                {
+                    Ok(outcome) => Response {
+                        home_dismiss_seen: Some(Box::new(outcome)),
+                        ..Response::ok()
+                    },
+                    Err(error) => Response::err(error),
+                },
+                None => Response::err("Home is not available"),
+            }
+        }
+        #[cfg(feature = "dashboard")]
         RequestBody::HomeWhy { hosts } => {
             *kind = "home_why";
             match &ctx.home_state {

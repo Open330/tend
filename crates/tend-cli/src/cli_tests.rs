@@ -1968,8 +1968,30 @@ fn status_json_cli_flag_parses_and_conflicts_with_theme() {
             all: false,
             flat: false,
             verbose: false,
+            dismiss_seen: false,
+            undo_dismiss: None,
         }
     ));
+    assert!(matches!(
+        Args::try_parse_from(["tend", "status", "--dismiss-seen", "--json"])
+            .unwrap()
+            .cmd,
+        Some(Cmd::Status {
+            dismiss_seen: true,
+            json: true,
+            ..
+        })
+    ));
+    assert!(matches!(
+        Args::try_parse_from(["tend", "status", "--undo-dismiss", "b1"])
+            .unwrap()
+            .cmd,
+        Some(Cmd::Status { undo_dismiss: Some(ref batch), .. }) if batch == "b1"
+    ));
+    assert!(Args::try_parse_from(["tend", "status", "--dismiss-seen", "--all"]).is_err());
+    assert!(
+        Args::try_parse_from(["tend", "status", "--dismiss-seen", "--undo-dismiss", "b1"]).is_err()
+    );
     assert!(matches!(
         Args::try_parse_from(["tend", "status", "--json", "--expand-turn"])
             .unwrap()

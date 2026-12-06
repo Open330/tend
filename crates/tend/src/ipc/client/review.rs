@@ -64,6 +64,16 @@ impl Client {
             .await
     }
 
+    /// Dismiss seen: preview, dismiss exactly the rows shown, or undo.
+    pub async fn home_dismiss_seen(
+        &self,
+        request: &crate::home_board::dismiss::Request,
+    ) -> Result<crate::home_board::dismiss::Outcome, RuntimeError> {
+        let request = serde_json::json!({"protocol": PROTOCOL_VERSION, "kind": "home_dismiss_seen", "request": request});
+        self.older_response(&request, "home_dismiss_seen", Duration::from_secs(35))
+            .await
+    }
+
     pub async fn home_outside(
         &self,
         change: &crate::collaboration::outside::Change,

@@ -173,6 +173,11 @@ pub(super) enum RequestBody {
     HomeTriage {
         request: crate::home_board::triage::Batch,
     },
+    /// Dismiss seen: fold the Older and Unknown rows, or undo one dismissal.
+    #[cfg(feature = "dashboard")]
+    HomeDismissSeen {
+        request: crate::home_board::dismiss::Request,
+    },
     #[cfg(feature = "dashboard")]
     HomeOutside {
         request: collaboration::outside::Change,
@@ -1425,6 +1430,8 @@ pub(super) const CAPABILITIES: &[&str] = &[
     "home_older_v1",
     #[cfg(feature = "dashboard")]
     "home_why_v1",
+    #[cfg(feature = "dashboard")]
+    crate::home_board::dismiss::CAPABILITY,
     collaboration::older::CAPABILITY,
     #[cfg(unix)]
     collaboration::outside::CAPABILITY,
@@ -1737,6 +1744,8 @@ pub struct Response {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_triage: Option<Box<[crate::home_board::triage::Receipt]>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_dismiss_seen: Option<Box<crate::home_board::dismiss::Outcome>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_older: Option<Box<collaboration::older::Outcome>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_older: Option<Box<[collaboration::older::Receipt]>>,
@@ -1904,6 +1913,7 @@ impl Response {
             home_turn: None,
             home_older: None,
             home_triage: None,
+            home_dismiss_seen: None,
             decision_older: None,
             decision_history: None,
             system_ask_cleanup: None,

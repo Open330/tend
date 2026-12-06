@@ -37,6 +37,10 @@ pub struct HomeSources {
     later: super::later::Store,
     #[cfg(feature = "dashboard")]
     pub(crate) people: crate::dashboard::turn_people::Store,
+    /// Serializes Dismiss seen from its board read to its write, so an
+    /// older read never prunes or overwrites a newer dismissal.
+    #[cfg(feature = "dashboard")]
+    pub(crate) dismiss_lock: Arc<Mutex<()>>,
 }
 
 impl HomeSources {
@@ -103,6 +107,28 @@ impl HomeSources {
         raw: &Value,
     ) -> Result<Vec<super::triage::Receipt>, String> {
         self.later.snooze(board, actor, cards, raw).await
+    }
+
+    /// Dismiss seen on this projected board: preview, dismiss or undo.
+    pub(crate) async fn dismiss_seen(
+        &self,
+        board: &Value,
+        agents: Option<&[crate::state::Agent]>,
+        actor: &str,
+        request: super::dismiss::Request,
+    ) -> Result<super::dismiss::Outcome, String> {
+        use super::dismiss::Request;
+        let rows = super::later::seen_rows(board, agents);
+        let current = super::later::seen_current(board, agents);
+        match request {
+            Request::Preview => Ok(super::later::seen_preview(&rows)),
+            Request::Dismiss { targets } => {
+                self.later
+                    .dismiss_seen(actor, &rows, current, targets)
+                    .await
+            }
+            Request::Undo { batch } => self.later.undo_seen(actor, current, &batch).await,
+        }
     }
 
     pub(crate) async fn record_later(

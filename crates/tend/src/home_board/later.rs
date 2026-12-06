@@ -9,9 +9,11 @@ use time::{Duration, OffsetDateTime};
 use tokio::sync::Mutex;
 
 mod projects;
+mod seen;
 use super::triage::{Receipt, Target};
 use super::{format_time, grouped, parse_time, str_of};
 use projects::{Activity, Snooze, Wake};
+pub(super) use seen::{current as seen_current, preview as seen_preview, rows as seen_rows};
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -35,13 +37,19 @@ pub struct LaterRequest {
     pub tomorrow: Option<OffsetDateTime>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Mark {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     snooze: Option<Snooze>,
     revision: String,
     #[serde(with = "time::serde::rfc3339::option")]
     until: Option<OffsetDateTime>,
+    /// Dismiss seen: the dismissal that set this mark, for Undo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    batch: Option<String>,
+    /// Dismiss seen: the row's title when it was dismissed, for receipts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
 }
 
 type Marks = HashMap<String, Mark>;
@@ -159,9 +167,8 @@ impl Store {
             updated.entry(actor).or_default().insert(
                 "suggest:older".into(),
                 Mark {
-                    snooze: None,
-                    revision: String::new(),
                     until: Some(now + Duration::days(1)),
+                    ..Mark::default()
                 },
             );
             store.persist(&updated).await?;
@@ -203,6 +210,7 @@ impl Store {
                     snooze: Some(snooze),
                     revision: stamp.to_owned(),
                     until: Some(until),
+                    ..Mark::default()
                 })
             });
             let error = if let Some(mark) = mark {
@@ -306,7 +314,7 @@ impl Store {
                     Mark {
                         revision,
                         until,
-                        snooze: None,
+                        ..Mark::default()
                     },
                 );
             } else {
@@ -659,6 +667,7 @@ fn card_deferral<'a>(
     }))
 }
 
+#[allow(clippy::too_many_lines)]
 fn apply_projection(
     board: &mut Value,
     marks: Option<&Marks>,
@@ -679,6 +688,7 @@ fn apply_projection(
     let mut older_count = 0;
     let mut overdue_count = 0;
     let mut cant_answer = 0;
+    let mut dismissed = Vec::new();
     for card in cards(board, "needs_you").chain(cards(board, "fyi")) {
         if !visible(card, decide_only) {
             continue;
@@ -701,6 +711,13 @@ fn apply_projection(
         }
         let project = project_id(&card).and_then(|id| projects.get(id));
         attach_triage(&mut card, project, decide_only, now);
+        if seen::hides(marks, &card) {
+            if older(&card, now) {
+                card["older"] = json!(true);
+            }
+            dismissed.push(project_for_scope(card, decide_only));
+            continue;
+        }
         let mark = card_deferral(&mut card, marks, now);
         if waits_outside(&card, now) {
             waiting.push(project_for_scope(card, decide_only));
@@ -766,6 +783,11 @@ fn apply_projection(
     board["lanes"]["fyi"] = lane(fyi, fyi_count);
     board["lanes"]["deferred"] = lane(deferred, deferred_count);
     board["lanes"]["needs_account"] = lane(account, account_count);
+    board["dismiss_seen"] = json!(true);
+    board["counts"]["dismissed"] = json!(dismissed.len());
+    let dismissed_count = dismissed.len();
+    board["lanes"]["dismissed"] = lane(dismissed, dismissed_count);
+    board["dismissed_agents"] = seen::agents(marks);
 }
 
 /// Wire projection for local Home clients, the fleet status table,
@@ -783,6 +805,7 @@ pub fn turn_summary(board: &Value, details: bool) -> Value {
         "deferred",
         "needs_account",
         "waiting_on_you",
+        "dismissed",
     ]
     .into_iter()
     .flat_map(|lane| {
@@ -850,6 +873,7 @@ pub fn turn_summary(board: &Value, details: bool) -> Value {
         .collect();
     json!({
         "bulk_older": board["bulk_older"], "older_suggestions": board["older_suggestions"],
+        "dismiss_seen": board["dismiss_seen"], "dismissed_agents": board["dismissed_agents"],
         "batch_triage": board["batch_triage"], "counts": board["counts"], "cards": cards, "partial_hosts": partial_hosts,
         "has_remote_hosts": has_remote_hosts, "local_partial": local_partial,
     })
@@ -1034,9 +1058,9 @@ mod tests {
         let mut marks = Marks::from([(
             authority.to_owned(),
             Mark {
-                snooze: None,
                 revision: revision(ask),
                 until: Some(now + Duration::hours(1)),
+                ..Mark::default()
             },
         )]);
         let mut deferred = board.clone();
@@ -1329,6 +1353,205 @@ mod tests {
             reopened.apply(board, "alice", false, None).await["counts"]["deferred"],
             0
         );
+    }
+
+    /// Dismiss seen folds Older cards and Unknown agents at the revision
+    /// shown, Undo brings exactly that batch back, and a change brings a
+    /// dismissed row back on its own.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn dismiss_seen_folds_older_and_unknown_until_they_change_and_undo_restores() {
+        use crate::home_board::dismiss::{Kind, Status, Target};
+        let (board, _) = fixture();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("later.json");
+        let store = Store::open(Some(path.clone())).unwrap();
+        let shown = store.apply(board.clone(), "owner", false, None).await;
+        let older = shown["counts"]["older"].as_u64().unwrap();
+        assert!(older > 0, "{}", shown["counts"]);
+        let now = OffsetDateTime::now_utc();
+        let mut silent = crate::agent_locator::tests::agent("silent", None);
+        silent.state_entered_at = now - Duration::hours(50);
+        silent.last_activity_at = now - Duration::hours(50);
+        silent.working_unverified_since = Some(now - Duration::hours(1));
+        let busy = crate::agent_locator::tests::agent("busy", None);
+        let agents = vec![silent.clone(), busy];
+
+        let rows = seen_rows(&shown, Some(&agents));
+        let preview = seen_preview(&rows);
+        let mut targets = preview.eligible();
+        assert_eq!(targets.len(), usize::try_from(older).unwrap() + 1);
+        assert!(targets
+            .iter()
+            .any(|t| t.kind == Kind::Agent && t.id == "silent"));
+        assert!(!targets.iter().any(|t| t.id == "busy"));
+        // One row read before it changed is kept, with a reason.
+        targets.push(Target {
+            kind: Kind::Card,
+            id: "gone".into(),
+            revision: "r".into(),
+        });
+        let outcome = store
+            .dismiss_seen(
+                "owner",
+                &rows,
+                seen_current(&shown, Some(&agents)),
+                targets.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.kept, 1);
+        assert_eq!(outcome.dismissed, usize::try_from(older).unwrap() + 1);
+        let batch = outcome.batch.clone().unwrap();
+        assert!(outcome
+            .items
+            .iter()
+            .filter(|item| item.status == Status::Dismissed)
+            .all(|item| item.title.is_some()));
+        // The same rows again (a second click, a second client): kept.
+        let again = store
+            .dismiss_seen("owner", &rows, seen_current(&shown, Some(&agents)), targets)
+            .await
+            .unwrap();
+        assert_eq!(again.dismissed, 0);
+        assert!(again.batch.is_none());
+        assert!(again
+            .items
+            .iter()
+            .filter(|item| item.target.id != "gone")
+            .all(|item| item.reason.as_deref() == Some("already dismissed")));
+
+        // Persisted, and only for this operator.
+        let reopened = Store::open(Some(path)).unwrap();
+        let folded = reopened.apply(board.clone(), "owner", false, None).await;
+        assert_eq!(folded["counts"]["older"], 0);
+        assert_eq!(folded["counts"]["dismissed"], older);
+        assert_eq!(
+            folded["counts"]["your_turn"].as_u64().unwrap() + older,
+            shown["counts"]["your_turn"].as_u64().unwrap()
+                + cards(&shown, "fyi").filter(|c| c["older"] == true).count() as u64
+        );
+        assert_eq!(
+            folded["dismissed_agents"]["silent"],
+            crate::home_board::dismiss::agent_revision(&silent)
+        );
+        let other = reopened.apply(board.clone(), "bob", false, None).await;
+        assert_eq!(other["counts"]["older"], older);
+        let summary = turn_summary(&folded, false);
+        assert!(summary["cards"]
+            .as_object()
+            .unwrap()
+            .values()
+            .any(|card| card["lane"] == "dismissed" && card["counted"] == false));
+
+        // New activity on a dismissed ask brings it back.
+        let mut changed = board.clone();
+        let target = cards(&shown, "needs_you")
+            .find(|card| card["older"] == true)
+            .unwrap()["entry"]["request_id"]
+            .clone();
+        for lane in ["needs_you", "fyi"] {
+            for group in changed["lanes"][lane]["groups"]
+                .as_array_mut()
+                .into_iter()
+                .flatten()
+            {
+                for item in group["items"].as_array_mut().into_iter().flatten() {
+                    if item["entry"]["request_id"] == target {
+                        item["entry"]["generation"] = json!(99);
+                    }
+                }
+            }
+        }
+        let back = reopened.apply(changed, "owner", false, None).await;
+        assert_eq!(back["counts"]["older"], 1);
+
+        // Undo restores the batch, once; the row that changed is already
+        // back and says so.
+        let undone = reopened
+            .undo_seen("owner", seen_current(&back, Some(&agents)), &batch)
+            .await
+            .unwrap();
+        assert_eq!(undone.restored, outcome.dismissed - 1);
+        assert_eq!(undone.kept, 1);
+        assert!(undone
+            .items
+            .iter()
+            .any(|item| item.reason.as_deref() == Some("changed since; already showing")));
+        assert!(reopened
+            .undo_seen("owner", seen_current(&back, Some(&agents)), &batch)
+            .await
+            .is_err());
+        let restored = reopened.apply(board, "owner", false, None).await;
+        assert_eq!(restored["counts"]["older"], older);
+        assert_eq!(restored["counts"]["dismissed"], 0);
+        assert_eq!(restored["dismissed_agents"], json!({}));
+    }
+
+    /// A second dismissal keeps the first one's folded rows, and each
+    /// batch undoes only its own.
+    #[tokio::test]
+    async fn successive_dismissals_keep_each_other_and_undo_independently() {
+        use crate::home_board::dismiss::Kind;
+        let (board, _) = fixture();
+        let store = Store::default();
+        let now = OffsetDateTime::now_utc();
+        let mut silent = crate::agent_locator::tests::agent("silent", None);
+        silent.state_entered_at = now - Duration::hours(50);
+        silent.last_activity_at = now - Duration::hours(50);
+        silent.working_unverified_since = Some(now - Duration::hours(1));
+        let agents = vec![silent];
+
+        let shown = store.apply(board.clone(), "owner", false, None).await;
+        let older = shown["counts"]["older"].clone();
+        let rows = seen_rows(&shown, Some(&agents));
+        let cards_only: Vec<_> = seen_preview(&rows)
+            .eligible()
+            .into_iter()
+            .filter(|t| t.kind == Kind::Card)
+            .collect();
+        let first = store
+            .dismiss_seen(
+                "owner",
+                &rows,
+                seen_current(&shown, Some(&agents)),
+                cards_only,
+            )
+            .await
+            .unwrap();
+
+        // The cards now sit in the dismissed lane, not in this read's rows.
+        let folded = store.apply(board.clone(), "owner", false, None).await;
+        let rows = seen_rows(&folded, Some(&agents));
+        assert_eq!(rows.len(), 1, "only the agent is left to dismiss");
+        let second = store
+            .dismiss_seen(
+                "owner",
+                &rows,
+                seen_current(&folded, Some(&agents)),
+                seen_preview(&rows).eligible(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.dismissed, 1);
+        let both = store.apply(board.clone(), "owner", false, None).await;
+        assert_eq!(both["counts"]["dismissed"], older);
+        assert_eq!(both["counts"]["older"], 0);
+        assert!(both["dismissed_agents"]["silent"].is_string());
+
+        // Undo the first: the cards come back, the agent stays folded.
+        let undone = store
+            .undo_seen(
+                "owner",
+                seen_current(&both, Some(&agents)),
+                first.batch.as_deref().unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(undone.restored, first.dismissed);
+        let after = store.apply(board, "owner", false, None).await;
+        assert_eq!(after["counts"]["older"], older);
+        assert!(after["dismissed_agents"]["silent"].is_string());
     }
 
     #[test]
