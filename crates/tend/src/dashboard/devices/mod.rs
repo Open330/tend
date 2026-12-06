@@ -187,10 +187,11 @@ pub(in crate::dashboard) struct Device {
     /// before then. `None`: the token lasts as long as the device.
     #[serde(skip)]
     access_expires_at: Option<i64>,
-    /// The refresh token this one replaced and when, in memory only: its
-    /// reuse after [`refresh::REUSE_GRACE`] revokes the device.
+    /// Every refresh token this device's current one replaced, hashed, and
+    /// when (persisted): presenting one after [`refresh::REUSE_GRACE`]
+    /// revokes the device.
     #[serde(skip)]
-    previous_refresh: Option<([u8; 32], i64)>,
+    retired_refresh: Vec<([u8; 32], i64)>,
 }
 
 impl Device {
@@ -638,7 +639,7 @@ impl Devices {
             token_hash: sha256(&token),
             refresh_hash: None,
             access_expires_at: None,
-            previous_refresh: None,
+            retired_refresh: Vec::new(),
         };
         let stored = match self.storage() {
             Ok(Some(storage)) => storage.insert(&device),

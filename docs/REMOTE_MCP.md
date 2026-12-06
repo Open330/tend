@@ -123,11 +123,13 @@ Restart `tendd`.
   store, and every paired device (phones included) stops working until you
   return to the new binary (or move the store aside and pair again).
   `decide` and `operate` clients do not raise the version, and the new
-  `client`, `refresh_hash` and `access_expires_at` columns are additive, so
-  an older tendd still opens a store that only ever held those. Such a
-  tendd neither refreshes nor expires access tokens early: a client's last
-  access token then works until its device ends, and its refresh fails, so
-  it connects again once that token is rejected.
+  `client` column is additive, so an older tendd still opens a store that
+  only ever held those.
+- Likewise, the first client issued a **refresh token** raises the store to
+  schema version **4**, and it stays there: a tendd without refresh tokens
+  (which would ignore the one-hour access token expiry) refuses the store
+  rather than accept an expired access token again. Rolling back past this
+  release then needs the store moved aside (every device pairs again).
 
 ## Where the credential lives
 
@@ -213,10 +215,13 @@ token *and* a new refresh token:
   and the scope as it is now (after **Limit**, `decide`); a `scope`
   parameter is ignored and nothing is ever widened. Nothing new appears in
   Access; the row's *last used* moves.
-- **Rotation, once.** Both old tokens stop working at once. The replaced
-  refresh token presented again more than 60 s later (a leak, or a confused
-  client) **removes the device** (`mcp_refresh_reused`); within 60 s (a
-  client retrying a request whose answer it lost) it is only refused.
+- **Rotation, once.** Both old tokens stop working at once. Every refresh
+  token a device's current one replaced stays known (hashed, in the store,
+  across restarts, until the device is removed). Any of them presented
+  again by the same client more than 60 s after it was replaced (a leak,
+  or a confused client) **removes the device** and so the whole token
+  family (`mcp_refresh_reused`); within 60 s (a client retrying a request
+  whose answer it lost), or from another client, it is only refused.
 - **Bound to the client.** The refresh request must name the same
   `client_id` (in the form, or as the HTTP Basic user) the device was
   issued to.
@@ -269,4 +274,7 @@ before.
   `mcp_code_expired`, `mcp_tool`, plus the device routes' own lines and
   `device_read_refused`.
 - A store holding a `read` client is marked schema version 3, so an older
-  `tendd` refuses it rather than reading `read` as `decide`.
+  `tendd` refuses it rather than reading `read` as `decide`; one that ever
+  held a refreshable client is marked 4, for the same reason.
+- `client_id`s carry a random value per registration: two registrations
+  with the same metadata are two clients with two secrets.

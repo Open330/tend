@@ -12,10 +12,12 @@
 //! [`IDLE_EXPIRY`] after its last use (a refresh counts as a use), and
 //! removing it in **Access** voids its refresh token with its row.
 //!
-//! A refresh token works once. Presenting the one it replaced again is the
-//! sign of a leak (RFC 9700 §4.14.2): after [`REUSE_GRACE`] (which absorbs
-//! a client's own retry of a request whose answer it lost), the caller
-//! removes the device.
+//! A refresh token works once. Every token a device's refresh token
+//! replaced stays known (hashed, in the store, for the life of the device),
+//! and presenting any of them again, by the client the device was issued
+//! to, is the sign of a leak (RFC 9700 §4.14.2): after [`REUSE_GRACE`]
+//! (which absorbs a client's own retry of a request whose answer it lost),
+//! the caller removes the device, and with it the whole token family.
 #[cfg(doc)]
 use super::IDLE_EXPIRY;
 use super::{now_unix, random_secret, same, sha256, Device, Devices, MAX_LIFETIME};
@@ -69,7 +71,7 @@ impl Devices {
         let refresh_hash = sha256(&refresh);
         let until = access_until(&device, at);
         if let Some(storage) = self.storage()? {
-            storage.set_tokens(id, &device.token_hash, &refresh_hash, until, at)?;
+            storage.set_tokens(id, &device.token_hash, &refresh_hash, until, at, None)?;
         }
         let mut registry = self.registry();
         let Some(device) = registry.devices.iter_mut().find(|device| device.id == id) else {
@@ -98,14 +100,20 @@ impl Devices {
                 .iter()
                 .find(|device| device.refresh_hash.is_some_and(|h| same(&h, &hash)));
             let Some(device) = current else {
-                let replaced = registry.devices.iter().find_map(|device| {
-                    device
-                        .previous_refresh
-                        .filter(|(old, _)| same(old, &hash))
-                        .map(|(_, rotated)| (device.id.clone(), rotated))
-                });
+                // A retired token of this client's device: a replay.
+                let replaced = registry
+                    .devices
+                    .iter()
+                    .filter(|device| device.client.as_deref() == Some(client))
+                    .find_map(|device| {
+                        device
+                            .retired_refresh
+                            .iter()
+                            .find(|(old, _)| same(old, &hash))
+                            .map(|(_, retired)| (device.id.clone(), *retired))
+                    });
                 return match replaced {
-                    Some((id, rotated)) if at - rotated >= REUSE_GRACE => Refresh::Reused(id),
+                    Some((id, retired)) if at - retired >= REUSE_GRACE => Refresh::Reused(id),
                     _ => Refresh::Invalid,
                 };
             };
@@ -119,9 +127,14 @@ impl Devices {
         let (token_hash, refresh_hash) = (sha256(&token), sha256(&refresh));
         let until = access_until(&device, at);
         let stored = match self.storage() {
-            Ok(Some(storage)) => {
-                storage.set_tokens(&device.id, &token_hash, &refresh_hash, until, at)
-            }
+            Ok(Some(storage)) => storage.set_tokens(
+                &device.id,
+                &token_hash,
+                &refresh_hash,
+                until,
+                at,
+                Some(&hash),
+            ),
             Ok(None) => Ok(()),
             Err(error) => Err(error),
         };
@@ -139,7 +152,7 @@ impl Devices {
         };
         entry.token_hash = token_hash;
         entry.refresh_hash = Some(refresh_hash);
-        entry.previous_refresh = Some((hash, at));
+        entry.retired_refresh.push((hash, at));
         entry.access_expires_at = Some(until);
         entry.last_seen_at = at;
         Refresh::Issued(Box::new(entry.clone()), token, refresh, until - at)
@@ -156,8 +169,8 @@ impl Devices {
             .find(|device| device.id == id)
         {
             device.access_expires_at = device.access_expires_at.map(|t| t - seconds);
-            if let Some((_, rotated)) = &mut device.previous_refresh {
-                *rotated -= seconds;
+            for (_, retired) in &mut device.retired_refresh {
+                *retired -= seconds;
             }
         }
     }

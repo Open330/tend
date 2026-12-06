@@ -1445,17 +1445,10 @@ async fn a_confidential_client_must_present_its_secret() {
         form
     };
     // No secret, a wrong one, another client's: 401, the code untouched.
-    // (A registration is stateless: the same metadata is the same client,
-    // so the other one differs in name.)
-    let other = post_json(
-        &app,
-        "/oauth/register",
-        None,
-        &json!({"client_name": "Other", "redirect_uris": [REDIRECT],
-                "token_endpoint_auth_method": "client_secret_post"}),
-    )
-    .await;
-    let other_secret = other.json()["client_secret"].as_str().unwrap().to_owned();
+    // Another registration with the very same metadata is another client,
+    // with its own id and secret.
+    let (other_id, other_secret) = register_confidential(&app, "client_secret_post").await;
+    assert_ne!(other_id, client_id);
     assert_ne!(other_secret, secret);
     for extra in [
         vec![],
@@ -1636,9 +1629,14 @@ async fn a_refresh_rotates_both_tokens_and_keeps_the_device() {
         StatusCode::OK
     );
 
-    // The replaced one again, later: a leak. The device is revoked.
+    // A token retired two rotations ago, later: a leak. Presented by
+    // another client it is only refused; by its own, the device (the whole
+    // token family) is revoked.
     state.devices.age_tokens(&id, 120);
-    let reply = refresh(&app, &second, &client_id).await;
+    let reply = refresh(&app, &first, &other).await;
+    assert_eq!(reply.json()["error"], "invalid_grant");
+    assert_eq!(state.devices.list().len(), 1);
+    let reply = refresh(&app, &first, &client_id).await;
     assert_eq!(reply.json()["error"], "invalid_grant");
     assert!(state.devices.list().is_empty());
     assert_eq!(
@@ -1710,9 +1708,10 @@ async fn refresh_tokens_survive_a_restart_hashed() {
         .windows(first.len())
         .any(|window| window == first.as_bytes()));
     let mut state = state_with(true);
-    state.devices = crate::dashboard::devices::Devices::open(Some(path))
+    state.devices = crate::dashboard::devices::Devices::open(Some(path.clone()))
         .await
         .unwrap();
+    let devices = state.devices.clone();
     let app = router(state);
     let reply = refresh(&app, &first, &client_id).await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
@@ -1720,6 +1719,31 @@ async fn refresh_tokens_survive_a_restart_hashed() {
     assert_eq!(
         rpc(&app, &access, "ping", json!({})).await.status,
         StatusCode::OK
+    );
+    drop(app);
+    drop(devices);
+    // The store is fenced: a tendd without refresh tokens refuses it.
+    let version: i64 = rusqlite::Connection::open(&path)
+        .unwrap()
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 4);
+    // After another restart the retired token is still known: its replay
+    // revokes the device.
+    let mut state = state_with(true);
+    state.devices = crate::dashboard::devices::Devices::open(Some(path))
+        .await
+        .unwrap();
+    let id = state.devices.list()[0].id.clone();
+    state.devices.age_tokens(&id, 120);
+    let devices = state.devices.clone();
+    let app = router(state);
+    let reply = refresh(&app, &first, &client_id).await;
+    assert_eq!(reply.json()["error"], "invalid_grant");
+    assert!(devices.list().is_empty());
+    assert_eq!(
+        rpc(&app, &access, "ping", json!({})).await.status,
+        StatusCode::UNAUTHORIZED
     );
 }
 

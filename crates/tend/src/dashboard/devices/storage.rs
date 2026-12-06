@@ -16,7 +16,13 @@ const APPLICATION_ID: i64 = 0x4D58_4456;
 /// predates `read` would read it as `decide`, a wider grant, so the first
 /// `read` row raises the version and such a daemon refuses the store
 /// instead (fail closed). Stores without one stay at 2.
-const SCHEMA_VERSION: i64 = 3;
+/// 4: the store holds a remote MCP client with a refresh token. A tendd
+/// that predates refresh tokens would ignore `access_expires_at` and take
+/// an expired access token again, so the first such row raises the version
+/// and that daemon refuses the store (fail closed).
+const SCHEMA_VERSION: i64 = 4;
+/// What a store holding a `read` row (and no refreshable one) is marked.
+const READ_SCHEMA_VERSION: i64 = 3;
 /// What opening or migrating a store writes when it holds no `read` row.
 const BASE_SCHEMA_VERSION: i64 = 2;
 
@@ -83,7 +89,11 @@ impl Storage {
                  CREATE TABLE IF NOT EXISTS device_push (device_id TEXT PRIMARY KEY, \
                  token TEXT NOT NULL UNIQUE, environment TEXT NOT NULL, \
                  content INTEGER NOT NULL, channel TEXT NOT NULL, ref_key BLOB NOT NULL, \
-                 generation INTEGER NOT NULL, updated_at INTEGER NOT NULL);",
+                 generation INTEGER NOT NULL, updated_at INTEGER NOT NULL); \
+                 CREATE TABLE IF NOT EXISTS device_refresh_retired (device_id TEXT NOT NULL, \
+                 hash BLOB NOT NULL, retired_at INTEGER NOT NULL); \
+                 CREATE INDEX IF NOT EXISTS device_refresh_retired_device \
+                 ON device_refresh_retired (device_id);",
             )
             .map_err(io::Error::other)?;
         migrate(&connection)?;
@@ -157,8 +167,29 @@ impl Storage {
                     token_hash,
                     refresh_hash,
                     access_expires_at,
-                    previous_refresh: None,
+                    retired_refresh: Vec::new(),
                 });
+            }
+            let mut statement = connection
+                .prepare("SELECT device_id, hash, retired_at FROM device_refresh_retired")
+                .map_err(io::Error::other)?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                })
+                .map_err(io::Error::other)?;
+            for row in rows {
+                let (id, hash, at) = row.map_err(io::Error::other)?;
+                let hash: [u8; 32] = hash.try_into().map_err(|_| {
+                    io::Error::other("device storage holds an invalid refresh hash")
+                })?;
+                if let Some(device) = devices.iter_mut().find(|device| device.id == id) {
+                    device.retired_refresh.push((hash, at));
+                }
             }
             devices
         };
@@ -234,8 +265,9 @@ impl Storage {
 
     /// A remote MCP client's token pair: the device token's hash, the
     /// refresh token's hash and when the device token stops working, all
-    /// at once, with the use it counts as. Persisted before either token
-    /// is handed out.
+    /// at once, with the use it counts as, and the refresh token it
+    /// replaces (kept to detect its reuse). Persisted before either token
+    /// is handed out; raises the store to [`SCHEMA_VERSION`] first.
     pub(super) fn set_tokens(
         &self,
         id: &str,
@@ -243,9 +275,12 @@ impl Storage {
         refresh_hash: &[u8; 32],
         access_expires_at: i64,
         last_seen_at: i64,
+        retired: Option<&[u8; 32]>,
     ) -> io::Result<()> {
-        let changed = self
-            .connection()?
+        let mut connection = self.connection()?;
+        raise_version(&connection, SCHEMA_VERSION)?;
+        let tx = connection.transaction().map_err(io::Error::other)?;
+        let changed = tx
             .execute(
                 "UPDATE devices SET token_hash = ?2, refresh_hash = ?3, access_expires_at = ?4, \
                  last_seen_at = ?5 WHERE id = ?1",
@@ -258,11 +293,18 @@ impl Storage {
                 ],
             )
             .map_err(io::Error::other)?;
-        if changed == 1 {
-            Ok(())
-        } else {
-            Err(io::Error::other("the device is not in storage"))
+        if changed != 1 {
+            return Err(io::Error::other("the device is not in storage"));
         }
+        if let Some(retired) = retired {
+            tx.execute(
+                "INSERT INTO device_refresh_retired (device_id, hash, retired_at) \
+                 VALUES (?1, ?2, ?3)",
+                params![id, retired.as_slice(), last_seen_at],
+            )
+            .map_err(io::Error::other)?;
+        }
+        tx.commit().map_err(io::Error::other)
     }
 
     /// Every device, start and push registration, in one transaction.
@@ -270,7 +312,8 @@ impl Storage {
         let mut connection = self.connection()?;
         let tx = connection.transaction().map_err(io::Error::other)?;
         tx.execute_batch(
-            "DELETE FROM task_start_receipts; DELETE FROM device_starts; DELETE FROM device_push; DELETE FROM devices;",
+            "DELETE FROM task_start_receipts; DELETE FROM device_starts; DELETE FROM device_push; \
+             DELETE FROM device_refresh_retired; DELETE FROM devices;",
         )
         .map_err(io::Error::other)?;
         tx.commit().map_err(io::Error::other)
@@ -287,6 +330,11 @@ impl Storage {
             .map_err(io::Error::other)?;
         tx.execute("DELETE FROM device_push WHERE device_id = ?1", [id])
             .map_err(io::Error::other)?;
+        tx.execute(
+            "DELETE FROM device_refresh_retired WHERE device_id = ?1",
+            [id],
+        )
+        .map_err(io::Error::other)?;
         tx.execute("DELETE FROM devices WHERE id = ?1", [id])
             .map_err(io::Error::other)?;
         tx.commit().map_err(io::Error::other)
@@ -543,12 +591,23 @@ fn migrate(connection: &Connection) -> io::Result<()> {
     Ok(())
 }
 
-/// Raise the store to [`SCHEMA_VERSION`] before a `read` row is written, so
-/// an older tendd never reads it as `decide`.
+/// Raise the store to [`READ_SCHEMA_VERSION`] before a `read` row is
+/// written, so an older tendd never reads it as `decide`.
 fn mark_read_scope(connection: &Connection) -> io::Result<()> {
-    connection
-        .execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION};"))
-        .map_err(io::Error::other)
+    raise_version(connection, READ_SCHEMA_VERSION)
+}
+
+/// Raise the store's version to `version`; never lowers it.
+fn raise_version(connection: &Connection, version: i64) -> io::Result<()> {
+    let current: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(io::Error::other)?;
+    if current < version {
+        connection
+            .execute_batch(&format!("PRAGMA user_version={version};"))
+            .map_err(io::Error::other)?;
+    }
+    Ok(())
 }
 
 impl Drop for Storage {

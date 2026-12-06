@@ -78,6 +78,11 @@ pub(super) struct Client {
     /// Absent for a public client (and every id registered before).
     #[serde(rename = "c", default, skip_serializing_if = "std::ops::Not::not")]
     pub confidential: bool,
+    /// A fresh random value per registration, so two registrations with
+    /// the same metadata are two clients, with two secrets. Absent from ids
+    /// registered before it existed.
+    #[serde(rename = "i", default, skip_serializing_if = "Option::is_none")]
+    pub nonce: Option<String>,
 }
 
 /// The key that signs client ids: derived from the dashboard token, so a
@@ -302,6 +307,7 @@ pub(super) async fn register(State(state): State<AppState>, body: Bytes) -> Resp
         redirect_uris: body.redirect_uris,
         refresh,
         confidential: auth_method != "none",
+        nonce: Some(uuid::Uuid::new_v4().simple().to_string()),
     };
     let Some(id) = client_id(&state, &client) else {
         return oauth_error(
