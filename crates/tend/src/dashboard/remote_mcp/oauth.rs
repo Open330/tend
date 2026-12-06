@@ -112,6 +112,13 @@ fn client_secret(state: &AppState, client_id: &str) -> Option<String> {
     Some(format!("tms_{}", b64(&mac.finalize().into_bytes())))
 }
 
+/// The key that tags refresh tokens ([`devices::RefreshKey`]): derived
+/// from the dashboard token, which the device store never holds.
+fn refresh_key(state: &AppState) -> Option<devices::RefreshKey> {
+    let token = state.config.token.as_deref()?;
+    Some(sha256(&format!("tend remote-mcp refresh tag v1\n{token}")))
+}
+
 /// The client a `client_id` names, if this dashboard signed it.
 pub(super) fn client(state: &AppState, client_id: &str) -> Option<Client> {
     let (payload, tag) = client_id.strip_prefix(CLIENT_PREFIX)?.split_once('.')?;
@@ -948,9 +955,10 @@ async fn exchange_code(
     }
     // A client registered for refresh tokens gets one, and a device token
     // that lasts an hour; any other keeps the device's own lifetime.
-    let refreshable = client(state, &code.client_id).is_some_and(|client| client.refresh);
-    let (expires_in, refresh) = if refreshable {
-        match state.devices.start_refresh(&code.device_id) {
+    let key = refresh_key(state)
+        .filter(|_| client(state, &code.client_id).is_some_and(|client| client.refresh));
+    let (expires_in, refresh) = if let Some(key) = key {
+        match state.devices.start_refresh(&code.device_id, &key) {
             Ok(Some((refresh, expires_in))) => (expires_in, Some(refresh)),
             Ok(None) => {
                 return oauth_error(
@@ -1022,8 +1030,15 @@ async fn refresh_grant(
             "this client is no longer registered here; connect again",
         );
     }
+    let Some(key) = refresh_key(state) else {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "remote MCP is unavailable",
+        );
+    };
     let client = client_ref(client_id);
-    match state.devices.refresh(presented, &client) {
+    match state.devices.refresh(presented, &client, &key) {
         devices::Refresh::Issued(device, token, refresh, expires_in) => {
             audit(
                 state,

@@ -70,7 +70,7 @@ pub(in crate::dashboard) type WorkUpRunner = std::sync::Arc<
 
 pub(in crate::dashboard) use operate::{local_projects, start_answer};
 pub(in crate::dashboard) use push::{PushRegistered, PushRow};
-pub(in crate::dashboard) use refresh::Refresh;
+pub(in crate::dashboard) use refresh::{Refresh, RefreshKey};
 pub(in crate::dashboard) use routes::{
     admin_routes, audit_entry, device_auth, device_routes, operate_routes, pairing_routes,
 };

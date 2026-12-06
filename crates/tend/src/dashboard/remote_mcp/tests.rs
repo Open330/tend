@@ -1822,9 +1822,22 @@ async fn frequent_refreshes_keep_constant_state_and_still_catch_any_replay() {
     }
     // Nothing grows with the number of rotations.
     assert_eq!(row_counts(&path), before);
-    // Any earlier token of the family, from the first on, is still caught.
     let id = devices.list()[0].id.clone();
     devices.age_tokens(&id, 120);
+    // A modified credential (the current token, its generation rewound) is
+    // not a replay: refused, and the device and its tokens keep working.
+    let (rest, tag) = current.rsplit_once('.').unwrap();
+    let (family_and_generation, secret) = rest.rsplit_once('.').unwrap();
+    let (family, _) = family_and_generation.rsplit_once('.').unwrap();
+    let forged = format!("{family}.7.{secret}.{tag}");
+    let reply = refresh(&app, &forged, &client_id).await;
+    assert_eq!(reply.json()["error"], "invalid_grant");
+    assert_eq!(devices.list().len(), 1);
+    let reply = refresh(&app, &current, &client_id).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+    current = reply.json()["refresh_token"].as_str().unwrap().to_owned();
+    devices.age_tokens(&id, 120);
+    // Any genuinely issued earlier token of the family is still caught.
     let reply = refresh(&app, &issued[7], &client_id).await;
     assert_eq!(reply.json()["error"], "invalid_grant");
     assert!(devices.list().is_empty());

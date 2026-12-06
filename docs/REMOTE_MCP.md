@@ -216,9 +216,11 @@ token *and* a new refresh token:
   parameter is ignored and nothing is ever widened. Nothing new appears in
   Access; the row's *last used* moves.
 - **Rotation, once.** Both old tokens stop working at once. A refresh
-  token is `tdr_<family>.<generation>.<secret>`: the family is random per
-  device and only ever appears in its own tokens. Any older generation of a
-  device's family presented again by the same client (a leak, or a confused
+  token is `tdr_<family>.<generation>.<secret>.<tag>`: the family is random
+  per device, and the tag is an HMAC under a key derived from the dashboard
+  token (never kept in the device store), so a modified or made-up token is
+  simply refused. Any genuinely issued older generation of a device's
+  family presented again by the same client (a leak, or a confused
   client) **removes the device** and so the whole family
   (`mcp_refresh_reused`), across restarts and however many rotations ago.
   The one exception: the token just replaced, within 60 s of its rotation

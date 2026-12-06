@@ -13,15 +13,19 @@
 //!
 //! # Token family
 //!
-//! A refresh token is `tdr_<family>.<generation>.<secret>`. The family is
-//! 244 random bits drawn once per device, the generation counts rotations,
-//! and the secret is 244 fresh random bits per token. The device keeps a
+//! A refresh token is `tdr_<family>.<generation>.<secret>.<tag>`. The
+//! family is 244 random bits drawn once per device, the generation counts
+//! rotations, the secret is 244 fresh random bits per token, and the tag is
+//! an HMAC of the rest under a server-only key (derived from the dashboard
+//! token, never stored with the devices): a token whose tag does not check
+//! is refused before anything else, so only a token this server issued can
+//! ever count as a replay. The device keeps a
 //! constant-size [`RefreshState`]: the SHA-256 of the current token, the
 //! SHA-256 of the family, the current generation and when it was issued —
 //! never a token, and nothing that grows with the number of rotations.
 //!
-//! A refresh token works once. A token of this device's family (which only
-//! someone who held one of its tokens knows) with an **older** generation,
+//! A refresh token works once. An authentic token of this device's family
+//! with an **older** generation,
 //! presented by the client the device was issued to, is a replay (RFC 9700
 //! §4.14.2): the caller removes the device, and with it the whole family.
 //! The one exception is the generation just replaced, within
@@ -30,6 +34,13 @@
 #[cfg(doc)]
 use super::IDLE_EXPIRY;
 use super::{now_unix, random_secret, same, sha256, Device, Devices, MAX_LIFETIME};
+use base64::Engine as _;
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+
+/// The key that tags refresh tokens: the caller derives it from a server
+/// secret that is not kept with the devices.
+pub(in crate::dashboard) type RefreshKey = [u8; 32];
 
 const REFRESH_PREFIX: &str = "tdr_";
 /// How long a refreshable client's device token works.
@@ -70,9 +81,16 @@ fn access_until(device: &Device, at: i64) -> i64 {
     (at + ACCESS_TTL).min(device.created_at.saturating_add(MAX_LIFETIME))
 }
 
+fn tag(key: &RefreshKey, body: &str) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("any key length");
+    mac.update(body.as_bytes());
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&mac.finalize().into_bytes()[..16])
+}
+
 /// A refresh token of `family` at `generation`, and its state.
-fn mint(family: &str, generation: i64, at: i64) -> (String, RefreshState) {
-    let token = format!("{REFRESH_PREFIX}{family}.{generation}.{}", random_secret());
+fn mint(key: &RefreshKey, family: &str, generation: i64, at: i64) -> (String, RefreshState) {
+    let body = format!("{family}.{generation}.{}", random_secret());
+    let token = format!("{REFRESH_PREFIX}{body}.{}", tag(key, &body));
     let state = RefreshState {
         hash: sha256(&token),
         family: sha256(family),
@@ -82,15 +100,25 @@ fn mint(family: &str, generation: i64, at: i64) -> (String, RefreshState) {
     (token, state)
 }
 
-/// `(family, generation)` of a well-formed refresh token.
-fn parse(token: &str) -> Option<(&str, i64)> {
-    let mut parts = token.strip_prefix(REFRESH_PREFIX)?.split('.');
+/// `(family, generation)` of a well-formed refresh token whose tag checks
+/// under `key`.
+fn parse<'a>(key: &RefreshKey, token: &'a str) -> Option<(&'a str, i64)> {
+    let (body, given) = token.strip_prefix(REFRESH_PREFIX)?.rsplit_once('.')?;
+    let mut parts = body.split('.');
     let (family, generation, secret) = (parts.next()?, parts.next()?, parts.next()?);
     if parts.next().is_some() || family.is_empty() || secret.is_empty() {
         return None;
     }
+    if !same_text(&tag(key, body), given) {
+        return None;
+    }
     let generation: i64 = generation.parse().ok().filter(|g| *g >= 0)?;
     Some((family, generation))
+}
+
+fn same_text(a: &str, b: &str) -> bool {
+    use subtle::ConstantTimeEq;
+    a.len() == b.len() && bool::from(a.as_bytes().ct_eq(b.as_bytes()))
 }
 
 impl Devices {
@@ -101,6 +129,7 @@ impl Devices {
     pub(in crate::dashboard) fn start_refresh(
         &self,
         id: &str,
+        key: &RefreshKey,
     ) -> std::io::Result<Option<(String, i64)>> {
         let _transition = self.transition();
         let at = now_unix();
@@ -113,7 +142,7 @@ impl Devices {
         else {
             return Ok(None);
         };
-        let (refresh, state) = mint(&random_secret(), 0, at);
+        let (refresh, state) = mint(key, &random_secret(), 0, at);
         let until = access_until(&device, at);
         if let Some(storage) = self.storage()? {
             storage.set_tokens(id, &device.token_hash, &state, until, at)?;
@@ -131,8 +160,13 @@ impl Devices {
     /// Trade a refresh token presented by the client `client` (its
     /// [`Device::client`] reference) for a new device token and refresh
     /// token. Serialized with issuance and removal.
-    pub(in crate::dashboard) fn refresh(&self, refresh_token: &str, client: &str) -> Refresh {
-        let Some((family, generation)) = parse(refresh_token) else {
+    pub(in crate::dashboard) fn refresh(
+        &self,
+        refresh_token: &str,
+        client: &str,
+        key: &RefreshKey,
+    ) -> Refresh {
+        let Some((family, generation)) = parse(key, refresh_token) else {
             return Refresh::Invalid;
         };
         let (family_hash, hash) = (sha256(family), sha256(refresh_token));
@@ -169,7 +203,7 @@ impl Devices {
         };
         let token = format!("{}{}", super::TOKEN_PREFIX, random_secret());
         let token_hash = sha256(&token);
-        let (refresh, next) = mint(family, state.generation + 1, at);
+        let (refresh, next) = mint(key, family, state.generation + 1, at);
         let until = access_until(&device, at);
         let stored = match self.storage() {
             Ok(Some(storage)) => storage.set_tokens(&device.id, &token_hash, &next, until, at),
@@ -215,21 +249,26 @@ impl Devices {
 
 #[cfg(test)]
 mod tests {
-    use super::parse;
+    use super::{mint, parse};
 
     #[test]
-    fn only_well_formed_tokens_parse() {
-        assert_eq!(parse("tdr_abc.3.def"), Some(("abc", 3)));
+    fn only_authentic_well_formed_tokens_parse() {
+        let key = [7u8; 32];
+        let (token, _) = mint(&key, "fam", 3, 0);
+        assert_eq!(parse(&key, &token), Some(("fam", 3)));
+        // Another key, or any change to the token, fails its tag.
+        assert_eq!(parse(&[8u8; 32], &token), None);
+        let (body, tag) = token.rsplit_once('.').unwrap();
+        let older = body.replacen(".3.", ".2.", 1);
+        assert_eq!(parse(&key, &format!("{older}.{tag}")), None);
         for bad in [
-            "tdr_abc.3",
-            "tdr_.3.def",
-            "tdr_abc.3.",
-            "tdr_abc.-1.def",
-            "tdr_abc.x.def",
-            "tdr_abc.3.def.ghi",
-            "tdv_abc.3.def",
+            "tdr_fam.3.def",
+            "tdr_.3.def.tag",
+            "tdr_fam.-1.def.tag",
+            "tdv_fam.3.def.tag",
+            "tdr_fam.3.def.ghi.tag",
         ] {
-            assert_eq!(parse(bad), None, "{bad}");
+            assert_eq!(parse(&key, bad), None, "{bad}");
         }
     }
 }
