@@ -96,16 +96,16 @@ mod tests {
     /// dismissal, neither claims it nor disturbs the newer mark.
     #[tokio::test]
     async fn concurrent_and_stale_dismissals_never_take_over_a_newer_one() {
-        let state = dashboard();
+        let dash = dashboard();
         let now = OffsetDateTime::now_utc();
-        state.store.hydrate(vec![unknown(now)]).await;
-        let first = run(&state, "owner", false, Request::Preview).await.unwrap();
+        dash.store.hydrate(vec![unknown(now)]).await;
+        let first = run(&dash, "owner", false, Request::Preview).await.unwrap();
         let stale = agent_targets(&first);
         assert_eq!(stale.len(), 1, "{first:?}");
 
         let dismiss = || {
             run(
-                &state,
+                &dash,
                 "owner",
                 false,
                 Request::Dismiss {
@@ -122,10 +122,10 @@ mod tests {
         // The row changes, and is dismissed again at its new revision.
         let mut moved = unknown(now);
         moved.last_activity_at = now - Duration::hours(2);
-        state.store.hydrate(vec![moved]).await;
-        let newer = run(&state, "owner", false, Request::Preview).await.unwrap();
+        dash.store.hydrate(vec![moved]).await;
+        let newer = run(&dash, "owner", false, Request::Preview).await.unwrap();
         let newer = run(
-            &state,
+            &dash,
             "owner",
             false,
             Request::Dismiss {
@@ -143,7 +143,7 @@ mod tests {
         assert_eq!(late.items[0].status, Status::Kept);
         assert_eq!(late.items[0].reason.as_deref(), Some("changed since shown"));
         let undone = run(
-            &state,
+            &dash,
             "owner",
             false,
             Request::Undo {
