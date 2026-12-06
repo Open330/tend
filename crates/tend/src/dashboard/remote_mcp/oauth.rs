@@ -27,7 +27,7 @@ fn b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
-fn sha256(value: &str) -> [u8; 32] {
+pub(super) fn sha256(value: &str) -> [u8; 32] {
     Sha256::digest(value.as_bytes()).into()
 }
 
@@ -455,7 +455,10 @@ pub(super) async fn authorize(
     if state.remote_mcp.inner().pending.len() >= MAX_PENDING {
         return redirect_error(&redirect_uri, "temporarily_unavailable", st, &iss);
     }
-    let Some((device_code, user_code, _, _)) = state.devices.request(&device_name, "mcp", scope)
+    let Some((device_code, user_code, _, _)) =
+        state
+            .devices
+            .request_for_client(&device_name, "mcp", scope, Some(client_ref(client_id)))
     else {
         return redirect_error(&redirect_uri, "temporarily_unavailable", st, &iss);
     };
@@ -467,10 +470,12 @@ pub(super) async fn authorize(
         client_id: client_id.to_owned(),
         client_name: client.name.clone(),
         redirect_uri: redirect_uri.clone(),
+        redirect_given: query.redirect_uri.is_some(),
         challenge,
         state: query.state.clone(),
         scope,
         expires: Instant::now() + REQUEST_TTL,
+        polling: false,
     });
     audit(
         &state,
@@ -522,114 +527,172 @@ pub(super) struct WaitQuery {
     request: String,
 }
 
+/// What a waiting page's poll copies out of its request, so the poll needs
+/// nothing from the list afterwards.
+pub(super) struct Claimed {
+    pub(super) device_code: String,
+    user_code: String,
+    client_id: String,
+    client_name: String,
+    redirect_uri: String,
+    redirect_given: bool,
+    challenge: String,
+    state: Option<String>,
+    scope: Scope,
+}
+
+/// Take this request's poll slot: `Ok(None)` while another poll of it is in
+/// flight, `Err(())` when there is no such request.
+pub(super) fn claim(state: &AppState, hash: &[u8; 32]) -> Result<Option<Claimed>, ()> {
+    let mut inner = state.remote_mcp.inner();
+    let pending = inner
+        .pending
+        .iter_mut()
+        .find(|pending| same(&pending.request_hash, hash))
+        .ok_or(())?;
+    if pending.polling {
+        return Ok(None);
+    }
+    pending.polling = true;
+    Ok(Some(Claimed {
+        device_code: pending.device_code.clone(),
+        user_code: pending.user_code.clone(),
+        client_id: pending.client_id.clone(),
+        client_name: pending.client_name.clone(),
+        redirect_uri: pending.redirect_uri.clone(),
+        redirect_given: pending.redirect_given,
+        challenge: pending.challenge.clone(),
+        state: pending.state.clone(),
+        scope: pending.scope,
+    }))
+}
+
+/// Give the poll slot back (still waiting, or a store error to retry).
+fn release(state: &AppState, hash: &[u8; 32]) {
+    if let Some(pending) = state
+        .remote_mcp
+        .inner()
+        .pending
+        .iter_mut()
+        .find(|pending| same(&pending.request_hash, hash))
+    {
+        pending.polling = false;
+    }
+}
+
+/// Drop the request: its approval was collected, or it is gone.
+pub(super) fn finish(state: &AppState, hash: &[u8; 32]) {
+    state
+        .remote_mcp
+        .inner()
+        .pending
+        .retain(|pending| !same(&pending.request_hash, hash));
+}
+
 /// `GET /oauth/authorize/wait`: still waiting (the same page), or approved
-/// (back to the client with a code), or gone.
-#[allow(clippy::too_many_lines)] // one poll, every outcome
+/// (back to the client with a code), or gone. One poll of a request runs at
+/// a time ([`claim`]); an overlapping one just shows the page again.
 pub(super) async fn wait(
     State(state): State<AppState>,
     Query(query): Query<WaitQuery>,
 ) -> Response {
     remove_expired(&state).await;
     let hash = sha256(&query.request);
-    let found = {
-        let inner = state.remote_mcp.inner();
-        inner
-            .pending
-            .iter()
-            .find(|pending| same(&pending.request_hash, &hash))
-            .map(|p| {
-                (
-                    p.device_code.clone(),
-                    p.user_code.clone(),
-                    p.client_name.clone(),
-                    p.redirect_uri.clone(),
-                    p.scope,
+    let again = format!("/oauth/authorize/wait?request={}", query.request);
+    let claimed =
+        match claim(&state, &hash) {
+            Err(()) => return refusal_page(
+                "This request expired or was already used. Start connecting again from the app.",
+            ),
+            Ok(None) => {
+                return page(
+                    StatusCode::OK,
+                    "Approve this connection in Tend",
+                    "<p>Checking…</p>",
+                    Some(&again),
                 )
-            })
-    };
-    let Some((device_code, user_code, client_name, redirect_uri, scope)) = found else {
-        return refusal_page(
-            "This request expired or was already used. Start connecting again from the app.",
-        );
-    };
-    match state.devices.poll(&device_code) {
-        Poll::Pending => waiting_page(
-            &state,
-            &query.request,
-            &user_code,
-            &client_name,
-            &redirect_host(&redirect_uri),
-            scope,
-        ),
-        Poll::Issued(device, token) => {
-            let pending = {
-                let mut inner = state.remote_mcp.inner();
-                let index = inner
-                    .pending
-                    .iter()
-                    .position(|pending| same(&pending.request_hash, &hash));
-                index.map(|index| inner.pending.swap_remove(index))
-            };
-            let Some(pending) = pending else {
-                // Raced with another wait on the same page: that one owns
-                // the token, so this device can never be used.
-                let _ = state.devices.remove(&device.id);
-                return refusal_page("This request was already used.");
-            };
-            let code = random_secret();
-            state.remote_mcp.inner().codes.push(Code {
-                hash: sha256(&code),
-                token,
-                device_id: device.id.clone(),
-                client_id: pending.client_id.clone(),
-                redirect_uri: pending.redirect_uri.clone(),
-                challenge: pending.challenge,
-                scope: device.scope,
-                created_at: device.created_at,
-                expires: Instant::now() + CODE_TTL,
-            });
-            audit(
-                &state,
-                json!({
-                    "by": devices::Device::label(&device.name, &device.id),
-                    "action": "mcp_client_approved", "id": device.id,
-                    "client": client_ref(&pending.client_id),
-                    "approved_by": device.approved_by, "scope": device.scope, "status": 302,
-                }),
-            )
-            .await;
-            let mut url = url::Url::parse(&pending.redirect_uri).expect("validated redirect_uri");
-            {
-                let mut q = url.query_pairs_mut();
-                q.append_pair("code", &code);
-                if let Some(st) = &pending.state {
-                    q.append_pair("state", st);
-                }
-                q.append_pair("iss", origin(&state));
             }
-            Redirect::to(url.as_str()).into_response()
+            Ok(Some(claimed)) => claimed,
+        };
+    match state.devices.poll(&claimed.device_code) {
+        Poll::Pending => {
+            release(&state, &hash);
+            waiting_page(
+                &state,
+                &query.request,
+                &claimed.user_code,
+                &claimed.client_name,
+                &redirect_host(&claimed.redirect_uri),
+                claimed.scope,
+            )
+        }
+        Poll::Issued(device, token) => {
+            finish(&state, &hash);
+            issue_code(&state, claimed, &device, token).await
         }
         Poll::Invalid => {
-            state
-                .remote_mcp
-                .inner()
-                .pending
-                .retain(|pending| !same(&pending.request_hash, &hash));
+            finish(&state, &hash);
             refusal_page("This request expired. Start connecting again from the app.")
         }
-        Poll::Full => refusal_page(
-            "This dashboard has as many paired devices as it allows; remove one in Access, then try again.",
-        ),
+        Poll::Full => {
+            release(&state, &hash);
+            refusal_page(
+                "This dashboard has as many paired devices as it allows; remove one in Access, then try again.",
+            )
+        }
         Poll::Storage(message) => {
+            release(&state, &hash);
             tracing::warn!(%message, "dashboard device store failed");
             page(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Can't connect",
                 "<p>The device store is unavailable. Try again shortly.</p>",
-                Some(&format!("/oauth/authorize/wait?request={}", query.request)),
+                Some(&again),
             )
         }
     }
+}
+
+/// Keep the device token behind a one-time code and send the browser back.
+pub(super) async fn issue_code(
+    state: &AppState,
+    claimed: Claimed,
+    device: &devices::Device,
+    token: String,
+) -> Response {
+    let code = random_secret();
+    state.remote_mcp.inner().codes.push(Code {
+        hash: sha256(&code),
+        token,
+        device_id: device.id.clone(),
+        client_id: claimed.client_id.clone(),
+        redirect_uri: claimed.redirect_uri.clone(),
+        redirect_given: claimed.redirect_given,
+        challenge: claimed.challenge,
+        scope: device.scope,
+        created_at: device.created_at,
+        expires: Instant::now() + CODE_TTL,
+    });
+    audit(
+        state,
+        json!({
+            "by": devices::Device::label(&device.name, &device.id),
+            "action": "mcp_client_approved", "id": device.id,
+            "client": client_ref(&claimed.client_id),
+            "approved_by": device.approved_by, "scope": device.scope, "status": 303,
+        }),
+    )
+    .await;
+    let mut url = url::Url::parse(&claimed.redirect_uri).expect("validated redirect_uri");
+    {
+        let mut q = url.query_pairs_mut();
+        q.append_pair("code", &code);
+        if let Some(st) = &claimed.state {
+            q.append_pair("state", st);
+        }
+        q.append_pair("iss", origin(state));
+    }
+    Redirect::to(url.as_str()).into_response()
 }
 
 /// Remove the devices of codes that expired unexchanged.
@@ -696,8 +759,13 @@ pub(super) async fn token(
     let pkce = challenge_ok(verifier)
         && same(b64(&sha256(verifier)).as_bytes(), code.challenge.as_bytes());
     let client_ok = field("client_id") == code.client_id;
-    let redirect_ok =
-        field("redirect_uri").is_empty() || field("redirect_uri") == code.redirect_uri;
+    // Named at `/authorize`: repeated exactly (RFC 6749 §4.1.3). Not named:
+    // absent, or the one registered URI it stood for.
+    let redirect_ok = if code.redirect_given {
+        form.get("redirect_uri") == Some(&code.redirect_uri)
+    } else {
+        field("redirect_uri").is_empty() || field("redirect_uri") == code.redirect_uri
+    };
     if !(pkce && client_ok && redirect_ok) {
         // The code may have leaked: its device never becomes usable.
         let _ = state.devices.remove(&code.device_id);

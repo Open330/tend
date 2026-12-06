@@ -90,10 +90,17 @@ struct Pending {
     client_id: String,
     client_name: String,
     redirect_uri: String,
+    /// Whether `/authorize` named the redirect URI (the exchange must then
+    /// repeat it, RFC 6749 §4.1.3).
+    redirect_given: bool,
     challenge: String,
     state: Option<String>,
     scope: Scope,
     expires: Instant,
+    /// A waiting page is polling the device registry for this request now:
+    /// another poll of the same request waits its turn, so two overlapping
+    /// polls can never both act on (or drop) one approval.
+    polling: bool,
 }
 
 /// A device token waiting for its client to exchange the code.
@@ -103,6 +110,7 @@ struct Code {
     device_id: String,
     client_id: String,
     redirect_uri: String,
+    redirect_given: bool,
     challenge: String,
     scope: Scope,
     created_at: i64,

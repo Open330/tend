@@ -20,9 +20,9 @@ that explicitly asks for `read` or `decide` is never granted more.
 
 | Access | Tools |
 | --- | --- |
-| `read` | `get_home` (Your turn), `list_decisions`, `get_decision` |
+| `read` | `get_home` (Your turn), `list_decisions`, `get_decision`, `list_hosts` (summary) |
 | `decide` (default) | the above, plus `answer_decision` |
-| `operate` (opt-in) | the above, plus `mark_reviewed`, `list_hosts`, `capture_agent`, `start_work` |
+| `operate` (opt-in) | the above, plus `mark_reviewed`, `capture_agent`, `start_work`, and `list_hosts` with each agent |
 
 | Tool | What it calls | Notes |
 | --- | --- | --- |
@@ -31,15 +31,19 @@ that explicitly asks for `read` or `decide` is never granted more.
 | `get_decision` | `GET /api/decisions` | by a question's `request_id`, a review's `id` or a waiting agent's `session_id`; returns its `generation` |
 | `answer_decision` | `POST /api/decisions/requests/{id}` or `POST /api/decisions/reviews/{id}` | **requires `generation`**: refused (409, nothing recorded) if the item changed since it was read. Returns `before`, `after` (null once it leaves the queue), the route's `receipt` and the `idempotency_key` (pass your own UUID to retry safely) |
 | `mark_reviewed` | `POST /api/device/home/reviewed` | Looks Good at the `review_key` Home showed |
-| `list_hosts` | `GET /api/device/fleet` | the Fleet summary the phone sees |
+| `list_hosts` | `GET /api/device/hosts` (`GET /api/device/fleet` with `operate`) | every scope: each host's name, reachability, version and agent counts by state, nothing about any agent; `operate`: also each agent, as the phone sees them (for `capture_agent`) |
 | `capture_agent` | `POST /api/device/capture` | sanitized, bounded recent output |
 | `start_work` | `POST /api/device/work` | create-only, `idempotency_key` UUID; needs `allow_work_start` |
 
 Each tool call runs the existing route in-process with the client's own
 token, so every check, scope gate, idempotency rule, redaction and audit line
-of that route applies unchanged. Every call also writes an `mcp_tool` line to
-the decision audit (device, who approved it, tool, target ids, status — never a
-body), and each client may make 60 tool calls a minute.
+of that route applies unchanged. Every authenticated call — refused ones
+(rate limit, unknown tool, wrong scope) included — also writes an `mcp_tool`
+line to the decision audit: the device, its OAuth client reference (kept with
+the device, the same one `mcp_token_issued` names), who approved it, the tool,
+the target identifiers (`id`, `host`, `session_id`, `project`, `pipeline`,
+`idempotency_key`) and the status, never a body (`answer`, `request`, `note`).
+Each client may make 60 tool calls a minute.
 
 ## Turning it on
 
@@ -138,8 +142,8 @@ There are no refresh tokens: when it expires, connect again.
 | `POST /oauth/register` | RFC 7591 dynamic registration: public clients (`token_endpoint_auth_method = none`), `https` redirect URIs (or `http` to loopback), at most 4; 20 registrations / 10 min |
 | `GET /oauth/authorize` | authorization code request; **PKCE `S256` required**; `resource`, if sent, must be `<origin>/mcp`; `scope` (`read`/`decide`/`operate`, the widest wins, none = `operate` as the ceiling) bounds what the operator may grant; opens a pairing request (10 min) and shows its code |
 | `GET /oauth/authorize/wait` | the waiting page (refreshes every 3 s, no script); redirects to the client with `code`, `state` and `iss` once approved |
-| `POST /oauth/token` | `grant_type=authorization_code` + `code_verifier` → `{access_token, token_type: "Bearer", expires_in, scope}` |
-| `POST /mcp` | JSON-RPC: `initialize`, `ping`, `tools/list`, `tools/call`; answers with `application/json` |
+| `POST /oauth/token` | `grant_type=authorization_code` + `code_verifier` (+ the same `redirect_uri` if `/authorize` named one) → `{access_token, token_type: "Bearer", expires_in, scope}` |
+| `POST /mcp` | JSON-RPC: `initialize`, `ping`, `tools/list`, `tools/call`; answers with `application/json`. An `Origin` other than the public origin gets `403`; an `MCP-Protocol-Version` other than `2025-06-18`, `2025-03-26` or `2024-11-05` gets `400` |
 | `GET`/`DELETE /mcp` | 405: no server-initiated stream, no session |
 
 - The `client_id` is self-describing (name and redirect URIs) and signed with

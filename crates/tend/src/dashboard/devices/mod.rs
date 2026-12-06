@@ -167,6 +167,10 @@ pub(in crate::dashboard) struct Device {
     pub created_at: i64,
     pub last_seen_at: i64,
     pub scope: Scope,
+    /// The remote MCP client this device was issued to (a short reference
+    /// to its `client_id`); `None` for a phone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
     #[serde(skip)]
     token_hash: [u8; 32],
 }
@@ -189,6 +193,8 @@ pub(in crate::dashboard) struct DeviceAuth {
     pub approved_by: ApprovedBy,
     /// The scope as the registry held it when this request was admitted.
     pub scope: Scope,
+    /// [`Device::client`].
+    pub client: Option<String>,
 }
 
 /// A pending request as an operator sees it before approving: nothing is
@@ -213,6 +219,8 @@ struct PendingRequest {
     granted: Scope,
     expires: Instant,
     approved_by: Option<ApprovedBy>,
+    /// [`Device::client`] for the device this request becomes.
+    client: Option<String>,
 }
 
 #[derive(Default)]
@@ -483,6 +491,18 @@ impl Devices {
         platform: &str,
         scope: Scope,
     ) -> Option<(String, String, u64, u64)> {
+        self.request_for_client(name, platform, scope, None)
+    }
+
+    /// [`Self::request`] for a remote MCP client: the device it becomes
+    /// keeps `client` (audit lines name it).
+    pub(in crate::dashboard) fn request_for_client(
+        &self,
+        name: &str,
+        platform: &str,
+        scope: Scope,
+        client: Option<String>,
+    ) -> Option<(String, String, u64, u64)> {
         let device_code = random_secret();
         let mut registry = self.pruned();
         if registry.requests.len() >= MAX_REQUESTS {
@@ -503,6 +523,7 @@ impl Devices {
             granted: Scope::Decide,
             expires: Instant::now() + REQUEST_TTL,
             approved_by: None,
+            client,
         });
         Some((
             device_code,
@@ -595,6 +616,7 @@ impl Devices {
             created_at: at,
             last_seen_at: at,
             scope: request.granted,
+            client: request.client,
             token_hash: sha256(&token),
         };
         let stored = match self.storage() {
@@ -614,6 +636,7 @@ impl Devices {
                 granted: device.scope,
                 expires: request_expires,
                 approved_by: Some(device.approved_by),
+                client: device.client,
             });
             return Poll::Storage(error.to_string());
         }
@@ -645,6 +668,7 @@ impl Devices {
                     name: device.name.clone(),
                     approved_by: device.approved_by.clone(),
                     scope: device.scope,
+                    client: device.client.clone(),
                 },
                 touch,
             )

@@ -51,6 +51,7 @@ fn validate_database(connection: &Connection) -> io::Result<()> {
 impl Storage {
     /// Open (creating if needed) the store and load every device. An
     /// exclusive lease on a sibling lock file keeps a second daemon out.
+    #[allow(clippy::too_many_lines)] // one schema, one load
     pub(super) fn open(path: &Path) -> io::Result<(Self, Vec<Device>)> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             crate::dashboard::sharing::private_dir(parent)?;
@@ -71,7 +72,8 @@ impl Storage {
                  CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, \
                  token_hash BLOB NOT NULL UNIQUE, name TEXT NOT NULL, platform TEXT NOT NULL, \
                  approved_by TEXT NOT NULL, created_at INTEGER NOT NULL, \
-                 last_seen_at INTEGER NOT NULL, scope TEXT NOT NULL DEFAULT 'decide'); \
+                 last_seen_at INTEGER NOT NULL, scope TEXT NOT NULL DEFAULT 'decide', \
+                 client TEXT); \
                  CREATE TABLE IF NOT EXISTS device_starts (device_id TEXT NOT NULL, \
                  key TEXT NOT NULL, fingerprint BLOB NOT NULL, work TEXT NOT NULL, \
                  state TEXT NOT NULL, detail TEXT, created_at INTEGER NOT NULL, \
@@ -98,7 +100,7 @@ impl Storage {
             let mut statement = connection
                 .prepare(
                     "SELECT id, token_hash, name, platform, approved_by, created_at, last_seen_at, \
-                     scope FROM devices ORDER BY created_at, id",
+                     scope, client FROM devices ORDER BY created_at, id",
                 )
                 .map_err(io::Error::other)?;
             let rows = statement
@@ -112,13 +114,23 @@ impl Storage {
                         row.get::<_, i64>(5)?,
                         row.get::<_, i64>(6)?,
                         row.get::<_, String>(7)?,
+                        row.get::<_, Option<String>>(8)?,
                     ))
                 })
                 .map_err(io::Error::other)?;
             let mut devices = Vec::new();
             for row in rows {
-                let (id, hash, name, platform, approved_by, created_at, last_seen_at, scope) =
-                    row.map_err(io::Error::other)?;
+                let (
+                    id,
+                    hash,
+                    name,
+                    platform,
+                    approved_by,
+                    created_at,
+                    last_seen_at,
+                    scope,
+                    client,
+                ) = row.map_err(io::Error::other)?;
                 let token_hash: [u8; 32] = hash
                     .try_into()
                     .map_err(|_| io::Error::other("device storage holds an invalid token hash"))?;
@@ -133,6 +145,7 @@ impl Storage {
                     last_seen_at,
                     // Anything but a known wider scope reads as `decide`.
                     scope: Scope::from_stored(&scope),
+                    client,
                     token_hash,
                 });
             }
@@ -165,7 +178,7 @@ impl Storage {
         connection
             .execute(
                 "INSERT INTO devices (id, token_hash, name, platform, approved_by, created_at, \
-                 last_seen_at, scope) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                 last_seen_at, scope, client) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     device.id,
                     device.token_hash.as_slice(),
@@ -174,7 +187,8 @@ impl Storage {
                     approved_by,
                     device.created_at,
                     device.last_seen_at,
-                    device.scope.as_str()
+                    device.scope.as_str(),
+                    device.client
                 ],
             )
             .map(drop)
@@ -439,6 +453,21 @@ fn migrate(connection: &Connection) -> io::Result<()> {
     if !has_scope {
         connection
             .execute_batch("ALTER TABLE devices ADD COLUMN scope TEXT NOT NULL DEFAULT 'decide';")
+            .map_err(io::Error::other)?;
+    }
+    // The remote MCP client a device was issued to: additive and nullable,
+    // so an older tendd still reads, inserts and removes rows.
+    let has_client: bool = connection
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('devices') WHERE name = 'client'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(io::Error::other)?
+        > 0;
+    if !has_client {
+        connection
+            .execute_batch("ALTER TABLE devices ADD COLUMN client TEXT;")
             .map_err(io::Error::other)?;
     }
     let version: i64 = connection

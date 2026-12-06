@@ -694,7 +694,9 @@ under `/api/device/tasks/{workspace}/{work}/…` (`task_finish` in
 
 A remote MCP client (a ChatGPT or Claude.ai custom connector) pairs the
 same way and appears here with platform `mcp`; it may also be granted
-**`read`** (decisions only, no answers). See [REMOTE_MCP.md](REMOTE_MCP.md).
+**`read`** (decisions only, no answers). Every device scope may also read
+`GET /api/device/hosts`: each host's name, reachability, version and agent
+counts by state, nothing about any agent. See [REMOTE_MCP.md](REMOTE_MCP.md).
 
 A phone (the Tend app for iPhone and iPad) does not use the dashboard
 token or an operator sign-in. It gets **its own credential**, with one of

@@ -470,7 +470,8 @@ async fn a_decide_client_reads_and_answers_but_cannot_operate() {
             "get_home",
             "list_decisions",
             "get_decision",
-            "answer_decision"
+            "answer_decision",
+            "list_hosts"
         ]
     );
 
@@ -510,7 +511,6 @@ async fn a_decide_client_reads_and_answers_but_cannot_operate() {
 
     // Operate tools are refused, even when named directly.
     for (name, args) in [
-        ("list_hosts", json!({})),
         ("capture_agent", json!({"host": "h", "session_id": "s"})),
         (
             "start_work",
@@ -568,7 +568,13 @@ async fn a_read_client_only_reads_and_is_never_widened() {
     // `read` here, so even an operate grant stays read.
     let token = connect(&app, "read", "operate").await;
     let names = tool_names(&app, &token).await;
-    assert_eq!(names, ["get_home", "list_decisions", "get_decision"]);
+    assert_eq!(
+        names,
+        ["get_home", "list_decisions", "get_decision", "list_hosts"]
+    );
+    // Its hosts are the read-safe summary route (no Fleet here: 503).
+    let hosts = tool(&app, &token, "list_hosts", json!({})).await;
+    assert_eq!(hosts["structuredContent"]["status"], 503, "{hosts}");
     let refused = tool(
         &app,
         &token,
@@ -640,7 +646,8 @@ async fn the_owner_chooses_operate_per_client() {
             "get_home",
             "list_decisions",
             "get_decision",
-            "answer_decision"
+            "answer_decision",
+            "list_hosts"
         ]
     );
     let operate = connect(&app, "", "operate").await;
@@ -691,4 +698,197 @@ async fn metadata_never_names_the_address_it_was_reached_at() {
             assert!(!reply.text.contains("http:"), "{}", reply.text);
         }
     }
+}
+
+/// Register and authorize; the owner approves `grant`. The wait URI,
+/// before anyone polls it after the approval.
+async fn approved_wait(app: &Router, uri: &str, grant: &str) -> String {
+    let (wait, user_code) = waiting(&get(app, uri).await);
+    let approved = post_json(
+        app,
+        "/api/devices/approve",
+        Some(TOKEN),
+        &json!({"user_code": user_code, "scope": grant}),
+    )
+    .await;
+    assert_eq!(approved.status, StatusCode::OK, "{}", approved.text);
+    wait
+}
+
+#[tokio::test]
+async fn an_overlapping_poll_waits_its_turn_instead_of_dropping_the_approval() {
+    let state = state_with(true);
+    let app = router(state.clone());
+    let client_id = register(&app).await;
+    let wait = approved_wait(&app, &authorize_uri(&client_id, "decide"), "decide").await;
+    let request = url::Url::parse(&format!("{ORIGIN}{wait}"))
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == "request")
+        .unwrap()
+        .1
+        .into_owned();
+    let hash = super::oauth::sha256(&request);
+    // Poll A holds the slot and has taken the approved device request...
+    let a = super::oauth::claim(&state, &hash).unwrap().unwrap();
+    let crate::dashboard::devices::Poll::Issued(device, token) = state.devices.poll(&a.device_code)
+    else {
+        panic!("approved");
+    };
+    // ...when poll B arrives: it neither polls (which would now say the
+    // request is gone) nor drops the request; it shows the page again.
+    let b = get(&app, &wait).await;
+    assert_eq!(b.status, StatusCode::OK, "{}", b.text);
+    assert!(b.text.contains("Checking"));
+    assert!(
+        super::oauth::claim(&state, &hash).unwrap().is_none(),
+        "still A's"
+    );
+    // A completes: a code the client exchanges.
+    super::oauth::finish(&state, &hash);
+    let back = super::oauth::issue_code(&state, a, &device, token).await;
+    assert_eq!(back.status(), StatusCode::SEE_OTHER);
+    let location = url::Url::parse(back.headers()[header::LOCATION].to_str().unwrap()).unwrap();
+    let pairs: std::collections::HashMap<_, _> = location.query_pairs().into_owned().collect();
+    let reply = token_request(
+        &app,
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &pairs["code"]),
+            ("client_id", &client_id),
+            ("redirect_uri", REDIRECT),
+            ("code_verifier", VERIFIER),
+        ],
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+    // A later poll of the finished request: used, nothing removed.
+    assert_eq!(get(&app, &wait).await.status, StatusCode::BAD_REQUEST);
+    assert_eq!(state.devices.list().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_polls_issue_exactly_one_code() {
+    let state = state_with(true);
+    let app = router(state.clone());
+    let client_id = register(&app).await;
+    let wait = approved_wait(&app, &authorize_uri(&client_id, "decide"), "decide").await;
+    let polls: Vec<_> = (0..8)
+        .map(|_| {
+            let (app, wait) = (app.clone(), wait.clone());
+            tokio::spawn(async move { get(&app, &wait).await.status })
+        })
+        .collect();
+    let mut redirects = 0;
+    for poll in polls {
+        match poll.await.unwrap() {
+            StatusCode::SEE_OTHER => redirects += 1,
+            StatusCode::OK | StatusCode::BAD_REQUEST => {}
+            other => panic!("unexpected {other}"),
+        }
+    }
+    assert!(redirects <= 1);
+    assert_eq!(state.devices.list().len(), 1, "the approval survives");
+}
+
+#[tokio::test]
+async fn a_redirect_uri_named_at_authorize_must_be_repeated() {
+    let state = state_with(true);
+    let app = router(state.clone());
+    let (code, client_id) = approved_code(&app, "decide", "decide").await;
+    for redirect in [None, Some(""), Some("https://client.example/other")] {
+        let mut form = vec![
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("client_id", client_id.as_str()),
+            ("code_verifier", VERIFIER),
+        ];
+        if let Some(redirect) = redirect {
+            form.push(("redirect_uri", redirect));
+        }
+        let reply = token_request(&app, &form).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{redirect:?}");
+        // The first failure burnt the code and its device.
+        assert!(state.devices.list().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn foreign_origins_and_unknown_protocol_versions_are_refused() {
+    let app = router(state_with(true));
+    let token = connect(&app, "decide", "decide").await;
+    let ping = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}).to_string();
+    let call = |headers: Vec<(&'static str, &'static str)>| {
+        let mut request = Request::post("/mcp")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"));
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
+        request.body(Body::from(ping.clone())).unwrap()
+    };
+    let reply = send(&app, call(vec![("origin", "https://evil.example")])).await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    let reply = send(&app, call(vec![("origin", "null")])).await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    let reply = send(&app, call(vec![("origin", ORIGIN)])).await;
+    assert_eq!(reply.status, StatusCode::OK, "its own origin");
+    let reply = send(&app, call(vec![("mcp-protocol-version", "1999-01-01")])).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    let reply = send(&app, call(vec![("mcp-protocol-version", "2025-06-18")])).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    // No Origin at all: a server-side cloud host.
+    let reply = send(&app, call(vec![])).await;
+    assert_eq!(reply.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn every_tool_attempt_is_audited_with_its_client_and_no_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("audit.ndjson");
+    let state = state_with(true).with_decision_audit(Some(log.clone()));
+    let app = router(state.clone());
+    let token = connect(&app, "", "operate").await;
+    let device = state.devices.list()[0].clone();
+    let client = device.client.clone().expect("the device keeps its client");
+    let key = uuid::Uuid::new_v4().to_string();
+    tool(
+        &app,
+        &token,
+        "start_work",
+        json!({"idempotency_key": key, "host": "h", "project": "/p", "pipeline": "x", "request": "SECRET-REQUEST-BODY"}),
+    )
+    .await;
+    let unknown = rpc(&app, &token, "tools/call", json!({"name": "send_prompt"})).await;
+    assert_eq!(unknown.json()["error"]["code"], -32602);
+    let nameless = rpc(&app, &token, "tools/call", json!({})).await;
+    assert_eq!(nameless.json()["error"]["code"], -32602);
+
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert!(!text.contains("SECRET-REQUEST-BODY"), "no bodies");
+    let lines: Vec<Value> = text
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .filter(|line: &Value| line["action"] == "mcp_tool")
+        .collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    for line in &lines {
+        assert_eq!(line["client"], client.as_str());
+        assert_eq!(line["account"]["device"], device.id.as_str());
+    }
+    assert_eq!(lines[0]["tool"], "start_work");
+    assert_eq!(lines[0]["target"]["project"], "/p");
+    assert_eq!(lines[0]["target"]["pipeline"], "x");
+    assert_eq!(lines[0]["target"]["idempotency_key"], key.as_str());
+    assert_eq!(lines[1]["tool"], "send_prompt");
+    assert_eq!(lines[1]["status"], 404);
+    assert!(lines[2]["tool"].is_null());
+    assert_eq!(lines[2]["status"], 400);
+    // The client reference is the one the approval and issuance lines name.
+    let issued = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|line| line["action"] == "mcp_token_issued")
+        .unwrap();
+    assert_eq!(issued["client"], client.as_str());
 }

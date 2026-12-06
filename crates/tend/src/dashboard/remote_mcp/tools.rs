@@ -15,7 +15,7 @@
 //! | `get_decision` | `GET /api/decisions`, one item | read |
 //! | `answer_decision` | `POST /api/decisions/requests/{id}` or `/reviews/{id}` | decide |
 //! | `mark_reviewed` | `POST /api/device/home/reviewed` | operate |
-//! | `list_hosts` | `GET /api/device/fleet` | operate |
+//! | `list_hosts` | `GET /api/device/hosts` (`/api/device/fleet` for `operate`) | read |
 //! | `capture_agent` | `POST /api/device/capture` | operate |
 //! | `start_work` | `POST /api/device/work` | operate |
 use super::oauth;
@@ -84,6 +84,33 @@ pub(super) async fn mcp(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    // A browser page on another origin never reaches the tools, with or
+    // without a token (DNS rebinding is the host guard's; this is the
+    // transport's own Origin rule). Cloud hosts call server to server and
+    // send no Origin.
+    if let Some(origin) = headers.get(header::ORIGIN) {
+        if origin.as_bytes() != oauth::origin(&state).as_bytes() {
+            return rpc_error(
+                StatusCode::FORBIDDEN,
+                &Value::Null,
+                -32600,
+                "origin not allowed",
+            );
+        }
+    }
+    if let Some(version) = headers.get("mcp-protocol-version") {
+        if !PROTOCOL_VERSIONS
+            .iter()
+            .any(|known| version.as_bytes() == known.as_bytes())
+        {
+            return rpc_error(
+                StatusCode::BAD_REQUEST,
+                &Value::Null,
+                -32600,
+                "unsupported MCP-Protocol-Version",
+            );
+        }
+    }
     let Some(device) = devices::device_auth(&state, &headers) else {
         return unauthorized(&state);
     };
@@ -130,7 +157,14 @@ pub(super) async fn mcp(
         "ping" => rpc_result(&id, json!({})),
         "tools/list" => rpc_result(&id, json!({ "tools": list(device.scope) })),
         "tools/call" => {
+            // Every authenticated attempt is a line, refused ones included.
+            let name = params.get("name").and_then(Value::as_str);
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
             if !state.remote_mcp.allow_call(&device.id) {
+                audit_call(&state, &device, name, &args, StatusCode::TOO_MANY_REQUESTS).await;
                 return rpc_error(
                     StatusCode::TOO_MANY_REQUESTS,
                     &id,
@@ -138,16 +172,15 @@ pub(super) async fn mcp(
                     "too many tool calls; wait a minute",
                 );
             }
-            let Some(name) = params.get("name").and_then(Value::as_str) else {
+            let Some(name) = name else {
+                audit_call(&state, &device, None, &args, StatusCode::BAD_REQUEST).await;
                 return rpc_error(StatusCode::OK, &id, -32602, "tools/call needs a name");
             };
-            let args = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            match call(&state, &headers, &device, name, &args).await {
-                Some(result) => rpc_result(&id, result),
-                None => rpc_error(StatusCode::OK, &id, -32602, "unknown tool"),
+            if let Some(result) = call(&state, &headers, &device, name, &args).await {
+                rpc_result(&id, result)
+            } else {
+                audit_call(&state, &device, Some(name), &args, StatusCode::NOT_FOUND).await;
+                rpc_error(StatusCode::OK, &id, -32602, "unknown tool")
             }
         }
         _ => rpc_error(StatusCode::OK, &id, -32601, "method not found"),
@@ -255,9 +288,9 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "list_hosts",
-        scope: Scope::Operate,
+        scope: Scope::Read,
         title: "List hosts",
-        description: "The hosts and their agents (the Fleet summary).",
+        description: "The hosts: name, reachability, version and how many agents are in each state. With operate access, also each agent (session_id, state, folder, last prompt), for capture_agent.",
         read_only: true,
         schema: empty,
     },
@@ -393,6 +426,61 @@ fn segment(value: &str) -> String {
         .replace('+', "%20")
 }
 
+/// The identifiers a call names, for its audit line: only these keys,
+/// only strings, bounded, control characters refused. Never a body
+/// (`answer`, `request`, `note`).
+fn target(args: &Value) -> Value {
+    const KEYS: [&str; 6] = [
+        "id",
+        "host",
+        "session_id",
+        "project",
+        "pipeline",
+        "idempotency_key",
+    ];
+    let mut out = serde_json::Map::new();
+    for key in KEYS {
+        let Some(value) = args.get(key) else { continue };
+        let shown = match value.as_str() {
+            Some(text) if text.chars().count() <= 200 && !text.chars().any(char::is_control) => {
+                json!(text)
+            }
+            _ => json!("<invalid>"),
+        };
+        out.insert(key.to_owned(), shown);
+    }
+    Value::Object(out)
+}
+
+/// One `mcp_tool` audit line: the device and its client, who approved it,
+/// the tool (as named, bounded), the target identifiers and the status.
+async fn audit_call(
+    state: &AppState,
+    device: &DeviceAuth,
+    tool: Option<&str>,
+    args: &Value,
+    status: StatusCode,
+) {
+    let tool = tool.map(|name| {
+        if name.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            name.to_owned()
+        } else {
+            "<invalid>".to_owned()
+        }
+    });
+    devices::audit_entry(
+        state,
+        json!({
+            "by": devices::Device::label(&device.name, &device.id),
+            "account": { "credential": "device", "device": device.id, "approved_by": device.approved_by },
+            "client": device.client,
+            "scope": device.scope, "action": "mcp_tool", "tool": tool,
+            "target": target(args), "status": status.as_u16(),
+        }),
+    )
+    .await;
+}
+
 /// Run one tool and audit it; `None` for a tool that does not exist.
 async fn call(
     state: &AppState,
@@ -402,17 +490,6 @@ async fn call(
     args: &Value,
 ) -> Option<Value> {
     let tool = TOOLS.iter().find(|tool| tool.name == name)?;
-    let target = ["id", "host", "session_id"]
-        .iter()
-        .filter_map(|key| {
-            arg(args, key).map(|value| {
-                (
-                    (*key).to_owned(),
-                    json!(value.chars().take(200).collect::<String>()),
-                )
-            })
-        })
-        .collect::<serde_json::Map<_, _>>();
     let (status, value) = if tool.scope > device.scope {
         refuse(
             StatusCode::FORBIDDEN,
@@ -428,16 +505,7 @@ async fn call(
     } else {
         run(state, headers, device, tool.name, args).await
     };
-    devices::audit_entry(
-        state,
-        json!({
-            "by": devices::Device::label(&device.name, &device.id),
-            "account": { "credential": "device", "device": device.id, "approved_by": device.approved_by },
-            "scope": device.scope, "action": "mcp_tool", "tool": tool.name,
-            "target": target, "status": status.as_u16(),
-        }),
-    )
-    .await;
+    audit_call(state, device, Some(tool.name), args, status).await;
     Some(result(status, value))
 }
 
@@ -494,7 +562,14 @@ async fn run(
             )
             .await
         }
-        "list_hosts" => route(state, headers, Method::GET, "/api/device/fleet", None).await,
+        "list_hosts" => {
+            let path = if device.scope == Scope::Operate {
+                "/api/device/fleet"
+            } else {
+                "/api/device/hosts"
+            };
+            route(state, headers, Method::GET, path, None).await
+        }
         "capture_agent" => {
             let body = json!({ "host": arg(args, "host"), "session_id": arg(args, "session_id") });
             route(

@@ -2447,3 +2447,89 @@ async fn accepting_a_tasks_result_on_a_phone_closes_the_task_and_says_so() {
         WorkStage::Done
     );
 }
+
+#[test]
+fn the_hosts_summary_names_hosts_and_counts_agents_only() {
+    let snapshot = json!({
+        "generated_at": "2026-12-06T00:00:00Z",
+        "hosts": [{
+            "alias": "mini", "local": false, "mode": "control", "state": "reachable",
+            "tend_version": "0.10.54", "ssh_target": "june@mini", "labels": {"a": "b"},
+            "remote": {"agents": [
+                {"agent_session_id": "s1", "state": "busy", "cwd": "/secret/path", "last_prompt": "PROMPT"},
+                {"agent_session_id": "s2", "state": "busy"},
+                {"agent_session_id": "s3", "state": "idle"}
+            ], "panes": [{"pane_id": "%1"}]}
+        }]
+    });
+    let summary = super::operate::summary(&snapshot);
+    let text = summary.to_string();
+    for hidden in ["s1", "/secret/path", "PROMPT", "june@mini", "%1", "labels"] {
+        assert!(!text.contains(hidden), "{hidden} leaked: {text}");
+    }
+    let host = &summary["hosts"][0];
+    assert_eq!(host["alias"], "mini");
+    assert_eq!(host["state"], "reachable");
+    assert_eq!(host["agent_count"], 3);
+    assert_eq!(host["agents_by_state"], json!({"busy": 2, "idle": 1}));
+}
+
+#[tokio::test]
+async fn every_scope_reaches_the_hosts_summary_route() {
+    let app = router(state(Some(TOKEN)));
+    let (token, _) = pair(&app, "phone").await;
+    // No Fleet here: the route exists for a decide device and says so.
+    let (status, body) = call(&app, "GET", "/api/device/hosts", Some(&token), None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let (status, _) = call(&app, "GET", "/api/device/hosts", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_read_client_survives_a_restart_and_marks_the_store_v3() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("devices.sqlite3");
+    let devices = Devices::open(Some(path.clone())).await.unwrap();
+    // A phone first: the store stays at version 2.
+    let (phone_code, phone_user, _, _) = devices.request("phone", "ios", Scope::Decide).unwrap();
+    devices
+        .approve(&phone_user, token_by(), Scope::Decide)
+        .unwrap();
+    assert!(matches!(devices.poll(&phone_code), Poll::Issued(..)));
+    let version = |path: &std::path::Path| -> i64 {
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap()
+    };
+    assert_eq!(version(&path), 2);
+    let (code, user, _, _) = devices
+        .request_for_client(
+            "Agent · client.example",
+            "mcp",
+            Scope::Read,
+            Some("abc123".into()),
+        )
+        .unwrap();
+    devices.approve(&user, token_by(), Scope::Operate).unwrap();
+    let Poll::Issued(device, token) = devices.poll(&code) else {
+        panic!("issued");
+    };
+    assert_eq!(device.scope, Scope::Read, "never more than it asked");
+    drop(devices);
+    assert_eq!(version(&path), 3, "an older tendd refuses this store");
+    let reopened = Devices::open(Some(path)).await.unwrap();
+    let auth = reopened
+        .authenticate(Some(&format!("Bearer {token}")))
+        .unwrap();
+    assert_eq!(auth.scope, Scope::Read);
+    assert_eq!(auth.client.as_deref(), Some("abc123"));
+    let listed = reopened.list();
+    assert_eq!(listed.len(), 2);
+    assert!(listed
+        .iter()
+        .any(|d| d.platform == "mcp" && d.client.as_deref() == Some("abc123")));
+    assert!(listed
+        .iter()
+        .any(|d| d.platform == "ios" && d.client.is_none()));
+}

@@ -13,6 +13,7 @@
 //! | `POST /api/devices/{id}/limit` | operator | limit a device to deciding (never widening a `read` one), keeping it paired |
 //! | `GET /api/device` | that device | who it is |
 //! | `POST /api/device/forget` | that device | unpair itself (sign out) |
+//! | `GET /api/device/hosts` | that device, any scope | hosts' names, reachability, versions and agent counts by state |
 //! | `POST /api/device/push` | that device | register its APNs token for notifications |
 //! | `POST /api/device/push/remove` | that device | drop that registration |
 //! | `GET /api/device/fleet` | that device, `operate` | the Fleet snapshot, cut down |
@@ -104,6 +105,9 @@ pub(in crate::dashboard) fn device_routes(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/api/device", get(whoami))
         .route("/api/device/forget", post(forget))
+        // The read-safe hosts summary: any scope (`operate` also has the
+        // full cut-down snapshot at `/api/device/fleet`).
+        .route("/api/device/hosts", get(super::operate::hosts))
         .route(
             "/api/device/push",
             post(push_register).layer(DefaultBodyLimit::max(1024)),
