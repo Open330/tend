@@ -208,13 +208,15 @@ final class DecideFlowUITests: XCTestCase {
         let found = clock.systemUptime
         let first = try launchMarks(accept.element, needs: "card")
         accept.element.tap()
-        var didDrop = false
-        while !didDrop, clock.systemUptime - found < 12 {
+        // The app retries under the same key; the fixture drops every reply
+        // until at least three are lost in a row, then the app is relaunched.
+        var drops = 0
+        while drops < 3, clock.systemUptime - found < 12 {
             let (_, status) = try operatorCall("GET", "/__fixture/status")
-            didDrop = (status as? [String: Any])?["dropped"] as? Bool == true
-            if !didDrop { Thread.sleep(forTimeInterval: 0.1) }
+            drops = (status as? [String: Any])?["drops"] as? Int ?? 0
+            if drops < 3 { Thread.sleep(forTimeInterval: 0.1) }
         }
-        XCTAssertTrue(didDrop)
+        XCTAssertGreaterThanOrEqual(drops, 3, "replies lost in a row before the relaunch")
         let dropped = clock.systemUptime
         app.terminate()
         XCTAssertEqual(try operatorCall("POST", "/__fixture/reopen", body: [:]).0, 200)

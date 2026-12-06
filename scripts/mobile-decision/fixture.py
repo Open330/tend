@@ -1,4 +1,9 @@
-"""Run a phone client against a real controller and relay, dropping the committed reply."""
+"""Run a phone client against a real controller and relay, dropping the committed reply.
+
+Every reply to the decision is dropped until the client has lost at least
+`MIN_DROPS` in a row (its own retries, under one submission key); then it
+is closed and reopened, and the check on reopen must find one receipt.
+"""
 import http.client
 import json
 import os
@@ -15,6 +20,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fleet_fixture import Host, executable, wait_for
+
+# Consecutive lost replies before the client is relaunched.
+MIN_DROPS = 3
 
 
 def run(root, tend, tendd, command):
@@ -58,7 +66,11 @@ def exercise(owner, port, token, review, command):
     dropped = threading.Event()
     reopened = threading.Event()
     checked = threading.Event()
+    lock = threading.Lock()
     submission = None
+    # Replies lost in a row before the reopen: decision posts and checks.
+    drops = 0
+    passed = 0
     timings = {}
     decision_path = f"/api/decisions/reviews/{review}"
 
@@ -67,11 +79,11 @@ def exercise(owner, port, token, review, command):
             pass  # Requests may contain fixture pairing credentials.
 
         def request(self):
-            nonlocal submission, timings
+            nonlocal submission, timings, drops, passed
             body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
             if self.path.startswith("/__fixture/"):
                 if self.path == "/__fixture/reopen" and self.command == "POST":
-                    assert dropped.is_set()
+                    assert drops >= MIN_DROPS, f"reopened after {drops} lost replies"
                     reopened.set()
                 elif self.path == "/__fixture/timings" and self.command == "POST":
                     timings = json.loads(body)
@@ -81,7 +93,7 @@ def exercise(owner, port, token, review, command):
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
-                self.wfile.write(json.dumps({"dropped": dropped.is_set()}).encode())
+                self.wfile.write(json.dumps({"dropped": dropped.is_set(), "drops": drops}).encode())
                 return
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
             try:
@@ -93,9 +105,14 @@ def exercise(owner, port, token, review, command):
                     sent = json.loads(body)
                     receipt = json.loads(data)["receipt"]
                     assert sent["host"] == "build" and sent["disposition"] == "accepted"
-                    assert receipt["state"] == "recorded" and receipt["submission"] == sent["submission"]
+                    # A retry under the same key replays the one record.
+                    assert receipt["state"] == "recorded", receipt
+                    assert receipt["submission"] == sent["submission"]
                     assert submission is None or submission == sent["submission"]
-                    submission = sent["submission"]
+                    assert not reopened.is_set(), "sent again after the reopen"
+                    with lock:
+                        submission = sent["submission"]
+                        drops += 1
                     self.close_connection = True
                     dropped.set()
                     return
@@ -103,9 +120,13 @@ def exercise(owner, port, token, review, command):
                     sent = json.loads(body)
                     if sent["id"] == review and sent["host"] == "build" and sent["submission"] == submission:
                         if not reopened.is_set():
+                            with lock:
+                                drops += 1
                             self.close_connection = True
                             return
                         assert json.loads(data)["receipt"] == {"state": "recorded", "submission": submission}
+                        with lock:
+                            passed += 1
                         checked.set()
                 self.send_response(response.status)
                 for k, v in response.getheaders():
@@ -130,6 +151,7 @@ def exercise(owner, port, token, review, command):
         finally:
             proxy.shutdown()
     assert dropped.is_set() and reopened.is_set() and checked.is_set(), "missing drop, relaunch, or keyed receipt check"
+    assert drops >= MIN_DROPS, f"only {drops} consecutive lost replies"
     db = owner.root / "data/tend/reviews.sqlite3"
     with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as ledger:
         events = ledger.execute("SELECT event FROM review_events WHERE item_id=? ORDER BY rowid", (review,)).fetchall()
@@ -145,13 +167,16 @@ def exercise(owner, port, token, review, command):
     assert set(timings) == {"find", "decide_and_drop", "relaunch_and_receipt"}
     assert all(isinstance(t, (int, float)) and t >= 0 for t in timings.values())
     total = sum(timings.values())
-    report = {"seconds": timings, "total": total, "durable_accepts": 1}
+    report = {"seconds": timings, "total": total, "durable_accepts": 1,
+              "consecutive_drops": drops, "receipt_checks": passed}
     if detail is not None:
         report.update(app=detail, test_clock=harness)
     print(json.dumps(report), flush=True)
+    if out := os.environ.get("TEND_MOBILE_REPORT"):
+        Path(out).write_text(json.dumps(report) + "\n")
     if detail is not None and (summary := os.environ.get("GITHUB_STEP_SUMMARY")):
         with open(summary, "a") as out:
-            out.write("### iPhone lost-reply timings (s)\n\n| | seconds |\n|---|---|\n"
+            out.write(f"### iPhone lost-reply timings (s), {drops} replies lost in a row\n\n| | seconds |\n|---|---|\n"
                       f"| App: process start → board ready (relaunch) | {detail['relaunch_ready']:.2f} |\n"
                       f"| App: process start → receipt (relaunch) | {detail['relaunch_receipt']:.2f} |\n"
                       f"| Gated relaunch: terminate + reopen + process start → receipt | {timings['relaunch_and_receipt']:.2f} |\n"

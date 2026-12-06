@@ -1,4 +1,5 @@
-// Close and restart Chromium with the same profile, like reopening the phone browser.
+// Lose every reply to one decision (three or more in a row), then close and
+// restart Chromium with the same profile, like reopening the phone browser.
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -24,8 +25,13 @@ try {
   const found = performance.now();
   phases.find = (found - start) / 1000;
   await card.getByRole("button", { name: "Accept result" }).click();
-  await page.waitForFunction(async () => (await (await fetch("/__fixture/status")).json()).dropped,
-    undefined, { timeout: 15000 });
+  // The page retries under the same key; the fixture drops every reply
+  // until at least three are lost in a row.
+  const status = async () => (await (await fetch(url + "/__fixture/status")).json()).drops;
+  for (const limit = performance.now() + 15000; (await status()) < 3;) {
+    assert.ok(performance.now() < limit, "fewer than three replies lost in a row");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
   const dropped = performance.now();
   phases.decide_and_drop = (dropped - found) / 1000;
   await browser.close();
