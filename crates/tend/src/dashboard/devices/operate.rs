@@ -132,6 +132,73 @@ pub(super) fn cut(snapshot: &Value) -> Value {
     json!({ "generated_at": snapshot.get("generated_at"), "hosts": hosts })
 }
 
+/// A host's fields any device may read (the read-safe summary).
+const SUMMARY_FIELDS: &[&str] = &[
+    "alias",
+    "local",
+    "mode",
+    "state",
+    "tend_version",
+    "last_seen_at",
+];
+
+/// The snapshot cut to what any paired device may read: each host's name,
+/// reachability and version, and how many agents it has in each state. No
+/// agent, pane, session, folder, prompt or output.
+pub(super) fn summary(snapshot: &Value) -> Value {
+    let hosts = snapshot
+        .get("hosts")
+        .and_then(Value::as_array)
+        .map(|hosts| {
+            hosts
+                .iter()
+                .filter_map(Value::as_object)
+                .map(|host| {
+                    let mut out = pick(host, SUMMARY_FIELDS);
+                    let agents = host
+                        .get("remote")
+                        .and_then(|remote| remote.get("agents"))
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let mut states = std::collections::BTreeMap::<String, u64>::new();
+                    for agent in &agents {
+                        let state = agent
+                            .get("state")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown");
+                        *states.entry(state.to_owned()).or_default() += 1;
+                    }
+                    out.insert("agent_count".into(), json!(agents.len()));
+                    out.insert("agents_by_state".into(), json!(states));
+                    Value::Object(out)
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    json!({ "generated_at": snapshot.get("generated_at"), "hosts": hosts })
+}
+
+/// `GET /api/device/hosts`: [`summary`], for every device scope.
+pub(super) async fn hosts(State(state): State<AppState>) -> Response {
+    let Some(fleet) = &state.fleet else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "fleet manager is not enabled" })),
+        )
+            .into_response();
+    };
+    let snapshot = fleet.store.snapshot_selected(None).await;
+    match serde_json::to_value(&snapshot) {
+        Ok(value) => Json(summary(&value)).into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": error.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 pub(super) async fn fleet(State(state): State<AppState>) -> Response {
     let Some(fleet) = &state.fleet else {
         return (

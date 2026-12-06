@@ -1,0 +1,182 @@
+# Remote MCP: let a cloud agent read and answer Tend
+
+`tend mcp` ([MCP.md](MCP.md)) is a local stdio server for agents on your own
+machine. A cloud agent host (a ChatGPT custom connector, a Claude.ai custom
+connector, any MCP client that speaks **Streamable HTTP** and **OAuth 2.1**)
+cannot start a local process. For those, the dashboard can serve a remote MCP
+endpoint at `https://<your dashboard>/mcp`.
+
+It is **off by default** and narrow by design: a remote client is a **paired
+device**, approved by you in the dashboard exactly like a phone, and its tools
+are the device routes the phone app already uses. There is no pane input, no
+Fleet command, no operator route, and nothing returns a secret.
+
+## What a client can do
+
+You choose the access **per client** when you approve it. A client that
+asks for nothing in particular (ChatGPT and Claude.ai don't) is offered
+`operate` as an opt-in checkbox; left unticked it gets `decide`. A client
+that explicitly asks for `read` or `decide` is never granted more.
+
+| Access | Tools |
+| --- | --- |
+| `read` | `get_home` (Your turn), `list_decisions`, `get_decision`, `list_hosts` (summary) |
+| `decide` (default) | the above, plus `answer_decision` |
+| `operate` (opt-in) | the above, plus `mark_reviewed`, `capture_agent`, `start_work`, and `list_hosts` with each agent |
+
+| Tool | What it calls | Notes |
+| --- | --- | --- |
+| `get_home` | `GET /api/decisions/turn` (`GET /api/device/home` with `operate`) | |
+| `list_decisions` | `GET /api/decisions` | `limit` 1–200 |
+| `get_decision` | `GET /api/decisions` | by a question's `request_id`, a review's `id` or a waiting agent's `session_id`; returns its `generation` |
+| `answer_decision` | `POST /api/decisions/requests/{id}` or `POST /api/decisions/reviews/{id}` | **requires `generation`**: refused (409, nothing recorded) if the item changed since it was read. Returns `before`, `after` (null once it leaves the queue), the route's `receipt` and the `idempotency_key` (pass your own UUID to retry safely) |
+| `mark_reviewed` | `POST /api/device/home/reviewed` | Looks Good at the `review_key` Home showed |
+| `list_hosts` | `GET /api/device/hosts` (`GET /api/device/fleet` with `operate`) | every scope: each host's name, reachability, version and agent counts by state, nothing about any agent; `operate`: also each agent, as the phone sees them (for `capture_agent`) |
+| `capture_agent` | `POST /api/device/capture` | sanitized, bounded recent output |
+| `start_work` | `POST /api/device/work` | create-only, `idempotency_key` UUID; needs `allow_work_start` |
+
+Each tool call runs the existing route in-process with the client's own
+token, so every check, scope gate, idempotency rule, redaction and audit line
+of that route applies unchanged. Every authenticated call — refused ones
+(rate limit, unknown tool, wrong scope) included — also writes an `mcp_tool`
+line to the decision audit: the device, its OAuth client reference (kept with
+the device, the same one `mcp_token_issued` names), who approved it, the tool,
+the target identifiers (`id`, `host`, `session_id`, `project`, `pipeline`,
+`idempotency_key`) and the status, never a body (`answer`, `request`, `note`).
+Each client may make 60 tool calls a minute.
+
+## Turning it on
+
+Requirements: `auth = "token"` with a token, and a public **https** origin —
+the `public_url` of `[dashboard.login]` (operator sign-in) or
+`[dashboard.sharing]`. Cloud hosts must be able to reach that origin.
+
+```toml
+[dashboard]
+enabled = true
+remote_mcp = true          # default false
+# auth = "token" and a token are required
+[dashboard.login]
+public_url = "https://tend.example.com"
+# ...
+```
+
+Restart `tendd`.
+
+### Turning it off, and rolling back
+
+- **Disable** (the supported way): set `remote_mcp = false` (or remove the
+  line) on the **same, new** binary and restart `tendd`. Every route below
+  disappears (`/mcp` and the OAuth endpoints answer like any unknown path).
+  Connected clients' devices stay listed in **Access** until you remove them;
+  they can no longer reach `/mcp`, but a device token still works on the
+  device routes for its scope, as a phone's would. Remove them in Access to
+  revoke them fully.
+- **Rolling back the binary** to a tendd older than this feature: works as
+  long as the device store has **never** held a `read` client. The first
+  `read` client raises the store to schema version 3, and it **stays** at 3
+  even after that client is removed; an older tendd then refuses the device
+  store, and every paired device (phones included) stops working until you
+  return to the new binary (or move the store aside and pair again).
+  `decide` and `operate` clients do not raise the version, and the new
+  `client` column is additive, so an older tendd still opens a store that
+  only ever held those.
+
+## Where the credential lives
+
+There is **no token to copy or paste**. OAuth issues the credential straight
+to the client after you approve it, and tendd keeps only its hash.
+
+| You want to | Where |
+| --- | --- |
+| **Approve** a client | the dashboard (`https://<your dashboard>/`, signed in as an operator) ▸ **Access** ▸ **Pair a device**: enter the 8-character code the client's Tend page shows, check the name (`<client> · <redirect host>`) and platform `mcp`, tick **Allow this device to see hosts, agents, and recent output** for `operate`, **Approve** |
+| **See** connected clients | **Access** ▸ **Paired devices**: each client is a row with platform `mcp`, its access (Read only / Decide only / Decide and see hosts), who approved it, when, and when it was last used |
+| **Narrow** one | **Limit** on its row (`operate` → `decide`) |
+| **Revoke** one | **Remove** on its row: its next call gets `401` |
+| **Revoke all** | **Remove all** (phones too) |
+| **Audit** | the decision audit log: `mcp_*` actions plus every route's own lines |
+
+A static token for clients without OAuth is deliberately **not** offered:
+ChatGPT and Claude.ai custom connectors both do OAuth with dynamic client
+registration, and a pasted long-lived secret would be the one credential
+that bypasses the per-client approval. (If one is ever needed, it should be
+minted in Access, operate-scoped, revocable, and shown once.)
+
+## Behind a tunnel or proxy
+
+The OAuth issuer, resource and every URL in the metadata come from the
+configured `public_url`, never from the request's `Host`,
+`X-Forwarded-Host` or `X-Forwarded-Proto`: a Cloudflare tunnel (or any
+reverse proxy) that forwards `Host: <your dashboard>` to a loopback bind
+works as is, and no loopback address appears in what clients see. The
+dashboard's host guard already admits that `Host`.
+
+## Connecting a client
+
+The server URL to enter is **`https://<your dashboard>/mcp`**.
+
+### ChatGPT (custom connector)
+
+1. In ChatGPT, open **Settings ▸ Connectors** (developer mode may need to be
+   enabled for custom connectors on your plan) and choose **Create** / **Add
+   custom connector**.
+2. Name it (e.g. *Tend*), enter the server URL, and choose **OAuth** as the
+   authentication. Leave client id/secret empty: ChatGPT registers itself.
+3. ChatGPT opens a Tend page showing an **8-character code**, ChatGPT's name
+   and the address it will return to (e.g. `chatgpt.com`).
+4. On a computer signed in to your dashboard, open **Access ▸ Pair a device**,
+   enter the code, check the name and address (`ChatGPT · chatgpt.com`, platform
+   `mcp`), tick **Allow this device to see hosts, agents, and recent output** if this client should have `operate`
+   (start work, capture, hosts), and **Approve**.
+5. The Tend page continues by itself and sends you back to ChatGPT.
+
+### Claude.ai (custom connector)
+
+1. In Claude, open **Settings ▸ Connectors ▸ Add custom connector**.
+2. Enter a name and the server URL; leave the OAuth client fields empty.
+3. **Connect**, then approve the code in **Access ▸ Pair a device** as above
+   (the name reads `Claude · claude.ai`).
+
+Other MCP clients (Claude Desktop, MCP Inspector, …) follow the same flow if
+they support OAuth with dynamic client registration and PKCE.
+
+## Revoking
+
+Every client is a device in **Access ▸ Paired devices** (platform `mcp`).
+**Remove** revokes it at once; **Limit** narrows `operate` to `decide`
+(never widens `read`). **Remove all** removes every device and client.
+Rotating the dashboard token voids every *registration* (clients must
+register again), but not tokens already issued — remove those in Access.
+
+A client's access lasts like a device's: 30 days unused or 90 days in all.
+There are no refresh tokens: when it expires, connect again.
+
+## Protocol details
+
+| Route | What |
+| --- | --- |
+| `GET /.well-known/oauth-protected-resource[/mcp]` | RFC 9728: resource `<origin>/mcp`, authorization server `<origin>` |
+| `GET /.well-known/oauth-authorization-server` | RFC 8414 metadata |
+| `POST /oauth/register` | RFC 7591 dynamic registration: public clients (`token_endpoint_auth_method = none`), `https` redirect URIs (or `http` to loopback), at most 4; 20 registrations / 10 min |
+| `GET /oauth/authorize` | authorization code request; **PKCE `S256` required**; `resource`, if sent, must be `<origin>/mcp`; `scope` (`read`/`decide`/`operate`, the widest wins, none = `operate` as the ceiling) bounds what the operator may grant; opens a pairing request (10 min) and shows its code |
+| `GET /oauth/authorize/wait` | the waiting page (refreshes every 3 s, no script); redirects to the client with `code`, `state` and `iss` once approved |
+| `POST /oauth/token` | `grant_type=authorization_code` + `code_verifier` (+ the same `redirect_uri` if `/authorize` named one) → `{access_token, token_type: "Bearer", expires_in, scope}` |
+| `POST /mcp` | JSON-RPC: `initialize`, `ping`, `tools/list`, `tools/call`; answers with `application/json`. An `Origin` other than the public origin gets `403`; an `MCP-Protocol-Version` other than `2025-06-18`, `2025-03-26` or `2024-11-05` gets `400` |
+| `GET`/`DELETE /mcp` | 405: no server-initiated stream, no session |
+
+- The `client_id` is self-describing (name and redirect URIs) and signed with
+  a key derived from the dashboard token: nothing is stored per registration.
+- The authorization code lives 60 s and works once. If it is not exchanged in
+  time, or the verifier, client or redirect URI does not match, its device is
+  removed and never usable.
+- The access token **is** the device token (`tdv_…`); only its SHA-256 is
+  kept. An unauthenticated `/mcp` call gets `401` with
+  `WWW-Authenticate: Bearer resource_metadata="<origin>/.well-known/oauth-protected-resource/mcp"`.
+- Errors inside a tool come back as an MCP tool result with `isError: true`
+  and the route's `status` and `error`.
+- Audit actions: `mcp_client_registered`, `mcp_authorization_requested`,
+  `mcp_client_approved`, `mcp_token_issued`, `mcp_token_refused`,
+  `mcp_code_expired`, `mcp_tool`, plus the device routes' own lines and
+  `device_read_refused`.
+- A store holding a `read` client is marked schema version 3, so an older
+  `tendd` refuses it rather than reading `read` as `decide`.

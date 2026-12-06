@@ -10,9 +10,10 @@
 //! | `GET /api/devices` | operator | paired devices |
 //! | `POST /api/devices/{id}/remove` | operator | unpair one |
 //! | `POST /api/devices/remove-all` | operator | unpair every device |
-//! | `POST /api/devices/{id}/limit` | operator | limit a device to deciding, keeping it paired |
+//! | `POST /api/devices/{id}/limit` | operator | limit a device to deciding (never widening a `read` one), keeping it paired |
 //! | `GET /api/device` | that device | who it is |
 //! | `POST /api/device/forget` | that device | unpair itself (sign out) |
+//! | `GET /api/device/hosts` | that device, any scope | hosts' names, reachability, versions and agent counts by state |
 //! | `POST /api/device/push` | that device | register its APNs token for notifications |
 //! | `POST /api/device/push/remove` | that device | drop that registration |
 //! | `GET /api/device/fleet` | that device, `operate` | the Fleet snapshot, cut down |
@@ -104,6 +105,9 @@ pub(in crate::dashboard) fn device_routes(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/api/device", get(whoami))
         .route("/api/device/forget", post(forget))
+        // The read-safe hosts summary: any scope (`operate` also has the
+        // full cut-down snapshot at `/api/device/fleet`).
+        .route("/api/device/hosts", get(super::operate::hosts))
         .route(
             "/api/device/push",
             post(push_register).layer(DefaultBodyLimit::max(1024)),
@@ -514,7 +518,11 @@ async fn whoami(
     // generation, with a receipt back (`decision_submission_v1`).
     // A kept submission is checked without resending it
     // (`decision_submission_check_v1`, POST /api/decisions/submissions).
-    let mut features: Vec<&str> = vec!["decision_submission", "decision_submission_check"];
+    let mut features: Vec<&str> = if device.scope == Scope::Read {
+        Vec::new()
+    } else {
+        vec!["decision_submission", "decision_submission_check"]
+    };
     if device.scope == Scope::Operate {
         // Home's board (GET /api/device/home), the Mac's lanes for the app.
         features.push("home");
@@ -678,15 +686,22 @@ async fn limit(
 ) -> Response {
     match state.devices.limit(&id) {
         Ok(true) => {
+            // `decide`, or `read` for a device that could already do less.
+            let scope = state
+                .devices
+                .list()
+                .into_iter()
+                .find(|device| device.id == id)
+                .map_or(Scope::Decide, |device| device.scope);
             audit(
                 &state,
                 json!({
                     "by": approved_by(&state, &headers), "action": "device_limited",
-                    "id": id, "scope": Scope::Decide, "status": 200,
+                    "id": id, "scope": scope, "status": 200,
                 }),
             )
             .await;
-            Json(json!({ "limited": id, "scope": Scope::Decide })).into_response()
+            Json(json!({ "limited": id, "scope": scope })).into_response()
         }
         Ok(false) => error(StatusCode::NOT_FOUND, "no such device"),
         Err(e) => {

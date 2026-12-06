@@ -20,7 +20,7 @@
 use axum::{
     body::Body,
     extract::{DefaultBodyLimit, Path, Query, State},
-    http::{header, HeaderMap, HeaderValue, Request, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode},
     middleware::{self, Next},
     response::{
         sse::{Event as SseEvent, KeepAlive, Sse},
@@ -177,6 +177,8 @@ pub struct AppState {
     pub(in crate::dashboard) proof_node: Option<String>,
     /// Paired devices, whose tokens may only decide.
     pub(in crate::dashboard) devices: Arc<super::devices::Devices>,
+    /// The remote MCP OAuth flow's short-lived state (`remote_mcp`).
+    pub(in crate::dashboard) remote_mcp: Arc<super::remote_mcp::RemoteMcp>,
     /// The daemon stores Home's board reads besides agents and decisions.
     pub(in crate::dashboard) home_sources: crate::home_board::HomeSources,
     pub(super) task_launcher: Option<super::TaskLauncher>,
@@ -250,6 +252,7 @@ impl AppState {
             older_receipts: Arc::default(),
             proof_node: None,
             devices: super::devices::Devices::memory(),
+            remote_mcp: Arc::default(),
             home_sources: crate::home_board::HomeSources::default(),
             task_launcher: None,
             device_work_up: None,
@@ -563,6 +566,8 @@ pub fn router(state: AppState) -> Router {
         .merge(super::devices::operate_routes(state.clone()))
         .merge(super::sharing::recipient_routes(state.clone()))
         .merge(super::operator::routes())
+        // Remote MCP and its OAuth endpoints: none unless `remote_mcp`.
+        .merge(super::remote_mcp::routes(&state))
         .with_state(state.clone())
         // JSON compresses 4–13× (`/api/home` 584 KB → 141 KB gzipped), and
         // only a CDN in front of tendd would otherwise do it: LAN and
@@ -614,11 +619,13 @@ fn scrub_token_from_uri(uri: &axum::http::Uri) -> String {
                 .split('&')
                 .map(|pair| match pair.split_once('=') {
                     Some((k, _))
-                        if ["token", "code", "state"].iter().any(|sensitive| {
-                            url::form_urlencoded::parse(pair.as_bytes())
-                                .next()
-                                .is_some_and(|(key, _)| key.eq_ignore_ascii_case(sensitive))
-                        }) =>
+                        if ["token", "code", "state", "request"]
+                            .iter()
+                            .any(|sensitive| {
+                                url::form_urlencoded::parse(pair.as_bytes())
+                                    .next()
+                                    .is_some_and(|(key, _)| key.eq_ignore_ascii_case(sensitive))
+                            }) =>
                     {
                         format!("{k}=REDACTED")
                     }
@@ -885,6 +892,21 @@ async fn decision_auth_middleware(
         Ok(()) => {}
         Err(StatusCode::UNAUTHORIZED) => {
             if let Some(device) = super::devices::device_auth(&state, req.headers()) {
+                // A `read` device (a remote MCP client granted `read`)
+                // reads the queue and evidence; it never answers.
+                if device.scope == super::devices::Scope::Read && req.method() != Method::GET {
+                    super::devices::audit_entry(
+                        &state,
+                        json!({
+                            "by": super::devices::Device::label(&device.name, &device.id),
+                            "account": { "credential": "device", "device": device.id },
+                            "scope": device.scope, "action": "device_read_refused",
+                            "path": req.uri().path(), "status": 403,
+                        }),
+                    )
+                    .await;
+                    return Err(StatusCode::FORBIDDEN);
+                }
                 req.extensions_mut().insert(device);
             } else if state.operator.viewer(req.headers()) {
                 return Err(StatusCode::FORBIDDEN);

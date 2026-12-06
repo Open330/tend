@@ -87,7 +87,7 @@ const POLL_INTERVAL_SECS: u64 = 2;
 const MAX_REQUESTS: usize = 32;
 const MAX_DEVICES: usize = 16;
 const IDLE_EXPIRY: i64 = 30 * 24 * 3600;
-const MAX_LIFETIME: i64 = 90 * 24 * 3600;
+pub(in crate::dashboard) const MAX_LIFETIME: i64 = 90 * 24 * 3600;
 /// `last_seen_at` is written back at most this often per device.
 const TOUCH_INTERVAL: i64 = 3600;
 const MAX_NAME_CHARS: usize = 64;
@@ -105,6 +105,9 @@ const USER_CODE_LEN: usize = 8;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(in crate::dashboard) enum Scope {
+    /// Only read what needs the person (a remote MCP client granted
+    /// `read`): every decision route's `GET`, nothing that answers.
+    Read,
     /// Read and answer what needs the person.
     Decide,
     /// Also the hosts, agents, recent output, and starting new work.
@@ -114,17 +117,19 @@ pub(in crate::dashboard) enum Scope {
 impl Scope {
     pub(in crate::dashboard) fn as_str(self) -> &'static str {
         match self {
+            Self::Read => "read",
             Self::Decide => "decide",
             Self::Operate => "operate",
         }
     }
 
-    /// A stored or requested value: anything but `operate` is `decide`.
+    /// A stored or requested value: anything but `operate` or `read` is
+    /// `decide`.
     pub(in crate::dashboard) fn from_stored(value: &str) -> Self {
-        if value == "operate" {
-            Self::Operate
-        } else {
-            Self::Decide
+        match value {
+            "operate" => Self::Operate,
+            "read" => Self::Read,
+            _ => Self::Decide,
         }
     }
 
@@ -132,6 +137,7 @@ impl Scope {
     /// (`decisions` first, for clients that only knew phase 1).
     pub(in crate::dashboard) fn names(self) -> &'static [&'static str] {
         match self {
+            Self::Read => &["decisions_read"],
             Self::Decide => &["decisions"],
             Self::Operate => &["decisions", "operate"],
         }
@@ -161,6 +167,10 @@ pub(in crate::dashboard) struct Device {
     pub created_at: i64,
     pub last_seen_at: i64,
     pub scope: Scope,
+    /// The remote MCP client this device was issued to (a short reference
+    /// to its `client_id`); `None` for a phone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
     #[serde(skip)]
     token_hash: [u8; 32],
 }
@@ -183,6 +193,8 @@ pub(in crate::dashboard) struct DeviceAuth {
     pub approved_by: ApprovedBy,
     /// The scope as the registry held it when this request was admitted.
     pub scope: Scope,
+    /// [`Device::client`].
+    pub client: Option<String>,
 }
 
 /// A pending request as an operator sees it before approving: nothing is
@@ -207,6 +219,8 @@ struct PendingRequest {
     granted: Scope,
     expires: Instant,
     approved_by: Option<ApprovedBy>,
+    /// [`Device::client`] for the device this request becomes.
+    client: Option<String>,
 }
 
 #[derive(Default)]
@@ -350,7 +364,7 @@ fn clean_name(name: &str) -> String {
 
 fn clean_platform(platform: &str) -> String {
     match platform {
-        "ios" | "ipados" | "android" | "windows" | "macos" | "linux" => platform.to_owned(),
+        "ios" | "ipados" | "android" | "windows" | "macos" | "linux" | "mcp" => platform.to_owned(),
         _ => "other".into(),
     }
 }
@@ -477,6 +491,18 @@ impl Devices {
         platform: &str,
         scope: Scope,
     ) -> Option<(String, String, u64, u64)> {
+        self.request_for_client(name, platform, scope, None)
+    }
+
+    /// [`Self::request`] for a remote MCP client: the device it becomes
+    /// keeps `client` (audit lines name it).
+    pub(in crate::dashboard) fn request_for_client(
+        &self,
+        name: &str,
+        platform: &str,
+        scope: Scope,
+        client: Option<String>,
+    ) -> Option<(String, String, u64, u64)> {
         let device_code = random_secret();
         let mut registry = self.pruned();
         if registry.requests.len() >= MAX_REQUESTS {
@@ -497,6 +523,7 @@ impl Devices {
             granted: Scope::Decide,
             expires: Instant::now() + REQUEST_TTL,
             approved_by: None,
+            client,
         });
         Some((
             device_code,
@@ -589,6 +616,7 @@ impl Devices {
             created_at: at,
             last_seen_at: at,
             scope: request.granted,
+            client: request.client,
             token_hash: sha256(&token),
         };
         let stored = match self.storage() {
@@ -608,6 +636,7 @@ impl Devices {
                 granted: device.scope,
                 expires: request_expires,
                 approved_by: Some(device.approved_by),
+                client: device.client,
             });
             return Poll::Storage(error.to_string());
         }
@@ -639,6 +668,7 @@ impl Devices {
                     name: device.name.clone(),
                     approved_by: device.approved_by.clone(),
                     scope: device.scope,
+                    client: device.client.clone(),
                 },
                 touch,
             )
@@ -675,7 +705,7 @@ impl Devices {
     /// Limit a device to deciding, keeping it paired. Irreversible for its
     /// token; persisted before it is reported, serialized with issuance and
     /// removal. `false` when no such device exists; `Ok(true)` also when it
-    /// already could only decide.
+    /// already could only decide, or only read (never widened).
     pub(in crate::dashboard) fn limit(&self, id: &str) -> std::io::Result<bool> {
         let _transition = self.transition();
         let Some(scope) = self
@@ -687,7 +717,7 @@ impl Devices {
         else {
             return Ok(false);
         };
-        if scope == Scope::Decide {
+        if scope <= Scope::Decide {
             return Ok(true);
         }
         if let Some(storage) = self.storage()? {

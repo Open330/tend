@@ -580,11 +580,14 @@ trait Via {
 
 impl Via for serde_json::Value {
     fn via(mut self, headers: &HeaderMap) -> Self {
-        if headers
+        // `mcp`: sent by the remote MCP endpoint's own call to this route.
+        match headers
             .get("x-tend-via")
-            .is_some_and(|value| value.as_bytes() == b"notification")
+            .map(axum::http::HeaderValue::as_bytes)
         {
-            self["via"] = json!("notification");
+            Some(b"notification") => self["via"] = json!("notification"),
+            Some(b"mcp") => self["via"] = json!("mcp"),
+            _ => {}
         }
         self
     }

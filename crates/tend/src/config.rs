@@ -1269,6 +1269,13 @@ pub struct DashboardTomlConfig {
     /// a bad push section never fails the config load: push stays off and
     /// says why (`dashboard::push`).
     pub push: Option<toml::Value>,
+    /// Serve a remote MCP endpoint (`/mcp`, Streamable HTTP) with OAuth 2.1
+    /// so a cloud agent host (a `ChatGPT` or `Claude.ai` custom connector) can
+    /// read and answer decisions. Off by default. Each client is approved
+    /// in the dashboard like a paired device and gets a device credential;
+    /// see `docs/REMOTE_MCP.md`. Requires `auth = "token"` and a public
+    /// origin (`[dashboard.login]` or `[dashboard.sharing]` `public_url`).
+    pub remote_mcp: Option<bool>,
 }
 
 impl DashboardTomlConfig {
