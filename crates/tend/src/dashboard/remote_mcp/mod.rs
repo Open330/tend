@@ -226,6 +226,10 @@ pub(in crate::dashboard) fn routes(state: &AppState) -> Router<AppState> {
             get(oauth::server_metadata),
         )
         .route(
+            "/.well-known/openid-configuration",
+            get(oauth::server_metadata),
+        )
+        .route(
             "/oauth/register",
             post(oauth::register).layer(DefaultBodyLimit::max(8 * 1024)),
         )

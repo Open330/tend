@@ -190,9 +190,13 @@ pub(super) async fn server_metadata(State(state): State<AppState>) -> Response {
         "registration_endpoint": format!("{origin}/oauth/register"),
         "response_types_supported": ["code"],
         "response_modes_supported": ["query"],
-        "grant_types_supported": ["authorization_code"],
+        // ChatGPT's connector check expects these advertised (as Linear,
+        // Notion and Atlassian do). Clients that ask for a secret method are
+        // registered as public PKCE clients (RFC 7591 §3.2.1), and no refresh
+        // token is issued: a client re-connects when its access expires.
+        "grant_types_supported": ["authorization_code", "refresh_token"],
         "code_challenge_methods_supported": ["S256"],
-        "token_endpoint_auth_methods_supported": ["none"],
+        "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
         "scopes_supported": SCOPES,
         "authorization_response_iss_parameter_supported": true,
     }))
@@ -236,7 +240,12 @@ pub(super) async fn register(State(state): State<AppState>, body: Bytes) -> Resp
     if body
         .token_endpoint_auth_method
         .as_deref()
-        .is_some_and(|method| method != "none")
+        .is_some_and(|method| {
+            !matches!(
+                method,
+                "none" | "client_secret_post" | "client_secret_basic"
+            )
+        })
         || body.grant_types.as_ref().is_some_and(|grants| {
             grants
                 .iter()
@@ -758,7 +767,30 @@ pub(super) async fn token(
     let verifier = field("code_verifier");
     let pkce = challenge_ok(verifier)
         && same(b64(&sha256(verifier)).as_bytes(), code.challenge.as_bytes());
-    let client_ok = field("client_id") == code.client_id;
+    // A client registered with client_secret_basic names itself in the
+    // Authorization header; PKCE still binds the code to it.
+    let basic_client = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Basic "))
+        .and_then(|b| {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD
+                .decode(b.trim())
+                .ok()
+        })
+        .and_then(|raw| String::from_utf8(raw).ok())
+        .and_then(|pair| pair.split_once(':').map(|(id, _)| id.to_owned()))
+        .map(|id| {
+            url::form_urlencoded::parse(format!("x={id}").as_bytes())
+                .next()
+                .map_or(id.clone(), |(_, v)| v.into_owned())
+        });
+    let client_ok = if field("client_id").is_empty() {
+        basic_client.as_deref() == Some(code.client_id.as_str())
+    } else {
+        field("client_id") == code.client_id
+    };
     // Named at `/authorize`: repeated exactly (RFC 6749 §4.1.3). Not named:
     // absent, or the one registered URI it stood for.
     let redirect_ok = if code.redirect_given {
