@@ -249,7 +249,7 @@ pub(in crate::dashboard) fn routes(state: &AppState) -> Router<AppState> {
         .route(
             "/mcp",
             post(tools::mcp)
-                .get(tools::no_stream)
+                .get(tools::get_mcp)
                 .delete(tools::no_stream)
                 .layer(DefaultBodyLimit::max(64 * 1024)),
         )

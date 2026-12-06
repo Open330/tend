@@ -74,7 +74,43 @@ fn rpc_error(status: StatusCode, id: &Value, code: i64, message: &str) -> Respon
         .into_response()
 }
 
-/// `GET`/`DELETE /mcp`: this server opens no stream and keeps no session.
+/// `GET /mcp`: a browser (asks for HTML, not an event stream) gets a short
+/// page on how to connect; an MCP client gets `405` (no server stream).
+pub(super) async fn get_mcp(headers: HeaderMap) -> Response {
+    let accept = headers
+        .get(header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    if accept.contains("text/html") && !accept.contains("text/event-stream") {
+        let mut response = (StatusCode::OK, BROWSER_PAGE).into_response();
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        return response;
+    }
+    no_stream().await
+}
+
+const BROWSER_PAGE: &str = r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tend remote MCP</title>
+<style>body{font:16px/1.5 -apple-system,system-ui,sans-serif;max-width:40rem;margin:3rem auto;padding:0 1rem;color:#222}code{background:#f2f2f2;padding:.1rem .3rem;border-radius:4px}li{margin:.4rem 0}</style>
+</head><body>
+<h1>Tend remote MCP</h1>
+<p>This address is for AI apps, not for a browser. Add it as a connector:</p>
+<ol>
+<li>In ChatGPT or Claude, open <b>Settings &rsaquo; Connectors</b> and add a custom connector.</li>
+<li>Use this page's address (ending in <code>/mcp</code>) as the MCP server URL. Choose <b>OAuth</b> and leave the client ID and secret empty.</li>
+<li>Connect. A Tend page shows an 8-character code.</li>
+<li>On the Tend dashboard, open <b>Access &rsaquo; Pair a device</b>, enter the code, and approve. Tick <i>Allow this device to see hosts, agents, and recent output</i> for full (operate) access.</li>
+</ol>
+<p>Manage or remove connected apps under <b>Access &rsaquo; Paired devices</b>.</p>
+</body></html>
+"#;
+
+/// `DELETE /mcp` (and `GET` from an MCP client): this server opens no
+/// stream and keeps no session.
 pub(super) async fn no_stream() -> Response {
     let mut response = StatusCode::METHOD_NOT_ALLOWED.into_response();
     response
