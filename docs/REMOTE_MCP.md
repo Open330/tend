@@ -59,16 +59,18 @@ reads the rest on demand:
   `truncated: true` and `truncated_note`. Routing fields (`id`,
   `request_id`, `session_id`, `host`, `review_key`, `next_cursor`, `group`,
   …) are never shortened. A result that still would not fit becomes a short
-  stub with its top-level routing fields and a note. Nothing is cut
-  silently.
+  stub with its top-level routing fields, a write's `receipt` and
+  `idempotency_key` (short values only) and a note — or, if even that would
+  not fit, the note and status alone. Nothing is cut silently.
 - **Pages vs. sources.** `truncated` says more pages remain. Whether the
   pages hold everything is separate: `list_decisions` reads at most 200
   items per host and says `source_complete: false` (with `source_note`, and
   the host's `more_than_listed` or `unavailable`) when a host had more or
   could not read a source.
 - **Groups and agents.** A `get_home` group is `project · host`; two
-  checkouts with the same name on one host get a short id suffix
-  (`tend · mini #1a2b3c4d`) so they stay apart. A unit's `host` and
+  checkouts with the same name on one host get their `project_id` appended
+  (`tend · mini #checkout:1a2b…`) so they stay apart; pass the whole group
+  string as `group`. A unit's `host` and
   `session_id` come from the same agent (its focus, else its source), so
   they can be passed to `capture_agent` together.
 

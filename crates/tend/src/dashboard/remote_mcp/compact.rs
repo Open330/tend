@@ -188,32 +188,57 @@ pub(super) fn fit(mut value: Value) -> Value {
     value
 }
 
+/// A short scalar worth keeping in a stub: a number, a bool, or a string
+/// of at most 200 bytes without control characters (which JSON escapes
+/// to six bytes each).
+fn short_scalar(value: &Value) -> Option<Value> {
+    match value {
+        Value::String(text) if text.len() <= 200 && !text.chars().any(char::is_control) => {
+            Some(value.clone())
+        }
+        Value::Number(_) | Value::Bool(_) => Some(value.clone()),
+        _ => None,
+    }
+}
+
 /// What is left of a result that cannot be made to fit: its top-level
-/// routing fields (short ones) and a note.
+/// routing fields, a write's receipt and idempotency key (short scalars
+/// only) and a note; and if even that does not fit, the note alone with
+/// the status.
 fn stub(value: &Value) -> Value {
+    const NOTE: &str = "the result was too large to show; ask for less (a smaller limit, one id)";
     let mut out = Map::new();
     if let Some(fields) = value.as_object() {
-        for key in ROUTING_KEYS {
-            match fields.get(*key) {
-                Some(Value::String(text)) if text.len() <= 200 => {
-                    out.insert((*key).to_owned(), json!(text));
-                }
-                Some(value @ (Value::Number(_) | Value::Bool(_))) => {
-                    out.insert((*key).to_owned(), value.clone());
-                }
-                _ => {}
+        for key in ROUTING_KEYS.iter().chain(&["generation", "work"]) {
+            if let Some(kept) = fields.get(*key).and_then(short_scalar) {
+                out.insert((*key).to_owned(), kept);
             }
+        }
+        // A write that went through says so even when cut.
+        if let Some(receipt) = fields.get("receipt").and_then(Value::as_object) {
+            let kept: Map<String, Value> = receipt
+                .iter()
+                .filter_map(|(k, v)| short_scalar(v).map(|v| (k.clone(), v)))
+                .take(16)
+                .collect();
+            out.insert("receipt".into(), Value::Object(kept));
         }
         if let Some(error) = fields.get("error").and_then(Value::as_str) {
             out.insert("error".into(), json!(line(error)));
         }
     }
     out.insert("truncated".into(), json!(true));
-    out.insert(
-        "truncated_note".into(),
-        json!("the result was too large to show; ask for less (a smaller limit, one id)"),
-    );
-    Value::Object(out)
+    out.insert("truncated_note".into(), json!(NOTE));
+    let out = Value::Object(out);
+    if size(&out) <= MAX_RESULT_BYTES {
+        return out;
+    }
+    // Constant size: nothing from the result but its numeric status.
+    let mut last = json!({ "truncated": true, "truncated_note": NOTE });
+    if let Some(status) = value.get("status").filter(|s| s.is_u64()) {
+        last["status"] = status.clone();
+    }
+    last
 }
 
 /// The longest string in `value` outside the routing fields, and the
@@ -545,8 +570,8 @@ fn home_line(item: &Value, project: &str, finished: bool, now: time::OffsetDateT
 
 /// A board lane as one list of lines, each naming its group
 /// (`project · host`), in the board's order. Two checkouts with the same
-/// name on one host stay two groups: each label is followed by a short
-/// form of its `project_id`.
+/// name on one host stay two groups: each label is followed by its
+/// `project_id`.
 pub(super) fn home_lines(board: &Value, lane: &str, now: time::OffsetDateTime) -> Vec<Value> {
     let mut lines: Vec<(Value, Option<String>)> = Vec::new();
     for group in board
@@ -582,15 +607,9 @@ pub(super) fn home_lines(board: &Value, lane: &str, now: time::OffsetDateTime) -
         .map(|(mut line, project_id)| {
             let label = text(&line, "group").unwrap_or("").to_owned();
             if ids.get(&label).is_some_and(|seen| seen.len() > 1) {
+                // The whole id: a prefix could join two checkouts again.
                 if let Some(id) = project_id {
-                    let short: String = id
-                        .rsplit(':')
-                        .next()
-                        .unwrap_or(&id)
-                        .chars()
-                        .take(8)
-                        .collect();
-                    line["group"] = json!(format!("{label} #{short}"));
+                    line["group"] = json!(format!("{label} #{id}"));
                 }
             }
             line
@@ -852,6 +871,37 @@ mod tests {
     }
 
     #[test]
+    fn even_a_stub_of_escaped_routing_fields_fits() {
+        let nul = "\u{0}".repeat(200);
+        let mut value = Map::new();
+        for key in ROUTING_KEYS {
+            value.insert((*key).to_owned(), json!(nul));
+        }
+        value.insert("pad".into(), json!("\u{0}".repeat(20_000)));
+        let out = fit(Value::Object(value));
+        assert!(size(&out) <= MAX_RESULT_BYTES);
+        assert_eq!(out["truncated"], true);
+        // Routing fields of 200 bytes that escape to 1,200 each.
+        let mut value = Map::new();
+        for key in ROUTING_KEYS {
+            value.insert((*key).to_owned(), json!("\u{1}".repeat(200)));
+        }
+        let out = stub(&Value::Object(value));
+        assert!(size(&out) <= MAX_RESULT_BYTES);
+        // A write's receipt survives the stub.
+        let out = stub(&json!({
+            "idempotency_key": "6f1c2c1e-0000-4000-8000-000000000000",
+            "receipt": {"state": "answered", "request_id": "req_1", "body": "x".repeat(5000)},
+        }));
+        assert_eq!(
+            out["idempotency_key"],
+            "6f1c2c1e-0000-4000-8000-000000000000"
+        );
+        assert_eq!(out["receipt"]["state"], "answered");
+        assert!(out["receipt"].get("body").is_none());
+    }
+
+    #[test]
     fn a_units_host_and_session_come_from_one_agent() {
         let unit = json!({
             "kind": "unit", "id": "work:w",
@@ -874,7 +924,7 @@ mod tests {
         let item = |id: &str| json!({"kind": "unit", "id": id, "focus": {"host": "mini", "session_id": id}});
         let board = json!({"lanes": {"needs_you": {"groups": [
             {"project": "tend", "project_id": "checkout:aaaaaaaaaaaa", "items": [item("one")]},
-            {"project": "tend", "project_id": "checkout:bbbbbbbbbbbb", "items": [item("two")]},
+            {"project": "tend", "project_id": "checkout:aaaaaaaabbbb", "items": [item("two")]},
             {"project": "other", "project_id": "checkout:cccccccccccc", "items": [item("three")]},
         ]}}});
         let lines = home_lines(&board, "needs_you", time::OffsetDateTime::now_utc());
@@ -882,8 +932,8 @@ mod tests {
         assert_eq!(
             groups,
             [
-                "tend · mini #aaaaaaaa",
-                "tend · mini #bbbbbbbb",
+                "tend · mini #checkout:aaaaaaaaaaaa",
+                "tend · mini #checkout:aaaaaaaabbbb",
                 "other · mini"
             ]
         );
