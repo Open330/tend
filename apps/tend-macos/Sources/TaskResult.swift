@@ -487,7 +487,9 @@ struct TaskResultSection: View {
         // into view with its Accept, instead of below the panel's fold.
         .onChange(of: results.map(\.id)) { [results] next in
             guard let scroller, let new = TaskResult.newResult(before: results.map(\.id), after: next) else { return }
-            withAnimation(.easeOut(duration: 0.2)) { scroller.scrollTo("task-result|\(new)", anchor: .center) }
+            // Without an animation: an animated scroll left the panel's
+            // accessibility a step behind what it drew.
+            scroller.scrollTo("task-result|\(new)", anchor: .center)
         }
         .onChange(of: activity) { [activity] next in
             guard ChangesRefreshRules.settled(from: activity, to: next) else { return }

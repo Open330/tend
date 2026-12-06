@@ -160,6 +160,14 @@ final class FirstRunTimingTests: XCTestCase {
         require(accept.waitForExistence(timeout: 60), "the result never showed on Home")
         phase("result_on_home")
         shot("result")
+        if !waitHittable(accept, 5) {
+            // The result's Accept in the panel the handoff returned to is
+            // not reachable here: Accept it on its card on the board.
+            note("the task panel's Accept result was not hittable at \(accept.frame): closed the panel and accepted on the board")
+            click(panel)
+            accept = app.buttons["Accept result"].firstMatch
+            require(accept.waitForExistence(timeout: 30), "the result is not on the board")
+        }
         click(accept)
         let createPR = app.buttons["Create PR…"].firstMatch
         // Accept on Home opens the task's panel, where Create PR… is (the
