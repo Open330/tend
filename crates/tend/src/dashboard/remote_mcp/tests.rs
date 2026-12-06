@@ -636,6 +636,30 @@ async fn notifications_are_accepted_without_an_answer() {
 }
 
 #[tokio::test]
+async fn a_browser_gets_connection_steps_instead_of_405() {
+    let app = router(state_with(true));
+    let html = send(
+        &app,
+        Request::get("/mcp")
+            .header(header::ACCEPT, "text/html,application/xhtml+xml,*/*;q=0.8")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(html.status, StatusCode::OK);
+    assert!(html.text.contains("Pair a device"));
+    let stream = send(
+        &app,
+        Request::get("/mcp")
+            .header(header::ACCEPT, "text/event-stream")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(stream.status, StatusCode::METHOD_NOT_ALLOWED);
+}
+
+#[tokio::test]
 async fn the_owner_chooses_operate_per_client() {
     let app = router(state_with(true));
     // A cloud host that sends no scope: operate is offered, not given.
