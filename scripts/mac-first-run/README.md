@@ -5,14 +5,22 @@ Start to Clean up, as a person does it:
 
 Start task → type the task, pick the folder → "Answer it in the agent's
 tab" → **What you'll see next** → separate worktree → Start → the agent's
-tab shows the provider's first-run dialogs → answer each in the pane →
-the result on Home → Accept → Create PR… → Commit Them → Create PR →
-Clean up.
+tab opens attached and focused (the C9-B handoff) on the provider's
+first-run dialogs → type each answer → Tend returns to the task's panel on
+Home by itself → the agent asks permission to write: **Answer in Agent** →
+Enter → back to the task again → the result → Accept → Create PR… → Commit
+Them → Create PR → Clean up.
+
+Since C9-B there is no **Click to Type** and no click on Home: a key that
+does not reach the focused terminal, or a handoff that does not come back,
+fails the run.
 
 - `claude` is a stand-in that draws the dialogs real Claude Code drew
   (`dialogs/`, pinned to Tend's matchers by
-  `worker_startup::tests::mac_first_run_stand_in_draws_the_guided_dialogs`)
-  and, like a real agent, leaves its change uncommitted.
+  `worker_startup::tests::mac_first_run_stand_in_draws_the_guided_dialogs`),
+  then, a few seconds into the task, the Write permission dialog (reported
+  through the notify-only `permission_notice` hook, as `tend init` installs
+  it), and, like a real agent, leaves its change uncommitted.
 - `gh` is the first-run gate's stand-in; the push goes to a local bare
   repository.
 - The test (`apps/tend-macos/FirstRunUITests`) has no app target of its own:
