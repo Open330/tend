@@ -61,8 +61,26 @@ public_url = "https://tend.example.com"
 # ...
 ```
 
-Restart `tendd`. Turning it off again (`remote_mcp = false`) removes every
-route below; paired clients stay listed until you remove them.
+Restart `tendd`.
+
+### Turning it off, and rolling back
+
+- **Disable** (the supported way): set `remote_mcp = false` (or remove the
+  line) on the **same, new** binary and restart `tendd`. Every route below
+  disappears (`/mcp` and the OAuth endpoints answer like any unknown path).
+  Connected clients' devices stay listed in **Access** until you remove them;
+  they can no longer reach `/mcp`, but a device token still works on the
+  device routes for its scope, as a phone's would. Remove them in Access to
+  revoke them fully.
+- **Rolling back the binary** to a tendd older than this feature: works as
+  long as the device store has **never** held a `read` client. The first
+  `read` client raises the store to schema version 3, and it **stays** at 3
+  even after that client is removed; an older tendd then refuses the device
+  store, and every paired device (phones included) stops working until you
+  return to the new binary (or move the store aside and pair again).
+  `decide` and `operate` clients do not raise the version, and the new
+  `client` column is additive, so an older tendd still opens a store that
+  only ever held those.
 
 ## Where the credential lives
 
