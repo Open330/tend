@@ -1359,6 +1359,7 @@ mod tests {
     /// shown, Undo brings exactly that batch back, and a change brings a
     /// dismissed row back on its own.
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn dismiss_seen_folds_older_and_unknown_until_they_change_and_undo_restores() {
         use crate::home_board::dismiss::{Kind, Status, Target};
         let (board, _) = fixture();
