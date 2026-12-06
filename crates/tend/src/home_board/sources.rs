@@ -115,10 +115,15 @@ impl HomeSources {
     ) -> Result<super::dismiss::Outcome, String> {
         use super::dismiss::Request;
         let rows = super::later::seen_rows(board, agents);
+        let current = super::later::seen_current(board, agents);
         match request {
             Request::Preview => Ok(super::later::seen_preview(&rows)),
-            Request::Dismiss { targets } => self.later.dismiss_seen(actor, &rows, targets).await,
-            Request::Undo { batch } => self.later.undo_seen(actor, &batch).await,
+            Request::Dismiss { targets } => {
+                self.later
+                    .dismiss_seen(actor, &rows, current, targets)
+                    .await
+            }
+            Request::Undo { batch } => self.later.undo_seen(actor, current, &batch).await,
         }
     }
 

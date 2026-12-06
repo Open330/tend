@@ -13,7 +13,7 @@ mod seen;
 use super::triage::{Receipt, Target};
 use super::{format_time, grouped, parse_time, str_of};
 use projects::{Activity, Snooze, Wake};
-pub(super) use seen::{preview as seen_preview, rows as seen_rows};
+pub(super) use seen::{current as seen_current, preview as seen_preview, rows as seen_rows};
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -711,7 +711,7 @@ fn apply_projection(
         }
         let project = project_id(&card).and_then(|id| projects.get(id));
         attach_triage(&mut card, project, decide_only, now);
-        if seen::hides(marks, &card) {
+        if seen::hides(marks, &card, now) {
             if older(&card, now) {
                 card["older"] = json!(true);
             }
@@ -1390,7 +1390,15 @@ mod tests {
             id: "gone".into(),
             revision: "r".into(),
         });
-        let outcome = store.dismiss_seen("owner", &rows, targets).await.unwrap();
+        let outcome = store
+            .dismiss_seen(
+                "owner",
+                &rows,
+                seen_current(&shown, &agents),
+                targets.clone(),
+            )
+            .await
+            .unwrap();
         assert_eq!(outcome.kept, 1);
         assert_eq!(outcome.dismissed, usize::try_from(older).unwrap() + 1);
         let batch = outcome.batch.clone().unwrap();
@@ -1399,6 +1407,18 @@ mod tests {
             .iter()
             .filter(|item| item.status == Status::Dismissed)
             .all(|item| item.title.is_some()));
+        // The same rows again (a second click, a second client): kept.
+        let again = store
+            .dismiss_seen("owner", &rows, seen_current(&shown, &agents), targets)
+            .await
+            .unwrap();
+        assert_eq!(again.dismissed, 0);
+        assert!(again.batch.is_none());
+        assert!(again
+            .items
+            .iter()
+            .filter(|item| item.target.id != "gone")
+            .all(|item| item.reason.as_deref() == Some("already dismissed")));
 
         // Persisted, and only for this operator.
         let reopened = Store::open(Some(path)).unwrap();
@@ -1445,14 +1465,87 @@ mod tests {
         let back = reopened.apply(changed, "owner", false, None).await;
         assert_eq!(back["counts"]["older"], 1);
 
-        // Undo restores the batch, once.
-        let undone = reopened.undo_seen("owner", &batch).await.unwrap();
-        assert_eq!(undone.restored, outcome.dismissed);
-        assert!(reopened.undo_seen("owner", &batch).await.is_err());
+        // Undo restores the batch, once; the row that changed is already
+        // back and says so.
+        let undone = reopened
+            .undo_seen("owner", seen_current(&back, &agents), &batch)
+            .await
+            .unwrap();
+        assert_eq!(undone.restored, outcome.dismissed - 1);
+        assert_eq!(undone.kept, 1);
+        assert!(undone
+            .items
+            .iter()
+            .any(|item| item.reason.as_deref() == Some("changed since; already showing")));
+        assert!(reopened
+            .undo_seen("owner", seen_current(&back, &agents), &batch)
+            .await
+            .is_err());
         let restored = reopened.apply(board, "owner", false, None).await;
         assert_eq!(restored["counts"]["older"], older);
         assert_eq!(restored["counts"]["dismissed"], 0);
         assert_eq!(restored["dismissed_agents"], json!({}));
+    }
+
+    /// A second dismissal keeps the first one's folded rows, and each
+    /// batch undoes only its own.
+    #[tokio::test]
+    async fn successive_dismissals_keep_each_other_and_undo_independently() {
+        use crate::home_board::dismiss::Kind;
+        let (board, _) = fixture();
+        let store = Store::default();
+        let now = OffsetDateTime::now_utc();
+        let mut silent = crate::agent_locator::tests::agent("silent", None);
+        silent.state_entered_at = now - Duration::hours(50);
+        silent.last_activity_at = now - Duration::hours(50);
+        silent.working_unverified_since = Some(now - Duration::hours(1));
+        let agents = vec![silent];
+
+        let shown = store.apply(board.clone(), "owner", false, None).await;
+        let older = shown["counts"]["older"].clone();
+        let rows = seen_rows(&shown, &agents);
+        let cards_only: Vec<_> = seen_preview(&rows)
+            .eligible()
+            .into_iter()
+            .filter(|t| t.kind == Kind::Card)
+            .collect();
+        let first = store
+            .dismiss_seen("owner", &rows, seen_current(&shown, &agents), cards_only)
+            .await
+            .unwrap();
+
+        // The cards now sit in the dismissed lane, not in this read's rows.
+        let folded = store.apply(board.clone(), "owner", false, None).await;
+        let rows = seen_rows(&folded, &agents);
+        assert_eq!(rows.len(), 1, "only the agent is left to dismiss");
+        let second = store
+            .dismiss_seen(
+                "owner",
+                &rows,
+                seen_current(&folded, &agents),
+                seen_preview(&rows).eligible(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.dismissed, 1);
+        let both = store.apply(board.clone(), "owner", false, None).await;
+        assert_eq!(both["counts"]["dismissed"], older);
+        assert_eq!(both["counts"]["older"], 0);
+        assert!(both["dismissed_agents"]["silent"].is_string());
+
+        // Undo the first: the cards come back, the agent stays folded.
+        let undone = store
+            .undo_seen(
+                "owner",
+                seen_current(&both, &agents),
+                first.batch.as_deref().unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(undone.restored, first.dismissed);
+        let after = store.apply(board, "owner", false, None).await;
+        assert_eq!(after["counts"]["older"], older);
+        assert!(after["dismissed_agents"]["silent"].is_string());
     }
 
     #[test]

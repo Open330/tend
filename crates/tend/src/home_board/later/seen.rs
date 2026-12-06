@@ -9,9 +9,12 @@ use std::collections::{BTreeMap, HashMap};
 use super::{cards, identity, public_id, revision, Mark, Marks, Store};
 use crate::home_board::dismiss::{Kind, Outcome, Receipt, Status, Target, MAX_TARGETS};
 use serde_json::{json, Value};
+use time::{Duration, OffsetDateTime};
 
 const CARD: &str = "seen:";
 const AGENT: &str = "seen-agent:";
+/// A dismissal that never sees its row again lapses after this long.
+const EXPIRY_DAYS: i64 = 30;
 
 fn key(kind: Kind, id: &str) -> String {
     match kind {
@@ -21,13 +24,13 @@ fn key(kind: Kind, id: &str) -> String {
 }
 
 /// Whether a dismissal still hides `card` (its revision is unchanged).
-pub(super) fn hides(marks: Option<&Marks>, card: &Value) -> bool {
+pub(super) fn hides(marks: Option<&Marks>, card: &Value, now: OffsetDateTime) -> bool {
     let Some(authority) = identity(card).map(public_id) else {
         return false;
     };
     marks
         .and_then(|marks| marks.get(&key(Kind::Card, &authority)))
-        .is_some_and(|mark| mark.revision == revision(card))
+        .is_some_and(|mark| live(mark, now) && mark.revision == revision(card))
 }
 
 /// The dismissed agents' revisions by session, for `tend status` to match
@@ -42,6 +45,7 @@ pub(super) fn agents(marks: Option<&Marks>) -> Value {
 }
 
 /// A row Dismiss seen may take now: its revision and title.
+#[derive(Clone)]
 pub(crate) struct Row {
     pub revision: String,
     pub title: String,
@@ -117,12 +121,56 @@ pub(crate) fn preview(rows: &BTreeMap<(Kind, String), Row>) -> Outcome {
     )
 }
 
+/// Every row's current revision by mark key, whether shown, folded or
+/// deferred: a mark is only ever dropped against one of these.
+pub(crate) fn current(board: &Value, agents: &[crate::state::Agent]) -> HashMap<String, String> {
+    let lanes = [
+        "needs_you",
+        "fyi",
+        "dismissed",
+        "deferred",
+        "waiting_on_you",
+        "needs_account",
+    ];
+    let mut current: HashMap<String, String> = lanes
+        .into_iter()
+        .flat_map(|lane| cards(board, lane))
+        .filter_map(|card| {
+            Some((
+                key(Kind::Card, card["authority"].as_str()?),
+                card["later_revision"].as_str()?.to_owned(),
+            ))
+        })
+        .collect();
+    current.extend(agents.iter().map(|agent| {
+        (
+            key(Kind::Agent, &agent.session_id),
+            crate::home_board::dismiss::agent_revision(agent),
+        )
+    }));
+    current
+}
+
+/// Marks still in force: not expired.
+fn live(mark: &Mark, now: OffsetDateTime) -> bool {
+    mark.until.is_none_or(|end| end > now)
+}
+
+fn split(key: &str) -> Option<(Kind, &str)> {
+    key.strip_prefix(AGENT)
+        .map(|id| (Kind::Agent, id))
+        .or_else(|| key.strip_prefix(CARD).map(|id| (Kind::Card, id)))
+}
+
 impl Store {
-    /// Dismiss exactly `targets`, each only at the revision shown.
+    /// Dismiss exactly `targets`, each only at the revision shown. Checked
+    /// against the marks under the store's lock, so two dismissals of the
+    /// same revision cannot both claim it.
     pub(crate) async fn dismiss_seen(
         &self,
         actor: &str,
         rows: &BTreeMap<(Kind, String), Row>,
+        current: HashMap<String, String>,
         targets: Vec<Target>,
     ) -> Result<Outcome, String> {
         let mut unique = std::collections::HashSet::new();
@@ -135,78 +183,99 @@ impl Store {
             return Err(format!("name from 1 to {MAX_TARGETS} distinct rows"));
         }
         let batch = uuid::Uuid::new_v4().simple().to_string()[..12].to_owned();
-        let mut items = Vec::with_capacity(targets.len());
-        let mut marks = HashMap::new();
-        for target in targets {
-            let row = rows.get(&(target.kind, target.id.clone()));
-            let (status, reason) = match row {
-                None => (
-                    Status::Kept,
-                    Some(format!("no longer {}", target.kind.label())),
-                ),
-                Some(row) if row.revision != target.revision => {
-                    (Status::Kept, Some("changed since shown".to_owned()))
-                }
-                Some(row) => {
-                    marks.insert(
-                        key(target.kind, &target.id),
-                        Mark {
-                            revision: row.revision.clone(),
-                            batch: Some(batch.clone()),
-                            title: Some(row.title.clone()),
-                            ..Mark::default()
-                        },
-                    );
-                    (Status::Dismissed, None)
-                }
-            };
-            items.push(Receipt {
-                title: row.map(|row| row.title.clone()),
-                target,
-                status,
-                reason,
-            });
-        }
-        if !marks.is_empty() {
-            let live: HashMap<String, String> = rows
-                .iter()
-                .map(|((kind, id), row)| (key(*kind, id), row.revision.clone()))
-                .collect();
-            self.update(actor, move |own| {
-                // A mark whose row came back (new revision) or left is done.
+        let wanted: Vec<(Target, Option<Row>)> = targets
+            .into_iter()
+            .map(|target| {
+                let row = rows.get(&(target.kind, target.id.clone())).cloned();
+                (target, row)
+            })
+            .collect();
+        let id = batch.clone();
+        let items = self
+            .update(actor, move |own| {
+                let now = OffsetDateTime::now_utc();
+                // A mark is done once its row is known at another revision,
+                // or it expired; a row merely absent from this read keeps it.
                 own.retain(|key, mark| {
-                    !(key.starts_with(CARD) || key.starts_with(AGENT))
-                        || live.get(key).is_some_and(|rev| *rev == mark.revision)
+                    split(key).is_none()
+                        || (live(mark, now)
+                            && current.get(key).is_none_or(|rev| *rev == mark.revision))
                 });
-                own.extend(marks);
+                let mut items = Vec::with_capacity(wanted.len());
+                for (target, row) in wanted {
+                    let key = key(target.kind, &target.id);
+                    let reason = match &row {
+                        None if own.get(&key).is_some_and(|m| m.revision == target.revision) => {
+                            Some("already dismissed".to_owned())
+                        }
+                        None => Some(format!("no longer {}", target.kind.label())),
+                        Some(row) if row.revision != target.revision => {
+                            Some("changed since shown".to_owned())
+                        }
+                        Some(row) if own.get(&key).is_some_and(|m| m.revision == row.revision) => {
+                            Some("already dismissed".to_owned())
+                        }
+                        Some(row) => {
+                            own.insert(
+                                key,
+                                Mark {
+                                    revision: row.revision.clone(),
+                                    until: Some(now + Duration::days(EXPIRY_DAYS)),
+                                    batch: Some(id.clone()),
+                                    title: Some(row.title.clone()),
+                                    ..Mark::default()
+                                },
+                            );
+                            None
+                        }
+                    };
+                    items.push(Receipt {
+                        title: row.map(|row| row.title),
+                        status: if reason.is_some() {
+                            Status::Kept
+                        } else {
+                            Status::Dismissed
+                        },
+                        target,
+                        reason,
+                    });
+                }
+                items
             })
             .await?;
-        }
         let dismissed = items.iter().any(|item| item.status == Status::Dismissed);
         Ok(Outcome::new(dismissed.then_some(batch), items))
     }
 
-    /// Bring back what `batch` hid and is still hidden.
-    pub(crate) async fn undo_seen(&self, actor: &str, batch: &str) -> Result<Outcome, String> {
+    /// Bring back what `batch` hid. A row that already changed is back on
+    /// its own and says so; its mark is dropped either way.
+    pub(crate) async fn undo_seen(
+        &self,
+        actor: &str,
+        current: HashMap<String, String>,
+        batch: &str,
+    ) -> Result<Outcome, String> {
         let batch = batch.to_owned();
         let items = self
             .update(actor, move |own| {
+                let now = OffsetDateTime::now_utc();
                 let keys: Vec<String> = own
                     .iter()
-                    .filter(|(_, mark)| mark.batch.as_deref() == Some(batch.as_str()))
+                    .filter(|(key, mark)| {
+                        split(key).is_some() && mark.batch.as_deref() == Some(batch.as_str())
+                    })
                     .map(|(key, _)| key.clone())
                     .collect();
                 let mut items = Vec::new();
                 for key in keys {
-                    let Some(mark) = own.remove(&key) else {
+                    let (Some(mark), Some((kind, id))) = (own.remove(&key), split(&key)) else {
                         continue;
                     };
-                    let (kind, id) = if let Some(id) = key.strip_prefix(AGENT) {
-                        (Kind::Agent, id)
-                    } else if let Some(id) = key.strip_prefix(CARD) {
-                        (Kind::Card, id)
-                    } else {
-                        continue;
+                    let reason = match current.get(&key) {
+                        _ if !live(&mark, now) => Some("dismissal expired; already showing"),
+                        Some(rev) if *rev == mark.revision => None,
+                        Some(_) => Some("changed since; already showing"),
+                        None => Some("no longer listed"),
                     };
                     items.push(Receipt {
                         target: Target {
@@ -214,9 +283,13 @@ impl Store {
                             id: id.to_owned(),
                             revision: mark.revision,
                         },
-                        status: Status::Restored,
+                        status: if reason.is_some() {
+                            Status::Kept
+                        } else {
+                            Status::Restored
+                        },
                         title: mark.title,
-                        reason: None,
+                        reason: reason.map(str::to_owned),
                     });
                 }
                 items.sort_by(|a, b| {

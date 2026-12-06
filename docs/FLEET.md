@@ -245,6 +245,8 @@ New activity gives a new revision, so the row comes back on its own. Every row
 gets a receipt: `dismissed`, or `kept` with a reason (for example `changed
 since shown`). The command also prints a batch ID.
 `tend status --undo-dismiss BATCH` brings back the rows that batch still hides.
+A row that already changed is reported as `kept` (already showing). A
+dismissal lapses after 30 days if its row never changes.
 `tend status` counts folded rows as `Dismissed (N)`. It offers the command
 while Older or Unknown rows show. The marks belong to the operator and are
 kept in the daemon's Later store. The Mac and dashboard buttons cover the
