@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.57] - 2026-12-07
+
+### Changed
+
+- Remote MCP returns compact, paginated results sized for cloud agents. `get_home` gives counts and one-line items grouped by project and host. `list_hosts` gives per-host counts, and agents only with `host=`. `list_decisions` gives one line per item with its generation; `get_decision` has the detail. Every tool result is capped at 24 KB, with a cursor when more is available. ([#808](https://github.com/Open330/tend/pull/808))
+
+### Note
+
+- v0.10.56 was not published; its changes ship in this release.
+
 ## [0.10.56] - 2026-12-07
 
 ### Added
