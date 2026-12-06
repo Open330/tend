@@ -112,11 +112,11 @@ fn edits<'a>(old: &[&[u8]], new: &'a [&'a [u8]], deadline: Instant) -> Vec<Edit<
 }
 
 fn merge_lines(old: &[u8], left: &[u8], right: &[u8]) -> Option<Vec<u8>> {
-    if [old, left, right].iter().any(|blob| blob.contains(&0)) {
-        return None;
-    }
     fn lines(blob: &[u8]) -> Vec<&[u8]> {
         blob.split_inclusive(|b| *b == b'\n').collect()
+    }
+    if [old, left, right].iter().any(|blob| blob.contains(&0)) {
+        return None;
     }
     let (old, left, right) = (lines(old), lines(left), lines(right));
     let deadline = Instant::now() + Duration::from_millis(100);
