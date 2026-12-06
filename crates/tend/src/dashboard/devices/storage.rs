@@ -73,7 +73,7 @@ impl Storage {
                  token_hash BLOB NOT NULL UNIQUE, name TEXT NOT NULL, platform TEXT NOT NULL, \
                  approved_by TEXT NOT NULL, created_at INTEGER NOT NULL, \
                  last_seen_at INTEGER NOT NULL, scope TEXT NOT NULL DEFAULT 'decide', \
-                 client TEXT); \
+                 client TEXT, refresh_hash BLOB, access_expires_at INTEGER); \
                  CREATE TABLE IF NOT EXISTS device_starts (device_id TEXT NOT NULL, \
                  key TEXT NOT NULL, fingerprint BLOB NOT NULL, work TEXT NOT NULL, \
                  state TEXT NOT NULL, detail TEXT, created_at INTEGER NOT NULL, \
@@ -100,7 +100,8 @@ impl Storage {
             let mut statement = connection
                 .prepare(
                     "SELECT id, token_hash, name, platform, approved_by, created_at, last_seen_at, \
-                     scope, client FROM devices ORDER BY created_at, id",
+                     scope, client, refresh_hash, access_expires_at FROM devices \
+                     ORDER BY created_at, id",
                 )
                 .map_err(io::Error::other)?;
             let rows = statement
@@ -115,6 +116,8 @@ impl Storage {
                         row.get::<_, i64>(6)?,
                         row.get::<_, String>(7)?,
                         row.get::<_, Option<String>>(8)?,
+                        row.get::<_, Option<Vec<u8>>>(9)?,
+                        row.get::<_, Option<i64>>(10)?,
                     ))
                 })
                 .map_err(io::Error::other)?;
@@ -130,10 +133,15 @@ impl Storage {
                     last_seen_at,
                     scope,
                     client,
+                    refresh,
+                    access_expires_at,
                 ) = row.map_err(io::Error::other)?;
                 let token_hash: [u8; 32] = hash
                     .try_into()
                     .map_err(|_| io::Error::other("device storage holds an invalid token hash"))?;
+                let refresh_hash = refresh.map(<[u8; 32]>::try_from).transpose().map_err(|_| {
+                    io::Error::other("device storage holds an invalid refresh hash")
+                })?;
                 let approved_by: ApprovedBy = serde_json::from_str(&approved_by)
                     .map_err(|_| io::Error::other("device storage holds an invalid record"))?;
                 devices.push(Device {
@@ -147,6 +155,9 @@ impl Storage {
                     scope: Scope::from_stored(&scope),
                     client,
                     token_hash,
+                    refresh_hash,
+                    access_expires_at,
+                    previous_refresh: None,
                 });
             }
             devices
@@ -212,6 +223,39 @@ impl Storage {
             .execute(
                 "UPDATE devices SET scope = ?2 WHERE id = ?1",
                 params![id, scope.as_str()],
+            )
+            .map_err(io::Error::other)?;
+        if changed == 1 {
+            Ok(())
+        } else {
+            Err(io::Error::other("the device is not in storage"))
+        }
+    }
+
+    /// A remote MCP client's token pair: the device token's hash, the
+    /// refresh token's hash and when the device token stops working, all
+    /// at once, with the use it counts as. Persisted before either token
+    /// is handed out.
+    pub(super) fn set_tokens(
+        &self,
+        id: &str,
+        token_hash: &[u8; 32],
+        refresh_hash: &[u8; 32],
+        access_expires_at: i64,
+        last_seen_at: i64,
+    ) -> io::Result<()> {
+        let changed = self
+            .connection()?
+            .execute(
+                "UPDATE devices SET token_hash = ?2, refresh_hash = ?3, access_expires_at = ?4, \
+                 last_seen_at = ?5 WHERE id = ?1",
+                params![
+                    id,
+                    token_hash.as_slice(),
+                    refresh_hash.as_slice(),
+                    access_expires_at,
+                    last_seen_at
+                ],
             )
             .map_err(io::Error::other)?;
         if changed == 1 {
@@ -469,6 +513,24 @@ fn migrate(connection: &Connection) -> io::Result<()> {
         connection
             .execute_batch("ALTER TABLE devices ADD COLUMN client TEXT;")
             .map_err(io::Error::other)?;
+    }
+    // A remote MCP client's refresh token hash and its device token's
+    // expiry: additive and nullable like `client`. An older tendd ignores
+    // them (it neither refreshes nor expires the device token early).
+    for (column, kind) in [("refresh_hash", "BLOB"), ("access_expires_at", "INTEGER")] {
+        let has: bool = connection
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('devices') WHERE name = ?1",
+                [column],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(io::Error::other)?
+            > 0;
+        if !has {
+            connection
+                .execute_batch(&format!("ALTER TABLE devices ADD COLUMN {column} {kind};"))
+                .map_err(io::Error::other)?;
+        }
     }
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))

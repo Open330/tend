@@ -123,8 +123,11 @@ Restart `tendd`.
   store, and every paired device (phones included) stops working until you
   return to the new binary (or move the store aside and pair again).
   `decide` and `operate` clients do not raise the version, and the new
-  `client` column is additive, so an older tendd still opens a store that
-  only ever held those.
+  `client`, `refresh_hash` and `access_expires_at` columns are additive, so
+  an older tendd still opens a store that only ever held those. Such a
+  tendd neither refreshes nor expires access tokens early: a client's last
+  access token then works until its device ends, and its refresh fails, so
+  it connects again once that token is rejected.
 
 ## Where the credential lives
 
@@ -165,7 +168,8 @@ The server URL to enter is **`https://<your dashboard>/mcp`**.
    enabled for custom connectors on your plan) and choose **Create** / **Add
    custom connector**.
 2. Name it (e.g. *Tend*), enter the server URL, and choose **OAuth** as the
-   authentication. Leave client id/secret empty: ChatGPT registers itself.
+   authentication. Leave client id/secret empty: ChatGPT registers itself
+   (as a confidential client, with a secret Tend issues).
 3. ChatGPT opens a Tend page showing an **8-character code**, ChatGPT's name
    and the address it will return to (e.g. `chatgpt.com`).
 4. On a computer signed in to your dashboard, open **Access ▸ Pair a device**,
@@ -190,36 +194,78 @@ Every client is a device in **Access ▸ Paired devices** (platform `mcp`).
 **Remove** revokes it at once; **Limit** narrows `operate` to `decide`
 (never widens `read`). **Remove all** removes every device and client.
 Rotating the dashboard token voids every *registration* (clients must
-register again), but not tokens already issued — remove those in Access.
+register again) and every refresh, but not access tokens already issued —
+remove those in Access.
 
-A client's access lasts like a device's: 30 days unused or 90 days in all.
-There are no refresh tokens: when it expires, connect again.
+A client's access lasts like a device's: 30 days unused or 90 days in all
+from your approval, whichever comes first. Refreshing never extends that;
+when it ends, connect again (and approve again).
+
+### Refresh tokens
+
+A client that registers for the `refresh_token` grant (ChatGPT, Claude.ai
+and the MCP SDKs do) gets, with its access token, a **refresh token**
+(`tdr_…`), and its access token then lasts **one hour**. Before that the
+client trades the refresh token at `POST /oauth/token` for a new access
+token *and* a new refresh token:
+
+- **Same device, same access.** A refresh keeps the device, the approver
+  and the scope as it is now (after **Limit**, `decide`); a `scope`
+  parameter is ignored and nothing is ever widened. Nothing new appears in
+  Access; the row's *last used* moves.
+- **Rotation, once.** Both old tokens stop working at once. The replaced
+  refresh token presented again more than 60 s later (a leak, or a confused
+  client) **removes the device** (`mcp_refresh_reused`); within 60 s (a
+  client retrying a request whose answer it lost) it is only refused.
+- **Bound to the client.** The refresh request must name the same
+  `client_id` (in the form, or as the HTTP Basic user) the device was
+  issued to.
+- **Bounded by the device.** The refresh token works until the device ends:
+  30 days without a call or refresh, 90 days after approval, or **Remove**
+  in Access. Its SHA-256 is kept in the device store with the device, like
+  the device token's, never the token.
+- **Rotating the dashboard token** voids every registration, so refreshes
+  stop too: each client's access ends within the hour and it connects
+  again. Its device stays listed in Access (its last access token works
+  until it expires); remove it there.
+
+A client registered without the grant (or before this existed) gets no
+refresh token and an access token that lasts as long as its device, as
+before.
 
 ## Protocol details
 
 | Route | What |
 | --- | --- |
 | `GET /.well-known/oauth-protected-resource[/mcp]` | RFC 9728: resource `<origin>/mcp`, authorization server `<origin>` |
-| `GET /.well-known/oauth-authorization-server` | RFC 8414 metadata |
-| `POST /oauth/register` | RFC 7591 dynamic registration: public clients (`token_endpoint_auth_method = none`), `https` redirect URIs (or `http` to loopback), at most 4; 20 registrations / 10 min |
+| `GET /.well-known/oauth-authorization-server` | RFC 8414 metadata: `grant_types_supported` `authorization_code`, `refresh_token`; `token_endpoint_auth_methods_supported` `client_secret_basic`, `client_secret_post`, `none` |
+| `GET /.well-known/openid-configuration` | the same document (hosts such as ChatGPT probe it); there is no OpenID Connect (no ID tokens) |
+| `POST /oauth/register` | RFC 7591 dynamic registration. `token_endpoint_auth_method` `none` (the default): a public client, PKCE only. `client_secret_basic` or `client_secret_post`: a confidential client, answered with a `client_secret` (`client_secret_expires_at: 0`) that it must present at the token endpoint (Basic or form, either is accepted), on top of PKCE. Any other method is refused. `grant_types`: `authorization_code` and optionally `refresh_token` (echoed when asked for). `https` redirect URIs (or `http` to loopback), at most 4; 20 registrations / 10 min |
 | `GET /oauth/authorize` | authorization code request; **PKCE `S256` required**; `resource`, if sent, must be `<origin>/mcp`; `scope` (`read`/`decide`/`operate`, the widest wins, none = `operate` as the ceiling) bounds what the operator may grant; opens a pairing request (10 min) and shows its code |
 | `GET /oauth/authorize/wait` | the waiting page (refreshes every 3 s, no script); redirects to the client with `code`, `state` and `iss` once approved |
-| `POST /oauth/token` | `grant_type=authorization_code` + `code_verifier` (+ the same `redirect_uri` if `/authorize` named one) → `{access_token, token_type: "Bearer", expires_in, scope}` |
-| `POST /mcp` | JSON-RPC: `initialize`, `ping`, `tools/list`, `tools/call`; answers with `application/json`. An `Origin` other than the public origin gets `403`; an `MCP-Protocol-Version` other than `2025-06-18`, `2025-03-26` or `2024-11-05` gets `400` |
+| `POST /oauth/token` | `grant_type=authorization_code` + `code_verifier` (+ the same `redirect_uri` if `/authorize` named one) → `{access_token, token_type: "Bearer", expires_in, scope}`, plus `refresh_token` for a client registered for it. `grant_type=refresh_token` + `refresh_token` + `client_id` → a new `{access_token, refresh_token, expires_in: ≤3600, scope}`. `client_id` (and a confidential client's `client_secret`) may come in the form or as HTTP Basic user and password; a confidential client without its secret gets `401 invalid_client`; a form `client_id` that disagrees with the Basic user gets `400` |
+| `POST /mcp` | JSON-RPC: `initialize` (its `serverInfo` carries `icons`, the dashboard's app icon under `/static/`), `ping`, `tools/list`, `tools/call`; answers with `application/json`. An `Origin` other than the public origin gets `403`; an `MCP-Protocol-Version` other than `2025-06-18`, `2025-03-26` or `2024-11-05` gets `400` |
 | `GET`/`DELETE /mcp` | 405: no server-initiated stream, no session |
 
-- The `client_id` is self-describing (name and redirect URIs) and signed with
-  a key derived from the dashboard token: nothing is stored per registration.
+- The `client_id` is self-describing (name, redirect URIs, refresh and
+  confidential flags) and signed with a key derived from the dashboard
+  token; a confidential client's secret is an HMAC of its `client_id` under
+  another key derived from the same token. Nothing is stored per
+  registration, and rotating the token voids every id and secret.
 - The authorization code lives 60 s and works once. If it is not exchanged in
   time, or the verifier, client or redirect URI does not match, its device is
   removed and never usable.
 - The access token **is** the device token (`tdv_…`); only its SHA-256 is
-  kept. An unauthenticated `/mcp` call gets `401` with
+  kept. For a client with a refresh token it is replaced at every refresh
+  and stops working after an hour (`401`, then the client refreshes).
+- `GET /favicon.ico` serves the app icon, for hosts that show an origin's
+  favicon next to the connector. An unauthenticated `/mcp` call gets `401` with
   `WWW-Authenticate: Bearer resource_metadata="<origin>/.well-known/oauth-protected-resource/mcp"`.
 - Errors inside a tool come back as an MCP tool result with `isError: true`
   and the route's `status` and `error`.
 - Audit actions: `mcp_client_registered`, `mcp_authorization_requested`,
   `mcp_client_approved`, `mcp_token_issued`, `mcp_token_refused`,
+  `mcp_token_refreshed`, `mcp_refresh_refused`, `mcp_refresh_reused`,
   `mcp_code_expired`, `mcp_tool`, plus the device routes' own lines and
   `device_read_refused`.
 - A store holding a `read` client is marked schema version 3, so an older

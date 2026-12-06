@@ -287,18 +287,29 @@ fn a_cloud_client_connects_through_oauth_and_calls_tools() {
             .to_owned()
     };
 
-    // Dynamic registration.
+    // Dynamic registration, as a cloud host sends it: a public client
+    // (PKCE only) with refresh tokens.
     let registered = http(
         port,
         "POST",
         &path(&server["registration_endpoint"]),
         &["Content-Type: application/json"],
         Some(
-            &serde_json::json!({"client_name": "E2E Agent", "redirect_uris": [REDIRECT]})
-                .to_string(),
+            &serde_json::json!({
+                "client_name": "E2E Agent", "redirect_uris": [REDIRECT],
+                "token_endpoint_auth_method": "none",
+                "grant_types": ["authorization_code", "refresh_token"],
+                "response_types": ["code"],
+            })
+            .to_string(),
         ),
     );
     assert_eq!(registered.status, 201, "{}", registered.body);
+    assert_eq!(registered.json()["token_endpoint_auth_method"], "none");
+    assert_eq!(
+        registered.json()["grant_types"],
+        serde_json::json!(["authorization_code", "refresh_token"])
+    );
     let client_id = registered.json()["client_id"].as_str().unwrap().to_owned();
 
     // Authorize with PKCE: a page with the code to approve.
@@ -375,7 +386,35 @@ fn a_cloud_client_connects_through_oauth_and_calls_tools() {
     assert_eq!(token.status, 200, "{}", token.body);
     let token = token.json();
     assert_eq!(token["scope"], "operate");
-    let access = token["access_token"].as_str().unwrap().to_owned();
+    assert_eq!(token["expires_in"], 3600);
+    let first = token["access_token"].as_str().unwrap().to_owned();
+    let refresh_token = token["refresh_token"].as_str().unwrap().to_owned();
+
+    // Refresh: a new pair for the same device; the old access token is void.
+    let refresh = |refresh_token: &str| {
+        http(
+            port,
+            "POST",
+            &path(&server["token_endpoint"]),
+            &["Content-Type: application/x-www-form-urlencoded"],
+            Some(&query(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh_token),
+                ("client_id", &client_id),
+            ])),
+        )
+    };
+    let refreshed = refresh(&refresh_token);
+    assert_eq!(refreshed.status, 200, "{}", refreshed.body);
+    let refreshed = refreshed.json();
+    assert_eq!(refreshed["scope"], "operate");
+    let access = refreshed["access_token"].as_str().unwrap().to_owned();
+    let refresh_token = refreshed["refresh_token"].as_str().unwrap().to_owned();
+    assert_ne!(access, first);
+    assert_eq!(
+        rpc(port, &first, 9, "ping", &serde_json::json!({})).status,
+        401
+    );
 
     // MCP.
     let init = rpc(
@@ -387,6 +426,13 @@ fn a_cloud_client_connects_through_oauth_and_calls_tools() {
     );
     assert_eq!(init.status, 200, "{}", init.body);
     assert_eq!(init.json()["result"]["serverInfo"]["name"], "tend");
+    let icon = init.json()["result"]["serverInfo"]["icons"][0]["src"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let icon = http(port, "GET", icon.strip_prefix(&origin).unwrap(), &[], None);
+    assert_eq!(icon.status, 200);
+    assert_eq!(http(port, "GET", "/favicon.ico", &[], None).status, 200);
     let notified = http(
         port,
         "POST",
@@ -439,5 +485,9 @@ fn a_cloud_client_connects_through_oauth_and_calls_tools() {
     assert_eq!(removed.status, 200, "{}", removed.body);
     let gone = rpc(port, &access, 4, "tools/list", &serde_json::json!({}));
     assert_eq!(gone.status, 401);
+    // And its refresh token with it.
+    let refused = refresh(&refresh_token);
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert_eq!(refused.json()["error"], "invalid_grant");
     assert!(started.elapsed() < Duration::from_secs(60));
 }
