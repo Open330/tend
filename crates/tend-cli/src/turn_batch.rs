@@ -177,6 +177,92 @@ fn clean(text: &str) -> String {
     tend::fleet::sanitize_terminal_text(text).replace(['\n', '\t'], " ")
 }
 
+pub(crate) fn show_stale(board: &Value, json: bool) -> Result<()> {
+    if board["counts"]["stale"].as_u64().is_none() {
+        bail!("upgrade tendd to list Stale cards");
+    }
+    let cards: Vec<_> = board["cards"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, card)| card["stale"] == true)
+        .map(|(id, card)| {
+            serde_json::json!({
+                "selection": format!("{id}@{}", card["revision"].as_str().unwrap_or_default()),
+                "host": card["host"],
+                "title": card["title"],
+                "waiting": card["can_wait_outside"] == true,
+                "snooze_project": card["triage"]["project_revision"].is_string(),
+                "close": card["stale_close"] == true,
+            })
+        })
+        .collect();
+    let partial = board["counts"]["coverage"] == "partial";
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "cards": cards, "coverage": board["counts"]["coverage"], "partial_hosts": board["partial_hosts"]
+            })
+        );
+        return Ok(());
+    }
+    let suffix = if partial { "+" } else { "" };
+    println!("Stale ({}{suffix})", cards.len());
+    for card in cards {
+        let actions = [
+            ("waiting", "Waiting on me"),
+            ("snooze_project", "Snooze project"),
+            ("close", "Close (dismiss)"),
+        ]
+        .into_iter()
+        .filter_map(|(key, label)| (card[key] == true).then_some(label))
+        .collect::<Vec<_>>();
+        let label = if actions.is_empty() {
+            "Open in Your turn".into()
+        } else {
+            actions.join(" / ")
+        };
+        println!(
+            "  {}  {} · {} · {label}",
+            clean(card["selection"].as_str().unwrap_or_default()),
+            clean(card["host"].as_str().unwrap_or_default()),
+            clean(card["title"].as_str().unwrap_or_default())
+        );
+    }
+    if partial {
+        let hosts = board["partial_hosts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(clean)
+            .collect::<Vec<_>>();
+        println!("Partial coverage {}", hosts.join(", "));
+    }
+    println!("Waiting on me   tend review triage waiting ID@REVISION");
+    println!("Snooze project  tend review triage snooze-project ID@REVISION");
+    println!("Close (dismiss) tend review stale --close ID@REVISION");
+    Ok(())
+}
+
+pub(crate) fn stale_close_selection(board: &Value, selections: &[String]) -> Result<Vec<Target>> {
+    let cards = board["cards"]
+        .as_object()
+        .context("Home cards unavailable")?;
+    selections
+        .iter()
+        .map(|selection| {
+            let (id, seen) = split_selection(selection)
+                .context("select an ID@REVISION from tend review stale")?;
+            let (_, card) = displayed_card(cards, id, seen)
+                .filter(|(_, card)| card["stale_close"] == true)
+                .context("The Stale selection changed or cannot be closed. Refresh Your turn.")?;
+            serde_json::from_value(card["triage"].clone()).context("missing Stale triage target")
+        })
+        .collect()
+}
+
 pub(crate) fn shown_cards(board: &Value) -> Value {
     Value::Array(
         board["cards"]

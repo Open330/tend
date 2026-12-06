@@ -781,6 +781,15 @@ struct FleetHomeView: View {
                                     $0.lane == "needs_you" && action.allows(canWait: $0.canWaitOutside == true)
                                 }.compactMap(\.triage)
                             },
+                            closeStale: { request in
+                                let outcome = try await model.client.homeOlder(request)
+                                if case .confirm = request {
+                                    await decisionFeed.loadTurn(model.client)
+                                    await decisionFeed.load(model.client)
+                                    await model.refreshOperatorInbox(force: true)
+                                }
+                                return outcome
+                            },
                             performTriage: { cards, action in
                                 let receipts = try await model.client.homeTriage(cards, action: action)
                                 await decisionFeed.loadTurn(model.client)
@@ -876,6 +885,7 @@ struct FleetLaneColumn: View {
     var outside: (String) -> TendOutsideAction? = { _ in nil }
     var triageCards: [String: FleetTurnSummary.Card] = [:]
     var refreshTriage: RefreshTurnTriage?
+    var closeStale: (@MainActor (TendOlderRequest) async throws -> TendOlderOutcome)?
     var performTriage: PerformTurnTriage?
     var overdue: [FleetDecision] = []
     var deferred: [FleetTurnItem] = []
@@ -1040,8 +1050,15 @@ struct FleetLaneColumn: View {
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 24)
                         }
-                        if items.count > 1 || !olderAsks.isEmpty, (items + olderAsks.map(FleetTurnItem.decision)).contains(where: { triageCards[$0.cardID]?.triage != nil }) {
-                            Button("Select cards…") { selectBatch(items + olderAsks.map(FleetTurnItem.decision), title: String(localized: "Your turn")) }
+                        let selectable = items + olderAsks.map(FleetTurnItem.decision)
+                        let stale = selectable.filter { triageCards[$0.cardID]?.stale == true }
+                        if !stale.isEmpty {
+                            Button("Stale (\(stale.count))…") {
+                                selectBatch(stale, title: String(localized: "Stale"), stale: true)
+                            }
+                        }
+                        if items.count > 1 || !olderAsks.isEmpty, selectable.contains(where: { triageCards[$0.cardID]?.triage != nil }) {
+                            Button("Select cards…") { selectBatch(selectable, title: String(localized: "Your turn")) }
                         }
                         ForEach(groups) { group in
                             let hosts = Dictionary(grouping: group.items, by: \.triageHost)
@@ -1186,17 +1203,17 @@ struct FleetLaneColumn: View {
         .background(TendSurface.lane(colorScheme), in: RoundedRectangle(cornerRadius: TendRadius.lane, style: .continuous))
         .sheet(item: $batch) { selection in
             if let refreshTriage, let performTriage {
-                TurnTriageSheet(selection: selection, refresh: refreshTriage, perform: performTriage)
+                TurnTriageSheet(selection: selection, refresh: refreshTriage, close: closeStale, perform: performTriage)
             }
         }
     }
 
-    private func selectBatch(_ items: [FleetTurnItem], title: String) {
+    private func selectBatch(_ items: [FleetTurnItem], title: String, stale: Bool = false) {
         let cards = items.compactMap { item -> TurnTriageRow? in
             guard let card = triageCards[item.cardID], let target = card.triage else { return nil }
-            return TurnTriageRow(target: target, title: item.triageTitle, canWait: card.canWaitOutside == true)
+            return TurnTriageRow(target: target, title: item.triageTitle, canWait: card.canWaitOutside == true, canClose: card.staleClose == true)
         }
-        batch = TurnTriageSelection(title: title, cards: cards)
+        batch = TurnTriageSelection(title: title, cards: cards, stale: stale)
     }
 
     @ViewBuilder

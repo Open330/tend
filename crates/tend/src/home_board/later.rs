@@ -15,6 +15,8 @@ use super::{format_time, grouped, parse_time, str_of};
 use projects::{Activity, Snooze, Wake};
 pub(super) use seen::{current as seen_current, preview as seen_preview, rows as seen_rows};
 
+pub(super) const DEFAULT_STALE_AGE: Duration = Duration::days(7);
+
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LaterChoice {
@@ -81,6 +83,7 @@ impl Store {
         actor: &str,
         decide_only: bool,
         person: Option<&str>,
+        stale_after: Duration,
     ) -> Value {
         let activity = Activity::read(&board);
         if let Some(fields) = board.as_object_mut() {
@@ -98,6 +101,7 @@ impl Store {
             person,
             now,
             &activity,
+            stale_after,
         );
         if changed {
             // Hold the lock through the atomic file replacement even if the reader disconnects.
@@ -113,7 +117,12 @@ impl Store {
     }
 
     /// Counts-only diagnostics sample clock and activity without writing operator state.
-    pub(super) async fn preview(&self, mut board: Value, actor: &str) -> Value {
+    pub(super) async fn preview(
+        &self,
+        mut board: Value,
+        actor: &str,
+        stale_after: Duration,
+    ) -> Value {
         let activity = Activity::read(&board);
         let now = OffsetDateTime::now_utc();
         let mut marks = self
@@ -124,7 +133,15 @@ impl Store {
             .cloned()
             .unwrap_or_default();
         record_wakes(&mut marks, &activity, now);
-        apply_projection(&mut board, Some(&marks), false, None, now, &activity);
+        apply_projection(
+            &mut board,
+            Some(&marks),
+            false,
+            None,
+            now,
+            &activity,
+            stale_after,
+        );
         board
     }
 
@@ -381,6 +398,7 @@ fn project_for_scope(mut card: Value, decide_only: bool) -> Value {
             "host": card["focus"]["host"], "local": card["focus"]["local"],
             "mine": card["mine"], "triage": card["triage"], "snooze_wake": card["snooze_wake"],
             "entry": waiting, "actionable": false, "needs_account": card["needs_account"],
+            "stale": card["stale"],
         });
     }
     if let Some(fields) = card.as_object_mut() {
@@ -459,15 +477,32 @@ fn older(card: &Value, now: OffsetDateTime) -> bool {
     if !eligible_kind || deadline(card).is_some() {
         return false;
     }
+    turn_activity(card).is_some_and(|at| crate::collaboration::older::is_old(at, now))
+}
+
+fn turn_activity(card: &Value) -> Option<OffsetDateTime> {
     let update = card["entry"]["updates"]
         .as_array()
         .and_then(|updates| updates.last());
-    parse_time(
-        update
-            .and_then(|u| str_of(u, "at"))
-            .or_else(|| str_of(card, "since")),
-    )
-    .is_some_and(|at| crate::collaboration::older::is_old(at, now))
+    parse_time(update.and_then(|u| str_of(u, "at"))).or_else(|| parse_time(str_of(card, "since")))
+}
+
+fn mark_turn_age(card: &mut Value, now: OffsetDateTime, stale_after: Duration) {
+    if older(card, now) {
+        card["older"] = json!(true);
+    }
+    if turn_activity(card).is_some_and(|at| now - at > stale_after) {
+        card["stale"] = json!(true);
+        if card["older"] == true
+            && card["entry"]["action"] != "approval"
+            && card["actionable"] == true
+        {
+            card["stale_close"] = json!(true);
+        }
+    }
+    if deadline(card).is_some_and(|at| at <= now) {
+        card["overdue"] = json!(true);
+    }
 }
 
 fn active_mark<'a>(
@@ -647,7 +682,15 @@ fn apply(
     now: OffsetDateTime,
 ) {
     let activity = Activity::read(board);
-    apply_projection(board, marks, decide_only, person, now, &activity);
+    apply_projection(
+        board,
+        marks,
+        decide_only,
+        person,
+        now,
+        &activity,
+        DEFAULT_STALE_AGE,
+    );
 }
 
 fn card_deferral<'a>(
@@ -675,6 +718,7 @@ fn apply_projection(
     person: Option<&str>,
     now: OffsetDateTime,
     activity: &Activity,
+    stale_after: Duration,
 ) {
     let projects = activity.stamps();
     let audiences = take_host_audiences(board);
@@ -686,6 +730,7 @@ fn apply_projection(
     let mut your_turn = 0;
     let mut actionable = 0;
     let mut older_count = 0;
+    let mut stale_count = 0;
     let mut overdue_count = 0;
     let mut cant_answer = 0;
     let mut dismissed = Vec::new();
@@ -737,14 +782,10 @@ fn apply_projection(
             if card.pointer("/entry/unanswerable").is_none() {
                 your_turn += 1;
                 actionable += usize::from(card["actionable"] == true);
-                if older(&card, now) {
-                    card["older"] = json!(true);
-                    older_count += 1;
-                }
-                if deadline(&card).is_some_and(|at| at <= now) {
-                    card["overdue"] = json!(true);
-                    overdue_count += 1;
-                }
+                mark_turn_age(&mut card, now, stale_after);
+                older_count += usize::from(card["older"] == true);
+                stale_count += usize::from(card["stale"] == true);
+                overdue_count += usize::from(card["overdue"] == true);
             } else {
                 cant_answer += 1;
             }
@@ -760,6 +801,7 @@ fn apply_projection(
     board["counts"]["actionable"] = json!(actionable);
     board["counts"]["fyi"] = json!(fyi.len());
     board["counts"]["older"] = json!(older_count);
+    board["counts"]["stale"] = json!(stale_count);
     board["counts"]["overdue"] = json!(overdue_count);
     board["counts"]["deferred"] = json!(deferred.len());
     let waiting_count = waiting.len();
@@ -815,7 +857,7 @@ pub fn turn_summary(board: &Value, details: bool) -> Value {
             let mut summary = json!({
                 "lane": lane, "revision": card["later_revision"],
                 "snooze_wake": card["snooze_wake"], "triage": card["triage"], "project": card["project"], "project_id": card["project_id"], "system": card["system"],
-                "older": card["older"],
+                "older": card["older"], "stale": card["stale"], "stale_close": card["stale_close"],
                 "overdue": card["overdue"],
                 "request_id": entry["request_id"],
                 "authority": card["authority"], "generation": entry["generation"],
@@ -1003,6 +1045,27 @@ mod tests {
     }
 
     #[test]
+    fn stale_age_uses_the_last_asker_update_and_the_configured_cutoff() {
+        let now = time::macros::datetime!(2026-12-01 12:00 UTC);
+        let mut question = json!({
+            "since": "2026-11-23T12:00:00Z", "actionable": true,
+            "entry": { "kind": "human_request", "generation": 2 }
+        });
+        let mut default = question.clone();
+        mark_turn_age(&mut default, now, DEFAULT_STALE_AGE);
+        assert_eq!(default["stale_close"], true);
+
+        let mut longer = question.clone();
+        mark_turn_age(&mut longer, now, Duration::days(8));
+        assert_eq!(longer["older"], true);
+        assert!(longer["stale"].is_null());
+
+        question["entry"]["updates"] = json!([{ "at": "2026-11-30T12:00:00Z" }]);
+        mark_turn_age(&mut question, now, DEFAULT_STALE_AGE);
+        assert!(question["stale"].is_null());
+    }
+
+    #[test]
     fn duplicate_relay_offline_host_and_older_folds_keep_one_count() {
         let (mut board, now) = fixture();
         apply(&mut board, None, false, None, now);
@@ -1133,7 +1196,9 @@ mod tests {
 
     async fn snooze_card(store: &Store, input: &BoardInput, id: &str) {
         let raw = build(input);
-        let visible = store.apply(raw.clone(), "alice", false, None).await;
+        let visible = store
+            .apply(raw.clone(), "alice", false, None, DEFAULT_STALE_AGE)
+            .await;
         let target =
             serde_json::from_value(card(&visible, "needs_you", id)["triage"].clone()).unwrap();
         let receipts = store
@@ -1172,20 +1237,26 @@ mod tests {
                 let store = Store::default();
                 snooze_card(&store, &input, "q0-0").await;
                 input.hosts[1] = remote("online", 1);
-                let reconnected = store.apply(build(&input), "alice", false, None).await;
+                let reconnected = store
+                    .apply(build(&input), "alice", false, None, DEFAULT_STALE_AGE)
+                    .await;
                 assert_eq!(
                     card(&reconnected, "deferred", "q0-0")["snooze_wake"],
                     Value::Null,
                     "{coverage} {lane}"
                 );
                 input.hosts[1] = remote("offline", 1);
-                let offline = store.apply(build(&input), "alice", false, None).await;
+                let offline = store
+                    .apply(build(&input), "alice", false, None, DEFAULT_STALE_AGE)
+                    .await;
                 assert_eq!(
                     card(&offline, "deferred", "q0-0")["snooze_wake"],
                     Value::Null
                 );
                 input.hosts[1] = remote("online", 2);
-                let changed = store.apply(build(&input), "alice", false, None).await;
+                let changed = store
+                    .apply(build(&input), "alice", false, None, DEFAULT_STALE_AGE)
+                    .await;
                 assert_eq!(
                     card(&changed, "needs_you", "q0-0")["snooze_wake"]["reason"],
                     lane
@@ -1217,13 +1288,17 @@ mod tests {
         let store = Store::default();
         snooze_card(&store, &input, "q0-0").await;
         input.decisions[1]["queue"]["items"][0]["body"] = json!("Unrelated change");
-        let unchanged = store.apply(build(&input), "alice", false, None).await;
+        let unchanged = store
+            .apply(build(&input), "alice", false, None, DEFAULT_STALE_AGE)
+            .await;
         assert_eq!(
             card(&unchanged, "deferred", "q0-0")["snooze_wake"],
             Value::Null
         );
         input.decisions[0]["queue"]["items"][0]["body"] = json!("Same checkout change");
-        let changed = store.apply(build(&input), "alice", false, None).await;
+        let changed = store
+            .apply(build(&input), "alice", false, None, DEFAULT_STALE_AGE)
+            .await;
         assert_eq!(
             card(&changed, "needs_you", "q0-0")["snooze_wake"]["reason"],
             "your_turn"
@@ -1237,7 +1312,13 @@ mod tests {
         let store = Store::default();
         let original = build(&input);
         let visible = store
-            .apply(original.clone(), "alice", false, Some("alice"))
+            .apply(
+                original.clone(),
+                "alice",
+                false,
+                Some("alice"),
+                DEFAULT_STALE_AGE,
+            )
             .await;
         assert_eq!(visible["agent_count"], 208);
         assert_eq!(visible["counts"]["your_turn"], 73);
@@ -1257,19 +1338,33 @@ mod tests {
             .unwrap();
         assert!(receipts.iter().all(|r| r.error.is_none()));
         let snoozed = store
-            .apply(original.clone(), "alice", true, Some("alice"))
+            .apply(
+                original.clone(),
+                "alice",
+                true,
+                Some("alice"),
+                DEFAULT_STALE_AGE,
+            )
             .await;
         assert_eq!(snoozed["counts"]["your_turn"], 5);
         assert_eq!(snoozed["counts"]["deferred"], 68);
         assert!(cards(&snoozed, "needs_you").all(|c| c["mine"] == true));
         assert_eq!(
-            store.apply(original, "bob", false, None).await["counts"]["your_turn"],
+            store
+                .apply(original, "bob", false, None, DEFAULT_STALE_AGE)
+                .await["counts"]["your_turn"],
             73
         );
         input.hosts[3].state = "offline".into();
         input.decisions[3]["unavailable"] = json!(["offline"]);
         let outage = store
-            .apply(build(&input), "alice", false, Some("alice"))
+            .apply(
+                build(&input),
+                "alice",
+                false,
+                Some("alice"),
+                DEFAULT_STALE_AGE,
+            )
             .await;
         assert_eq!(outage["counts"]["coverage"], "partial");
         assert!(cards(&outage, "needs_you")
@@ -1278,13 +1373,19 @@ mod tests {
         input.decisions[3]["unavailable"] = json!([]);
         input.hosts[3].agents[45]["last_activity_at"] =
             json!(format_time(Some(now + Duration::minutes(1))));
-        let unchanged = store.apply(build(&input), "alice", false, None).await;
+        let unchanged = store
+            .apply(build(&input), "alice", false, None, DEFAULT_STALE_AGE)
+            .await;
         assert_eq!(unchanged["counts"]["deferred"], 68);
         let first = input.decisions[0]["queue"]["items"][0].clone();
         input.decisions[0]["queue"]["items"][0]["body"] = json!("Changed decision");
-        let recovered = store.apply(build(&input), "alice", false, None).await;
+        let recovered = store
+            .apply(build(&input), "alice", false, None, DEFAULT_STALE_AGE)
+            .await;
         input.decisions[0]["queue"]["items"][0] = first;
-        let reverted = store.apply(build(&input), "alice", false, None).await;
+        let reverted = store
+            .apply(build(&input), "alice", false, None, DEFAULT_STALE_AGE)
+            .await;
         assert_eq!(reverted["counts"]["deferred"], 0);
         assert_eq!(
             cards(&reverted, "needs_you")
@@ -1334,9 +1435,15 @@ mod tests {
             .await
             .unwrap();
         let reopened = Store::open(Some(path)).unwrap();
-        let operate = reopened.apply(board.clone(), "alice", false, None).await;
-        let decide = reopened.apply(board.clone(), "alice", true, None).await;
-        let other = reopened.apply(board.clone(), "bob", false, None).await;
+        let operate = reopened
+            .apply(board.clone(), "alice", false, None, DEFAULT_STALE_AGE)
+            .await;
+        let decide = reopened
+            .apply(board.clone(), "alice", true, None, DEFAULT_STALE_AGE)
+            .await;
+        let other = reopened
+            .apply(board.clone(), "bob", false, None, DEFAULT_STALE_AGE)
+            .await;
         assert_eq!(operate["counts"]["your_turn"], 3);
         assert_eq!(decide["counts"]["your_turn"], 3);
         assert_eq!(other["counts"]["your_turn"], 4);
@@ -1350,7 +1457,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            reopened.apply(board, "alice", false, None).await["counts"]["deferred"],
+            reopened
+                .apply(board, "alice", false, None, DEFAULT_STALE_AGE)
+                .await["counts"]["deferred"],
             0
         );
     }

@@ -429,6 +429,18 @@ enum Action {
     },
     /// Triage specific card IDs or every currently listed card in a project/host group.
     Triage(crate::turn_batch::Args),
+    /// Show Stale cards in Your turn and the decisions available for them.
+    Stale {
+        /// Preview dismissal of these exact ID@REVISION selections.
+        #[arg(long, num_args = 1.., conflicts_with = "confirm", value_name = "ID@REVISION")]
+        close: Vec<String>,
+        /// Confirm the eligible cards in a previously saved signed JSON preview.
+        #[arg(long, value_name = "PREVIEW_FILE")]
+        confirm: Option<std::path::PathBuf>,
+        /// Print the list, signed preview, or receipts as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Mark a question as waiting on you outside Tend, or return it now.
     Waiting {
         /// Request ID or full Home card ID (from status --all).
@@ -467,6 +479,11 @@ pub(crate) async fn run(args: Args, client: &Client) -> Result<()> {
     require_capability(client).await?;
     match args.action {
         Action::Triage(args) => crate::turn_batch::run(client, args).await,
+        Action::Stale {
+            close,
+            confirm,
+            json,
+        } => stale(client, &close, confirm, json).await,
         Action::Later { id, when } => later(client, &id, when).await,
         Action::Request {
             summary,
@@ -584,7 +601,16 @@ pub(crate) async fn run(args: Args, client: &Client) -> Result<()> {
             preview,
             confirm,
             json,
-        } => close_older(client, preview, confirm, json).await,
+        } => {
+            close_older(
+                client,
+                preview,
+                confirm,
+                json,
+                &tend::collaboration::older::Request::Preview { selection: None },
+            )
+            .await
+        }
         Action::Show { id, json } => show(client, &id, json).await,
         Action::Accept {
             args,
@@ -602,12 +628,38 @@ pub(crate) async fn run(args: Args, client: &Client) -> Result<()> {
     }
 }
 
+async fn stale(
+    client: &Client,
+    close: &[String],
+    confirm: Option<std::path::PathBuf>,
+    json: bool,
+) -> Result<()> {
+    use tend::collaboration::older::Request;
+    if close.is_empty() && confirm.is_none() {
+        return crate::turn_batch::show_stale(&client.home_turn_details().await?, json);
+    }
+    let cards = if close.is_empty() {
+        Vec::new()
+    } else {
+        crate::turn_batch::stale_close_selection(&client.home_turn().await?, close)?
+    };
+    close_older(
+        client,
+        false,
+        confirm,
+        json,
+        &Request::PreviewStale { cards },
+    )
+    .await
+}
+
 /// Review by host before sending the exact generations back to Tend.
 async fn close_older(
     client: &Client,
     preview_only: bool,
     confirm: Option<std::path::PathBuf>,
     json: bool,
+    request: &tend::collaboration::older::Request,
 ) -> Result<()> {
     use std::io::{IsTerminal as _, Write as _};
     use tend::collaboration::older::{Outcome, Request, Status};
@@ -615,11 +667,7 @@ async fn close_older(
     let from_file = confirm.is_some();
     let preview: Outcome = match confirm {
         Some(path) => serde_json::from_reader(std::fs::File::open(path)?)?,
-        None => {
-            client
-                .home_older(&Request::Preview { selection: None })
-                .await?
-        }
+        None => client.home_older(request).await?,
     };
     if !from_file {
         emit_older(&preview, json)?;
@@ -636,7 +684,15 @@ async fn close_older(
         if json || !std::io::stdin().is_terminal() {
             return Ok(());
         }
-        print!("Apply to {} Older items? [y/N] ", items.len());
+        let label = if matches!(request, Request::PreviewStale { .. }) {
+            "Stale"
+        } else {
+            "Older"
+        };
+        print!(
+            "Close or mark reviewed {} {label} items? [y/N] ",
+            items.len()
+        );
         std::io::stdout().flush()?;
         let mut reply = String::new();
         std::io::stdin().read_line(&mut reply)?;

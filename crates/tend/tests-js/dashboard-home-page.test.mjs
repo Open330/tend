@@ -1959,3 +1959,56 @@ test("A pending All preview is invalidated when the viewer selects Mine", async 
     serverBoard = null;
   }
 });
+
+test("Stale offers three choices and Close opens a signed preview before applying", async () => {
+  const target = { authority: "stale-authority", revision: "shown-revision", project_revision: "shown-project" };
+  const lanes = document.getElementById("lanes");
+  const control = (label) => find(lanes, (node) => node.tag === "button" && node.text.trim() === label);
+  const press = (label) => {
+    const button = control(label);
+    assert.ok(button, label);
+    button.click();
+  };
+  status.home = 200;
+  serverBoard = {
+    bulk_older: true, counts: { your_turn: 2, coverage: "partial" },
+    lanes: { needs_you: { groups: [{ items: [
+      { type: "decision", host: "mba", local: true, older: true, stale: true, stale_close: true, triage: target,
+        entry: { kind: "human_request", request_id: "stale-ask", body: "Old question", generation: 7, can_wait_outside: true } },
+      { type: "decision", host: "mba", local: true,
+        entry: { kind: "human_request", request_id: "fresh-ask", body: "Fresh question", generation: 1 } },
+    ] }] } },
+  };
+  await home.refresh();
+  try {
+    const incoming = posts.length;
+    press("Stale (1)…");
+    assert.ok(control("Waiting on me (outside Tend)"));
+    assert.ok(control("Snooze this project until I’m back"));
+    assert.equal(posts.length, incoming);
+
+    const item = { id: "stale-ask", kind: "question", generation: 7 };
+    postPlan.push({ status: 200, body: { kept: 0, confirmation: "signed-stale",
+      hosts: [{ host: "mba", items: [{ ...item, title: "Old question", status: "eligible" }] }],
+    } });
+    press("Close (dismiss)…");
+    await settle();
+    assert.deepEqual(JSON.parse(posts.at(-1).init.body), { action: "preview_stale", cards: [target] });
+    assert.equal(posts.length, incoming + 1);
+    assert.match(lanes.text, /Review Stale items/);
+
+    postPlan.push({ status: 200, body: { kept: 0, removed: 1, unconfirmed: 0,
+      hosts: [{ host: "mba", items: [{ ...item, status: "removed" }] }],
+    } });
+    press("Close or mark reviewed (1)");
+    await settle();
+    assert.deepEqual(JSON.parse(posts.at(-1).init.body), {
+      action: "confirm", confirmation: "signed-stale", items: [{ host: "mba", item }],
+    });
+    assert.match(lanes.text, /1 removed/);
+    press("Dismiss");
+  } finally {
+    status.home = 404;
+    serverBoard = null;
+  }
+});

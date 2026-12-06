@@ -97,6 +97,10 @@ pub enum Request {
         #[serde(default)]
         selection: Option<Vec<Selection>>,
     },
+    /// Preview dismissal of exact cards selected from the Stale prompt.
+    PreviewStale {
+        cards: Vec<crate::home_board::triage::Target>,
+    },
     Confirm {
         items: Vec<Target>,
         confirmation: String,
@@ -279,7 +283,13 @@ async fn review_result(
     // This uses an existing wire disposition and does not accept the result.
     let status = if confirm {
         match reviews
-            .dispose_exact(result.id, DispositionKind::Withdrawn, by, note)
+            .dispose_exact_at_generation(
+                result.id,
+                DispositionKind::Withdrawn,
+                by,
+                note,
+                item.generation,
+            )
             .await
         {
             Ok(_) => Status::Removed,

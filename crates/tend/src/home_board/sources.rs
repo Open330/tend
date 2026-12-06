@@ -36,6 +36,8 @@ pub struct HomeSources {
     #[cfg(feature = "dashboard")]
     later: super::later::Store,
     #[cfg(feature = "dashboard")]
+    stale_after: Option<time::Duration>,
+    #[cfg(feature = "dashboard")]
     pub(crate) people: crate::dashboard::turn_people::Store,
     /// Serializes Dismiss seen from its board read to its write, so an
     /// older read never prunes or overwrites a newer dismissal.
@@ -69,6 +71,16 @@ impl HomeSources {
         self
     }
 
+    #[must_use]
+    pub fn with_stale_after_days(mut self, days: std::num::NonZeroU32) -> Self {
+        self.stale_after = Some(time::Duration::days(i64::from(days.get())));
+        self
+    }
+
+    fn stale_after(&self) -> time::Duration {
+        self.stale_after.unwrap_or(super::later::DEFAULT_STALE_AGE)
+    }
+
     /// Configure operator triage persistence in the daemon's own data directory.
     pub fn with_later_store(mut self, path: Option<std::path::PathBuf>) -> Result<Self, String> {
         self.people = crate::dashboard::turn_people::Store::open(
@@ -85,7 +97,9 @@ impl HomeSources {
         decide_only: bool,
         person: Option<&str>,
     ) -> Value {
-        self.later.apply(board, actor, decide_only, person).await
+        self.later
+            .apply(board, actor, decide_only, person, self.stale_after())
+            .await
     }
 
     pub(crate) async fn suggested_older(&self, actor: &str) -> bool {
@@ -96,7 +110,7 @@ impl HomeSources {
     }
 
     pub(crate) async fn preview_turn(&self, board: Value, actor: &str) -> Value {
-        self.later.preview(board, actor).await
+        self.later.preview(board, actor, self.stale_after()).await
     }
 
     pub(crate) async fn snooze(

@@ -8,6 +8,7 @@ struct TendOlderSelection: Hashable, Sendable {
 enum TendOlderRequest: Sendable {
     case suggest([TendOlderSelection])
     case preview([TendOlderSelection])
+    case previewStale([TurnTriageTarget])
     case confirm([TendOlderOutcome.Target], confirmation: String)
 
     var wire: [String: Any] {
@@ -16,6 +17,8 @@ enum TendOlderRequest: Sendable {
             return ["action": "suggest", "selection": selection.map { ["host": $0.host, "id": $0.id] }]
         case .preview(let selection):
             return ["action": "preview", "selection": selection.map { ["host": $0.host, "id": $0.id] }]
+        case .previewStale(let cards):
+            return ["action": "preview_stale", "cards": cards.map(\.wire)]
         case .confirm(let targets, let confirmation):
             return ["action": "confirm", "items": targets.map(\.wire), "confirmation": confirmation]
         }
@@ -96,6 +99,7 @@ struct TendOlderOutcome: Decodable, Sendable {
 struct TendOlderSheet: View {
     let selection: [TendOlderSelection]
     var suggested: TendOlderOutcome? = nil
+    var staleCards: [TurnTriageTarget]? = nil
     let perform: @MainActor (TendOlderRequest) async throws -> TendOlderOutcome
 
     @Environment(\.dismiss) private var dismiss
@@ -106,7 +110,8 @@ struct TendOlderSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Review Older items").font(.headline)
+            Text(staleCards == nil ? String(localized: "Review Older items") : String(localized: "Review Stale items"))
+                .font(.headline)
             if let error {
                 Text(verbatim: error).foregroundStyle(.secondary)
             }
@@ -153,7 +158,12 @@ struct TendOlderSheet: View {
         #endif
         .task {
             do {
-                if let suggested { preview = suggested } else { preview = try await perform(.preview(selection)) }
+                if let suggested {
+                    preview = suggested
+                } else {
+                    let request = staleCards.map(TendOlderRequest.previewStale) ?? .preview(selection)
+                    preview = try await perform(request)
+                }
             } catch {
                 self.error = error.localizedDescription
             }

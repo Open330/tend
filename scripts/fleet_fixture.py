@@ -61,7 +61,10 @@ class Host:
         self.config.write_text(config)
         subprocess.run(self.mux + ["new-session", "-d", "-s", "fixture", "sleep 300"],
                        env=self.env, check=True, timeout=10)
-        with (self.root / "daemon.log").open("w") as log:
+        self.start_daemon(*args)
+
+    def start_daemon(self, *args):
+        with (self.root / "daemon.log").open("a") as log:
             self.process = subprocess.Popen([self.tendd, "--socket", self.sock, *args],
                                             env=self.env, stdout=log, stderr=log)
         self.protocol = wait_for(lambda: self.ipc("hello", protocol=6).get("protocol"), "tendd")
