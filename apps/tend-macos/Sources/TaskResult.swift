@@ -7,6 +7,13 @@ import SwiftUI
 // MARK: - Rules
 
 enum TaskResult {
+    /// The result that just arrived, to bring into view: the first id not
+    /// on screen before; nil when none arrived (one went away, or none).
+    static func newResult(before: [String], after: [String]) -> String? {
+        let shown = Set(before)
+        return after.first { !shown.contains($0) }
+    }
+
     /// The decisions that belong to a task. One that names a Work belongs
     /// to that Work alone, and only when nothing about it is ambiguous: the
     /// same workspace and id, on one of the task's hosts (this Mac for a
@@ -401,6 +408,8 @@ struct TaskResultSection: View {
     var finish: ((String) -> TaskFinishRow)? = nil
     @StateObject private var summary = TaskChangesSummaryModel()
     @StateObject private var record = TaskRecordModel()
+    /// The panel's scroll view, when it offers one (`TaskFinishScrollView`).
+    @Environment(\.taskFinishScroller) private var scroller
 
     private var start: TaskStart? {
         if case .start(let start) = record.start { return start }
@@ -443,6 +452,7 @@ struct TaskResultSection: View {
                 VStack(alignment: .leading, spacing: 10) {
                     ForEach(results) { decision in
                         card(decision)
+                            .id("task-result|\(decision.id)")
                     }
                     if let finish {
                         let row = finish(results.map(\.id).joined(separator: ","))
@@ -471,6 +481,13 @@ struct TaskResultSection: View {
             // `decisions` here is what was on screen before the change: an
             // accepted result's link is held from it.
             if let model { record.load(work, client: model.client, again: true, holding: decisions.flatMap(\.evidence)) }
+        }
+        // A result filed while the panel is open (as when a dialog handoff
+        // brings the person back before the agent finishes, C9-B) comes
+        // into view with its Accept, instead of below the panel's fold.
+        .onChange(of: results.map(\.id)) { [results] next in
+            guard let scroller, let new = TaskResult.newResult(before: results.map(\.id), after: next) else { return }
+            withAnimation(.easeOut(duration: 0.2)) { scroller.scrollTo("task-result|\(new)", anchor: .center) }
         }
         .onChange(of: activity) { [activity] next in
             guard ChangesRefreshRules.settled(from: activity, to: next) else { return }

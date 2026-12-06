@@ -181,3 +181,11 @@ private func work(focus: TendHostedAgent?, agents: [TendHostedAgent], lane: Flee
     )
     #expect(odd.accepted && odd.acceptedPatch == nil)
 }
+
+@Test func aResultThatArrivesWhileThePanelIsOpenIsBroughtIntoView() {
+    #expect(TaskResult.newResult(before: [], after: ["r1"]) == "r1")
+    #expect(TaskResult.newResult(before: ["r1"], after: ["r1", "r2"]) == "r2")
+    // An accepted result leaving, or nothing new: nothing to scroll to.
+    #expect(TaskResult.newResult(before: ["r1"], after: []) == nil)
+    #expect(TaskResult.newResult(before: ["r1"], after: ["r1"]) == nil)
+}
