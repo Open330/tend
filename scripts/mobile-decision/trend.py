@@ -10,7 +10,11 @@ earlier ones:
 
 PREVIOUS_DIR holds earlier `report.json` files (any depth). OUT_DIR gets
 `report.json` (the current one with its run), `trend.csv` and `trend.md`.
-A run is slow when the app's own total is over `RATIO` times the median of
+The trend compares the app's own launch time: process start → card on the
+first launch plus process start → receipt on the relaunch (`app`, from the
+app's `-TendLaunchTimings` marks). The gated total also holds the tap, the
+lost replies and XCTest's terminate and reopen, so it is shown, not compared.
+A run is slow when the app's launch time is over `RATIO` times the median of
 at least `MIN_HISTORY` runs before it and over it by `MIN_SLOWER` seconds.
 One slow run is flagged in the table; `STREAK` slow runs in a row fail, so
 a real launch regression fails the scheduled run without one noisy runner
@@ -33,9 +37,10 @@ KEEP = 12
 COLUMNS = [
     ("at", "Run at"),
     ("sha", "Commit"),
-    ("app_total", "App total"),
+    ("app_launch", "App launch (compared)"),
     ("app_find", "App: start → card"),
     ("app_receipt", "App: relaunch → receipt"),
+    ("gated_total", "Gated total"),
     ("test_total", "Test clock total"),
     ("harness_share", "XCTest share"),
     ("drops", "Lost replies"),
@@ -43,17 +48,18 @@ COLUMNS = [
 
 
 def row(report):
-    seconds = report["seconds"]
     harness = report.get("test_clock") or {}
     app = report.get("app") or {}
     test_total = harness.get("total")
+    find, receipt = app.get("first_card"), app.get("relaunch_receipt")
     return {
         "at": report.get("run", {}).get("at", ""),
         "sha": report.get("run", {}).get("sha", "")[:9],
         "run": report.get("run", {}).get("id", ""),
-        "app_total": report["total"],
-        "app_find": seconds.get("find"),
-        "app_receipt": app.get("relaunch_receipt"),
+        "app_launch": None if find is None or receipt is None else find + receipt,
+        "gated_total": report["total"],
+        "app_find": find,
+        "app_receipt": receipt,
         "test_total": test_total,
         "harness_share": None if test_total is None else test_total - report["total"],
         "drops": report.get("consecutive_drops"),
@@ -82,13 +88,15 @@ def cell(value):
 
 def slower(current, history):
     """None when fine, else why the app was slower than the runs before it."""
-    earlier = [entry["app_total"] for entry in history[-KEEP:] if isinstance(entry["app_total"], (int, float))]
+    if not isinstance(current["app_launch"], (int, float)):
+        return None
+    earlier = [entry["app_launch"] for entry in history[-KEEP:] if isinstance(entry["app_launch"], (int, float))]
     if len(earlier) < MIN_HISTORY:
         return None
     median = statistics.median(earlier)
-    total = current["app_total"]
+    total = current["app_launch"]
     if total > median * RATIO and total - median > MIN_SLOWER:
-        return (f"app total {total:.2f}s is over {RATIO}x the median {median:.2f}s "
+        return (f"app launch {total:.2f}s is over {RATIO}x the median {median:.2f}s "
                 f"of the {len(earlier)} runs before it")
     return None
 

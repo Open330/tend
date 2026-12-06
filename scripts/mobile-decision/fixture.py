@@ -71,6 +71,7 @@ def exercise(owner, port, token, review, command):
     # Replies lost in a row before the reopen: decision posts and checks.
     drops = 0
     passed = 0
+    failures = []
     timings = {}
     decision_path = f"/api/decisions/reviews/{review}"
 
@@ -79,6 +80,16 @@ def exercise(owner, port, token, review, command):
             pass  # Requests may contain fixture pairing credentials.
 
         def request(self):
+            # A failed check inside a handler only closes its connection;
+            # keep it so the fixture fails after the run.
+            try:
+                self.handle_request()
+            except Exception as error:  # noqa: BLE001
+                with lock:
+                    failures.append(f"{self.command} {self.path.split('?')[0]}: {error!r}")
+                self.close_connection = True
+
+        def handle_request(self):
             nonlocal submission, timings, drops, passed
             body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
             if self.path.startswith("/__fixture/"):
@@ -120,6 +131,8 @@ def exercise(owner, port, token, review, command):
                     sent = json.loads(body)
                     if sent["id"] == review and sent["host"] == "build" and sent["submission"] == submission:
                         if not reopened.is_set():
+                            # Recorded already: this drop loses a true receipt.
+                            assert json.loads(data)["receipt"] == {"state": "recorded", "submission": submission}, data
                             with lock:
                                 drops += 1
                             self.close_connection = True
@@ -150,6 +163,7 @@ def exercise(owner, port, token, review, command):
             subprocess.run(command, env=env, check=True)
         finally:
             proxy.shutdown()
+    assert not failures, f"fixture checks failed in the proxy: {failures}"
     assert dropped.is_set() and reopened.is_set() and checked.is_set(), "missing drop, relaunch, or keyed receipt check"
     assert drops >= MIN_DROPS, f"only {drops} consecutive lost replies"
     db = owner.root / "data/tend/reviews.sqlite3"
