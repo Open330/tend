@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.55] - 2026-12-06
+
+### Added
+
+- Remote MCP for cloud agents (ChatGPT and Claude.ai custom connectors) at the dashboard's `/mcp`, off by default (`[dashboard] remote_mcp`). Clients connect with OAuth 2.1 (PKCE, discovery, dynamic client registration). The owner approves each one in Access > Pair a device and picks its scope: `read`, `decide`, or `operate`. Remove in Access revokes it. The tools call the existing device routes: get_home, list_decisions, get_decision, answer_decision (revision-checked, returns before, after and a receipt), mark_reviewed, list_hosts, capture_agent, start_work. Every call is audited. See docs/REMOTE_MCP.md.
+
+### Fixed
+
+- The iPhone and web clients record exactly one receipt when replies are lost three times in a row and the app is relaunched. A weekly hosted job tracks app launch time against the test clock.
+
 ## [0.10.54] - 2026-12-05
 
 ### Fixed
