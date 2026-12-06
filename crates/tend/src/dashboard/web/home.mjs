@@ -1852,7 +1852,7 @@ function olderBatch(older) {
   if (batch.error) box.append(el("p", "lane-note", batch.error));
   const items = [];
   for (const host of outcome?.hosts || []) {
-    const shown = isPreview ? host.items.filter((item) => item.status === "eligible") : host.items;
+    const shown = isPreview && !batch.stale ? host.items.filter((item) => item.status === "eligible") : host.items;
     if (!shown.length) continue;
     const counts = Object.keys(S.olderKinds).flatMap((kind) => {
       const n = shown.filter((item) => item.kind === kind).length;
@@ -1861,9 +1861,11 @@ function olderBatch(older) {
     box.append(el("strong", "project", `${host.host} · ${counts.join(" · ")}`));
     const rows = el("ul", "older-receipts");
     for (const item of shown) {
-      items.push({ host: host.host, node_id: host.node_id, item: { id: item.id, kind: item.kind, generation: item.generation } });
+      if (isPreview && item.status === "eligible") {
+        items.push({ host: host.host, node_id: host.node_id, item: { id: item.id, kind: item.kind, generation: item.generation } });
+      }
       const receipt = [item.title || item.id, item.title ? item.id : null,
-        isPreview ? null : S.olderStatuses[item.status], item.reason].filter(Boolean);
+        isPreview && !batch.stale ? null : S.olderStatuses[item.status], item.reason].filter(Boolean);
       rows.append(el("li", null, receipt.join(" · ")));
     }
     box.append(rows);

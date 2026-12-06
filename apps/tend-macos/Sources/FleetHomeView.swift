@@ -133,15 +133,7 @@ struct FleetHomeView: View {
         .background(TendWindowVisibilityReader(board: homeBoard))
         .sheet(isPresented: Binding(get: { olderSelection != nil }, set: { if !$0 { olderSelection = nil } })) {
             if let olderSelection {
-                TendOlderSheet(selection: olderSelection, suggested: suggestedOlder) { request in
-                    let result = try await model.client.homeOlder(request)
-                    if case .confirm = request {
-                        await decisionFeed.loadTurn(model.client)
-                        await decisionFeed.load(model.client)
-                        await model.refreshOperatorInbox(force: true)
-                    }
-                    return result
-                }
+                TendOlderSheet(selection: olderSelection, suggested: suggestedOlder, perform: performOlder)
             }
         }
         .sheet(item: $approvalSeed) { seed in
@@ -457,8 +449,14 @@ struct FleetHomeView: View {
         return turn.cards[id]?.lane == lane
     }
 
-    @MainActor @Sendable private func suggestOlder(_ request: TendOlderRequest) async throws -> TendOlderOutcome {
-        try await model.client.homeOlder(request)
+    @MainActor @Sendable private func performOlder(_ request: TendOlderRequest) async throws -> TendOlderOutcome {
+        let outcome = try await model.client.homeOlder(request)
+        if case .confirm = request {
+            await decisionFeed.loadTurn(model.client)
+            await decisionFeed.load(model.client)
+            await model.refreshOperatorInbox(force: true)
+        }
+        return outcome
     }
 
     private func laterMenu(_ id: String) -> FleetLaterMenu? {
@@ -755,7 +753,7 @@ struct FleetHomeView: View {
                                 suggestedOlder = preview
                                 olderSelection = selection
                             } : nil,
-                            suggestOlder: decisionFeed.turn?.olderSuggestions == true ? suggestOlder : nil,
+                            suggestOlder: decisionFeed.turn?.olderSuggestions == true ? performOlder : nil,
                             dismissSeen: lane == .needsYou && decisionFeed.turn?.dismissSeen == true ? dismissSeen : nil,
                             performDismissSeen: { request in
                                 Task {
@@ -781,15 +779,7 @@ struct FleetHomeView: View {
                                     $0.lane == "needs_you" && action.allows(canWait: $0.canWaitOutside == true)
                                 }.compactMap(\.triage)
                             },
-                            closeStale: { request in
-                                let outcome = try await model.client.homeOlder(request)
-                                if case .confirm = request {
-                                    await decisionFeed.loadTurn(model.client)
-                                    await decisionFeed.load(model.client)
-                                    await model.refreshOperatorInbox(force: true)
-                                }
-                                return outcome
-                            },
+                            closeStale: performOlder,
                             performTriage: { cards, action in
                                 let receipts = try await model.client.homeTriage(cards, action: action)
                                 await decisionFeed.loadTurn(model.client)

@@ -973,6 +973,7 @@ async fn run_and_record(
 /// capture names the agent by host and session).
 const UNIT_FIELDS: &[&str] = &[
     "snooze_wake",
+    "stale",
     "triage",
     "authority",
     "later_revision",
@@ -1103,6 +1104,8 @@ fn device_decision(item: &Map<String, Value>) -> Value {
         "snooze_wake",
         "later_revision",
         "older",
+        "stale",
+        "stale_close",
         "overdue",
         "deferred_until",
     ] {

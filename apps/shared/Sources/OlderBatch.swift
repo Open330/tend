@@ -122,9 +122,9 @@ struct TendOlderSheet: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
                         ForEach(outcome.hosts) { host in
-                            let items = result == nil ? host.items.filter { $0.status == .eligible } : host.items
+                            let items = result == nil && staleCards == nil ? host.items.filter { $0.status == .eligible } : host.items
                             if !items.isEmpty {
-                                hostRows(host.host, items: items, showReceipts: result != nil)
+                                hostRows(host.host, items: items, showReceipts: result != nil || staleCards != nil)
                             }
                         }
                         if result != nil {

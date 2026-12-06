@@ -1874,6 +1874,24 @@ async fn an_operate_device_reads_homes_board_without_panes_and_a_deciding_one_do
 }
 
 #[test]
+fn a_device_board_carries_stale_triage_for_units_and_decisions() {
+    let triage = json!({"authority": "exact", "revision": "shown"});
+    let board = json!({ "lanes": { "needs_you": { "groups": [{ "items": [
+        { "type": "unit", "id": "unit", "stale": true, "triage": triage },
+        { "type": "decision", "stale": true, "stale_close": true, "triage": triage,
+          "entry": { "kind": "review", "id": "rv_1" } }
+    ] }] } } });
+    let projected = super::operate::device_board(&board, None);
+    let items = &projected["lanes"]["needs_you"]["groups"][0]["items"];
+    assert_eq!(items[0]["kind"], "unit");
+    assert_eq!(items[0]["stale"], true);
+    assert_eq!(items[1]["kind"], "review");
+    assert_eq!(items[1]["stale"], true);
+    assert_eq!(items[1]["stale_close"], true);
+    assert_eq!(items[1]["triage"], triage);
+}
+
+#[test]
 fn the_device_board_fixture_is_the_projection_of_the_board_fixture() {
     // apps/shared/Fixtures/home-board.json is a recorded GET /api/home;
     // device-home.json is what a device gets for it. UPDATE_FIXTURES=1
