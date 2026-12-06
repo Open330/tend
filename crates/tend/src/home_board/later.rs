@@ -799,7 +799,7 @@ pub fn turn_summary(board: &Value, details: bool) -> Value {
         .flatten()
         .find(|host| host["local"] == true)
         .and_then(|host| str_of(host, "alias"));
-    let cards = [
+    let card_summaries = [
         "needs_you",
         "fyi",
         "deferred",
@@ -871,12 +871,26 @@ pub fn turn_summary(board: &Value, details: bool) -> Value {
         .filter(|host| incomplete_decision_host(host))
         .filter_map(|host| str_of(host, "alias"))
         .collect();
-    json!({
+    // Native Home builds its own units and needs the same checkout keys
+    // for active and recent Work as it receives on decision cards.
+    let work_project_ids: BTreeMap<_, _> = board["lanes"]
+        .as_object()
+        .into_iter()
+        .flat_map(|lanes| lanes.keys())
+        .flat_map(|lane| cards(board, lane))
+        .filter(|card| card["source"]["kind"] == "work" && card["source"]["workspace"] == "")
+        .filter_map(|card| Some((str_of(card, "id")?, str_of(card, "project_id")?)))
+        .collect();
+    let mut summary = json!({
         "bulk_older": board["bulk_older"], "older_suggestions": board["older_suggestions"],
         "dismiss_seen": board["dismiss_seen"], "dismissed_agents": board["dismissed_agents"],
-        "batch_triage": board["batch_triage"], "counts": board["counts"], "cards": cards, "partial_hosts": partial_hosts,
+        "batch_triage": board["batch_triage"], "counts": board["counts"], "cards": card_summaries, "partial_hosts": partial_hosts,
         "has_remote_hosts": has_remote_hosts, "local_partial": local_partial,
-    })
+    });
+    if !work_project_ids.is_empty() {
+        summary["work_project_ids"] = json!(work_project_ids);
+    }
+    summary
 }
 
 /// Aggregate only authoritative cards. Home reconciles relay copies before
@@ -1192,6 +1206,21 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn turn_summary_includes_project_keys_for_running_and_recent_workspace_less_work() {
+        let unit = |work: &str, workspace: &str, key: &str| json!({"type": "unit", "id": work, "source": {"kind": "work", "workspace": workspace}, "project_id": key});
+        let board = json!({"lanes": {
+            "running": {"groups": [{"items": [unit("running", "", "checkout:a")]}]},
+            "finished": {"groups": [{"items": [unit("recent", "", "checkout:a"), unit("named", "workspace", "workspace")]}]}
+        }});
+        let summary = turn_summary(&board, false);
+        assert_eq!(summary["cards"], json!({}));
+        assert_eq!(
+            summary["work_project_ids"],
+            json!({"running": "checkout:a", "recent": "checkout:a"})
+        );
     }
 
     #[tokio::test]

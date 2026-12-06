@@ -51,7 +51,7 @@ pub(super) async fn transplant(
         let old = bytes(root, &["cat-file", "blob", old_oid], env).await?;
         let left = bytes(root, &["cat-file", "blob", left_oid], env).await?;
         let right = bytes(root, &["cat-file", "blob", right_oid], env).await?;
-        let merge = merge_lines(&old, &left, &right).ok_or(Reason::DirtyPathsChanged)?;
+        let merge = merge_lines(&old, &left, &right)?;
         let file = scratch.join("merged-content");
         tokio::fs::write(&file, merge)
             .await
@@ -111,19 +111,19 @@ fn edits<'a>(old: &[&[u8]], new: &'a [&'a [u8]], deadline: Instant) -> Vec<Edit<
         .collect()
 }
 
-fn merge_lines(old: &[u8], left: &[u8], right: &[u8]) -> Option<Vec<u8>> {
+fn merge_lines(old: &[u8], left: &[u8], right: &[u8]) -> Result<Vec<u8>, Reason> {
     fn lines(blob: &[u8]) -> Vec<&[u8]> {
         blob.split_inclusive(|b| *b == b'\n').collect()
     }
     if [old, left, right].iter().any(|blob| blob.contains(&0)) {
-        return None;
+        return Err(Reason::DirtyPathsChanged);
     }
     let (old, left, right) = (lines(old), lines(left), lines(right));
     let deadline = Instant::now() + Duration::from_millis(100);
     let mut merged = edits(&old, &left, deadline);
     merged.extend(edits(&old, &right, deadline));
     if Instant::now() >= deadline {
-        return None;
+        return Err(Reason::SnapshotFailed);
     }
     merged.sort_by_key(|edit| (edit.old.start, edit.old.end));
     let mut next = 0;
@@ -132,7 +132,7 @@ fn merge_lines(old: &[u8], left: &[u8], right: &[u8]) -> Option<Vec<u8>> {
     for edit in merged {
         let start = edit.old.start;
         if start < next || insert_at == Some(start) {
-            return None;
+            return Err(Reason::DirtyPathsChanged);
         }
         output.extend(old[next..start].iter().copied().flatten());
         output.extend(edit.replacement.iter().copied().flatten());
@@ -140,5 +140,5 @@ fn merge_lines(old: &[u8], left: &[u8], right: &[u8]) -> Option<Vec<u8>> {
         next = edit.old.end;
     }
     output.extend(old[next..].iter().copied().flatten());
-    Some(output)
+    Ok(output)
 }

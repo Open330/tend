@@ -775,6 +775,7 @@ struct FleetHomeView: View {
                                 }
                             },
                             triageCards: turn,
+                            workProjectIDs: decisionFeed.turn?.workProjectIDs ?? [:],
                             refreshTriage: { action in
                                 guard let current = try await model.client.homeTurn() else { throw TurnTriageUnavailable() }
                                 return current.cards.values.filter {
@@ -875,6 +876,7 @@ struct FleetLaneColumn: View {
     var waiting: [FleetDecision] = []
     var outside: (String) -> TendOutsideAction? = { _ in nil }
     var triageCards: [String: FleetTurnSummary.Card] = [:]
+    var workProjectIDs: [String: String] = [:]
     var refreshTriage: RefreshTurnTriage?
     var performTriage: PerformTurnTriage?
     var overdue: [FleetDecision] = []
@@ -1030,7 +1032,7 @@ struct FleetLaneColumn: View {
                         let items = FleetBoard.yourTurn(
                             works: shown, decisions: decisionCard == nil ? [] : decisions.filter { !olderIDs.contains($0.id) }
                         ).filter(matches)
-                        let groups = FleetBoard.byProject(items, cards: triageCards)
+                        let groups = FleetBoard.byProject(items, cards: triageCards, workProjectIDs: workProjectIDs)
                         if turnFilter != .all && items.isEmpty && olderAsks.isEmpty
                             && overdue.isEmpty && deferred.isEmpty && account.isEmpty && waiting.isEmpty
                             && !(works.isEmpty && decisions.isEmpty && self.deferred.isEmpty && self.account.isEmpty) {
@@ -1124,7 +1126,7 @@ struct FleetLaneColumn: View {
                             if let cantAnswer { cantAnswer }
                         }
                     } else {
-                        let groups = FleetBoard.byProject(shown)
+                        let groups = FleetBoard.byProject(shown, workProjectIDs: workProjectIDs)
                         ForEach(groups) { group in
                             if groups.count > 1 {
                                 FleetProjectHeader(project: group.project, count: group.works.count)

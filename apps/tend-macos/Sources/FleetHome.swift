@@ -880,8 +880,8 @@ extension FleetBoard {
     /// Units grouped by project, a project placed where its first unit
     /// is, so the lane's order (the longest wait, the latest change) still
     /// decides which project comes first.
-    static func byProject(_ works: [FleetWork]) -> [FleetProjectGroup] {
-        grouped(works, by: \.projectID).map { group in
+    static func byProject(_ works: [FleetWork], workProjectIDs: [String: String] = [:]) -> [FleetProjectGroup] {
+        grouped(works) { workProjectIDs[$0.id] ?? $0.projectID }.map { group in
             FleetProjectGroup(project: group.items.first?.project, works: group.items, projectID: group.project)
         }
     }
@@ -889,10 +889,12 @@ extension FleetBoard {
     /// Your turn's entries grouped by project the same way.
     /// tendd's own items are kept out of the projects and come last in a
     /// group of their own, so grouping never pulls one ahead of an agent's.
-    static func byProject(_ items: [FleetTurnItem], cards: [String: FleetTurnSummary.Card] = [:]) -> [FleetTurnGroup] {
+    static func byProject(
+        _ items: [FleetTurnItem], cards: [String: FleetTurnSummary.Card] = [:], workProjectIDs: [String: String] = [:]
+    ) -> [FleetTurnGroup] {
         let system = items.filter(\.isSystemAsk)
         let groups = grouped(items.filter { !$0.isSystemAsk }) { item in
-            if let projectID = cards[item.cardID]?.projectID { return projectID }
+            if let projectID = workProjectIDs[item.cardID] ?? cards[item.cardID]?.projectID { return projectID }
             if case .work(let work) = item { return work.projectID }
             return item.repo
         }.map { group in

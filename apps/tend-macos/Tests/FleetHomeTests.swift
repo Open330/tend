@@ -411,6 +411,20 @@ private func member(_ id: String, _ state: String, alias: String, pane paneID: S
     #expect(groups[0].id != groups[1].id)
     let turn = FleetBoard.byProject(works.map(FleetTurnItem.work))
     #expect(turn.map { $0.items.count } == [2, 1])
+
+    let subdirectory = try work("four", "/left/app/src")
+    let projectIDs = Dictionary(uniqueKeysWithValues: [
+        (works[0].id, "checkout:left"), (works[1].id, "checkout:right"),
+        (works[2].id, "checkout:left"), (subdirectory.id, "checkout:left"),
+    ])
+    let all = works + [subdirectory]
+    let authoritative = FleetBoard.byProject(all, workProjectIDs: projectIDs)
+    #expect(authoritative.map { $0.works.count } == [3, 1])
+    let card = try JSONDecoder().decode(FleetTurnSummary.Card.self, from: Data(
+        #"{"lane":"needs_you","revision":"0","project_id":"checkout:left"}"#.utf8
+    ))
+    let partiallyLoaded = FleetBoard.byProject(all.map(FleetTurnItem.work), cards: [works[0].id: card], workProjectIDs: projectIDs)
+    #expect(partiallyLoaded.map { $0.items.count } == [3, 1])
 }
 
 @Test func aWorkIDIsMadeFromTheTask() throws {

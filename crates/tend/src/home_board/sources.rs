@@ -157,7 +157,7 @@ impl HomeSources {
     /// Everything the board needs besides the reviewed marks, read now.
     pub async fn gather(&self, mut hosts: Vec<BoardHost>, decisions: Vec<Value>) -> BoardInput {
         let now = time::OffsetDateTime::now_utc();
-        let runs = match &self.pipeline_runs {
+        let runs: Vec<Value> = match &self.pipeline_runs {
             Some(store) => store
                 .list()
                 .await
@@ -192,6 +192,11 @@ impl HomeSources {
                         .panes
                         .iter()
                         .filter_map(|p| super::non_empty(p, "current_path")),
+                )
+                .chain(
+                    runs.iter()
+                        .filter(|run| run["identity"]["workspace_id"] == "")
+                        .filter_map(|run| super::non_empty(run, "cwd")),
                 )
                 .map(str::to_owned)
                 .collect::<Vec<_>>();
