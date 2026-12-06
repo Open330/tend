@@ -140,6 +140,10 @@ private func partialQueue() -> [String: Any] {
         var runOwnerChanged = work
         runOwnerChanged.hasLocalRun.toggle()
         #expect(!TendProjectionEquality.sameOnHome(work, runOwnerChanged))
+        var checkoutChanged = work
+        checkoutChanged.checkoutProjectID = "checkout:new"
+        #expect(!TendProjectionEquality.same(work, checkoutChanged))
+        #expect(!TendProjectionEquality.sameOnHome(work, checkoutChanged))
         #expect(
             Mirror(reflecting: work).children.count == TendProjectionEquality.fleetWorkFields,
             "a new FleetWork property must be compared in TendProjectionEquality.same"
