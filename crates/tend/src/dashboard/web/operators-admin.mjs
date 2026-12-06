@@ -117,6 +117,8 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
   const approveWhat = approveForm.querySelector(".access-approve-what");
   const approveOperate = approveForm.querySelector(".access-approve-operate");
   const pairingFlow = devicePairing(request);
+  // `read`: a remote MCP client that may only read decisions.
+  const scopeLabel = (scope) => (scope === "operate" ? words.pairOperate : scope === "read" ? words.pairRead : words.pairDecide);
   const showQr = dialog.querySelector(".access-show-qr");
   showQr.addEventListener("click", async () => {
     const connect = dialog.querySelector(".access-connect");
@@ -261,7 +263,7 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
       const by = device.approved_by?.email || (device.approved_by?.credential === "token" ? words.pairAccessToken : words.pairOperator);
       const operates = device.scope === "operate";
       const item = row(
-        `${device.name} (${device.platform}) · ${operates ? words.pairOperate : words.pairDecide} · ${words.pairDeviceDetails(by, when(device.created_at), when(device.last_seen_at))}`,
+        `${device.name} (${device.platform}) · ${scopeLabel(device.scope)} · ${words.pairDeviceDetails(by, when(device.created_at), when(device.last_seen_at))}`,
         device.id,
         async () => {
           await request(`/api/devices/${encodeURIComponent(device.id)}/remove`, { method: "POST" });
@@ -331,7 +333,7 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
     try {
       const asked = await pairingFlow.lookup(code);
       if (!asked) return;
-      approveWhat.textContent = `${asked.name} (${asked.platform}) · ${asked.scope === "operate" ? words.pairOperate : words.pairDecide}`;
+      approveWhat.textContent = `${asked.name} (${asked.platform}) · ${scopeLabel(asked.scope)}`;
       approveOperate.hidden = asked.scope !== "operate";
       approveForm.querySelector(".access-approve-launch").hidden = asked.scope !== "operate";
       approveForm.elements.operate.checked = false;

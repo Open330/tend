@@ -261,6 +261,7 @@ already enforces env-beats-flag for the fields it covers).
 | `allow_public`       | bool    | `false`            | `--allow-public` / `TEND_DASHBOARD_ALLOW_PUBLIC`                |
 | `pane_cache_ttl_ms`  | u64     | `2000`             | (TOML only)                                                     |
 | `work_projects`     | array of strings | `[]` | (TOML only, see [Approved project folders](#approved-project-folders)) |
+| `remote_mcp`         | bool    | `false`            | (TOML only, see [REMOTE_MCP.md](REMOTE_MCP.md)) |
 
 ## How "global" works
 
@@ -690,6 +691,10 @@ under `/api/device/tasks/{workspace}/{work}/…` (`task_finish` in
 `features`); a deciding phone gets 403.
 
 ## Paired devices
+
+A remote MCP client (a ChatGPT or Claude.ai custom connector) pairs the
+same way and appears here with platform `mcp`; it may also be granted
+**`read`** (decisions only, no answers). See [REMOTE_MCP.md](REMOTE_MCP.md).
 
 A phone (the Tend app for iPhone and iPad) does not use the dashboard
 token or an operator sign-in. It gets **its own credential**, with one of

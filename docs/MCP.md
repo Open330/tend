@@ -7,6 +7,11 @@ the *other* agents are doing, send one of them a prompt, read its screen, and
 block until it changes state — the orchestration primitives that close the gap
 with agent-native multiplexers whose socket API agents can drive.
 
+> A cloud agent host (ChatGPT, Claude.ai) cannot run a local stdio server.
+> For those, the dashboard can serve a separate, narrower **remote** MCP
+> endpoint over HTTPS — decisions, Home and (opt-in) new work only. See
+> [REMOTE_MCP.md](REMOTE_MCP.md).
+
 Most tools proxy the daemon over its existing owner-only unix socket. The
 deterministic agent launcher invokes same-user tmux locally, using the same
 socket routing as the CLI. The MCP server adds no network listener: it can only

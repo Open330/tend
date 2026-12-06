@@ -12,7 +12,13 @@ const APPLICATION_ID: i64 = 0x4D58_4456;
 /// no foreign key or trigger: an older tendd opens the store, ignores it,
 /// and can still delete a device. Task receipts use the same additive
 /// scheme, so an older daemon still opens the device store.
-const SCHEMA_VERSION: i64 = 2;
+/// 3: the store holds a `read` device (a remote MCP client). A tendd that
+/// predates `read` would read it as `decide`, a wider grant, so the first
+/// `read` row raises the version and such a daemon refuses the store
+/// instead (fail closed). Stores without one stay at 2.
+const SCHEMA_VERSION: i64 = 3;
+/// What opening or migrating a store writes when it holds no `read` row.
+const BASE_SCHEMA_VERSION: i64 = 2;
 
 pub(super) struct Storage {
     connection: Mutex<Connection>,
@@ -152,7 +158,11 @@ impl Storage {
 
     pub(super) fn insert(&self, device: &Device) -> io::Result<()> {
         let approved_by = serde_json::to_string(&device.approved_by).map_err(io::Error::other)?;
-        self.connection()?
+        let connection = self.connection()?;
+        if device.scope == Scope::Read {
+            mark_read_scope(&connection)?;
+        }
+        connection
             .execute(
                 "INSERT INTO devices (id, token_hash, name, platform, approved_by, created_at, \
                  last_seen_at, scope) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -431,6 +441,20 @@ fn migrate(connection: &Connection) -> io::Result<()> {
             .execute_batch("ALTER TABLE devices ADD COLUMN scope TEXT NOT NULL DEFAULT 'decide';")
             .map_err(io::Error::other)?;
     }
+    let version: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(io::Error::other)?;
+    if version < BASE_SCHEMA_VERSION {
+        connection
+            .execute_batch(&format!("PRAGMA user_version={BASE_SCHEMA_VERSION};"))
+            .map_err(io::Error::other)?;
+    }
+    Ok(())
+}
+
+/// Raise the store to [`SCHEMA_VERSION`] before a `read` row is written, so
+/// an older tendd never reads it as `decide`.
+fn mark_read_scope(connection: &Connection) -> io::Result<()> {
     connection
         .execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION};"))
         .map_err(io::Error::other)

@@ -21,6 +21,8 @@ dashboard = [
     "dep:hmac",
     "dep:p256",
     "dep:qrcode",
+    # The remote MCP endpoint calls the dashboard's own routes in-process.
+    "dep:tower",
     # APNs (iOS push) speaks HTTP/2 only.
     "reqwest/http2",
 ]
@@ -43,6 +45,7 @@ strum = { workspace = true }
 subtle = { workspace = true }
 axum = { workspace = true, optional = true }
 tower-http = { workspace = true, optional = true }
+tower = { workspace = true, optional = true, features = ["util"] }
 futures = { workspace = true, optional = true }
 tokio-stream = { workspace = true, optional = true }
 rust-embed = { workspace = true, optional = true }

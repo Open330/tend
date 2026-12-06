@@ -55,6 +55,10 @@ pub struct DashboardConfig {
     /// The raw `[dashboard.push]` section, parsed and checked when the
     /// dashboard starts (`dashboard::push`); never a startup error.
     pub push: Option<toml::Value>,
+    /// The public origin (`https://host[:port]`) the remote MCP endpoint
+    /// and its OAuth metadata name, when `[dashboard] remote_mcp = true`;
+    /// `None` (the default) serves none of those routes.
+    pub remote_mcp_origin: Option<String>,
 }
 
 /// Per-field overrides captured by the binary layer (CLI flags + env
@@ -95,6 +99,9 @@ pub enum DashboardConfigError {
 
     #[error("invalid dashboard login configuration: {0}")]
     Login(String),
+
+    #[error("invalid dashboard remote_mcp configuration: {0}")]
+    RemoteMcp(String),
 
     #[error(
         "dashboard.bind={addr} is non-loopback; set allow_public=true (or pass --allow-public) \
@@ -195,6 +202,11 @@ impl DashboardConfig {
                 ));
             }
         }
+        let remote_mcp_origin = if enabled && toml.remote_mcp.unwrap_or(false) {
+            Some(remote_mcp_origin(toml, auth, token.as_deref())?)
+        } else {
+            None
+        };
         Ok(Self {
             #[cfg(feature = "dashboard")]
             sharing: toml.sharing.as_deref().cloned(),
@@ -209,6 +221,7 @@ impl DashboardConfig {
             allow_work_start,
             work_projects: toml.work_projects.clone(),
             push: toml.push.clone(),
+            remote_mcp_origin,
         })
     }
 
@@ -230,7 +243,48 @@ impl DashboardConfig {
             allow_work_start: false,
             work_projects: Vec::new(),
             push: None,
+            remote_mcp_origin: None,
         }
+    }
+}
+
+/// The origin `remote_mcp` serves under. Remote MCP clients are paired
+/// devices, so it needs the operator token, and cloud hosts reach it at a
+/// public origin, the one sign-in or sharing already names.
+fn remote_mcp_origin(
+    toml: &DashboardTomlConfig,
+    auth: DashboardAuthMode,
+    token: Option<&str>,
+) -> Result<String, DashboardConfigError> {
+    if !matches!(auth, DashboardAuthMode::Token) || token.is_none() {
+        return Err(DashboardConfigError::RemoteMcp(
+            "remote_mcp requires auth = \"token\" and an operator token".into(),
+        ));
+    }
+    #[cfg(feature = "dashboard")]
+    {
+        let origin = toml
+            .login
+            .as_ref()
+            .map(|login| login.public_origin())
+            .or_else(|| toml.sharing.as_ref().map(|sharing| sharing.origin()));
+        match origin {
+            Some(origin) if origin.starts_with("https://") => Ok(origin),
+            Some(_) => Err(DashboardConfigError::RemoteMcp(
+                "remote_mcp requires an https public_url".into(),
+            )),
+            None => Err(DashboardConfigError::RemoteMcp(
+                "remote_mcp requires dashboard.login.public_url or dashboard.sharing.public_url"
+                    .into(),
+            )),
+        }
+    }
+    #[cfg(not(feature = "dashboard"))]
+    {
+        let _ = toml;
+        Err(DashboardConfigError::RemoteMcp(
+            "this build has no dashboard".into(),
+        ))
     }
 }
 

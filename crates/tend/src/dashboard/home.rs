@@ -179,7 +179,7 @@ pub(super) fn later_scope(
     if let Some(device) = device {
         return Some((
             linked_operator(state, &device.approved_by),
-            device.scope == super::devices::Scope::Decide,
+            device.scope != super::devices::Scope::Operate,
         ));
     }
     let actor = match super::operator::authenticate(
