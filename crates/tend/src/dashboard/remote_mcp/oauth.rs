@@ -721,6 +721,28 @@ async fn remove_expired(state: &AppState) {
     }
 }
 
+/// The client id a `client_secret_basic` client sends in the Authorization
+/// header (RFC 6749 §2.3.1: form-encoded, then Base64). PKCE still binds the
+/// code to it; the secret part is not used (clients are registered public).
+fn basic_client_id(headers: &HeaderMap) -> Option<String> {
+    use base64::Engine as _;
+    let encoded = headers
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Basic ")?;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .ok()?;
+    let pair = String::from_utf8(raw).ok()?;
+    let (id, _) = pair.split_once(':')?;
+    Some(
+        url::form_urlencoded::parse(format!("x={id}").as_bytes())
+            .next()
+            .map_or_else(|| id.to_owned(), |(_, v)| v.into_owned()),
+    )
+}
+
 /// `POST /oauth/token`: the authorization code and PKCE verifier for the
 /// device token, once.
 pub(super) async fn token(
@@ -767,25 +789,7 @@ pub(super) async fn token(
     let verifier = field("code_verifier");
     let pkce = challenge_ok(verifier)
         && same(b64(&sha256(verifier)).as_bytes(), code.challenge.as_bytes());
-    // A client registered with client_secret_basic names itself in the
-    // Authorization header; PKCE still binds the code to it.
-    let basic_client = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Basic "))
-        .and_then(|b| {
-            use base64::Engine as _;
-            base64::engine::general_purpose::STANDARD
-                .decode(b.trim())
-                .ok()
-        })
-        .and_then(|raw| String::from_utf8(raw).ok())
-        .and_then(|pair| pair.split_once(':').map(|(id, _)| id.to_owned()))
-        .map(|id| {
-            url::form_urlencoded::parse(format!("x={id}").as_bytes())
-                .next()
-                .map_or(id.clone(), |(_, v)| v.into_owned())
-        });
+    let basic_client = basic_client_id(&headers);
     let client_ok = if field("client_id").is_empty() {
         basic_client.as_deref() == Some(code.client_id.as_str())
     } else {
