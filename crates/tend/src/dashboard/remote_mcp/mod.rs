@@ -49,6 +49,7 @@
 //! | `POST /oauth/token` | `authorization_code` + PKCE → the device token |
 //! | `POST /mcp` | MCP JSON-RPC (Streamable HTTP, JSON responses only) |
 
+mod compact;
 mod oauth;
 #[cfg(test)]
 mod tests;

@@ -892,3 +892,356 @@ async fn every_tool_attempt_is_audited_with_its_client_and_no_body() {
         .unwrap();
     assert_eq!(issued["client"], client.as_str());
 }
+
+/// A fleet of `hosts` hosts with `agents` agents each, every fifth one
+/// waiting on a reply, with long prompts and answers; a capture answers
+/// with a long output.
+async fn big_fleet(hosts: usize, agents: usize) -> crate::fleet::FleetRuntime {
+    use crate::fleet::{FleetCommandResult, FleetOperation};
+    let store = Arc::new(crate::fleet::FleetStore::new());
+    let now = "2026-11-16T00:00:00Z";
+    for h in 0..hosts {
+        let panes: Vec<Value> = (0..agents)
+            .map(|i| {
+                json!({
+                    "pane_id": format!("%{i}"), "session_id": "$1", "session": "work", "window_id": "@1",
+                    "window_name": "w", "window_index": "0", "pane_index": "0", "tty": "/dev/ttys1",
+                    "current_command": "node", "title": "t", "current_path": format!("/w/proj{}", i % 7),
+                    "pane_pid": 42, "socket": "default"
+                })
+            })
+            .collect();
+        let list: Vec<Value> = (0..agents)
+            .map(|i| {
+                let waiting = i % 5 == 0;
+                json!({
+                    "kind": "claude_code", "agent_session_id": format!("s-{h}-{i}"), "pane": format!("%{i}"),
+                    "tmux_socket": "default", "state": if waiting { "waiting_input" } else { "working" },
+                    "cwd": format!("/Users/x/work/proj{}", i % 7),
+                    "started_at": now, "last_activity_at": now, "state_entered_at": now,
+                    "last_prompt": "please do a long thing ".repeat(40),
+                    "last_response": "here is a long answer ".repeat(200),
+                    "recap": "recap ".repeat(50),
+                    "awaiting_reply": if waiting { json!({"question": "Proceed? ".repeat(30), "since": now}) } else { Value::Null },
+                })
+            })
+            .collect();
+        let host: crate::fleet::FleetHostSnapshot = serde_json::from_value(json!({
+            "alias": format!("host{h}"), "local": h == 0, "ssh_target": "jiun@mini",
+            "labels": {}, "annotations": {}, "mode": "control", "state": "online",
+            "tend_version": "0.10.55",
+            "remote": { "revision": 1, "observed_at": now, "sessions": [], "backends": [],
+                "panes": panes, "agents": list }
+        }))
+        .unwrap();
+        store.upsert_host(host).await;
+    }
+    let (runtime, mut commands) = crate::fleet::FleetRuntime::new(store);
+    tokio::spawn(async move {
+        while let Some(command) = commands.recv().await {
+            let result = match command.operation {
+                FleetOperation::Capture { .. } => {
+                    let text = (0..3000)
+                        .map(|i| format!("output line {i} {}", "x".repeat(100)))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    Ok(FleetCommandResult::capture(Some(text)))
+                }
+                other => Err(format!("unexpected {other:?}")),
+            };
+            let _ = command.reply.send(result);
+        }
+    });
+    runtime
+}
+
+/// A tool result's content, checked to be within the cap and the same as
+/// text and as structured content.
+fn content(result: &Value) -> Value {
+    // The whole result as sent: both copies, the text one escaped.
+    let wire = result.to_string().len();
+    assert!(
+        wire <= super::compact::MAX_RESULT_BYTES,
+        "{wire} bytes on the wire"
+    );
+    let text = result["content"][0]["text"].as_str().unwrap();
+    let parsed: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(parsed, result["structuredContent"]);
+    parsed
+}
+
+/// Every page of a list tool, following `next_cursor`: the items (by
+/// `key`, flattening `page` groups) and the pages' count.
+async fn walk(
+    app: &Router,
+    token: &str,
+    name: &str,
+    args: &Value,
+    key: &str,
+) -> (Vec<Value>, usize) {
+    let mut items = Vec::new();
+    let mut args = args.clone();
+    for pages in 1..100 {
+        let result = tool(app, token, name, args.clone()).await;
+        assert_eq!(result["isError"], false, "{result}");
+        let page = content(&result);
+        let listed: Vec<Value> = if key == "page" {
+            page["page"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|group| group["items"].as_array().unwrap().clone())
+                .collect()
+        } else {
+            page[key].as_array().unwrap().clone()
+        };
+        assert!(!listed.is_empty() || page["total"] == 0, "{page}");
+        items.extend(listed);
+        if let Some(cursor) = page.get("next_cursor") {
+            assert_eq!(page["truncated"], true);
+            args["cursor"] = cursor.clone();
+        } else {
+            assert_eq!(page["truncated"], false);
+            assert_eq!(page["total"], items.len(), "{page}");
+            return (items, pages);
+        }
+    }
+    panic!("{name} never ended");
+}
+
+fn ids(items: &[Value], key: &str) -> std::collections::BTreeSet<String> {
+    let set: std::collections::BTreeSet<String> = items
+        .iter()
+        .map(|item| item[key].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(set.len(), items.len(), "every item once");
+    set
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one large fleet through every read tool
+async fn every_tool_answers_a_large_fleet_compactly_and_in_pages() {
+    use crate::review::{ActorKind, NewReview, ReviewActor, ReviewStore, ReviewTarget};
+    let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+    let mut questions = Vec::new();
+    for n in 0..30 {
+        let asker: Participant = serde_json::from_value(json!({
+            "agent_kind": "codex", "agent_session_id": format!("agent{n}"), "pane": format!("%{n}"),
+            "room": {"host": "tmux", "socket": "default", "window_id": "@1"},
+            "state": "idle", "launch_purpose": "worker"
+        }))
+        .unwrap();
+        let request = NewRequest {
+            body: format!("Question {n}: which region?\n{}", "context ".repeat(300)),
+            human_action: Some(HumanAction::Choice),
+            ..NewRequest::default()
+        };
+        let created = mailbox
+            .create(
+                asker.clone(),
+                Participant::console(asker.room.clone()),
+                request,
+            )
+            .await
+            .unwrap();
+        questions.push(created.id);
+    }
+    let reviews = ReviewStore::in_memory();
+    for n in 0..10 {
+        reviews
+            .create(NewReview {
+                target: ReviewTarget::Session {
+                    provider: None,
+                    session_id: format!("s{n}"),
+                },
+                summary: format!("check the migration {n} {}", "detail ".repeat(100)),
+                anchor: None,
+                idempotency_key: None,
+                requested_by: ReviewActor {
+                    kind: ActorKind::Agent,
+                    label: None,
+                },
+                decision: None,
+            })
+            .await
+            .unwrap();
+    }
+    let state = state_with(true)
+        .with_collaboration(Arc::clone(&mailbox))
+        .with_reviews(reviews)
+        .with_fleet(Some(big_fleet(2, 80).await));
+    let app = router(state);
+    let operate = connect(&app, "", "operate").await;
+    let decide = connect(&app, "", "decide").await;
+
+    // Home: counts, the groups, and one grouped page of short lines.
+    let home = content(&tool(&app, &operate, "get_home", json!({})).await);
+    assert_eq!(home["lane"], "your_turn");
+    assert!(
+        home["counts"]["your_turn"].as_u64().unwrap() >= 40,
+        "{home}"
+    );
+    assert_eq!(home["truncated"], true);
+    let first = &home["page"][0];
+    let group = first["group"].as_str().unwrap().to_owned();
+    assert!(group.contains(" · "), "{group}");
+    let line = &first["items"][0];
+    for key in ["id", "kind", "title", "host"] {
+        assert!(line.get(key).is_some(), "{key}: {line}");
+    }
+    assert!(line["title"].as_str().unwrap().chars().count() <= 120);
+    assert!(
+        !home.to_string().contains("review_key"),
+        "Looks Good keys are for finished units only"
+    );
+    let (items, pages) = walk(&app, &operate, "get_home", &json!({}), "page").await;
+    assert!(pages > 1);
+    assert_eq!(home["total"], items.len());
+    ids(&items, "id");
+    // Every question is there, with the generation to answer it at.
+    for question in &questions {
+        let line = items
+            .iter()
+            .find(|item| item["id"] == question.as_str())
+            .unwrap();
+        assert_eq!(line["kind"], "human_request");
+        assert!(line["generation"].is_u64(), "{line}");
+        assert!(line["title"].as_str().unwrap().starts_with("Question"));
+    }
+    // One group only.
+    let (only, _) = walk(&app, &operate, "get_home", &json!({"group": group}), "page").await;
+    assert!(!only.is_empty() && only.len() < items.len());
+    let running = content(
+        &tool(
+            &app,
+            &operate,
+            "get_home",
+            json!({"lane": "running", "limit": 100}),
+        )
+        .await,
+    );
+    assert!(running["total"].as_u64().unwrap() > 0, "{running}");
+    // A deciding client has no running lane.
+    let refused = tool(&app, &decide, "get_home", json!({"lane": "running"})).await;
+    assert_eq!(refused["structuredContent"]["status"], 403, "{refused}");
+    let (turn, _) = walk(&app, &decide, "get_home", &json!({"limit": 100}), "page").await;
+    assert!(turn.len() >= 40);
+    for bad in [
+        json!({"cursor": "nope"}),
+        json!({"limit": 0}),
+        json!({"lane": "x"}),
+    ] {
+        let refused = tool(&app, &decide, "get_home", bad.clone()).await;
+        assert_eq!(refused["structuredContent"]["status"], 400, "{bad}");
+    }
+
+    // Hosts: counts only, for every scope.
+    for token in [&operate, &decide] {
+        let hosts = content(&tool(&app, token, "list_hosts", json!({})).await);
+        assert_eq!(hosts["hosts"].as_array().unwrap().len(), 2, "{hosts}");
+        assert_eq!(hosts["hosts"][0]["agent_count"], 80);
+        assert!(hosts.to_string().len() < 2048, "{hosts}");
+    }
+    // One host's agents, one line each, with operate.
+    let (agents, pages) = walk(
+        &app,
+        &operate,
+        "list_hosts",
+        &json!({"host": "host1"}),
+        "agents",
+    )
+    .await;
+    assert_eq!(agents.len(), 80);
+    assert!(pages > 1);
+    let seen = ids(&agents, "session_id");
+    assert!(seen.iter().all(|id| id.starts_with("s-1-")));
+    let agent = &agents[0];
+    assert_eq!(agent["project"], "proj0");
+    assert!(
+        agent["state"].is_string() && agent["age"].is_string(),
+        "{agent}"
+    );
+    assert!(agent.get("last_prompt").is_none() && agent.get("cwd").is_none());
+    let refused = tool(&app, &decide, "list_hosts", json!({"host": "host1"})).await;
+    assert_eq!(refused["structuredContent"]["status"], 403);
+    let missing = tool(&app, &operate, "list_hosts", json!({"host": "nope"})).await;
+    assert_eq!(missing["structuredContent"]["status"], 404);
+
+    // Decisions: one line each, in pages, and the full item by id.
+    let three = content(&tool(&app, &decide, "list_decisions", json!({"limit": 3})).await);
+    assert_eq!(three["items"].as_array().unwrap().len(), 3);
+    assert!(three["next_cursor"].is_string());
+    assert!(three.to_string().len() < 4096, "{three}");
+    let (all, _) = walk(
+        &app,
+        &decide,
+        "list_decisions",
+        &json!({"limit": 100}),
+        "items",
+    )
+    .await;
+    assert!(all.len() >= 40, "{}", all.len());
+    let full = content(&tool(&app, &decide, "get_decision", json!({"id": questions[0]})).await);
+    assert!(
+        full["item"]["body"].as_str().unwrap().len() > 2000,
+        "get_decision keeps the detail"
+    );
+
+    // A capture is bounded too, keeping the recent end.
+    let capture = tool(
+        &app,
+        &operate,
+        "capture_agent",
+        json!({"host": "host1", "session_id": "s-1-3"}),
+    )
+    .await;
+    let capture = content(&capture);
+    assert_eq!(capture["truncated"], true);
+    let tail = format!("output line 2999 {}", "x".repeat(100));
+    let text = capture["capture"].as_str().unwrap();
+    assert!(text.starts_with('…') && text.ends_with(&tail));
+}
+
+#[tokio::test]
+async fn more_decisions_than_a_host_lists_are_reported_as_incomplete() {
+    let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+    for n in 0..210 {
+        let asker: Participant = serde_json::from_value(json!({
+            "agent_kind": "codex", "agent_session_id": format!("agent{n}"), "pane": format!("%{n}"),
+            "room": {"host": "tmux", "socket": "default", "window_id": "@1"},
+            "state": "idle", "launch_purpose": "worker"
+        }))
+        .unwrap();
+        mailbox
+            .create(
+                asker.clone(),
+                Participant::console(asker.room.clone()),
+                NewRequest {
+                    body: format!("Question {n}"),
+                    human_action: Some(HumanAction::Choice),
+                    ..NewRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let app = router(state_with(true).with_collaboration(mailbox));
+    let token = connect(&app, "read", "read").await;
+    let first = content(&tool(&app, &token, "list_decisions", json!({"limit": 100})).await);
+    assert_eq!(first["source_complete"], false, "{first}");
+    assert!(first["source_note"].is_string());
+    assert_eq!(first["hosts"][0]["more_than_listed"], true);
+    let (items, _) = walk(
+        &app,
+        &token,
+        "list_decisions",
+        &json!({"limit": 100}),
+        "items",
+    )
+    .await;
+    assert_eq!(
+        items.len(),
+        200,
+        "the pages end where the source's list ends"
+    );
+}

@@ -15,9 +15,14 @@
 //! | `get_decision` | `GET /api/decisions`, one item | read |
 //! | `answer_decision` | `POST /api/decisions/requests/{id}` or `/reviews/{id}` | decide |
 //! | `mark_reviewed` | `POST /api/device/home/reviewed` | operate |
-//! | `list_hosts` | `GET /api/device/hosts` (`/api/device/fleet` for `operate`) | read |
+//! | `list_hosts` | `GET /api/device/hosts` (`/api/device/fleet` with `host`, `operate`) | read |
 //! | `capture_agent` | `POST /api/device/capture` | operate |
 //! | `start_work` | `POST /api/device/work` | operate |
+//!
+//! The route's answer is then cut for a cloud agent ([`compact`]): lists
+//! are one short line per item, in pages, and no result is larger than
+//! [`compact::MAX_RESULT_BYTES`] without saying `truncated: true`.
+use super::compact::{self, Page};
 use super::oauth;
 use crate::dashboard::devices::{self, DeviceAuth, Scope};
 use crate::dashboard::server::AppState;
@@ -195,6 +200,7 @@ fn instructions(scope: Scope) -> String {
     };
     format!(
         "Tend runs coding agents across the person's machines. This connection may {can}. \
+         Lists are one short line per item, in pages: when a result says truncated, pass its next_cursor for more. \
          Before answering, read the decision with get_decision and pass its generation; \
          answers are refused if the question changed since. Answer only what the person told you to."
     )
@@ -209,8 +215,23 @@ struct Tool {
     schema: fn() -> Value,
 }
 
-fn empty() -> Value {
-    json!({ "type": "object", "properties": {}, "additionalProperties": false })
+fn page_properties() -> Value {
+    json!({
+        "cursor": { "type": "string", "description": "The next_cursor of the previous page." },
+        "limit": { "type": "integer", "minimum": 1, "maximum": compact::MAX_LIMIT, "default": compact::DEFAULT_LIMIT },
+    })
+}
+
+fn home_schema() -> Value {
+    let mut properties = page_properties();
+    properties["group"] = json!({ "type": "string", "description": "Only this group (\"project · host\"), project or host." });
+    properties["lane"] = json!({
+        "type": "string",
+        "enum": compact::LANES.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+        "default": "your_turn",
+        "description": "running and finished need operate access.",
+    });
+    json!({ "type": "object", "properties": properties, "additionalProperties": false })
 }
 
 const TOOLS: &[Tool] = &[
@@ -218,19 +239,19 @@ const TOOLS: &[Tool] = &[
         name: "get_home",
         scope: Scope::Read,
         title: "Home",
-        description: "What needs the person now (Your turn) and how much is waiting. With operate access, also what is running and finished.",
+        description: "What needs the person now: counts, and the Your turn items grouped by project · host, one line each (id, kind, title, age, generation). Filter with group (a group, project or host name); page with cursor/limit. With operate access, lane running or finished lists those (finished items carry the review_key for mark_reviewed). Read one item in full with get_decision.",
         read_only: true,
-        schema: empty,
+        schema: home_schema,
     },
     Tool {
         name: "list_decisions",
         scope: Scope::Read,
         title: "List decisions",
-        description: "Every question, waiting agent and review item that needs the person, per host, in queue order.",
+        description: "Every question, waiting agent and review item that needs the person, in queue order per host: one line each (id, kind, host, title, age, generation). Page with cursor/limit; read one in full with get_decision.",
         read_only: true,
         schema: || json!({
             "type": "object",
-            "properties": { "limit": { "type": "integer", "minimum": 1, "maximum": 200 } },
+            "properties": page_properties(),
             "additionalProperties": false,
         }),
     },
@@ -290,9 +311,13 @@ const TOOLS: &[Tool] = &[
         name: "list_hosts",
         scope: Scope::Read,
         title: "List hosts",
-        description: "The hosts: name, reachability, version and how many agents are in each state. With operate access, also each agent (session_id, state, folder, last prompt), for capture_agent.",
+        description: "The hosts: name, reachability, version and how many agents are in each state. With operate access and host set, that host's agents, one line each (session_id, project, kind, state, age), for capture_agent; page with cursor/limit.",
         read_only: true,
-        schema: empty,
+        schema: || {
+            let mut properties = page_properties();
+            properties["host"] = json!({ "type": "string", "description": "A host alias: list its agents (operate access)." });
+            json!({ "type": "object", "properties": properties, "additionalProperties": false })
+        },
     },
     Tool {
         name: "capture_agent",
@@ -405,11 +430,7 @@ fn result(status: StatusCode, value: Value) -> Value {
         value if error => json!({ "status": status.as_u16(), "error": value }),
         value => value,
     };
-    json!({
-        "content": [{ "type": "text", "text": content.to_string() }],
-        "structuredContent": content,
-        "isError": error,
-    })
+    compact::envelope(&compact::fit(content), error)
 }
 
 fn refuse(status: StatusCode, message: &str) -> (StatusCode, Value) {
@@ -517,28 +538,40 @@ async fn run(
     args: &Value,
 ) -> (StatusCode, Value) {
     match name {
-        "get_home" => {
-            let path = if device.scope == Scope::Operate {
-                "/api/device/home"
-            } else {
-                "/api/decisions/turn"
-            };
-            route(state, headers, Method::GET, path, None).await
-        }
+        "get_home" => home(state, headers, device, args).await,
         "list_decisions" => {
-            let limit = args
-                .get("limit")
-                .and_then(Value::as_u64)
-                .unwrap_or(50)
-                .clamp(1, 200);
-            route(
+            let page = match Page::from_args(args) {
+                Ok(page) => page,
+                Err(message) => return refuse(StatusCode::BAD_REQUEST, &message),
+            };
+            let (status, queue) = route(
                 state,
                 headers,
                 Method::GET,
-                &format!("/api/decisions?limit={limit}"),
+                &format!("/api/decisions?limit={FIND_LIMIT}"),
                 None,
             )
-            .await
+            .await;
+            if !status.is_success() {
+                return (status, queue);
+            }
+            let (items, hosts) = compact::decisions(&queue, now());
+            // `truncated` is about these pages; whether the pages hold
+            // everything is the sources' own word.
+            let complete = hosts.iter().all(|host| {
+                host.get("more_than_listed").is_none() && host.get("unavailable").is_none()
+            });
+            let out = compact::paged(&items, page, |shown| {
+                let mut out =
+                    json!({ "hosts": hosts, "items": shown, "source_complete": complete });
+                if !complete {
+                    out["source_note"] = json!(format!(
+                        "a host listed only its first {FIND_LIMIT} items or could not read a source (see hosts); more may be waiting"
+                    ));
+                }
+                out
+            });
+            (status, out)
         }
         "get_decision" => {
             let Some(id) = arg(args, "id") else {
@@ -562,14 +595,7 @@ async fn run(
             )
             .await
         }
-        "list_hosts" => {
-            let path = if device.scope == Scope::Operate {
-                "/api/device/fleet"
-            } else {
-                "/api/device/hosts"
-            };
-            route(state, headers, Method::GET, path, None).await
-        }
+        "list_hosts" => hosts(state, headers, device, args).await,
         "capture_agent" => {
             let body = json!({ "host": arg(args, "host"), "session_id": arg(args, "session_id") });
             route(
@@ -600,6 +626,100 @@ async fn run(
         }
         _ => refuse(StatusCode::NOT_FOUND, "unknown tool"),
     }
+}
+
+fn now() -> time::OffsetDateTime {
+    time::OffsetDateTime::now_utc()
+}
+
+/// `get_home`: the board's counts and one lane, one line per item,
+/// grouped by `project · host`, in pages.
+async fn home(
+    state: &AppState,
+    headers: &HeaderMap,
+    device: &DeviceAuth,
+    args: &Value,
+) -> (StatusCode, Value) {
+    let page = match Page::from_args(args) {
+        Ok(page) => page,
+        Err(message) => return refuse(StatusCode::BAD_REQUEST, &message),
+    };
+    let asked = arg(args, "lane").unwrap_or("your_turn");
+    let Some((lane, board_lane)) = compact::LANES.iter().find(|(name, _)| *name == asked) else {
+        return refuse(StatusCode::BAD_REQUEST, "unknown lane");
+    };
+    let path = if device.scope == Scope::Operate {
+        "/api/device/home"
+    } else {
+        "/api/decisions/turn"
+    };
+    let (status, board) = route(state, headers, Method::GET, path, None).await;
+    if !status.is_success() {
+        return (status, board);
+    }
+    if board.pointer(&format!("/lanes/{board_lane}")).is_none() {
+        return refuse(
+            StatusCode::FORBIDDEN,
+            &format!("this connection cannot see the {lane} lane"),
+        );
+    }
+    let mut lines = compact::home_lines(&board, board_lane, now());
+    if let Some(group) = arg(args, "group") {
+        lines.retain(|line| compact::in_group(line, group));
+    }
+    let groups = compact::group_counts(&lines);
+    let counts = compact::counts(&board);
+    let out = compact::paged(&lines, page, |shown| {
+        json!({
+            "lane": lane,
+            "counts": counts,
+            "groups": groups,
+            "page": compact::grouped(shown),
+        })
+    });
+    (status, out)
+}
+
+/// `list_hosts`: every host in one object; with `host` (operate), that
+/// host's agents, one line each, in pages.
+async fn hosts(
+    state: &AppState,
+    headers: &HeaderMap,
+    device: &DeviceAuth,
+    args: &Value,
+) -> (StatusCode, Value) {
+    let page = match Page::from_args(args) {
+        Ok(page) => page,
+        Err(message) => return refuse(StatusCode::BAD_REQUEST, &message),
+    };
+    let Some(host) = arg(args, "host") else {
+        let (status, summary) = route(state, headers, Method::GET, "/api/device/hosts", None).await;
+        if !status.is_success() {
+            return (status, summary);
+        }
+        let hosts = compact::hosts(&summary);
+        let out = compact::paged(&hosts, page, |shown| json!({ "hosts": shown }));
+        return (status, out);
+    };
+    if device.scope != Scope::Operate {
+        return refuse(
+            StatusCode::FORBIDDEN,
+            "a host's agents need operate access; without host, list_hosts shows each host's counts",
+        );
+    }
+    let (status, fleet) = route(state, headers, Method::GET, "/api/device/fleet", None).await;
+    if !status.is_success() {
+        return (status, fleet);
+    }
+    let Some(agents) = compact::agents(&fleet, host, now()) else {
+        return refuse(StatusCode::NOT_FOUND, "no host with that alias");
+    };
+    let out = compact::paged(
+        &agents,
+        page,
+        |shown| json!({ "host": host, "agents": shown }),
+    );
+    (status, out)
 }
 
 /// One waiting item and the host section it is in.
