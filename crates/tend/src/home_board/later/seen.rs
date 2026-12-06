@@ -9,12 +9,9 @@ use std::collections::{BTreeMap, HashMap};
 use super::{cards, identity, public_id, revision, Mark, Marks, Store};
 use crate::home_board::dismiss::{Kind, Outcome, Receipt, Status, Target, MAX_TARGETS};
 use serde_json::{json, Value};
-use time::{Duration, OffsetDateTime};
 
 const CARD: &str = "seen:";
 const AGENT: &str = "seen-agent:";
-/// A dismissal that never sees its row again lapses after this long.
-const EXPIRY_DAYS: i64 = 30;
 
 fn key(kind: Kind, id: &str) -> String {
     match kind {
@@ -24,13 +21,13 @@ fn key(kind: Kind, id: &str) -> String {
 }
 
 /// Whether a dismissal still hides `card` (its revision is unchanged).
-pub(super) fn hides(marks: Option<&Marks>, card: &Value, now: OffsetDateTime) -> bool {
+pub(super) fn hides(marks: Option<&Marks>, card: &Value) -> bool {
     let Some(authority) = identity(card).map(public_id) else {
         return false;
     };
     marks
         .and_then(|marks| marks.get(&key(Kind::Card, &authority)))
-        .is_some_and(|mark| live(mark, now) && mark.revision == revision(card))
+        .is_some_and(|mark| mark.revision == revision(card))
 }
 
 /// The dismissed agents' revisions by session, for `tend status` to match
@@ -53,7 +50,10 @@ pub(crate) struct Row {
 
 /// What Dismiss seen offers on this projected board: the Older cards in
 /// Your turn and FYIs, and the Unknown agents given.
-pub(crate) fn rows(board: &Value, agents: &[crate::state::Agent]) -> BTreeMap<(Kind, String), Row> {
+pub(crate) fn rows(
+    board: &Value,
+    agents: Option<&[crate::state::Agent]>,
+) -> BTreeMap<(Kind, String), Row> {
     let mut rows = BTreeMap::new();
     for card in cards(board, "needs_you").chain(cards(board, "fyi")) {
         if card["older"] != true {
@@ -81,6 +81,7 @@ pub(crate) fn rows(board: &Value, agents: &[crate::state::Agent]) -> BTreeMap<(K
         );
     }
     for agent in agents
+        .unwrap_or_default()
         .iter()
         .filter(|a| crate::home_board::dismiss::is_unknown(a))
     {
@@ -122,8 +123,30 @@ pub(crate) fn preview(rows: &BTreeMap<(Kind, String), Row>) -> Outcome {
 }
 
 /// Every row's current revision by mark key, whether shown, folded or
-/// deferred: a mark is only ever dropped against one of these.
-pub(crate) fn current(board: &Value, agents: &[crate::state::Agent]) -> HashMap<String, String> {
+/// deferred, and whether this host's agent list was read: a mark is only
+/// dropped when its row is known at another revision, or is an agent the
+/// complete local registry no longer has. A card missing from a (possibly
+/// partial) board keeps its mark.
+pub(crate) struct Current {
+    revisions: HashMap<String, String>,
+    agents_known: bool,
+}
+
+impl Current {
+    fn get(&self, key: &str) -> Option<&String> {
+        self.revisions.get(key)
+    }
+
+    /// Whether the row under `key` is no longer at `mark`'s revision.
+    fn moved(&self, key: &str, mark: &Mark) -> bool {
+        match self.revisions.get(key) {
+            Some(revision) => *revision != mark.revision,
+            None => self.agents_known && key.starts_with(AGENT),
+        }
+    }
+}
+
+pub(crate) fn current(board: &Value, agents: Option<&[crate::state::Agent]>) -> Current {
     let lanes = [
         "needs_you",
         "fyi",
@@ -142,18 +165,16 @@ pub(crate) fn current(board: &Value, agents: &[crate::state::Agent]) -> HashMap<
             ))
         })
         .collect();
-    current.extend(agents.iter().map(|agent| {
+    current.extend(agents.unwrap_or_default().iter().map(|agent| {
         (
             key(Kind::Agent, &agent.session_id),
             crate::home_board::dismiss::agent_revision(agent),
         )
     }));
-    current
-}
-
-/// Marks still in force: not expired.
-fn live(mark: &Mark, now: OffsetDateTime) -> bool {
-    mark.until.is_none_or(|end| end > now)
+    Current {
+        revisions: current,
+        agents_known: agents.is_some(),
+    }
 }
 
 fn split(key: &str) -> Option<(Kind, &str)> {
@@ -170,7 +191,7 @@ impl Store {
         &self,
         actor: &str,
         rows: &BTreeMap<(Kind, String), Row>,
-        current: HashMap<String, String>,
+        current: Current,
         targets: Vec<Target>,
     ) -> Result<Outcome, String> {
         let mut unique = std::collections::HashSet::new();
@@ -193,14 +214,8 @@ impl Store {
         let id = batch.clone();
         let items = self
             .update(actor, move |own| {
-                let now = OffsetDateTime::now_utc();
-                // A mark is done once its row is known at another revision,
-                // or it expired; a row merely absent from this read keeps it.
-                own.retain(|key, mark| {
-                    split(key).is_none()
-                        || (live(mark, now)
-                            && current.get(key).is_none_or(|rev| *rev == mark.revision))
-                });
+                // A mark is done once its row is known at another revision.
+                own.retain(|key, mark| split(key).is_none() || !current.moved(key, mark));
                 let mut items = Vec::with_capacity(wanted.len());
                 for (target, row) in wanted {
                     let key = key(target.kind, &target.id);
@@ -220,7 +235,6 @@ impl Store {
                                 key,
                                 Mark {
                                     revision: row.revision.clone(),
-                                    until: Some(now + Duration::days(EXPIRY_DAYS)),
                                     batch: Some(id.clone()),
                                     title: Some(row.title.clone()),
                                     ..Mark::default()
@@ -252,13 +266,12 @@ impl Store {
     pub(crate) async fn undo_seen(
         &self,
         actor: &str,
-        current: HashMap<String, String>,
+        current: Current,
         batch: &str,
     ) -> Result<Outcome, String> {
         let batch = batch.to_owned();
         let items = self
             .update(actor, move |own| {
-                let now = OffsetDateTime::now_utc();
                 let keys: Vec<String> = own
                     .iter()
                     .filter(|(key, mark)| {
@@ -272,7 +285,6 @@ impl Store {
                         continue;
                     };
                     let reason = match current.get(&key) {
-                        _ if !live(&mark, now) => Some("dismissal expired; already showing"),
                         Some(rev) if *rev == mark.revision => None,
                         Some(_) => Some("changed since; already showing"),
                         None => Some("no longer listed"),

@@ -37,6 +37,10 @@ pub struct HomeSources {
     later: super::later::Store,
     #[cfg(feature = "dashboard")]
     pub(crate) people: crate::dashboard::turn_people::Store,
+    /// Serializes Dismiss seen from its board read to its write, so an
+    /// older read never prunes or overwrites a newer dismissal.
+    #[cfg(feature = "dashboard")]
+    pub(crate) dismiss_lock: Arc<Mutex<()>>,
 }
 
 impl HomeSources {
@@ -109,7 +113,7 @@ impl HomeSources {
     pub(crate) async fn dismiss_seen(
         &self,
         board: &Value,
-        agents: &[crate::state::Agent],
+        agents: Option<&[crate::state::Agent]>,
         actor: &str,
         request: super::dismiss::Request,
     ) -> Result<super::dismiss::Outcome, String> {

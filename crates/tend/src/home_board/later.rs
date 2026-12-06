@@ -711,7 +711,7 @@ fn apply_projection(
         }
         let project = project_id(&card).and_then(|id| projects.get(id));
         attach_triage(&mut card, project, decide_only, now);
-        if seen::hides(marks, &card, now) {
+        if seen::hides(marks, &card) {
             if older(&card, now) {
                 card["older"] = json!(true);
             }
@@ -1377,7 +1377,7 @@ mod tests {
         let busy = crate::agent_locator::tests::agent("busy", None);
         let agents = vec![silent.clone(), busy];
 
-        let rows = seen_rows(&shown, &agents);
+        let rows = seen_rows(&shown, Some(&agents));
         let preview = seen_preview(&rows);
         let mut targets = preview.eligible();
         assert_eq!(targets.len(), usize::try_from(older).unwrap() + 1);
@@ -1395,7 +1395,7 @@ mod tests {
             .dismiss_seen(
                 "owner",
                 &rows,
-                seen_current(&shown, &agents),
+                seen_current(&shown, Some(&agents)),
                 targets.clone(),
             )
             .await
@@ -1410,7 +1410,7 @@ mod tests {
             .all(|item| item.title.is_some()));
         // The same rows again (a second click, a second client): kept.
         let again = store
-            .dismiss_seen("owner", &rows, seen_current(&shown, &agents), targets)
+            .dismiss_seen("owner", &rows, seen_current(&shown, Some(&agents)), targets)
             .await
             .unwrap();
         assert_eq!(again.dismissed, 0);
@@ -1469,7 +1469,7 @@ mod tests {
         // Undo restores the batch, once; the row that changed is already
         // back and says so.
         let undone = reopened
-            .undo_seen("owner", seen_current(&back, &agents), &batch)
+            .undo_seen("owner", seen_current(&back, Some(&agents)), &batch)
             .await
             .unwrap();
         assert_eq!(undone.restored, outcome.dismissed - 1);
@@ -1479,7 +1479,7 @@ mod tests {
             .iter()
             .any(|item| item.reason.as_deref() == Some("changed since; already showing")));
         assert!(reopened
-            .undo_seen("owner", seen_current(&back, &agents), &batch)
+            .undo_seen("owner", seen_current(&back, Some(&agents)), &batch)
             .await
             .is_err());
         let restored = reopened.apply(board, "owner", false, None).await;
@@ -1504,26 +1504,31 @@ mod tests {
 
         let shown = store.apply(board.clone(), "owner", false, None).await;
         let older = shown["counts"]["older"].clone();
-        let rows = seen_rows(&shown, &agents);
+        let rows = seen_rows(&shown, Some(&agents));
         let cards_only: Vec<_> = seen_preview(&rows)
             .eligible()
             .into_iter()
             .filter(|t| t.kind == Kind::Card)
             .collect();
         let first = store
-            .dismiss_seen("owner", &rows, seen_current(&shown, &agents), cards_only)
+            .dismiss_seen(
+                "owner",
+                &rows,
+                seen_current(&shown, Some(&agents)),
+                cards_only,
+            )
             .await
             .unwrap();
 
         // The cards now sit in the dismissed lane, not in this read's rows.
         let folded = store.apply(board.clone(), "owner", false, None).await;
-        let rows = seen_rows(&folded, &agents);
+        let rows = seen_rows(&folded, Some(&agents));
         assert_eq!(rows.len(), 1, "only the agent is left to dismiss");
         let second = store
             .dismiss_seen(
                 "owner",
                 &rows,
-                seen_current(&folded, &agents),
+                seen_current(&folded, Some(&agents)),
                 seen_preview(&rows).eligible(),
             )
             .await
@@ -1538,7 +1543,7 @@ mod tests {
         let undone = store
             .undo_seen(
                 "owner",
-                seen_current(&both, &agents),
+                seen_current(&both, Some(&agents)),
                 first.batch.as_deref().unwrap(),
             )
             .await
