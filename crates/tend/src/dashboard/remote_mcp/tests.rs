@@ -93,13 +93,16 @@ fn challenge(verifier: &str) -> String {
 }
 
 async fn register(app: &Router) -> String {
-    let reply = post_json(
-        app,
-        "/oauth/register",
-        None,
-        &json!({"client_name": "ChatGPT", "redirect_uris": [REDIRECT]}),
-    )
-    .await;
+    register_with(app, json!({})).await
+}
+
+/// Register `ChatGPT` at [`REDIRECT`] with these extra metadata fields.
+async fn register_with(app: &Router, extra: Value) -> String {
+    let mut body = json!({"client_name": "ChatGPT", "redirect_uris": [REDIRECT]});
+    for (key, value) in extra.as_object().unwrap() {
+        body[key] = value.clone();
+    }
+    let reply = post_json(app, "/oauth/register", None, &body).await;
     assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text);
     reply.json()["client_id"].as_str().unwrap().to_owned()
 }
@@ -135,6 +138,17 @@ fn waiting(reply: &Reply) -> (String, String) {
 /// code, the wait URI).
 async fn approved_code(app: &Router, scope: &str, grant: &str) -> (String, String) {
     let client_id = register(app).await;
+    approved_code_for(app, &client_id, scope, grant).await
+}
+
+/// [`approved_code`] for a client already registered.
+async fn approved_code_for(
+    app: &Router,
+    client_id: &str,
+    scope: &str,
+    grant: &str,
+) -> (String, String) {
+    let client_id = client_id.to_owned();
     let page = get(app, &authorize_uri(&client_id, scope)).await;
     let (wait, user_code) = waiting(&page);
     assert!(page.text.contains("ChatGPT"));
@@ -288,8 +302,16 @@ async fn metadata_names_the_public_origin() {
     );
     assert_eq!(
         server["grant_types_supported"],
-        json!(["authorization_code"])
+        json!(["authorization_code", "refresh_token"])
     );
+    assert_eq!(
+        server["token_endpoint_auth_methods_supported"],
+        json!(["client_secret_basic", "client_secret_post", "none"])
+    );
+    // OpenID discovery, which some hosts probe, answers the same.
+    let openid = get(&app, "/.well-known/openid-configuration").await;
+    assert_eq!(openid.status, StatusCode::OK);
+    assert_eq!(openid.json(), server);
 }
 
 #[tokio::test]
@@ -326,7 +348,7 @@ async fn registration_refuses_unsafe_clients() {
         json!({"redirect_uris": ["http://client.example/cb"]}),
         json!({"redirect_uris": ["https://client.example/cb#frag"]}),
         json!({"redirect_uris": ["javascript:alert(1)"]}),
-        json!({"redirect_uris": [REDIRECT], "token_endpoint_auth_method": "client_secret_basic"}),
+        json!({"redirect_uris": [REDIRECT], "token_endpoint_auth_method": "private_key_jwt"}),
         json!({"redirect_uris": [REDIRECT], "grant_types": ["client_credentials"]}),
     ] {
         let reply = post_json(&app, "/oauth/register", None, &body).await;
@@ -1268,4 +1290,557 @@ async fn more_decisions_than_a_host_lists_are_reported_as_incomplete() {
         200,
         "the pages end where the source's list ends"
     );
+}
+
+async fn token_request_basic(app: &Router, form: &[(&str, &str)], basic: &str) -> Reply {
+    let body = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(form)
+        .finish();
+    send(
+        app,
+        Request::post("/oauth/token")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(header::AUTHORIZATION, format!("Basic {basic}"))
+            .body(Body::from(body))
+            .unwrap(),
+    )
+    .await
+}
+
+/// Connect a client registered for refresh tokens: (access token, refresh
+/// token, client id).
+async fn connect_refreshable(app: &Router, grant: &str) -> (String, String, String) {
+    let client_id = register_with(
+        app,
+        json!({"grant_types": ["authorization_code", "refresh_token"]}),
+    )
+    .await;
+    let (code, _) = approved_code_for(app, &client_id, "", grant).await;
+    let reply = token_request(
+        app,
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("client_id", &client_id),
+            ("redirect_uri", REDIRECT),
+            ("code_verifier", VERIFIER),
+        ],
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+    let body = reply.json();
+    assert_eq!(body["expires_in"], 3600, "{body}");
+    let refresh = body["refresh_token"].as_str().unwrap().to_owned();
+    assert!(refresh.starts_with("tdr_"));
+    (
+        body["access_token"].as_str().unwrap().to_owned(),
+        refresh,
+        client_id,
+    )
+}
+
+async fn refresh(app: &Router, refresh_token: &str, client_id: &str) -> Reply {
+    token_request(
+        app,
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
+            ("client_id", client_id),
+        ],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn secret_clients_get_a_secret_and_public_ones_none() {
+    let app = router(state_with(true));
+    for method in ["client_secret_post", "client_secret_basic", "none"] {
+        let reply = post_json(
+            &app,
+            "/oauth/register",
+            None,
+            &json!({
+                "client_name": "ChatGPT", "redirect_uris": [REDIRECT],
+                "token_endpoint_auth_method": method,
+                "grant_types": ["authorization_code", "refresh_token"],
+                "response_types": ["code"],
+            }),
+        )
+        .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::CREATED,
+            "{method}: {}",
+            reply.text
+        );
+        let body = reply.json();
+        assert_eq!(body["token_endpoint_auth_method"], method);
+        assert_eq!(
+            body["client_secret"].is_string(),
+            method != "none",
+            "{body}"
+        );
+        assert_eq!(
+            body["grant_types"],
+            json!(["authorization_code", "refresh_token"])
+        );
+    }
+    // Without the refresh grant, none is echoed.
+    let reply = post_json(
+        &app,
+        "/oauth/register",
+        None,
+        &json!({"redirect_uris": [REDIRECT]}),
+    )
+    .await;
+    assert_eq!(reply.json()["grant_types"], json!(["authorization_code"]));
+    assert_eq!(reply.json()["token_endpoint_auth_method"], "none");
+    // The redirect URI rules still hold for a confidential client.
+    let reply = post_json(
+        &app,
+        "/oauth/register",
+        None,
+        &json!({"redirect_uris": ["http://client.example/cb"],
+                "token_endpoint_auth_method": "client_secret_post"}),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+}
+
+/// Register a confidential client: (client id, client secret).
+async fn register_confidential(app: &Router, method: &str) -> (String, String) {
+    let reply = post_json(
+        app,
+        "/oauth/register",
+        None,
+        &json!({
+            "client_name": "ChatGPT", "redirect_uris": [REDIRECT],
+            "token_endpoint_auth_method": method,
+            "grant_types": ["authorization_code", "refresh_token"],
+        }),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text);
+    let body = reply.json();
+    (
+        body["client_id"].as_str().unwrap().to_owned(),
+        body["client_secret"].as_str().unwrap().to_owned(),
+    )
+}
+
+#[tokio::test]
+async fn a_confidential_client_must_present_its_secret() {
+    let app = router(state_with(true));
+    let (client_id, secret) = register_confidential(&app, "client_secret_post").await;
+    let (code, _) = approved_code_for(&app, &client_id, "", "decide").await;
+    let exchange = |extra: Vec<(&'static str, String)>| {
+        let mut form = vec![
+            ("grant_type", "authorization_code".to_owned()),
+            ("code", code.clone()),
+            ("client_id", client_id.clone()),
+            ("redirect_uri", REDIRECT.to_owned()),
+            ("code_verifier", VERIFIER.to_owned()),
+        ];
+        form.extend(extra);
+        form
+    };
+    // No secret, a wrong one, another client's: 401, the code untouched.
+    // Another registration with the very same metadata is another client,
+    // with its own id and secret.
+    let (other_id, other_secret) = register_confidential(&app, "client_secret_post").await;
+    assert_ne!(other_id, client_id);
+    assert_ne!(other_secret, secret);
+    for extra in [
+        vec![],
+        vec![("client_secret", "tms_wrong".to_owned())],
+        vec![("client_secret", other_secret)],
+    ] {
+        let form = exchange(extra);
+        let pairs: Vec<(&str, &str)> = form.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let reply = token_request(&app, &pairs).await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{}", reply.text);
+        assert_eq!(reply.json()["error"], "invalid_client");
+    }
+    let form = exchange(vec![("client_secret", secret.clone())]);
+    let pairs: Vec<(&str, &str)> = form.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let reply = token_request(&app, &pairs).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+    let refresh_token = reply.json()["refresh_token"].as_str().unwrap().to_owned();
+    // A refresh needs the secret too.
+    let reply = refresh(&app, &refresh_token, &client_id).await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    let reply = token_request(
+        &app,
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", &refresh_token),
+            ("client_id", &client_id),
+            ("client_secret", &secret),
+        ],
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+}
+
+#[tokio::test]
+async fn a_client_without_the_refresh_grant_gets_no_refresh_token() {
+    let state = state_with(true);
+    let app = router(state.clone());
+    let (code, client_id) = approved_code(&app, "", "decide").await;
+    let reply = token_request(
+        &app,
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("client_id", &client_id),
+            ("redirect_uri", REDIRECT),
+            ("code_verifier", VERIFIER),
+        ],
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+    let body = reply.json();
+    assert!(body.get("refresh_token").is_none(), "{body}");
+    assert!(body["expires_in"].as_i64().unwrap() > 3600);
+    // Nor can it refresh with anything.
+    let reply = refresh(&app, "tdr_whatever", &client_id).await;
+    assert_eq!(reply.json()["error"], "invalid_grant");
+}
+
+#[tokio::test]
+async fn basic_client_authentication_is_accepted_and_must_agree() {
+    let app = router(state_with(true));
+    let (client_id, secret) = register_confidential(&app, "client_secret_basic").await;
+    let (code, _) = approved_code_for(&app, &client_id, "", "decide").await;
+    let encoded = |user: &str, password: &str| {
+        let enc = |v: &str| url::form_urlencoded::byte_serialize(v.as_bytes()).collect::<String>();
+        base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", enc(user), enc(password)))
+    };
+    // A Basic user that disagrees with the form: refused before the code
+    // is touched.
+    let reply = token_request_basic(
+        &app,
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("client_id", &client_id),
+            ("redirect_uri", REDIRECT),
+            ("code_verifier", VERIFIER),
+        ],
+        &encoded("tmc_someone.else", &secret),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert_eq!(reply.json()["error"], "invalid_request");
+    // The wrong password.
+    let reply = token_request_basic(
+        &app,
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", REDIRECT),
+            ("code_verifier", VERIFIER),
+        ],
+        &encoded(&client_id, "tms_wrong"),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    let reply = token_request_basic(
+        &app,
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", REDIRECT),
+            ("code_verifier", VERIFIER),
+        ],
+        &encoded(&client_id, &secret),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+    assert!(reply.json()["access_token"]
+        .as_str()
+        .unwrap()
+        .starts_with("tdv_"));
+}
+
+#[tokio::test]
+async fn a_refresh_rotates_both_tokens_and_keeps_the_device() {
+    let state = state_with(true);
+    let app = router(state.clone());
+    let (access, first, client_id) = connect_refreshable(&app, "decide").await;
+    assert_eq!(
+        rpc(&app, &access, "ping", json!({})).await.status,
+        StatusCode::OK
+    );
+    let id = state.devices.list()[0].id.clone();
+
+    let reply = refresh(&app, &first, &client_id).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+    let body = reply.json();
+    assert_eq!(body["token_type"], "Bearer");
+    assert_eq!(body["scope"], "decide");
+    assert_eq!(body["expires_in"], 3600);
+    let access2 = body["access_token"].as_str().unwrap().to_owned();
+    let second = body["refresh_token"].as_str().unwrap().to_owned();
+    assert_ne!(access2, access);
+    assert_ne!(second, first);
+    // The same device: nothing new in Access.
+    let listed = state.devices.list();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, id);
+    // The old device token stopped working; the new one works.
+    assert_eq!(
+        rpc(&app, &access, "ping", json!({})).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        rpc(&app, &access2, "ping", json!({})).await.status,
+        StatusCode::OK
+    );
+
+    // The replaced refresh token, right away (a lost answer's retry): only
+    // refused.
+    let reply = refresh(&app, &first, &client_id).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert_eq!(reply.json()["error"], "invalid_grant");
+    assert_eq!(
+        rpc(&app, &access2, "ping", json!({})).await.status,
+        StatusCode::OK
+    );
+
+    // Another client's id never refreshes it, and does not use it up.
+    let other = register(&app).await;
+    let reply = refresh(&app, &second, &other).await;
+    assert_eq!(reply.json()["error"], "invalid_grant");
+    let reply = refresh(&app, &second, "").await;
+    assert_eq!(reply.json()["error"], "invalid_request");
+
+    // The device token expires; the refresh token outlives it.
+    state.devices.age_tokens(&id, 3600);
+    assert_eq!(
+        rpc(&app, &access2, "ping", json!({})).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    let reply = refresh(&app, &second, &client_id).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+    let access3 = reply.json()["access_token"].as_str().unwrap().to_owned();
+    assert_eq!(
+        rpc(&app, &access3, "ping", json!({})).await.status,
+        StatusCode::OK
+    );
+
+    // A token retired two rotations ago, later: a leak. Presented by
+    // another client it is only refused; by its own, the device (the whole
+    // token family) is revoked.
+    state.devices.age_tokens(&id, 120);
+    let reply = refresh(&app, &first, &other).await;
+    assert_eq!(reply.json()["error"], "invalid_grant");
+    assert_eq!(state.devices.list().len(), 1);
+    let reply = refresh(&app, &first, &client_id).await;
+    assert_eq!(reply.json()["error"], "invalid_grant");
+    assert!(state.devices.list().is_empty());
+    assert_eq!(
+        rpc(&app, &access3, "ping", json!({})).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn a_refresh_never_widens_and_dies_with_its_device() {
+    let state = state_with(true);
+    let app = router(state.clone());
+    let (_, first, client_id) = connect_refreshable(&app, "operate").await;
+    let id = state.devices.list()[0].id.clone();
+    // Limit narrows it; a refresh asking for operate still gets decide.
+    let limited = post_json(
+        &app,
+        &format!("/api/devices/{id}/limit"),
+        Some(TOKEN),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(limited.status, StatusCode::OK);
+    let reply = token_request(
+        &app,
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", &first),
+            ("client_id", &client_id),
+            ("scope", "read decide operate"),
+        ],
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+    assert_eq!(reply.json()["scope"], "decide");
+    let access = reply.json()["access_token"].as_str().unwrap().to_owned();
+    assert!(!tool_names(&app, &access)
+        .await
+        .contains(&"start_work".to_owned()));
+    let second = reply.json()["refresh_token"].as_str().unwrap().to_owned();
+    // Removed in Access: its refresh token is void.
+    let removed = post_json(
+        &app,
+        &format!("/api/devices/{id}/remove"),
+        Some(TOKEN),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(removed.status, StatusCode::OK, "{}", removed.text);
+    let reply = refresh(&app, &second, &client_id).await;
+    assert_eq!(reply.json()["error"], "invalid_grant");
+}
+
+#[tokio::test]
+async fn refresh_tokens_survive_a_restart_hashed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("devices.sqlite3");
+    let (first, client_id) = {
+        let mut state = state_with(true);
+        state.devices = crate::dashboard::devices::Devices::open(Some(path.clone()))
+            .await
+            .unwrap();
+        let app = router(state);
+        let (_, first, client_id) = connect_refreshable(&app, "decide").await;
+        (first, client_id)
+    };
+    let raw = std::fs::read(&path).unwrap();
+    assert!(!raw
+        .windows(first.len())
+        .any(|window| window == first.as_bytes()));
+    let mut state = state_with(true);
+    state.devices = crate::dashboard::devices::Devices::open(Some(path.clone()))
+        .await
+        .unwrap();
+    let devices = state.devices.clone();
+    let app = router(state);
+    let reply = refresh(&app, &first, &client_id).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+    let access = reply.json()["access_token"].as_str().unwrap().to_owned();
+    assert_eq!(
+        rpc(&app, &access, "ping", json!({})).await.status,
+        StatusCode::OK
+    );
+    drop(app);
+    drop(devices);
+    // The store is fenced: a tendd without refresh tokens refuses it.
+    let version: i64 = rusqlite::Connection::open(&path)
+        .unwrap()
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 4);
+    // After another restart the retired token is still known: its replay
+    // revokes the device.
+    let mut state = state_with(true);
+    state.devices = crate::dashboard::devices::Devices::open(Some(path))
+        .await
+        .unwrap();
+    let id = state.devices.list()[0].id.clone();
+    state.devices.age_tokens(&id, 120);
+    let devices = state.devices.clone();
+    let app = router(state);
+    let reply = refresh(&app, &first, &client_id).await;
+    assert_eq!(reply.json()["error"], "invalid_grant");
+    assert!(devices.list().is_empty());
+    assert_eq!(
+        rpc(&app, &access, "ping", json!({})).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn initialize_names_the_app_icon_and_the_origin_serves_one() {
+    let app = router(state_with(true));
+    let token = connect(&app, "decide", "decide").await;
+    let reply = rpc(
+        &app,
+        &token,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}),
+    )
+    .await;
+    let info = &reply.json()["result"]["serverInfo"];
+    assert_eq!(info["name"], "tend");
+    let icons = info["icons"].as_array().unwrap();
+    assert!(!icons.is_empty());
+    for icon in icons {
+        let src = icon["src"].as_str().unwrap();
+        let path = src.strip_prefix(ORIGIN).expect("served from the origin");
+        let fetched = get(&app, path).await;
+        assert_eq!(fetched.status, StatusCode::OK, "{src}");
+        assert_eq!(
+            fetched.headers[header::CONTENT_TYPE],
+            icon["mimeType"].as_str().unwrap()
+        );
+    }
+    let favicon = get(&app, "/favicon.ico").await;
+    assert_eq!(favicon.status, StatusCode::OK);
+    assert_eq!(favicon.headers[header::CONTENT_TYPE], "image/png");
+}
+
+/// Every table's row count in a device store.
+fn row_counts(path: &std::path::Path) -> Vec<(String, i64)> {
+    let connection = rusqlite::Connection::open(path).unwrap();
+    let tables: Vec<String> = connection
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    tables
+        .into_iter()
+        .map(|table| {
+            let count = connection
+                .query_row(&format!("SELECT COUNT(*) FROM \"{table}\""), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            (table, count)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn frequent_refreshes_keep_constant_state_and_still_catch_any_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("devices.sqlite3");
+    let mut state = state_with(true);
+    state.devices = crate::dashboard::devices::Devices::open(Some(path.clone()))
+        .await
+        .unwrap();
+    let devices = state.devices.clone();
+    let app = router(state);
+    let (_, first, client_id) = connect_refreshable(&app, "decide").await;
+    let before = row_counts(&path);
+    let mut current = first.clone();
+    let mut issued = vec![first.clone()];
+    for _ in 0..40 {
+        let reply = refresh(&app, &current, &client_id).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+        current = reply.json()["refresh_token"].as_str().unwrap().to_owned();
+        issued.push(current.clone());
+    }
+    // Nothing grows with the number of rotations.
+    assert_eq!(row_counts(&path), before);
+    let id = devices.list()[0].id.clone();
+    devices.age_tokens(&id, 120);
+    // A modified credential (the current token, its generation rewound) is
+    // not a replay: refused, and the device and its tokens keep working.
+    let (rest, tag) = current.rsplit_once('.').unwrap();
+    let (family_and_generation, secret) = rest.rsplit_once('.').unwrap();
+    let (family, _) = family_and_generation.rsplit_once('.').unwrap();
+    let forged = format!("{family}.7.{secret}.{tag}");
+    let reply = refresh(&app, &forged, &client_id).await;
+    assert_eq!(reply.json()["error"], "invalid_grant");
+    assert_eq!(devices.list().len(), 1);
+    let reply = refresh(&app, &current, &client_id).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+    current = reply.json()["refresh_token"].as_str().unwrap().to_owned();
+    devices.age_tokens(&id, 120);
+    // Any genuinely issued earlier token of the family is still caught.
+    let reply = refresh(&app, &issued[7], &client_id).await;
+    assert_eq!(reply.json()["error"], "invalid_grant");
+    assert!(devices.list().is_empty());
+    let reply = refresh(&app, &current, &client_id).await;
+    assert_eq!(reply.json()["error"], "invalid_grant");
 }

@@ -29,6 +29,11 @@
 //!    the device token (`tdv_…`), once. An unexchanged code's device is
 //!    removed when the code expires, and a wrong verifier burns both.
 //!
+//! 6. A client registered for the `refresh_token` grant also gets a
+//!    rotating refresh token, and its device token then lasts an hour; a
+//!    refresh replaces both for the same device, scope and approval, and
+//!    never outlives the device (`devices::refresh`).
+//!
 //! The access token is the device token: `POST /mcp` authenticates it like
 //! any device route, every tool is one call to an existing device route
 //! made with that same token (see [`tools`]), and removing the device in
@@ -42,11 +47,11 @@
 //! | Route | What |
 //! | --- | --- |
 //! | `GET /.well-known/oauth-protected-resource[/mcp]` | RFC 9728 metadata |
-//! | `GET /.well-known/oauth-authorization-server` | RFC 8414 metadata |
-//! | `POST /oauth/register` | dynamic client registration (public clients) |
+//! | `GET /.well-known/oauth-authorization-server` | RFC 8414 metadata (also at `/.well-known/openid-configuration`) |
+//! | `POST /oauth/register` | dynamic client registration (public, or confidential with a derived secret) |
 //! | `GET /oauth/authorize` | starts a pairing request, shows its code |
 //! | `GET /oauth/authorize/wait` | the waiting page; redirects once approved |
-//! | `POST /oauth/token` | `authorization_code` + PKCE → the device token |
+//! | `POST /oauth/token` | `authorization_code` + PKCE → the device token; `refresh_token` |
 //! | `POST /mcp` | MCP JSON-RPC (Streamable HTTP, JSON responses only) |
 
 mod compact;
@@ -223,6 +228,12 @@ pub(in crate::dashboard) fn routes(state: &AppState) -> Router<AppState> {
         )
         .route(
             "/.well-known/oauth-authorization-server",
+            get(oauth::server_metadata),
+        )
+        // Some hosts (ChatGPT) probe OpenID discovery too: the same
+        // authorization server metadata.
+        .route(
+            "/.well-known/openid-configuration",
             get(oauth::server_metadata),
         )
         .route(

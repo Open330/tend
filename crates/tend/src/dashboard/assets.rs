@@ -12,6 +12,7 @@
 //!   (`/workbench#pane=…`) reach its link adapter (`legacy-link.mjs`)
 //! - `GET /welcome`     — the landing for visitors asked to sign in (`welcome.html`)
 //! - `GET /static/{path}` — any embedded file by relative path
+//! - `GET /favicon.ico` — the app icon (`pwa/icon-192.png`)
 //!
 //! These two routes are intentionally **not** behind the bearer-token
 //! middleware. The HTML/JS/CSS payloads are non-sensitive (they hold no
@@ -59,6 +60,18 @@ pub fn router<S: Clone + Send + Sync + 'static>() -> Router<S> {
         // asks to authenticate.
         .route("/welcome", get(welcome_handler))
         .route("/static/{*path}", get(static_handler))
+        // Browsers, favicon services and connector lists (a remote MCP
+        // client's) ask the origin's root for its icon: the app icon.
+        .route("/favicon.ico", get(favicon_handler))
+}
+
+/// The app icon a `/favicon.ico` request gets (a PNG, labelled as one).
+const FAVICON: &str = "pwa/icon-192.png";
+
+async fn favicon_handler(headers: HeaderMap) -> Response {
+    conditional(&headers, FAVICON, ASSET_CACHE_CONTROL, || {
+        serve_asset(FAVICON)
+    })
 }
 
 async fn home_handler(headers: HeaderMap) -> Response {

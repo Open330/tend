@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Remote MCP works with ChatGPT's connector flow: the authorization server metadata advertises `refresh_token` and the client secret methods, `/.well-known/openid-configuration` serves the same document, dynamic registration issues a client secret to clients that ask for `client_secret_basic` or `client_secret_post` (verified at the token endpoint, on top of PKCE), clients registered for it get rotating refresh tokens (hourly access tokens, same device and scope, revoked with the device in Access), and `initialize` names the app icon, which `/favicon.ico` also serves.
+
 ## [0.10.57] - 2026-12-07
 
 ### Changed

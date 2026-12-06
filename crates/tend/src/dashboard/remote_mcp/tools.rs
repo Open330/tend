@@ -190,7 +190,7 @@ pub(super) async fn mcp(
                 json!({
                     "protocolVersion": version,
                     "capabilities": { "tools": { "listChanged": false } },
-                    "serverInfo": { "name": "tend", "title": "Tend", "version": env!("CARGO_PKG_VERSION") },
+                    "serverInfo": server_info(&state),
                     "instructions": instructions(device.scope),
                 }),
             )
@@ -226,6 +226,23 @@ pub(super) async fn mcp(
         }
         _ => rpc_error(StatusCode::OK, &id, -32601, "method not found"),
     }
+}
+
+/// `serverInfo`, with the dashboard's own app icons (MCP `Icon`, served
+/// without sign-in from the embedded assets) for a host's connector list.
+fn server_info(state: &AppState) -> Value {
+    let origin = oauth::origin(state);
+    json!({
+        "name": "tend",
+        "title": "Tend",
+        "version": env!("CARGO_PKG_VERSION"),
+        "websiteUrl": format!("{origin}/"),
+        "icons": [
+            { "src": format!("{origin}/static/pwa/icon-192.png"), "mimeType": "image/png", "sizes": ["192x192"] },
+            { "src": format!("{origin}/static/pwa/icon-512.png"), "mimeType": "image/png", "sizes": ["512x512"] },
+            { "src": format!("{origin}/static/favicon.svg"), "mimeType": "image/svg+xml", "sizes": ["any"] },
+        ],
+    })
 }
 
 fn instructions(scope: Scope) -> String {

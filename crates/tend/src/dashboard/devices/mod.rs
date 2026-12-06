@@ -36,6 +36,9 @@
 //!   in all, whichever comes first, and when removed. Devices are their own
 //!   principals: removing the operator who approved one, or rotating the
 //!   dashboard token, does not unpair it. **Remove all** does.
+//! - A remote MCP client registered for refresh tokens also holds a
+//!   rotating refresh token (hashed, on disk too) and a device token that
+//!   lasts an hour ([`refresh`]); neither outlives the device.
 //!
 //! # Storage
 //!
@@ -45,6 +48,7 @@
 
 mod operate;
 mod push;
+mod refresh;
 mod routes;
 mod storage;
 #[cfg(test)]
@@ -66,6 +70,7 @@ pub(in crate::dashboard) type WorkUpRunner = std::sync::Arc<
 
 pub(in crate::dashboard) use operate::{local_projects, start_answer};
 pub(in crate::dashboard) use push::{PushRegistered, PushRow};
+pub(in crate::dashboard) use refresh::{Refresh, RefreshKey};
 pub(in crate::dashboard) use routes::{
     admin_routes, audit_entry, device_auth, device_routes, operate_routes, pairing_routes,
 };
@@ -173,6 +178,15 @@ pub(in crate::dashboard) struct Device {
     pub client: Option<String>,
     #[serde(skip)]
     token_hash: [u8; 32],
+    /// A remote MCP client's refresh token family ([`refresh`]); `None`
+    /// for a phone and for a client registered without one.
+    #[serde(skip)]
+    refresh: Option<refresh::RefreshState>,
+    /// When the current device token stops working (unix seconds): set for
+    /// a client with a refresh token, which trades it for a new pair
+    /// before then. `None`: the token lasts as long as the device.
+    #[serde(skip)]
+    access_expires_at: Option<i64>,
 }
 
 impl Device {
@@ -618,6 +632,8 @@ impl Devices {
             scope: request.granted,
             client: request.client,
             token_hash: sha256(&token),
+            refresh: None,
+            access_expires_at: None,
         };
         let stored = match self.storage() {
             Ok(Some(storage)) => storage.insert(&device),
@@ -658,6 +674,11 @@ impl Devices {
                 .devices
                 .iter_mut()
                 .find(|device| same(&device.token_hash, &hash))?;
+            // A refreshable client's token is short-lived: past its time
+            // the client trades its refresh token for a new one.
+            if device.access_expires_at.is_some_and(|until| at >= until) {
+                return None;
+            }
             let touch = at - device.last_seen_at >= TOUCH_INTERVAL;
             if touch {
                 device.last_seen_at = at;

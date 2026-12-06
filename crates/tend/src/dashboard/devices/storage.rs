@@ -1,6 +1,6 @@
 //! Durable paired devices. Each row holds the SHA-256 of the device token,
 //! never the token, plus what the access dialog lists.
-use super::{ApprovedBy, Device, PushRow, Scope, MAX_DEVICES};
+use super::{refresh::RefreshState, ApprovedBy, Device, PushRow, Scope, MAX_DEVICES};
 use rusqlite::{params, Connection};
 use std::{fs::File, io, path::Path, sync::Mutex, time::Duration};
 
@@ -16,7 +16,13 @@ const APPLICATION_ID: i64 = 0x4D58_4456;
 /// predates `read` would read it as `decide`, a wider grant, so the first
 /// `read` row raises the version and such a daemon refuses the store
 /// instead (fail closed). Stores without one stay at 2.
-const SCHEMA_VERSION: i64 = 3;
+/// 4: the store holds a remote MCP client with a refresh token. A tendd
+/// that predates refresh tokens would ignore `access_expires_at` and take
+/// an expired access token again, so the first such row raises the version
+/// and that daemon refuses the store (fail closed).
+const SCHEMA_VERSION: i64 = 4;
+/// What a store holding a `read` row (and no refreshable one) is marked.
+const READ_SCHEMA_VERSION: i64 = 3;
 /// What opening or migrating a store writes when it holds no `read` row.
 const BASE_SCHEMA_VERSION: i64 = 2;
 
@@ -73,7 +79,9 @@ impl Storage {
                  token_hash BLOB NOT NULL UNIQUE, name TEXT NOT NULL, platform TEXT NOT NULL, \
                  approved_by TEXT NOT NULL, created_at INTEGER NOT NULL, \
                  last_seen_at INTEGER NOT NULL, scope TEXT NOT NULL DEFAULT 'decide', \
-                 client TEXT); \
+                 client TEXT, refresh_hash BLOB, refresh_family BLOB, \
+                 refresh_generation INTEGER, refresh_issued_at INTEGER, \
+                 access_expires_at INTEGER); \
                  CREATE TABLE IF NOT EXISTS device_starts (device_id TEXT NOT NULL, \
                  key TEXT NOT NULL, fingerprint BLOB NOT NULL, work TEXT NOT NULL, \
                  state TEXT NOT NULL, detail TEXT, created_at INTEGER NOT NULL, \
@@ -83,7 +91,7 @@ impl Storage {
                  CREATE TABLE IF NOT EXISTS device_push (device_id TEXT PRIMARY KEY, \
                  token TEXT NOT NULL UNIQUE, environment TEXT NOT NULL, \
                  content INTEGER NOT NULL, channel TEXT NOT NULL, ref_key BLOB NOT NULL, \
-                 generation INTEGER NOT NULL, updated_at INTEGER NOT NULL);",
+                 generation INTEGER NOT NULL, updated_at INTEGER NOT NULL);;",
             )
             .map_err(io::Error::other)?;
         migrate(&connection)?;
@@ -100,7 +108,9 @@ impl Storage {
             let mut statement = connection
                 .prepare(
                     "SELECT id, token_hash, name, platform, approved_by, created_at, last_seen_at, \
-                     scope, client FROM devices ORDER BY created_at, id",
+                     scope, client, refresh_hash, refresh_family, refresh_generation, \
+                     refresh_issued_at, access_expires_at FROM devices \
+                     ORDER BY created_at, id",
                 )
                 .map_err(io::Error::other)?;
             let rows = statement
@@ -115,6 +125,13 @@ impl Storage {
                         row.get::<_, i64>(6)?,
                         row.get::<_, String>(7)?,
                         row.get::<_, Option<String>>(8)?,
+                        (
+                            row.get::<_, Option<Vec<u8>>>(9)?,
+                            row.get::<_, Option<Vec<u8>>>(10)?,
+                            row.get::<_, Option<i64>>(11)?,
+                            row.get::<_, Option<i64>>(12)?,
+                        ),
+                        row.get::<_, Option<i64>>(13)?,
                     ))
                 })
                 .map_err(io::Error::other)?;
@@ -130,10 +147,13 @@ impl Storage {
                     last_seen_at,
                     scope,
                     client,
+                    refresh,
+                    access_expires_at,
                 ) = row.map_err(io::Error::other)?;
                 let token_hash: [u8; 32] = hash
                     .try_into()
                     .map_err(|_| io::Error::other("device storage holds an invalid token hash"))?;
+                let refresh = refresh_state(refresh)?;
                 let approved_by: ApprovedBy = serde_json::from_str(&approved_by)
                     .map_err(|_| io::Error::other("device storage holds an invalid record"))?;
                 devices.push(Device {
@@ -147,6 +167,8 @@ impl Storage {
                     scope: Scope::from_stored(&scope),
                     client,
                     token_hash,
+                    refresh,
+                    access_expires_at,
                 });
             }
             devices
@@ -212,6 +234,44 @@ impl Storage {
             .execute(
                 "UPDATE devices SET scope = ?2 WHERE id = ?1",
                 params![id, scope.as_str()],
+            )
+            .map_err(io::Error::other)?;
+        if changed == 1 {
+            Ok(())
+        } else {
+            Err(io::Error::other("the device is not in storage"))
+        }
+    }
+
+    /// A remote MCP client's tokens: the device token's hash, its refresh
+    /// token family's state and when the device token stops working, all
+    /// at once, with the use it counts as. Persisted before either token is
+    /// handed out; raises the store to [`SCHEMA_VERSION`] first.
+    pub(super) fn set_tokens(
+        &self,
+        id: &str,
+        token_hash: &[u8; 32],
+        refresh: &RefreshState,
+        access_expires_at: i64,
+        last_seen_at: i64,
+    ) -> io::Result<()> {
+        let connection = self.connection()?;
+        raise_version(&connection, SCHEMA_VERSION)?;
+        let changed = connection
+            .execute(
+                "UPDATE devices SET token_hash = ?2, refresh_hash = ?3, refresh_family = ?4, \
+                 refresh_generation = ?5, refresh_issued_at = ?6, access_expires_at = ?7, \
+                 last_seen_at = ?8 WHERE id = ?1",
+                params![
+                    id,
+                    token_hash.as_slice(),
+                    refresh.hash.as_slice(),
+                    refresh.family.as_slice(),
+                    refresh.generation,
+                    refresh.issued_at,
+                    access_expires_at,
+                    last_seen_at
+                ],
             )
             .map_err(io::Error::other)?;
         if changed == 1 {
@@ -470,6 +530,30 @@ fn migrate(connection: &Connection) -> io::Result<()> {
             .execute_batch("ALTER TABLE devices ADD COLUMN client TEXT;")
             .map_err(io::Error::other)?;
     }
+    // A remote MCP client's refresh token hash and its device token's
+    // expiry: additive and nullable like `client`. An older tendd ignores
+    // them (it neither refreshes nor expires the device token early).
+    for (column, kind) in [
+        ("refresh_hash", "BLOB"),
+        ("refresh_family", "BLOB"),
+        ("refresh_generation", "INTEGER"),
+        ("refresh_issued_at", "INTEGER"),
+        ("access_expires_at", "INTEGER"),
+    ] {
+        let has: bool = connection
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('devices') WHERE name = ?1",
+                [column],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(io::Error::other)?
+            > 0;
+        if !has {
+            connection
+                .execute_batch(&format!("ALTER TABLE devices ADD COLUMN {column} {kind};"))
+                .map_err(io::Error::other)?;
+        }
+    }
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(io::Error::other)?;
@@ -481,12 +565,41 @@ fn migrate(connection: &Connection) -> io::Result<()> {
     Ok(())
 }
 
-/// Raise the store to [`SCHEMA_VERSION`] before a `read` row is written, so
-/// an older tendd never reads it as `decide`.
+/// The four refresh columns as read: hash, family, generation, issued at.
+type RefreshColumns = (Option<Vec<u8>>, Option<Vec<u8>>, Option<i64>, Option<i64>);
+
+/// A stored refresh token family: all four columns, or none.
+fn refresh_state(columns: RefreshColumns) -> io::Result<Option<RefreshState>> {
+    let invalid = || io::Error::other("device storage holds an invalid refresh token record");
+    match columns {
+        (None, None, None, None) => Ok(None),
+        (Some(hash), Some(family), Some(generation), Some(issued_at)) => Ok(Some(RefreshState {
+            hash: hash.try_into().map_err(|_| invalid())?,
+            family: family.try_into().map_err(|_| invalid())?,
+            generation,
+            issued_at,
+        })),
+        _ => Err(invalid()),
+    }
+}
+
+/// Raise the store to [`READ_SCHEMA_VERSION`] before a `read` row is
+/// written, so an older tendd never reads it as `decide`.
 fn mark_read_scope(connection: &Connection) -> io::Result<()> {
-    connection
-        .execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION};"))
-        .map_err(io::Error::other)
+    raise_version(connection, READ_SCHEMA_VERSION)
+}
+
+/// Raise the store's version to `version`; never lowers it.
+fn raise_version(connection: &Connection, version: i64) -> io::Result<()> {
+    let current: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(io::Error::other)?;
+    if current < version {
+        connection
+            .execute_batch(&format!("PRAGMA user_version={version};"))
+            .map_err(io::Error::other)?;
+    }
+    Ok(())
 }
 
 impl Drop for Storage {
