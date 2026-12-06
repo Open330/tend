@@ -162,7 +162,10 @@ extension AppModel {
             return
         }
         beginDialogHandoff(TendDialogHandoff(pane: pane, origin: .action, agentSessionID: hosted.agent.agentSessionID))
-        selectWatchPane(pane)
+        // Through the window's tabs, as Start opens its agent: pinned and in
+        // front. Selecting the pane alone could be put back to the tab in
+        // front (Home) before the tab bar followed it.
+        agentLauncher.pendingEditor = .pane(pane)
     }
 
     /// Start opened `pane`: its startup dialogs are answered there with the
