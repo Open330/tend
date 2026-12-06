@@ -160,9 +160,13 @@ def exercise(owner, port, token, review, command):
                    TEST_RUNNER_TEND_SERVER=url, TEST_RUNNER_TEND_TOKEN=token,
                    TEST_RUNNER_TEND_MOBILE_DECISION="1")
         try:
-            subprocess.run(command, env=env, check=True)
+            # A client that failed its own cap still posted its timings:
+            # keep that run's report, then fail with the client's error.
+            client = subprocess.run(command, env=env)
         finally:
             proxy.shutdown()
+    if client.returncode and not timings:
+        raise subprocess.CalledProcessError(client.returncode, command)
     assert not failures, f"fixture checks failed in the proxy: {failures}"
     assert dropped.is_set() and reopened.is_set() and checked.is_set(), "missing drop, relaunch, or keyed receipt check"
     assert drops >= MIN_DROPS, f"only {drops} consecutive lost replies"
@@ -198,6 +202,8 @@ def exercise(owner, port, token, review, command):
                       f"| Test clock: lost reply → receipt found | {harness['relaunch_and_receipt']:.2f} |\n"
                       f"| Excluded harness time (XCTest launch, queries) | {harness['total'] - total:.2f} |\n"
                       f"| Test clock total (cap 150) | {harness['total']:.2f} |\n")
+    if client.returncode:
+        raise subprocess.CalledProcessError(client.returncode, command)
     assert total < 60, f"interaction took {total:.2f}s"
     # A hung run still fails even when the app's own times are fine.
     if harness is not None:
