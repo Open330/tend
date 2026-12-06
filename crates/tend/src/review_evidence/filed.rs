@@ -11,10 +11,16 @@ use sha2::{Digest, Sha256};
 use super::{checkout_root, full_oid, git, git_env, private_paths, render, DiffStatus, Reason};
 use crate::work::WorkCheckout;
 
+mod tree_merge;
+use tree_merge::transplant;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcceptedPatch {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub digest: Option<String>,
+    /// The filed fork point used to verify the same delta after rebasing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_revision: Option<String>,
     /// Present only after explicit confirmation. Create PR records the fallback.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub incomplete: Option<String>,
@@ -141,14 +147,8 @@ async fn baseline(root: &Path, checkout: &WorkCheckout, head: &str) -> Result<St
 
 /// A canonical tree delta. Full old/new blob IDs, file modes and
 /// NUL-delimited paths bind binary, mode-only and deletion changes equally.
-async fn digest(
-    root: &Path,
-    base: &str,
-    tree: &str,
-    excludes: &[String],
-    env: Env<'_>,
-) -> Result<String, Reason> {
-    let mut args = vec![
+async fn digest(root: &Path, base: &str, tree: &str, env: Env<'_>) -> Result<String, Reason> {
+    let args = [
         "diff-tree",
         "-r",
         "--no-commit-id",
@@ -162,7 +162,6 @@ async fn digest(
         tree,
         "--",
     ];
-    args.extend(excludes.iter().map(String::as_str));
     Ok(format!(
         "{:x}",
         Sha256::digest(bytes(root, &args, env).await?)
@@ -259,23 +258,27 @@ async fn snapshot(
     bytes(&root, &["add", "-u", "--"], env).await?;
     stage_new(&root, &head, env, temp.path()).await?;
     let tree = line(&root, &["write-tree"], env).await?;
-    let overlap = changed_private_paths(&root, start, &tree, omissions, env).await?;
-    if overlap > 0 {
-        let reason = Reason::DirtyPathsChanged;
-        return Ok(DiffStatus::Unavailable {
-            reason,
-            message: reason.evidence_message(Some(omissions.len()), Some(overlap)),
-            private_paths_omitted: Some(omissions.len()),
-            changed_private_paths: Some(overlap),
-        });
-    }
-    let hash = digest(&root, &base, &tree, &excludes, env).await?;
-    let mut evidence = render(checkout, &root, base, tree, &excludes, env).await?;
+    let projected = match strip_private(&root, temp.path(), env, committed, start, &tree).await {
+        Ok(projected) => projected,
+        Err(reason @ Reason::DirtyPathsChanged) => {
+            let overlap = changed_private_paths(&root, start, &tree, omissions, env).await?;
+            return Ok(DiffStatus::Unavailable {
+                reason,
+                message: reason.evidence_message(Some(omissions.len()), Some(overlap)),
+                private_paths_omitted: Some(omissions.len()),
+                changed_private_paths: Some(overlap),
+            });
+        }
+        Err(reason) => return Err(reason),
+    };
+    let hash = digest(&root, &base, &projected, env).await?;
+    let mut evidence = render(checkout, &root, base.clone(), projected.clone(), &[], env).await?;
     if let DiffStatus::Available {
         patch_digest,
         files,
         truncated,
         files_omitted,
+        private_paths_omitted,
         ..
     } = &mut evidence
     {
@@ -302,12 +305,65 @@ async fn snapshot(
                 return Err(Reason::SnapshotFailed);
             }
         }
+        let surfaced = changed_private_paths(&root, &base, &projected, omissions, env).await?;
+        *private_paths_omitted = omissions.len().saturating_sub(surfaced);
         *patch_digest = Some(hash);
     }
     if oid(&root, "HEAD^{commit}").await? != head {
         return Err(Reason::NotFromTask);
     }
     Ok(evidence)
+}
+
+// Subtract the start snapshot's private delta. Replay it as a round-trip
+// check: Git's trivial merge can otherwise discard overlapping changes when
+// both sides remove the same path or produce the same entry.
+async fn strip_private(
+    root: &Path,
+    scratch: &Path,
+    env: Env<'_>,
+    committed: &str,
+    start: &str,
+    now: &str,
+) -> Result<String, Reason> {
+    if start == committed {
+        return Ok(now.to_owned());
+    }
+    let projected = transplant(root, scratch, env, start, now, committed).await?;
+    let replay = transplant(root, scratch, env, committed, &projected, start).await?;
+    if replay != now {
+        return Err(Reason::DirtyPathsChanged);
+    }
+    Ok(projected)
+}
+
+/// Build the task-only version of an existing working-tree snapshot for
+/// the commit preview. The caller must verify the returned tree against
+/// the accepted patch before offering to commit it.
+///
+/// # Errors
+/// The snapshot is unavailable or its private and task changes overlap.
+pub async fn project_commit(checkout: &WorkCheckout, snapshot: &str) -> Result<String, String> {
+    let project = async {
+        let root = checkout_root(checkout).await?;
+        let start = checkout
+            .start_snapshot
+            .as_deref()
+            .filter(|oid| full_oid(oid))
+            .ok_or(Reason::NoStartSnapshot)?;
+        let committed = checkout
+            .base_commit
+            .as_deref()
+            .filter(|oid| full_oid(oid))
+            .ok_or(Reason::NoBaseCommit)?;
+        let now = oid(&root, &format!("{snapshot}^{{tree}}")).await?;
+        let scratch = private_tempdir()?;
+        strip_private(&root, scratch.path(), &[], committed, start, &now).await
+    };
+    tokio::time::timeout(super::GIT_TIMEOUT, project)
+        .await
+        .unwrap_or(Err(Reason::TimedOut))
+        .map_err(|reason| reason.evidence_message(None, None))
 }
 
 /// Both trees are immutable here. Query only path names; the protected
@@ -427,7 +483,26 @@ pub async fn verify(
         }
         let root = checkout_root(checkout).await?;
         let base = baseline(&root, checkout, head).await?;
-        Ok(Some(digest(&root, &base, tree, &[], &[]).await?) == accepted.digest)
+        let tree = oid(&root, &format!("{tree}^{{tree}}")).await?;
+        if let Some(filed_base) = &accepted.base_revision {
+            if !full_oid(filed_base) {
+                return Err(Reason::RevisionMissing);
+            }
+            if filed_base != &base {
+                let temp = object_store(&root, head).await?;
+                let env = &[
+                    ("GIT_DIR", temp.path().as_os_str()),
+                    ("GIT_WORK_TREE", root.as_os_str()),
+                ];
+                let original =
+                    transplant(&root, temp.path(), env, &base, filed_base, &tree).await?;
+                let replay =
+                    transplant(&root, temp.path(), env, filed_base, &base, &original).await?;
+                return Ok(replay == tree
+                    && Some(digest(&root, filed_base, &original, env).await?) == accepted.digest);
+            }
+        }
+        Ok(Some(digest(&root, &base, &tree, &[]).await?) == accepted.digest)
     };
     match tokio::time::timeout(super::GIT_TIMEOUT, matches).await {
         Ok(Ok(true)) => Ok(()),
@@ -484,12 +559,16 @@ mod tests {
             let repo = dir.path().join("app");
             fs::create_dir(&repo).unwrap();
             git(&repo, &["init", "-q", "-b", "main", "--template="]);
-            fs::write(repo.join("private"), "original\n").unwrap();
+            fs::write(repo.join("private"), "original\ntask old\nupstream old\n").unwrap();
             git(&repo, &["add", "private"]);
             git(&repo, &["commit", "-qm", "base"]);
             let base = git(&repo, &["rev-parse", "HEAD"]);
             git(&repo, &["switch", "-qc", "task/test"]);
-            fs::write(repo.join("private"), "secret dirty start\n").unwrap();
+            fs::write(
+                repo.join("private"),
+                "secret dirty start\ntask old\nupstream old\n",
+            )
+            .unwrap();
             git(&repo, &["add", "private"]);
             let tree = git(&repo, &["write-tree"]);
             let start = git(
@@ -631,6 +710,99 @@ mod tests {
         assert!(verify(&a.checkout, &extra, &extra, &accepted)
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn adjacent_task_hunk_is_private_safe_and_survives_a_same_file_rebase() {
+        let f = Fixture::new().await;
+        let path = f.path();
+        let file = path.join("private");
+        fs::write(&file, "secret dirty start\ntask new\nupstream old\n").unwrap();
+        let item = f.reviews.create(f.new.clone()).await.unwrap();
+        let DiffStatus::Available {
+            diff,
+            private_paths_omitted,
+            patch_digest,
+            ..
+        } = super::super::read(&f.reviews, &f.works, &item.id)
+            .await
+            .unwrap()
+        else {
+            panic!("patch incomplete: {:?}", item.patch_incomplete);
+        };
+        assert!(diff.contains("-task old\n+task new\n"), "{diff}");
+        assert!(!diff.contains("secret dirty start"), "{diff}");
+        assert_eq!(private_paths_omitted, 0);
+        let accepted = f
+            .reviews
+            .dispose(item.id, DispositionKind::Accepted, actor(), None)
+            .await
+            .unwrap()
+            .disposition
+            .unwrap()
+            .accepted_patch
+            .unwrap();
+        assert_eq!(accepted.digest, patch_digest);
+
+        // Build the rebased trees explicitly so Git's context matching does
+        // not decide whether the adjacent non-overlapping edits are allowed.
+        git(path, &["restore", "--staged", "--worktree", "private"]);
+        git(path, &["switch", "-q", "main"]);
+        fs::write(&file, "original\ntask old\nupstream new\n").unwrap();
+        git(path, &["commit", "-qam", "upstream"]);
+        git(path, &["switch", "-q", "task/test"]);
+        git(path, &["reset", "--hard", "main"]);
+        fs::write(&file, "original\ntask new\nupstream new\n").unwrap();
+        git(path, &["commit", "-qam", "rebased task"]);
+        let head = git(path, &["rev-parse", "HEAD"]);
+        verify(&f.checkout, &head, &head, &accepted).await.unwrap();
+
+        fs::write(&file, "original\ntask new\nupstream old\n").unwrap();
+        git(path, &["commit", "-qam", "unreviewed upstream revert"]);
+        let head = git(path, &["rev-parse", "HEAD"]);
+        assert!(verify(&f.checkout, &head, &head, &accepted).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn overlap_with_private_content_requires_explicit_acceptance() {
+        let f = Fixture::new().await;
+        fs::write(
+            f.path().join("private"),
+            "changed the private line\ntask old\nupstream old\n",
+        )
+        .unwrap();
+        let item = f.reviews.create(f.new.clone()).await.unwrap();
+        assert!(matches!(
+            super::super::read(&f.reviews, &f.works, &item.id)
+                .await
+                .unwrap(),
+            DiffStatus::Unavailable {
+                reason: Reason::DirtyPathsChanged,
+                changed_private_paths: Some(1),
+                ..
+            }
+        ));
+        assert!(f
+            .reviews
+            .dispose(item.id.clone(), DispositionKind::Accepted, actor(), None)
+            .await
+            .is_err());
+        let (explicit, _) = f
+            .reviews
+            .dispose_exact(
+                item.id,
+                ReviewAction::AcceptWithoutCompletePatch,
+                actor(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(explicit
+            .disposition
+            .unwrap()
+            .accepted_patch
+            .unwrap()
+            .permits_preview(&f.checkout));
     }
 
     #[tokio::test]

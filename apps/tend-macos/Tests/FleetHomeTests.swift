@@ -398,6 +398,35 @@ private func member(_ id: String, _ state: String, alias: String, pane paneID: S
     #expect(!FleetBoard.isRecent(try solo("f", path: nil, state: "idle", at: "2026-11-07T01:00:00Z"), now: now))
 }
 
+@Test func managedUnitsWithoutWorkspacesUseFullCheckoutIdentity() throws {
+    func work(_ id: String, _ path: String) throws -> FleetWork {
+        let participant = TendHostedAgent(host: host, agent: try agent(["cwd": path, "state": "working"], id: id), pane: nil)
+        let group = TendWorkGroup(identity: TendWorkIdentity(workspaceID: "", workID: id), pipelineRun: nil, participants: [participant])
+        return FleetBoard.work(for: group, now: .now)
+    }
+    let works = try [work("one", "/left/app"), work("two", "/right/app"), work("three", "/left/app")]
+    let groups = FleetBoard.byProject(works)
+    #expect(groups.map(\.project) == ["app", "app"])
+    #expect(groups.map { $0.works.count } == [2, 1])
+    #expect(groups[0].id != groups[1].id)
+    let turn = FleetBoard.byProject(works.map(FleetTurnItem.work))
+    #expect(turn.map { $0.items.count } == [2, 1])
+
+    let subdirectory = try work("four", "/left/app/src")
+    let projectIDs = Dictionary(uniqueKeysWithValues: [
+        (works[0].id, "checkout:left"), (works[1].id, "checkout:right"),
+        (works[2].id, "checkout:left"), (subdirectory.id, "checkout:left"),
+    ])
+    let all = works + [subdirectory]
+    let authoritative = FleetBoard.byProject(all, workProjectIDs: projectIDs)
+    #expect(authoritative.map { $0.works.count } == [3, 1])
+    let card = try JSONDecoder().decode(FleetTurnSummary.Card.self, from: Data(
+        #"{"lane":"needs_you","revision":"0","project_id":"checkout:left"}"#.utf8
+    ))
+    let partiallyLoaded = FleetBoard.byProject(all.map(FleetTurnItem.work), cards: [works[0].id: card], workProjectIDs: projectIDs)
+    #expect(partiallyLoaded.map { $0.items.count } == [3, 1])
+}
+
 @Test func aWorkIDIsMadeFromTheTask() throws {
     let date = try #require(TendUsageTimestamp.parse("2026-11-09T03:04:00Z"))
     let id = WorkStartID.make(task: "Fix the login timeout on slow networks", at: date, suffix: "abc123")

@@ -1110,12 +1110,14 @@ struct FleetTurnSummary: Decodable, Equatable, Sendable {
     var bulkOlder: Bool? = nil
     var olderSuggestions: Bool? = nil
     var dismissSeen: Bool? = nil
+    var workProjectIDs: [String: String]? = nil
 
     enum CodingKeys: String, CodingKey {
         case cards, counts
         case bulkOlder = "bulk_older"
         case olderSuggestions = "older_suggestions"
         case dismissSeen = "dismiss_seen"
+        case workProjectIDs = "work_project_ids"
     }
 }
 

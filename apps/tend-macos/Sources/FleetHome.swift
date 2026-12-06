@@ -73,8 +73,15 @@ struct FleetWork: Identifiable, Sendable {
     /// The last path component of the working directory.
     let repo: String?
     var project: String? {
-        if case .work(let identity) = source { return identity.workspaceID }
+        if case .work(let identity) = source, !identity.workspaceID.isEmpty { return identity.workspaceID }
         return repo
+    }
+    var checkoutProjectID: String? = nil
+    var projectID: String? {
+        if case .work(let identity) = source {
+            return identity.workspaceID.isEmpty ? checkoutProjectID ?? id : identity.workspaceID
+        }
+        return project
     }
     var lane: FleetLane
     let stages: [FleetWorkStage]
@@ -458,6 +465,10 @@ enum FleetBoard {
             source: .work(group.identity),
             title: group.title,
             repo: group.cwd.flatMap(repoName),
+            checkoutProjectID: group.cwd.map { path in
+                let host = group.ownerHost ?? group.participants.first?.host
+                return "checkout:\(host?.alias ?? "")\u{0}\(path)"
+            },
             lane: lane,
             stages: stages,
             headline: headline,
@@ -706,7 +717,8 @@ struct FleetProjectGroup: Identifiable, Sendable {
     let project: String?
     let works: [FleetWork]
 
-    var id: String { project ?? "" }
+    var projectID: String? = nil
+    var id: String { projectID ?? project ?? "" }
 }
 
 /// One entry of Your turn: a decision from tendd's queue, or a unit whose
@@ -868,17 +880,23 @@ extension FleetBoard {
     /// Units grouped by project, a project placed where its first unit
     /// is, so the lane's order (the longest wait, the latest change) still
     /// decides which project comes first.
-    static func byProject(_ works: [FleetWork]) -> [FleetProjectGroup] {
-        grouped(works, by: \.project).map { FleetProjectGroup(project: $0.project, works: $0.items) }
+    static func byProject(_ works: [FleetWork], workProjectIDs: [String: String] = [:]) -> [FleetProjectGroup] {
+        grouped(works) { workProjectIDs[$0.id] ?? $0.projectID }.map { group in
+            FleetProjectGroup(project: group.items.first?.project, works: group.items, projectID: group.project)
+        }
     }
 
     /// Your turn's entries grouped by project the same way.
     /// tendd's own items are kept out of the projects and come last in a
     /// group of their own, so grouping never pulls one ahead of an agent's.
-    static func byProject(_ items: [FleetTurnItem], cards: [String: FleetTurnSummary.Card] = [:]) -> [FleetTurnGroup] {
+    static func byProject(
+        _ items: [FleetTurnItem], cards: [String: FleetTurnSummary.Card] = [:], workProjectIDs: [String: String] = [:]
+    ) -> [FleetTurnGroup] {
         let system = items.filter(\.isSystemAsk)
         let groups = grouped(items.filter { !$0.isSystemAsk }) { item in
-            cards[item.cardID]?.projectID ?? item.repo
+            if let projectID = workProjectIDs[item.cardID] ?? cards[item.cardID]?.projectID { return projectID }
+            if case .work(let work) = item { return work.projectID }
+            return item.repo
         }.map { group in
             let first = group.items.first
             let label = first.flatMap { cards[$0.cardID]?.project ?? $0.repo }
