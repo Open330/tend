@@ -709,6 +709,9 @@ private struct FleetPaneWorkspace: View {
     @State private var stoppingPanelSession = false
     /// The in-flight panel attach, so closing the panel can cancel it.
     @State private var attachTask: Task<Void, Never>?
+    /// The handoff's attach failed: the bar says so and offers Try Again
+    /// instead of leaving a read-only pane under it.
+    @State private var handoffAttachFailed = false
     @State private var module: PaneModule = .overview
     @ObservedObject private var reviewDrafts = ReviewDraftStore.shared // WS-D: Changes tab badge
 
@@ -756,8 +759,16 @@ private struct FleetPaneWorkspace: View {
         }
         // A provider-dialog handoff (C9-B) lands here typing: the pane is
         // attached at once, and the terminal takes the keyboard.
-        .task(id: model.dialogHandoffPane) {
-            if model.dialogHandoffPane == pane.id { attachInPanel() }
+        // Waits for the one attach slot when another attach is in flight;
+        // a failed attach stays failed until Try Again on the bar.
+        .task(id: "\(model.dialogHandoffPane.map { "\($0)" } ?? "")|\(model.isAttachingPane)|\(handoffAttachFailed)") {
+            if model.dialogHandoffPane != pane.id { handoffAttachFailed = false }
+            if TendDialogHandoff.shouldAttach(
+                handoffPane: model.dialogHandoffPane, pane: pane.id, attached: attachedSessionID != nil,
+                inFlight: attachTask != nil, slotBusy: model.isAttachingPane, failed: handoffAttachFailed
+            ) {
+                attachInPanel()
+            }
         }
         .onDisappear(perform: stopPanelAttach)
         // WS-D: ⌃⇧G Show Changes
@@ -822,10 +833,24 @@ private struct FleetPaneWorkspace: View {
         HStack(spacing: 8) {
             Image(systemName: "arrow.uturn.backward.circle")
                 .foregroundStyle(.orange)
-            Text("Answer the dialog below. Tend takes you back to the task when it is answered.")
-                .font(TendType.detail)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            if handoffAttachFailed {
+                Text("Could not attach the agent's terminal. \(model.attachError ?? "")")
+                    .font(TendType.detail)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button("Try Again") {
+                    handoffAttachFailed = false
+                }
+                .buttonStyle(.tendSecondary)
+                .controlSize(.small)
+                .disabled(model.isAttachingPane || attachTask != nil)
+            } else {
+                Text("Answer the dialog below. Tend takes you back to the task when it is answered.")
+                    .font(TendType.detail)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
             Button("Stay Here") { model.cancelDialogHandoff() }
                 .buttonStyle(.tendGhost)
                 .controlSize(.small)
@@ -850,7 +875,11 @@ private struct FleetPaneWorkspace: View {
                 return
             }
             attachTask = nil
-            guard let session else { return }
+            guard let session else {
+                if model.dialogHandoffPane == pane.id { handoffAttachFailed = true }
+                return
+            }
+            handoffAttachFailed = false
             attachedSessionID = session.id
         }
     }

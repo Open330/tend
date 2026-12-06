@@ -24,10 +24,28 @@ struct TendDialogHandoff: Equatable {
         case drop
     }
 
+    /// What one look at the pane's agent found.
+    enum Look: Equatable {
+        /// The agent still waits on a provider dialog.
+        case dialog
+        /// The agent is live and past the dialog: working, idle, done, or
+        /// asking something else.
+        case past
+        /// Not the outcome the person was sent for: the pane or its agent
+        /// is gone, the agent stopped or failed, or another agent took the
+        /// pane.
+        case ended
+    }
+
     let pane: TendWatchPaneIdentity
     let origin: Origin
     let startedAt: Date
+    /// The agent the handoff is for: the one asked about, or for a start
+    /// the first agent seen on the pane. Another agent there ends it.
+    private(set) var agentSessionID: String?
     private(set) var seenDialog: Bool
+    /// The agent's tab has been the one in front (the settle counts only
+    /// from then: the person is at the dialog).
     private(set) var shown = false
     private(set) var clearSince: Date?
 
@@ -38,36 +56,67 @@ struct TendDialogHandoff: Equatable {
     /// A start that meets no dialog in this long had none to answer.
     static let startWindow: TimeInterval = 120
 
-    init(pane: TendWatchPaneIdentity, origin: Origin, at now: Date = Date()) {
+    init(pane: TendWatchPaneIdentity, origin: Origin, agentSessionID: String? = nil, at now: Date = Date()) {
         self.pane = pane
         self.origin = origin
+        self.agentSessionID = agentSessionID
         startedAt = now
         // The action is offered only while a dialog is on screen.
         seenDialog = origin == .action
     }
 
-    /// `dialog` is whether the pane's agent waits on a provider dialog now,
-    /// nil when the pane has no agent any more; `shown` is whether the
-    /// agent's tab is the one in front.
-    mutating func observe(dialog: Bool?, shown isShown: Bool, at now: Date) -> Step {
-        if isShown {
-            shown = true
-        } else if shown {
-            // The person went elsewhere: never pull them back.
-            return .drop
+    /// The agent's tab came to the front.
+    mutating func markShown() { shown = true }
+
+    /// What a look at the pane's agent says. `agent` is the agent on the
+    /// pane now (nil when there is none, or the pane is gone).
+    mutating func look(at agent: (sessionID: String, state: String, notification: String?)?) -> Look {
+        guard let agent else { return .ended }
+        if let agentSessionID, agentSessionID != agent.sessionID { return .ended }
+        if Self.liveStates.contains(agent.state) || Self.isProviderDialog(state: agent.state, notification: agent.notification) {
+            // Bound to the first live agent seen on the pane.
+            agentSessionID = agent.sessionID
         }
-        guard let dialog else { return .drop }
-        if dialog {
+        if Self.isProviderDialog(state: agent.state, notification: agent.notification) { return .dialog }
+        return Self.liveStates.contains(agent.state) ? .past : .ended
+    }
+
+    /// States of an agent that got past its dialog. Stopped, error, failed
+    /// or rate-limited rows are not an answered dialog.
+    static let liveStates: Set<String> = ["working", "idle", "done", "waiting_input", "waiting_choice"]
+
+    mutating func observe(_ look: Look, at now: Date) -> Step {
+        switch look {
+        case .ended where origin == .start && !seenDialog:
+            // A start's agent may not be listed, or may still be starting,
+            // before its first dialog: only the window ends that wait.
+            return now.timeIntervalSince(startedAt) > Self.startWindow ? .drop : .wait
+        case .ended:
+            return .drop
+        case .dialog:
             seenDialog = true
             clearSince = nil
             return .wait
+        case .past:
+            guard seenDialog else {
+                return now.timeIntervalSince(startedAt) > Self.startWindow ? .drop : .wait
+            }
+            // Not before the person is at the agent's tab.
+            guard shown else { return .wait }
+            let since = clearSince ?? now
+            clearSince = since
+            return now.timeIntervalSince(since) >= Self.settle ? .returnToTask : .wait
         }
-        guard seenDialog else {
-            return now.timeIntervalSince(startedAt) > Self.startWindow ? .drop : .wait
-        }
-        let since = clearSince ?? now
-        clearSince = since
-        return now.timeIntervalSince(since) >= Self.settle ? .returnToTask : .wait
+    }
+
+    /// Whether the agent's tab should attach for this handoff now: nothing
+    /// attached or attaching here, and the one attach slot free (another
+    /// attach in flight is waited for, not skipped).
+    static func shouldAttach(
+        handoffPane: TendWatchPaneIdentity?, pane: TendWatchPaneIdentity,
+        attached: Bool, inFlight: Bool, slotBusy: Bool, failed: Bool
+    ) -> Bool {
+        handoffPane == pane && !attached && !inFlight && !slotBusy && !failed
     }
 
     /// The agent waits on a dialog the provider draws in its terminal:
@@ -88,11 +137,13 @@ struct TendDialogHandoff: Equatable {
     }
 
     /// The unit's agent Answer in Agent goes to: a local agent with a pane,
-    /// waiting on a provider dialog. Nil when the unit has none.
+    /// waiting on a provider dialog; the focus when it is one, else the
+    /// first such participant. Nil when the unit has none.
     static func target(_ work: FleetWork) -> TendHostedAgent? {
-        guard work.lane == .needsYou, let focus = work.focus,
-              focus.host.local, focus.pane != nil, isProviderDialog(focus) else { return nil }
-        return focus
+        guard work.lane == .needsYou else { return nil }
+        let eligible = { (hosted: TendHostedAgent) in hosted.host.local && hosted.pane != nil && isProviderDialog(hosted) }
+        if let focus = work.focus, eligible(focus) { return focus }
+        return work.agents.first(where: eligible)
     }
 }
 
@@ -106,7 +157,7 @@ extension AppModel {
             select(.agent(hosted.id))
             return
         }
-        beginDialogHandoff(TendDialogHandoff(pane: pane, origin: .action))
+        beginDialogHandoff(TendDialogHandoff(pane: pane, origin: .action, agentSessionID: hosted.agent.agentSessionID))
         selectWatchPane(pane)
     }
 
@@ -125,9 +176,11 @@ extension AppModel {
     }
 
     private func beginDialogHandoff(_ handoff: TendDialogHandoff) {
-        dialogHandoffTask?.cancel()
+        cancelDialogHandoff()
         dialogHandoff = handoff
         dialogHandoffPane = handoff.pane
+        // The tab may already be in front (Answer in Agent selects it next).
+        if sidebarSelection == .pane(handoff.pane) { dialogHandoff?.markShown() }
         let startedAt = handoff.startedAt
         dialogHandoffTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -139,15 +192,27 @@ extension AppModel {
         }
     }
 
+    /// Every change of the front editor (`sidebarSelection`), not a sample
+    /// of it: the agent's tab coming to the front starts the handoff's
+    /// clock, and leaving it, even before the first look, ends the handoff.
+    func dialogHandoffNavigated() {
+        guard let pane = dialogHandoff?.pane else { return }
+        if sidebarSelection == .pane(pane) {
+            dialogHandoff?.markShown()
+        } else if dialogHandoff?.shown == true {
+            cancelDialogHandoff()
+        }
+    }
+
     /// One look at the agent; true when the handoff is over.
     private func stepDialogHandoff() -> Bool {
         guard var handoff = dialogHandoff else { return true }
-        let agent = hostedAgents.first { TendAgentAttentionCenter.paneIdentity(for: $0) == handoff.pane }
-        let step = handoff.observe(
-            dialog: agent.map(TendDialogHandoff.isProviderDialog),
-            shown: sidebarSelection == .pane(handoff.pane),
-            at: Date()
-        )
+        let agent = executionSnapshot.watchPane(id: handoff.pane) == nil ? nil
+            : hostedAgents.first { TendAgentAttentionCenter.paneIdentity(for: $0) == handoff.pane }
+        let look = handoff.look(at: agent.map {
+            (sessionID: $0.agent.agentSessionID, state: $0.agent.state, notification: $0.agent.lastNotification)
+        })
+        let step = handoff.observe(look, at: Date())
         dialogHandoff = handoff
         switch step {
         case .wait:

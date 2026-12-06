@@ -137,6 +137,7 @@ final class AppModel: ObservableObject {
         didSet {
             // Coming back to Home folds the lists away again.
             if Self.isHome(sidebarSelection), !Self.isHome(oldValue) { showsListOverHome = false }
+            if dialogHandoff != nil { dialogHandoffNavigated() }
         }
     }
     @Published var sidebarMode: TendSidebarMode = .watch

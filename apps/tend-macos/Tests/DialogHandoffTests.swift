@@ -28,41 +28,125 @@ private let pane = TendWatchPaneIdentity(hostAlias: "local", socket: "/tmp/tmux-
     #expect(!TendDialogHandoff.isProviderDialog(state: "waiting_input", notification: nil))
 }
 
+private func agentOnPane(_ state: String, _ note: String? = nil, id: String = "s1") -> (sessionID: String, state: String, notification: String?) {
+    (sessionID: id, state: state, notification: note)
+}
+
+private let setup = "Claude needs first-run setup — open the agent to answer"
+
+/// One look at `agent`, then the step it gives.
+private func step(_ handoff: inout TendDialogHandoff, _ agent: (sessionID: String, state: String, notification: String?)?, _ at: Date) -> TendDialogHandoff.Step {
+    let look = handoff.look(at: agent)
+    return handoff.observe(look, at: at)
+}
+
 @Test func answeredDialogReturnsToTheTaskOnceItStaysGone() {
     let start = Date(timeIntervalSince1970: 1_000)
-    var handoff = TendDialogHandoff(pane: pane, origin: .action, at: start)
-    #expect(handoff.observe(dialog: true, shown: true, at: start) == .wait)
+    var handoff = TendDialogHandoff(pane: pane, origin: .action, agentSessionID: "s1", at: start)
+    handoff.markShown()
+    #expect(step(&handoff, agentOnPane("waiting_input", setup), start) == .wait)
     // Answered: the next dialog may be drawn a moment later.
-    #expect(handoff.observe(dialog: false, shown: true, at: start + 1) == .wait)
-    #expect(handoff.observe(dialog: true, shown: true, at: start + 2) == .wait)
-    #expect(handoff.observe(dialog: false, shown: true, at: start + 3) == .wait)
-    #expect(handoff.observe(dialog: false, shown: true, at: start + 3 + TendDialogHandoff.settle) == .returnToTask)
+    #expect(step(&handoff, agentOnPane("idle"), start + 1) == .wait)
+    #expect(step(&handoff, agentOnPane("waiting_input", setup), start + 2) == .wait)
+    #expect(step(&handoff, agentOnPane("working"), start + 3) == .wait)
+    #expect(step(&handoff, agentOnPane("working"), start + 3 + TendDialogHandoff.settle) == .returnToTask)
+}
+
+@Test func theSettleCountsOnlyOnceTheAgentsTabIsInFront() {
+    let start = Date(timeIntervalSince1970: 1_000)
+    var handoff = TendDialogHandoff(pane: pane, origin: .action, agentSessionID: "s1", at: start)
+    // Answered elsewhere (an inline Allow once) before the tab came up.
+    #expect(step(&handoff, agentOnPane("working"), start + 1) == .wait)
+    #expect(step(&handoff, agentOnPane("working"), start + 5) == .wait)
+    handoff.markShown()
+    #expect(step(&handoff, agentOnPane("working"), start + 6) == .wait)
+    #expect(step(&handoff, agentOnPane("working"), start + 8) == .returnToTask)
+}
+
+@Test func aStoppedFailedOrReplacedAgentIsNotAnAnsweredDialog() {
+    let start = Date(timeIntervalSince1970: 1_000)
+    for agent in [
+        agentOnPane("stopped"), agentOnPane("error"), agentOnPane("failed"),
+        agentOnPane("working", id: "someone-else"), nil,
+    ] {
+        var handoff = TendDialogHandoff(pane: pane, origin: .action, agentSessionID: "s1", at: start)
+        handoff.markShown()
+        #expect(step(&handoff, agentOnPane("waiting_input", setup), start) == .wait)
+        #expect(step(&handoff, agent, start + 5) == .drop, "\(String(describing: agent))")
+    }
 }
 
 @Test func aStartWaitsForItsFirstDialogAndNeverReturnsWithoutOne() {
     let start = Date(timeIntervalSince1970: 1_000)
     var handoff = TendDialogHandoff(pane: pane, origin: .start, at: start)
-    // The tab is not in front yet, and the agent has drawn nothing.
-    #expect(handoff.observe(dialog: false, shown: false, at: start + 1) == .wait)
-    #expect(handoff.observe(dialog: false, shown: true, at: start + 10) == .wait)
-    #expect(handoff.observe(dialog: false, shown: true, at: start + 20) == .wait)
+    // Not listed yet, then starting: a start waits for its agent.
+    #expect(step(&handoff, nil, start + 1) == .wait)
+    #expect(step(&handoff, agentOnPane("starting"), start + 2) == .wait)
+    handoff.markShown()
+    #expect(step(&handoff, agentOnPane("idle"), start + 10) == .wait)
+    #expect(step(&handoff, agentOnPane("working"), start + 20) == .wait)
     // A start that never met a dialog had none: it ends, without a return.
     var quiet = handoff
-    #expect(quiet.observe(dialog: false, shown: true, at: start + TendDialogHandoff.startWindow + 1) == .drop)
+    #expect(step(&quiet, agentOnPane("working"), start + TendDialogHandoff.startWindow + 1) == .drop)
     // The startup dialogs come, are answered, and stay gone.
-    #expect(handoff.observe(dialog: true, shown: true, at: start + 21) == .wait)
-    #expect(handoff.observe(dialog: false, shown: true, at: start + 30) == .wait)
-    #expect(handoff.observe(dialog: false, shown: true, at: start + 32) == .returnToTask)
+    #expect(step(&handoff, agentOnPane("waiting_input", setup), start + 21) == .wait)
+    #expect(step(&handoff, agentOnPane("idle"), start + 30) == .wait)
+    #expect(step(&handoff, agentOnPane("working"), start + 32) == .returnToTask)
+    // Bound to that agent: another one on the pane ends it.
+    var replaced = handoff
+    #expect(step(&replaced, agentOnPane("working", id: "other"), start + 33) == .drop)
 }
 
-@Test func aPersonWhoMovedOnIsNeverPulledBack() {
-    let start = Date(timeIntervalSince1970: 1_000)
-    var handoff = TendDialogHandoff(pane: pane, origin: .action, at: start)
-    #expect(handoff.observe(dialog: true, shown: true, at: start) == .wait)
-    #expect(handoff.observe(dialog: false, shown: false, at: start + 5) == .drop)
-    // The agent left its pane: nothing to wait for.
-    var gone = TendDialogHandoff(pane: pane, origin: .action, at: start)
-    #expect(gone.observe(dialog: nil, shown: true, at: start + 1) == .drop)
+@Test func theHandoffAttachWaitsForTheSlotAndStopsOnFailure() {
+    let other = TendWatchPaneIdentity(hostAlias: "local", socket: "/tmp/tmux-501/default", paneID: "%8")
+    func attach(_ handoff: TendWatchPaneIdentity?, attached: Bool = false, inFlight: Bool = false, busy: Bool = false, failed: Bool = false) -> Bool {
+        TendDialogHandoff.shouldAttach(handoffPane: handoff, pane: pane, attached: attached, inFlight: inFlight, slotBusy: busy, failed: failed)
+    }
+    #expect(attach(pane))
+    #expect(!attach(nil))
+    #expect(!attach(other))
+    #expect(!attach(pane, attached: true))
+    #expect(!attach(pane, inFlight: true))
+    // Another attach holds the slot: wait, then attach once it is free.
+    #expect(!attach(pane, busy: true))
+    // A failed attach waits for Try Again.
+    #expect(!attach(pane, failed: true))
+}
+
+private func hostedAgent(_ id: String, state: String, note: String? = nil, paneID: String?, local: Bool = true) throws -> TendHostedAgent {
+    var fields: [String: Any] = ["kind": "claude_code", "agent_session_id": id, "state": state]
+    if let note { fields["last_notification"] = note }
+    let agent = try JSONDecoder().decode(TendAgent.self, from: JSONSerialization.data(withJSONObject: fields))
+    let pane = try paneID.map { paneID in
+        try JSONDecoder().decode(TendPaneInfo.self, from: JSONSerialization.data(withJSONObject: [
+            "pane_id": paneID, "session_id": "$1", "session": "work", "window_id": "@1", "window_name": "w",
+            "window_index": "0", "pane_index": "0", "current_command": "claude", "title": "",
+            "current_path": "/Users/me/src/app",
+        ] as [String: Any]))
+    }
+    let host = TendFleetHostIdentity(alias: local ? "local" : "mini", local: local, state: "online", mode: "control")
+    return TendHostedAgent(host: host, agent: agent, pane: pane)
+}
+
+private func work(focus: TendHostedAgent?, agents: [TendHostedAgent], lane: FleetLane = .needsYou) -> FleetWork {
+    FleetWork(source: .agent("u"), title: "u", repo: nil, lane: lane, stages: [], headline: "", since: nil,
+              agents: agents, focus: focus, handledLimit: false)
+}
+
+@Test func answerInAgentPicksAWaitingParticipantWhenTheFocusIsNotOne() throws {
+    let asking = try hostedAgent("a", state: "waiting_input", note: "Which way?", paneID: "%1")
+    let trust = try hostedAgent("b", state: "waiting_input", note: setup, paneID: "%2")
+    let permission = try hostedAgent("c", state: "waiting_choice", note: "Claude approval required: Write", paneID: "%3")
+    // The focus waits on a question in words; another participant on a
+    // provider dialog is the one to answer in its terminal.
+    #expect(TendDialogHandoff.target(work(focus: asking, agents: [asking, trust]))?.agent.agentSessionID == "b")
+    // The focus first, when it is one.
+    #expect(TendDialogHandoff.target(work(focus: permission, agents: [trust, permission]))?.agent.agentSessionID == "c")
+    // Only local agents with a pane, and only in Your turn.
+    let remote = try hostedAgent("d", state: "waiting_input", note: setup, paneID: "%4", local: false)
+    let paneless = try hostedAgent("e", state: "waiting_input", note: setup, paneID: nil)
+    #expect(TendDialogHandoff.target(work(focus: remote, agents: [remote, paneless])) == nil)
+    #expect(TendDialogHandoff.target(work(focus: trust, agents: [trust], lane: .running)) == nil)
 }
 
 @Test func theFinishRowNamesTheBoundPatch() throws {
