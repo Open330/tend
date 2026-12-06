@@ -1,6 +1,10 @@
 //! Operator-scoped triage applied to the fleet board.
 
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::PathBuf,
+    sync::Arc,
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -901,7 +905,7 @@ pub(crate) fn queue_counts(
     eligible: usize,
     now: OffsetDateTime,
 ) -> Value {
-    use std::collections::{BTreeMap, HashSet};
+    use std::collections::HashSet;
     let selected = |host: &str| aliases.is_none_or(|list| list.iter().any(|alias| alias == host));
     let mut seen = HashSet::new();
     let mut kinds = BTreeMap::new();
