@@ -215,20 +215,24 @@ token *and* a new refresh token:
   and the scope as it is now (after **Limit**, `decide`); a `scope`
   parameter is ignored and nothing is ever widened. Nothing new appears in
   Access; the row's *last used* moves.
-- **Rotation, once.** Both old tokens stop working at once. Every refresh
-  token a device's current one replaced stays known (hashed, in the store,
-  across restarts, until the device is removed). Any of them presented
-  again by the same client more than 60 s after it was replaced (a leak,
-  or a confused client) **removes the device** and so the whole token
-  family (`mcp_refresh_reused`); within 60 s (a client retrying a request
-  whose answer it lost), or from another client, it is only refused.
+- **Rotation, once.** Both old tokens stop working at once. A refresh
+  token is `tdr_<family>.<generation>.<secret>`: the family is random per
+  device and only ever appears in its own tokens. Any older generation of a
+  device's family presented again by the same client (a leak, or a confused
+  client) **removes the device** and so the whole family
+  (`mcp_refresh_reused`), across restarts and however many rotations ago.
+  The one exception: the token just replaced, within 60 s of its rotation
+  (a client retrying a request whose answer it lost), is only refused. A
+  token from another client is only refused. The device keeps a
+  constant-size record (hashes of the current token and of the family, the
+  generation, when it was issued); nothing grows with refreshes.
 - **Bound to the client.** The refresh request must name the same
   `client_id` (in the form, or as the HTTP Basic user) the device was
   issued to.
 - **Bounded by the device.** The refresh token works until the device ends:
   30 days without a call or refresh, 90 days after approval, or **Remove**
-  in Access. Its SHA-256 is kept in the device store with the device, like
-  the device token's, never the token.
+  in Access. Only hashes are kept in the device store, like the device
+  token's, never a token.
 - **Rotating the dashboard token** voids every registration, so refreshes
   stop too: each client's access ends within the hour and it connects
   again. Its device stays listed in Access (its last access token works

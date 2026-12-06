@@ -1776,3 +1776,58 @@ async fn initialize_names_the_app_icon_and_the_origin_serves_one() {
     assert_eq!(favicon.status, StatusCode::OK);
     assert_eq!(favicon.headers[header::CONTENT_TYPE], "image/png");
 }
+
+/// Every table's row count in a device store.
+fn row_counts(path: &std::path::Path) -> Vec<(String, i64)> {
+    let connection = rusqlite::Connection::open(path).unwrap();
+    let tables: Vec<String> = connection
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    tables
+        .into_iter()
+        .map(|table| {
+            let count = connection
+                .query_row(&format!("SELECT COUNT(*) FROM \"{table}\""), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            (table, count)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn frequent_refreshes_keep_constant_state_and_still_catch_any_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("devices.sqlite3");
+    let mut state = state_with(true);
+    state.devices = crate::dashboard::devices::Devices::open(Some(path.clone()))
+        .await
+        .unwrap();
+    let devices = state.devices.clone();
+    let app = router(state);
+    let (_, first, client_id) = connect_refreshable(&app, "decide").await;
+    let before = row_counts(&path);
+    let mut current = first.clone();
+    let mut issued = vec![first.clone()];
+    for _ in 0..40 {
+        let reply = refresh(&app, &current, &client_id).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+        current = reply.json()["refresh_token"].as_str().unwrap().to_owned();
+        issued.push(current.clone());
+    }
+    // Nothing grows with the number of rotations.
+    assert_eq!(row_counts(&path), before);
+    // Any earlier token of the family, from the first on, is still caught.
+    let id = devices.list()[0].id.clone();
+    devices.age_tokens(&id, 120);
+    let reply = refresh(&app, &issued[7], &client_id).await;
+    assert_eq!(reply.json()["error"], "invalid_grant");
+    assert!(devices.list().is_empty());
+    let reply = refresh(&app, &current, &client_id).await;
+    assert_eq!(reply.json()["error"], "invalid_grant");
+}

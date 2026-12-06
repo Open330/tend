@@ -178,20 +178,15 @@ pub(in crate::dashboard) struct Device {
     pub client: Option<String>,
     #[serde(skip)]
     token_hash: [u8; 32],
-    /// A remote MCP client's refresh token, hashed ([`refresh`]); `None`
+    /// A remote MCP client's refresh token family ([`refresh`]); `None`
     /// for a phone and for a client registered without one.
     #[serde(skip)]
-    refresh_hash: Option<[u8; 32]>,
+    refresh: Option<refresh::RefreshState>,
     /// When the current device token stops working (unix seconds): set for
     /// a client with a refresh token, which trades it for a new pair
     /// before then. `None`: the token lasts as long as the device.
     #[serde(skip)]
     access_expires_at: Option<i64>,
-    /// Every refresh token this device's current one replaced, hashed, and
-    /// when (persisted): presenting one after [`refresh::REUSE_GRACE`]
-    /// revokes the device.
-    #[serde(skip)]
-    retired_refresh: Vec<([u8; 32], i64)>,
 }
 
 impl Device {
@@ -637,9 +632,8 @@ impl Devices {
             scope: request.granted,
             client: request.client,
             token_hash: sha256(&token),
-            refresh_hash: None,
+            refresh: None,
             access_expires_at: None,
-            retired_refresh: Vec::new(),
         };
         let stored = match self.storage() {
             Ok(Some(storage)) => storage.insert(&device),
