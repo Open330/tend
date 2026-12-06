@@ -20,20 +20,62 @@ that explicitly asks for `read` or `decide` is never granted more.
 
 | Access | Tools |
 | --- | --- |
-| `read` | `get_home` (Your turn), `list_decisions`, `get_decision`, `list_hosts` (summary) |
+| `read` | `get_home` (Your turn), `list_decisions`, `get_decision`, `list_hosts` (counts) |
 | `decide` (default) | the above, plus `answer_decision` |
-| `operate` (opt-in) | the above, plus `mark_reviewed`, `capture_agent`, `start_work`, and `list_hosts` with each agent |
+| `operate` (opt-in) | the above, plus `mark_reviewed`, `capture_agent`, `start_work`, `list_hosts` with a host's agents, and `get_home`'s running and finished lanes |
 
 | Tool | What it calls | Notes |
 | --- | --- | --- |
-| `get_home` | `GET /api/decisions/turn` (`GET /api/device/home` with `operate`) | |
-| `list_decisions` | `GET /api/decisions` | `limit` 1–200 |
-| `get_decision` | `GET /api/decisions` | by a question's `request_id`, a review's `id` or a waiting agent's `session_id`; returns its `generation` |
+| `get_home` | `GET /api/decisions/turn` (`GET /api/device/home` with `operate`) | the board's `counts`, every `groups` entry (`project · host`, item count) and one `page` of the lane, grouped, one line per item: `id`, `kind`, `host`, `title`, `age`, `generation` (a question's `action`; a unit's `state` and `session_id`). `lane`: `your_turn` (default), `waiting_on_you`, `fyi`, `deferred`, `needs_account`; with `operate` also `running` and `finished` (finished units carry the `review_key` for `mark_reviewed`). `group`: one group, project or host |
+| `list_decisions` | `GET /api/decisions` | one line per item (`id`, `kind`, `host`, `title`, `age`, `generation`) in queue order per host, and each host's `count` and what it could not read (`unavailable`) |
+| `get_decision` | `GET /api/decisions` | the full item, by a question's `request_id`, a review's `id` or a waiting agent's `session_id`; returns its `generation` |
 | `answer_decision` | `POST /api/decisions/requests/{id}` or `POST /api/decisions/reviews/{id}` | **requires `generation`**: refused (409, nothing recorded) if the item changed since it was read. Returns `before`, `after` (null once it leaves the queue), the route's `receipt` and the `idempotency_key` (pass your own UUID to retry safely) |
-| `mark_reviewed` | `POST /api/device/home/reviewed` | Looks Good at the `review_key` Home showed |
-| `list_hosts` | `GET /api/device/hosts` (`GET /api/device/fleet` with `operate`) | every scope: each host's name, reachability, version and agent counts by state, nothing about any agent; `operate`: also each agent, as the phone sees them (for `capture_agent`) |
-| `capture_agent` | `POST /api/device/capture` | sanitized, bounded recent output |
+| `mark_reviewed` | `POST /api/device/home/reviewed` | Looks Good at the `review_key` `get_home` (`lane: finished`) showed |
+| `list_hosts` | `GET /api/device/hosts`; with `host`, `GET /api/device/fleet` | every scope: each host's name, reachability, version and agent counts by state, nothing about any agent. With `host` (`operate` only): that host's agents, one line each (`session_id`, `project` — the folder's name —, `kind`, `state`, `age`, `awaiting_reply`), for `capture_agent` |
+| `capture_agent` | `POST /api/device/capture` | sanitized, bounded recent output; the most recent end is kept |
 | `start_work` | `POST /api/device/work` | create-only, `idempotency_key` UUID; needs `allow_work_start` |
+
+### Sized for a cloud agent
+
+The routes serve the phone app, which wants every field; a cloud agent's
+context does not. So each tool answers with what an agent acts on, and
+reads the rest on demand:
+
+- **One line per item.** Lists carry ids, kinds, a one-line `title` (at most
+  120 characters), a short `age` (`45s`, `12m`, `3h`, `5d`) and the
+  `generation`; never transcripts, prompts or answers. `get_decision` has the
+  full item, `capture_agent` the output.
+- **Pages.** `get_home`, `list_decisions` and `list_hosts` take `limit`
+  (default 25, at most 100) and `cursor`. A result says `total`,
+  `truncated` and, when more remain, `next_cursor`: pass it back, with the
+  same other arguments, for the next page. A cursor is a position in the
+  list as it is now; items that come or go between calls can shift it.
+- **A hard cap.** No tool result is larger than **24 KB** as sent: the
+  whole MCP result, with its content as escaped text *and* as
+  `structuredContent`. A page that would not fit ends early with
+  `truncated: true` and a `next_cursor`; a single result that would not fit
+  (a long decision, a capture) has its longest texts shortened (`…`; a
+  capture keeps its recent end), then its longest lists, and says
+  `truncated: true` and `truncated_note`. Routing fields (`id`,
+  `request_id`, `session_id`, `host`, `review_key`, `next_cursor`, `group`,
+  …) are never shortened. A result that still would not fit becomes a short
+  stub with its top-level routing fields and a note. Nothing is cut
+  silently.
+- **Pages vs. sources.** `truncated` says more pages remain. Whether the
+  pages hold everything is separate: `list_decisions` reads at most 200
+  items per host and says `source_complete: false` (with `source_note`, and
+  the host's `more_than_listed` or `unavailable`) when a host had more or
+  could not read a source.
+- **Groups and agents.** A `get_home` group is `project · host`; two
+  checkouts with the same name on one host get a short id suffix
+  (`tend · mini #1a2b3c4d`) so they stay apart. A unit's `host` and
+  `session_id` come from the same agent (its focus, else its source), so
+  they can be passed to `capture_agent` together.
+
+On a 160-agent fleet with 40 waiting decisions (the test fixture), every
+tool result is under 24 KB on the wire; before, `operate`'s `get_home` was
+about 770 KB, `list_hosts` about 1.9 MB and `list_decisions` with `limit: 3`
+about 20 KB.
 
 Each tool call runs the existing route in-process with the client's own
 token, so every check, scope gate, idempotency rule, redaction and audit line
