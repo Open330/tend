@@ -15,6 +15,7 @@ mod config_sync_cmd;
 mod daemon;
 mod dashboard_cmd;
 mod decision_record;
+mod dismiss_seen;
 mod doctor;
 mod doctor_report;
 mod fleet_cli;
@@ -177,6 +178,14 @@ enum Cmd {
         /// Codex rollout, the screen, a timer, …); `~` marks a heuristic.
         #[arg(short, long, conflicts_with = "json")]
         verbose: bool,
+        /// Fold every Older and Unknown row you have seen, with a receipt per
+        /// row. Nothing is answered or closed; a row comes back on its own
+        /// when it changes. Prints the batch to undo.
+        #[arg(long, conflicts_with_all = ["all", "flat", "expand_turn", "verbose", "undo_dismiss"])]
+        dismiss_seen: bool,
+        /// Bring back the rows one `--dismiss-seen` folded.
+        #[arg(long, value_name = "BATCH", conflicts_with_all = ["all", "flat", "expand_turn", "verbose"])]
+        undo_dismiss: Option<String>,
     },
     /// Print a one-liner status suitable for tmux `status-right`.
     #[command(hide = true)]

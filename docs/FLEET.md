@@ -232,6 +232,30 @@ heartbeats, use tools, and finish an ordinary turn while the project stays snooz
 Returning cards show the reason. Both actions expire by the earlier of the
 card's deadline and 30 days.
 
+**Dismiss seen** folds the Older and Unknown rows you have already looked at.
+It is one step, from `tend status --dismiss-seen` or the **Dismiss seen**
+button under Home's Older fold on the Mac and the dashboard. Nothing is
+answered, closed or withdrawn. Each row is bound to the revision you saw:
+
+- an Older card to its generation and body;
+- an Unknown agent (Working, but no longer vouched for) to its last activity
+  and state.
+
+New activity gives a new revision, so the row comes back on its own. Every row
+gets a receipt: `dismissed`, or `kept` with a reason (for example `changed
+since shown`). The command also prints a batch ID.
+`tend status --undo-dismiss BATCH` brings back the rows that batch still hides.
+`tend status` counts folded rows as `Dismissed (N)`. It offers the command
+while Older or Unknown rows show. The marks belong to the operator and are
+kept in the daemon's Later store. The Mac and dashboard buttons cover the
+Older cards on screen. Unknown agents are this host's and are dismissed from
+the terminal.
+
+```sh
+tend status --dismiss-seen          # receipts, then: Undo: tend status --undo-dismiss 3f9c0a1b2d4e
+tend status --undo-dismiss 3f9c0a1b2d4e
+```
+
 When the selector contains only the controller's `local` node, Fleet watch
 delegates to the full native `tend watch` surface. There is no redundant host
 row, and all existing inspectors, tree/swarm modes, collaboration/mailbox,

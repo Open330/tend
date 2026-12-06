@@ -37,6 +37,8 @@ mod decisions;
 #[cfg(feature = "dashboard")]
 mod devices;
 #[cfg(feature = "dashboard")]
+pub(crate) mod dismiss_seen;
+#[cfg(feature = "dashboard")]
 pub(crate) mod home;
 #[cfg(feature = "dashboard")]
 mod oidc;

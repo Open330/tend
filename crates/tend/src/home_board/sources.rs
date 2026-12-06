@@ -105,6 +105,23 @@ impl HomeSources {
         self.later.snooze(board, actor, cards, raw).await
     }
 
+    /// Dismiss seen on this projected board: preview, dismiss or undo.
+    pub(crate) async fn dismiss_seen(
+        &self,
+        board: &Value,
+        agents: &[crate::state::Agent],
+        actor: &str,
+        request: super::dismiss::Request,
+    ) -> Result<super::dismiss::Outcome, String> {
+        use super::dismiss::Request;
+        let rows = super::later::seen_rows(board, agents);
+        match request {
+            Request::Preview => Ok(super::later::seen_preview(&rows)),
+            Request::Dismiss { targets } => self.later.dismiss_seen(actor, &rows, targets).await,
+            Request::Undo { batch } => self.later.undo_seen(actor, &batch).await,
+        }
+    }
+
     pub(crate) async fn record_later(
         &self,
         board: &Value,

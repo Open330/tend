@@ -141,20 +141,28 @@ pub(super) async fn main(args: Args) -> Result<()> {
             flat,
             json,
             verbose,
+            dismiss_seen,
+            undo_dismiss,
         } => {
-            // A person's first look starts Tend's daemon; a script or widget
-            // (`--json`, redirected) still gets the plain "not reachable" error.
-            if !json && start::interactive() {
-                super::status_handlers::start_daemon_for_first_look(
-                    &client,
-                    &cfg,
-                    &socket,
-                    config_path.as_deref(),
-                    true,
-                )
-                .await?;
+            if dismiss_seen {
+                crate::dismiss_seen::dismiss(&client, json).await
+            } else if let Some(batch) = undo_dismiss {
+                crate::dismiss_seen::undo(&client, &batch, json).await
+            } else {
+                // A person's first look starts Tend's daemon; a script or widget
+                // (`--json`, redirected) still gets the plain "not reachable" error.
+                if !json && start::interactive() {
+                    super::status_handlers::start_daemon_for_first_look(
+                        &client,
+                        &cfg,
+                        &socket,
+                        config_path.as_deref(),
+                        true,
+                    )
+                    .await?;
+                }
+                cmd_status(&client, &cfg, theme, all, flat, json, verbose, expand_turn).await
             }
-            cmd_status(&client, &cfg, theme, all, flat, json, verbose, expand_turn).await
         }
         Cmd::StatusLine {
             pane,

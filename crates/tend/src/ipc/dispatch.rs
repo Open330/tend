@@ -318,6 +318,7 @@ fn route<'a>(
         }
         #[cfg(feature = "dashboard")]
         body @ (RequestBody::HomeTriage { .. }
+        | RequestBody::HomeDismissSeen { .. }
         | RequestBody::HomeWhy { .. }
         | RequestBody::HomeTurn { .. }
         | RequestBody::HomeLater { .. }) => Box::pin(decisions::handle(ctx, conn, turn, body)),

@@ -1109,11 +1109,13 @@ struct FleetTurnSummary: Decodable, Equatable, Sendable {
     let cards: [String: Card]
     var bulkOlder: Bool? = nil
     var olderSuggestions: Bool? = nil
+    var dismissSeen: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
         case cards, counts
         case bulkOlder = "bulk_older"
         case olderSuggestions = "older_suggestions"
+        case dismissSeen = "dismiss_seen"
     }
 }
 
@@ -1167,6 +1169,7 @@ struct TendIPCResponse: Decodable, Sendable {
     var homeTurn: TendLenient<FleetTurnSummary>? = nil
     var homeTriage: [TurnTriageReceipt]? = nil
     var homeOlder: TendLenient<TendOlderOutcome>? = nil
+    var homeDismissSeen: TendLenient<TendDismissOutcome>? = nil
     let decisionHistory: TendLenient<TendDecisionHistory>?
     /// `review_evidence_diff`'s answer (`review_evidence_diff_v1`).
     var reviewEvidenceDiff: TendLenient<TendReviewEvidence>? = nil
@@ -1200,6 +1203,7 @@ struct TendIPCResponse: Decodable, Sendable {
         case homeTurn = "home_turn"
         case homeTriage = "home_triage"
         case homeOlder = "home_older"
+        case homeDismissSeen = "home_dismiss_seen"
         case decisionHistory = "decision_history"
         case reviewEvidenceDiff = "review_evidence_diff"
         case workRecord = "work_record"
@@ -1784,6 +1788,16 @@ actor TendIPCClient {
             throw TendIPCError.server(String(localized: "Missing triage receipts"))
         }
         return receipts
+    }
+
+    func homeDismissSeen(_ request: TendDismissRequest) async throws -> TendDismissOutcome {
+        let response = try await call([
+            "protocol": Self.protocolVersion, "kind": "home_dismiss_seen", "request": request.wire,
+        ], timeout: 35)
+        guard let outcome = response.homeDismissSeen?.value else {
+            throw TendIPCError.server(String(localized: "Tend could not read the Dismiss seen receipt."))
+        }
+        return outcome
     }
 
     func homeOlder(_ request: TendOlderRequest) async throws -> TendOlderOutcome {

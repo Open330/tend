@@ -868,6 +868,7 @@ export function fromServerBoard(server, { history = null, filter = {}, now = Dat
     turnTargeting: server?.person_targeting === true,
     bulkOlder: server?.bulk_older === true,
     olderSuggestions: server?.older_suggestions === true,
+    dismissSeen: server?.dismiss_seen === true,
     allTurn,
     scheduled: scheduled.filter((item) => (!filter.host || filter.host === local?.alias)
       && (!filter.project || item.project === filter.project)),

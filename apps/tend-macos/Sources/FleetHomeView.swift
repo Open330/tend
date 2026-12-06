@@ -23,6 +23,7 @@ struct FleetHomeView: View {
     @State private var quickLook: FleetQuickLookTarget?
     @State private var showsReview = false
     @State private var suggestedOlder: TendOlderOutcome?
+    @StateObject private var dismissSeen = TendDismissSeenModel()
     @State private var olderSelection: [TendOlderSelection]?
     @State private var showsLeftovers = false
     /// The daemon's decision queue, read while Home is on screen. The
@@ -755,6 +756,15 @@ struct FleetHomeView: View {
                                 olderSelection = selection
                             } : nil,
                             suggestOlder: decisionFeed.turn?.olderSuggestions == true ? suggestOlder : nil,
+                            dismissSeen: lane == .needsYou && decisionFeed.turn?.dismissSeen == true ? dismissSeen : nil,
+                            performDismissSeen: { request in
+                                Task {
+                                    await dismissSeen.run(request) { try await model.client.homeDismissSeen($0) } reload: {
+                                        await decisionFeed.loadTurn(model.client)
+                                        await decisionFeed.load(model.client)
+                                    }
+                                }
+                            },
                             waiting: lane == .needsYou ? waiting : [],
                             outside: { id in
                                 guard let card = turn[id]?.outside else { return nil }
@@ -860,6 +870,8 @@ struct FleetLaneColumn: View {
     var olderFYI: FleetFYIGroup?
     var previewOlder: (([TendOlderSelection], TendOlderOutcome?) -> Void)?
     var suggestOlder: (@MainActor (TendOlderRequest) async throws -> TendOlderOutcome)?
+    var dismissSeen: TendDismissSeenModel?
+    var performDismissSeen: (TendDismissRequest) -> Void = { _ in }
     var waiting: [FleetDecision] = []
     var outside: (String) -> TendOutsideAction? = { _ in nil }
     var triageCards: [String: FleetTurnSummary.Card] = [:]
@@ -1070,6 +1082,13 @@ struct FleetLaneColumn: View {
                         }
                         if let suggestOlder, selection.count >= 5 {
                             TendOlderSuggestion(selection: selection, perform: suggestOlder, review: { previewOlder?(selection, $0) })
+                        }
+                        if let dismissSeen {
+                            TendDismissSeenRow(
+                                model: dismissSeen,
+                                targets: olderItems.compactMap { triageCards[$0.id]?.dismissTarget },
+                                perform: performDismissSeen
+                            )
                         }
                         if !olderItems.isEmpty {
                             DisclosureGroup("Older (\(olderItems.count))") {

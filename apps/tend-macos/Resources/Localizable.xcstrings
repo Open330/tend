@@ -1831,6 +1831,26 @@
         }
       }
     },
+    "%lld dismissed until they change" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld개를 바뀔 때까지 접었어요"
+          }
+        }
+      }
+    },
+    "%lld dismissed until they change · %lld kept" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$lld개를 바뀔 때까지 접었어요 · %2$lld개는 그대로"
+          }
+        }
+      }
+    },
     "%lld empty sessions" : {
       "localizations" : {
         "ko" : {
@@ -3167,6 +3187,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "%lld개 연결됨"
+          }
+        }
+      }
+    },
+    "%lld brought back" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld개를 다시 표시했어요"
           }
         }
       }
@@ -11069,6 +11099,16 @@
         }
       }
     },
+    "Fold these Older items until they change. Nothing is answered or closed." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "바뀔 때까지 오래된 항목을 접어 둡니다. 답하거나 닫지는 않아요."
+          }
+        }
+      }
+    },
     "Folder" : {
       "localizations" : {
         "ko" : {
@@ -13214,6 +13254,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "이 창으로 돌아올 때마다 Tend가 다시 확인합니다. 둘러보는 데 필요한 항목은 없습니다."
+          }
+        }
+      }
+    },
+    "Tend could not read the Dismiss seen receipt." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tend가 ‘확인한 항목 접기’ 결과를 읽지 못했어요."
           }
         }
       }
@@ -17421,6 +17471,16 @@
         }
       }
     },
+    "Restored" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "다시 표시"
+          }
+        }
+      }
+    },
     "Restoring…" : {
       "localizations" : {
         "ko" : {
@@ -21298,6 +21358,16 @@
         }
       }
     },
+    "Undo" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "되돌리기"
+          }
+        }
+      }
+    },
     "Unified" : {
       "localizations" : {
         "ko" : {
@@ -23881,6 +23951,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "플릿 작업 배치"
+          }
+        }
+      }
+    },
+    "Dismiss seen (%lld)" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "확인한 항목 접기 (%lld)"
+          }
+        }
+      }
+    },
+    "Dismissed" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "접음"
           }
         }
       }
