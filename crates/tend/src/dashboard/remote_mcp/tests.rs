@@ -288,7 +288,7 @@ async fn metadata_names_the_public_origin() {
     );
     assert_eq!(
         server["grant_types_supported"],
-        json!(["authorization_code"])
+        json!(["authorization_code", "refresh_token"])
     );
 }
 
@@ -319,6 +319,23 @@ async fn an_unauthenticated_call_points_at_the_metadata() {
 }
 
 #[tokio::test]
+async fn secret_method_clients_register_as_public_pkce_clients() {
+    let app = router(state_with(true));
+    let reply = post_json(
+        &app,
+        "/oauth/register",
+        None,
+        &json!({"redirect_uris": [REDIRECT], "token_endpoint_auth_method": "client_secret_post"}),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::CREATED);
+    let body: Value = serde_json::from_str(&reply.text).unwrap();
+    assert_eq!(body["token_endpoint_auth_method"], "none");
+    let oidc = get(&app, "/.well-known/openid-configuration").await;
+    assert_eq!(oidc.status, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn registration_refuses_unsafe_clients() {
     let app = router(state_with(true));
     for body in [
@@ -326,7 +343,7 @@ async fn registration_refuses_unsafe_clients() {
         json!({"redirect_uris": ["http://client.example/cb"]}),
         json!({"redirect_uris": ["https://client.example/cb#frag"]}),
         json!({"redirect_uris": ["javascript:alert(1)"]}),
-        json!({"redirect_uris": [REDIRECT], "token_endpoint_auth_method": "client_secret_basic"}),
+        json!({"redirect_uris": [REDIRECT], "token_endpoint_auth_method": "private_key_jwt"}),
         json!({"redirect_uris": [REDIRECT], "grant_types": ["client_credentials"]}),
     ] {
         let reply = post_json(&app, "/oauth/register", None, &body).await;
