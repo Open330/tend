@@ -5,8 +5,9 @@ It draws the first-run dialogs real Claude Code drew (dialogs/*.txt, held to
 Tend's matchers by a Rust test) and waits for the keys a person presses:
 Enter for the theme and the security notes, Down then Enter for "Yes, I trust
 this folder" (Enter alone picks "No, exit" and quits, as the real one does).
-Then it takes the task's prompt, writes greeting.txt and, like real agents,
-leaves it uncommitted, so the person meets Commit Them before Create PR.
+Then it takes the task's prompt, asks permission to create greeting.txt
+(Enter picks "Yes"), writes it and, like real agents, leaves it uncommitted,
+so the person meets Commit Them before Create PR.
 
 run.sh installs it with @TEND@ (the app's own tend), @DIALOGS@ and @EVENTS@
 filled in. Each screen it draws and each answer is a line in @EVENTS@, which
@@ -29,6 +30,8 @@ TEND = "@TEND@"
 DIALOGS = Path("@DIALOGS@")
 EVENTS = Path("@EVENTS@")
 DOWN = b"\x1b[B"
+# How long the task "works" before it asks for permission to write.
+WORK_SECONDS = 6
 UP = b"\x1b[A"
 
 args = sys.argv[1:]
@@ -131,6 +134,18 @@ try:
                 line += pressed
     event("prompt")
     record("user_prompt_submit", prompt=PROMPT)
+    # It works a moment, then asks to create the file, as Claude does
+    # without bypass: the permission dialog comes after Start's dialogs
+    # were answered and Tend went back to the task (C9-B), so the person
+    # meets it on Home and answers it through Answer in Agent.
+    draw("Claude Code\n─────────────────\n> " + PROMPT + "\n\n✻ Thinking…\n")
+    time.sleep(WORK_SECONDS)
+    record("pre_tool_use", tool_name="Write")
+    # What Claude's PermissionRequest hook (notify only, `tend init`) sends
+    # as its dialog opens.
+    record("permission_notice", tool_name="Write")
+    dialog("claude-permission")
+    record("post_tool_use", tool_name="Write")
     (project / "greeting.txt").write_text("Hello from Tend.\n")
     record("stop", last_assistant_message=RESULT)
 finally:

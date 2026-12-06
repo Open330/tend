@@ -6,9 +6,12 @@ import XCTest
 ///
 ///   Start task → type the task, pick the folder → "Answer it in the agent's
 ///   tab" → What you'll see next → separate worktree → Start → the agent's
-///   tab shows the provider's first-run dialogs (a stand-in Claude draws the
-///   captured real ones) → answer each in the pane → the result on Home →
-///   Accept → Create PR… → Commit Them → Create PR (stand-in gh) → Clean up.
+///   tab opens attached and focused (C9-B handoff), showing the provider's
+///   first-run dialogs (a stand-in Claude draws the captured real ones) →
+///   type each answer → back on Home in the task's panel by itself → the
+///   permission to write: Answer in Agent → Enter → back again → the
+///   result → Accept → Create PR… → Commit Them → Create PR (stand-in gh)
+///   → Clean up.
 ///
 /// Every phase is timed from launch, and every click and key the person
 /// makes is counted. scripts/mac-first-run/run.sh prepares the runner (clean
@@ -24,6 +27,7 @@ final class FirstRunTimingTests: XCTestCase {
     private var keys = 0
     private var notes: [String] = []
     private var env: [String: String] { ProcessInfo.processInfo.environment }
+    private var events = ""
 
     func testMeasuredFirstRun() throws {
         guard let appPath = env["MAC_FIRST_RUN_APP"], let project = env["MAC_FIRST_RUN_PROJECT"],
@@ -31,6 +35,7 @@ final class FirstRunTimingTests: XCTestCase {
         else {
             throw XCTSkip("run through scripts/mac-first-run/run.sh (CI only)")
         }
+        self.events = events
         let draft = "Write a greeting in greeting.txt"
         continueAfterFailure = false
         app = XCUIApplication(url: URL(fileURLWithPath: appPath))
@@ -101,65 +106,72 @@ final class FirstRunTimingTests: XCTestCase {
         click(startButton)
         phase("start")
 
-        // The agent's tab and the provider's first-run dialogs, answered in
-        // the pane the way a person does.
+        // C9-B (a): Start opens the agent's tab as a handoff, attached and
+        // focused: the person types the answers at once (no Click to Type)
+        // and, once the dialogs are answered, Tend takes them back to the
+        // task's panel on Home (no click on Home).
         require(waitEvent(events, "show claude-theme", 90), "the agent never drew its first-run dialog")
         phase("first_dialog_drawn")
-        if seesText("Choose the text style that looks best", 20) {
-            phase("first_dialog_in_app")
-        } else {
-            note("the app did not show the agent's first dialog within 20 s")
-        }
+        // The attached terminal draws the dialog; its text is not in the
+        // accessibility tree (the read-only preview's was), so the
+        // screenshot shows it.
+        requireHandoff("Start")
         shot("first-dialog")
-        let typeHere = app.buttons["Click to Type"]
-        if typeHere.waitForExistence(timeout: 15) {
-            click(typeHere)
-            sleep(2)
-        } else {
-            note("no Click to Type on the agent's tab")
-        }
-        for (dialog, presses) in [
+        answer([
             ("claude-theme", [XCUIKeyboardKey.return]),
             ("claude-security", [.return]),
             ("claude-trust", [.downArrow, .return]),
-        ] {
-            require(waitEvent(events, "show \(dialog)", 30), "\(dialog) was never drawn")
-            for press in presses {
-                app.typeKey(press, modifierFlags: []); keys += 1
-                usleep(400_000)
-            }
-            if !waitEvent(events, "answered \(dialog)", 10) {
-                // Focus may be elsewhere: click into the pane once, as a
-                // person would, and answer again.
-                note("\(dialog): the keys did not reach the pane; clicked into it")
-                shot("\(dialog)-unfocused")
-                click(app.windows.firstMatch)
-                for press in presses {
-                    app.typeKey(press, modifierFlags: []); keys += 1
-                    usleep(400_000)
-                }
-                require(waitEvent(events, "answered \(dialog)", 10), "could not answer \(dialog) in the agent's tab")
-            }
-            phase("answered_\(dialog)")
-        }
+        ])
         require(waitEvent(events, "prompt", 60), "the task's prompt never reached the agent")
         phase("prompt_reached")
+        // Accept on Home opens the task's panel; so does the handoff's return.
+        let panel = app.buttons.matching(NSPredicate(format: "identifier == %@ AND label == %@", "xmark", "Close")).firstMatch
+        require(waitGone(element("tend.dialogHandoff.bar"), 30) && panel.waitForExistence(timeout: 10),
+                "answering the startup dialogs did not return to the task's panel on Home")
+        phase("returned_after_startup")
+        shot("returned")
+
+        // C9-B (b): a later dialog (the permission to write greeting.txt)
+        // is met on Home: Answer in Agent takes the person to it, typing,
+        // and back to the task once it is answered.
+        require(waitEvent(events, "show claude-permission", 60), "the agent never asked permission to write")
+        let answerInAgent = app.buttons.matching(NSPredicate(
+            format: "identifier IN %@", ["tend.task.answerDialog", "tend.home.answerDialog"]
+        )).firstMatch
+        require(answerInAgent.waitForExistence(timeout: 30), "Home showed no Answer in Agent for the permission dialog")
+        phase("permission_on_home")
+        shot("permission-on-home")
+        click(answerInAgent)
+        requireHandoff("Answer in Agent")
+        answer([("claude-permission", [XCUIKeyboardKey.return])])
         require(waitEvent(events, "result", 60), "the agent never filed its result")
         phase("agent_done")
+        require(waitGone(element("tend.dialogHandoff.bar"), 30) && panel.waitForExistence(timeout: 10),
+                "answering the permission did not return to the task's panel on Home")
+        phase("returned_after_permission")
 
-        // Home: the result, Accept.
-        // The sidebar's Home (the tab bar has a "Home" tab too).
-        let home = app.buttons.matching(identifier: "house").firstMatch
-        if home.waitForExistence(timeout: 10) { click(home) } else { click(app.buttons["Home"].firstMatch) }
-        let accept = app.buttons["Accept result"].firstMatch
-        require(accept.waitForExistence(timeout: 120), "the result never showed on Home")
+        // The result, in the task's panel.
+        var accept = app.buttons["Accept result"].firstMatch
+        if !accept.waitForExistence(timeout: 120) {
+            note("the task's panel showed no Accept result: closed it and looked on the board")
+            click(panel)
+            accept = app.buttons["Accept result"].firstMatch
+        }
+        require(accept.waitForExistence(timeout: 60), "the result never showed on Home")
         phase("result_on_home")
         shot("result")
+        if !waitHittable(accept, 5) {
+            // The result's Accept in the panel the handoff returned to is
+            // not reachable here: Accept it on its card on the board.
+            note("the task panel's Accept result was not hittable at \(accept.frame): closed the panel and accepted on the board")
+            click(panel)
+            accept = app.buttons["Accept result"].firstMatch
+            require(accept.waitForExistence(timeout: 30), "the result is not on the board")
+        }
         click(accept)
         let createPR = app.buttons["Create PR…"].firstMatch
         // Accept on Home opens the task's panel, where Create PR… is (the
         // card itself moves to Recent activity).
-        let panel = app.buttons.matching(NSPredicate(format: "identifier == %@ AND label == %@", "xmark", "Close")).firstMatch
         if panel.waitForExistence(timeout: 5) {
             note("Accept opened the task's panel: no click on its Recent activity card (1 click saved)")
         } else {
@@ -170,6 +182,13 @@ final class FirstRunTimingTests: XCTestCase {
         }
         require(createPR.waitForExistence(timeout: 60), "no Create PR… after Accept")
         phase("accepted")
+        // The finish row names the patch Accept bound (C9-B lead nit).
+        let bound = element("tend.taskFinish.boundPatch")
+        if bound.waitForExistence(timeout: 10) {
+            note("finish row: \(bound.value as? String ?? bound.label)")
+        } else {
+            note("the finish row names no bound patch")
+        }
         // C8-C: the task panel floats over the board here (the narrow
         // window), the case where its controls were not hittable. The
         // board under it is out of the accessibility tree; Close is not.
@@ -233,6 +252,36 @@ final class FirstRunTimingTests: XCTestCase {
         // (not the person's work: a check, off the click count).
         if panel.exists { panel.click() }
         require(waitHittable(laneControl, 10), "the board's Your turn filter did not come back to accessibility after closing the panel")
+    }
+
+    // MARK: - The handoff
+
+    /// The agent's tab is in front, its Live Pane attached (typing, not the
+    /// preview) and the handoff bar says Tend will come back.
+    private func requireHandoff(_ how: String) {
+        require(seesText("Fitted · Interactive", 30), "\(how) did not open the agent's terminal attached (Click to Type was needed)")
+        require(element("tend.dialogHandoff.bar").waitForExistence(timeout: 5), "\(how) opened the agent's tab without the handoff")
+        if app.buttons["Click to Type"].exists { note("\(how): Click to Type still showed") }
+        // The terminal takes the keyboard a moment after it is attached.
+        usleep(800_000)
+        phase("handoff_\(how == "Start" ? "start" : "action")")
+    }
+
+    /// Answers each dialog with its keys, in the focused terminal. A key
+    /// that does not reach it fails the run: the handoff promised focus.
+    private func answer(_ dialogs: [(String, [XCUIKeyboardKey])]) {
+        for (dialog, presses) in dialogs {
+            require(waitEvent(events, "show \(dialog)", 30), "\(dialog) was never drawn")
+            for press in presses {
+                app.typeKey(press, modifierFlags: []); keys += 1
+                usleep(400_000)
+            }
+            if !waitEvent(events, "answered \(dialog)", 10) {
+                shot("\(dialog)-unfocused")
+                require(false, "\(dialog): the keys did not reach the agent's terminal (it was not focused)")
+            }
+            phase("answered_\(dialog)")
+        }
     }
 
     // MARK: - The person's hands

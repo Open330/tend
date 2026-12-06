@@ -1,6 +1,96 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "Accepted without a complete patch" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "완전한 패치 없이 수락됨"
+          }
+        }
+      }
+    },
+    "Answer in Agent" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "에이전트에서 답하기"
+          }
+        }
+      }
+    },
+    "Answer the dialog below. Tend takes you back to the task when it is answered." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "아래 대화상자에 답하세요. 답하면 Tend가 작업으로 돌려보냅니다."
+          }
+        }
+      }
+    },
+    "Could not attach the agent's terminal. %@" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "에이전트 터미널을 연결하지 못했습니다. %@"
+          }
+        }
+      }
+    },
+    "Keep this tab open after the dialog is answered" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "대화상자에 답한 뒤에도 이 탭에 머뭅니다"
+          }
+        }
+      }
+    },
+    "Open the agent's terminal at the dialog, ready to type; Tend returns here when it is answered" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "대화상자가 떠 있는 에이전트 터미널을 바로 입력할 수 있게 엽니다. 답하면 Tend가 이곳으로 돌아옵니다"
+          }
+        }
+      }
+    },
+    "Open the agent's terminal at the dialog, ready to type; Tend returns to the task when it is answered" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "대화상자가 떠 있는 에이전트 터미널을 바로 입력할 수 있게 엽니다. 답하면 Tend가 작업으로 돌아옵니다"
+          }
+        }
+      }
+    },
+    "Patch %@" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "패치 %@"
+          }
+        }
+      }
+    },
+    "Patch %@ · result %llu" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "패치 %1$@ · 결과 %2$llu"
+          }
+        }
+      }
+    },
     "Stale": {
       "localizations": {
         "ko": {
@@ -97,6 +187,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "프로젝트 미루기가 종료되었습니다."
+          }
+        }
+      }
+    },
+    "Stay Here" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "여기 머물기"
           }
         }
       }

@@ -304,7 +304,8 @@ extension AppModel {
     func openStartedAgent(
         _ result: TendAgentStartResult,
         hostAlias: String,
-        excluding existingPanes: Set<TendWatchPaneIdentity>
+        excluding existingPanes: Set<TendWatchPaneIdentity>,
+        handsOffDialogs: Bool = false
     ) async {
         for delay in TendPendingAgentTab.refreshDelays {
             try? await Task.sleep(for: .seconds(delay))
@@ -318,6 +319,11 @@ extension AppModel {
                 panes: panes.filter { !existingPanes.contains($0) },
                 sessionIDs: Set(sessions.map(\.id))
             ) {
+                // A task's agent: its startup dialogs are answered in the
+                // tab with the terminal focused, then back to the task.
+                if handsOffDialogs, case .pane(let pane) = selection {
+                    beginStartHandoff(pane)
+                }
                 agentLauncher.pendingEditor = selection
                 return
             }

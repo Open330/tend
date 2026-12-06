@@ -7,6 +7,9 @@ struct FleetHomeView: View {
     let model: AppModel
     @ObservedObject var homeBoard: FleetHomeBoard
     private let pendingMessageID: String?
+    /// A task whose panel opens once: where a provider-dialog handoff
+    /// returns the person (`AppModel.pendingHomeUnitID`).
+    private let pendingUnitID: String?
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var selectedID: String?
@@ -52,10 +55,14 @@ struct FleetHomeView: View {
     /// `presentsReview` opens with the Review sheet up: for the off-screen
     /// design capture, which cannot press the toolbar button.
     /// `selecting` opens with that unit's inspector up, for the same capture.
-    init(model: AppModel, homeBoard: FleetHomeBoard, presentsReview: Bool = false, selecting: String? = nil, pendingMessageID: String? = nil) {
+    init(
+        model: AppModel, homeBoard: FleetHomeBoard, presentsReview: Bool = false, selecting: String? = nil,
+        pendingMessageID: String? = nil, pendingUnitID: String? = nil
+    ) {
         self.model = model
         self.homeBoard = homeBoard
         self.pendingMessageID = pendingMessageID
+        self.pendingUnitID = pendingUnitID
         _decisionFeed = ObservedObject(wrappedValue: homeBoard.decisionFeed)
         _showsReview = State(initialValue: presentsReview)
         _selectedID = State(initialValue: selecting)
@@ -546,6 +553,15 @@ struct FleetHomeView: View {
                 model.pendingYourTurnMessageID = nil
             }
         }
+        .task(id: pendingUnitID) {
+            guard let pendingUnitID else { return }
+            if model.pendingHomeUnitID == pendingUnitID { model.pendingHomeUnitID = nil }
+            // Back from answering a provider dialog: the task, whatever the
+            // filters hide.
+            hostFilter = nil
+            projectFilter = nil
+            selectedID = pendingUnitID
+        }
         .onExitCommand { selectedID = nil }
         // Display filters hide units; they are not gone. Prune review marks
         // against the whole board.
@@ -793,6 +809,7 @@ struct FleetHomeView: View {
                             selectedID: selectedID,
                             select: { id in selectedID = selectedID == id ? nil : id },
                             open: peek,
+                            answerDialog: lane == .needsYou ? { model.answerProviderDialog($0) } : nil,
                             reviewedCount: lane == .finished ? reviewedCount : 0,
                             showsReviewed: $showsReviewed,
                             cardSpace: animatesMoves ? cardSpace : nil,
@@ -844,6 +861,7 @@ extension FleetHomeView: @MainActor Equatable {
     /// re-evaluates Home whenever ContentView redraws (every model publish).
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.model === rhs.model && lhs.homeBoard === rhs.homeBoard && lhs.pendingMessageID == rhs.pendingMessageID
+            && lhs.pendingUnitID == rhs.pendingUnitID
     }
 }
 
@@ -886,6 +904,9 @@ struct FleetLaneColumn: View {
     let selectedID: String?
     let select: (String) -> Void
     let open: (TendHostedAgent) -> Void
+    /// Answer in Agent, for a unit whose agent waits on a provider dialog
+    /// (`TendDialogHandoff`).
+    var answerDialog: ((TendHostedAgent) -> Void)?
     var reviewedCount = 0
     @Binding var showsReviewed: Bool
     /// Set when cards should glide between lanes.
@@ -1223,6 +1244,15 @@ struct FleetLaneColumn: View {
                 later(decision.id)
             case .work(let work):
                 workCard(work)
+                if let answerDialog, let target = TendDialogHandoff.target(work) {
+                    // One step to the provider's dialog, typing; Tend
+                    // returns to this task once it is answered (C9-B).
+                    Button("Answer in Agent") { answerDialog(target) }
+                        .buttonStyle(.tendPrimary)
+                        .controlSize(.small)
+                        .help("Open the agent's terminal at the dialog, ready to type; Tend returns here when it is answered")
+                        .accessibilityIdentifier("tend.home.answerDialog")
+                }
                 later(work.id)
             }
         }

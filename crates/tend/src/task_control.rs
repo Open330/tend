@@ -525,13 +525,23 @@ fn status_answer(show: &crate::ipc::WorkShow) -> serde_json::Value {
 
     let run = show.run.as_ref().map(|run| run.generation);
     let owner = show.record.is_some();
+    let newest = show.reviews.last();
     let accepted = show.record.as_ref().is_some_and(|record| record.metadata.stage == crate::work::WorkStage::Done)
-        && show.reviews.last().is_some_and(|item| {
+        && newest.is_some_and(|item| {
             matches!(&item.target, ReviewTarget::Work { pipeline_generation, .. } if *pipeline_generation == run)
                 && item.disposition.as_ref().is_some_and(|disposition| disposition.kind == DispositionKind::Accepted)
                 && item.work_close.as_ref().is_some_and(|close| close.state == WorkCloseState::Done)
         });
-    serde_json::json!({ "accepted": accepted, "owner": owner })
+    let mut answer = serde_json::json!({ "accepted": accepted, "owner": owner });
+    // The patch Accept bound (its digest and result generation), so the
+    // finish row can name what Create PR will verify against.
+    if let Some(bound) = newest
+        .filter(|_| accepted)
+        .and_then(|item| item.disposition.as_ref()?.accepted_patch.as_ref())
+    {
+        answer["accepted_patch"] = serde_json::json!(bound);
+    }
+    answer
 }
 
 // The CLI returns a structured error when the branch reached its remote
@@ -648,6 +658,54 @@ mod tests {
             status_answer(&show(Some(record))),
             serde_json::json!({"accepted": false, "owner": true})
         );
+    }
+
+    /// An accepted task names the patch Accept bound, for the finish row;
+    /// a task not accepted names none.
+    #[test]
+    fn status_names_the_bound_patch_of_an_accepted_task() {
+        let record = |stage: &str| {
+            serde_json::from_value(serde_json::json!({
+                "identity": {"workspace_id": "app", "work_id": "TASK-1"},
+                "metadata": {"updated_at": "2026-12-01T00:00:00Z", "stage": stage},
+                "created_at": "2026-12-01T00:00:00Z",
+            }))
+            .unwrap()
+        };
+        let item = |accepted: bool| {
+            let mut item = serde_json::json!({
+                "id": "rev-1",
+                "target": {"kind": "work", "workspace": "app", "work": "TASK-1"},
+                "generation": 2,
+                "summary": "greeting.txt says hello",
+                "requested_at": "2026-12-01T00:00:00Z",
+                "requested_by": {"kind": "agent"},
+            });
+            if accepted {
+                item["disposition"] = serde_json::json!({
+                    "kind": "accepted",
+                    "by": {"kind": "user"},
+                    "at": "2026-12-01T00:01:00Z",
+                    "accepted_patch": {"digest": "ab12cd34ef56ab12", "generation": 2, "checkout_digest": "ff00"},
+                });
+                item["work_close"] =
+                    serde_json::json!({"state": "done", "at": "2026-12-01T00:01:00Z"});
+            }
+            serde_json::from_value(item).unwrap()
+        };
+        let show = |stage: &str, accepted: bool| crate::ipc::WorkShow {
+            record: Some(record(stage)),
+            run: None,
+            reviews: vec![item(accepted)],
+            reviews_more: false,
+            reviews_error: None,
+        };
+        let answer = status_answer(&show("done", true));
+        assert_eq!(answer["accepted"], true);
+        assert_eq!(answer["accepted_patch"]["digest"], "ab12cd34ef56ab12");
+        assert_eq!(answer["accepted_patch"]["generation"], 2);
+        let open = status_answer(&show("review", false));
+        assert_eq!(open, serde_json::json!({"accepted": false, "owner": true}));
     }
 
     fn request() -> TaskStartRequest {

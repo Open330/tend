@@ -497,9 +497,19 @@ struct FleetBlockerAction: View {
                 if status.isLimited {
                     TendAgentPrimaryActionButton(model: model, target: TendAgentActionTarget(hosted))
                 }
-                Button("Open Pane") { open(hosted) }
-                    .buttonStyle(.tendSecondary)
-                    .help("Use Click to Type to enter interactive mode")
+                if TendDialogHandoff.isProviderDialog(hosted) {
+                    // The provider draws this dialog in its terminal: go
+                    // there typing, and back to the task once it is
+                    // answered (C9-B).
+                    Button("Answer in Agent") { model.answerProviderDialog(hosted) }
+                        .buttonStyle(.tendPrimary)
+                        .help("Open the agent's terminal at the dialog, ready to type; Tend returns to the task when it is answered")
+                        .accessibilityIdentifier("tend.task.answerDialog")
+                } else {
+                    Button("Open Pane") { open(hosted) }
+                        .buttonStyle(.tendSecondary)
+                        .help("Use Click to Type to enter interactive mode")
+                }
             } else if hosted.pane == nil, hosted.host.local, model.isConnected {
                 Button("Open Agent") { open(hosted) }
                     .buttonStyle(.tendSecondary)

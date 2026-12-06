@@ -213,6 +213,16 @@ wrapping. **Click to Type** attaches the exact pane in place, swaps the panel to
 an interactive Ghostty surface, and focuses it for immediate keyboard input.
 Raw bytes are intentionally not exposed in Live Pane.
 
+**Provider-dialog handoff.** When a task's agent waits on a dialog its provider
+draws in the terminal (first-run setup, sign-in, folder or settings trust, a
+tool permission), its Home card and task panel offer **Answer in Agent**: the
+agent's tab opens with its Live Pane already attached and focused, and once the
+dialog stays answered for a moment Tend brings Home back with that task's panel
+open. A task's Start opens its agent the same way for the startup dialogs.
+**Stay Here** on the tab's handoff bar keeps the tab; going to another tab ends
+the handoff without pulling you back. The finish row (Create PR…, Clean up…)
+names the patch Accept bound by its short digest and result generation.
+
 Shells and monitored panes are workspace modules. They participate in
 preview/pin tabs and can be detached into independent macOS windows. Attaching
 from Live Watch runs the bundled `tend fleet attach` inside a tendd-owned PTY
