@@ -250,7 +250,8 @@ extension AppModel {
     }
 
     /// Starts the task and, once its pane shows up, opens it, the same way
-    /// a new agent opens. Returns nil on success, else the failure (its
+    /// a new agent opens, attached and focused for its startup dialogs, and
+    /// back to the task on Home once they are answered (C9-B). Returns nil on success, else the failure (its
     /// message is shown in the box).
     @discardableResult
     func startTask(_ request: TendTaskStart.Request) async -> TendTaskStart.Failure? {
@@ -285,7 +286,9 @@ extension AppModel {
             if let opened = result.agentResult {
                 let hostAlias = localHostAlias
                 Task { [weak self] in
-                    await self?.openStartedAgent(opened, hostAlias: hostAlias, excluding: result.reused ? [] : existingPanes)
+                    await self?.openStartedAgent(
+                        opened, hostAlias: hostAlias, excluding: result.reused ? [] : existingPanes, handsOffDialogs: true
+                    )
                 }
             }
             return nil

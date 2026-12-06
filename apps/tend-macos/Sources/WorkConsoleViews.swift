@@ -738,16 +738,26 @@ private struct FleetPaneWorkspace: View {
                 }
                 .frame(minHeight: 180)
 
-                WatchLivePanePanel(
-                    pane: pane,
-                    model: model,
-                    attachedSessionID: attachedSessionID,
-                    startAttach: attachInPanel,
-                    stopAttach: stopPanelAttach,
-                    sessionExited: panelSessionExited
-                )
+                VStack(spacing: 0) {
+                    if model.dialogHandoffPane == pane.id {
+                        dialogHandoffBar
+                    }
+                    WatchLivePanePanel(
+                        pane: pane,
+                        model: model,
+                        attachedSessionID: attachedSessionID,
+                        startAttach: attachInPanel,
+                        stopAttach: stopPanelAttach,
+                        sessionExited: panelSessionExited
+                    )
+                }
                 .frame(minHeight: 200, idealHeight: 360)
             }
+        }
+        // A provider-dialog handoff (C9-B) lands here typing: the pane is
+        // attached at once, and the terminal takes the keyboard.
+        .task(id: model.dialogHandoffPane) {
+            if model.dialogHandoffPane == pane.id { attachInPanel() }
         }
         .onDisappear(perform: stopPanelAttach)
         // WS-D: ⌃⇧G Show Changes
@@ -805,6 +815,27 @@ private struct FleetPaneWorkspace: View {
             }
         }
         .font(TendType.detail)
+    }
+
+    /// Says where the handoff goes next, and lets the person stay.
+    private var dialogHandoffBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "arrow.uturn.backward.circle")
+                .foregroundStyle(.orange)
+            Text("Answer the dialog below. Tend takes you back to the task when it is answered.")
+                .font(TendType.detail)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button("Stay Here") { model.cancelDialogHandoff() }
+                .buttonStyle(.tendGhost)
+                .controlSize(.small)
+                .help("Keep this tab open after the dialog is answered")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.orange.opacity(0.08))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("tend.dialogHandoff.bar")
     }
 
     private func attachInPanel() {

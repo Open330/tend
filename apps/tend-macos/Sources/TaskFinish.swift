@@ -16,6 +16,10 @@ final class TaskFinishModel: ObservableObject {
 
     /// The task's newest result was accepted and closed it.
     @Published private(set) var accepted = false
+    /// The patch that Accept bound on the owning host (its digest and
+    /// result generation), shown on the finish row: Create PR verifies
+    /// against it. Nil from an older tendd.
+    @Published private(set) var acceptedPatch: TendReviewItem.AcceptedPatch?
     /// The host that said it holds the task's Work record, when the row
     /// had to ask (`TaskFinishRow.candidates`). Writes go only there.
     @Published private(set) var owner: TendFleetHostIdentity?
@@ -34,6 +38,26 @@ final class TaskFinishModel: ObservableObject {
     struct OwnerStatus: Decodable, Equatable {
         let accepted: Bool
         var owner: Bool?
+        var acceptedPatch: TendReviewItem.AcceptedPatch?
+
+        enum CodingKeys: String, CodingKey {
+            case accepted, owner
+            case acceptedPatch = "accepted_patch"
+        }
+
+        init(accepted: Bool, owner: Bool? = nil, acceptedPatch: TendReviewItem.AcceptedPatch? = nil) {
+            self.accepted = accepted
+            self.owner = owner
+            self.acceptedPatch = acceptedPatch
+        }
+
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            accepted = try values.decode(Bool.self, forKey: .accepted)
+            owner = try values.decodeIfPresent(Bool.self, forKey: .owner)
+            acceptedPatch = try? values.decodeIfPresent(TendReviewItem.AcceptedPatch.self, forKey: .acceptedPatch)
+        }
+
         var holdsRecord: Bool { owner == true || accepted }
         /// Said outright that it holds no record of this task. An older
         /// tendd never says so, and silence never does.
@@ -62,6 +86,7 @@ final class TaskFinishModel: ObservableObject {
         let decision = Self.owner(answers)
         adopt(owner: decision.owner)
         accepted = decision.accepted
+        acceptedPatch = decision.patch
         ambiguousOwners = decision.ambiguous
     }
 
@@ -82,14 +107,14 @@ final class TaskFinishModel: ObservableObject {
     /// hold one too, so then no host is the owner.
     nonisolated static func owner(
         _ answers: [(TendFleetHostIdentity, OwnerStatus?)]
-    ) -> (owner: TendFleetHostIdentity?, accepted: Bool, ambiguous: [String]) {
+    ) -> (owner: TendFleetHostIdentity?, accepted: Bool, ambiguous: [String], patch: TendReviewItem.AcceptedPatch?) {
         let holders = answers.compactMap { host, status in status.flatMap { $0.holdsRecord ? (host, $0) : nil } }
         let others = answers.filter { host, _ in !holders.contains { $0.0.alias == host.alias } }
         if holders.count == 1, let only = holders.first, others.allSatisfy({ $0.1?.deniesRecord == true }) {
-            return (only.0, only.1.accepted, [])
+            return (only.0, only.1.accepted, [], only.1.accepted ? only.1.acceptedPatch : nil)
         }
         let ambiguous = holders.count > 1 && holders.contains { $0.1.accepted }
-        return (nil, false, ambiguous ? holders.map(\.0.alias).sorted() : [])
+        return (nil, false, ambiguous ? holders.map(\.0.alias).sorted() : [], nil)
     }
 
     /// The host `check` last read, so a preview made against another one
@@ -104,13 +129,14 @@ final class TaskFinishModel: ObservableObject {
         }
         checkedHost = .some(host)
         if let host {
-            struct Status: Decodable { let accepted: Bool }
-            guard let status: Status = try? await model.client.taskFinish("status", identity: identity, host: host),
+            guard let status: OwnerStatus = try? await model.client.taskFinish("status", identity: identity, host: host),
                   !Task.isCancelled else { return }
             accepted = status.accepted
+            acceptedPatch = status.accepted ? status.acceptedPatch : nil
         } else {
             guard let newest = try? await model.client.newestTaskResult(identity), !Task.isCancelled else { return }
             accepted = newest.disposition?.kind == "accepted" && newest.workClose?.isDone == true
+            acceptedPatch = accepted ? newest.disposition?.acceptedPatch : nil
         }
     }
 
@@ -269,9 +295,20 @@ struct TaskFinishRow: View {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Image(systemName: "checkmark.circle.fill")
                             .foregroundStyle(.green)
-                        Text("Accepted on \(destination). This task is done.")
-                            .font(TendType.detail.weight(.medium))
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Accepted on \(destination). This task is done.")
+                                .font(TendType.detail.weight(.medium))
+                            // What Create PR verifies against: the patch
+                            // Accept bound, by its short digest.
+                            if let bound = finish.acceptedPatch?.shortLabel {
+                                Text(verbatim: bound)
+                                    .font(TendType.meta.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                                    .accessibilityIdentifier("tend.taskFinish.boundPatch")
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         if finish.loading { ProgressView().controlSize(.small) }
                         if remote == nil || owner?.mode == "control" {
                             Button("Create PR…") { Task { await finish.preview("pr", identity, host: remote, model: model) } }

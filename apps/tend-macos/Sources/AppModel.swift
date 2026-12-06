@@ -255,6 +255,16 @@ final class AppModel: ObservableObject {
     @Published private(set) var askSettingsStatus: String?
     @Published private(set) var askSettingsError: String?
     @Published var pendingYourTurnMessageID: String?
+    /// The task unit Home opens its panel for, once: where a provider-dialog
+    /// handoff returns the person (C9-B).
+    @Published var pendingHomeUnitID: String?
+    /// The pane a provider-dialog handoff attaches and focuses
+    /// (`answerProviderDialog`, a task's Start).
+    @Published var dialogHandoffPane: TendWatchPaneIdentity?
+    /// The handoff being followed; read every few hundred ms, so not
+    /// published.
+    var dialogHandoff: TendDialogHandoff?
+    var dialogHandoffTask: Task<Void, Never>?
     @Published private(set) var operatorMessages: [TendOperatorMessage] = []
     @Published private(set) var mailboxRevisions: [String: UInt64] = [:]
     @Published private(set) var isRefreshingInbox = false
