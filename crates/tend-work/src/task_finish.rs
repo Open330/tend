@@ -331,26 +331,48 @@ async fn check_pr_patch(
     if accepted.permits_preview(checkout) {
         return Ok(());
     }
-    let mut can_commit = false;
+    let head_check = filed::verify(checkout, head, head, accepted).await;
     if let Some(offer) = &preview.commit {
-        if !offer.plan.files.is_empty() {
-            can_commit = filed::verify(checkout, head, &offer.plan.tree, accepted)
+        if !offer.plan.files.is_empty()
+            && filed::verify(checkout, head, &offer.plan.tree, accepted)
                 .await
-                .is_ok();
-            if !can_commit {
-                preview.commit = None;
+                .is_err()
+        {
+            preview.commit = None;
+        }
+    }
+    if head_check.is_ok() {
+        return Ok(());
+    }
+    let can_commit = preview
+        .commit
+        .as_ref()
+        .is_some_and(|offer| !offer.plan.files.is_empty());
+    if !can_commit && preview.uncommitted {
+        if let Ok(Some(plan)) = task_commit::attributed_plan(checkout, head, &preview.title).await {
+            if !plan.files.is_empty()
+                && filed::verify(checkout, head, &plan.tree, accepted)
+                    .await
+                    .is_ok()
+            {
+                preview.commit = Some(CommitOffer {
+                    plan,
+                    token: String::new(),
+                });
             }
         }
     }
-    filed::verify(checkout, head, head, accepted)
-        .await
-        .map_err(|reason| {
-            if can_commit {
-                "Commit them first to put the accepted task patch on the branch.".into()
-            } else {
-                reason
-            }
-        })
+    head_check.map_err(|reason| {
+        if preview
+            .commit
+            .as_ref()
+            .is_some_and(|offer| !offer.plan.files.is_empty())
+        {
+            "Commit them first to put the accepted task patch on the branch.".into()
+        } else {
+            reason
+        }
+    })
 }
 
 /// The commands Create PR runs, so tests can stand in for `gh`.

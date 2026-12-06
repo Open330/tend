@@ -57,16 +57,23 @@ def seed(host):
     repo, tree, remote = (host.root / name for name in ("repo", "tree", "remote.git"))
     git(host, host.root, "init", "-q", "--bare", str(remote))
     git(host, host.root, "init", "-q", "-b", "main", str(repo))
-    commit = ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-q", "--allow-empty", "-m")
-    git(host, repo, *commit, "Base")
+    git(host, repo, "config", "user.name", "Fixture")
+    git(host, repo, "config", "user.email", "fixture@example.invalid")
+    (repo / "result.txt").write_text(
+        "owner line\ntask line\nkeep 1\nkeep 2\nkeep 3\nkeep 4\nupstream line\n")
+    git(host, repo, "add", "result.txt")
+    git(host, repo, "commit", "-qm", "Base")
     base = git(host, repo, "rev-parse", "HEAD")
     git(host, repo, "remote", "add", "origin", "https://github.com/fixture/app.git")
     git(host, repo, "remote", "set-url", "--push", "origin", str(remote))
     git(host, repo, "worktree", "add", "-q", "-b", "task/fleet", str(tree))
-    (tree / "result.txt").write_text("filed on the owner\n")
+    path = tree / "result.txt"
+    path.write_text(path.read_text().replace("owner line", "private at start"))
     git(host, tree, "add", "result.txt")
-    git(host, tree, *commit, "Fix")
-    head = git(host, tree, "rev-parse", "HEAD")
+    start_tree = git(host, tree, "write-tree")
+    start = git(host, tree, "commit-tree", start_tree, "-p", base, "-m", "Task snapshot")
+    git(host, tree, "reset", "-q", "HEAD", "--", "result.txt")
+    path.write_text(path.read_text().replace("task line", "filed on the owner"))
     # Fixture provenance is local to B, using the same marker and record that
     # tend new writes when Git creates the worktree.
     mark = uuid.uuid4().hex
@@ -82,12 +89,12 @@ def seed(host):
     }))
     host.ipc("work_edit", identity=IDENTITY, edit={"title": "Fix", "stage": "review",
              "checkout": {"mode": "worktree", "selected": str(repo), "source": str(repo),
-                          "path": str(tree), "branch": "task/fleet", "base": "main", "base_commit": base, "start_snapshot": base}})
+                          "path": str(tree), "branch": "task/fleet", "base": "main", "base_commit": base, "start_snapshot": start}})
     review = host.ipc("review_create", review={
         "target": {"kind": "work", "workspace": "app", "work": IDENTITY["work_id"]},
         "summary": "Fixed", "requested_by": {"kind": "agent"},
     })["review_item"]
-    return tree, remote, head, review["id"]
+    return repo, tree, remote, review["id"]
 
 
 def idle_task_pane(host, tree):
@@ -244,7 +251,7 @@ esac
         port = listener.getsockname()[1]
     try:
         b.start("[reconciler]\ninterval_secs = 1\n[collaboration]\nenabled = true\n", "--no-dashboard")
-        tree, remote, head, review = seed(b)
+        repo, tree, remote, review = seed(b)
         a.start(f'''[fleet]
 enabled = true
 [fleet.hosts.owner]
@@ -265,11 +272,13 @@ token = "{KEY}"
         decide = pair(port, "decide")
         recover_start(a, b, port, dropped, decide, pair(port, "operate"))
         path = f"/api/decisions/reviews/{review}"
+        filed = (tree / "result.txt").read_text()
         (tree / "result.txt").write_text("working tree moved on\n")
         evidence = a.ipc("review_evidence_diff", host="owner", review_id=review)["review_evidence_diff"]
         assert evidence["host"] == "owner" and "+filed on the owner" in evidence["diff"], evidence
         assert "working tree moved on" not in evidence["diff"], evidence
-        git(b, tree, "restore", "result.txt")
+        assert "private at start" not in evidence["diff"] and evidence["private_paths_omitted"] == 0, evidence
+        (tree / "result.txt").write_text(filed)
         key = str(uuid.uuid4())
         accept = {"host": "owner", "disposition": "accepted", "submission": key, "generation": 1}
         # The submitting client never receives the Accept response body.
@@ -288,6 +297,28 @@ token = "{KEY}"
         })["receipt"]["state"] == "changed"
         # The native row's IPC, with no checkout or Work on A.
         assert a.finish("owner", "status")["accepted"]
+        uncommitted = a.finish("owner", "pr_preview")
+        assert not uncommitted["enabled"] and uncommitted["commit"]["files"] == [
+            {"path": "result.txt", "change": "modified"}], uncommitted
+        committed = a.finish("owner", "commit", uncommitted["commit"]["token"])
+        assert committed["receipt"]["state"] == "done", committed
+        assert (tree / "result.txt").read_text() == filed
+        assert "private at start" not in git(b, tree, "show", "HEAD:result.txt")
+        assert git(b, tree, "diff", "--cached", "--name-only") == ""
+
+        git(b, tree, "restore", "result.txt")
+        path = repo / "result.txt"
+        path.write_text(path.read_text().replace("upstream line", "rebased upstream"))
+        git(b, repo, "commit", "-qam", "Upstream edit to the same file")
+        git(b, tree, "rebase", "main")
+        head = git(b, tree, "rev-parse", "HEAD")
+        assert "rebased upstream" in git(b, tree, "show", "HEAD:result.txt")
+        result = tree / "result.txt"
+        result.write_text(result.read_text().replace("owner line", "private at start"))
+        git(b, tree, "commit", "-qam", "Include an unreviewed hunk")
+        refused = a.finish("owner", "pr_preview")
+        assert not refused["enabled"] and "differ from the accepted task patch" in refused["reason"], refused
+        git(b, tree, "reset", "--hard", head)
         preview = a.finish("owner", "pr_preview")
         assert preview["enabled"] and preview["host"] == "owner", preview
         assert (preview["branch"], preview["remote"], preview["remote_url"]) == ("task/fleet", "origin", str(remote))
@@ -346,7 +377,7 @@ token = "{KEY}"
         assert cleaned["receipt"]["state"] == "done" and cleaned["receipt"]["host"] == "owner", cleaned
         assert cleaned["removed_worktree"] == str(tree) and not tree.exists(), cleaned
         assert cleaned["closed"] == [pane] and pane not in b.tmux("list-panes", "-a", "-F", "#{pane_id}").splitlines()
-        print("Remote review receipts, Retry, Discard, PR, and Clean up passed.")
+        print("Remote review receipts, task-only commit and rebased PR, Retry, Discard, and Clean up passed.")
     except Exception:
         for host in (a, b):
             log = host.root / "daemon.log"

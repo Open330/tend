@@ -141,6 +141,36 @@ fn a_working_row_tend_no_longer_vouches_for_is_unknown_not_working() {
 }
 
 #[test]
+fn managed_units_without_workspaces_group_by_checkout_identity() {
+    let local = host("mba", true, Vec::new(), Vec::new());
+    let input = BoardInput {
+        hosts: vec![local],
+        ..Default::default()
+    };
+    let make = |work: &str, cwd: &str| {
+        let run = json!({ "cwd": cwd });
+        managed_unit(
+            &Group {
+                workspace: String::new(),
+                work: work.into(),
+                run: Some(&run),
+                participants: Vec::new(),
+            },
+            &[],
+            &input,
+        )
+    };
+    let left = make("one", "/left/app");
+    let right = make("two", "/right/app");
+    let same = make("three", "/left/app");
+    assert_eq!(left.project(), Some("app"));
+    assert_eq!(right.project(), Some("app"));
+    assert_eq!(left.project_id(), same.project_id());
+    assert_ne!(left.project_id(), right.project_id());
+    assert!(left.project_id().unwrap().starts_with("checkout:"));
+}
+
+#[test]
 fn a_pipeline_run_groups_its_agents_into_one_unit_with_stages() {
     let mut impl_pane = pane("%1", "/w/tend");
     impl_pane["workspace_id"] = json!("tend");

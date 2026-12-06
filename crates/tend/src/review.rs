@@ -1476,14 +1476,14 @@ fn accepted_patch(
     if action.kind() != DispositionKind::Accepted {
         return Ok(None);
     }
-    let row: Option<(Option<String>, String)> = tx
+    let row: Option<(Option<String>, String, Option<String>)> = tx
         .query_row(
-            "SELECT digest, checkout_digest FROM filed_patches WHERE item_id = ?1",
+            "SELECT digest, checkout_digest, json_extract(evidence, '$.base_revision') FROM filed_patches WHERE item_id = ?1",
             [&item.id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    let Some((digest, checkout_digest)) = row else {
+    let Some((digest, checkout_digest, base_revision)) = row else {
         return Ok(None);
     };
     let incomplete = item.patch_incomplete.clone();
@@ -1497,6 +1497,7 @@ fn accepted_patch(
     }
     Ok(Some(crate::review_evidence::filed::AcceptedPatch {
         digest,
+        base_revision,
         incomplete,
         generation: item.generation,
         checkout_digest,

@@ -2,14 +2,10 @@
 //! changes, committed on the task's branch without the person going to a
 //! shell.
 //!
-//! Only the task's own changes: a path is committed when it differs now
-//! from the task's `start_snapshot` and was not already changed when the
-//! task started (in "Use this checkout" the folder can hold the person's own
-//! edits; those stay, as Source Changes leaves them out). The plan is a
-//! tree, built through a scratch index from `HEAD` plus those paths' content
-//! now; the preview names it, and the commit writes exactly that tree, so
-//! what is committed is what was shown. The working tree is never touched,
-//! and nothing else the person staged moves.
+//! The preview binds an immutable tree. A complete filed patch can include
+//! attributed hunks on files already dirty at task start. For incomplete
+//! patches the original path-level plan leaves those files out. Neither
+//! plan touches the working tree or commits unrelated staged changes.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -82,7 +78,18 @@ fn partly_staged(root: &Path) -> Result<BTreeSet<String>> {
 /// `(mode, oid)` of `path` in a tree, or in the real index (`tree` None).
 fn entry(root: &Path, tree: Option<&str>, path: &str) -> Result<Option<(String, String)>> {
     let out = match tree {
-        Some(tree) => git::git(root, ["ls-tree", "-z", "--full-tree", tree, "--", path])?,
+        Some(tree) => git::git(
+            root,
+            [
+                "--literal-pathspecs",
+                "ls-tree",
+                "-z",
+                "--full-tree",
+                tree,
+                "--",
+                path,
+            ],
+        )?,
         None => git::git(
             root,
             [
@@ -290,6 +297,55 @@ pub fn plan(checkout: &WorkCheckout, head: &str, message: &str) -> Result<Option
     }
     let paths: Vec<String> = files.iter().map(|file| file.path.clone()).collect();
     let tree = tree_with(&root, head, &now, &paths)?;
+    Ok(Some(CommitPlan {
+        message: message.to_owned(),
+        files,
+        left_out,
+        tree,
+        parent: head.to_owned(),
+    }))
+}
+
+/// Plan a commit from the same private-hunk projection used for filing.
+pub(crate) async fn attributed_plan(
+    checkout: &WorkCheckout,
+    head: &str,
+    message: &str,
+) -> Result<Option<CommitPlan>> {
+    let (Some(start), Some(base)) = (&checkout.start_snapshot, &checkout.base_commit) else {
+        return Ok(None);
+    };
+    if start == base {
+        return Ok(None);
+    }
+    let root = git::toplevel(Path::new(&checkout.path))
+        .context("the task's folder is not a Git checkout")?;
+    let snapshot = git::snapshot(&root, Some(head))?;
+    let tree = tend::review_evidence::filed::project_commit(checkout, &snapshot)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    let mut files = Vec::new();
+    for (status, path) in changes(&root, head, &tree)? {
+        let staged = entry(&root, None, &path)?;
+        if staged != entry(&root, Some(head), &path)? && staged != entry(&root, Some(&tree), &path)?
+        {
+            return Ok(None);
+        }
+        let change = match status {
+            'A' => "added",
+            'D' => "deleted",
+            _ => "modified",
+        };
+        files.push(CommitFile { path, change });
+    }
+    let left_out = changes(&root, &tree, &snapshot)?
+        .into_iter()
+        .filter(|(_, path)| !files.iter().any(|file| &file.path == path))
+        .map(|(_, path)| LeftOut {
+            path,
+            reason: BEFORE_START,
+        })
+        .collect();
     Ok(Some(CommitPlan {
         message: message.to_owned(),
         files,

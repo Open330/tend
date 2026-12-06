@@ -508,6 +508,13 @@ struct Hosted<'a> {
     status: Status,
 }
 
+fn checkout_project<'a>(host: &'a BoardHost, path: &'a str) -> (&'a str, String) {
+    let root = host.projects.roots.get(path).map_or(path, String::as_str);
+    let node = host.node_id.as_deref().unwrap_or(&host.alias);
+    let key = json!([node, root.trim_end_matches('/')]).to_string();
+    (root, format!("checkout:{:x}", Sha256::digest(key)))
+}
+
 impl Hosted<'_> {
     fn session(&self) -> &str {
         str_of(self.agent, "agent_session_id").unwrap_or("")
@@ -531,15 +538,7 @@ impl Hosted<'_> {
     fn checkout(&self) -> Option<(&str, String)> {
         let path = non_empty(self.agent, "cwd")
             .or_else(|| self.pane.and_then(|pane| non_empty(pane, "current_path")))?;
-        let root = self
-            .host
-            .projects
-            .roots
-            .get(path)
-            .map_or(path, String::as_str);
-        let node = self.host.node_id.as_deref().unwrap_or(&self.host.alias);
-        let key = json!([node, root.trim_end_matches('/')]).to_string();
-        Some((root, format!("checkout:{:x}", Sha256::digest(key))))
+        Some(checkout_project(self.host, path))
     }
 
     fn work_identity(&self) -> Option<(String, String)> {
@@ -873,7 +872,9 @@ impl Unit {
     }
 
     fn project_id(&self) -> Option<&str> {
-        non_empty(&self.source, "workspace").or(self.checkout_project.as_deref())
+        non_empty(&self.source, "workspace")
+            .or(self.checkout_project.as_deref())
+            .or_else(|| (self.source["kind"] == "work").then_some(self.id.as_str()))
     }
 }
 
@@ -1164,29 +1165,26 @@ fn managed_unit(group: &Group, agents: &[Hosted], input: &BoardInput) -> Unit {
     } else {
         Text::key("waiting_for_agents")
     };
-    let cwd = group
-        .run
-        .and_then(|r| non_empty(r, "cwd"))
-        .map(str::to_owned)
+    let run_cwd = group.run.and_then(|run| non_empty(run, "cwd"));
+    let checkout = run_cwd
+        .zip(input.hosts.iter().find(|host| host.local))
+        .map(|(path, host)| checkout_project(host, path))
         .or_else(|| {
-            participants
-                .iter()
-                .find_map(|p| p.pane.and_then(|pane| non_empty(pane, "current_path")))
-                .map(str::to_owned)
+            participants.iter().find_map(|p| {
+                let path = p.pane.and_then(|pane| non_empty(pane, "current_path"))?;
+                Some(checkout_project(p.host, path))
+            })
         })
-        .or_else(|| {
-            participants
-                .iter()
-                .find_map(|p| non_empty(p.agent, "cwd"))
-                .map(str::to_owned)
-        });
+        .or_else(|| participants.iter().find_map(|p| p.checkout()));
     Unit {
         id: format!("work:{}/{}", group.workspace, group.work),
         source: json!({"kind": "work", "workspace": group.workspace, "work": group.work}),
         runs: run_contexts(group, &participants, input),
         title: Text::plain(group.work.clone()),
-        repo: cwd.as_deref().and_then(repo_name),
-        checkout_project: None,
+        repo: run_cwd
+            .or_else(|| checkout.as_ref().map(|(path, _)| *path))
+            .and_then(repo_name),
+        checkout_project: checkout.map(|(_, key)| key),
         lane,
         stages,
         headline,

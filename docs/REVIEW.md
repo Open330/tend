@@ -48,10 +48,12 @@ Every command takes `--json`. `request` and the dispositions take
 
 When a Git task files a result, its host saves the patch and a SHA-256 digest
 of the changed paths, modes and blob IDs. Tracked and untracked changes
-participate. The host leaves out ignored untracked files and paths that
-already had edits at task start. Review shows the filed copy, including
-after a restart or checkout removal. Patch text uses the existing review
-evidence permissions.
+participate. The host uses the task's start snapshot to separate its hunks
+from edits that were already present in the checkout. The filed patch shows
+the task's hunks against the committed baseline, including when both sets of
+edits touched the same file. Ignored untracked files are excluded. Review
+shows the filed copy after a restart or checkout removal. Patch text uses
+the existing review evidence permissions.
 
 Accept records the digest and review generation. Create PR checks both a
 proposed commit and the commit to push against the accepted changes. A
@@ -61,8 +63,8 @@ An incomplete capture shows its reason and omissions. The reviewer can
 choose **Accept without a complete patch** or run
 `tend review accept ID --without-complete-patch`. The acceptance records
 the exception and Create PR records the commit selected through its usual
-preview and confirmation. A task that edited an already-dirty path uses this
-flow so its private changes stay out of the displayed patch.
+preview and confirmation. This flow also covers cases where the task's hunks
+overlap pre-existing changes and the host cannot separate them.
 
 Historical and non-Git results remain reviewable. For a task accepted before
 the upgrade, file and accept a fresh result to enable Create PR.
