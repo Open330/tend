@@ -692,6 +692,62 @@ pub(super) fn in_group(line: &Value, filter: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+/// Most pipelines a work-options answer names.
+pub(super) const MAX_PIPELINES: usize = 40;
+
+/// `/api/device/work-options`, what `start_work` accepts on one host: each
+/// pipeline's name and one-line description, and the project folders
+/// (already at most 12 there). Pipelines past [`MAX_PIPELINES`] are
+/// counted, not listed.
+pub(super) fn work_options(options: &Value) -> Value {
+    let all: Vec<&Value> = options
+        .get("pipelines")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .collect();
+    let pipelines: Vec<Value> = all
+        .iter()
+        .filter_map(|pipeline| {
+            // Exactly as start_work must repeat it; a name too long to
+            // repeat is left out.
+            let name = pipeline
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| name.len() <= TITLE_CHARS)?;
+            let mut out = json!({ "name": name });
+            if let Some(about) = pipeline
+                .get("description")
+                .and_then(Value::as_str)
+                .map(line)
+                .filter(|about| !about.is_empty())
+            {
+                out["description"] = json!(about);
+            }
+            Some(out)
+        })
+        .take(MAX_PIPELINES)
+        .collect();
+    let projects: Vec<Value> = options
+        .get("projects")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .take(MAX_PIPELINES)
+        .map(|path| json!(path))
+        .collect();
+    let mut out = json!({
+        "allow_work_start": options.get("allow_work_start").cloned().unwrap_or(Value::Null),
+        "pipelines": pipelines,
+        "projects": projects,
+    });
+    if all.len() > MAX_PIPELINES {
+        out["pipelines_not_listed"] = json!(all.len() - MAX_PIPELINES);
+    }
+    out
+}
+
 // Hosts (`/api/device/hosts`, `/api/device/fleet`).
 
 /// `/api/device/hosts` (the read-safe summary), each host in one object.

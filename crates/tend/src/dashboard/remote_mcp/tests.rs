@@ -552,6 +552,7 @@ async fn a_decide_client_reads_and_answers_but_cannot_operate() {
             json!({"idempotency_key": uuid::Uuid::new_v4().to_string(), "host": "h", "project": "p", "pipeline": "x", "request": "r"}),
         ),
         ("mark_reviewed", json!({"id": "work:x", "review_key": "k"})),
+        ("list_work_options", json!({"host": "h"})),
     ] {
         let refused = tool(&app, &token, name, args).await;
         assert_eq!(refused["isError"], true, "{name}");
@@ -742,6 +743,7 @@ async fn the_owner_chooses_operate_per_client() {
             "mark_reviewed",
             "list_hosts",
             "capture_agent",
+            "list_work_options",
             "start_work"
         ]
     );
@@ -2327,4 +2329,181 @@ async fn modern_headers_must_agree_with_the_body() {
     )
     .await;
     assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+}
+
+/// One online control host `mini` whose `tend work options` names two
+/// pipelines and a registered folder, an agent working in `/w/tend`, and
+/// a launcher that records what it was asked to start.
+async fn work_start_app() -> (
+    Router,
+    Arc<std::sync::Mutex<Vec<crate::work_control::WorkUpRequest>>>,
+) {
+    use crate::fleet::{FleetCommandResult, FleetOperation};
+    let store = Arc::new(crate::fleet::FleetStore::new());
+    let now = "2026-11-16T00:00:00Z";
+    let host: crate::fleet::FleetHostSnapshot = serde_json::from_value(json!({
+        "alias": "mini", "local": false, "ssh_target": "jiun@mini", "labels": {}, "annotations": {},
+        "mode": "control", "state": "online",
+        "remote": {
+            "revision": 1, "observed_at": now, "sessions": [], "backends": [], "panes": [],
+            "agents": [{
+                "kind": "claude_code", "agent_session_id": "s1", "pane": "%3", "cwd": "/w/tend",
+                "state": "idle", "started_at": now, "last_activity_at": now, "state_entered_at": now
+            }]
+        }
+    }))
+    .unwrap();
+    store.upsert_host(host).await;
+    let (runtime, mut commands) = crate::fleet::FleetRuntime::new(store);
+    tokio::spawn(async move {
+        while let Some(command) = commands.recv().await {
+            let result = match command.operation {
+                FleetOperation::WorkCommand { .. } => {
+                    let mut result = FleetCommandResult::accepted("options");
+                    result.command_exit_code = Some(0);
+                    result.command_stdout = Some(
+                        json!({
+                            "config_path": "/home/x/.config/tend/config.toml",
+                            "pipelines": [
+                                {"name": "solo", "description": "one implementer\nand more", "agents": [{"prompt": "secret prompt"}]},
+                                {"name": "pair-review", "agents": []}
+                            ],
+                            "routes": [],
+                            "work_projects": ["/w/approved"],
+                        })
+                        .to_string(),
+                    );
+                    Ok(result)
+                }
+                other => Err(format!("unexpected {other:?}")),
+            };
+            let _ = command.reply.send(result);
+        }
+    });
+    let launched: Arc<std::sync::Mutex<Vec<crate::work_control::WorkUpRequest>>> = Arc::default();
+    let seen = launched.clone();
+    let runner: crate::dashboard::devices::WorkUpRunner = Arc::new(move |request| {
+        seen.lock().unwrap().push(request);
+        Box::pin(async { Ok(json!({"work": "x"})) })
+    });
+    let mut config = DashboardConfig::loopback_default();
+    config.token = Some(TOKEN.into());
+    config.remote_mcp_origin = Some(ORIGIN.to_owned());
+    config.allow_work_start = true;
+    let state = AppState::new(
+        crate::Store::shared(),
+        Arc::new(config),
+        Arc::new(crate::tmux::scanner::PaneCache::new(Duration::from_secs(
+            60,
+        ))),
+        crate::session::PtySessionBackend::shared(),
+    )
+    .with_fleet(Some(runtime))
+    .with_work_up(runner);
+    (router(state), launched)
+}
+
+#[tokio::test]
+async fn a_model_discovers_the_pipelines_and_folders_start_work_accepts() {
+    let (app, launched) = work_start_app().await;
+    let operate = connect(&app, "", "operate").await;
+    // The descriptions point from start_work to list_work_options.
+    let reply = rpc(&app, &operate, "tools/list", json!({})).await;
+    let tools = reply.json()["result"]["tools"].clone();
+    let described = |name: &str| {
+        tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap()["description"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert!(described("start_work").contains("list_work_options"));
+
+    let options =
+        content(&tool(&app, &operate, "list_work_options", json!({"host": "mini"})).await);
+    assert_eq!(
+        options,
+        json!({
+            "host": "mini", "allow_work_start": true,
+            "pipelines": [{"name": "solo", "description": "one implementer"}, {"name": "pair-review"}],
+            "projects": ["/w/approved", "/w/tend"],
+        })
+    );
+    let text = options.to_string();
+    assert!(!text.contains("config_path") && !text.contains("secret prompt"));
+
+    // A guessed pipeline is refused with the valid values to retry with.
+    let wrong = tool(
+        &app,
+        &operate,
+        "start_work",
+        json!({"idempotency_key": uuid::Uuid::new_v4().to_string(), "host": "mini",
+               "project": "/w/tend", "pipeline": "claude_code", "request": "fix the login"}),
+    )
+    .await;
+    assert_eq!(wrong["isError"], true, "{wrong}");
+    let refusal = content(&wrong);
+    assert_eq!(refusal["status"], 400);
+    assert_eq!(
+        refusal["error"],
+        "pipeline must be one of the host's pipelines"
+    );
+    assert_eq!(refusal["valid_pipelines"], json!(["solo", "pair-review"]));
+    assert_eq!(refusal["valid_projects"], json!(["/w/approved", "/w/tend"]));
+    // So is a folder no agent uses.
+    let wrong = tool(
+        &app,
+        &operate,
+        "start_work",
+        json!({"idempotency_key": uuid::Uuid::new_v4().to_string(), "host": "mini",
+               "project": "/Users/june/elsewhere", "pipeline": "solo", "request": "fix the login"}),
+    )
+    .await;
+    let refusal = content(&wrong);
+    assert_eq!(
+        refusal["error"],
+        "project must be one of the folders listed for this host"
+    );
+    assert_eq!(refusal["valid_pipelines"], json!(["solo", "pair-review"]));
+    assert!(launched.lock().unwrap().is_empty(), "nothing started");
+
+    // Retrying with listed values starts the work.
+    let pipeline = options["pipelines"][0]["name"].as_str().unwrap();
+    let project = options["projects"][0].as_str().unwrap();
+    let started = tool(
+        &app,
+        &operate,
+        "start_work",
+        json!({"idempotency_key": uuid::Uuid::new_v4().to_string(), "host": "mini",
+               "project": project, "pipeline": pipeline, "request": "fix the login"}),
+    )
+    .await;
+    assert_eq!(started["isError"], false, "{started}");
+    assert_eq!(content(&started)["state"], "started");
+    let sent = launched.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].pipeline.as_deref(), Some("solo"));
+    assert_eq!(
+        sent[0].cwd.as_deref(),
+        Some(std::path::Path::new("/w/approved"))
+    );
+}
+
+#[test]
+fn work_options_are_bounded() {
+    let pipelines: Vec<Value> = (0..100)
+        .map(|i| json!({"name": format!("p{i}"), "description": "d ".repeat(2000), "agents": 3}))
+        .chain(std::iter::once(json!({"name": "x".repeat(500)})))
+        .collect();
+    let out = super::compact::work_options(&json!({"pipelines": pipelines, "projects": ["/a"]}));
+    assert_eq!(
+        out["pipelines"].as_array().unwrap().len(),
+        super::compact::MAX_PIPELINES
+    );
+    assert_eq!(out["pipelines_not_listed"], 61);
+    assert!(out.to_string().len() < super::compact::MAX_RESULT_BYTES);
 }
