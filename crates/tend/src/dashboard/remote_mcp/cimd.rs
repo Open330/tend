@@ -344,11 +344,12 @@ impl Cache {
     }
 
     /// Accept `jti` from `client_id` once while its assertion is valid.
-    fn first_use(&self, client_id: &str, jti: &str, exp: i64, now: i64) -> bool {
+    fn first_use(&self, client_id: &str, jti: &str, exp: i64, clock: impl FnOnce() -> i64) -> bool {
         let key = super::oauth::sha256(&format!("{client_id}\n{jti}"));
         let mut inner = self.lock();
+        let now = clock();
         // Kept through the last second `check_claims` still accepts it; and
-        // `now` is read after verifying, under this lock, so an assertion
+        // `now` is read under this lock, after verifying, so an assertion
         // that expired meanwhile (its id perhaps pruned) is refused here.
         inner.jtis.retain(|_, until| *until >= now);
         if exp + CLOCK_SKEW < now || inner.jtis.contains_key(&key) || inner.jtis.len() >= MAX_JTIS {
@@ -388,8 +389,9 @@ impl Cache {
         }
         let jti = claims.get("jti").and_then(Value::as_str).unwrap_or("");
         let exp = claims.get("exp").and_then(Value::as_i64).unwrap_or(0);
-        let now = time::OffsetDateTime::now_utc().unix_timestamp();
-        if !self.first_use(client_id, jti, exp, now) {
+        if !self.first_use(client_id, jti, exp, || {
+            time::OffsetDateTime::now_utc().unix_timestamp()
+        }) {
             return Err("the assertion was already used".into());
         }
         Ok(())
@@ -506,13 +508,13 @@ mod unit {
         });
         let aud = ["https://tend.example/oauth/token".to_owned()];
         assert!(check_claims(&claims, "https://chatgpt.com/c.json", &aud, now).is_ok());
-        assert!(cache.first_use("c", "j", exp, now - 5));
+        assert!(cache.first_use("c", "j", exp, || now - 5));
         assert!(
-            !cache.first_use("c", "j", exp, now),
+            !cache.first_use("c", "j", exp, || now),
             "still valid, still remembered"
         );
         // Expired by the time it is recorded: refused even if never seen.
-        assert!(!cache.first_use("c", "k", exp, now + 1));
+        assert!(!cache.first_use("c", "k", exp, || now + 1));
         assert!(check_claims(&claims, "https://chatgpt.com/c.json", &aud, now + 1).is_err());
     }
 
