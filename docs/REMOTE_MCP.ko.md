@@ -43,10 +43,12 @@ allow_session_followup = true   # 기본값 false
   host 오프라인, `dispatching` host에 넘기는 중이라 답을 기다림, `handed_off` 그
   session의 mailbox에 들어가 다음에 쉴 때 전달), `failed`(아무에게도 안 감,
   `reason`), `unknown`(host에 갔을 수도 있지만 host가 어떻게 됐는지 답하지 못함).
-  host의 답이 사라져도 `failed`로 보지 않습니다. dispatch id로 host의 mailbox를 다시
-  읽고, host가 그런 요청이 없다고 할 때만 같은 id로 다시 보냅니다. 확인하지 못하면
-  `unknown`이고 하루 동안 계속 host에 물어봅니다. `unknown`은 "전달됐을 수도 있음"이니
-  다시 보내기 전에 사람에게 확인합니다.
+  host에는 한 번만 넘기고 자동으로 다시 보내지 않습니다. host가 요청을 돌려주거나
+  거절했을 때만 결과가 정해지고, 오류·시간 초과·답 유실처럼 그 밖의 경우는 host에
+  들어갔을 수도 있으니 `unknown`입니다. 권한을 받은 그 기기(Fleet node)에서 dispatch
+  id로 하루 동안 다시 읽고, 같은 session 앞의 요청일 때만 `delivered`로 바꿉니다.
+  `unknown`은 "전달됐을 수도 있음"이니 `capture_agent`로 확인하고, 그래도 필요하면 새
+  키로 새 후속 지시를 보냅니다.
   질문이 없는 idle session도 바로 받습니다. 보관된 것은 `get_followup`으로 나중에
   확인합니다. 6시간 안에 넘기지 못하면 `expired`로 실패합니다.
 - **기다리는 agent에게 답하기.** `list_decisions`, `get_home`, `get_decision`의 기다리는

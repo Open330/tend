@@ -148,13 +148,17 @@ only once it sees the session idle. A host whose tend predates this
 handed off within 6 hours), `host_unsupported`, `host_refused`, `revoked`
 (the client lost `operate`, or follow-ups were turned off, before it was
 dispatched), `undeliverable` (the host's mailbox closed it unread) or
-`audit_unavailable`. A lost or late answer from the host never makes a
-follow-up `failed`: Tend reads the mailbox request back by its dispatch id,
-sends again under the same id only when the host says it has no such
-request, and answers `unknown` when the host cannot confirm (it lost the
-request, or stopped answering and the session or the 6 hours ran out).
-Treat `unknown` as "maybe delivered": check with the person before sending
-it again. An idle session gets it at once, also one that asked
+`audit_unavailable`. **A follow-up is handed to the host once and never
+sent again automatically.** Only the host's own answer settles that send:
+its request (then `handed_off` or `delivered`) or its refusal (`failed`,
+`host_refused`). A send with any other outcome (an error, a timeout, a lost
+answer, tendd stopping mid-send) may still commit on the host, so it is
+`unknown`: Tend reads the request back by its dispatch id, on the machine
+(Fleet node) the hand-off was authorized for, and moves it to `delivered`
+(or `failed`, unread after its session ended) only when that host's request
+names the same session. Treat `unknown` as "maybe delivered": read the
+session with `capture_agent`, and if the person still wants it, send a new
+follow-up with a new key. An idle session gets it at once, also one that asked
 no question: `send_followup` then answers `delivered`. Otherwise it answers
 `accepted`; read the state later with `get_followup` (Tend moves queued
 follow-ups every few seconds).
@@ -170,8 +174,8 @@ it in the session that took the pane, call `send_followup` again naming
 key from the same client returns that follow-up as it is now (a retry after
 delivery sends nothing); the same key with other text is `409`. Another
 client's key never collides. The mailbox request is created with the
-follow-up's id as its dispatch id, so even a hand-off retried after a lost
-answer is one request on the host.
+follow-up's id as its dispatch id, so a duplicate send of the same
+follow-up would still be one request on the host.
 
 **Bounded and private.** Text is at most 8 KB after cleaning: terminal
 escape sequences, other control characters (except newline and tab) and
