@@ -146,7 +146,7 @@ impl Component {
             Component::Collaboration => "Collaboration: same-window agent request/reply mailbox",
             Component::AgentInstructions => "Agents: global Tend collaboration entry points",
             Component::AgentSkills => "Agents: shared collaboration skill with symlinks",
-            Component::AgentMcp => "Agents: register Tend MCP for Codex and Claude Code",
+            Component::AgentMcp => "Agents: register Tend MCP for Codex, Claude Code, and Antigravity",
             Component::Ask => "Ask: headless questions to an agent from watch",
             Component::Automation => "Automation: install five disabled starter rules",
             Component::RestoreAtLogin => "Workspace: restore the last snapshot at login",

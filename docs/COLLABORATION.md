@@ -340,7 +340,7 @@ requires an approval created with `parent_request_id`.
 ## Enable
 
 The standard init preset also installs global entry points, a shared
-`tend-collaboration` skill, and user MCP registrations for Codex and Claude Code.
+`tend-collaboration` skill, and user MCP registrations for Codex, Claude Code, and Antigravity CLI (`agy`).
 Existing installations can add them with
 `tend init --component agent-instructions,agent-skills,agent-mcp`.
 See [Global agent integration](AGENT_INTEGRATION.md). The manual wiring below is

@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `tend init --component agent-mcp,agent-instructions,agent-skills` now covers the Antigravity CLI (`agy`): the `tend mcp` server in `~/.gemini/config/mcp_config.json` (an empty file counts as no servers), the collaboration entry point in `~/.gemini/GEMINI.md`, and the skill in `~/.gemini/config/skills/tend-collaboration`, with the same ownership, backup, uninstall, and `tend doctor` checks as Codex and Claude Code.
+
 ## [0.10.60] - 2026-12-07
 
 ### Added

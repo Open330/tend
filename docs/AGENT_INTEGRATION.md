@@ -1,10 +1,10 @@
 # Global agent integration
 
 `tend init` installs a shared collaboration skill, global entry points, and
-user-scoped MCP registrations for detected Codex and Claude Code installations.
-The `standard` and `full` presets include all three components. Other hosts keep
-their existing hook integrations; their global instruction/skill adapters are
-not installed by these components yet.
+user-scoped MCP registrations for detected Codex, Claude Code, and Antigravity
+CLI (`agy`) installations. The `standard` and `full` presets include all three
+components. Other hosts keep their existing hook integrations; their global
+instruction/skill adapters are not installed by these components yet.
 
 ```bash
 tend init --component agent-instructions,agent-skills,agent-mcp --dry-run
@@ -47,15 +47,17 @@ selected with `--config`:
 The default directory is `~/Library/Application Support/tend` on macOS and
 `$XDG_CONFIG_HOME/tend` or `~/.config/tend` on Linux. Paths containing spaces work.
 
-| Component | Codex | Claude Code |
-| --- | --- | --- |
-| `agent-instructions` | Managed block in active global `AGENTS.md` or `AGENTS.override.md` | Managed block in global `CLAUDE.md` |
-| `agent-skills` | `~/.agents/skills/tend-collaboration` symlink | `~/.claude/skills/tend-collaboration` symlink |
-| `agent-mcp` | Merge `[mcp_servers.tend]` in `config.toml` | Merge user `mcpServers.tend` in `~/.claude.json` |
+| Component | Codex | Claude Code | Antigravity (`agy`) |
+| --- | --- | --- | --- |
+| `agent-instructions` | Managed block in active global `AGENTS.md` or `AGENTS.override.md` | Managed block in global `CLAUDE.md` | Managed block in `~/.gemini/GEMINI.md` |
+| `agent-skills` | `~/.agents/skills/tend-collaboration` symlink | `~/.claude/skills/tend-collaboration` symlink | `~/.gemini/config/skills/tend-collaboration` symlink |
+| `agent-mcp` | Merge `[mcp_servers.tend]` in `config.toml` | Merge user `mcpServers.tend` in `~/.claude.json` | Merge `mcpServers.tend` in `~/.gemini/config/mcp_config.json` |
 
 `CODEX_HOME` relocates Codex config and instructions; its shared personal skill
 directory remains `~/.agents/skills`. `CLAUDE_CONFIG_DIR` relocates Claude's home,
-including `.claude.json` inside that custom directory.
+including `.claude.json` inside that custom directory. agy has no such variable
+and always reads `~/.gemini`; it is detected by its `~/.gemini/antigravity-cli`
+state directory or `agy` on PATH. See [Antigravity CLI](ANTIGRAVITY.md#global-agent-integration).
 
 If you run a provider from more than one home (separate accounts or profiles,
 however you switch between them), run init once per home with that home's own
@@ -98,6 +100,8 @@ prompt templates, not agent `SKILL.md` files.
 Init preserves other servers and settings. Recognized existing Tend servers keep
 their command, arguments, environment, and options. Codex receives any missing
 `env_vars`: `RMUX`, `RMUX_PANE`, `TMUX`, `TMUX_PANE`, `TEND_SOCKET`.
+Claude Code and agy pass their own environment to stdio servers, so they need no
+forwarding list.
 New registrations use `tend` on PATH, the selected config, and pin a non-default
 socket. Default sockets remain environment-routed. Existing custom registrations
 keep their routing; change them explicitly when switching configs or sockets.
@@ -115,7 +119,7 @@ tend init --component agent-instructions,agent-skills,agent-mcp --uninstall
 
 Doctor checks recorded assets, links, global override shadowing, and MCP drift.
 It checks configuration rather than launching agents or proving their sessions
-reloaded it. After restarting, use `codex mcp list` / `claude mcp list` to confirm
+reloaded it. After restarting, use `codex mcp list` / `claude mcp list` / `agy mcp list` to confirm
 the client sees the server.
 
 Uninstall removes owned links and unchanged assets, strips only Tend's global

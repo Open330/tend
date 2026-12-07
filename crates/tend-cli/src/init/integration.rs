@@ -25,6 +25,9 @@ pub const CODEX_ENV: &[&str] = &["RMUX", "RMUX_PANE", "TMUX", "TMUX_PANE", "TEND
 enum Host {
     Codex,
     Claude,
+    /// Antigravity CLI (`agy`): `~/.gemini/config/mcp_config.json`, global
+    /// rules in `~/.gemini/GEMINI.md`, skills in `~/.gemini/config/skills`.
+    Antigravity,
 }
 
 #[derive(Debug)]
@@ -82,6 +85,17 @@ fn hosts(detect: &Detection) -> Result<Vec<HostPaths>> {
                 mcp_only: false,
             });
         }
+    }
+    // agy has no home variable: it always reads `~/.gemini`.
+    if detect.antigravity_home.is_some() {
+        let gemini = home.join(".gemini");
+        out.push(HostPaths {
+            host: Host::Antigravity,
+            config: gemini.join("config/mcp_config.json"),
+            skill: gemini.join("config").join(SKILL_DIR),
+            home: gemini,
+            mcp_only: false,
+        });
     }
     Ok(out)
 }
@@ -275,7 +289,7 @@ fn plan_bundle(
     } else {
         if hosts.is_empty() {
             plan.warnings.push(
-                "No Codex or Claude Code installation detected; agent integration skipped.".into(),
+                "No Codex, Claude Code, or Antigravity installation detected; agent integration skipped.".into(),
             );
             return Ok(());
         }
@@ -444,8 +458,10 @@ fn asset(
 }
 
 fn active_instructions(host: &HostPaths) -> Result<PathBuf> {
-    if host.host == Host::Claude {
-        return Ok(host.home.join("CLAUDE.md"));
+    match host.host {
+        Host::Claude => return Ok(host.home.join("CLAUDE.md")),
+        Host::Antigravity => return Ok(host.home.join("GEMINI.md")),
+        Host::Codex => {}
     }
     let override_path = host.home.join("AGENTS.override.md");
     match fs::read_to_string(&override_path) {
@@ -566,7 +582,7 @@ fn skill_link(plan: &mut Plan, manifest: &mut Manifest, path: &Path, target: &Pa
 fn server_key(host: Host) -> &'static str {
     match host {
         Host::Codex => "mcp_servers",
-        Host::Claude => "mcpServers",
+        Host::Claude | Host::Antigravity => "mcpServers",
     }
 }
 
@@ -579,6 +595,11 @@ fn read_server(original: &str, host: Host) -> Result<Option<Value>> {
                 toml::from_str::<toml::Value>(original).context("parsing Codex MCP config")?,
             )?,
             Host::Claude => serde_json::from_str(original).context("parsing Claude MCP config")?,
+            // agy creates `mcp_config.json` empty (0 bytes); that case is
+            // the empty object above.
+            Host::Antigravity => {
+                serde_json::from_str(original).context("parsing Antigravity MCP config")?
+            }
         }
     };
     if !root.is_object() {
@@ -600,7 +621,7 @@ fn write_server(original: &str, host: Host, server: Option<&Value>) -> Result<St
         return Ok(original.into());
     }
     match host {
-        Host::Claude => {
+        Host::Claude | Host::Antigravity => {
             let mut root: Value = if original.trim().is_empty() {
                 json!({})
             } else {
@@ -608,7 +629,7 @@ fn write_server(original: &str, host: Host, server: Option<&Value>) -> Result<St
             };
             let obj = root
                 .as_object_mut()
-                .context("Claude config must be an object")?;
+                .context("MCP config must be an object")?;
             if let Some(server) = server {
                 obj.entry("mcpServers")
                     .or_insert_with(|| json!({}))
@@ -770,7 +791,8 @@ fn mcp(
                 vars.push(json!(name));
             }
         }
-    } else if desired.get("type").is_none() {
+    } else if host.host == Host::Claude && desired.get("type").is_none() {
+        // agy infers stdio from `command` and writes no `type` itself.
         desired["type"] = json!("stdio");
     }
     let (previous, before_apply) = match prior {
@@ -951,6 +973,7 @@ fn diagnostics_with(
                         crate::mcp_revision::entries_equal(Some(current), Some(installed))
                     })
                     && installed.get("enabled").and_then(Value::as_bool) != Some(false)
+                    && installed.get("disabled").and_then(Value::as_bool) != Some(true)
             }
             RecordKind::Unmanaged { .. } => false,
         };
@@ -1049,6 +1072,8 @@ fn home_var(host: Host) -> &'static str {
     match host {
         Host::Claude => "CLAUDE_CONFIG_DIR",
         Host::Codex => "CODEX_HOME",
+        // agy has no home variable of its own; it follows HOME.
+        Host::Antigravity => "HOME",
     }
 }
 
@@ -1059,6 +1084,9 @@ fn provider_config(host: Host, home: Option<&Path>, user_home: &Path) -> PathBuf
         (Host::Claude, None) => user_home.join(".claude.json"),
         (Host::Codex, Some(home)) => home.join("config.toml"),
         (Host::Codex, None) => user_home.join(".codex/config.toml"),
+        (Host::Antigravity, home) => home
+            .unwrap_or(user_home)
+            .join(".gemini/config/mcp_config.json"),
     }
 }
 
@@ -1385,7 +1413,10 @@ fn mcp_state(host: Host, config: &Path) -> McpState {
         Err(_) => McpState::Unreadable,
         Ok(None) => McpState::Missing,
         Ok(Some(server)) if !is_tend_server(&server) => McpState::Conflict,
-        Ok(Some(server)) if server.get("enabled").and_then(Value::as_bool) == Some(false) => {
+        Ok(Some(server))
+            if server.get("enabled").and_then(Value::as_bool) == Some(false)
+                || server.get("disabled").and_then(Value::as_bool) == Some(true) =>
+        {
             McpState::Disabled
         }
         Ok(Some(_)) => McpState::Healthy,
@@ -1490,6 +1521,20 @@ mod tests {
                 },
             ];
             Self { dir, root, hosts }
+        }
+
+        /// Codex, Claude, and agy (`hosts[2]`), laid out as on disk.
+        fn with_agy() -> Self {
+            let mut f = Self::new();
+            let gemini = f.dir.path().join("home/.gemini");
+            f.hosts.push(HostPaths {
+                host: Host::Antigravity,
+                config: gemini.join("config/mcp_config.json"),
+                skill: gemini.join("config").join(SKILL_DIR),
+                home: gemini,
+                mcp_only: false,
+            });
+            f
         }
 
         fn plan(&self, direction: Direction, components: &[Component]) -> Plan {
@@ -2577,5 +2622,108 @@ mod tests {
             read_server(&config, Host::Codex).unwrap().unwrap()["enabled"],
             false
         );
+    }
+
+    #[test]
+    fn agy_gets_mcp_instructions_and_skill_and_uninstall_restores_its_files() {
+        let f = Fixture::with_agy();
+        let agy = &f.hosts[2];
+        write(&agy.home.join("GEMINI.md"), "Keep my rules.\n");
+        let original = "{\n  \"mcpServers\": {\n    \"other\": {\n      \"command\": \"/bin/echo\",\n      \"args\": [\"hi\"],\n      \"disabled\": true,\n      \"env\": {\"A\": \"b\"}\n    }\n  }\n}\n";
+        write(&agy.config, original);
+        let plan = f.all(Direction::Install);
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+        apply::run(&plan, false).unwrap();
+        let config: Value =
+            serde_json::from_str(&fs::read_to_string(&agy.config).unwrap()).unwrap();
+        let server = &config["mcpServers"]["tend"];
+        assert_eq!(server["command"], "tend");
+        assert_eq!(server["args"].as_array().unwrap().last().unwrap(), "mcp");
+        // agy infers stdio and passes its own environment to stdio servers,
+        // so neither a `type` nor forwarded variables are written.
+        assert!(server.get("type").is_none(), "{server}");
+        assert!(server.get("env_vars").is_none(), "{server}");
+        assert_eq!(config["mcpServers"]["other"]["env"]["A"], "b");
+        assert_eq!(config["mcpServers"]["other"]["disabled"], true);
+        let rules = fs::read_to_string(agy.home.join("GEMINI.md")).unwrap();
+        assert!(rules.starts_with("Keep my rules.\n"), "{rules}");
+        assert!(rules.contains("bootstrap.md"), "{rules}");
+        assert_eq!(fs::read_link(&agy.skill).unwrap(), f.root.join(SKILL_DIR));
+        assert!(f.checks().iter().all(|(ok, _)| *ok), "{:?}", f.checks());
+        assert!(f
+            .checks()
+            .iter()
+            .any(|(_, m)| m.contains("mcp_config.json")));
+        let again = f.all(Direction::Install);
+        assert!(!again.has_changes(), "{}", apply::render_dry_run(&again));
+        apply::run(&f.all(Direction::Uninstall), false).unwrap();
+        assert_eq!(
+            fs::read_to_string(agy.home.join("GEMINI.md")).unwrap(),
+            "Keep my rules.\n"
+        );
+        assert!(fs::symlink_metadata(&agy.skill).is_err());
+        let config: Value =
+            serde_json::from_str(&fs::read_to_string(&agy.config).unwrap()).unwrap();
+        assert!(config["mcpServers"].get("tend").is_none(), "{config}");
+        assert_eq!(config["mcpServers"]["other"]["command"], "/bin/echo");
+    }
+
+    #[test]
+    fn agy_empty_mcp_config_is_treated_as_no_servers() {
+        // agy creates `mcp_config.json` as a 0-byte file, which is not JSON.
+        let f = Fixture::with_agy();
+        let agy = &f.hosts[2];
+        write(&agy.config, "");
+        assert_eq!(mcp_state(Host::Antigravity, &agy.config), McpState::Missing);
+        apply::run(&f.plan(Direction::Install, &[Component::AgentMcp]), false).unwrap();
+        let text = fs::read_to_string(&agy.config).unwrap();
+        assert!(read_server(&text, Host::Antigravity).unwrap().is_some());
+        assert_eq!(mcp_state(Host::Antigravity, &agy.config), McpState::Healthy);
+        apply::run(&f.plan(Direction::Uninstall, &[Component::AgentMcp]), false).unwrap();
+        let text = fs::read_to_string(&agy.config).unwrap();
+        assert!(read_server(&text, Host::Antigravity).unwrap().is_none());
+        let root: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(root, json!({"mcpServers": {}}));
+    }
+
+    #[test]
+    fn agy_restores_a_preexisting_tend_entry_and_reports_a_disabled_one() {
+        let f = Fixture::with_agy();
+        let agy = &f.hosts[2];
+        let original = r#"{"mcpServers":{"tend":{"command":"/opt/bin/tend","args":["mcp"],"disabled":false,"env":{"MY_TOKEN":"test-secret"}}}}"#;
+        write(&agy.config, original);
+        let previous = read_server(original, Host::Antigravity).unwrap();
+        apply::run(&f.plan(Direction::Install, &[Component::AgentMcp]), false).unwrap();
+        let text = fs::read_to_string(&agy.config).unwrap();
+        // A one-line file stays on one line.
+        assert_eq!(text.trim_end().lines().count(), 1, "{text}");
+        assert_eq!(read_server(&text, Host::Antigravity).unwrap(), previous);
+        apply::run(&f.plan(Direction::Uninstall, &[Component::AgentMcp]), false).unwrap();
+        assert_eq!(
+            read_server(&fs::read_to_string(&agy.config).unwrap(), Host::Antigravity).unwrap(),
+            previous
+        );
+        // `agy mcp disable tend` flips `disabled`.
+        write(
+            &agy.config,
+            r#"{"mcpServers":{"tend":{"command":"tend","args":["mcp"],"disabled":true}}}"#,
+        );
+        assert_eq!(
+            mcp_state(Host::Antigravity, &agy.config),
+            McpState::Disabled
+        );
+    }
+
+    #[test]
+    fn agy_tend_name_owned_by_another_command_is_preserved() {
+        let f = Fixture::with_agy();
+        let agy = &f.hosts[2];
+        let original = r#"{"mcpServers":{"tend":{"command":"some-other-tool","args":[]}}}"#;
+        write(&agy.config, original);
+        let plan = f.plan(Direction::Install, &[Component::AgentMcp]);
+        assert_eq!(plan.warnings.len(), 1, "{:?}", plan.warnings);
+        apply::run(&plan, false).unwrap();
+        apply::run(&f.plan(Direction::Uninstall, &[Component::AgentMcp]), false).unwrap();
+        assert_eq!(fs::read_to_string(&agy.config).unwrap(), original);
     }
 }
