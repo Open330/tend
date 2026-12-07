@@ -308,10 +308,13 @@ async fn metadata_names_the_public_origin() {
         server["token_endpoint_auth_methods_supported"],
         json!(["client_secret_basic", "client_secret_post", "none"])
     );
-    // OpenID discovery, which some hosts probe, answers the same.
+    // OpenID discovery, which ChatGPT probes, is absent on purpose.
     let openid = get(&app, "/.well-known/openid-configuration").await;
-    assert_eq!(openid.status, StatusCode::OK);
-    assert_eq!(openid.json(), server);
+    assert_eq!(
+        openid.status,
+        StatusCode::NOT_FOUND,
+        "not an OpenID provider"
+    );
 }
 
 #[tokio::test]

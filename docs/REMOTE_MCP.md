@@ -250,7 +250,7 @@ before.
 | --- | --- |
 | `GET /.well-known/oauth-protected-resource[/mcp]` | RFC 9728: resource `<origin>/mcp`, authorization server `<origin>` |
 | `GET /.well-known/oauth-authorization-server` | RFC 8414 metadata: `grant_types_supported` `authorization_code`, `refresh_token`; `token_endpoint_auth_methods_supported` `client_secret_basic`, `client_secret_post`, `none` |
-| `GET /.well-known/openid-configuration` | the same document (hosts such as ChatGPT probe it); there is no OpenID Connect (no ID tokens) |
+| `GET /.well-known/openid-configuration` | 404 on purpose: Tend is not an OpenID provider (no ID tokens, no JWKS). ChatGPT probes it and rejects a connector whose OpenID document is incomplete |
 | `POST /oauth/register` | RFC 7591 dynamic registration. `token_endpoint_auth_method` `none` (the default): a public client, PKCE only. `client_secret_basic` or `client_secret_post`: a confidential client, answered with a `client_secret` (`client_secret_expires_at: 0`) that it must present at the token endpoint (Basic or form, either is accepted), on top of PKCE. Any other method is refused. `grant_types`: `authorization_code` and optionally `refresh_token` (echoed when asked for). `https` redirect URIs (or `http` to loopback), at most 4; 20 registrations / 10 min |
 | `GET /oauth/authorize` | authorization code request; **PKCE `S256` required**; `resource`, if sent, must be `<origin>/mcp`; `scope` (`read`/`decide`/`operate`, the widest wins, none = `operate` as the ceiling) bounds what the operator may grant; opens a pairing request (10 min) and shows its code |
 | `GET /oauth/authorize/wait` | the waiting page (refreshes every 3 s, no script); redirects to the client with `code`, `state` and `iss` once approved |
