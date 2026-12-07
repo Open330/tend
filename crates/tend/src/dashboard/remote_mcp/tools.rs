@@ -548,14 +548,13 @@ const TOOLS: &[Tool] = &[
         name: "list_work_options",
         scope: Scope::Operate,
         title: "List work options",
-        description: "What start_work accepts on one host: its pipelines (name, description) and its project folders (folders registered for work and folders its agents already use, newest first). Asks the host itself, so it can take a few seconds. Call it before start_work and pass a name and a folder exactly as listed.",
+        description: "What start_work accepts on one host: its project folders (folders registered for work, then folders its agents already use) and its pipelines (name, description), the pipelines in pages (cursor/limit). Asks the host itself, so it can take a few seconds. Call it before start_work and pass a pipeline name and a folder exactly as listed.",
         read_only: true,
-        schema: || json!({
-            "type": "object",
-            "properties": { "host": { "type": "string", "description": "A host alias from list_hosts." } },
-            "required": ["host"],
-            "additionalProperties": false,
-        }),
+        schema: || {
+            let mut properties = page_properties();
+            properties["host"] = json!({ "type": "string", "description": "A host alias from list_hosts." });
+            json!({ "type": "object", "properties": properties, "required": ["host"], "additionalProperties": false })
+        },
     },
     Tool {
         name: "start_work",
@@ -656,6 +655,11 @@ fn result(status: StatusCode, value: Value) -> Value {
         value => value,
     };
     compact::envelope(&compact::fit(content), error)
+}
+
+#[cfg(test)]
+pub(super) fn result_for_test(value: &Value) -> Value {
+    result(StatusCode::OK, value.clone())
 }
 
 fn refuse(status: StatusCode, message: &str) -> (StatusCode, Value) {
@@ -833,10 +837,14 @@ async fn run(
             .await
         }
         "list_work_options" => {
+            let page = match Page::from_args(args) {
+                Ok(page) => page,
+                Err(message) => return refuse(StatusCode::BAD_REQUEST, &message),
+            };
             let Some(host) = arg(args, "host") else {
                 return refuse(StatusCode::BAD_REQUEST, "host is required");
             };
-            work_options(state, headers, host).await
+            work_options(state, headers, host, page).await
         }
         "start_work" => start(state, headers, args).await,
         _ => refuse(StatusCode::NOT_FOUND, "unknown tool"),
@@ -939,13 +947,18 @@ async fn hosts(
 
 /// `list_work_options`: the host's pipelines and project folders, as the
 /// phone's start form reads them, cut to what `start_work` takes.
-async fn work_options(state: &AppState, headers: &HeaderMap, host: &str) -> (StatusCode, Value) {
+async fn work_options(
+    state: &AppState,
+    headers: &HeaderMap,
+    host: &str,
+    page: Page,
+) -> (StatusCode, Value) {
     let path = format!("/api/device/work-options?host={}", segment(host));
     let (status, options) = route(state, headers, Method::GET, &path, None).await;
     if !status.is_success() {
         return (status, options);
     }
-    let mut out = compact::work_options(&options);
+    let mut out = compact::work_options(&options, page);
     out["host"] = json!(host);
     (status, out)
 }
@@ -983,15 +996,28 @@ async fn start(state: &AppState, headers: &HeaderMap, args: &Value) -> (StatusCo
     ) else {
         return (status, answer);
     };
-    let (listed, options) = work_options(state, headers, host).await;
+    let first = Page {
+        offset: 0,
+        limit: compact::MAX_LIMIT,
+    };
+    let (listed, options) = work_options(state, headers, host, first).await;
     if listed.is_success() {
         answer["valid_pipelines"] = options["pipelines"].as_array().map_or(Value::Null, |all| {
             all.iter().map(|p| p["name"].clone()).collect()
         });
         answer["valid_projects"] = options["projects"].clone();
-        answer["hint"] = json!(
-            "retry start_work with a pipeline and a project exactly as listed here (list_work_options shows the pipelines' descriptions)"
-        );
+        let mut hint = "retry start_work with a pipeline and a project exactly as listed here (list_work_options shows the pipelines' descriptions)".to_owned();
+        if let Some(next) = options.get("next_cursor") {
+            answer["pipelines_total"] = options["total"].clone();
+            answer["pipelines_next_cursor"] = next.clone();
+            hint.push_str(
+                "; for more pipelines call list_work_options with cursor = pipelines_next_cursor",
+            );
+        }
+        if let Some(count) = options.get("not_listable") {
+            answer["not_listable"] = count.clone();
+        }
+        answer["hint"] = json!(hint);
     }
     (status, answer)
 }

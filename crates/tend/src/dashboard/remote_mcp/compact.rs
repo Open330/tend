@@ -692,58 +692,82 @@ pub(super) fn in_group(line: &Value, filter: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-/// Most pipelines a work-options answer names.
-pub(super) const MAX_PIPELINES: usize = 40;
+/// Longest pipeline name or project folder passed on. A longer one is
+/// never shortened (`start_work` needs it byte for byte): it is counted in
+/// `not_listable` instead.
+const MAX_CHOICE_BYTES: usize = 2048;
 
-/// `/api/device/work-options`, what `start_work` accepts on one host: each
-/// pipeline's name and one-line description, and the project folders
-/// (already at most 12 there). Pipelines past [`MAX_PIPELINES`] are
-/// counted, not listed.
-pub(super) fn work_options(options: &Value) -> Value {
-    let all: Vec<&Value> = options
+/// `/api/device/work-options`, what `start_work` accepts on one host: the
+/// project folders (at most 12 there) and one page of pipelines (exact
+/// name, one-line description), from `page.offset`. Names and folders are
+/// never shortened; the page ends early rather than pass the cap, with
+/// `next_cursor` for the rest.
+pub(super) fn work_options(options: &Value, page: Page) -> Value {
+    let choice = |value: &Value| {
+        value
+            .as_str()
+            .filter(|text| !text.is_empty() && text.len() <= MAX_CHOICE_BYTES)
+            .map(str::to_owned)
+    };
+    let all_projects: Vec<Value> = options
+        .get("projects")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let projects: Vec<String> = all_projects.iter().filter_map(choice).collect();
+    let pipelines: Vec<Value> = options
         .get("pipelines")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .collect();
-    let pipelines: Vec<Value> = all
-        .iter()
         .filter_map(|pipeline| {
-            // Exactly as start_work must repeat it; a name too long to
-            // repeat is left out.
-            let name = pipeline
-                .get("name")
-                .and_then(Value::as_str)
-                .filter(|name| name.len() <= TITLE_CHARS)?;
-            let mut out = json!({ "name": name });
+            let name = choice(pipeline.get("name")?)?;
+            let mut entry = json!({ "name": name });
             if let Some(about) = pipeline
                 .get("description")
                 .and_then(Value::as_str)
                 .map(line)
                 .filter(|about| !about.is_empty())
             {
-                out["description"] = json!(about);
+                entry["description"] = json!(about);
             }
-            Some(out)
+            Some(entry)
         })
-        .take(MAX_PIPELINES)
         .collect();
-    let projects: Vec<Value> = options
-        .get("projects")
+    let all_pipelines = options
+        .get("pipelines")
         .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .take(MAX_PIPELINES)
-        .map(|path| json!(path))
-        .collect();
+        .map_or(0, Vec::len);
+    let not_listable = all_projects.len() - projects.len() + all_pipelines - pipelines.len();
     let mut out = json!({
         "allow_work_start": options.get("allow_work_start").cloned().unwrap_or(Value::Null),
-        "pipelines": pipelines,
         "projects": projects,
+        "pipelines": [],
+        "total": pipelines.len(),
+        "truncated": false,
     });
-    if all.len() > MAX_PIPELINES {
-        out["pipelines_not_listed"] = json!(all.len() - MAX_PIPELINES);
+    if not_listable > 0 {
+        out["not_listable"] = json!(not_listable);
+    }
+    // Room for `next_cursor`, and for `start_work`'s own refusal fields
+    // when these lists are passed on there.
+    let budget = MAX_RESULT_BYTES - 1024;
+    let start = page.offset.min(pipelines.len());
+    let mut end = start;
+    for entry in pipelines.iter().skip(start).take(page.limit) {
+        if let Some(list) = out["pipelines"].as_array_mut() {
+            list.push(entry.clone());
+        }
+        // A page always holds one pipeline, whatever its size.
+        if end > start && size(&out) > budget {
+            out["pipelines"].as_array_mut().and_then(Vec::pop);
+            break;
+        }
+        end += 1;
+    }
+    if end < pipelines.len() {
+        out["truncated"] = json!(true);
+        out["next_cursor"] = json!(cursor(end));
     }
     out
 }
