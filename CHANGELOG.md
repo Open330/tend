@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Remote MCP follow-ups reach the session. The host's mailbox refused them ("an execute request needs a reply"), so every live `send_followup` ended `unknown` and nothing was delivered. A follow-up now takes no execute path reservation, because it continues the session that already owns the folder. A test sends the follow-up request through a real in-memory mailbox, which the mocked Fleet tests never did.
+
 ## [0.10.62] - 2026-12-07
 
 ## [0.10.61] - 2026-12-07
