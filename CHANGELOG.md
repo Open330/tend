@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.59] - 2026-12-07
+
+### Fixed
+- Remote MCP: `/.well-known/openid-configuration` now answers 404. Tend is not an OpenID provider, and ChatGPT refused the connector ("Some app settings were rejected") while that path served the OAuth metadata under an OpenID name (#812).
+
 ## [Unreleased]
 
 ## [0.10.58] - 2026-12-07
