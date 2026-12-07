@@ -2551,4 +2551,25 @@ fn work_options_keep_names_and_folders_exact_and_fit() {
     }
     assert!(pages > 1);
     assert_eq!(seen, names, "every listable name, exactly, once");
+
+    // Twelve folders near the limit, every byte escaped twice on the wire:
+    // some are left out and counted, never shortened, and the result fits.
+    let long: Vec<String> = (0..12)
+        .map(|i| format!("/{i}{}", "\\\"".repeat(500)))
+        .collect();
+    let out = work_options(
+        &json!({"pipelines": [{"name": "solo"}], "projects": long}),
+        Page {
+            offset: 0,
+            limit: MAX_LIMIT,
+        },
+    );
+    let result = super::tools::result_for_test(&out);
+    assert_eq!(result["structuredContent"], out);
+    assert!(result.to_string().len() <= MAX_RESULT_BYTES);
+    let shown = out["projects"].as_array().unwrap();
+    assert!(!shown.is_empty() && shown.len() < 12);
+    assert!(shown.iter().all(|p| long.iter().any(|l| p == l.as_str())));
+    assert_eq!(out["not_listable"], json!(12 - shown.len()));
+    assert_eq!(out["pipelines"], json!([{"name": "solo"}]));
 }
