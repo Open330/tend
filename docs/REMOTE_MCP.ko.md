@@ -14,10 +14,43 @@ ChatGPT나 Claude.ai 같은 클라우드 앱은 내 컴퓨터의 `tend mcp`를 �
 | 권한 | 할 수 있는 일 |
 | --- | --- |
 | `decide` (기본) | 나를 기다리는 일 보기(`get_home`, `list_decisions`, `get_decision`), host별 개수 보기(`list_hosts`), 질문에 답하고 결과 수락·거절하기(`answer_decision`) |
-| `operate` (체크해야 켜짐) | 위의 모든 것과 함께 host의 agent 목록과 최근 출력 보기(`list_hosts`의 `host`, `capture_agent`), 끝난 일 확인 처리(`mark_reviewed`), 새 작업 시작(`list_work_options`로 고를 수 있는 파이프라인과 폴더 확인, `start_work`, `allow_work_start` 필요) |
+| `operate` (체크해야 켜짐) | 위의 모든 것과 함께 host의 agent 목록과 최근 출력 보기(`list_hosts`의 `host`, `capture_agent`), 끝난 일 확인 처리(`mark_reviewed`), 새 작업 시작(`list_work_options`로 고를 수 있는 파이프라인과 폴더 확인, `start_work`, `allow_work_start` 필요), 이미 일하고 있는 session에 후속 지시 보내기(`send_followup`, `get_followup`, `allow_session_followup` 필요) |
 
-pane에 입력하기, Fleet 명령, operator 전용 기능, 비밀값 조회는 어떤 권한으로도 할 수
-없습니다. 다만 질문에 답하는 것은 실제 권한입니다. 답을 받은 agent는 그대로 진행합니다.
+pane에 직접 입력하기, Fleet 명령, operator 전용 기능, 비밀값 조회는 어떤 권한으로도 할
+수 없습니다. agent에게 글이 들어가는 유일한 길은 [후속 지시](#후속-지시)이고, 내가 켰을
+때만 됩니다. 후속 지시 대기열을 거쳐, 지정한 살아 있는 session 하나에만, 그 host의
+mailbox가 session이 쉬고 있을 때 전달합니다. 질문에 답하는 것도 실제 권한입니다. 답을
+받은 agent는 그대로 진행합니다.
+
+## 후속 지시
+
+`send_followup`은 이미 일하고 있는 agent에게 "테스트도 추가해", "끝나면 PR 열어"처럼
+일을 더 맡깁니다. `operate`에 더해 따로 켜야 합니다.
+
+```toml
+[dashboard]
+allow_session_followup = true   # 기본값 false
+```
+
+- **지정한 session 하나에만.** host와 `session_id`(`list_hosts`에 `host`를 넣어 확인)를
+  지정합니다. 대시보드는 pane에 아무것도 입력하지 않습니다. 그 host의 mailbox에 그
+  session 앞으로(`session:<id>`) operator 메시지로 넘기고, host가 평소 operator
+  메시지처럼 쉬고 있는 입력창에만 전달합니다. 일하는 중이거나 권한·선택 창이 떠 있으면
+  기다립니다.
+- **상태.** `delivered`(전달됨, `delivered_at`), `accepted`(보관 중: `phase`가
+  `queued_until_idle` 일하는 중, `host_unreachable` host 오프라인, `handed_off` 그
+  session의 mailbox에 들어가 다음에 쉴 때 전달), `failed`(아무에게도 안 감, `reason`).
+  질문이 없는 idle session도 바로 받습니다. 보관된 것은 `get_followup`으로 나중에
+  확인합니다. 6시간 안에 넘기지 못하면 `expired`로 실패합니다.
+- **끝났거나 바뀐 session.** `session_ended` 또는 `session_replaced`로 실패하고, 다른
+  session으로 절대 보내지 않습니다. 답의 `handoff`가 방법을 알려 줍니다: 그 host와
+  프로젝트에서 `start_work`로 새 작업 시작, 사람에게 묻기, 또는 사람이 원하면
+  `handoff.replacement_session_id`를 새 키로 다시 지정하기.
+- **한 번만.** 같은 앱이 같은 `idempotency_key`(UUID)로 다시 보내면 처음 것의 상태를
+  돌려주고 다시 보내지 않습니다. 다른 앱의 키와는 겹치지 않습니다.
+- **제한.** 정리한 뒤 8 KB까지(제어 문자·escape sequence 제거), 앱마다 대기 10개,
+  시간당 30개. 글은 넘길 때까지만 기기 저장소에 남고, 감사 기록에는 크기만 남습니다.
+  Access에서 앱을 지우면 아직 안 넘긴 후속 지시는 보내지 않습니다.
 
 ## 1. 켜기
 

@@ -19,6 +19,8 @@
 //! | `capture_agent` | `POST /api/device/capture` | operate |
 //! | `list_work_options` | `GET /api/device/work-options` | operate |
 //! | `start_work` | `POST /api/device/work` (a refused pipeline or project re-reads `work-options`) | operate |
+//! | `send_followup` | `POST /api/device/followup` | operate, `allow_session_followup` |
+//! | `get_followup` | `GET /api/device/followup/{id}` | operate, `allow_session_followup` |
 //!
 //! The route's answer is then cut for a cloud agent ([`compact`]): lists
 //! are one short line per item, in pages, and no result is larger than
@@ -335,17 +337,17 @@ async fn dispatch(
                 "protocolVersion": version,
                 "capabilities": { "tools": { "listChanged": false } },
                 "serverInfo": server_info(state),
-                "instructions": instructions(device.scope),
+                "instructions": instructions(device.scope, followups(state)),
             }))
         }
         "server/discover" => Ok(json!({
             "supportedVersions": supported_versions(),
             "capabilities": { "tools": {} },
             "_meta": { "io.modelcontextprotocol/serverInfo": server_info(state) },
-            "instructions": instructions(device.scope),
+            "instructions": instructions(device.scope, followups(state)),
         })),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": list(device.scope) })),
+        "tools/list" => Ok(json!({ "tools": list(device.scope, followups(state)) })),
         "tools/call" => {
             // Every authenticated attempt is a line, refused ones included.
             let name = params.get("name").and_then(Value::as_str);
@@ -404,17 +406,29 @@ fn server_info(state: &AppState) -> Value {
     })
 }
 
-fn instructions(scope: Scope) -> String {
+/// Whether this dashboard lets an `operate` device send follow-ups.
+fn followups(state: &AppState) -> bool {
+    state.config.allow_session_followup
+}
+
+fn instructions(scope: Scope, followups: bool) -> String {
     let can = match scope {
         Scope::Read => "read what is waiting on the person (questions from coding agents, results to review)",
         Scope::Decide => "read what is waiting on the person and answer it",
+        Scope::Operate if followups => "read and answer what is waiting on the person, mark finished results reviewed, see hosts and agents' recent output, start new work (list_work_options names the pipelines and folders start_work accepts), and send a follow-up to an existing agent session",
         Scope::Operate => "read and answer what is waiting on the person, mark finished results reviewed, see hosts and agents' recent output, and start new work (list_work_options names the pipelines and folders start_work accepts)",
+    };
+    let followup = if scope == Scope::Operate && followups {
+        " A follow-up goes only to the session you name, when it is idle; if that session ended or was replaced \
+         it is refused, never sent elsewhere: follow its handoff guidance or ask the person."
+    } else {
+        ""
     };
     format!(
         "Tend runs coding agents across the person's machines. This connection may {can}. \
          Lists are one short line per item, in pages: when a result says truncated, pass its next_cursor for more. \
          Before answering, read the decision with get_decision and pass its generation; \
-         answers are refused if the question changed since. Answer only what the person told you to."
+         answers are refused if the question changed since. Answer only what the person told you to.{followup}"
     )
 }
 
@@ -425,6 +439,8 @@ struct Tool {
     description: &'static str,
     read_only: bool,
     schema: fn() -> Value,
+    /// Listed only when the operator turned on `allow_session_followup`.
+    followup: bool,
 }
 
 fn page_properties() -> Value {
@@ -453,6 +469,7 @@ const TOOLS: &[Tool] = &[
         title: "Home",
         description: "What needs the person now: counts, and the Your turn items grouped by project · host, one line each (id, kind, title, age, generation). Filter with group (a group, project or host name); page with cursor/limit. With operate access, lane running or finished lists those (finished items carry the review_key for mark_reviewed). Read one item in full with get_decision.",
         read_only: true,
+        followup: false,
         schema: home_schema,
     },
     Tool {
@@ -461,6 +478,7 @@ const TOOLS: &[Tool] = &[
         title: "List decisions",
         description: "Every question, waiting agent and review item that needs the person, in queue order per host: one line each (id, kind, host, title, age, generation). Page with cursor/limit; read one in full with get_decision.",
         read_only: true,
+        followup: false,
         schema: || json!({
             "type": "object",
             "properties": page_properties(),
@@ -473,6 +491,7 @@ const TOOLS: &[Tool] = &[
         title: "Get a decision",
         description: "One decision by id (a question's request_id, a review item's id, or a waiting agent's session_id), with the generation to answer it at.",
         read_only: true,
+        followup: false,
         schema: || json!({
             "type": "object",
             "properties": {
@@ -489,6 +508,7 @@ const TOOLS: &[Tool] = &[
         title: "Answer a decision",
         description: "Answer a question (answer text, or approval approved/declined, or declined) or decide a review item (disposition accepted/returned/withdrawn). Requires the generation get_decision returned; refused if the item changed since. Returns the item before and after and the receipt.",
         read_only: false,
+        followup: false,
         schema: || json!({
             "type": "object",
             "properties": {
@@ -512,6 +532,7 @@ const TOOLS: &[Tool] = &[
         title: "Mark reviewed",
         description: "Looks Good on a finished unit from get_home, at the review_key it showed; refused if the result changed since.",
         read_only: false,
+        followup: false,
         schema: || json!({
             "type": "object",
             "properties": { "id": { "type": "string" }, "review_key": { "type": "string" } },
@@ -525,6 +546,7 @@ const TOOLS: &[Tool] = &[
         title: "List hosts",
         description: "The hosts: name, reachability, version and how many agents are in each state. With operate access and host set, that host's agents, one line each (session_id, project, kind, state, age), for capture_agent; page with cursor/limit. For the pipelines and folders new work can use, call list_work_options.",
         read_only: true,
+        followup: false,
         schema: || {
             let mut properties = page_properties();
             properties["host"] = json!({ "type": "string", "description": "A host alias: list its agents (operate access)." });
@@ -537,6 +559,7 @@ const TOOLS: &[Tool] = &[
         title: "Capture an agent",
         description: "One agent's recent output (sanitized, bounded), by host alias and session_id from list_hosts.",
         read_only: true,
+        followup: false,
         schema: || json!({
             "type": "object",
             "properties": { "host": { "type": "string" }, "session_id": { "type": "string" } },
@@ -562,6 +585,7 @@ const TOOLS: &[Tool] = &[
         title: "Start new work",
         description: "Start new work on a host. pipeline and project must be exactly a pipeline name and a project folder that list_work_options returns for that host (no other values are accepted; a refused one returns the valid lists). Create-only; the idempotency_key (a UUID) makes a retry return the first start's outcome.",
         read_only: false,
+        followup: false,
         schema: || json!({
             "type": "object",
             "properties": {
@@ -575,13 +599,46 @@ const TOOLS: &[Tool] = &[
             "additionalProperties": false,
         }),
     },
+    Tool {
+        name: "send_followup",
+        scope: Scope::Operate,
+        title: "Send a follow-up",
+        description: "Send more work to one existing agent session (host and session_id from list_hosts), as the person's message. It goes only to that session, when it is idle (also idle without a question): state delivered. While it works or its host is offline it is kept: state accepted, with phase, and expires_at; read it later with get_followup. If the session ended or was replaced: state failed, reason session_ended or session_replaced, and handoff guidance; it is never sent to another session. The idempotency_key (a UUID) makes a retry return the first outcome without sending twice.",
+        read_only: false,
+        followup: true,
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "idempotency_key": { "type": "string", "format": "uuid" },
+                "host": { "type": "string" },
+                "session_id": { "type": "string" },
+                "text": { "type": "string", "maxLength": devices::FOLLOWUP_MAX_TEXT_BYTES, "description": "What to tell the session; control sequences are removed." },
+            },
+            "required": ["idempotency_key", "host", "session_id", "text"],
+            "additionalProperties": false,
+        }),
+    },
+    Tool {
+        name: "get_followup",
+        scope: Scope::Operate,
+        title: "Get a follow-up",
+        description: "A follow-up's state now, by the id send_followup returned: accepted (with phase), delivered (with delivered_at) or failed (with reason and, for an ended or replaced session, handoff guidance).",
+        read_only: true,
+        followup: true,
+        schema: || json!({
+            "type": "object",
+            "properties": { "id": { "type": "string" } },
+            "required": ["id"],
+            "additionalProperties": false,
+        }),
+    },
 ];
 
-/// The tools this scope may call.
-pub(super) fn list(scope: Scope) -> Vec<Value> {
+/// The tools this scope may call (follow-ups only when they are on).
+pub(super) fn list(scope: Scope, followups: bool) -> Vec<Value> {
     TOOLS
         .iter()
-        .filter(|tool| tool.scope <= scope)
+        .filter(|tool| tool.scope <= scope && (followups || !tool.followup))
         .map(|tool| {
             json!({
                 "name": tool.name,
@@ -847,8 +904,39 @@ async fn run(
             work_options(state, headers, host, page).await
         }
         "start_work" => start(state, headers, args).await,
+        "send_followup" | "get_followup" => followup(state, headers, name, args).await,
         _ => refuse(StatusCode::NOT_FOUND, "unknown tool"),
     }
+}
+
+/// `send_followup` and `get_followup`: the follow-up device routes.
+async fn followup(
+    state: &AppState,
+    headers: &HeaderMap,
+    name: &str,
+    args: &Value,
+) -> (StatusCode, Value) {
+    if name == "get_followup" {
+        let Some(id) = arg(args, "id") else {
+            return refuse(StatusCode::BAD_REQUEST, "id is required");
+        };
+        let path = format!("/api/device/followup/{}", segment(id));
+        return route(state, headers, Method::GET, &path, None).await;
+    }
+    let body = json!({
+        "idempotency_key": arg(args, "idempotency_key"),
+        "host": arg(args, "host"),
+        "session_id": arg(args, "session_id"),
+        "text": arg(args, "text"),
+    });
+    route(
+        state,
+        headers,
+        Method::POST,
+        "/api/device/followup",
+        Some(&body),
+    )
+    .await
 }
 
 fn now() -> time::OffsetDateTime {

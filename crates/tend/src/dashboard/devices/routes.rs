@@ -20,6 +20,8 @@
 //! | `POST /api/device/capture` | that device, `operate` | one agent's recent output |
 //! | `GET /api/device/work-options` | that device, `operate` | a host's pipelines and projects |
 //! | `POST /api/device/work` | that device, `operate` | start new work (create-only) |
+//! | `POST /api/device/followup` | that device, `operate` | a follow-up to one existing session (`allow_session_followup`) |
+//! | `GET /api/device/followup/{id}` | that device, `operate` | one of its follow-ups: `accepted`, `delivered` or `failed` |
 //! | `POST /api/device/home/reviewed` | that device, `operate` | Looks Good on a finished unit, checked against the board |
 //!
 //! The decision routes accept a device token through the dashboard's
@@ -145,6 +147,12 @@ pub(in crate::dashboard) fn operate_routes(state: AppState) -> Router<AppState> 
             "/api/device/capture",
             post(super::operate::capture).layer(DefaultBodyLimit::max(1024)),
         )
+        // A follow-up to one existing session (`allow_session_followup`).
+        .route(
+            "/api/device/followup",
+            post(super::followup::send).layer(DefaultBodyLimit::max(32 * 1024)),
+        )
+        .route("/api/device/followup/{id}", get(super::followup::get))
         .route(
             "/api/device/work-options",
             get(super::operate::work_options),
@@ -550,6 +558,10 @@ async fn whoami(
         features.push("task_finish");
         if state.fleet.is_some() {
             features.extend(["capture", "work"]);
+            // A follow-up to an existing session (POST /api/device/followup).
+            if state.config.allow_session_followup {
+                features.push("followup");
+            }
         }
     } else {
         features.push("home_turn");

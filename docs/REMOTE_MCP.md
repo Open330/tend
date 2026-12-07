@@ -10,8 +10,12 @@ endpoint at `https://<your dashboard>/mcp`.
 
 It is **off by default** and narrow by design: a remote client is a **paired
 device**, approved by you in the dashboard exactly like a phone, and its tools
-are the device routes the phone app already uses. There is no pane input, no
-Fleet command, no operator route, and nothing returns a secret.
+are the device routes the phone app already uses. There is no raw pane input,
+no Fleet command, no operator route, and nothing returns a secret. The only
+way text reaches an agent is a [follow-up](#follow-ups), and only when you
+turn it on: it goes through the follow-up queue, only to the one live
+session it names, and is delivered by that host's own mailbox when the
+session is idle.
 
 ## What a client can do
 
@@ -24,7 +28,7 @@ that explicitly asks for `read` or `decide` is never granted more.
 | --- | --- |
 | `read` | `get_home` (Your turn), `list_decisions`, `get_decision`, `list_hosts` (counts) |
 | `decide` (default) | the above, plus `answer_decision` |
-| `operate` (opt-in) | the above, plus `mark_reviewed`, `capture_agent`, `list_work_options`, `start_work`, `list_hosts` with a host's agents, and `get_home`'s running and finished lanes |
+| `operate` (opt-in) | the above, plus `mark_reviewed`, `capture_agent`, `list_work_options`, `start_work`, `list_hosts` with a host's agents, and `get_home`'s running and finished lanes; with `allow_session_followup`, also `send_followup` and `get_followup` |
 
 | Tool | What it calls | Notes |
 | --- | --- | --- |
@@ -37,6 +41,8 @@ that explicitly asks for `read` or `decide` is never granted more.
 | `capture_agent` | `POST /api/device/capture` | sanitized, bounded recent output; the most recent end is kept |
 | `list_work_options` | `GET /api/device/work-options` | `operate` only: the host's project folders (registered ones, then folders its agents already use; at most 12) and its pipelines (`name`, one-line `description`) in pages, exactly what `start_work` accepts; names and folders are never shortened |
 | `start_work` | `POST /api/device/work` | create-only, `idempotency_key` UUID; needs `allow_work_start`. `pipeline` and `project` must be values from `list_work_options`; a refused one returns `valid_pipelines` and `valid_projects` |
+| `send_followup` | `POST /api/device/followup` | more work for one existing session (`host`, `session_id` from `list_hosts`, `text`, `idempotency_key` UUID); answers `delivered`, `accepted` (queued) or `failed`. Listed only with `allow_session_followup`; see [Follow-ups](#follow-ups) |
+| `get_followup` | `GET /api/device/followup/{id}` | a follow-up's state now, by the `id` `send_followup` returned |
 
 ### Sized for a cloud agent
 
@@ -91,6 +97,76 @@ the device, the same one `mcp_token_issued` names), who approved it, the tool,
 the target identifiers (`id`, `host`, `session_id`, `project`, `pipeline`,
 `idempotency_key`) and the status, never a body (`answer`, `request`, `note`).
 Each client may make 60 tool calls a minute.
+
+## Follow-ups
+
+`send_followup` gives an agent that is already working on something more to
+do, as if the person had told it: "also add tests", "then open the PR". It
+is **off** until you set it, on top of `operate`:
+
+```toml
+[dashboard]
+allow_session_followup = true   # default false
+```
+
+Without it the two tools are not listed, `send_followup` answers `501`
+saying what to set, and `GET /api/device` does not list the `followup`
+feature. A `read` or `decide` client is refused (`403`).
+
+**One session, by id, never another.** The client names a host and a
+`session_id` (from `list_hosts` with `host`). Tend checks that this session
+is live on that host now. Nothing is typed into a pane by the dashboard:
+the follow-up is handed to that host's collaboration mailbox as an operator
+message addressed to that exact session (`session:<id>`, so a pane whose
+session was replaced refuses it), and the host's own waker delivers it with
+the checks every operator message gets: only into an idle composer, never
+into a working agent, a permission prompt or a choice menu, and respecting
+protected sessions and paused worker input. Tend hands it to the mailbox
+only once it sees the session idle. A host whose tend predates this
+(`fleet_collaboration_session_v1`) is refused rather than reached by pane.
+
+| `state` | Meaning | Also |
+| --- | --- | --- |
+| `delivered` | the session got it | `delivered_at` |
+| `accepted` | kept, not delivered yet | `phase`: `queued_until_idle` (the session is working or waiting on a prompt), `host_unreachable` (offline; delivered after it reconnects), `handed_off` (in that session's mailbox, delivered at its next idle turn); `expires_at` until handed off |
+| `failed` | delivered to nobody | `reason`, `detail`, and for an ended or replaced session `handoff` |
+
+`reason` is one of `session_ended` (no live session with that id),
+`session_replaced` (its pane now runs another session), `expired` (not
+handed off within 6 hours), `host_unsupported`, `host_refused`, `revoked`
+(the client lost `operate`, or follow-ups were turned off, before it was
+sent), `undeliverable` (the host's mailbox closed it unread) or
+`audit_unavailable`. An idle session gets it at once, also one that asked
+no question: `send_followup` then answers `delivered`. Otherwise it answers
+`accepted`; read the state later with `get_followup` (Tend moves queued
+follow-ups every few seconds).
+
+**Ended or replaced: hand it off yourself.** A follow-up is never re-routed.
+The answer's `handoff` says so and lists the ways on: start new work with
+`start_work` on that host and project (`handoff.project` is the session's
+folder) and one of its pipelines, ask the person, or, if the person wants
+it in the session that took the pane, call `send_followup` again naming
+`handoff.replacement_session_id`, with a new key.
+
+**Once per key.** The `idempotency_key` (a UUID) is per client: the same
+key from the same client returns that follow-up as it is now (a retry after
+delivery sends nothing); the same key with other text is `409`. Another
+client's key never collides. The mailbox request is created with the
+follow-up's id as its dispatch id, so even a hand-off retried after a lost
+answer is one request on the host.
+
+**Bounded and private.** Text is at most 8 KB after cleaning: terminal
+escape sequences, other control characters (except newline and tab) and
+bidirectional overrides are removed; empty or longer text is `400`. A
+client may have 10 follow-ups waiting and send 30 an hour (`429` past
+that), on top of the 60 tool calls a minute. The text is kept in the
+owner-only device store only until it is handed off. Removing the client
+in Access deletes its follow-ups, and one not yet handed off is never sent.
+Every change of state is an audit line (`device_followup_*`: device,
+approver, follow-up id, key, host, session, state, phase, reason, the
+mailbox request id and the text's size, never the text), and the
+`device_followup_accepted` and `_handoff` lines are written before anything
+is sent; if they cannot be, nothing is.
 
 ## Turning it on
 
@@ -247,6 +323,9 @@ Start with something that only reads, then answer:
 - With `operate`: "Which agents are running on jiun-mini, and what is the
   api one doing?" (`list_hosts` with `host`, `capture_agent`), or "Start
   the review pipeline in the api folder." (`start_work`)
+- With `allow_session_followup`: "Tell the api agent on jiun-mini to also
+  add a changelog line when it's done." (`list_hosts` with `host`, then
+  `send_followup`; `get_followup` later if it was queued)
 
 The app asks before it calls a tool that changes something.
 
@@ -361,8 +440,9 @@ before.
   `mcp_client_auth_failed`, `mcp_authorization_requested`,
   `mcp_client_approved`, `mcp_token_issued`, `mcp_token_refused`,
   `mcp_token_refreshed`, `mcp_refresh_refused`, `mcp_refresh_reused`,
-  `mcp_code_expired`, `mcp_tool`, plus the device routes' own lines and
-  `device_read_refused`.
+  `mcp_code_expired`, `mcp_tool`, plus the device routes' own lines
+  (`device_followup_accepted`, `_handoff`, `_handed_off`, `_delivered`,
+  `_failed`, `_refused` for follow-ups) and `device_read_refused`.
 - A store holding a `read` client is marked schema version 3, so an older
   `tendd` refuses it rather than reading `read` as `decide`; one that ever
   held a refreshable client is marked 4, for the same reason.

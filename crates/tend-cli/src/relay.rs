@@ -771,18 +771,25 @@ async fn handle_request(
             request_id,
             pane,
             request,
+            session,
         }
         | RelayRequest::CollaborationSendContract {
             request_id,
             pane,
             request,
+            session,
         } => {
             request
                 .validate_fleet_contract()
                 .map_err(anyhow::Error::msg)?;
             exact_backend(&backends, &pane).await?;
             let origin = collaboration_origin(&pane, true);
-            let target = format!("pane:{}", pane.pane_id);
+            // `fleet_collaboration_session_v1`: a pinned send reaches that
+            // session or nobody, never a successor in the same pane.
+            let target = match session {
+                Some(session) => format!("session:{session}"),
+                None => format!("pane:{}", pane.pane_id),
+            };
             let request = client
                 .collaboration_send(&origin, &target, &request)
                 .await

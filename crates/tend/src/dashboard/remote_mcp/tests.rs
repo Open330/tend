@@ -2573,3 +2573,122 @@ fn work_options_keep_names_and_folders_exact_and_fit() {
     assert_eq!(out["not_listable"], json!(12 - shown.len()));
     assert_eq!(out["pipelines"], json!([{"name": "solo"}]));
 }
+
+/// `state_with(true)` with follow-ups set as given, a fake host `mini`
+/// whose session `s1` is idle, and an audit log.
+async fn followup_state(
+    allow: bool,
+    audit: std::path::PathBuf,
+) -> (AppState, crate::dashboard::devices::followup_tests::Host) {
+    use crate::dashboard::devices::followup_tests::{agent, fleet};
+    let (runtime, _, host) = fleet(json!([agent("s1", "%3", "idle")])).await;
+    let mut config = DashboardConfig::loopback_default();
+    config.token = Some(TOKEN.into());
+    config.remote_mcp_origin = Some(ORIGIN.to_owned());
+    config.allow_session_followup = allow;
+    let state = AppState::new(
+        crate::Store::shared(),
+        Arc::new(config),
+        Arc::new(crate::tmux::scanner::PaneCache::new(Duration::from_secs(
+            60,
+        ))),
+        crate::session::PtySessionBackend::shared(),
+    )
+    .with_fleet(Some(runtime))
+    .with_decision_audit(Some(audit));
+    (state, host)
+}
+
+#[tokio::test]
+async fn follow_ups_need_operate_and_the_operators_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    let args = || {
+        json!({"idempotency_key": uuid::Uuid::new_v4().to_string(), "host": "mini",
+               "session_id": "s1", "text": "SECRET-FOLLOWUP-TEXT"})
+    };
+    // Off: not listed, and a call says what is needed.
+    let (state, host) = followup_state(false, dir.path().join("off.ndjson")).await;
+    let app = router(state);
+    let operate = connect(&app, "", "operate").await;
+    let names = tool_names(&app, &operate).await;
+    assert!(!names.iter().any(|n| n.contains("followup")), "{names:?}");
+    let refused = tool(&app, &operate, "send_followup", args()).await;
+    assert_eq!(refused["isError"], true);
+    assert_eq!(refused["structuredContent"]["status"], 501);
+    assert!(refused.to_string().contains("allow_session_followup"));
+
+    // On: listed for operate only; a decide client is refused by name.
+    let (state, on_host) = followup_state(true, dir.path().join("on.ndjson")).await;
+    let app = router(state);
+    let decide = connect(&app, "", "decide").await;
+    assert!(!tool_names(&app, &decide)
+        .await
+        .iter()
+        .any(|n| n.contains("followup")));
+    let refused = tool(&app, &decide, "send_followup", args()).await;
+    assert_eq!(refused["structuredContent"]["status"], 403, "{refused}");
+    let operate = connect(&app, "", "operate").await;
+    let names = tool_names(&app, &operate).await;
+    assert!(names.ends_with(&["send_followup".to_owned(), "get_followup".to_owned()]));
+    let init = rpc(
+        &app,
+        &operate,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18"}),
+    )
+    .await;
+    assert!(init.json()["result"]["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("never sent elsewhere"));
+    assert_eq!(host.lock().unwrap().sends.len(), 0);
+    assert_eq!(on_host.lock().unwrap().sends.len(), 0);
+}
+
+#[tokio::test]
+async fn a_follow_up_through_mcp_reaches_the_idle_session_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("audit.ndjson");
+    let (state, host) = followup_state(true, log.clone()).await;
+    let app = router(state);
+    let token = connect(&app, "", "operate").await;
+    let key = uuid::Uuid::new_v4().to_string();
+    let args = json!({"idempotency_key": key, "host": "mini", "session_id": "s1",
+                      "text": "SECRET-FOLLOWUP-TEXT"});
+    let sent = tool(&app, &token, "send_followup", args.clone()).await;
+    assert_eq!(sent["isError"], false, "{sent}");
+    assert_eq!(sent["structuredContent"]["state"], "delivered");
+    let id = sent["structuredContent"]["id"].as_str().unwrap().to_owned();
+    let again = tool(&app, &token, "send_followup", args).await;
+    assert_eq!(again["structuredContent"]["id"], id.as_str());
+    let read = tool(&app, &token, "get_followup", json!({"id": id})).await;
+    assert_eq!(read["structuredContent"]["state"], "delivered", "{read}");
+    assert_eq!(host.lock().unwrap().sends.len(), 1, "a retry sends nothing");
+
+    // Gone: failed with guidance, as a tool error.
+    let gone = tool(
+        &app,
+        &token,
+        "send_followup",
+        json!({"idempotency_key": uuid::Uuid::new_v4().to_string(), "host": "mini",
+               "session_id": "ended", "text": "x"}),
+    )
+    .await;
+    assert_eq!(gone["isError"], true);
+    assert_eq!(gone["structuredContent"]["reason"], "session_ended");
+    assert!(gone["structuredContent"]["handoff"]["options"].is_array());
+
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        !text.contains("SECRET-FOLLOWUP-TEXT"),
+        "no text in the audit"
+    );
+    let tools: Vec<Value> = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|line| line["action"] == "mcp_tool")
+        .collect();
+    assert_eq!(tools[0]["tool"], "send_followup");
+    assert_eq!(tools[0]["target"]["session_id"], "s1");
+    assert_eq!(tools[0]["target"]["idempotency_key"], key.as_str());
+}

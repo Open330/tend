@@ -10,7 +10,7 @@ use axum::Router;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
-const TOKEN: &str = "s3cret";
+pub(super) const TOKEN: &str = "s3cret";
 
 fn state(token: Option<&str>) -> AppState {
     let mut cfg = DashboardConfig::loopback_default();
@@ -23,7 +23,7 @@ fn state(token: Option<&str>) -> AppState {
     )
 }
 
-async fn call(
+pub(super) async fn call(
     app: &Router,
     method: &str,
     uri: &str,
@@ -92,7 +92,7 @@ async fn pair(app: &Router, name: &str) -> (String, String) {
 
 /// `pair`, asking for and granting the given scopes (absent: the field is
 /// not sent, as a phase 1 app and dashboard page do).
-async fn pair_with(
+pub(super) async fn pair_with(
     app: &Router,
     name: &str,
     ask: Option<&str>,

@@ -589,11 +589,15 @@ impl LocalTask {
             | FleetOperation::ServerInventory => {
                 Err("worktree operations run in their own task".into())
             }
-            FleetOperation::CollaborationSend { pane, request } => {
+            FleetOperation::CollaborationSend {
+                pane,
+                request,
+                session,
+            } => {
                 exact_local_backend(&self.backends, &pane).await?;
                 audit_operation(LOCAL_HOST_ALIAS, "collaboration_send", request.body.len());
                 let origin = fleet_collaboration_origin(&pane, true);
-                let target = format!("pane:{}", pane.pane_id);
+                let target = collaboration_send_target(&pane, session.as_deref());
                 self.client
                     .collaboration_send(&origin, &target, &request)
                     .await
@@ -1111,6 +1115,15 @@ fn remote_payload_changed(left: &RemoteSnapshot, right: &RemoteSnapshot) -> bool
     match (left, right) {
         (Ok(left), Ok(right)) => left != right,
         _ => true,
+    }
+}
+
+/// Who a Fleet collaboration send addresses: the exact agent session when
+/// the caller pinned one, else whoever holds the pane.
+fn collaboration_send_target(pane: &PaneKey, session: Option<&str>) -> String {
+    match session {
+        Some(session) => format!("session:{session}"),
+        None => format!("pane:{}", pane.pane_id),
     }
 }
 
@@ -1863,6 +1876,22 @@ impl HostTask {
                         )));
                         continue;
                     }
+                    // A send pinned to one session must reach a relay that
+                    // honours the pin: an older one would hand it to
+                    // whoever holds the pane now.
+                    if matches!(
+                        command.operation,
+                        FleetOperation::CollaborationSend { session: Some(_), .. }
+                    ) && !connected.hello.capabilities.iter().any(|capability| {
+                        capability == tend::fleet::FLEET_COLLABORATION_SESSION_CAPABILITY
+                    }) {
+                        let _ = command.reply.send(Err(format!(
+                            "host '{}' cannot address one agent session (no {}); upgrade tend on that host; nothing was sent",
+                            self.alias,
+                            tend::fleet::FLEET_COLLABORATION_SESSION_CAPABILITY,
+                        )));
+                        continue;
+                    }
                     if matches!(
                         command.operation,
                         FleetOperation::CollaborationSend { .. }
@@ -2156,13 +2185,13 @@ impl HostTask {
                             );
                             RelayRequest::ServerInventory { request_id: id }
                         }
-                        FleetOperation::CollaborationSend { pane, request } => {
+                        FleetOperation::CollaborationSend { pane, request, session } => {
                             audit_operation(&self.alias, "collaboration_send", request.body.len());
                             pending.insert(
                                 id.clone(),
                                 PendingRequest::new(PendingReply::Command(command.reply), command_timeout),
                             );
-                            if request.task_contract.is_some() || request.supersedes_request_id.is_some() { RelayRequest::CollaborationSendContract {request_id:id,pane,request} } else { RelayRequest::CollaborationSend { request_id: id, pane, request } }
+                            if request.task_contract.is_some() || request.supersedes_request_id.is_some() { RelayRequest::CollaborationSendContract {request_id:id,pane,request,session} } else { RelayRequest::CollaborationSend { request_id: id, pane, request, session } }
                         }
                         FleetOperation::CollaborationMailbox { pane, operator_only, if_unchanged } => {
                             audit_operation(&self.alias, "collaboration_mailbox", 0);
@@ -2677,6 +2706,30 @@ mod tests {
     }
     use tend::event::{AgentEvent, AgentId, AgentKind, AgentState};
     use tend::state::Store;
+
+    #[test]
+    fn a_session_pinned_send_names_the_session_not_the_pane() {
+        let pane = PaneKey {
+            window: WindowKey {
+                session: tend::SessionKey {
+                    endpoint: tend::BackendEndpoint {
+                        host: HostKind::Tmux,
+                        socket: "default".into(),
+                    },
+                    session_id: "$1".into(),
+                },
+                window_id: "@1".into(),
+            },
+            pane_id: "%3".into(),
+        };
+        assert_eq!(collaboration_send_target(&pane, None), "pane:%3");
+        assert_eq!(
+            collaboration_send_target(&pane, Some("s1")),
+            "session:s1",
+            "a replaced pane cannot take it"
+        );
+        assert!(FLEET_CAPABILITIES.contains(&tend::fleet::FLEET_COLLABORATION_SESSION_CAPABILITY));
+    }
 
     #[test]
     fn unbounded_relays_cannot_claim_but_can_still_list_mailboxes() {

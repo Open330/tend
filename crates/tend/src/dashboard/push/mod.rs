@@ -615,6 +615,13 @@ fn host_read(section: &Value) -> tracker::HostRead {
 /// with the dashboard's on every exit, an error and a panic included.
 pub(in crate::dashboard) struct Worker(tokio::task::JoinHandle<()>);
 
+impl Worker {
+    /// A background task that stops when this is dropped.
+    pub(in crate::dashboard) fn new(task: tokio::task::JoinHandle<()>) -> Self {
+        Self(task)
+    }
+}
+
 impl Drop for Worker {
     fn drop(&mut self) {
         self.0.abort();

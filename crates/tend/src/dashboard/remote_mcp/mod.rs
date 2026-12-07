@@ -39,8 +39,12 @@
 //! The access token is the device token: `POST /mcp` authenticates it like
 //! any device route, every tool is one call to an existing device route
 //! made with that same token (see [`tools`]), and removing the device in
-//! **Access** revokes it. No operator route, pane input, Fleet command or
-//! secret is reachable. Every tool call is an audit line (device, approver,
+//! **Access** revokes it. No operator route, raw pane input, Fleet command
+//! or secret is reachable. The one way text reaches an agent is a
+//! follow-up (`send_followup`, only with `[dashboard]
+//! allow_session_followup`): queued for the one named live session and
+//! delivered by its host's collaboration mailbox when that session is idle
+//! (`devices::followup`). Every tool call is an audit line (device, approver,
 //! tool, target and status, never a body), and calls are rate-limited per
 //! device.
 //!

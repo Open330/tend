@@ -144,6 +144,10 @@ pub const FLEET_DECISION_SEEN_CAPABILITY: &str = "fleet_decision_seen_v1";
 /// daemon's guarded `send_prompt`. Distinct from the local
 /// `send_prompt_state_gate_v1`, which older controllers already had.
 pub const FLEET_SEND_PROMPT_GATE_CAPABILITY: &str = "fleet_send_prompt_gate_v1";
+/// The relay (and a daemon's own hello) honours `CollaborationSend.session`:
+/// the request is addressed to that exact agent session, so a pane whose
+/// session was replaced refuses it instead of handing it to the successor.
+pub const FLEET_COLLABORATION_SESSION_CAPABILITY: &str = "fleet_collaboration_session_v1";
 pub const FLEET_CAPABILITIES: &[&str] = &[
     "snapshot_watch",
     "capture",
@@ -151,6 +155,7 @@ pub const FLEET_CAPABILITIES: &[&str] = &[
     "send_prompt",
     FLEET_SEND_PROMPT_GATE_CAPABILITY,
     "collaboration",
+    FLEET_COLLABORATION_SESSION_CAPABILITY,
     "collaboration_get",
     "collaboration_dispatch_v1",
     crate::collaboration::TASK_CONTRACT_CAPABILITY,
@@ -752,11 +757,18 @@ pub enum RelayRequest {
         request_id: String,
         pane: PaneKey,
         request: Box<NewRequest>,
+        /// [`FLEET_COLLABORATION_SESSION_CAPABILITY`]: address exactly this
+        /// agent session (`session:<id>`) instead of whoever holds `pane`,
+        /// so a session replaced in that pane is refused, never reached.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
     },
     CollaborationSendContract {
         request_id: String,
         pane: PaneKey,
         request: Box<NewRequest>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
     },
     CollaborationMailbox {
         request_id: String,
@@ -1055,6 +1067,11 @@ pub enum FleetOperation {
     CollaborationSend {
         pane: PaneKey,
         request: Box<NewRequest>,
+        /// Only this agent session may receive it
+        /// ([`FLEET_COLLABORATION_SESSION_CAPABILITY`]); `None` addresses
+        /// whoever holds `pane`. Sent only to a host that advertises it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
     },
     CollaborationMailbox {
         pane: PaneKey,
@@ -2751,8 +2768,13 @@ mod tests {
                 withdraw_reply_wakes: Vec::new(),
                 recipient_slot: None,
             }),
+            session: None,
         };
         let encoded = serde_json::to_string(&request).unwrap();
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&encoded).unwrap()["session"].is_null(),
+            "an unpinned send is the frame an older relay knows"
+        );
         let decoded: RelayRequest = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded.request_id(), "relay-1");
         match decoded {

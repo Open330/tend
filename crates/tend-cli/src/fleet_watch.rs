@@ -2183,6 +2183,7 @@ fn spawn_collaboration_broadcast(
                             &FleetOperation::CollaborationSend {
                                 pane: target.recipient.pane,
                                 request: Box::new(request),
+                                session: None,
                             },
                         )
                         .await
@@ -2222,6 +2223,7 @@ fn spawn_collaboration_send(
                 &FleetOperation::CollaborationSend {
                     pane,
                     request: Box::new(request),
+                    session: None,
                 },
             )
             .await

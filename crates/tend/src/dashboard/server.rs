@@ -690,6 +690,8 @@ pub async fn serve(
     let listener = TcpListener::bind(config.bind).await?;
     let local = listener.local_addr()?;
     let pusher = super::push::spawn(state.clone());
+    // Queued follow-ups (`allow_session_followup`) move on their own.
+    let followups = super::devices::spawn_followups(state.clone());
     let app = router(state);
     tracing::info!(addr = %local, "dashboard listening");
     log_access_url(&config, local);
@@ -702,6 +704,7 @@ pub async fn serve(
         })
         .await;
     drop(pusher);
+    drop(followups);
     if let Some(link) = &bound_link {
         link.set(None);
     }
