@@ -15,6 +15,8 @@
 //!    `client_id` is self-describing (name and redirect URIs) and signed
 //!    with a key derived from the dashboard token, so nothing is stored and
 //!    a restart keeps it valid; rotating the token voids every one.
+//!    Or its `client_id` is an `https` URL on an allowed host whose
+//!    metadata document describes it (CIMD, [`cimd`]): nothing registered.
 //! 2. The person's browser opens `GET /oauth/authorize` (PKCE `S256`
 //!    required). tendd opens a device pairing request for the client
 //!    (platform `mcp`, named after the client and its redirect host) and
@@ -52,8 +54,9 @@
 //! | `GET /oauth/authorize` | starts a pairing request, shows its code |
 //! | `GET /oauth/authorize/wait` | the waiting page; redirects once approved |
 //! | `POST /oauth/token` | `authorization_code` + PKCE → the device token; `refresh_token` |
-//! | `POST /mcp` | MCP JSON-RPC (Streamable HTTP, JSON responses only) |
+//! | `POST /mcp` | MCP JSON-RPC (Streamable HTTP, JSON responses only; 2025-06-18 `initialize` or stateless 2026-07-28) |
 
+mod cimd;
 mod compact;
 mod oauth;
 #[cfg(test)]
@@ -95,6 +98,10 @@ struct Pending {
     user_code: String,
     client_id: String,
     client_name: String,
+    /// What the waiting page shows: the metadata document's host for a
+    /// document client (`verified`), else the redirect URI's host.
+    host: String,
+    verified: bool,
     redirect_uri: String,
     /// Whether `/authorize` named the redirect URI (the exchange must then
     /// repeat it, RFC 6749 §4.1.3).
@@ -136,6 +143,8 @@ struct Inner {
 #[derive(Default)]
 pub(in crate::dashboard) struct RemoteMcp {
     inner: Mutex<Inner>,
+    /// Fetched client metadata documents and JWKS, and assertion ids seen.
+    cimd: cimd::Cache,
 }
 
 impl RemoteMcp {

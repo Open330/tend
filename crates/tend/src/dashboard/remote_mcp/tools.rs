@@ -35,8 +35,14 @@ use axum::{
 use serde_json::{json, Value};
 use tower::ServiceExt as _;
 
-/// Protocol versions this server speaks, newest first.
+/// Legacy protocol versions this server speaks (an `initialize` handshake,
+/// then requests), newest first.
 const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
+/// The modern revision: no handshake, each request carries its version in
+/// `params._meta` and the `MCP-Protocol-Version` header, and the server is
+/// stateless (`server/discover` describes it).
+const MODERN_VERSION: &str = "2026-07-28";
+const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 /// The largest route answer a tool passes on.
 const MAX_ROUTE_BYTES: usize = 4 << 20;
 /// The most decisions `get_decision` reads to find one.
@@ -75,8 +81,10 @@ fn rpc_error(status: StatusCode, id: &Value, code: i64, message: &str) -> Respon
 }
 
 /// `GET /mcp`: a browser (asks for HTML, not an event stream) gets a short
-/// page on how to connect; an MCP client gets `405` (no server stream).
-pub(super) async fn get_mcp(headers: HeaderMap) -> Response {
+/// page on how to connect; any other caller without a device token gets
+/// the same `401` challenge as `POST` (cloud hosts probe for it), and an
+/// MCP client with one gets `405` (no server stream).
+pub(super) async fn get_mcp(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let accept = headers
         .get(header::ACCEPT)
         .and_then(|value| value.to_str().ok())
@@ -88,6 +96,9 @@ pub(super) async fn get_mcp(headers: HeaderMap) -> Response {
             HeaderValue::from_static("text/html; charset=utf-8"),
         );
         return response;
+    }
+    if devices::device_auth(&state, &headers).is_none() {
+        return unauthorized(&state);
     }
     no_stream().await
 }
@@ -119,7 +130,104 @@ pub(super) async fn no_stream() -> Response {
     response
 }
 
-/// `POST /mcp`.
+fn supported_versions() -> Vec<&'static str> {
+    std::iter::once(MODERN_VERSION)
+        .chain(PROTOCOL_VERSIONS)
+        .collect()
+}
+
+/// `UnsupportedProtocolVersionError` (2026-07-28): `400`, naming what this
+/// server speaks, so a modern client retries and a legacy one falls back.
+fn unsupported_version(id: &Value, requested: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "jsonrpc": "2.0", "id": id,
+            "error": {
+                "code": -32022, "message": "Unsupported protocol version",
+                "data": { "supported": supported_versions(), "requested": requested },
+            },
+        })),
+    )
+        .into_response()
+}
+
+fn header_mismatch(id: &Value, what: &str) -> Response {
+    rpc_error(
+        StatusCode::BAD_REQUEST,
+        id,
+        -32020,
+        &format!("Header mismatch: {what}"),
+    )
+}
+
+/// An `Mcp-Name` (or `Mcp-Param-*`) value, its `=?base64?…?=` form decoded.
+fn header_text(value: &HeaderValue) -> Option<String> {
+    use base64::Engine as _;
+    let text = value.to_str().ok()?;
+    match text
+        .strip_prefix("=?base64?")
+        .and_then(|rest| rest.strip_suffix("?="))
+    {
+        Some(encoded) => String::from_utf8(
+            base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .ok()?,
+        )
+        .ok(),
+        None => Some(text.to_owned()),
+    }
+}
+
+/// Whether this request is a modern (2026-07-28) one, checking that its
+/// headers agree with its body: `Err` is the answer to send.
+fn modern_request(headers: &HeaderMap, message: &Value, id: &Value) -> Result<bool, Box<Response>> {
+    let header_version = headers
+        .get("mcp-protocol-version")
+        .and_then(|v| v.to_str().ok());
+    let params = message.get("params");
+    let body_version = params
+        .and_then(|p| p.get("_meta"))
+        .and_then(|m| m.get(META_VERSION))
+        .and_then(Value::as_str);
+    let Some(version) = body_version.or(header_version.filter(|v| *v == MODERN_VERSION)) else {
+        return Ok(false);
+    };
+    if version != MODERN_VERSION {
+        return Err(Box::new(unsupported_version(id, version)));
+    }
+    if header_version.is_some_and(|h| h != version) {
+        return Err(Box::new(header_mismatch(
+            id,
+            "MCP-Protocol-Version does not match the request's _meta",
+        )));
+    }
+    let method = message.get("method").and_then(Value::as_str);
+    if let Some(named) = headers.get("mcp-method") {
+        if named.to_str().ok() != method {
+            return Err(Box::new(header_mismatch(
+                id,
+                "Mcp-Method does not match the body",
+            )));
+        }
+    }
+    if let Some(named) = headers.get("mcp-name") {
+        let body = params
+            .and_then(|p| p.get("name").or_else(|| p.get("uri")))
+            .and_then(Value::as_str);
+        if header_text(named).as_deref() != body {
+            return Err(Box::new(header_mismatch(
+                id,
+                "Mcp-Name does not match the body",
+            )));
+        }
+    }
+    Ok(true)
+}
+
+/// `POST /mcp`: a legacy client (`initialize`, then requests) or a modern
+/// one (2026-07-28: every request stands alone, `server/discover`
+/// optional), both served statelessly.
 pub(super) async fn mcp(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -140,16 +248,11 @@ pub(super) async fn mcp(
         }
     }
     if let Some(version) = headers.get("mcp-protocol-version") {
-        if !PROTOCOL_VERSIONS
+        if !supported_versions()
             .iter()
             .any(|known| version.as_bytes() == known.as_bytes())
         {
-            return rpc_error(
-                StatusCode::BAD_REQUEST,
-                &Value::Null,
-                -32600,
-                "unsupported MCP-Protocol-Version",
-            );
+            return unsupported_version(&Value::Null, version.to_str().unwrap_or(""));
         }
     }
     let Some(device) = devices::device_auth(&state, &headers) else {
@@ -166,14 +269,56 @@ pub(super) async fn mcp(
             "send one JSON-RPC message per request",
         );
     }
+    let id = message.get("id").filter(|id| !id.is_null()).cloned();
+    let modern = match modern_request(&headers, &message, id.as_ref().unwrap_or(&Value::Null)) {
+        Ok(modern) => modern,
+        Err(response) => return *response,
+    };
     // A notification or a response: nothing to answer.
-    let Some(id) = message.get("id").filter(|id| !id.is_null()).cloned() else {
+    let Some(id) = id else {
         return StatusCode::ACCEPTED.into_response();
     };
     let Some(method) = message.get("method").and_then(Value::as_str) else {
         return StatusCode::ACCEPTED.into_response();
     };
     let params = message.get("params").cloned().unwrap_or(Value::Null);
+    match dispatch(&state, &headers, &device, method, &params, &id).await {
+        Ok(mut result) => {
+            if modern {
+                result["resultType"] = json!("complete");
+            }
+            rpc_result(&id, result)
+        }
+        // A modern server answers an unknown method `404` (a legacy one
+        // `200`, as before).
+        Err(Refused::UnknownMethod) => rpc_error(
+            if modern {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::OK
+            },
+            &id,
+            -32601,
+            "method not found",
+        ),
+        Err(Refused::Answer(response)) => *response,
+    }
+}
+
+enum Refused {
+    UnknownMethod,
+    Answer(Box<Response>),
+}
+
+/// One request's result.
+async fn dispatch(
+    state: &AppState,
+    headers: &HeaderMap,
+    device: &DeviceAuth,
+    method: &str,
+    params: &Value,
+    id: &Value,
+) -> Result<Value, Refused> {
     match method {
         "initialize" => {
             let asked = params
@@ -185,18 +330,21 @@ pub(super) async fn mcp(
                 .find(|v| **v == asked)
                 .copied()
                 .unwrap_or(PROTOCOL_VERSIONS[0]);
-            rpc_result(
-                &id,
-                json!({
-                    "protocolVersion": version,
-                    "capabilities": { "tools": { "listChanged": false } },
-                    "serverInfo": server_info(&state),
-                    "instructions": instructions(device.scope),
-                }),
-            )
+            Ok(json!({
+                "protocolVersion": version,
+                "capabilities": { "tools": { "listChanged": false } },
+                "serverInfo": server_info(state),
+                "instructions": instructions(device.scope),
+            }))
         }
-        "ping" => rpc_result(&id, json!({})),
-        "tools/list" => rpc_result(&id, json!({ "tools": list(device.scope) })),
+        "server/discover" => Ok(json!({
+            "supportedVersions": supported_versions(),
+            "capabilities": { "tools": {} },
+            "_meta": { "io.modelcontextprotocol/serverInfo": server_info(state) },
+            "instructions": instructions(device.scope),
+        })),
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(json!({ "tools": list(device.scope) })),
         "tools/call" => {
             // Every authenticated attempt is a line, refused ones included.
             let name = params.get("name").and_then(Value::as_str);
@@ -205,26 +353,36 @@ pub(super) async fn mcp(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             if !state.remote_mcp.allow_call(&device.id) {
-                audit_call(&state, &device, name, &args, StatusCode::TOO_MANY_REQUESTS).await;
-                return rpc_error(
+                audit_call(state, device, name, &args, StatusCode::TOO_MANY_REQUESTS).await;
+                return Err(Refused::Answer(Box::new(rpc_error(
                     StatusCode::TOO_MANY_REQUESTS,
-                    &id,
+                    id,
                     -32000,
                     "too many tool calls; wait a minute",
-                );
+                ))));
             }
             let Some(name) = name else {
-                audit_call(&state, &device, None, &args, StatusCode::BAD_REQUEST).await;
-                return rpc_error(StatusCode::OK, &id, -32602, "tools/call needs a name");
+                audit_call(state, device, None, &args, StatusCode::BAD_REQUEST).await;
+                return Err(Refused::Answer(Box::new(rpc_error(
+                    StatusCode::OK,
+                    id,
+                    -32602,
+                    "tools/call needs a name",
+                ))));
             };
-            if let Some(result) = call(&state, &headers, &device, name, &args).await {
-                rpc_result(&id, result)
+            if let Some(result) = call(state, headers, device, name, &args).await {
+                Ok(result)
             } else {
-                audit_call(&state, &device, Some(name), &args, StatusCode::NOT_FOUND).await;
-                rpc_error(StatusCode::OK, &id, -32602, "unknown tool")
+                audit_call(state, device, Some(name), &args, StatusCode::NOT_FOUND).await;
+                Err(Refused::Answer(Box::new(rpc_error(
+                    StatusCode::OK,
+                    id,
+                    -32602,
+                    "unknown tool",
+                ))))
             }
         }
-        _ => rpc_error(StatusCode::OK, &id, -32601, "method not found"),
+        _ => Err(Refused::UnknownMethod),
     }
 }
 
