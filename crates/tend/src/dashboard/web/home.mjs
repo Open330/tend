@@ -11,7 +11,7 @@ import { itemHash, linkedHostOf, linkedItemOf, reviewReturnTarget, safeHref } fr
 import { mountExplore } from "./explore.mjs";
 import { MESSAGES_PATH, messagesReturnPath } from "./messages-model.mjs";
 import { legacyLink } from "./legacy-link.mjs";
-import { ASSISTANT_TIP_KEY, assistantTipShown, openAccessManager, remembered } from "./operators-admin.mjs";
+import { ASSISTANT_TIP_KEY, assistantTipController, openAccessManager, remembered } from "./operators-admin.mjs";
 import { openShareManager } from "./sharing-admin.mjs";
 import { normalizeLogin, signInHref, signOut, TOKEN_KEY } from "./sign-in.mjs";
 import { checkBody, clearPending, dropPending, identityOf, loadPending, pendingEntry, putPending, reconcile } from "./pending-decisions.mjs";
@@ -3704,19 +3704,15 @@ function renderSettings() {
 }
 
 /// Home's one tip: point an operator to Access when remote MCP is on and no
-/// ChatGPT or Claude is paired yet. Read once per page load, operators only.
-let assistantTipChecked = false;
+/// ChatGPT or Claude is paired yet. Operators only; re-read at most once a
+/// minute, so pairing one hides it.
+const assistantTip = assistantTipController({
+  load: () => adminFetch("/api/devices", { method: "GET" }),
+  show: (shown) => { $("assistant-tip").hidden = !shown; },
+  isDismissed: () => remembered(ASSISTANT_TIP_KEY),
+});
 function checkAssistantTip(access) {
-  const tip = $("assistant-tip");
-  if (!operatorAccess(access) || !access?.capabilities?.device_pairing) {
-    tip.hidden = true;
-    return;
-  }
-  if (assistantTipChecked || remembered(ASSISTANT_TIP_KEY)) return;
-  assistantTipChecked = true;
-  adminFetch("/api/devices", { method: "GET" })
-    .then((data) => { tip.hidden = !assistantTipShown(data, { dismissed: remembered(ASSISTANT_TIP_KEY) }); })
-    .catch(() => { tip.hidden = true; });
+  assistantTip.update(operatorAccess(access) && Boolean(access?.capabilities?.device_pairing));
 }
 
 function dismissAssistantTip() {

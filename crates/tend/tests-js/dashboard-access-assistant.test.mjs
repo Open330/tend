@@ -2,7 +2,7 @@
 // the operator-only `remote_mcp` field of GET /api/devices.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { assistantCard, assistantTipShown } from "../src/dashboard/web/operators-admin.mjs";
+import { assistantCard, assistantTipController, assistantTipShown } from "../src/dashboard/web/operators-admin.mjs";
 import { stringsFor } from "../src/dashboard/web/home-strings.mjs";
 
 const GUIDE = "https://github.com/Open330/tend/blob/main/docs/";
@@ -52,4 +52,55 @@ test("Home's tip: remote MCP on and no ChatGPT or Claude paired yet, until dismi
   assert.equal(assistantTipShown({ devices: [], remote_mcp: { enabled: false, url: null, eligible: true } }), false);
   assert.equal(assistantTipShown({ devices: [] }), false);
   for (const lang of ["en", "ko"]) assert.equal(typeof stringsFor(lang).assistantTip, "string");
+});
+
+function tipHarness() {
+  const pending = [];
+  const shown = [];
+  let clock = 0;
+  let dismissed = false;
+  const tip = assistantTipController({
+    load: () => new Promise((resolve) => pending.push(resolve)),
+    show: (value) => shown.push(value),
+    isDismissed: () => dismissed,
+    now: () => clock,
+    every: 60_000,
+  });
+  return { tip, pending, shown, tick: (ms) => { clock += ms; }, dismiss: () => { dismissed = true; } };
+}
+
+const ON = { enabled: true, url: "https://tend.example/mcp", eligible: true };
+
+test("the tip re-reads pairing and goes once ChatGPT or Claude is paired", async () => {
+  const h = tipHarness();
+  let read = h.tip.update(true);
+  h.pending.shift()({ devices: [], remote_mcp: ON });
+  await read;
+  assert.equal(h.shown.at(-1), true);
+  // Within the minute: no new read.
+  await h.tip.update(true);
+  assert.equal(h.pending.length, 0);
+  h.tick(60_000);
+  read = h.tip.update(true);
+  h.pending.shift()({ devices: [{ platform: "mcp" }], remote_mcp: ON });
+  await read;
+  assert.equal(h.shown.at(-1), false);
+});
+
+test("an answer that lands after operator access was lost never shows the tip", async () => {
+  const h = tipHarness();
+  const read = h.tip.update(true);
+  await h.tip.update(false);
+  assert.equal(h.shown.at(-1), false);
+  h.pending.shift()({ devices: [], remote_mcp: ON });
+  await read;
+  assert.equal(h.shown.at(-1), false);
+});
+
+test("a dismissed tip is never read or shown", async () => {
+  const h = tipHarness();
+  h.dismiss();
+  await h.tip.update(true);
+  assert.equal(h.pending.length, 0);
+  assert.equal(h.shown.at(-1), false);
 });

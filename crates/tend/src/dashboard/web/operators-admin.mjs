@@ -95,6 +95,31 @@ export function assistantTipShown(devicesData, { dismissed = false } = {}) {
   return !(devicesData.devices || []).some((device) => device.platform === "mcp");
 }
 
+/// Keeps Home's tip current: while the page may show it, re-reads pairing at
+/// most once per `every` ms (so pairing a client hides it), and an answer
+/// that arrives after access was lost, or after a newer read, is dropped.
+export function assistantTipController({ load, show, isDismissed, now = () => Date.now(), every = 60_000 }) {
+  let generation = 0;
+  let checkedAt = -Infinity;
+  return {
+    update(allowed) {
+      if (!allowed || isDismissed()) {
+        generation += 1;
+        checkedAt = -Infinity;
+        show(false);
+        return Promise.resolve();
+      }
+      if (now() - checkedAt < every) return Promise.resolve();
+      checkedAt = now();
+      const mine = ++generation;
+      return load().then(
+        (data) => { if (mine === generation) show(assistantTipShown(data, { dismissed: isDismissed() })); },
+        () => { if (mine === generation) show(false); },
+      );
+    },
+  };
+}
+
 export function remembered(key) {
   try { return globalThis.localStorage?.getItem(key) === "dismissed"; } catch { return false; }
 }
