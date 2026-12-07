@@ -6022,6 +6022,37 @@ fn valid_identity_token(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
+/// Fixtures other modules' tests use to drive a real in-memory store.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::{AgentKind, AgentState, LaunchPurpose, Participant, RoomId};
+
+    /// An idle Codex worker in `/repo`, window `@1`.
+    pub(crate) fn participant(pane: &str, session: &str) -> Participant {
+        Participant {
+            launch_purpose: LaunchPurpose::Worker,
+            draining: false,
+            agent_kind: AgentKind::Codex,
+            agent_session_id: session.into(),
+            pane: pane.into(),
+            socket: Some("default".into()),
+            room: RoomId {
+                host: "tmux".into(),
+                socket: Some("default".into()),
+                window_id: "@1".into(),
+            },
+            tmux_session_id: Some("$1".into()),
+            tmux_session_name: Some("main".into()),
+            window_name: Some("feature".into()),
+            state: AgentState::Idle,
+            cwd: Some(crate::test_paths::abs("/repo")),
+            alias: None,
+            roles: Vec::new(),
+            console: false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[tokio::test]

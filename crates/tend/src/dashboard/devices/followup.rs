@@ -1322,6 +1322,25 @@ async fn hand_off(state: &AppState, after: &mut Followup, target: &Target) -> Op
     Some(authorized)
 }
 
+/// The mailbox request a follow-up becomes: the person's instruction to
+/// the session that already owns its folder, so it takes no execute path
+/// reservation (`allow_path_overlap`). A reservation lasts until a reply,
+/// and a follow-up expects none; without this the host's store refuses it
+/// ("an execute request needs a reply"), which is how the first live
+/// follow-ups ended `unknown`.
+fn followup_request(dispatch_id: &str, label: &str, text: &str) -> NewRequest {
+    NewRequest {
+        dispatch_id: Some(dispatch_id.to_owned()),
+        kind: RequestKind::Task,
+        body: format!("Follow-up from the person, sent through {label}:\n\n{text}"),
+        expects_reply: false,
+        notify: Some(true),
+        work_mode: WorkMode::Execute,
+        allow_path_overlap: true,
+        ..NewRequest::default()
+    }
+}
+
 /// Send an authorized follow-up into its session's mailbox on its host,
 /// pinned to that session, under its stable `dispatch_id`, once. Only the
 /// host's own answer settles it here: its request (handed off or
@@ -1337,15 +1356,7 @@ async fn dispatch(state: &AppState, fleet: &crate::fleet::FleetRuntime, followup
         .as_str()
         .unwrap_or("a paired device")
         .to_owned();
-    let request = NewRequest {
-        dispatch_id: Some(followup.id.clone()),
-        kind: RequestKind::Task,
-        body: format!("Follow-up from the person, sent through {label}:\n\n{text}"),
-        expects_reply: false,
-        notify: Some(true),
-        work_mode: WorkMode::Execute,
-        ..NewRequest::default()
-    };
+    let request = followup_request(&followup.id, &label, &text);
     let operation = FleetOperation::CollaborationSend {
         pane: key,
         request: Box::new(request),
@@ -1601,4 +1612,23 @@ pub(super) async fn get(
     };
     let now = advance(&state, &found.id, None).await.unwrap_or(found);
     Json(view(&now)).into_response()
+}
+
+#[cfg(test)]
+mod request_contract {
+    use crate::collaboration::{CollaborationOptions, CollaborationStore};
+
+    /// The request a follow-up sends is one the host's real mailbox
+    /// accepts. The route tests use a mocked Fleet channel, which never
+    /// ran the store's execute-reservation rule.
+    #[tokio::test]
+    async fn the_host_store_accepts_a_follow_up_request() {
+        const ID: &str = "0b7c2a51-2f0e-4c49-9a0e-5f3c1d2e4b6a";
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let request = super::followup_request(ID, "ChatGPT · chatgpt.com", "commit and open a PR");
+        let to = crate::collaboration::test_support::participant("%2", "target");
+        let from = crate::collaboration::test_support::participant("%1", "operator");
+        let created = store.create(from, to, request).await.expect("accepted");
+        assert_eq!(created.dispatch_id.as_deref(), Some(ID));
+    }
 }
