@@ -2029,6 +2029,26 @@ async fn a_public_document_client_connects_with_pkce_alone() {
 }
 
 #[tokio::test]
+async fn a_document_that_drops_the_refresh_grant_stops_refreshing() {
+    let state = state_with(true);
+    state
+        .remote_mcp
+        .cimd
+        .fixture(CHATGPT_ID, &chatgpt_document("none"));
+    let remote = state.remote_mcp.clone();
+    let app = router(state);
+    let code = cimd_code(&app).await;
+    let reply = token_request(&app, &code_form(&code, &[("client_id", CHATGPT_ID)])).await;
+    let refresh_token = reply.json()["refresh_token"].as_str().unwrap().to_owned();
+    let mut no_refresh = chatgpt_document("none");
+    no_refresh["grant_types"] = json!(["authorization_code"]);
+    remote.cimd.fixture(CHATGPT_ID, &no_refresh);
+    let reply = refresh(&app, &refresh_token, CHATGPT_ID).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text);
+    assert_eq!(reply.json()["error"], "invalid_grant");
+}
+
+#[tokio::test]
 async fn a_signing_clients_grant_never_works_without_its_key() {
     let state = state_with(true);
     let cimd = &state.remote_mcp.cimd;

@@ -1215,7 +1215,8 @@ async fn refresh_grant(
     // authenticated above): rotating the dashboard token voids every
     // registration, and with it every refresh. A metadata document client
     // is known while its document still checks out.
-    if known.is_none() {
+    // It must still ask for refresh tokens, too.
+    if !known.is_some_and(|known| known.client.refresh) {
         return oauth_error(
             StatusCode::BAD_REQUEST,
             "invalid_grant",
