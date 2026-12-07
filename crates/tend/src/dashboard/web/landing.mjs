@@ -89,6 +89,7 @@ const COPY = {
       ["dashboard", "Home, Explore, Settings"],
       ["Tend for Mac", "Native app with notifications"],
       ["iPhone and iPad", "Answer and decide from your phone"],
+      ["ChatGPT, Claude", "Ask from a cloud assistant via remote MCP, approved per app", `${GITHUB}/blob/main/docs/REMOTE_MCP.md`],
       ["Tend for Windows", "Tray app, Home and toasts"],
       ["tend mcp", "Let an agent orchestrate the rest"],
       ["tend automation", "Rules on agent state, with guards"],
@@ -195,6 +196,7 @@ const COPY = {
       ["대시보드", "Home, Explore, Settings"],
       ["Tend for Mac", "알림이 있는 네이티브 앱"],
       ["iPhone, iPad", "휴대폰에서 답하고 결정"],
+      ["ChatGPT, Claude", "원격 MCP로 묻고 답하기, 앱마다 승인", `${GITHUB}/blob/main/docs/REMOTE_MCP.ko.md`],
       ["Tend for Windows", "트레이 앱, Home, 알림"],
       ["tend mcp", "에이전트 하나가 나머지를 지휘"],
       ["tend automation", "안전장치가 있는 상태 규칙"],
@@ -330,8 +332,9 @@ function markup(t, access, { host, email, shot }) {
   const principles = t.principles.map(([heading, body]) =>
     `<div class="l-card"><h3>${escapeText(heading)}</h3><p>${escapeText(body)}</p></div>`
   ).join("");
-  const surfaces = t.surfaces.map(([name, body]) =>
-    `<div class="l-surface"><code>${escapeText(name)}</code><span>${escapeText(body)}</span></div>`
+  // A third entry links the name to its guide.
+  const surfaces = t.surfaces.map(([name, body, href]) =>
+    `<div class="l-surface"><code>${href ? `<a href="${escapeText(href)}" rel="noopener">${escapeText(name)}</a>` : escapeText(name)}</code><span>${escapeText(body)}</span></div>`
   ).join("");
   const chips = (items) => items.map((item) => `<span class="l-chip">${escapeText(item)}</span>`).join("");
 

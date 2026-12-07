@@ -451,8 +451,28 @@ async fn approve(State(state): State<AppState>, headers: HeaderMap, body: Bytes)
 }
 
 async fn list(State(state): State<AppState>) -> Response {
-    Json(json!({ "devices": state.devices.list(), "push": state.push.operator_view() }))
-        .into_response()
+    Json(json!({
+        "devices": state.devices.list(),
+        "push": state.push.operator_view(),
+        "remote_mcp": remote_mcp_view(&state),
+    }))
+    .into_response()
+}
+
+/// For the Access page's card that connects a cloud assistant: whether remote
+/// MCP is on and its `/mcp` URL, or whether this dashboard could turn it
+/// on (`eligible`). Operator-only, like the rest of this list.
+fn remote_mcp_view(state: &AppState) -> serde_json::Value {
+    match &state.config.remote_mcp_origin {
+        Some(origin) => {
+            json!({ "enabled": true, "url": format!("{origin}/mcp"), "eligible": true })
+        }
+        None => json!({
+            "enabled": false,
+            "url": null,
+            "eligible": state.config.remote_mcp_candidate_origin().is_some(),
+        }),
+    }
 }
 
 async fn unpair(state: &AppState, id: &str, by: serde_json::Value) -> Response {
