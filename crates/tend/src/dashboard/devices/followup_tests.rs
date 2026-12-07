@@ -42,6 +42,11 @@ pub(in crate::dashboard) struct FakeHost {
     /// The machine behind `mini`: a command pinned to another node is
     /// refused, as the Fleet manager refuses it.
     pub node: Option<String>,
+    /// `mini` is served by the local Fleet manager, which refuses any
+    /// node-pinned command (as tendd's does).
+    pub local: bool,
+    /// The send's answer carries another follow-up's request.
+    pub ack_other: bool,
 }
 
 pub(in crate::dashboard) type Host = Arc<Mutex<FakeHost>>;
@@ -69,7 +74,7 @@ pub(in crate::dashboard) async fn set_host(store: &FleetStore, state: &str, agen
     let now = "2026-12-07T00:00:00Z";
     let host: crate::fleet::FleetHostSnapshot = serde_json::from_value(json!({
         "alias": "mini", "local": false, "ssh_target": "jiun@mini", "labels": {}, "annotations": {},
-        "mode": "control", "state": state,
+        "mode": "control", "state": state, "node_id": "node-mini",
         "capabilities": ["collaboration", crate::fleet::FLEET_COLLABORATION_SESSION_CAPABILITY],
         "remote": {
             "revision": 1, "observed_at": now, "sessions": [], "backends": [],
@@ -121,6 +126,7 @@ pub(in crate::dashboard) async fn fleet(
     let (runtime, mut commands) = crate::fleet::FleetRuntime::new(Arc::clone(&store));
     let host: Host = Arc::new(Mutex::new(FakeHost {
         deliver: true,
+        node: Some("node-mini".into()),
         ..FakeHost::default()
     }));
     let seen = Arc::clone(&host);
@@ -141,7 +147,13 @@ pub(in crate::dashboard) async fn fleet(
                 .expected_node
                 .as_ref()
                 .map(|node| serde_json::to_value(node).unwrap());
-            if pinned.is_some() && pinned != host.node.clone().map(Value::from) {
+            if host.local && pinned.is_some() {
+                let _ = command
+                    .reply
+                    .send(Err("this Fleet command requires a remote relay".to_owned()));
+                continue;
+            }
+            if !host.local && pinned != host.node.clone().map(Value::from) {
                 let _ = command
                     .reply
                     .send(Err("host 'mini' is now another node; refused".to_owned()));
@@ -177,6 +189,10 @@ pub(in crate::dashboard) async fn fleet(
                     host.sends.push((pane, *request, session));
                     if host.drop_reply {
                         Err("timed out waiting for the host".to_owned())
+                    } else if host.ack_other {
+                        let mut other = row;
+                        other.dispatch_id = Some("another-follow-up".into());
+                        Ok(FleetCommandResult::collaboration_request(other))
                     } else {
                         Ok(FleetCommandResult::collaboration_request(row))
                     }
@@ -961,4 +977,71 @@ async fn a_follow_up_cut_off_before_its_audit_is_never_sent_and_fails_on_restart
     assert_eq!(now["state"], "failed", "{now}");
     assert_eq!(now["reason"], "audit_unavailable");
     assert_eq!(host.lock().unwrap().sends.len(), 0);
+}
+
+/// `mini` as this dashboard's own machine (still node `node-mini`).
+async fn set_local_host(store: &FleetStore, agents: Value) {
+    set_host(store, "online", agents).await;
+    let mut host = store
+        .snapshot_selected(None)
+        .await
+        .hosts
+        .into_iter()
+        .find(|host| host.alias == "mini")
+        .unwrap();
+    host.local = true;
+    store.upsert_host(host).await;
+}
+
+#[tokio::test]
+async fn a_local_session_is_reached_through_the_local_fleet_manager() {
+    let rig = rig(json!([agent("s1", "%3", "idle")])).await;
+    set_local_host(&rig.store, json!([agent("s1", "%3", "idle")])).await;
+    rig.host.lock().unwrap().local = true;
+    let (status, out) = rig.send(&key(), "s1", "local work").await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(out["state"], "delivered");
+
+    // Read back the same way.
+    rig.host.lock().unwrap().deliver = false;
+    let (_, queued) = rig.send(&key(), "s1", "read back locally").await;
+    assert_eq!(queued["phase"], "handed_off", "{queued}");
+    let request = queued["request_id"].as_str().unwrap().to_owned();
+    rig.host
+        .lock()
+        .unwrap()
+        .requests
+        .get_mut(&request)
+        .unwrap()
+        .notified_at = Some(time::OffsetDateTime::now_utc());
+    super::followup::reconcile(&rig.state).await;
+    assert_eq!(stored(&rig, &queued["id"])["state"], "delivered");
+}
+
+#[tokio::test]
+async fn a_remote_host_without_a_node_identity_is_never_sent_to() {
+    let rig = rig(json!([agent("s1", "%3", "idle")])).await;
+    let mut host = rig
+        .store
+        .snapshot_selected(None)
+        .await
+        .hosts
+        .into_iter()
+        .find(|host| host.alias == "mini")
+        .unwrap();
+    host.node_id = None;
+    rig.store.upsert_host(host).await;
+    let (_, out) = rig.send(&key(), "s1", "no identity").await;
+    assert_eq!(out["state"], "failed", "{out}");
+    assert_eq!(out["reason"], "host_unsupported");
+    assert_eq!(rig.host.lock().unwrap().attempts, 0);
+}
+
+#[tokio::test]
+async fn a_send_answered_with_another_request_is_unknown() {
+    let rig = rig(json!([agent("s1", "%3", "idle")])).await;
+    rig.host.lock().unwrap().ack_other = true;
+    let (_, out) = rig.send(&key(), "s1", "same session, other dispatch").await;
+    assert_eq!(out["state"], "unknown", "{out}");
+    assert_eq!(rig.host.lock().unwrap().attempts, 1);
 }

@@ -46,7 +46,8 @@ allow_session_followup = true   # 기본값 false
   host에는 한 번만 넘기고 자동으로 다시 보내지 않습니다. host가 요청을 돌려주거나
   거절했을 때만 결과가 정해지고, 오류·시간 초과·답 유실처럼 그 밖의 경우는 host에
   들어갔을 수도 있으니 `unknown`입니다. 권한을 받은 그 기기(Fleet node)에서 dispatch
-  id로 하루 동안 다시 읽고, 같은 session 앞의 요청일 때만 `delivered`로 바꿉니다.
+  id로 하루 동안 다시 읽고, dispatch id와 session이 모두 맞을 때만 `delivered`로
+  바꿉니다. node 정보가 없는 원격 host에는 보내지 않습니다(`host_unsupported`).
   `unknown`은 "전달됐을 수도 있음"이니 `capture_agent`로 확인하고, 그래도 필요하면 새
   키로 새 후속 지시를 보냅니다.
   질문이 없는 idle session도 바로 받습니다. 보관된 것은 `get_followup`으로 나중에

@@ -141,6 +141,10 @@ pub(in crate::dashboard) struct Followup {
     /// read-back go to that machine only, whatever its alias names later.
     #[serde(default)]
     pub node: Option<crate::fleet::NodeId>,
+    /// The hand-off was authorized for this dashboard's own machine (the
+    /// reserved local alias, which never names another machine).
+    #[serde(default)]
+    pub local: bool,
     /// The cleaned text, held only until it is handed off.
     #[serde(default)]
     pub text: Option<String>,
@@ -386,13 +390,7 @@ impl Devices {
     /// then `dispatching`, with the pane to read it back through, stored
     /// before anything is sent. `None`: not authorized (revoked and stored
     /// so, gone, moved on, or the store could not be written).
-    fn authorize_followup(
-        &self,
-        id: &str,
-        key: &PaneKey,
-        node: Option<&crate::fleet::NodeId>,
-        enabled: bool,
-    ) -> Option<Followup> {
+    fn authorize_followup(&self, id: &str, target: &Target, enabled: bool) -> Option<Followup> {
         let _transition = self.transition();
         let storage = self.storage().ok()?;
         let operators: Vec<String> = self
@@ -413,10 +411,13 @@ impl Devices {
             next.fail(Reason::Revoked, REVOKED);
         } else if now_unix() >= next.expires_at {
             next.fail(Reason::Expired, EXPIRED);
+        } else if !target.local && target.node.is_none() {
+            next.fail(Reason::HostUnsupported, NO_NODE);
         } else {
             next.phase = Some(Phase::Dispatching);
-            next.pane_key = Some(key.clone());
-            next.node = node.cloned();
+            next.pane_key = Some(target.key.clone());
+            next.node = target.node.clone().filter(|_| !target.local);
+            next.local = target.local;
             next.detail = None;
         }
         next.updated_at = now_unix();
@@ -483,10 +484,20 @@ pub(in crate::dashboard) struct HandoffGate {
     pub(in crate::dashboard) release: tokio::sync::Notify,
 }
 
+const NO_NODE: &str = "that host reports no Fleet node identity, so a follow-up cannot be bound to that machine; upgrade it. Nothing was sent";
+
 const EXPIRED: &str = "the session did not become idle within 6 hours; nothing was sent";
 
 const REVOKED: &str =
     "the device lost operate access or follow-ups were turned off before it was sent";
+
+/// Where an authorized hand-off goes: the pane, and the machine: this one
+/// (`local`, through the local Fleet manager) or one remote node.
+pub(in crate::dashboard) struct Target {
+    key: PaneKey,
+    node: Option<crate::fleet::NodeId>,
+    local: bool,
+}
 
 /// Releases a follow-up's busy mark.
 struct Busy<'a>(&'a Devices, String);
@@ -607,9 +618,12 @@ enum Located {
     },
 }
 
+#[allow(clippy::struct_excessive_bools)] // independent facts from one snapshot row
 struct Live {
     /// The machine behind the alias now, when Fleet knows it.
     node: Option<crate::fleet::NodeId>,
+    /// This dashboard's own machine.
+    local: bool,
     reachable: bool,
     /// The host honours a session-pinned send.
     pinned: bool,
@@ -656,6 +670,7 @@ fn locate(
             });
         return Located::Live(Live {
             node: host.node_id.clone(),
+            local: host.local,
             reachable,
             pinned: host_pins_sessions(host),
             idle: agent.state == crate::AgentState::Idle,
@@ -1110,6 +1125,7 @@ fn new_followup(
         replacement_session_id: None,
         pane_key: None,
         node: None,
+        local: false,
         text_bytes: text.len(),
         text: Some(text),
         created_at: at,
@@ -1186,8 +1202,8 @@ async fn advance(state: &AppState, id: &str, wait: Option<Duration>) -> Option<F
             &after.session_id,
             after.pane.as_deref(),
         );
-        if let Some((key, node)) = ready(state, &mut after, located) {
-            match hand_off(state, &mut after, key, node).await {
+        if let Some(target) = ready(state, &mut after, located) {
+            match hand_off(state, &mut after, &target).await {
                 // Authorized: that is the state the hand-off line already
                 // recorded, and what the send then changes.
                 Some(authorized) => {
@@ -1220,11 +1236,7 @@ async fn advance(state: &AppState, id: &str, wait: Option<Duration>) -> Option<F
 /// Whether a follow-up not yet handed off may go now: the pane to send it
 /// through (and the machine behind the host now), or `None` after setting
 /// why it waits or failed.
-fn ready(
-    state: &AppState,
-    followup: &mut Followup,
-    located: Located,
-) -> Option<(PaneKey, Option<crate::fleet::NodeId>)> {
+fn ready(state: &AppState, followup: &mut Followup, located: Located) -> Option<Target> {
     let device = state
         .devices
         .list()
@@ -1250,13 +1262,17 @@ fn ready(
             );
             None
         }
+        Located::Live(live) if !live.local && live.node.is_none() => {
+            followup.fail(Reason::HostUnsupported, NO_NODE);
+            None
+        }
         Located::Live(live) => {
             followup.phase = Some(Phase::QueuedUntilIdle);
-            let node = live.node;
+            let (node, local) = (live.node, live.local);
             live.idle
                 .then_some(live.key)
                 .flatten()
-                .map(|key| (key, node))
+                .map(|key| Target { key, node, local })
         }
         Located::Gone {
             reason,
@@ -1286,14 +1302,9 @@ fn ready(
 /// Audit the hand-off, then authorize it against the device as it is now
 /// (after the audit line, under the lock that removes or limits devices).
 /// `Some`: authorized and stored as `dispatching`; `after` is that too.
-async fn hand_off(
-    state: &AppState,
-    after: &mut Followup,
-    key: PaneKey,
-    node: Option<crate::fleet::NodeId>,
-) -> Option<Followup> {
+async fn hand_off(state: &AppState, after: &mut Followup, target: &Target) -> Option<Followup> {
     let mut intent = line(state, "device_followup_handoff", after);
-    intent["pane"] = json!(key.pane_id);
+    intent["pane"] = json!(target.key.pane_id);
     if !crate::dashboard::decisions::try_audit(state.decision_audit.as_ref(), intent).await {
         after.detail = Some("the audit could not be written; will retry".into());
         return None;
@@ -1303,12 +1314,10 @@ async fn hand_off(
         gate.reached.notify_one();
         gate.release.notified().await;
     }
-    let authorized = state.devices.authorize_followup(
-        &after.id,
-        &key,
-        node.as_ref(),
-        state.config.allow_session_followup,
-    )?;
+    let authorized =
+        state
+            .devices
+            .authorize_followup(&after.id, target, state.config.allow_session_followup)?;
     *after = authorized.clone();
     Some(authorized)
 }
@@ -1344,7 +1353,11 @@ async fn dispatch(state: &AppState, fleet: &crate::fleet::FleetRuntime, followup
     };
     match on_node(fleet, followup, operation, SEND_TIMEOUT).await {
         Ok(result) if result.accepted => match result.collaboration_request {
-            Some(request) => read_back(followup, &request),
+            Some(request) if is_ours(followup, &request) => read_back(followup, &request),
+            Some(_) => unknown(
+                followup,
+                "the host answered with another request; not sent again",
+            ),
             None => unknown(followup, "the host accepted it without returning its request"),
         },
         Ok(result) => followup.fail(
@@ -1365,7 +1378,7 @@ async fn dispatch(state: &AppState, fleet: &crate::fleet::FleetRuntime, followup
 }
 
 /// A Fleet command for this follow-up's host, on the machine it was
-/// authorized for when Fleet knew it.
+/// authorized for: this one, or that remote node and no other.
 async fn on_node(
     fleet: &crate::fleet::FleetRuntime,
     followup: &Followup,
@@ -1373,16 +1386,19 @@ async fn on_node(
     timeout: Duration,
 ) -> Result<crate::fleet::FleetCommandResult, String> {
     match &followup.node {
-        Some(node) => {
+        Some(node) if !followup.local => {
             fleet
                 .execute_on_node(followup.host.clone(), node.clone(), operation, timeout)
                 .await
         }
-        None => {
+        // The local Fleet manager serves only this machine, and refuses a
+        // node-pinned command.
+        _ if followup.local => {
             fleet
                 .execute(followup.host.clone(), operation, timeout)
                 .await
         }
+        _ => Err("no Fleet node is recorded for this remote host; not sent".into()),
     }
 }
 
@@ -1419,12 +1435,7 @@ async fn lookup(fleet: &crate::fleet::FleetRuntime, followup: &Followup) -> Look
     let absent = |message: &str| message.contains(&format!("request not found: {request_id}"));
     match read {
         Ok(result) => match result.collaboration_request {
-            Some(request)
-                if request.id == request_id
-                    && request.dispatch_id.as_deref() == Some(followup.id.as_str()) =>
-            {
-                Lookup::Found(request)
-            }
+            Some(request) if is_ours(followup, &request) => Lookup::Found(request),
             None if result.message.as_deref().is_some_and(absent) => Lookup::Absent,
             _ => Lookup::Unreachable,
         },
@@ -1479,8 +1490,16 @@ async fn gone_now(
     }
 }
 
-/// The host's request for this follow-up, checked before it counts: it
-/// must name this follow-up's session, or nothing is concluded from it.
+/// Whether the host's request is this follow-up's: its id, its dispatch id.
+/// The one check for the send's answer and every read-back.
+fn is_ours(followup: &Followup, request: &crate::collaboration::CollaborationRequest) -> bool {
+    request.id == followup.request_id()
+        && request.dispatch_id.as_deref() == Some(followup.id.as_str())
+}
+
+/// The host's request for this follow-up (see [`is_ours`]), checked before
+/// it counts: it must name this follow-up's session, or nothing is
+/// concluded from it.
 fn read_back(followup: &mut Followup, request: &crate::collaboration::CollaborationRequest) {
     if request.to.agent_session_id == followup.session_id {
         observe(followup, request);

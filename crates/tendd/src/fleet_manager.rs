@@ -3168,6 +3168,83 @@ mod tests {
             .unwrap();
     }
 
+    /// A dashboard follow-up to this machine must go unpinned: the local
+    /// manager refuses any node-pinned command, and serves an unpinned one.
+    #[tokio::test]
+    async fn the_local_manager_refuses_node_pinned_follow_up_reads_and_serves_unpinned_ones() {
+        let store = Arc::new(FleetStore::new());
+        let cfg = FleetConfig {
+            refresh_secs: 3600,
+            ..FleetConfig::default()
+        };
+        let agents = tend::Store::shared();
+        let (_changes, mailbox_changes) = watch::channel(0_u64);
+        let (commands, receiver) = mpsc::channel(4);
+        let (stop, shutdown) = broadcast::channel(1);
+        let dir = tempfile::tempdir().unwrap();
+        let task = LocalTask {
+            fleet: cfg,
+            store,
+            transitions: agents.subscribe(),
+            agents,
+            backends: Vec::new(),
+            collaboration: tend::collaboration::CollaborationStore::in_memory(
+                tend::collaboration::CollaborationOptions::default(),
+            ),
+            client: tend::ipc::Client::new(dir.path().join("absent.sock")),
+            mailbox_changes,
+            commands: receiver,
+            revision: Arc::new(AtomicU64::new(0)),
+            identity_error: None,
+            shutdown,
+        };
+        let task = tokio::spawn(task.run());
+        let pane = PaneKey {
+            window: WindowKey {
+                session: tend::SessionKey {
+                    endpoint: tend::BackendEndpoint {
+                        host: HostKind::Tmux,
+                        socket: "default".into(),
+                    },
+                    session_id: "$1".into(),
+                },
+                window_id: "@1".into(),
+            },
+            pane_id: "%3".into(),
+        };
+        let read = |expected_node: Option<NodeId>| {
+            let (reply, answer) = oneshot::channel();
+            let command = HostCommand {
+                expected_node,
+                operation: FleetOperation::CollaborationGet {
+                    pane: pane.clone(),
+                    request_id: "dispatch-x".into(),
+                },
+                reply,
+            };
+            (command, answer)
+        };
+        let (pinned, answer) = read(Some(NodeId::generate()));
+        commands.send(pinned).await.unwrap();
+        let refused = answer.await.unwrap().unwrap_err();
+        assert!(refused.contains("requires a remote relay"), "{refused}");
+        let (unpinned, answer) = read(None);
+        commands.send(unpinned).await.unwrap();
+        let served = tokio::time::timeout(Duration::from_secs(5), answer)
+            .await
+            .unwrap()
+            .unwrap();
+        // It reached the local daemon client (absent here), not the refusal.
+        if let Err(error) = served {
+            assert!(!error.contains("requires a remote relay"), "{error}");
+        }
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn saturated_host_queue_rejects_work_without_blocking_other_hosts() {
         let (busy, _busy_rx) = mpsc::channel(1);

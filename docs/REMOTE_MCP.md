@@ -154,9 +154,12 @@ its request (then `handed_off` or `delivered`) or its refusal (`failed`,
 `host_refused`). A send with any other outcome (an error, a timeout, a lost
 answer, tendd stopping mid-send) may still commit on the host, so it is
 `unknown`: Tend reads the request back by its dispatch id, on the machine
-(Fleet node) the hand-off was authorized for, and moves it to `delivered`
+(Fleet node) the hand-off was authorized for (a remote host that reports no
+node identity is never sent to: `failed`, `host_unsupported`), and moves it
+to `delivered`
 (or `failed`, unread after its session ended) only when that host's request
-names the same session. Treat `unknown` as "maybe delivered": read the
+carries the follow-up's dispatch id and names the same session; the send's
+own answer is checked the same way. Treat `unknown` as "maybe delivered": read the
 session with `capture_agent`, and if the person still wants it, send a new
 follow-up with a new key. An idle session gets it at once, also one that asked
 no question: `send_followup` then answers `delivered`. Otherwise it answers
