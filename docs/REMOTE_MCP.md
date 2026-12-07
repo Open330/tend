@@ -1,5 +1,7 @@
 # Remote MCP: let a cloud agent read and answer Tend
 
+[한국어 가이드](REMOTE_MCP.ko.md)
+
 `tend mcp` ([MCP.md](MCP.md)) is a local stdio server for agents on your own
 machine. A cloud agent host (a ChatGPT custom connector, a Claude.ai custom
 connector, any MCP client that speaks **Streamable HTTP** and **OAuth 2.1**)
@@ -146,8 +148,8 @@ to the client after you approve it, and tendd keeps only its hash.
 | **Audit** | the decision audit log: `mcp_*` actions plus every route's own lines |
 
 A static token for clients without OAuth is deliberately **not** offered:
-ChatGPT and Claude.ai custom connectors both do OAuth with dynamic client
-registration, and a pasted long-lived secret would be the one credential
+ChatGPT and Claude.ai custom connectors both do OAuth (client ID metadata
+documents or dynamic client registration), and a pasted long-lived secret would be the one credential
 that bypasses the per-client approval. (If one is ever needed, it should be
 minted in Access, operate-scoped, revocable, and shown once.)
 
@@ -164,22 +166,31 @@ dashboard's host guard already admits that `Host`.
 
 The server URL to enter is **`https://<your dashboard>/mcp`**.
 
-### ChatGPT (custom connector)
+### ChatGPT (Plugins)
 
-1. In ChatGPT, open **Settings ▸ Connectors** (developer mode may need to be
-   enabled for custom connectors on your plan) and choose **Create** / **Add
-   custom connector**.
-2. Name it (e.g. *Tend*), enter the server URL, and choose **OAuth** as the
-   authentication. Leave client id/secret empty: ChatGPT identifies itself
-   with its client ID metadata document (`https://chatgpt.com/oauth/client.json`,
-   see [Client ID metadata documents](#client-id-metadata-documents)), or
-   falls back to registering itself.
+1. In ChatGPT on the web, open **Plugins** and add a custom MCP server. On
+   some plans this sits under **Settings ▸ Apps & Connectors** and needs
+   developer mode.
+2. Fill in the form:
+   - **Name:** `Tend`. **Description** is optional.
+   - **Connection:** the server URL, exactly `https://<your dashboard>/mcp`,
+     with no trailing slash or space.
+   - **Authentication:** **OAuth**. Leave the client ID and secret empty:
+     ChatGPT identifies itself with its client ID metadata document
+     (`https://chatgpt.com/oauth/client.json`, see
+     [Client ID metadata documents](#client-id-metadata-documents)) and
+     signs its token requests (`private_key_jwt`).
+   - **Icon** (optional): a PNG of **at most 10 KB**, 256 × 256 or larger.
+     Add it after the connection works if the form refuses it.
+   - Tick **I understand and want to continue**.
 3. ChatGPT opens a Tend page showing an **8-character code**, with the
    client's host (`chatgpt.com`) in large type and ChatGPT's name.
 4. On a computer signed in to your dashboard, open **Access ▸ Pair a device**,
-   enter the code, check the name and address (`ChatGPT · chatgpt.com`, platform
-   `mcp`), tick **Allow this device to see hosts, agents, and recent output** if this client should have `operate`
-   (start work, capture, hosts), and **Approve**.
+   enter the code, check the name and address (`ChatGPT · chatgpt.com`,
+   platform `mcp`), tick **Allow this device to see hosts, agents, and
+   recent output** if this client should have `operate` (start work,
+   capture, hosts), and **Approve**. Approve only the code that your own
+   ChatGPT window shows.
 5. The Tend page continues by itself and sends you back to ChatGPT.
 
 ### Claude.ai (custom connector)
@@ -223,6 +234,31 @@ that URL; nothing is registered.
 - The waiting page and the pairing request show the document's host
   (`ChatGPT · chatgpt.com`); a self-registered client is shown by its
   redirect host.
+
+### Try it
+
+Start with something that only reads, then answer:
+
+- "What needs me in Tend?" (`get_home`)
+- "List Tend's open decisions for rtzr." (`list_decisions`)
+- "Show me the deploy question and answer it with yes." (`get_decision`,
+  then `answer_decision` with the `generation` it read)
+- With `operate`: "Which agents are running on jiun-mini, and what is the
+  api one doing?" (`list_hosts` with `host`, `capture_agent`), or "Start
+  the review pipeline in the api folder." (`start_work`)
+
+The app asks before it calls a tool that changes something.
+
+## Troubleshooting
+
+| Symptom | Cause and fix |
+| --- | --- |
+| A browser shows a "Tend remote MCP" page at `/mcp` | Expected: the address is for AI apps. Paste it into the app instead. |
+| ChatGPT: "Some app settings were rejected" | ChatGPT rejected something while reading the metadata, before any login. Check that both `/.well-known/oauth-protected-resource/mcp` and `/.well-known/oauth-authorization-server` return JSON through your tunnel, that the URL is exact, and that the icon is a PNG of at most 10 KB (or none). Servers before 0.10.60 lacked CIMD, which ChatGPT needs; upgrade first. |
+| The Tend page shows a code but nothing happens | Nobody has approved it yet: **Access ▸ Pair a device**. The request expires after 10 minutes; connect again for a new code. |
+| A client gets `401` on every call | Its access ended (Removed, 30 days unused, or 90 days) or the dashboard token was rotated with no refresh left. Connect again and approve again. |
+| Calls fail behind Cloudflare with `403` or error 1010 | A bot rule is answering for the origin. Skip Bot Fight Mode and browser integrity checks for `/mcp`, `/oauth/` and `/.well-known/oauth-` (cloud apps use plain HTTP clients). |
+| `operate` tools say they need `operate` | The client was approved without the box ticked. **Remove** it and connect again, ticking it this time. **Limit** only narrows. |
 
 ## Revoking
 

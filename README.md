@@ -131,6 +131,7 @@ fleet are all still there for when you want them; see
 | --- | --- |
 | Tend for Mac | Native app that opens on Home (tasks in Your turn / In progress / Finished lanes), plus Explore, Inbox, Ask, Shells, and Files, with a libghostty terminal and notifications; native PTYs remain owned by `tendd`. |
 | Tend for iPhone and iPad | Home on your phone: answer questions and decide results, and, if you allow it, see hosts and agents and start new work. Pairs with one dashboard. See [Tend on your phone](#tend-on-your-phone). |
+| ChatGPT and Claude (remote MCP) | Ask ChatGPT or Claude.ai what needs you, answer it, and, if you allow it, check hosts and start new work, through the dashboard's `/mcp` endpoint. Each app is approved like a phone. See [Tend from ChatGPT or Claude](#tend-from-chatgpt-or-claude). |
 | Tend for Windows | Tray app with a Home window (WebView2) and toasts for what needs you. See [docs/WINDOWS.md](docs/WINDOWS.md#tend-for-windows-the-app). |
 | Dashboard | Optional loopback web UI served by `tendd`: Home (the Mac's lanes), Explore (every host's panes), Settings (access, paired devices, sharing), and Explore → Messages with the collaboration graph and sequence; plus [OIDC pane/window sharing](docs/DASHBOARD.md#invite-someone-to-a-pane) with view or prompt permissions. See [docs/DASHBOARD.md](docs/DASHBOARD.md). |
 | `tend status-line` | One-line tmux `status-right` summary for the active pane. |
@@ -280,6 +281,37 @@ device lasts at most 90 days (30 days unused). **Limit to deciding** or
 **Remove** it in the same Devices list the moment you lose it; removing the
 approving operator or rotating the dashboard token does not unpair it. The
 details are in [docs/DASHBOARD.md](docs/DASHBOARD.md#paired-devices).
+
+## Tend from ChatGPT or Claude
+
+The dashboard can serve a **remote MCP** endpoint, `https://<your
+dashboard>/mcp`, so a cloud assistant can read and answer Tend for you.
+Examples: "what needs me in Tend?", "answer the deploy question with
+yes", "what is rtzr doing?", "start the review pipeline in the api
+folder". It is off by default.
+
+1. **Turn it on.** It needs an HTTPS dashboard (the same reverse proxy or
+   tunnel the phone uses), `auth = "token"`, and `remote_mcp = true` under
+   `[dashboard]`. Restart `tendd`.
+2. **Add Tend to the app.** In ChatGPT, use **Plugins** (add a custom MCP
+   server); in Claude.ai, use **Settings → Connectors → Add custom
+   connector**. Enter the name `Tend` and the URL `https://<your
+   dashboard>/mcp`, and choose **OAuth**. Leave the client ID and secret
+   empty. ChatGPT's optional icon must be a PNG of at most 10 KB.
+3. **Approve it.** The app opens a Tend page with an 8-character code. In
+   the dashboard, open **Access → Pair a device**, enter the code, check
+   that the name reads `ChatGPT · chatgpt.com` (or `Claude · claude.ai`),
+   and **Approve**. Tick **Allow this device to see hosts, agents, and
+   recent output** only if the app should get **operate**.
+
+There is **no token to copy**: OAuth hands the app its own key, which you
+can **Limit** or **Remove** in **Access → Paired devices** at any time. The
+app gets the phone's scopes (**read**, **decide**, opt-in **operate**) and
+nothing else: no typing into panes, no Fleet commands, and no secrets.
+Answering a question is real authority, just as it is from the phone.
+Setup, troubleshooting and the protocol are in
+[docs/REMOTE_MCP.md](docs/REMOTE_MCP.md)
+([한국어 가이드](docs/REMOTE_MCP.ko.md)).
 
 ## Advanced: learn tmux and `tend watch`
 
@@ -671,6 +703,7 @@ simultaneously.
 | Onboarding and work/agent policy (한국어) | [docs/ONBOARDING.ko.md](docs/ONBOARDING.ko.md) |
 | Work pipelines (`tend work up`) | [docs/PIPELINE.md](docs/PIPELINE.md) · [한국어](docs/PIPELINE.ko.md) |
 | MCP control plane (`tend mcp`) | [docs/MCP.md](docs/MCP.md) |
+| ChatGPT and Claude.ai (remote MCP) | [docs/REMOTE_MCP.md](docs/REMOTE_MCP.md) · [한국어](docs/REMOTE_MCP.ko.md) |
 | herdr host support | [docs/HERDR.md](docs/HERDR.md) |
 | rmux host support | [docs/RMUX.md](docs/RMUX.md) |
 | Native Windows (install, rmux, the tray app) | [docs/WINDOWS.md](docs/WINDOWS.md) |
