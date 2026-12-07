@@ -47,7 +47,7 @@
 //! | Route | What |
 //! | --- | --- |
 //! | `GET /.well-known/oauth-protected-resource[/mcp]` | RFC 9728 metadata |
-//! | `GET /.well-known/oauth-authorization-server` | RFC 8414 metadata (also at `/.well-known/openid-configuration`) |
+//! | `GET /.well-known/oauth-authorization-server` | RFC 8414 metadata (`/.well-known/openid-configuration` is deliberately 404) |
 //! | `POST /oauth/register` | dynamic client registration (public, or confidential with a derived secret) |
 //! | `GET /oauth/authorize` | starts a pairing request, shows its code |
 //! | `GET /oauth/authorize/wait` | the waiting page; redirects once approved |
@@ -230,12 +230,10 @@ pub(in crate::dashboard) fn routes(state: &AppState) -> Router<AppState> {
             "/.well-known/oauth-authorization-server",
             get(oauth::server_metadata),
         )
-        // Some hosts (ChatGPT) probe OpenID discovery too: the same
-        // authorization server metadata.
-        .route(
-            "/.well-known/openid-configuration",
-            get(oauth::server_metadata),
-        )
+        // No `/.well-known/openid-configuration`: this is not an OpenID
+        // provider (no ID tokens, no JWKS). ChatGPT reads that document when
+        // it exists and refused the connector while it was the RFC 8414
+        // document under an OpenID name; a 404 is what working servers send.
         .route(
             "/oauth/register",
             post(oauth::register).layer(DefaultBodyLimit::max(8 * 1024)),
