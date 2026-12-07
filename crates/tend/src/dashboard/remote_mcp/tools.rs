@@ -111,8 +111,8 @@ const BROWSER_PAGE: &str = r#"<!doctype html>
 <h1>Tend remote MCP</h1>
 <p>This address is for AI apps, not for a browser. Add it as a connector:</p>
 <ol>
-<li>In ChatGPT or Claude, open <b>Settings &rsaquo; Connectors</b> and add a custom connector.</li>
-<li>Use this page's address (ending in <code>/mcp</code>) as the MCP server URL. Choose <b>OAuth</b> and leave the client ID and secret empty.</li>
+<li>In ChatGPT, open <b>Plugins</b> and add a custom MCP server. In Claude, open <b>Settings &rsaquo; Connectors &rsaquo; Add custom connector</b>.</li>
+<li>Use this page's address (ending in <code>/mcp</code>) as the MCP server URL. Choose <b>OAuth</b> and leave the client ID and secret empty. A ChatGPT icon must be a PNG of at most 10 KB.</li>
 <li>Connect. A Tend page shows an 8-character code.</li>
 <li>On the Tend dashboard, open <b>Access &rsaquo; Pair a device</b>, enter the code, and approve. Tick <i>Allow this device to see hosts, agents, and recent output</i> for full (operate) access.</li>
 </ol>

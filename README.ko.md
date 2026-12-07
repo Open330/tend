@@ -128,6 +128,7 @@ workspace, run, pane, room, peer, worker, pipeline, route, fleet은 필요할 �
 | --- | --- |
 | Tend for Mac | Home(작업을 Your turn·In progress·Finished lane으로 표시)에서 시작해 Explore·Inbox·Ask·Shells·Files를 제공하는 네이티브 앱, libghostty 터미널과 알림. 네이티브 PTY는 `tendd`가 소유. |
 | Tend for iPhone and iPad | 휴대폰에서 보는 Home. 질문에 답하고 결과를 결정하며, 허용하면 host와 agent를 보고 새 작업도 시작. 대시보드 하나와 페어링. [휴대폰에서 쓰기](#휴대폰에서-쓰기) 참고. |
+| ChatGPT·Claude(원격 MCP) | ChatGPT나 Claude.ai에서 나를 기다리는 일을 묻고 답하며, 허용하면 host를 보고 새 작업도 시작합니다. 대시보드의 `/mcp` 주소를 쓰고, 앱마다 휴대폰처럼 승인합니다. [ChatGPT·Claude에서 쓰기](#chatgptclaude에서-쓰기) 참고. |
 | Tend for Windows | Home 창(WebView2)과 알림 토스트를 제공하는 트레이 앱. [docs/WINDOWS.md](docs/WINDOWS.md#tend-for-windows-the-app) 참고. |
 | Dashboard | `tendd`가 제공하는 선택적 loopback 웹 UI. Home(Mac과 같은 lane), Explore(모든 host의 pane), Settings(접근 권한, 페어링한 기기, 공유), Explore → Messages(협업 graph와 sequence)를 제공하고, [OIDC 로그인 기반 pane/window 공유](docs/DASHBOARD.md#invite-someone-to-a-pane)(조회/프롬프트 권한)를 지원. |
 | `tend status-line` | active pane 기준 tmux `status-right` 한 줄 요약. |
@@ -269,6 +270,35 @@ proxy나 터널을 둡니다([docs/DASHBOARD.md](docs/DASHBOARD.md) 참고). 일
 **Limit to deciding**이나 **Remove**를 누르세요. 승인한 operator를 제거하거나
 대시보드 토큰을 바꿔도 페어링은 풀리지 않습니다. 자세한 내용은
 [docs/DASHBOARD.md](docs/DASHBOARD.md#paired-devices)에 있습니다.
+
+## ChatGPT·Claude에서 쓰기
+
+대시보드는 **원격 MCP** 주소(`https://<대시보드 주소>/mcp`)를 제공할 수 있습니다.
+이 주소를 연결하면 ChatGPT나 Claude.ai가 Tend를 대신 확인하고 답합니다. 예를
+들어 "Tend에서 내가 볼 거 있어?", "배포 질문에 yes로 답해 줘", "rtzr에서 뭐
+하고 있어?", "api 폴더에서 리뷰 파이프라인 시작해 줘"라고 물을 수 있습니다.
+기본값은 꺼져 있습니다.
+
+1. **켜기.** 휴대폰과 같은 HTTPS 대시보드(reverse proxy나 터널), `auth = "token"`,
+   `[dashboard]`의 `remote_mcp = true`가 필요합니다. 설정한 뒤 `tendd`를 다시
+   시작합니다.
+2. **앱에 추가하기.** ChatGPT는 **Plugins**에서 사용자 지정 MCP 서버를 추가하고,
+   Claude.ai는 **Settings → Connectors → Add custom connector**를 엽니다. 이름은
+   `Tend`, 주소는 `https://<대시보드 주소>/mcp`, 인증은 **OAuth**로 하고 Client ID와
+   Secret은 비워 둡니다. ChatGPT 아이콘은 선택이며 10KB 이하 PNG여야 합니다.
+3. **승인하기.** 앱이 8자리 코드가 적힌 Tend 페이지를 엽니다. 대시보드에서
+   **Access → Pair a device**에 그 코드를 넣고, 이름이 `ChatGPT · chatgpt.com`(또는
+   `Claude · claude.ai`)인지 확인한 뒤 **Approve**를 누릅니다. 앱이 host와 agent를
+   보고 작업을 시작해야 할 때만 **Allow this device to see hosts, agents, and
+   recent output**에 체크합니다(**operate** 권한).
+
+**복사할 토큰은 없습니다.** OAuth가 앱 전용 키를 발급하고, 그 키는
+**Access → Paired devices**에서 언제든 **Limit**(권한 낮추기)하거나 **Remove**할 수
+있습니다. 앱이 받는 권한은 휴대폰과 같아서(**read**, **decide**, 선택하면
+**operate**) pane 입력, Fleet 명령, 비밀값 조회는 할 수 없습니다. 다만 질문에
+답하는 것은 휴대폰에서와 마찬가지로 실제 권한입니다. 설정, 문제 해결, 프로토콜은
+[docs/REMOTE_MCP.ko.md](docs/REMOTE_MCP.ko.md)와
+[docs/REMOTE_MCP.md](docs/REMOTE_MCP.md)에 있습니다.
 
 ## 고급: tmux와 `tend watch` 익히기
 
@@ -605,6 +635,7 @@ tend는 여러 터미널 멀티플렉서 백엔드에서 에이전트를 관측�
 | 설치와 wiring | [docs/INSTALL.ko.md](docs/INSTALL.ko.md) |
 | 온보딩과 work/agent 운영 정책 | [docs/ONBOARDING.ko.md](docs/ONBOARDING.ko.md) |
 | MCP control plane (`tend mcp`) | [docs/MCP.md](docs/MCP.md) |
+| ChatGPT·Claude.ai(원격 MCP) | [docs/REMOTE_MCP.ko.md](docs/REMOTE_MCP.ko.md) · [English](docs/REMOTE_MCP.md) |
 | Physical SSH fleet | [docs/FLEET.ko.md](docs/FLEET.ko.md) |
 | Windows(설치, rmux, 트레이 앱) | [docs/WINDOWS.md](docs/WINDOWS.md) |
 | Tend for Mac | [docs/MACOS.md](docs/MACOS.md) |

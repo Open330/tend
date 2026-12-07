@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Documentation
+- README (English and Korean): a "Tend from ChatGPT or Claude" section, a row in What You Get, and links in More Docs. New Korean step-by-step guide `docs/REMOTE_MCP.ko.md`. `docs/REMOTE_MCP.md` covers ChatGPT's current Plugins form (10 KB PNG icon limit), example prompts, and a troubleshooting table. The `/mcp` browser page names ChatGPT Plugins.
+
 ## [0.10.60] - 2026-12-07
 
 ### Added
