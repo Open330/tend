@@ -6023,7 +6023,7 @@ fn valid_identity_token(value: &str) -> bool {
 }
 
 /// Fixtures other modules' tests use to drive a real in-memory store.
-#[cfg(test)]
+#[cfg(all(test, feature = "dashboard"))]
 pub(crate) mod test_support {
     use super::{AgentKind, AgentState, LaunchPurpose, Participant, RoomId};
 
