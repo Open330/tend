@@ -270,6 +270,21 @@ pub(super) struct Known {
     pub document: Option<cimd::Document>,
 }
 
+/// What a device and its refresh tokens are bound to: the client and, for
+/// a document client that signs its requests, that it must. A document
+/// that later drops `private_key_jwt` no longer matches, so a grant made
+/// to a signing client never becomes redeemable without its key.
+pub(super) fn client_binding(client_id: &str, known: Option<&Known>) -> String {
+    let signs = known
+        .and_then(|known| known.document.as_ref())
+        .is_some_and(|doc| doc.private_key_jwt);
+    if signs {
+        client_ref(&format!("{client_id}\nprivate_key_jwt"))
+    } else {
+        client_ref(client_id)
+    }
+}
+
 /// The client `client_id` names, or why not.
 pub(super) async fn known_client(state: &AppState, client_id: &str) -> Result<Known, String> {
     if cimd::is_url(client_id) {
@@ -550,6 +565,7 @@ pub(super) async fn authorize(
             return refusal_page(&why);
         }
     };
+    let binding = client_binding(client_id, Some(&known));
     let client = known.client;
     let redirect_uri = match query.redirect_uri.as_deref() {
         Some(uri) if client.redirect_uris.iter().any(|r| r == uri) => uri.to_owned(),
@@ -588,7 +604,7 @@ pub(super) async fn authorize(
     let Some((device_code, user_code, _, _)) =
         state
             .devices
-            .request_for_client(&device_name, "mcp", scope, Some(client_ref(client_id)))
+            .request_for_client(&device_name, "mcp", scope, Some(binding.clone()))
     else {
         return redirect_error(&redirect_uri, "temporarily_unavailable", st, &iss);
     };
@@ -598,6 +614,7 @@ pub(super) async fn authorize(
         device_code,
         user_code: user_code.clone(),
         client_id: client_id.to_owned(),
+        binding,
         client_name: client.name.clone(),
         host: host.clone(),
         verified,
@@ -684,6 +701,7 @@ pub(super) struct Claimed {
     pub(super) device_code: String,
     user_code: String,
     client_id: String,
+    binding: String,
     client_name: String,
     host: String,
     verified: bool,
@@ -711,6 +729,7 @@ pub(super) fn claim(state: &AppState, hash: &[u8; 32]) -> Result<Option<Claimed>
         device_code: pending.device_code.clone(),
         user_code: pending.user_code.clone(),
         client_id: pending.client_id.clone(),
+        binding: pending.binding.clone(),
         client_name: pending.client_name.clone(),
         host: pending.host.clone(),
         verified: pending.verified,
@@ -825,6 +844,7 @@ pub(super) async fn issue_code(
         token,
         device_id: device.id.clone(),
         client_id: claimed.client_id.clone(),
+        binding: claimed.binding.clone(),
         redirect_uri: claimed.redirect_uri.clone(),
         redirect_given: claimed.redirect_given,
         challenge: claimed.challenge,
@@ -1038,6 +1058,25 @@ pub(super) async fn token(
             "send application/x-www-form-urlencoded",
         );
     }
+    // Cheap checks first: a malformed request never costs a metadata fetch.
+    let grant_field = match form.get("grant_type").map(String::as_str) {
+        Some("authorization_code") => "code",
+        Some("refresh_token") => "refresh_token",
+        _ => {
+            return oauth_error(
+                StatusCode::BAD_REQUEST,
+                "unsupported_grant_type",
+                "authorization_code or refresh_token",
+            )
+        }
+    };
+    if form.get(grant_field).is_none_or(String::is_empty) {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "the grant's code or refresh_token is missing",
+        );
+    }
     let (client_id, known) = match authenticate(&state, &headers, &form).await {
         Ok(client) => client,
         Err(response) => return *response,
@@ -1078,7 +1117,7 @@ async fn exchange_code(
     let verifier = field("code_verifier");
     let pkce = challenge_ok(verifier)
         && same(b64(&sha256(verifier)).as_bytes(), code.challenge.as_bytes());
-    let client_ok = client_id == code.client_id;
+    let client_ok = client_id == code.client_id && client_binding(client_id, known) == code.binding;
     // Named at `/authorize`: repeated exactly (RFC 6749 §4.1.3). Not named:
     // absent, or the one registered URI it stood for.
     let redirect_ok = if code.redirect_given {
@@ -1190,7 +1229,7 @@ async fn refresh_grant(
             "remote MCP is unavailable",
         );
     };
-    let client = client_ref(client_id);
+    let client = client_binding(client_id, known);
     match state.devices.refresh(presented, &client, &key) {
         devices::Refresh::Issued(device, token, refresh, expires_in) => {
             audit(

@@ -2029,6 +2029,32 @@ async fn a_public_document_client_connects_with_pkce_alone() {
 }
 
 #[tokio::test]
+async fn a_signing_clients_grant_never_works_without_its_key() {
+    let state = state_with(true);
+    let cimd = &state.remote_mcp.cimd;
+    cimd.fixture(CHATGPT_ID, &chatgpt_document("private_key_jwt"));
+    cimd.fixture(CHATGPT_JWKS, &jwks());
+    let remote = state.remote_mcp.clone();
+    let app = router(state);
+    let code = cimd_code(&app).await;
+    let jwt_type = ("client_assertion_type", super::cimd::ASSERTION_TYPE);
+    let signed = assertion(&claims("d-1"));
+    let reply = token_request(
+        &app,
+        &code_form(&code, &[jwt_type, ("client_assertion", &signed)]),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+    let refresh_token = reply.json()["refresh_token"].as_str().unwrap().to_owned();
+    // The document now says `none` (or someone serves one that does): the
+    // refresh token, bound to a signing client, is not redeemable unsigned.
+    remote.cimd.fixture(CHATGPT_ID, &chatgpt_document("none"));
+    let reply = refresh(&app, &refresh_token, CHATGPT_ID).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text);
+    assert_eq!(reply.json()["error"], "invalid_grant");
+}
+
+#[tokio::test]
 async fn a_private_key_jwt_client_must_sign_a_fresh_assertion() {
     let app = cimd_app("private_key_jwt");
     let code = cimd_code(&app).await;

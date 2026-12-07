@@ -97,6 +97,8 @@ struct Pending {
     device_code: String,
     user_code: String,
     client_id: String,
+    /// The client and how it authenticates ([`oauth::client_binding`]).
+    binding: String,
     client_name: String,
     /// What the waiting page shows: the metadata document's host for a
     /// document client (`verified`), else the redirect URI's host.
@@ -122,6 +124,7 @@ struct Code {
     token: String,
     device_id: String,
     client_id: String,
+    binding: String,
     redirect_uri: String,
     redirect_given: bool,
     challenge: String,

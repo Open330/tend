@@ -215,6 +215,11 @@ that URL; nothing is registered.
   `iss` = `sub` = the client ID, `aud` the token endpoint or the issuer,
   `exp` no more than an hour ahead, and a `jti` that is accepted once.
   Shared-secret methods are refused for a document client.
+  A grant made to a signing client stays bound to signing: if its document
+  later drops `private_key_jwt`, its code and refresh tokens stop working.
+- Fetches run one at a time (a request for a URL being fetched waits and
+  reads the cached answer); a token request is checked for its grant and
+  code or refresh token before anything is fetched.
 - The waiting page and the pairing request show the document's host
   (`ChatGPT · chatgpt.com`); a self-registered client is shown by its
   redirect host.

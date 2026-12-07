@@ -96,10 +96,11 @@ pub(super) fn parse_document(client_id: &str, body: &[u8]) -> Result<Document, S
     {
         return Err("the client document lists no acceptable redirect_uris".into());
     }
-    let method = doc
-        .get("token_endpoint_auth_method")
-        .and_then(Value::as_str)
-        .unwrap_or("none");
+    let method = match doc.get("token_endpoint_auth_method") {
+        None => "none",
+        Some(Value::String(method)) => method.as_str(),
+        Some(_) => return Err("token_endpoint_auth_method is not a string".into()),
+    };
     let private_key_jwt = match method {
         "none" => false,
         "private_key_jwt" => true,
@@ -250,6 +251,7 @@ async fn fetch(url: &url::Url, cap: usize) -> Result<Vec<u8>, String> {
 #[derive(Default)]
 pub(super) struct Cache {
     inner: Mutex<CacheInner>,
+    fetching: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]
@@ -275,21 +277,32 @@ impl Cache {
             .insert(url.to_owned(), body.to_string().into_bytes());
     }
 
+    fn cached(&self, key: &str) -> Option<Arc<Vec<u8>>> {
+        let mut inner = self.lock();
+        let now = Instant::now();
+        inner
+            .bodies
+            .retain(|_, (at, _)| now.duration_since(*at) < CACHE_TTL);
+        inner.bodies.get(key).map(|(_, body)| body.clone())
+    }
+
     async fn get(&self, url: &url::Url, cap: usize) -> Result<Arc<Vec<u8>>, String> {
         let key = url.as_str().to_owned();
-        {
-            let mut inner = self.lock();
-            #[cfg(test)]
-            if let Some(body) = inner.fixtures.get(&key) {
-                return Ok(Arc::new(body.clone()));
-            }
-            let now = Instant::now();
-            inner
-                .bodies
-                .retain(|_, (at, _)| now.duration_since(*at) < CACHE_TTL);
-            if let Some((_, body)) = inner.bodies.get(&key) {
-                return Ok(body.clone());
-            }
+        #[cfg(test)]
+        if let Some(body) = self.lock().fixtures.get(&key) {
+            return Ok(Arc::new(body.clone()));
+        }
+        if let Some(body) = self.cached(&key) {
+            return Ok(body);
+        }
+        // One fetch at a time, whoever asks (these endpoints are public):
+        // concurrent requests for the same URL wait for the first and read
+        // its cached answer, and a queue longer than a fetch fails fast.
+        let Ok(_turn) = tokio::time::timeout(FETCH_TIMEOUT, self.fetching.lock()).await else {
+            return Err("busy fetching client metadata; try again".into());
+        };
+        if let Some(body) = self.cached(&key) {
+            return Ok(body);
         }
         let body = Arc::new(fetch(url, cap).await?);
         let mut inner = self.lock();
@@ -334,7 +347,8 @@ impl Cache {
     fn first_use(&self, client_id: &str, jti: &str, exp: i64, now: i64) -> bool {
         let key = super::oauth::sha256(&format!("{client_id}\n{jti}"));
         let mut inner = self.lock();
-        inner.jtis.retain(|_, until| *until > now);
+        // Kept through the last second `check_claims` still accepts it.
+        inner.jtis.retain(|_, until| *until >= now);
         if inner.jtis.contains_key(&key) || inner.jtis.len() >= MAX_JTIS {
             return false;
         }
@@ -476,6 +490,25 @@ mod unit {
         ] {
             assert!(url_ok(bad).is_none(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_jti_is_remembered_through_its_last_valid_second() {
+        let cache = Cache::default();
+        let now = 1_000_000;
+        let exp = now - CLOCK_SKEW;
+        let claims = serde_json::json!({
+            "iss": "https://chatgpt.com/c.json", "sub": "https://chatgpt.com/c.json",
+            "aud": "https://tend.example/oauth/token", "exp": exp, "jti": "j",
+        });
+        let aud = ["https://tend.example/oauth/token".to_owned()];
+        assert!(check_claims(&claims, "https://chatgpt.com/c.json", &aud, now).is_ok());
+        assert!(cache.first_use("c", "j", exp, now - 5));
+        assert!(
+            !cache.first_use("c", "j", exp, now),
+            "still valid, still remembered"
+        );
+        assert!(check_claims(&claims, "https://chatgpt.com/c.json", &aud, now + 1).is_err());
     }
 
     #[test]
