@@ -3498,6 +3498,7 @@ async fn fleet_call_peer(
             &tend::FleetOperation::CollaborationSend {
                 pane: pane_key.clone(),
                 request: Box::new(request),
+                session: None,
             },
         )
         .await

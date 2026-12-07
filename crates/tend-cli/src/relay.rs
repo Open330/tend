@@ -771,18 +771,25 @@ async fn handle_request(
             request_id,
             pane,
             request,
+            session,
         }
         | RelayRequest::CollaborationSendContract {
             request_id,
             pane,
             request,
+            session,
         } => {
             request
                 .validate_fleet_contract()
                 .map_err(anyhow::Error::msg)?;
             exact_backend(&backends, &pane).await?;
             let origin = collaboration_origin(&pane, true);
-            let target = format!("pane:{}", pane.pane_id);
+            // `fleet_collaboration_session_v1`: a pinned send reaches that
+            // session or nobody, never a successor in the same pane.
+            let target = match session {
+                Some(session) => format!("session:{session}"),
+                None => format!("pane:{}", pane.pane_id),
+            };
             let request = client
                 .collaboration_send(&origin, &target, &request)
                 .await
@@ -820,10 +827,12 @@ async fn handle_request(
             collaboration_request_id,
         } => {
             let origin = collaboration_origin(&pane, true);
+            // The cause stays in the message: a dashboard tells "the host
+            // has no such request" from "no answer" by it.
             let request = client
                 .collaboration_get(&origin, &collaboration_request_id)
                 .await
-                .context("reading collaboration request")?;
+                .map_err(|error| anyhow::anyhow!("reading collaboration request: {error}"))?;
             Ok(RelayFrame::Result {
                 request_id,
                 result: Box::new(FleetCommandResult::collaboration_request(request)),

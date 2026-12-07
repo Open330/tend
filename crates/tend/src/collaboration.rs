@@ -1445,7 +1445,11 @@ fn pane_of<'p>(participant: &Participant, panes: &'p [PaneInfo]) -> Option<&'p P
 /// Parse `workspace/work/role`, `workspace/work/role@alias` or
 /// `workspace/work/@alias`. Anything else is not a slot path.
 pub fn parse_slot_path(selector: &str) -> Option<(String, String, Option<String>, Option<String>)> {
-    if crate::backend::pane_id_host_kind(selector).is_some() || selector.starts_with("pane:") {
+    // `session:<id>` names one session whatever its id contains.
+    if crate::backend::pane_id_host_kind(selector).is_some()
+        || selector.starts_with("pane:")
+        || selector.starts_with("session:")
+    {
         return None;
     }
     let mut parts = selector.split('/');
@@ -5535,17 +5539,21 @@ pub fn resolve_target(
     // One exact agent session, wherever it now runs: the recipient an
     // operator chose, never a successor in the same pane or a same-id pane on
     // another server. Room-limited unless host scope.
+    // Several live rows with that id (one session seen on two endpoints)
+    // are refused, never one of them picked.
     if let Some(session) = selector.strip_prefix("session:") {
-        return participants
+        let matches: Vec<_> = participants
             .iter()
-            .find(|candidate| {
-                candidate.agent_session_id == session
+            .filter(|candidate| {
+                !session.is_empty()
+                    && !candidate.console
+                    && candidate.agent_session_id == session
                     && !candidate.same_endpoint(sender)
                     && (scope == crate::config::CollaborationScope::Host
                         || candidate.room == sender.room)
             })
-            .cloned()
-            .ok_or_else(|| CollaborationError::UnknownTarget(selector.to_string()));
+            .collect();
+        return select_target(matches, selector);
     }
     if scope == crate::config::CollaborationScope::Host {
         let pane = selector.strip_prefix("pane:").unwrap_or(selector);

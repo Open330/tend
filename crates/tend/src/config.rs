@@ -1265,6 +1265,13 @@ pub struct DashboardTomlConfig {
     /// bypassed. That is a different kind of authority and deserves a
     /// different grant, the same way `[ask]` and `[collaboration]` do.
     pub allow_work_start: Option<bool>,
+    /// Let an `operate` device (a phone, a remote MCP client) send a
+    /// follow-up to one existing agent session through
+    /// `POST /api/device/followup`: queued until that exact session is
+    /// idle, delivered through the collaboration mailbox as an operator
+    /// message, never to another session. Off by default; like
+    /// `allow_work_start`, its own grant (`docs/REMOTE_MCP.md`).
+    pub allow_session_followup: Option<bool>,
     /// Absolute folders approved on this host for dashboard and phone starts.
     pub work_projects: Vec<PathBuf>,
     /// `[dashboard.push]`: notifications to paired iOS devices through

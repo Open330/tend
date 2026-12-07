@@ -262,6 +262,7 @@ already enforces env-beats-flag for the fields it covers).
 | `pane_cache_ttl_ms`  | u64     | `2000`             | (TOML only)                                                     |
 | `work_projects`     | array of strings | `[]` | (TOML only, see [Approved project folders](#approved-project-folders)) |
 | `remote_mcp`         | bool    | `false`            | (TOML only, see [REMOTE_MCP.md](REMOTE_MCP.md)) |
+| `allow_session_followup` | bool | `false`         | (TOML only) lets an `operate` device send a follow-up to one existing session (`POST /api/device/followup`, see [REMOTE_MCP.md § Follow-ups](REMOTE_MCP.md#follow-ups)) |
 
 ## How "global" works
 
@@ -755,6 +756,18 @@ two scopes:
     nothing starts (503). A result line follows.
   `started` means the Run was registered; its agents launch shortly after,
   as for any `tend work up`.
+- With `[dashboard] allow_session_followup = true` (else 501), `POST
+  /api/device/followup` `{"host", "session_id", "text", "idempotency_key":
+  "<uuid>"}` sends more work to one existing session, and `GET
+  /api/device/followup/{id}` reads it back (`features` lists `followup`).
+  It is queued for that exact session and handed to its host's
+  collaboration mailbox (an operator message pinned to `session:<id>`) only
+  when the session is idle; the host delivers it like any operator message.
+  Answers: `delivered` (200), `accepted` with a `phase` (202), `unknown`
+  (202; it may have reached the host, which cannot confirm), or `failed`
+  with a `reason` (409; `session_ended` and `session_replaced` carry
+  `handoff` guidance and are never re-routed). States, limits and audit
+  lines are in [REMOTE_MCP.md § Follow-ups](REMOTE_MCP.md#follow-ups).
 
 Every operator route refuses a device token of either scope as it would
 refuse no credential at all: no `/api/fleet`, pane output or input, Fleet

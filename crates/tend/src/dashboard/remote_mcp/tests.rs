@@ -2573,3 +2573,254 @@ fn work_options_keep_names_and_folders_exact_and_fit() {
     assert_eq!(out["not_listable"], json!(12 - shown.len()));
     assert_eq!(out["pipelines"], json!([{"name": "solo"}]));
 }
+
+/// `state_with(true)` with follow-ups set as given, a fake host `mini`
+/// whose session `s1` is idle, and an audit log.
+async fn followup_state(
+    allow: bool,
+    audit: std::path::PathBuf,
+) -> (AppState, crate::dashboard::devices::followup_tests::Host) {
+    use crate::dashboard::devices::followup_tests::agent;
+    followup_state_with(allow, audit, json!([agent("s1", "%3", "idle")])).await
+}
+
+async fn followup_state_with(
+    allow: bool,
+    audit: std::path::PathBuf,
+    agents: Value,
+) -> (AppState, crate::dashboard::devices::followup_tests::Host) {
+    use crate::dashboard::devices::followup_tests::fleet;
+    let (runtime, _, host) = fleet(agents).await;
+    let mut config = DashboardConfig::loopback_default();
+    config.token = Some(TOKEN.into());
+    config.remote_mcp_origin = Some(ORIGIN.to_owned());
+    config.allow_session_followup = allow;
+    let state = AppState::new(
+        crate::Store::shared(),
+        Arc::new(config),
+        Arc::new(crate::tmux::scanner::PaneCache::new(Duration::from_secs(
+            60,
+        ))),
+        crate::session::PtySessionBackend::shared(),
+    )
+    .with_fleet(Some(runtime))
+    .with_decision_audit(Some(audit));
+    (state, host)
+}
+
+#[tokio::test]
+async fn follow_ups_need_operate_and_the_operators_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    let args = || {
+        json!({"idempotency_key": uuid::Uuid::new_v4().to_string(), "host": "mini",
+               "session_id": "s1", "text": "SECRET-FOLLOWUP-TEXT"})
+    };
+    // Off: not listed, and a call says what is needed.
+    let (state, host) = followup_state(false, dir.path().join("off.ndjson")).await;
+    let app = router(state);
+    let operate = connect(&app, "", "operate").await;
+    let names = tool_names(&app, &operate).await;
+    assert!(!names.iter().any(|n| n.contains("followup")), "{names:?}");
+    let refused = tool(&app, &operate, "send_followup", args()).await;
+    assert_eq!(refused["isError"], true);
+    assert_eq!(refused["structuredContent"]["status"], 501);
+    assert!(refused.to_string().contains("allow_session_followup"));
+
+    // On: listed for operate only; a decide client is refused by name.
+    let (state, on_host) = followup_state(true, dir.path().join("on.ndjson")).await;
+    let app = router(state);
+    let decide = connect(&app, "", "decide").await;
+    assert!(!tool_names(&app, &decide)
+        .await
+        .iter()
+        .any(|n| n.contains("followup")));
+    let refused = tool(&app, &decide, "send_followup", args()).await;
+    assert_eq!(refused["structuredContent"]["status"], 403, "{refused}");
+    let operate = connect(&app, "", "operate").await;
+    let names = tool_names(&app, &operate).await;
+    assert!(names.ends_with(&["send_followup".to_owned(), "get_followup".to_owned()]));
+    let init = rpc(
+        &app,
+        &operate,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18"}),
+    )
+    .await;
+    assert!(init.json()["result"]["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("never sent elsewhere"));
+    assert_eq!(host.lock().unwrap().sends.len(), 0);
+    assert_eq!(on_host.lock().unwrap().sends.len(), 0);
+}
+
+#[tokio::test]
+async fn a_follow_up_through_mcp_reaches_the_idle_session_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("audit.ndjson");
+    let (state, host) = followup_state(true, log.clone()).await;
+    let app = router(state);
+    let token = connect(&app, "", "operate").await;
+    let key = uuid::Uuid::new_v4().to_string();
+    let args = json!({"idempotency_key": key, "host": "mini", "session_id": "s1",
+                      "text": "SECRET-FOLLOWUP-TEXT"});
+    let sent = tool(&app, &token, "send_followup", args.clone()).await;
+    assert_eq!(sent["isError"], false, "{sent}");
+    assert_eq!(sent["structuredContent"]["state"], "delivered");
+    let id = sent["structuredContent"]["id"].as_str().unwrap().to_owned();
+    let again = tool(&app, &token, "send_followup", args).await;
+    assert_eq!(again["structuredContent"]["id"], id.as_str());
+    let read = tool(&app, &token, "get_followup", json!({"id": id})).await;
+    assert_eq!(read["structuredContent"]["state"], "delivered", "{read}");
+    assert_eq!(host.lock().unwrap().sends.len(), 1, "a retry sends nothing");
+
+    // Gone: failed with guidance, as a tool error.
+    let gone = tool(
+        &app,
+        &token,
+        "send_followup",
+        json!({"idempotency_key": uuid::Uuid::new_v4().to_string(), "host": "mini",
+               "session_id": "ended", "text": "x"}),
+    )
+    .await;
+    assert_eq!(gone["isError"], true);
+    assert_eq!(gone["structuredContent"]["reason"], "session_ended");
+    assert!(gone["structuredContent"]["handoff"]["options"].is_array());
+
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        !text.contains("SECRET-FOLLOWUP-TEXT"),
+        "no text in the audit"
+    );
+    let tools: Vec<Value> = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|line| line["action"] == "mcp_tool")
+        .collect();
+    assert_eq!(tools[0]["tool"], "send_followup");
+    assert_eq!(tools[0]["target"]["session_id"], "s1");
+    assert_eq!(tools[0]["target"]["idempotency_key"], key.as_str());
+}
+
+#[tokio::test]
+async fn a_waiting_agent_that_asked_in_prose_is_reached_by_following_the_tools() {
+    // The owner's case: the session asked in prose whether to commit; no
+    // formal question exists. Every step names the next one.
+    use crate::dashboard::devices::followup_tests::agent;
+    let mut asked = agent("s1", "%3", "idle");
+    asked["awaiting_reply"] = json!({
+        "question": "Should I commit these changes?",
+        "since": "2026-12-07T00:00:00Z",
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let (state, host) =
+        followup_state_with(true, dir.path().join("audit.ndjson"), json!([asked])).await;
+    let app = router(state);
+    let token = connect(&app, "", "operate").await;
+
+    let listed = rpc(&app, &token, "tools/list", json!({})).await.json();
+    let send = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "send_followup")
+        .unwrap()["description"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(send.contains("asked something in prose without a formal question"));
+    assert!(send.contains("start_work only creates new sessions"));
+
+    // The queue says how the waiting agent is answered.
+    let queue = tool(&app, &token, "list_decisions", json!({})).await;
+    let items = queue["structuredContent"]["items"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let waiting = items
+        .iter()
+        .find(|item| item["kind"] == "agent_waiting")
+        .unwrap_or_else(|| panic!("{queue}"));
+    assert_eq!(waiting["id"], "s1");
+    assert_eq!(
+        waiting["answer_with"],
+        json!({"tool": "send_followup", "host": "mini", "session_id": "s1"})
+    );
+    let read = tool(&app, &token, "get_decision", json!({"id": "s1"})).await;
+    assert_eq!(
+        read["structuredContent"]["answer_with"]["tool"],
+        "send_followup"
+    );
+    assert!(read["structuredContent"]["note"]
+        .as_str()
+        .unwrap()
+        .contains("send_followup"));
+
+    // answer_decision refuses, naming the call to make instead.
+    let refused = tool(
+        &app,
+        &token,
+        "answer_decision",
+        json!({"id": "s1", "generation": 0, "answer": "yes, commit and open a PR"}),
+    )
+    .await;
+    assert_eq!(refused["isError"], true);
+    let usage = &refused["structuredContent"]["use"];
+    assert_eq!(usage["tool"], "send_followup", "{refused}");
+    assert_eq!(usage["arguments"]["host"], "mini");
+    assert_eq!(usage["arguments"]["session_id"], "s1");
+
+    // The host's agent rows say it can be reached.
+    let agents = tool(&app, &token, "list_hosts", json!({"host": "mini"})).await;
+    let row = &agents["structuredContent"]["agents"][0];
+    assert_eq!(row["session_id"], "s1");
+    assert!(
+        row["followup"].as_str().unwrap().starts_with("available"),
+        "{row}"
+    );
+
+    // Following the refusal's arguments delivers it to that session.
+    let mut arguments = usage["arguments"].clone();
+    arguments["text"] = json!("Yes: commit, push and open a PR.");
+    arguments["idempotency_key"] = json!(uuid::Uuid::new_v4().to_string());
+    let delivered = tool(&app, &token, "send_followup", arguments).await;
+    assert_eq!(
+        delivered["structuredContent"]["state"], "delivered",
+        "{delivered}"
+    );
+    let host = host.lock().unwrap();
+    assert_eq!(host.sends.len(), 1);
+    assert_eq!(host.sends[0].2.as_deref(), Some("s1"));
+    assert!(host.sends[0].1.body.ends_with("open a PR."));
+}
+
+#[tokio::test]
+async fn without_follow_ups_a_waiting_agent_says_why() {
+    use crate::dashboard::devices::followup_tests::agent;
+    let mut asked = agent("s1", "%3", "idle");
+    asked["awaiting_reply"] = json!({"question": "Commit?", "since": "2026-12-07T00:00:00Z"});
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _) =
+        followup_state_with(false, dir.path().join("audit.ndjson"), json!([asked])).await;
+    let app = router(state);
+    let operate = connect(&app, "", "operate").await;
+    let queue = tool(&app, &operate, "list_decisions", json!({})).await;
+    let waiting = &queue["structuredContent"]["items"][0];
+    assert!(waiting["answer_with"]
+        .as_str()
+        .unwrap()
+        .contains("allow_session_followup"));
+    let agents = tool(&app, &operate, "list_hosts", json!({"host": "mini"})).await;
+    assert!(agents["structuredContent"]["agents"][0]["followup"]
+        .as_str()
+        .unwrap()
+        .contains("off"));
+    let refused = tool(
+        &app,
+        &operate,
+        "answer_decision",
+        json!({"id": "s1", "generation": 0, "answer": "yes"}),
+    )
+    .await;
+    assert!(refused.to_string().contains("only in its own terminal"));
+}

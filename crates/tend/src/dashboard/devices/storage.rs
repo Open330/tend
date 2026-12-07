@@ -91,7 +91,10 @@ impl Storage {
                  CREATE TABLE IF NOT EXISTS device_push (device_id TEXT PRIMARY KEY, \
                  token TEXT NOT NULL UNIQUE, environment TEXT NOT NULL, \
                  content INTEGER NOT NULL, channel TEXT NOT NULL, ref_key BLOB NOT NULL, \
-                 generation INTEGER NOT NULL, updated_at INTEGER NOT NULL);;",
+                 generation INTEGER NOT NULL, updated_at INTEGER NOT NULL); \
+                 CREATE TABLE IF NOT EXISTS device_followups (id TEXT PRIMARY KEY, \
+                 device_id TEXT NOT NULL, key TEXT NOT NULL, record TEXT NOT NULL, \
+                 updated_at INTEGER NOT NULL, UNIQUE (device_id, key));",
             )
             .map_err(io::Error::other)?;
         migrate(&connection)?;
@@ -281,19 +284,21 @@ impl Storage {
         }
     }
 
-    /// Every device, start and push registration, in one transaction.
+    /// Every device, start, push registration and follow-up, in one
+    /// transaction.
     pub(super) fn clear(&self) -> io::Result<()> {
         let mut connection = self.connection()?;
         let tx = connection.transaction().map_err(io::Error::other)?;
         tx.execute_batch(
-            "DELETE FROM task_start_receipts; DELETE FROM device_starts; DELETE FROM device_push; DELETE FROM devices;",
+            "DELETE FROM task_start_receipts; DELETE FROM device_starts; DELETE FROM device_push; \
+             DELETE FROM device_followups; DELETE FROM devices;",
         )
         .map_err(io::Error::other)?;
         tx.commit().map_err(io::Error::other)
     }
 
-    /// A device with its starts and its push registration, in one
-    /// transaction.
+    /// A device with its starts, its push registration and its follow-ups,
+    /// in one transaction.
     pub(super) fn remove(&self, id: &str) -> io::Result<()> {
         let mut connection = self.connection()?;
         let tx = connection.transaction().map_err(io::Error::other)?;
@@ -302,6 +307,8 @@ impl Storage {
         tx.execute("DELETE FROM device_starts WHERE device_id = ?1", [id])
             .map_err(io::Error::other)?;
         tx.execute("DELETE FROM device_push WHERE device_id = ?1", [id])
+            .map_err(io::Error::other)?;
+        tx.execute("DELETE FROM device_followups WHERE device_id = ?1", [id])
             .map_err(io::Error::other)?;
         tx.execute("DELETE FROM devices WHERE id = ?1", [id])
             .map_err(io::Error::other)?;
@@ -495,6 +502,59 @@ impl Storage {
             [],
         )
         .map_err(io::Error::other)?;
+        tx.commit().map_err(io::Error::other)
+    }
+
+    /// Every follow-up kept, for loading at open.
+    pub(super) fn followups(&self) -> io::Result<Vec<super::followup::Followup>> {
+        let connection = self.connection()?;
+        let mut statement = connection
+            .prepare("SELECT record FROM device_followups ORDER BY updated_at, id")
+            .map_err(io::Error::other)?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(io::Error::other)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let record = row.map_err(io::Error::other)?;
+            out.push(
+                serde_json::from_str(&record)
+                    .map_err(|_| io::Error::other("device storage holds an invalid follow-up"))?,
+            );
+        }
+        Ok(out)
+    }
+
+    /// Write one follow-up as it is now (insert or replace). A new one with
+    /// a (device, key) already stored fails.
+    pub(super) fn put_followup(&self, followup: &super::followup::Followup) -> io::Result<()> {
+        let record = serde_json::to_string(followup).map_err(io::Error::other)?;
+        self.connection()?
+            .execute(
+                "INSERT INTO device_followups (id, device_id, key, record, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(id) DO UPDATE SET \
+                 record = excluded.record, updated_at = excluded.updated_at",
+                params![
+                    followup.id,
+                    followup.device,
+                    followup.key,
+                    record,
+                    followup.updated_at
+                ],
+            )
+            .map(drop)
+            .map_err(io::Error::other)
+    }
+
+    /// Drop the given follow-ups (settled long ago, or a device's that is
+    /// gone).
+    pub(super) fn remove_followups(&self, ids: &[String]) -> io::Result<()> {
+        let mut connection = self.connection()?;
+        let tx = connection.transaction().map_err(io::Error::other)?;
+        for id in ids {
+            tx.execute("DELETE FROM device_followups WHERE id = ?1", [id])
+                .map_err(io::Error::other)?;
+        }
         tx.commit().map_err(io::Error::other)
     }
 }

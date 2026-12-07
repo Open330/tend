@@ -2555,3 +2555,51 @@ async fn expiry_summary_falls_back_to_filtered_operation_and_preserves_errors() 
         }
     }
 }
+
+#[tokio::test]
+async fn a_session_pin_reaches_that_session_or_nothing() {
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("session-pin.sock");
+    let store = Store::shared();
+    // `%1` now runs `s-new`, which replaced `s-old`.
+    add_collaboration_agent(&store, "%1", "s-new", AgentKind::ClaudeCode).await;
+    let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+    let (stop, serving) = wait_test_server(&socket, &store, &mailbox).await;
+    let client = Client::new(socket);
+    let console = CollaborationOrigin {
+        console: true,
+        ..pane_origin("%1")
+    };
+    let request = || NewRequest {
+        body: "follow-up".into(),
+        expects_reply: false,
+        notify: Some(true),
+        kind: collaboration::RequestKind::Task,
+        ..NewRequest::default()
+    };
+    // The replaced session, a path-shaped id (never read as a slot), and an
+    // empty id: refused, and nothing is stored.
+    for target in [
+        "session:s-old",
+        "session:webapp/ENG-7345/reviewer",
+        "session:webapp/ENG-7345/@s-new",
+        "session:",
+    ] {
+        assert!(
+            client
+                .collaboration_send(&console, target, &request())
+                .await
+                .is_err(),
+            "{target}"
+        );
+    }
+    assert!(mailbox.undelivered_requests().await.is_empty());
+    let sent = client
+        .collaboration_send(&console, "session:s-new", &request())
+        .await
+        .unwrap();
+    assert_eq!(sent.to.agent_session_id, "s-new");
+    assert!(sent.to_slot.is_none(), "a session pin records no slot");
+    let _ = stop.send(());
+    serving.await.unwrap();
+}

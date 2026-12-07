@@ -21,8 +21,10 @@
 //! evidence of every host this dashboard covers, and answer them, which can
 //! tell an agent to go ahead. An `operate` token adds the device-only
 //! routes in `operate_routes` (the Fleet snapshot cut down, an agent's
-//! recent output, starting new work) and nothing else: no pane input,
-//! generic Fleet commands, Work control, shares or access management. The
+//! recent output, starting new work, and, with `[dashboard]
+//! allow_session_followup`, a follow-up to one existing session through its
+//! host's mailbox) and nothing else: no raw pane input, generic Fleet
+//! commands, Work control, shares or access management. The
 //! device asks for a scope; the approving operator grants it or less; a
 //! token is never widened, and `limit` narrows it in place.
 //!
@@ -46,6 +48,9 @@
 //! an exclusive lock and its own application id. Nothing is created until
 //! the first device is paired; an existing store is opened at start.
 
+mod followup;
+#[cfg(test)]
+pub(in crate::dashboard) mod followup_tests;
 mod operate;
 mod push;
 mod refresh;
@@ -68,6 +73,10 @@ pub(in crate::dashboard) type WorkUpRunner = std::sync::Arc<
         + Sync,
 >;
 
+pub(in crate::dashboard) use followup::{
+    availability as followup_availability, spawn as spawn_followups,
+    MAX_TEXT_BYTES as FOLLOWUP_MAX_TEXT_BYTES,
+};
 pub(in crate::dashboard) use operate::{local_projects, start_answer};
 pub(in crate::dashboard) use push::{PushRegistered, PushRow};
 pub(in crate::dashboard) use refresh::{Refresh, RefreshKey};
@@ -311,6 +320,15 @@ pub(in crate::dashboard) struct Devices {
     /// in-memory registry), with the generation counter. Changed only under
     /// `transitions`; taken after `registry` and `storage`.
     pushes: Mutex<push::PushMirror>,
+    /// Follow-ups to existing sessions, mirrored from the store (or only
+    /// here, for an in-memory registry). Changed under `transitions`.
+    followups: Mutex<Vec<followup::Followup>>,
+    /// Follow-ups one task is advancing now (hand-off, delivery check):
+    /// another waits for its next turn instead of doing it twice.
+    followups_busy: Mutex<std::collections::HashSet<String>>,
+    /// Test-only: holds hand-offs between their audit and authorization.
+    #[cfg(test)]
+    followup_gate: Mutex<Option<Arc<followup::HandoffGate>>>,
 }
 
 fn sha256(value: &str) -> [u8; 32] {
@@ -400,6 +418,10 @@ impl Devices {
             captures: Mutex::default(),
             starts: Mutex::default(),
             pushes: Mutex::default(),
+            followups: Mutex::default(),
+            followups_busy: Mutex::default(),
+            #[cfg(test)]
+            followup_gate: Mutex::default(),
         })
     }
 
@@ -416,6 +438,10 @@ impl Devices {
             captures: Mutex::default(),
             starts: Mutex::default(),
             pushes: Mutex::default(),
+            followups: Mutex::default(),
+            followups_busy: Mutex::default(),
+            #[cfg(test)]
+            followup_gate: Mutex::default(),
         });
         if let Some(path) = path.filter(|path| path.exists()) {
             let (storage, stored) =
@@ -424,10 +450,12 @@ impl Devices {
                     .map_err(std::io::Error::other)??;
             let starts = storage.starts()?;
             let pushes = push::PushMirror::load(&storage, &stored)?;
+            let followups = followup::load(&storage, &stored)?;
             *devices.storage_slot() = Some(Arc::new(storage));
             devices.registry().devices = stored;
             *devices.start_list() = starts;
             *devices.push_list() = pushes;
+            *devices.followup_list() = followups;
         }
         Ok(devices)
     }
@@ -720,6 +748,9 @@ impl Devices {
         self.registry().devices.retain(|device| device.id != id);
         self.start_list().retain(|start| start.device != id);
         self.push_list().rows.retain(|row| row.device != id);
+        // Its follow-ups go with it: one still queued is never delivered.
+        self.followup_list()
+            .retain(|followup| followup.device != id);
         Ok(true)
     }
 
@@ -774,6 +805,7 @@ impl Devices {
         self.registry().devices.clear();
         self.start_list().clear();
         self.push_list().rows.clear();
+        self.followup_list().clear();
         Ok(count)
     }
 
