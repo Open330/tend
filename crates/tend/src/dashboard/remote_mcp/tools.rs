@@ -411,6 +411,63 @@ fn followups(state: &AppState) -> bool {
     state.config.allow_session_followup
 }
 
+/// Why this connection cannot send a follow-up, or `None` when it can.
+fn followup_off(state: &AppState, scope: Scope) -> Option<&'static str> {
+    if !followups(state) {
+        Some("send_followup is off: the operator has not set allow_session_followup")
+    } else if scope != Scope::Operate {
+        Some("send_followup needs operate access")
+    } else if state.fleet.is_none() {
+        Some("send_followup needs the Fleet manager")
+    } else {
+        None
+    }
+}
+
+/// How a waiting agent (no formal question) is answered from here: with
+/// `send_followup` to its host and session, or only in its terminal.
+fn waiting_answer(state: &AppState, scope: Scope, host: &str, session: &str) -> Value {
+    match followup_off(state, scope) {
+        None => json!({ "tool": "send_followup", "host": host, "session_id": session }),
+        Some(why) => json!(format!("only in its own terminal ({why})")),
+    }
+}
+
+/// Mark every waiting-agent line with how it is answered.
+fn mark_waiting(state: &AppState, scope: Scope, lines: &mut [Value]) {
+    for line in lines {
+        if line.get("kind").and_then(Value::as_str) != Some("agent_waiting") {
+            continue;
+        }
+        let host = line
+            .get("host")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let session = line
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        line["answer_with"] = waiting_answer(state, scope, &host, &session);
+    }
+}
+
+/// Each agent row's follow-up hint: available (and when) or why not.
+async fn mark_followups(state: &AppState, host: &str, rows: &mut [Value]) {
+    let snapshot = match (followup_off(state, Scope::Operate), &state.fleet) {
+        (None, Some(fleet)) => Ok(fleet.store.snapshot_selected(None).await),
+        (why, _) => Err(why.unwrap_or("send_followup needs the Fleet manager")),
+    };
+    for row in rows {
+        let session = row.get("session_id").and_then(Value::as_str).unwrap_or("");
+        row["followup"] = json!(match &snapshot {
+            Ok(snapshot) => devices::followup_availability(snapshot, host, session),
+            Err(why) => (*why).to_owned(),
+        });
+    }
+}
+
 fn instructions(scope: Scope, followups: bool) -> String {
     let can = match scope {
         Scope::Read => "read what is waiting on the person (questions from coding agents, results to review)",
@@ -467,7 +524,7 @@ const TOOLS: &[Tool] = &[
         name: "get_home",
         scope: Scope::Read,
         title: "Home",
-        description: "What needs the person now: counts, and the Your turn items grouped by project · host, one line each (id, kind, title, age, generation). Filter with group (a group, project or host name); page with cursor/limit. With operate access, lane running or finished lists those (finished items carry the review_key for mark_reviewed). Read one item in full with get_decision.",
+        description: "What needs the person now: counts, and the Your turn items grouped by project · host, one line each (id, kind, title, age, generation). A waiting agent (kind agent_waiting, id = its session_id) has no formal question: its answer_with says how to reach it, with send_followup when this connection may. Filter with group (a group, project or host name); page with cursor/limit. With operate access, lane running or finished lists those (finished items carry the review_key for mark_reviewed). Read one item in full with get_decision.",
         read_only: true,
         followup: false,
         schema: home_schema,
@@ -476,7 +533,7 @@ const TOOLS: &[Tool] = &[
         name: "list_decisions",
         scope: Scope::Read,
         title: "List decisions",
-        description: "Every question, waiting agent and review item that needs the person, in queue order per host: one line each (id, kind, host, title, age, generation). Page with cursor/limit; read one in full with get_decision.",
+        description: "Every question, waiting agent and review item that needs the person, in queue order per host: one line each (id, kind, host, title, age, generation). A waiting agent (kind agent_waiting, id = its session_id) has no formal question for answer_decision: its answer_with names send_followup with that host and session_id when this connection may use it. Page with cursor/limit; read one in full with get_decision.",
         read_only: true,
         followup: false,
         schema: || json!({
@@ -489,7 +546,7 @@ const TOOLS: &[Tool] = &[
         name: "get_decision",
         scope: Scope::Read,
         title: "Get a decision",
-        description: "One decision by id (a question's request_id, a review item's id, or a waiting agent's session_id), with the generation to answer it at.",
+        description: "One decision by id (a question's request_id, a review item's id, or a waiting agent's session_id), with the generation to answer it at. A waiting agent is answered not here but with send_followup (see its answer_with).",
         read_only: true,
         followup: false,
         schema: || json!({
@@ -506,7 +563,7 @@ const TOOLS: &[Tool] = &[
         name: "answer_decision",
         scope: Scope::Decide,
         title: "Answer a decision",
-        description: "Answer a question (answer text, or approval approved/declined, or declined) or decide a review item (disposition accepted/returned/withdrawn). Requires the generation get_decision returned; refused if the item changed since. Returns the item before and after and the receipt.",
+        description: "Answer a question (answer text, or approval approved/declined, or declined) or decide a review item (disposition accepted/returned/withdrawn). Not for a waiting agent (kind agent_waiting): tell it what to do with send_followup. Requires the generation get_decision returned; refused if the item changed since. Returns the item before and after and the receipt.",
         read_only: false,
         followup: false,
         schema: || json!({
@@ -544,7 +601,7 @@ const TOOLS: &[Tool] = &[
         name: "list_hosts",
         scope: Scope::Read,
         title: "List hosts",
-        description: "The hosts: name, reachability, version and how many agents are in each state. With operate access and host set, that host's agents, one line each (session_id, project, kind, state, age), for capture_agent; page with cursor/limit. For the pipelines and folders new work can use, call list_work_options.",
+        description: "The hosts: name, reachability, version and how many agents are in each state. With operate access and host set, that host's agents, one line each (session_id, project, kind, state, age, followup: whether send_followup can reach it), for capture_agent and send_followup; page with cursor/limit. For the pipelines and folders new work can use, call list_work_options.",
         read_only: true,
         followup: false,
         schema: || {
@@ -557,7 +614,7 @@ const TOOLS: &[Tool] = &[
         name: "capture_agent",
         scope: Scope::Operate,
         title: "Capture an agent",
-        description: "One agent's recent output (sanitized, bounded), by host alias and session_id from list_hosts.",
+        description: "One agent's recent output (sanitized, bounded), by host alias and session_id from list_hosts. Its followup says whether send_followup can reach that session; use that to tell it what to do next.",
         read_only: true,
         followup: false,
         schema: || json!({
@@ -573,6 +630,7 @@ const TOOLS: &[Tool] = &[
         title: "List work options",
         description: "What start_work accepts on one host: its project folders (folders registered for work, then folders its agents already use) and its pipelines (name, description), the pipelines in pages (cursor/limit). Asks the host itself, so it can take a few seconds. Call it before start_work and pass a pipeline name and a folder exactly as listed.",
         read_only: true,
+        followup: false,
         schema: || {
             let mut properties = page_properties();
             properties["host"] = json!({ "type": "string", "description": "A host alias from list_hosts." });
@@ -603,7 +661,7 @@ const TOOLS: &[Tool] = &[
         name: "send_followup",
         scope: Scope::Operate,
         title: "Send a follow-up",
-        description: "Send more work to one existing agent session (host and session_id from list_hosts), as the person's message. It goes only to that session, when it is idle (also idle without a question): state delivered. While it works or its host is offline it is kept: state accepted, with phase, and expires_at; read it later with get_followup. If the session ended or was replaced: state failed, reason session_ended or session_replaced, and handoff guidance; it is never sent to another session. The idempotency_key (a UUID) makes a retry return the first outcome without sending twice.",
+        description: "Use this to continue an existing session, including one that asked something in prose without a formal question: e.g. tell it to commit and open a PR. start_work only creates new sessions, and answer_decision answers only formal questions. Sends the person's message to one existing agent session (host and session_id from list_hosts, or a waiting agent's answer_with). It goes only to that session, when it is idle (also idle without a question): state delivered. While it works or its host is offline it is kept: state accepted, with phase, and expires_at; read it later with get_followup. If the session ended or was replaced: state failed, reason session_ended or session_replaced, and handoff guidance; it is never sent to another session. State unknown means it may have reached the host and the host cannot confirm: ask the person before sending it again. The idempotency_key (a UUID) makes a retry return the first outcome without sending twice.",
         read_only: false,
         followup: true,
         schema: || json!({
@@ -622,7 +680,7 @@ const TOOLS: &[Tool] = &[
         name: "get_followup",
         scope: Scope::Operate,
         title: "Get a follow-up",
-        description: "A follow-up's state now, by the id send_followup returned: accepted (with phase), delivered (with delivered_at) or failed (with reason and, for an ended or replaced session, handoff guidance).",
+        description: "A follow-up's state now, by the id send_followup returned: accepted (with phase), delivered (with delivered_at), failed (with reason and, for an ended or replaced session, handoff guidance) or unknown (it may have reached the host, which cannot confirm).",
         read_only: true,
         followup: true,
         schema: || json!({
@@ -841,7 +899,8 @@ async fn run(
             if !status.is_success() {
                 return (status, queue);
             }
-            let (items, hosts) = compact::decisions(&queue, now());
+            let (mut items, hosts) = compact::decisions(&queue, now());
+            mark_waiting(state, device.scope, &mut items);
             // `truncated` is about these pages; whether the pages hold
             // everything is the sources' own word.
             let complete = hosts.iter().all(|host| {
@@ -859,17 +918,8 @@ async fn run(
             });
             (status, out)
         }
-        "get_decision" => {
-            let Some(id) = arg(args, "id") else {
-                return refuse(StatusCode::BAD_REQUEST, "id is required");
-            };
-            match find(state, headers, id, arg(args, "host")).await {
-                Ok(Some(found)) => (StatusCode::OK, found.view()),
-                Ok(None) => refuse(StatusCode::NOT_FOUND, "nothing is waiting with that id"),
-                Err(failure) => failure,
-            }
-        }
-        "answer_decision" => answer(state, headers, args).await,
+        "get_decision" => decision(state, headers, device.scope, args).await,
+        "answer_decision" => answer(state, headers, device.scope, args).await,
         "mark_reviewed" => {
             let body = json!({ "id": arg(args, "id"), "review_key": arg(args, "review_key") });
             route(
@@ -882,17 +932,7 @@ async fn run(
             .await
         }
         "list_hosts" => hosts(state, headers, device, args).await,
-        "capture_agent" => {
-            let body = json!({ "host": arg(args, "host"), "session_id": arg(args, "session_id") });
-            route(
-                state,
-                headers,
-                Method::POST,
-                "/api/device/capture",
-                Some(&body),
-            )
-            .await
-        }
+        "capture_agent" => capture(state, headers, args).await,
         "list_work_options" => {
             let page = match Page::from_args(args) {
                 Ok(page) => page,
@@ -975,6 +1015,7 @@ async fn home(
         );
     }
     let mut lines = compact::home_lines(&board, board_lane, now());
+    mark_waiting(state, device.scope, &mut lines);
     if let Some(group) = arg(args, "group") {
         lines.retain(|line| compact::in_group(line, group));
     }
@@ -1022,9 +1063,10 @@ async fn hosts(
     if !status.is_success() {
         return (status, fleet);
     }
-    let Some(agents) = compact::agents(&fleet, host, now()) else {
+    let Some(mut agents) = compact::agents(&fleet, host, now()) else {
         return refuse(StatusCode::NOT_FOUND, "no host with that alias");
     };
+    mark_followups(state, host, &mut agents).await;
     let out = compact::paged(
         &agents,
         page,
@@ -1186,10 +1228,23 @@ async fn find(
     Ok(None)
 }
 
-async fn answer(state: &AppState, headers: &HeaderMap, args: &Value) -> (StatusCode, Value) {
+async fn answer(
+    state: &AppState,
+    headers: &HeaderMap,
+    scope: Scope,
+    args: &Value,
+) -> (StatusCode, Value) {
     let Some(id) = arg(args, "id") else {
         return refuse(StatusCode::BAD_REQUEST, "id is required");
     };
+    let before = match find(state, headers, id, arg(args, "host")).await {
+        Ok(Some(found)) => found,
+        Ok(None) => return refuse(StatusCode::NOT_FOUND, "nothing is waiting with that id"),
+        Err(failure) => return failure,
+    };
+    if before.kind() == "agent_waiting" {
+        return waiting_refusal(state, scope, &before.alias, id);
+    }
     let Some(generation) = args.get("generation").and_then(Value::as_u64) else {
         return refuse(
             StatusCode::BAD_REQUEST,
@@ -1200,11 +1255,6 @@ async fn answer(state: &AppState, headers: &HeaderMap, args: &Value) -> (StatusC
         Some(key) if uuid::Uuid::parse_str(key).is_ok() => key.to_ascii_lowercase(),
         Some(_) => return refuse(StatusCode::BAD_REQUEST, "idempotency_key must be a UUID"),
         None => uuid::Uuid::new_v4().to_string(),
-    };
-    let before = match find(state, headers, id, arg(args, "host")).await {
-        Ok(Some(found)) => found,
-        Ok(None) => return refuse(StatusCode::NOT_FOUND, "nothing is waiting with that id"),
-        Err(failure) => return failure,
     };
     let host = (!before.local).then(|| before.alias.clone());
     let (path, body) = match before.kind() {
@@ -1238,12 +1288,7 @@ async fn answer(state: &AppState, headers: &HeaderMap, args: &Value) -> (StatusC
                 }),
             )
         }
-        _ => {
-            return refuse(
-                StatusCode::CONFLICT,
-                "this agent is waiting in its terminal; it cannot be answered here",
-            )
-        }
+        _ => return refuse(StatusCode::CONFLICT, "this item cannot be answered here"),
     };
     let (status, receipt) = route(state, headers, Method::POST, &path, Some(&body)).await;
     let after = match find(state, headers, id, Some(&before.alias)).await {
@@ -1264,4 +1309,84 @@ async fn answer(state: &AppState, headers: &HeaderMap, args: &Value) -> (StatusC
             json!({ "error": receipt.get("error").cloned().unwrap_or(Value::Null), "before": summary["before"], "receipt": receipt }),
         )
     }
+}
+
+/// `answer_decision` on a waiting agent: it has no formal question. Say
+/// how to reach it instead, with the exact arguments.
+fn waiting_refusal(
+    state: &AppState,
+    scope: Scope,
+    host: &str,
+    session: &str,
+) -> (StatusCode, Value) {
+    let base =
+        "this agent is waiting without a formal question, so answer_decision cannot answer it";
+    match followup_off(state, scope) {
+        None => (
+            StatusCode::CONFLICT,
+            json!({
+                "error": format!("{base}; to tell it what to do (also when it asked in prose), call send_followup"),
+                "use": {
+                    "tool": "send_followup",
+                    "arguments": {
+                        "host": host,
+                        "session_id": session,
+                        "text": "<what the person wants it to do>",
+                        "idempotency_key": "<a new UUID>",
+                    },
+                },
+            }),
+        ),
+        Some(why) => refuse(
+            StatusCode::CONFLICT,
+            &format!("{base}; it can be answered only in its own terminal ({why})"),
+        ),
+    }
+}
+
+/// `get_decision`: one item in full; a waiting agent also says how it is
+/// answered (with `send_followup`, not `answer_decision`).
+async fn decision(
+    state: &AppState,
+    headers: &HeaderMap,
+    scope: Scope,
+    args: &Value,
+) -> (StatusCode, Value) {
+    let Some(id) = arg(args, "id") else {
+        return refuse(StatusCode::BAD_REQUEST, "id is required");
+    };
+    match find(state, headers, id, arg(args, "host")).await {
+        Ok(Some(found)) => {
+            let mut view = found.view();
+            if found.kind() == "agent_waiting" {
+                view["answer_with"] = waiting_answer(state, scope, &found.alias, id);
+                view["note"] = json!(
+                    "a waiting agent has no formal question; answer_decision cannot answer it. \
+                     To tell it what to do (also when it asked in prose, e.g. whether to commit), use send_followup."
+                );
+            }
+            (StatusCode::OK, view)
+        }
+        Ok(None) => refuse(StatusCode::NOT_FOUND, "nothing is waiting with that id"),
+        Err(failure) => failure,
+    }
+}
+
+/// `capture_agent`: the output, and whether a follow-up can reach it.
+async fn capture(state: &AppState, headers: &HeaderMap, args: &Value) -> (StatusCode, Value) {
+    let body = json!({ "host": arg(args, "host"), "session_id": arg(args, "session_id") });
+    let (status, mut out) = route(
+        state,
+        headers,
+        Method::POST,
+        "/api/device/capture",
+        Some(&body),
+    )
+    .await;
+    if status.is_success() && out.is_object() {
+        let mut row = [json!({ "session_id": arg(args, "session_id") })];
+        mark_followups(state, arg(args, "host").unwrap_or(""), &mut row).await;
+        out["followup"] = row[0]["followup"].take();
+    }
+    (status, out)
 }

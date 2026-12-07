@@ -4,7 +4,7 @@
 //! The fake host stands in for the host's collaboration mailbox and waker:
 //! it records each session-pinned send and, when `deliver` is on, marks the
 //! request delivered as the waker does for an idle session.
-use super::followup::{clean_text, TTL};
+use super::followup::{clean_text, HandoffGate, TTL};
 use super::tests::{call, pair_with, TOKEN};
 use super::Devices;
 use crate::collaboration::{CollaborationRequest, NewRequest};
@@ -22,12 +22,21 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// What the fake host's mailbox saw.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Default)]
 pub(in crate::dashboard) struct FakeHost {
     pub sends: Vec<(PaneKey, NewRequest, Option<String>)>,
     pub requests: HashMap<String, CollaborationRequest>,
     /// The waker delivers a new request at once (its session is idle).
     pub deliver: bool,
+    /// Sends fail before the host stores anything.
+    pub fail_send: bool,
+    /// The host stores a send, and its answer is lost on the way back.
+    pub drop_reply: bool,
+    /// Reads get no answer.
+    pub get_fails: bool,
+    /// Holds each send before the host takes it.
+    pub send_gate: Option<Arc<HandoffGate>>,
 }
 
 pub(in crate::dashboard) type Host = Arc<Mutex<FakeHost>>;
@@ -94,8 +103,23 @@ pub(in crate::dashboard) async fn fleet(
     let seen = Arc::clone(&host);
     tokio::spawn(async move {
         while let Some(command) = commands.recv().await {
+            let gate = seen.lock().unwrap().send_gate.clone();
+            if let (Some(gate), FleetOperation::CollaborationSend { .. }) =
+                (gate, &command.operation)
+            {
+                gate.reached.notify_one();
+                gate.release.notified().await;
+            }
             let mut host = seen.lock().unwrap();
             let result = match command.operation {
+                FleetOperation::CollaborationSend {
+                    pane,
+                    request,
+                    session,
+                } if host.fail_send => {
+                    let _ = (pane, request, session);
+                    Err("connection reset before the host answered".to_owned())
+                }
                 FleetOperation::CollaborationSend {
                     pane,
                     request,
@@ -115,14 +139,24 @@ pub(in crate::dashboard) async fn fleet(
                     }
                     host.requests.insert(id, row.clone());
                     host.sends.push((pane, *request, session));
-                    Ok(FleetCommandResult::collaboration_request(row))
+                    if host.drop_reply {
+                        Err("timed out waiting for the host".to_owned())
+                    } else {
+                        Ok(FleetCommandResult::collaboration_request(row))
+                    }
+                }
+                FleetOperation::CollaborationGet { .. } if host.get_fails => {
+                    Err("host is not connected".to_owned())
                 }
                 FleetOperation::CollaborationGet { request_id, .. } => host
                     .requests
                     .get(&request_id)
                     .cloned()
                     .map(FleetCommandResult::collaboration_request)
-                    .ok_or_else(|| "no such request".to_owned()),
+                    // The host's own words, as the relay passes them on.
+                    .ok_or_else(|| {
+                        format!("reading collaboration request: request not found: {request_id}")
+                    }),
                 other => Err(format!("a follow-up sent {other:?}")),
             };
             let _ = command.reply.send(result);
@@ -518,6 +552,26 @@ fn text_is_cleaned_and_capped() {
     assert_eq!(clean, "red\nnext\nline\t tab rtlend");
     assert!(crate::collaboration::instruction::terminal_safe(&clean));
     assert!(clean_text(" \u{1b}[2J \n ").is_err(), "nothing left");
+    // The C1 string forms lose their payload, closed by ST, BEL or ESC \,
+    // or left open to the end.
+    for (intro, name) in [
+        ('\u{90}', "dcs"),
+        ('\u{98}', "sos"),
+        ('\u{9d}', "osc"),
+        ('\u{9e}', "pm"),
+        ('\u{9f}', "apc"),
+    ] {
+        for close in ["\u{9c}", "\u{7}", "\u{1b}\\"] {
+            let text = format!("a{intro}{name} payload;\u{1b}[2J{close}b");
+            assert_eq!(clean_text(&text).unwrap(), "ab", "{name}");
+        }
+        let open = format!("keep{intro}{name} payload to the end");
+        assert_eq!(clean_text(&open).unwrap(), "keep", "{name}");
+    }
+    for (intro, name) in [('P', "dcs"), ('X', "sos"), ('^', "pm"), ('_', "apc")] {
+        let text = format!("a\u{1b}{intro}{name} payload\u{1b}\\b");
+        assert_eq!(clean_text(&text).unwrap(), "ab", "{name}");
+    }
     let max = "é".repeat(super::followup::MAX_TEXT_BYTES / 2);
     assert_eq!(
         clean_text(&max).unwrap().len(),
@@ -575,4 +629,217 @@ async fn a_queued_follow_up_survives_a_restart() {
         .1
         .body
         .ends_with("after restart"));
+}
+
+fn device_id(rig: &Rig) -> String {
+    rig.state.devices.list()[0].id.clone()
+}
+
+fn stored(rig: &Rig, id: &Value) -> Value {
+    super::followup::view(&rig.state.devices.followup(id.as_str().unwrap()).unwrap())
+}
+
+#[tokio::test]
+async fn a_device_limited_while_its_hand_off_is_audited_sends_nothing() {
+    let rig = rig(json!([agent("s1", "%3", "working")])).await;
+    let (_, out) = rig.send(&key(), "s1", "after the audit").await;
+    assert_eq!(out["phase"], "queued_until_idle");
+    set_host(&rig.store, "online", json!([agent("s1", "%3", "idle")])).await;
+
+    let gate = rig.state.devices.hold_followup_handoffs();
+    let state = rig.state.clone();
+    let task = tokio::spawn(async move { super::followup::reconcile(&state).await });
+    gate.reached.notified().await;
+    // The hand-off line is written; the device loses operate before the
+    // hand-off is authorized.
+    assert!(rig.state.devices.limit(&device_id(&rig)).unwrap());
+    gate.release.notify_one();
+    task.await.unwrap();
+
+    assert_eq!(rig.sends(), 0, "never sent");
+    let now = stored(&rig, &out["id"]);
+    assert_eq!(now["state"], "failed", "{now}");
+    assert_eq!(now["reason"], "revoked");
+    assert_eq!(
+        rig.actions(),
+        [
+            "device_followup_accepted",
+            "device_followup_handoff",
+            "device_followup_failed"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_device_removed_while_its_hand_off_is_audited_sends_nothing() {
+    let rig = rig(json!([agent("s1", "%3", "working")])).await;
+    let (_, out) = rig.send(&key(), "s1", "after the audit").await;
+    set_host(&rig.store, "online", json!([agent("s1", "%3", "idle")])).await;
+    let gate = rig.state.devices.hold_followup_handoffs();
+    let state = rig.state.clone();
+    let task = tokio::spawn(async move { super::followup::reconcile(&state).await });
+    gate.reached.notified().await;
+    assert!(rig.state.devices.remove(&device_id(&rig)).unwrap());
+    gate.release.notify_one();
+    task.await.unwrap();
+    assert_eq!(rig.sends(), 0, "never sent");
+    assert!(rig
+        .state
+        .devices
+        .followup(out["id"].as_str().unwrap())
+        .is_none());
+}
+
+#[tokio::test]
+async fn a_hand_off_authorized_before_a_limit_is_sent_once() {
+    // Authorization and limiting take the same lock: one wins. Here the
+    // hand-off was authorized (and stored as dispatching) first.
+    let rig = rig(json!([agent("s1", "%3", "working")])).await;
+    let (_, out) = rig.send(&key(), "s1", "authorized first").await;
+    set_host(&rig.store, "online", json!([agent("s1", "%3", "idle")])).await;
+    let gate = Arc::new(HandoffGate::default());
+    rig.host.lock().unwrap().send_gate = Some(Arc::clone(&gate));
+    let state = rig.state.clone();
+    let task = tokio::spawn(async move { super::followup::reconcile(&state).await });
+    gate.reached.notified().await;
+    assert_eq!(stored(&rig, &out["id"])["phase"], "dispatching");
+    assert!(rig.state.devices.limit(&device_id(&rig)).unwrap());
+    gate.release.notify_one();
+    task.await.unwrap();
+    assert_eq!(rig.sends(), 1);
+    assert_eq!(stored(&rig, &out["id"])["state"], "delivered");
+}
+
+#[tokio::test]
+async fn a_lost_reply_is_read_back_by_its_dispatch_id() {
+    let rig = rig(json!([agent("s1", "%3", "idle")])).await;
+    rig.host.lock().unwrap().drop_reply = true;
+    let (status, out) = rig.send(&key(), "s1", "the reply gets lost").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{out}");
+    assert_eq!(out["state"], "accepted", "never failed on a lost answer");
+    assert_eq!(out["phase"], "dispatching");
+    assert!(out["request_id"].is_string());
+
+    rig.host.lock().unwrap().drop_reply = false;
+    super::followup::reconcile(&rig.state).await;
+    let now = rig.get(&out["id"]).await;
+    assert_eq!(now["state"], "delivered", "{now}");
+    assert_eq!(rig.sends(), 1, "read back, not sent again");
+}
+
+#[tokio::test]
+async fn a_send_that_never_landed_is_sent_again_under_the_same_id() {
+    let rig = rig(json!([agent("s1", "%3", "idle")])).await;
+    rig.host.lock().unwrap().fail_send = true;
+    let (_, out) = rig.send(&key(), "s1", "try again").await;
+    assert_eq!(out["phase"], "dispatching");
+    super::followup::reconcile(&rig.state).await;
+    assert_eq!(rig.sends(), 0);
+
+    // The next answer is lost too, then the host is asked.
+    {
+        let mut host = rig.host.lock().unwrap();
+        host.fail_send = false;
+        host.drop_reply = true;
+    }
+    super::followup::reconcile(&rig.state).await;
+    rig.host.lock().unwrap().drop_reply = false;
+    super::followup::reconcile(&rig.state).await;
+    let now = rig.get(&out["id"]).await;
+    assert_eq!(now["state"], "delivered", "{now}");
+    let host = rig.host.lock().unwrap();
+    assert_eq!(host.requests.len(), 1, "one request on the host");
+    assert_eq!(host.sends.len(), 1);
+    assert_eq!(host.sends[0].1.dispatch_id.as_deref(), out["id"].as_str());
+}
+
+#[tokio::test]
+async fn a_host_that_cannot_confirm_leaves_it_unknown_not_failed() {
+    // Handed off, then the host has no record of it.
+    let rig = rig(json!([agent("s1", "%3", "idle")])).await;
+    rig.host.lock().unwrap().deliver = false;
+    let same = key();
+    let (_, lost) = rig.send(&same, "s1", "lost on the host").await;
+    assert_eq!(lost["phase"], "handed_off");
+    rig.host.lock().unwrap().requests.clear();
+    super::followup::reconcile(&rig.state).await;
+    let now = rig.get(&lost["id"]).await;
+    assert_eq!(now["state"], "unknown", "{now}");
+    assert!(now.get("reason").is_none());
+    let (status, again) = rig.send(&same, "s1", "lost on the host").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{again}");
+    assert_eq!(again["state"], "unknown");
+
+    // Handed off, the host stops answering and the session ends: unknown,
+    // until the host says it was never read.
+    let (_, quiet) = rig.send(&key(), "s1", "host goes quiet").await;
+    assert_eq!(quiet["phase"], "handed_off");
+    rig.host.lock().unwrap().get_fails = true;
+    set_host(&rig.store, "online", json!([])).await;
+    super::followup::reconcile(&rig.state).await;
+    assert_eq!(rig.get(&quiet["id"]).await["state"], "unknown");
+    rig.host.lock().unwrap().get_fails = false;
+    super::followup::reconcile(&rig.state).await;
+    let now = rig.get(&quiet["id"]).await;
+    assert_eq!(now["state"], "failed", "{now}");
+    assert_eq!(now["reason"], "session_ended");
+
+    // Dispatching, no answer at all past its time: unknown.
+    set_host(&rig.store, "online", json!([agent("s2", "%4", "idle")])).await;
+    {
+        let mut host = rig.host.lock().unwrap();
+        host.drop_reply = true;
+        host.get_fails = true;
+    }
+    let (_, silent) = rig.send(&key(), "s2", "no answers").await;
+    assert_eq!(silent["phase"], "dispatching");
+    rig.state.devices.age_followups(TTL + 1);
+    super::followup::reconcile(&rig.state).await;
+    assert_eq!(stored(&rig, &silent["id"])["state"], "unknown");
+    assert!(rig
+        .actions()
+        .contains(&"device_followup_unknown".to_owned()));
+}
+
+#[tokio::test]
+async fn a_follow_up_cut_off_before_its_audit_is_never_sent_and_fails_on_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("devices.sqlite3");
+    let (runtime, _store, host) = fleet(json!([agent("s1", "%3", "idle")])).await;
+    let devices = Devices::open(Some(path.clone())).await.unwrap();
+    let state = app_state(config(true), runtime.clone(), None, Some(devices.clone()));
+    let app = router(state.clone());
+    let _ = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
+    let device = devices.list()[0].id.clone();
+    let id = uuid::Uuid::new_v4().to_string();
+    let reserving: super::followup::Followup = serde_json::from_value(json!({
+        "id": id, "device": device, "key": key(), "fingerprint": "f", "host": "mini",
+        "session_id": "s1", "pane": "%3", "project": null, "state": "accepted",
+        "phase": "reserving", "reason": null, "detail": null,
+        "replacement_session_id": null, "pane_key": null, "text": "cut off",
+        "text_bytes": 7, "created_at": 1, "updated_at": 1, "delivered_at": null,
+        "expires_at": i64::MAX
+    }))
+    .unwrap();
+    assert!(matches!(
+        devices.reserve_followup(reserving).unwrap(),
+        super::followup::Reserved::New(_)
+    ));
+    super::followup::reconcile(&state).await;
+    assert_eq!(
+        host.lock().unwrap().sends.len(),
+        0,
+        "not moved before its audit"
+    );
+    drop(app);
+    drop(state);
+    drop(devices);
+
+    let devices = Devices::open(Some(path)).await.unwrap();
+    let state = app_state(config(true), runtime, None, Some(devices));
+    super::followup::reconcile(&state).await;
+    let now = super::followup::view(&state.devices.followup(&id).unwrap());
+    assert_eq!(now["state"], "failed", "{now}");
+    assert_eq!(now["reason"], "audit_unavailable");
+    assert_eq!(host.lock().unwrap().sends.len(), 0);
 }

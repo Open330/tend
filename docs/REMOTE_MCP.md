@@ -35,10 +35,10 @@ that explicitly asks for `read` or `decide` is never granted more.
 | `get_home` | `GET /api/decisions/turn` (`GET /api/device/home` with `operate`) | the board's `counts`, every `groups` entry (`project · host`, item count) and one `page` of the lane, grouped, one line per item: `id`, `kind`, `host`, `title`, `age`, `generation` (a question's `action`; a unit's `state` and `session_id`). `lane`: `your_turn` (default), `waiting_on_you`, `fyi`, `deferred`, `needs_account`; with `operate` also `running` and `finished` (finished units carry the `review_key` for `mark_reviewed`). `group`: one group, project or host |
 | `list_decisions` | `GET /api/decisions` | one line per item (`id`, `kind`, `host`, `title`, `age`, `generation`) in queue order per host, and each host's `count` and what it could not read (`unavailable`) |
 | `get_decision` | `GET /api/decisions` | the full item, by a question's `request_id`, a review's `id` or a waiting agent's `session_id`; returns its `generation` |
-| `answer_decision` | `POST /api/decisions/requests/{id}` or `POST /api/decisions/reviews/{id}` | **requires `generation`**: refused (409, nothing recorded) if the item changed since it was read. Returns `before`, `after` (null once it leaves the queue), the route's `receipt` and the `idempotency_key` (pass your own UUID to retry safely) |
+| `answer_decision` | `POST /api/decisions/requests/{id}` or `POST /api/decisions/reviews/{id}` | not for a waiting agent (`kind: agent_waiting`): refused (409) with the `send_followup` call to make instead. **Requires `generation`**: refused (409, nothing recorded) if the item changed since it was read. Returns `before`, `after` (null once it leaves the queue), the route's `receipt` and the `idempotency_key` (pass your own UUID to retry safely) |
 | `mark_reviewed` | `POST /api/device/home/reviewed` | Looks Good at the `review_key` `get_home` (`lane: finished`) showed |
-| `list_hosts` | `GET /api/device/hosts`; with `host`, `GET /api/device/fleet` | every scope: each host's name, reachability, version and agent counts by state, nothing about any agent. With `host` (`operate` only): that host's agents, one line each (`session_id`, `project` — the folder's name —, `kind`, `state`, `age`, `awaiting_reply`), for `capture_agent` |
-| `capture_agent` | `POST /api/device/capture` | sanitized, bounded recent output; the most recent end is kept |
+| `list_hosts` | `GET /api/device/hosts`; with `host`, `GET /api/device/fleet` | every scope: each host's name, reachability, version and agent counts by state, nothing about any agent. With `host` (`operate` only): that host's agents, one line each (`session_id`, `project` — the folder's name —, `kind`, `state`, `age`, `awaiting_reply`, and `followup`: whether `send_followup` can reach it, or why not), for `capture_agent` and `send_followup` |
+| `capture_agent` | `POST /api/device/capture` | sanitized, bounded recent output; the most recent end is kept; `followup` as in `list_hosts` |
 | `list_work_options` | `GET /api/device/work-options` | `operate` only: the host's project folders (registered ones, then folders its agents already use; at most 12) and its pipelines (`name`, one-line `description`) in pages, exactly what `start_work` accepts; names and folders are never shortened |
 | `start_work` | `POST /api/device/work` | create-only, `idempotency_key` UUID; needs `allow_work_start`. `pipeline` and `project` must be values from `list_work_options`; a refused one returns `valid_pipelines` and `valid_projects` |
 | `send_followup` | `POST /api/device/followup` | more work for one existing session (`host`, `session_id` from `list_hosts`, `text`, `idempotency_key` UUID); answers `delivered`, `accepted` (queued) or `failed`. Listed only with `allow_session_followup`; see [Follow-ups](#follow-ups) |
@@ -113,6 +113,17 @@ Without it the two tools are not listed, `send_followup` answers `501`
 saying what to set, and `GET /api/device` does not list the `followup`
 feature. A `read` or `decide` client is refused (`403`).
 
+**A waiting agent is answered with a follow-up.** An agent that stopped and
+asked something in prose ("should I commit?") raised no formal question, so
+`answer_decision` cannot answer it. The tools say so where a model looks:
+its line in `list_decisions` and `get_home` (`kind: agent_waiting`, `id` =
+its `session_id`) and `get_decision` carry `answer_with: {tool:
+"send_followup", host, session_id}` (or, without access, why it can be
+answered only in its terminal); `answer_decision` on it is refused with the
+exact `send_followup` arguments; and `list_hosts` rows and `capture_agent`
+carry `followup` (`available: …` or `unavailable: …`). `start_work` only
+creates new sessions.
+
 **One session, by id, never another.** The client names a host and a
 `session_id` (from `list_hosts` with `host`). Tend checks that this session
 is live on that host now. Nothing is typed into a pane by the dashboard:
@@ -128,15 +139,22 @@ only once it sees the session idle. A host whose tend predates this
 | `state` | Meaning | Also |
 | --- | --- | --- |
 | `delivered` | the session got it | `delivered_at` |
-| `accepted` | kept, not delivered yet | `phase`: `queued_until_idle` (the session is working or waiting on a prompt), `host_unreachable` (offline; delivered after it reconnects), `handed_off` (in that session's mailbox, delivered at its next idle turn); `expires_at` until handed off |
-| `failed` | delivered to nobody | `reason`, `detail`, and for an ended or replaced session `handoff` |
+| `accepted` | kept, not delivered yet | `phase`: `reserving` (stored, its audit line not yet written; never sent from here), `queued_until_idle` (the session is working or waiting on a prompt), `host_unreachable` (offline; delivered after it reconnects), `dispatching` (being handed to the host; the host's answer is not in yet), `handed_off` (in that session's mailbox, delivered at its next idle turn); `expires_at` until it is dispatched |
+| `failed` | delivered to nobody, by the host's word or before anything was sent | `reason`, `detail`, and for an ended or replaced session `handoff` |
+| `unknown` | it may have reached the host, and the host cannot say what became of it | `detail`; Tend keeps asking the host for a day and moves it to `delivered` or `failed` if the host answers |
 
 `reason` is one of `session_ended` (no live session with that id),
 `session_replaced` (its pane now runs another session), `expired` (not
 handed off within 6 hours), `host_unsupported`, `host_refused`, `revoked`
 (the client lost `operate`, or follow-ups were turned off, before it was
-sent), `undeliverable` (the host's mailbox closed it unread) or
-`audit_unavailable`. An idle session gets it at once, also one that asked
+dispatched), `undeliverable` (the host's mailbox closed it unread) or
+`audit_unavailable`. A lost or late answer from the host never makes a
+follow-up `failed`: Tend reads the mailbox request back by its dispatch id,
+sends again under the same id only when the host says it has no such
+request, and answers `unknown` when the host cannot confirm (it lost the
+request, or stopped answering and the session or the 6 hours ran out).
+Treat `unknown` as "maybe delivered": check with the person before sending
+it again. An idle session gets it at once, also one that asked
 no question: `send_followup` then answers `delivered`. Otherwise it answers
 `accepted`; read the state later with `get_followup` (Tend moves queued
 follow-ups every few seconds).
@@ -161,12 +179,16 @@ bidirectional overrides are removed; empty or longer text is `400`. A
 client may have 10 follow-ups waiting and send 30 an hour (`429` past
 that), on top of the 60 tool calls a minute. The text is kept in the
 owner-only device store only until it is handed off. Removing the client
-in Access deletes its follow-ups, and one not yet handed off is never sent.
+in Access deletes its follow-ups, and one not yet dispatched is never sent:
+the client's access is checked again after the hand-off's audit line,
+under the same lock that removes or limits clients, and the follow-up is
+stored as `dispatching` before anything is sent.
 Every change of state is an audit line (`device_followup_*`: device,
 approver, follow-up id, key, host, session, state, phase, reason, the
 mailbox request id and the text's size, never the text), and the
 `device_followup_accepted` and `_handoff` lines are written before anything
-is sent; if they cannot be, nothing is.
+is sent; if they cannot be, nothing is (a follow-up still `reserving` when
+tendd restarts fails as `audit_unavailable`).
 
 ## Turning it on
 
@@ -442,7 +464,7 @@ before.
   `mcp_token_refreshed`, `mcp_refresh_refused`, `mcp_refresh_reused`,
   `mcp_code_expired`, `mcp_tool`, plus the device routes' own lines
   (`device_followup_accepted`, `_handoff`, `_handed_off`, `_delivered`,
-  `_failed`, `_refused` for follow-ups) and `device_read_refused`.
+  `_failed`, `_unknown`, `_refused` for follow-ups) and `device_read_refused`.
 - A store holding a `read` client is marked schema version 3, so an older
   `tendd` refuses it rather than reading `read` as `decide`; one that ever
   held a refreshable client is marked 4, for the same reason.

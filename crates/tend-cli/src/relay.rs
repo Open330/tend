@@ -827,10 +827,12 @@ async fn handle_request(
             collaboration_request_id,
         } => {
             let origin = collaboration_origin(&pane, true);
+            // The cause stays in the message: a dashboard tells "the host
+            // has no such request" from "no answer" by it.
             let request = client
                 .collaboration_get(&origin, &collaboration_request_id)
                 .await
-                .context("reading collaboration request")?;
+                .map_err(|error| anyhow::anyhow!("reading collaboration request: {error}"))?;
             Ok(RelayFrame::Result {
                 request_id,
                 result: Box::new(FleetCommandResult::collaboration_request(request)),

@@ -763,7 +763,8 @@ two scopes:
   It is queued for that exact session and handed to its host's
   collaboration mailbox (an operator message pinned to `session:<id>`) only
   when the session is idle; the host delivers it like any operator message.
-  Answers: `delivered` (200), `accepted` with a `phase` (202), or `failed`
+  Answers: `delivered` (200), `accepted` with a `phase` (202), `unknown`
+  (202; it may have reached the host, which cannot confirm), or `failed`
   with a `reason` (409; `session_ended` and `session_replaced` carry
   `handoff` guidance and are never re-routed). States, limits and audit
   lines are in [REMOTE_MCP.md § Follow-ups](REMOTE_MCP.md#follow-ups).

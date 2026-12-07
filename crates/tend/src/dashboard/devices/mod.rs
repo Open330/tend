@@ -74,7 +74,8 @@ pub(in crate::dashboard) type WorkUpRunner = std::sync::Arc<
 >;
 
 pub(in crate::dashboard) use followup::{
-    spawn as spawn_followups, MAX_TEXT_BYTES as FOLLOWUP_MAX_TEXT_BYTES,
+    availability as followup_availability, spawn as spawn_followups,
+    MAX_TEXT_BYTES as FOLLOWUP_MAX_TEXT_BYTES,
 };
 pub(in crate::dashboard) use operate::{local_projects, start_answer};
 pub(in crate::dashboard) use push::{PushRegistered, PushRow};
@@ -325,6 +326,9 @@ pub(in crate::dashboard) struct Devices {
     /// Follow-ups one task is advancing now (hand-off, delivery check):
     /// another waits for its next turn instead of doing it twice.
     followups_busy: Mutex<std::collections::HashSet<String>>,
+    /// Test-only: holds hand-offs between their audit and authorization.
+    #[cfg(test)]
+    followup_gate: Mutex<Option<Arc<followup::HandoffGate>>>,
 }
 
 fn sha256(value: &str) -> [u8; 32] {
@@ -416,6 +420,8 @@ impl Devices {
             pushes: Mutex::default(),
             followups: Mutex::default(),
             followups_busy: Mutex::default(),
+            #[cfg(test)]
+            followup_gate: Mutex::default(),
         })
     }
 
@@ -434,6 +440,8 @@ impl Devices {
             pushes: Mutex::default(),
             followups: Mutex::default(),
             followups_busy: Mutex::default(),
+            #[cfg(test)]
+            followup_gate: Mutex::default(),
         });
         if let Some(path) = path.filter(|path| path.exists()) {
             let (storage, stored) =

@@ -25,7 +25,8 @@ mailbox가 session이 쉬고 있을 때 전달합니다. 질문에 답하는 것
 ## 후속 지시
 
 `send_followup`은 이미 일하고 있는 agent에게 "테스트도 추가해", "끝나면 PR 열어"처럼
-일을 더 맡깁니다. `operate`에 더해 따로 켜야 합니다.
+일을 더 맡깁니다. 정식 질문 없이 글로만 물어본 session("커밋할까요?")에 답하는 길도
+이것입니다. `operate`에 더해 따로 켜야 합니다.
 
 ```toml
 [dashboard]
@@ -38,10 +39,22 @@ allow_session_followup = true   # 기본값 false
   메시지처럼 쉬고 있는 입력창에만 전달합니다. 일하는 중이거나 권한·선택 창이 떠 있으면
   기다립니다.
 - **상태.** `delivered`(전달됨, `delivered_at`), `accepted`(보관 중: `phase`가
-  `queued_until_idle` 일하는 중, `host_unreachable` host 오프라인, `handed_off` 그
-  session의 mailbox에 들어가 다음에 쉴 때 전달), `failed`(아무에게도 안 감, `reason`).
+  `reserving` 감사 기록을 쓰는 중, `queued_until_idle` 일하는 중, `host_unreachable`
+  host 오프라인, `dispatching` host에 넘기는 중이라 답을 기다림, `handed_off` 그
+  session의 mailbox에 들어가 다음에 쉴 때 전달), `failed`(아무에게도 안 감,
+  `reason`), `unknown`(host에 갔을 수도 있지만 host가 어떻게 됐는지 답하지 못함).
+  host의 답이 사라져도 `failed`로 보지 않습니다. dispatch id로 host의 mailbox를 다시
+  읽고, host가 그런 요청이 없다고 할 때만 같은 id로 다시 보냅니다. 확인하지 못하면
+  `unknown`이고 하루 동안 계속 host에 물어봅니다. `unknown`은 "전달됐을 수도 있음"이니
+  다시 보내기 전에 사람에게 확인합니다.
   질문이 없는 idle session도 바로 받습니다. 보관된 것은 `get_followup`으로 나중에
   확인합니다. 6시간 안에 넘기지 못하면 `expired`로 실패합니다.
+- **기다리는 agent에게 답하기.** `list_decisions`, `get_home`, `get_decision`의 기다리는
+  agent 항목(`kind: agent_waiting`, `id`는 `session_id`)에는 `answer_with`로
+  `send_followup`과 host, `session_id`가 붙습니다. `answer_decision`으로 답하면 거절하고
+  대신 부를 `send_followup` 인자를 알려 줍니다. `list_hosts`의 agent 줄과
+  `capture_agent`에는 `followup`(보낼 수 있는지, 없으면 이유)이 붙습니다.
+  `start_work`는 새 session만 만듭니다.
 - **끝났거나 바뀐 session.** `session_ended` 또는 `session_replaced`로 실패하고, 다른
   session으로 절대 보내지 않습니다. 답의 `handoff`가 방법을 알려 줍니다: 그 host와
   프로젝트에서 `start_work`로 새 작업 시작, 사람에게 묻기, 또는 사람이 원하면
@@ -50,7 +63,9 @@ allow_session_followup = true   # 기본값 false
   돌려주고 다시 보내지 않습니다. 다른 앱의 키와는 겹치지 않습니다.
 - **제한.** 정리한 뒤 8 KB까지(제어 문자·escape sequence 제거), 앱마다 대기 10개,
   시간당 30개. 글은 넘길 때까지만 기기 저장소에 남고, 감사 기록에는 크기만 남습니다.
-  Access에서 앱을 지우면 아직 안 넘긴 후속 지시는 보내지 않습니다.
+  Access에서 앱을 지우거나 권한을 낮추면 아직 넘기지 않은 후속 지시는 보내지 않습니다.
+  넘기기 직전, 감사 기록을 쓴 뒤 앱을 지우는 것과 같은 잠금 안에서 권한을 다시
+  확인하고 `dispatching`으로 저장한 다음에야 보냅니다.
 
 ## 1. 켜기
 
