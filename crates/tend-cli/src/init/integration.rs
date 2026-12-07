@@ -159,6 +159,8 @@ enum RecordKind {
     },
 }
 
+// serde's `serialize_with` passes the field by reference.
+#[allow(clippy::trivially_copy_pass_by_ref)]
 fn legacy_host<S: serde::Serializer>(host: &Host, serializer: S) -> Result<S::Ok, S::Error> {
     match host {
         Host::Antigravity => Host::Claude,
@@ -2837,6 +2839,8 @@ mod tests {
     }
 
     /// The manifest as Tend 0.10.60 and older read it: only Codex and Claude.
+    /// Fields are only parsed, never read.
+    #[allow(dead_code)]
     mod legacy {
         use serde::Deserialize;
         use serde_json::Value;
