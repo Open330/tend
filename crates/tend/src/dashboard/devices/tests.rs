@@ -2551,3 +2551,71 @@ async fn a_read_client_survives_a_restart_and_marks_the_store_v3() {
         .iter()
         .any(|d| d.platform == "ios" && d.client.is_none()));
 }
+
+fn state_with_config(edit: impl FnOnce(&mut DashboardConfig)) -> AppState {
+    let mut cfg = DashboardConfig::loopback_default();
+    cfg.token = Some(TOKEN.to_owned());
+    edit(&mut cfg);
+    AppState::new(
+        Store::shared(),
+        Arc::new(cfg),
+        Arc::new(PaneCache::new(Duration::from_secs(60))),
+        crate::session::PtySessionBackend::shared(),
+    )
+}
+
+fn sharing_at(public_url: &str) -> crate::dashboard::sharing::SharingConfig {
+    crate::dashboard::sharing::SharingConfig {
+        public_url: public_url.into(),
+        issuer_url: "https://issuer.example.com".into(),
+        client_id: "tend".into(),
+        client_secret_env: None,
+        storage_path: None,
+    }
+}
+
+#[tokio::test]
+async fn the_device_list_tells_only_the_operator_about_remote_mcp() {
+    // On: the exact /mcp URL.
+    let app = router(state_with_config(|cfg| {
+        cfg.remote_mcp_origin = Some("https://tend.example".into());
+    }));
+    let (status, listed) = call(&app, "GET", "/api/devices", Some(TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        listed["remote_mcp"],
+        json!({"enabled": true, "url": "https://tend.example/mcp", "eligible": true})
+    );
+    // Nobody else reads it: no credential, or a paired device's token.
+    let (status, body) = call(&app, "GET", "/api/devices", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(body.get("remote_mcp").is_none());
+    let (token, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
+    let (status, body) = call(&app, "GET", "/api/devices", Some(&token), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(body.get("remote_mcp").is_none());
+
+    // Off, but an https public URL and a token: it could be turned on.
+    let app = router(state_with_config(|cfg| {
+        cfg.sharing = Some(sharing_at("https://share.example.com"));
+    }));
+    let (_, listed) = call(&app, "GET", "/api/devices", Some(TOKEN), None).await;
+    assert_eq!(
+        listed["remote_mcp"],
+        json!({"enabled": false, "url": null, "eligible": true})
+    );
+
+    // Off and not eligible: loopback only, or a public URL without https.
+    for app in [
+        router(state(Some(TOKEN))),
+        router(state_with_config(|cfg| {
+            cfg.sharing = Some(sharing_at("http://share.example.com"));
+        })),
+    ] {
+        let (_, listed) = call(&app, "GET", "/api/devices", Some(TOKEN), None).await;
+        assert_eq!(
+            listed["remote_mcp"],
+            json!({"enabled": false, "url": null, "eligible": false})
+        );
+    }
+}

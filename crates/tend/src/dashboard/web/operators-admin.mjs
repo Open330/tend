@@ -68,8 +68,30 @@ export function devicePairing(request) {
   };
 }
 
+/// Remembers "Not now" on the suggestion to turn remote MCP on.
+export const ASSISTANT_DISMISS_KEY = "tend.access.remoteMcpSuggestion";
+const GUIDE = "https://github.com/Open330/tend/blob/main/docs/";
+
+/// What the "Connect ChatGPT or Claude" card shows, from the operator-only
+/// `remote_mcp` field of `GET /api/devices`: how to connect when remote MCP
+/// is on, a dismissible suggestion when this dashboard could turn it on,
+/// and nothing otherwise (loopback only, no token, no https address).
+export function assistantCard(remoteMcp, { lang = "en", dismissed = false } = {}) {
+  const guide = `${GUIDE}${lang === "ko" ? "REMOTE_MCP.ko.md" : "REMOTE_MCP.md"}`;
+  if (remoteMcp?.enabled && remoteMcp.url) return { kind: "on", url: remoteMcp.url, guide };
+  if (remoteMcp?.eligible && !dismissed) {
+    return { kind: "suggest", snippet: "[dashboard]\nremote_mcp = true", guide };
+  }
+  return null;
+}
+
+function remembered(key) {
+  try { return globalThis.localStorage?.getItem(key) === "dismissed"; } catch { return false; }
+}
+
 export function openAccessManager(request, { login = true, devices: pairing = false, workStart = false, showConnection = false } = {}) {
-  const words = stringsFor(languageOf(navigator.languages || [navigator.language]));
+  const lang = languageOf(navigator.languages || [navigator.language]);
+  const words = stringsFor(lang);
   const dialog = document.createElement("dialog");
   dialog.className = "share-dialog";
   dialog.innerHTML = `<h2>${showConnection ? words.pairPhone : words.pairAccess}</h2>
@@ -92,6 +114,7 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
       <p class="access-approve-launch" hidden>${workStart ? `${words.pairStartGrant} ${words.pairStartWarning}` : words.pairStartOff}</p>
       <div class="access-approve-buttons"><button type="submit">${words.pairApprove}</button> <button type="button" class="access-approve-cancel">${words.pairCancel}</button></div>
     </form>
+    <div class="access-assistant" hidden></div>
     <p>${words.pairDeviceLifetime}</p>
     <div class="access-devices"></div>
     </section>
@@ -112,6 +135,7 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
   const form = dialog.querySelector(".access-add-viewer");
   const deviceSection = dialog.querySelector(".access-devices-section");
   const deviceList = dialog.querySelector(".access-devices");
+  const assistant = dialog.querySelector(".access-assistant");
   const pairForm = dialog.querySelector(".access-pair-device");
   const approveForm = dialog.querySelector(".access-approve-device");
   const approveWhat = approveForm.querySelector(".access-approve-what");
@@ -243,7 +267,66 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
     }
   }
 
+  function renderAssistant(remoteMcp) {
+    // The phone dialog stays about the phone.
+    const card = showConnection ? null : assistantCard(remoteMcp, { lang, dismissed: remembered(ASSISTANT_DISMISS_KEY) });
+    assistant.hidden = !card;
+    if (!card) {
+      assistant.replaceChildren();
+      return;
+    }
+    const heading = document.createElement("h3");
+    const guide = document.createElement("a");
+    guide.href = card.guide;
+    guide.target = "_blank";
+    guide.rel = "noopener";
+    guide.textContent = words.assistantGuide;
+    if (card.kind === "on") {
+      heading.textContent = words.assistantTitle;
+      const url = document.createElement("p");
+      url.className = "access-assistant-url";
+      const code = document.createElement("code");
+      code.textContent = card.url;
+      const copy = document.createElement("button");
+      copy.type = "button";
+      copy.textContent = words.assistantCopy;
+      copy.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(card.url);
+          copy.textContent = words.assistantCopied;
+        } catch {
+          message.textContent = words.clipboardUnavailable;
+        }
+      });
+      url.append(`${words.assistantUrl} `, code, " ", copy);
+      const steps = document.createElement("ol");
+      for (const step of words.assistantSteps) {
+        const item = document.createElement("li");
+        item.textContent = step;
+        steps.append(item);
+      }
+      const notes = note(`${words.assistantNoToken} `);
+      notes.append(guide);
+      assistant.replaceChildren(heading, note(words.assistantOnLead), url, steps, notes);
+      return;
+    }
+    heading.textContent = words.assistantSuggestTitle;
+    const snippet = document.createElement("pre");
+    snippet.textContent = card.snippet;
+    const actions = document.createElement("p");
+    const dismiss = document.createElement("button");
+    dismiss.type = "button";
+    dismiss.textContent = words.assistantDismiss;
+    dismiss.addEventListener("click", () => {
+      try { globalThis.localStorage?.setItem(ASSISTANT_DISMISS_KEY, "dismissed"); } catch { /* not remembered */ }
+      assistant.hidden = true;
+    });
+    actions.append(guide, " ", dismiss);
+    assistant.replaceChildren(heading, note(words.assistantSuggestLead), snippet, actions);
+  }
+
   function renderDevices(data) {
+    renderAssistant(data.remote_mcp);
     deviceList.replaceChildren();
     const push = data.push;
     if (push?.enabled) {

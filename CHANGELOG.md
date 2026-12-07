@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Access ▸ Devices suggests connecting ChatGPT or Claude. With `remote_mcp` on it shows the exact `/mcp` URL with a copy button, the three pairing steps and the guide; when this dashboard could serve it (token auth and an https public URL) it suggests adding `remote_mcp = true` under `[dashboard]`, dismissible. Home shows one dismissible tip pointing to Access while remote MCP is on and no ChatGPT or Claude is paired. `GET /api/devices` (operator only) gains `remote_mcp: {enabled, url, eligible}`. The public landing lists ChatGPT and Claude with a link to the guide.
+
 ### Documentation
 - README (English and Korean): a "Tend from ChatGPT or Claude" section, a row in What You Get, and links in More Docs. New Korean step-by-step guide `docs/REMOTE_MCP.ko.md`. `docs/REMOTE_MCP.md` covers ChatGPT's current Plugins form (10 KB PNG icon limit), example prompts, and a troubleshooting table. The `/mcp` browser page names ChatGPT Plugins.
 

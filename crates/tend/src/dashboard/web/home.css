@@ -662,6 +662,15 @@ dialog.share-dialog form, dialog.share-dialog section { display: grid; gap: 8px;
 dialog.share-dialog input, dialog.share-dialog select { height: 26px; border: 1px solid var(--input-border); border-radius: var(--control-radius); background: var(--input-background); color: var(--text); padding: 0 6px; }
 dialog.share-dialog button { justify-self: start; height: var(--button-height); padding: 0 10px; border-radius: var(--button-radius); border: 1px solid var(--input-border); background: transparent; color: var(--text); cursor: pointer; }
 dialog.share-dialog ul { margin: 0; padding-left: 18px; }
+/* Access ▸ Connect ChatGPT or Claude (remote MCP). */
+dialog.share-dialog .access-assistant { display: grid; gap: 8px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--panel-radius); }
+dialog.share-dialog .access-assistant[hidden] { display: none; }
+.access-assistant h3, .access-assistant p { margin: 0; }
+.access-assistant ol { margin: 0; padding-left: 18px; display: grid; gap: 4px; }
+.access-assistant code { overflow-wrap: anywhere; user-select: all; }
+.access-assistant pre { margin: 0; padding: 6px 8px; border: 1px solid var(--input-border); border-radius: var(--control-radius); background: var(--input-background); font-size: var(--size-detail); }
+.access-assistant-url button { margin-left: 4px; }
+.access-assistant a { color: var(--accent); text-decoration: underline; }
 @media (max-width: 760px) {
   .view.explore { flex-direction: column; }
   .ex-side { width: auto; max-height: 45vh; border-right: 0; border-bottom: 1px solid var(--border); }
