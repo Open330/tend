@@ -1,7 +1,7 @@
 //! OAuth 2.1 for remote MCP clients: metadata, registration, the
 //! authorization code flow with PKCE, and the token exchange. Approval is
 //! device pairing (see the module above).
-use super::{Code, Pending, CODE_TTL, MAX_PENDING, REQUEST_TTL};
+use super::{cimd, Code, Pending, CODE_TTL, MAX_PENDING, REQUEST_TTL};
 use crate::dashboard::devices::{self, Poll, Scope};
 use crate::dashboard::server::AppState;
 use axum::{
@@ -149,7 +149,7 @@ pub(super) fn client_ref(client_id: &str) -> String {
 
 /// An acceptable redirect URI: `https`, or `http` to this machine for a
 /// native client; no fragment, no credentials, bounded.
-fn redirect_ok(uri: &str) -> bool {
+pub(super) fn redirect_ok(uri: &str) -> bool {
     if uri.len() > MAX_REDIRECT_URI_BYTES {
         return false;
     }
@@ -177,7 +177,7 @@ fn redirect_host(uri: &str) -> String {
         .unwrap_or_default()
 }
 
-fn clean_client_name(name: Option<&str>) -> String {
+pub(super) fn clean_client_name(name: Option<&str>) -> String {
     let name: String = name
         .unwrap_or("")
         .chars()
@@ -225,7 +225,9 @@ pub(super) async fn server_metadata(State(state): State<AppState>) -> Response {
         "response_modes_supported": ["query"],
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "code_challenge_methods_supported": ["S256"],
-        "token_endpoint_auth_methods_supported": AUTH_METHODS,
+        "token_endpoint_auth_methods_supported": ADVERTISED_AUTH_METHODS,
+        "token_endpoint_auth_signing_alg_values_supported": cimd::SIGNING_ALGS,
+        "client_id_metadata_document_supported": true,
         "scopes_supported": SCOPES,
         "authorization_response_iss_parameter_supported": true,
     }))
@@ -252,6 +254,61 @@ struct Registration {
 /// present at the token endpoint (either way is accepted), on top of PKCE.
 /// Cloud hosts (`ChatGPT` among them) look for the secret methods.
 const AUTH_METHODS: [&str; 3] = ["client_secret_basic", "client_secret_post", "none"];
+/// What the metadata advertises: [`AUTH_METHODS`] for registered clients,
+/// and `private_key_jwt` for a metadata document client ([`cimd`]).
+const ADVERTISED_AUTH_METHODS: [&str; 4] = [
+    "client_secret_basic",
+    "client_secret_post",
+    "none",
+    "private_key_jwt",
+];
+
+/// A client as `/authorize` and `/token` see it: registered (a `tmc_` id)
+/// or described by its metadata document (an `https` id, [`cimd`]).
+pub(super) struct Known {
+    pub client: Client,
+    pub document: Option<cimd::Document>,
+}
+
+/// What a device and its refresh tokens are bound to: the client and, for
+/// a document client that signs its requests, that it must. A document
+/// that later drops `private_key_jwt` no longer matches, so a grant made
+/// to a signing client never becomes redeemable without its key.
+pub(super) fn client_binding(client_id: &str, known: Option<&Known>) -> String {
+    let signs = known
+        .and_then(|known| known.document.as_ref())
+        .is_some_and(|doc| doc.private_key_jwt);
+    if signs {
+        client_ref(&format!("{client_id}\nprivate_key_jwt"))
+    } else {
+        client_ref(client_id)
+    }
+}
+
+/// The client `client_id` names, or why not.
+pub(super) async fn known_client(state: &AppState, client_id: &str) -> Result<Known, String> {
+    if cimd::is_url(client_id) {
+        let document = state.remote_mcp.cimd.document(client_id).await?;
+        return Ok(Known {
+            client: Client {
+                name: document.name.clone(),
+                redirect_uris: document.redirect_uris.clone(),
+                refresh: document.refresh,
+                confidential: false,
+                nonce: None,
+            },
+            document: Some(document),
+        });
+    }
+    client(state, client_id)
+        .map(|client| Known {
+            client,
+            document: None,
+        })
+        .ok_or_else(|| {
+            "This client is not registered here (or registered before the dashboard token changed). Connect it again from its app.".to_owned()
+        })
+}
 
 /// `POST /oauth/register` (RFC 7591): public or confidential clients, the
 /// authorization code grant and, if asked for, refresh tokens. Nothing is
@@ -414,6 +471,7 @@ fn page(status: StatusCode, title: &str, body: &str, refresh: Option<&str>) -> R
 <title>{title} · Tend</title>
 <style>body{{font:16px/1.5 -apple-system,system-ui,sans-serif;max-width:34rem;margin:3rem auto;padding:0 1rem;color:#1d1d1f}}
 .code{{font:600 2rem/1.2 ui-monospace,monospace;letter-spacing:.15em;margin:1rem 0}}
+.host{{font:700 1.75rem/1.2 -apple-system,system-ui,sans-serif;margin:1rem 0 .25rem}}
 .muted{{color:#6e6e73}}@media(prefers-color-scheme:dark){{body{{background:#1d1d1f;color:#f5f5f7}}.muted{{color:#a1a1a6}}}}</style>
 </head><body><h1>{title}</h1>{body}</body></html>"#,
         title = escape(title),
@@ -493,11 +551,22 @@ pub(super) async fn authorize(
     let Some(client_id) = query.client_id.as_deref() else {
         return refusal_page("The request names no client.");
     };
-    let Some(client) = client(&state, client_id) else {
-        return refusal_page(
-            "This client is not registered here (or registered before the dashboard token changed). Connect it again from its app.",
-        );
+    let known = match known_client(&state, client_id).await {
+        Ok(known) => known,
+        Err(why) => {
+            audit(
+                &state,
+                json!({
+                    "by": "remote_mcp", "action": "mcp_client_unknown",
+                    "client": client_ref(client_id), "status": 400,
+                }),
+            )
+            .await;
+            return refusal_page(&why);
+        }
     };
+    let binding = client_binding(client_id, Some(&known));
+    let client = known.client;
     let redirect_uri = match query.redirect_uri.as_deref() {
         Some(uri) if client.redirect_uris.iter().any(|r| r == uri) => uri.to_owned(),
         None if client.redirect_uris.len() == 1 => client.redirect_uris[0].clone(),
@@ -522,7 +591,12 @@ pub(super) async fn authorize(
         }
     }
     let scope = requested_scope(query.scope.as_deref());
-    let host = redirect_host(&redirect_uri);
+    // A metadata document client is shown by its document's host (checked
+    // above); a registered one by where it returns to.
+    let verified = known.document.is_some();
+    let host = known
+        .document
+        .map_or_else(|| redirect_host(&redirect_uri), |doc| doc.host);
     let device_name = format!("{} · {host}", client.name);
     if state.remote_mcp.inner().pending.len() >= MAX_PENDING {
         return redirect_error(&redirect_uri, "temporarily_unavailable", st, &iss);
@@ -530,7 +604,7 @@ pub(super) async fn authorize(
     let Some((device_code, user_code, _, _)) =
         state
             .devices
-            .request_for_client(&device_name, "mcp", scope, Some(client_ref(client_id)))
+            .request_for_client(&device_name, "mcp", scope, Some(binding.clone()))
     else {
         return redirect_error(&redirect_uri, "temporarily_unavailable", st, &iss);
     };
@@ -540,7 +614,10 @@ pub(super) async fn authorize(
         device_code,
         user_code: user_code.clone(),
         client_id: client_id.to_owned(),
+        binding,
         client_name: client.name.clone(),
+        host: host.clone(),
+        verified,
         redirect_uri: redirect_uri.clone(),
         redirect_given: query.redirect_uri.is_some(),
         challenge,
@@ -554,19 +631,31 @@ pub(super) async fn authorize(
         json!({
             "by": "remote_mcp", "action": "mcp_authorization_requested",
             "client": client_ref(client_id), "client_name": client.name,
-            "redirect_host": host, "scope": scope, "status": 200,
+            "redirect_host": host, "verified": verified, "scope": scope, "status": 200,
         }),
     )
     .await;
-    waiting_page(&state, &request, &user_code, &client.name, &host, scope)
+    let who = Who {
+        name: &client.name,
+        host: &host,
+        verified,
+    };
+    waiting_page(&state, &request, &user_code, &who, scope)
+}
+
+/// Who is asking, as the waiting page shows it.
+struct Who<'a> {
+    name: &'a str,
+    /// The metadata document's host (verified) or the redirect host.
+    host: &'a str,
+    verified: bool,
 }
 
 fn waiting_page(
     state: &AppState,
     request: &str,
     user_code: &str,
-    client_name: &str,
-    host: &str,
+    who: &Who<'_>,
     scope: Scope,
 ) -> Response {
     let shown = format!("{}-{}", &user_code[..4], &user_code[4..]);
@@ -582,12 +671,19 @@ fn waiting_page(
         StatusCode::OK,
         "Approve this connection in Tend",
         &format!(
-            r#"<p><strong>{name}</strong> (returning to <strong>{host}</strong>) asks to {what}.</p>
+            r#"<p class="host">{host}</p>
+<p class="muted">{how}</p>
+<p><strong>{name}</strong> asks to {what}.</p>
 <p>On a computer where you're signed in to <a href="{origin}/">your Tend dashboard</a>, open <strong>Access ▸ Pair a device</strong> and enter:</p>
 <p class="code">{shown}</p>
 <p class="muted">Check that the name and address are the ones you're connecting. This page continues by itself once you approve, and expires in 10 minutes. Nothing is shared until you approve.</p>"#,
-            name = escape(client_name),
-            host = escape(host),
+            name = escape(who.name),
+            host = escape(who.host),
+            how = if who.verified {
+                "Client identity checked against the document this site publishes for it."
+            } else {
+                "A self-registered client, returning to this site when approved."
+            },
             origin = escape(origin(state)),
         ),
         Some(&wait),
@@ -605,7 +701,10 @@ pub(super) struct Claimed {
     pub(super) device_code: String,
     user_code: String,
     client_id: String,
+    binding: String,
     client_name: String,
+    host: String,
+    verified: bool,
     redirect_uri: String,
     redirect_given: bool,
     challenge: String,
@@ -630,7 +729,10 @@ pub(super) fn claim(state: &AppState, hash: &[u8; 32]) -> Result<Option<Claimed>
         device_code: pending.device_code.clone(),
         user_code: pending.user_code.clone(),
         client_id: pending.client_id.clone(),
+        binding: pending.binding.clone(),
         client_name: pending.client_name.clone(),
+        host: pending.host.clone(),
+        verified: pending.verified,
         redirect_uri: pending.redirect_uri.clone(),
         redirect_given: pending.redirect_given,
         challenge: pending.challenge.clone(),
@@ -689,12 +791,16 @@ pub(super) async fn wait(
     match state.devices.poll(&claimed.device_code) {
         Poll::Pending => {
             release(&state, &hash);
+            let who = Who {
+                name: &claimed.client_name,
+                host: &claimed.host,
+                verified: claimed.verified,
+            };
             waiting_page(
                 &state,
                 &query.request,
                 &claimed.user_code,
-                &claimed.client_name,
-                &redirect_host(&claimed.redirect_uri),
+                &who,
                 claimed.scope,
             )
         }
@@ -738,6 +844,7 @@ pub(super) async fn issue_code(
         token,
         device_id: device.id.clone(),
         client_id: claimed.client_id.clone(),
+        binding: claimed.binding.clone(),
         redirect_uri: claimed.redirect_uri.clone(),
         redirect_given: claimed.redirect_given,
         challenge: claimed.challenge,
@@ -843,6 +950,92 @@ fn client_authenticated(state: &AppState, client_id: &str, secret: Option<&str>)
     }
 }
 
+fn invalid_client(description: &str) -> Response {
+    let mut response = oauth_error(StatusCode::UNAUTHORIZED, "invalid_client", description);
+    response.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        header::HeaderValue::from_static("Basic realm=\"tend\""),
+    );
+    response
+}
+
+/// Authenticate the token request's client: its secret (a registered
+/// confidential client), its `private_key_jwt` assertion (a metadata
+/// document client that declares it), or nothing (a public client). The
+/// client as known, if it is (an unknown `tmc_` id fails later, at its
+/// code); `Err` is the answer to send.
+async fn authenticate(
+    state: &AppState,
+    headers: &HeaderMap,
+    form: &std::collections::HashMap<String, String>,
+) -> Result<(String, Option<Known>), Box<Response>> {
+    let assertion = form.get("client_assertion").filter(|a| !a.is_empty());
+    if assertion.is_some()
+        && form.get("client_assertion_type").map(String::as_str) != Some(cimd::ASSERTION_TYPE)
+    {
+        return Err(Box::new(oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "client_assertion_type must be urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+        )));
+    }
+    let Ok((mut client_id, secret)) = presented_credentials(headers, form) else {
+        return Err(Box::new(oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "client credentials in the form and in Basic authentication disagree, or the header is malformed",
+        )));
+    };
+    if client_id.is_empty() {
+        if let Some(named) = assertion.and_then(|a| cimd::assertion_client(a)) {
+            client_id = named;
+        }
+    }
+    let client = client_ref(&client_id);
+    let refused = |why: String| async move {
+        audit(
+            state,
+            json!({
+                "by": "remote_mcp", "action": "mcp_client_auth_failed",
+                "client": client, "status": 401,
+            }),
+        )
+        .await;
+        Err(Box::new(invalid_client(&why)))
+    };
+    if !cimd::is_url(&client_id) {
+        if !client_authenticated(state, &client_id, secret.as_deref()) {
+            return refused("this client must authenticate with its client secret".into()).await;
+        }
+        let known = known_client(state, &client_id).await.ok();
+        return Ok((client_id, known));
+    }
+    let known = match known_client(state, &client_id).await {
+        Ok(known) => known,
+        Err(why) => return refused(why).await,
+    };
+    if let Some(document) = known.document.as_ref().filter(|d| d.private_key_jwt) {
+        let Some(assertion) = assertion else {
+            return refused("this client authenticates with private_key_jwt".into()).await;
+        };
+        let origin = origin(state);
+        let audiences = [
+            format!("{origin}/oauth/token"),
+            origin.to_owned(),
+            format!("{origin}/"),
+        ];
+        if let Err(why) = state
+            .remote_mcp
+            .cimd
+            .verify_assertion(&client_id, document, assertion, &audiences)
+            .await
+        {
+            return refused(why).await;
+        }
+    }
+    Ok((client_id, Some(known)))
+}
+
 /// `POST /oauth/token`: the authorization code and PKCE verifier for the
 /// device token, once; or, for a client registered for it, a refresh token
 /// for a new device token and refresh token ([`devices::Refresh`]).
@@ -865,36 +1058,33 @@ pub(super) async fn token(
             "send application/x-www-form-urlencoded",
         );
     }
-    let Ok((client_id, secret)) = presented_credentials(&headers, &form) else {
+    // Cheap checks first: a malformed request never costs a metadata fetch.
+    let grant_field = match form.get("grant_type").map(String::as_str) {
+        Some("authorization_code") => "code",
+        Some("refresh_token") => "refresh_token",
+        _ => {
+            return oauth_error(
+                StatusCode::BAD_REQUEST,
+                "unsupported_grant_type",
+                "authorization_code or refresh_token",
+            )
+        }
+    };
+    if form.get(grant_field).is_none_or(String::is_empty) {
         return oauth_error(
             StatusCode::BAD_REQUEST,
             "invalid_request",
-            "client credentials in the form and in Basic authentication disagree, or the header is malformed",
+            "the grant's code or refresh_token is missing",
         );
-    };
-    if !client_authenticated(&state, &client_id, secret.as_deref()) {
-        audit(
-            &state,
-            json!({
-                "by": "remote_mcp", "action": "mcp_client_auth_failed",
-                "client": client_ref(&client_id), "status": 401,
-            }),
-        )
-        .await;
-        let mut response = oauth_error(
-            StatusCode::UNAUTHORIZED,
-            "invalid_client",
-            "this client must authenticate with its client secret",
-        );
-        response.headers_mut().insert(
-            header::WWW_AUTHENTICATE,
-            header::HeaderValue::from_static("Basic realm=\"tend\""),
-        );
-        return response;
     }
+    let (client_id, known) = match authenticate(&state, &headers, &form).await {
+        Ok(client) => client,
+        Err(response) => return *response,
+    };
+    let known = known.as_ref();
     match form.get("grant_type").map(String::as_str) {
-        Some("authorization_code") => exchange_code(&state, &form, &client_id).await,
-        Some("refresh_token") => refresh_grant(&state, &form, &client_id).await,
+        Some("authorization_code") => exchange_code(&state, &form, &client_id, known).await,
+        Some("refresh_token") => refresh_grant(&state, &form, &client_id, known).await,
         _ => oauth_error(
             StatusCode::BAD_REQUEST,
             "unsupported_grant_type",
@@ -907,6 +1097,7 @@ async fn exchange_code(
     state: &AppState,
     form: &std::collections::HashMap<String, String>,
     client_id: &str,
+    known: Option<&Known>,
 ) -> Response {
     let field = |name: &str| form.get(name).map_or("", String::as_str);
     let hash = sha256(field("code"));
@@ -926,7 +1117,7 @@ async fn exchange_code(
     let verifier = field("code_verifier");
     let pkce = challenge_ok(verifier)
         && same(b64(&sha256(verifier)).as_bytes(), code.challenge.as_bytes());
-    let client_ok = client_id == code.client_id;
+    let client_ok = client_id == code.client_id && client_binding(client_id, known) == code.binding;
     // Named at `/authorize`: repeated exactly (RFC 6749 §4.1.3). Not named:
     // absent, or the one registered URI it stood for.
     let redirect_ok = if code.redirect_given {
@@ -955,8 +1146,7 @@ async fn exchange_code(
     }
     // A client registered for refresh tokens gets one, and a device token
     // that lasts an hour; any other keeps the device's own lifetime.
-    let key = refresh_key(state)
-        .filter(|_| client(state, &code.client_id).is_some_and(|client| client.refresh));
+    let key = refresh_key(state).filter(|_| known.is_some_and(|known| known.client.refresh));
     let (expires_in, refresh) = if let Some(key) = key {
         match state.devices.start_refresh(&code.device_id, &key) {
             Ok(Some((refresh, expires_in))) => (expires_in, Some(refresh)),
@@ -1011,6 +1201,7 @@ async fn refresh_grant(
     state: &AppState,
     form: &std::collections::HashMap<String, String>,
     client_id: &str,
+    known: Option<&Known>,
 ) -> Response {
     let presented = form.get("refresh_token").map_or("", String::as_str);
     if presented.is_empty() || client_id.is_empty() {
@@ -1022,8 +1213,10 @@ async fn refresh_grant(
     }
     // Only a client this dashboard registered (and, if confidential,
     // authenticated above): rotating the dashboard token voids every
-    // registration, and with it every refresh.
-    if client(state, client_id).is_none() {
+    // registration, and with it every refresh. A metadata document client
+    // is known while its document still checks out.
+    // It must still ask for refresh tokens, too.
+    if !known.is_some_and(|known| known.client.refresh) {
         return oauth_error(
             StatusCode::BAD_REQUEST,
             "invalid_grant",
@@ -1037,7 +1230,7 @@ async fn refresh_grant(
             "remote MCP is unavailable",
         );
     };
-    let client = client_ref(client_id);
+    let client = client_binding(client_id, known);
     match state.devices.refresh(presented, &client, &key) {
         devices::Refresh::Issued(device, token, refresh, expires_in) => {
             audit(

@@ -170,10 +170,12 @@ The server URL to enter is **`https://<your dashboard>/mcp`**.
    enabled for custom connectors on your plan) and choose **Create** / **Add
    custom connector**.
 2. Name it (e.g. *Tend*), enter the server URL, and choose **OAuth** as the
-   authentication. Leave client id/secret empty: ChatGPT registers itself
-   (as a confidential client, with a secret Tend issues).
-3. ChatGPT opens a Tend page showing an **8-character code**, ChatGPT's name
-   and the address it will return to (e.g. `chatgpt.com`).
+   authentication. Leave client id/secret empty: ChatGPT identifies itself
+   with its client ID metadata document (`https://chatgpt.com/oauth/client.json`,
+   see [Client ID metadata documents](#client-id-metadata-documents)), or
+   falls back to registering itself.
+3. ChatGPT opens a Tend page showing an **8-character code**, with the
+   client's host (`chatgpt.com`) in large type and ChatGPT's name.
 4. On a computer signed in to your dashboard, open **Access ▸ Pair a device**,
    enter the code, check the name and address (`ChatGPT · chatgpt.com`, platform
    `mcp`), tick **Allow this device to see hosts, agents, and recent output** if this client should have `operate`
@@ -189,6 +191,38 @@ The server URL to enter is **`https://<your dashboard>/mcp`**.
 
 Other MCP clients (Claude Desktop, MCP Inspector, …) follow the same flow if
 they support OAuth with dynamic client registration and PKCE.
+
+### Client ID metadata documents
+
+A client whose `client_id` is an `https` URL (CIMD, the registration the MCP
+2026-07-28 authorization spec prefers) is described by the JSON document at
+that URL; nothing is registered.
+
+- Only documents on **`chatgpt.com`** and **`claude.ai`** are fetched:
+  `https`, default port, a path, no query, fragment, credentials or dot
+  segments. Names resolve to public addresses only (no loopback, private,
+  link-local, CGNAT or metadata addresses), proxies are not used, the fetch
+  times out after 5 s, a document over 5 KiB (a JWKS over 64 KiB) is
+  refused, and a redirect may not leave the document's origin. Documents
+  and JWKS are cached for 5 minutes.
+- The document must name its own URL as `client_id` and list the redirect
+  URI in use (up to 8 `https` URIs). `grant_types` containing
+  `refresh_token` gets refresh tokens; other grants it lists are ignored.
+- `token_endpoint_auth_method` `none` (the default): PKCE only.
+  `private_key_jwt`: the token request carries `client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer`
+  and a `client_assertion` signed `RS256` or `ES256` with a key from the
+  document's `jwks` or `jwks_uri` (also on the hosts above), with
+  `iss` = `sub` = the client ID, `aud` the token endpoint or the issuer,
+  `exp` no more than an hour ahead, and a `jti` that is accepted once.
+  Shared-secret methods are refused for a document client.
+  A grant made to a signing client stays bound to signing: if its document
+  later drops `private_key_jwt`, its code and refresh tokens stop working.
+- Fetches run one at a time (a request for a URL being fetched waits and
+  reads the cached answer); a token request is checked for its grant and
+  code or refresh token before anything is fetched.
+- The waiting page and the pairing request show the document's host
+  (`ChatGPT · chatgpt.com`); a self-registered client is shown by its
+  redirect host.
 
 ## Revoking
 
@@ -249,14 +283,26 @@ before.
 | Route | What |
 | --- | --- |
 | `GET /.well-known/oauth-protected-resource[/mcp]` | RFC 9728: resource `<origin>/mcp`, authorization server `<origin>` |
-| `GET /.well-known/oauth-authorization-server` | RFC 8414 metadata: `grant_types_supported` `authorization_code`, `refresh_token`; `token_endpoint_auth_methods_supported` `client_secret_basic`, `client_secret_post`, `none` |
+| `GET /.well-known/oauth-authorization-server` | RFC 8414 metadata: `grant_types_supported` `authorization_code`, `refresh_token`; `token_endpoint_auth_methods_supported` `client_secret_basic`, `client_secret_post`, `none`, `private_key_jwt` (document clients); `token_endpoint_auth_signing_alg_values_supported` `RS256`, `ES256`; `client_id_metadata_document_supported: true` |
 | `GET /.well-known/openid-configuration` | 404 on purpose: Tend is not an OpenID provider (no ID tokens, no JWKS). ChatGPT probes it and rejects a connector whose OpenID document is incomplete |
 | `POST /oauth/register` | RFC 7591 dynamic registration. `token_endpoint_auth_method` `none` (the default): a public client, PKCE only. `client_secret_basic` or `client_secret_post`: a confidential client, answered with a `client_secret` (`client_secret_expires_at: 0`) that it must present at the token endpoint (Basic or form, either is accepted), on top of PKCE. Any other method is refused. `grant_types`: `authorization_code` and optionally `refresh_token` (echoed when asked for). `https` redirect URIs (or `http` to loopback), at most 4; 20 registrations / 10 min |
 | `GET /oauth/authorize` | authorization code request; **PKCE `S256` required**; `resource`, if sent, must be `<origin>/mcp`; `scope` (`read`/`decide`/`operate`, the widest wins, none = `operate` as the ceiling) bounds what the operator may grant; opens a pairing request (10 min) and shows its code |
 | `GET /oauth/authorize/wait` | the waiting page (refreshes every 3 s, no script); redirects to the client with `code`, `state` and `iss` once approved |
 | `POST /oauth/token` | `grant_type=authorization_code` + `code_verifier` (+ the same `redirect_uri` if `/authorize` named one) → `{access_token, token_type: "Bearer", expires_in, scope}`, plus `refresh_token` for a client registered for it. `grant_type=refresh_token` + `refresh_token` + `client_id` → a new `{access_token, refresh_token, expires_in: ≤3600, scope}`. `client_id` (and a confidential client's `client_secret`) may come in the form or as HTTP Basic user and password; a confidential client without its secret gets `401 invalid_client`; a form `client_id` that disagrees with the Basic user gets `400` |
-| `POST /mcp` | JSON-RPC: `initialize` (its `serverInfo` carries `icons`, the dashboard's app icon under `/static/`), `ping`, `tools/list`, `tools/call`; answers with `application/json`. An `Origin` other than the public origin gets `403`; an `MCP-Protocol-Version` other than `2025-06-18`, `2025-03-26` or `2024-11-05` gets `400` |
-| `GET`/`DELETE /mcp` | 405: no server-initiated stream, no session |
+| `POST /mcp` | JSON-RPC: `initialize` (its `serverInfo` carries `icons`, the dashboard's app icon under `/static/`), `server/discover`, `ping`, `tools/list`, `tools/call`; answers with `application/json`. An `Origin` other than the public origin gets `403`; an `MCP-Protocol-Version` other than `2026-07-28`, `2025-06-18`, `2025-03-26` or `2024-11-05` gets `400` with `UnsupportedProtocolVersionError` (`-32022`, listing the supported versions) |
+| `GET /mcp` | a browser (`Accept: text/html`) gets the connection page; anyone else without a device token gets the `401` challenge below; an MCP client with one gets 405 (no server stream) |
+| `DELETE /mcp` | 405: no session |
+
+- **MCP 2026-07-28 (stateless).** A request whose `params._meta` carries
+  `io.modelcontextprotocol/protocolVersion`, or whose
+  `MCP-Protocol-Version` header is `2026-07-28`, is served on its own: no
+  `initialize` first. `server/discover` answers `supportedVersions`,
+  `capabilities`, `instructions` and `_meta["io.modelcontextprotocol/serverInfo"]`;
+  every modern result carries `resultType: "complete"`; an unknown method is
+  `404` with `-32601`. The `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name`
+  headers (base64 sentinel decoded) must agree with the body, else `400`
+  `HeaderMismatch` (`-32020`). Legacy clients (`initialize`, 2025-06-18 and
+  earlier) are served as before.
 
 - The `client_id` is self-describing (name, redirect URIs, refresh and
   confidential flags) and signed with a key derived from the dashboard
@@ -274,7 +320,8 @@ before.
   `WWW-Authenticate: Bearer resource_metadata="<origin>/.well-known/oauth-protected-resource/mcp"`.
 - Errors inside a tool come back as an MCP tool result with `isError: true`
   and the route's `status` and `error`.
-- Audit actions: `mcp_client_registered`, `mcp_authorization_requested`,
+- Audit actions: `mcp_client_registered`, `mcp_client_unknown`,
+  `mcp_client_auth_failed`, `mcp_authorization_requested`,
   `mcp_client_approved`, `mcp_token_issued`, `mcp_token_refused`,
   `mcp_token_refreshed`, `mcp_refresh_refused`, `mcp_refresh_reused`,
   `mcp_code_expired`, `mcp_tool`, plus the device routes' own lines and

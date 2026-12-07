@@ -5,12 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Remote MCP supports Client ID Metadata Documents (CIMD), the registration ChatGPT prefers: the authorization server metadata advertises `client_id_metadata_document_supported`, `private_key_jwt` and `RS256`/`ES256`, and `/oauth/authorize` and `/oauth/token` accept an `https` client ID on `chatgpt.com` or `claude.ai` (fetched over https to public addresses only, 5 s timeout, 5 KiB cap, no redirect off its origin), checked to name itself and list the redirect URI. Such a client authenticates with `none` (PKCE) or a signed `private_key_jwt` assertion (`iss`/`sub`/`aud`/`exp` checked, each `jti` once). The approval page shows the client's verified host prominently. Dynamic registration keeps working.
+- Remote MCP speaks MCP 2026-07-28 statelessly next to 2025-06-18: `server/discover`, and tool calls without `initialize`, when the request carries the modern `_meta` version or header; `UnsupportedProtocolVersionError` (`-32022`) and `HeaderMismatch` (`-32020`) answers.
+
+### Changed
+- An unauthenticated `GET /mcp` that does not ask for HTML gets the same `401` OAuth challenge as `POST` (browsers still get the connection page).
+
 ## [0.10.59] - 2026-12-07
 
 ### Fixed
 - Remote MCP: `/.well-known/openid-configuration` now answers 404. Tend is not an OpenID provider, and ChatGPT refused the connector ("Some app settings were rejected") while that path served the OAuth metadata under an OpenID name (#812).
-
-## [Unreleased]
 
 ## [0.10.58] - 2026-12-07
 

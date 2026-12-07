@@ -306,7 +306,17 @@ async fn metadata_names_the_public_origin() {
     );
     assert_eq!(
         server["token_endpoint_auth_methods_supported"],
-        json!(["client_secret_basic", "client_secret_post", "none"])
+        json!([
+            "client_secret_basic",
+            "client_secret_post",
+            "none",
+            "private_key_jwt"
+        ])
+    );
+    assert_eq!(server["client_id_metadata_document_supported"], true);
+    assert_eq!(
+        server["token_endpoint_auth_signing_alg_values_supported"],
+        json!(["RS256", "ES256"])
     );
     // OpenID discovery, which ChatGPT probes, is absent on purpose.
     let openid = get(&app, "/.well-known/openid-configuration").await;
@@ -656,7 +666,15 @@ async fn notifications_are_accepted_without_an_answer() {
     .await;
     assert_eq!(reply.status, StatusCode::ACCEPTED);
     assert!(reply.text.is_empty());
-    let reply = get(&app, "/mcp").await;
+    // An MCP client with its token: no server stream.
+    let reply = send(
+        &app,
+        Request::get("/mcp")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
     assert_eq!(reply.status, StatusCode::METHOD_NOT_ALLOWED);
 }
 
@@ -681,7 +699,21 @@ async fn a_browser_gets_connection_steps_instead_of_405() {
             .unwrap(),
     )
     .await;
-    assert_eq!(stream.status, StatusCode::METHOD_NOT_ALLOWED);
+    // Anyone else without a token gets POST's challenge (cloud hosts probe
+    // GET for it).
+    assert_eq!(stream.status, StatusCode::UNAUTHORIZED);
+    for accept in [None, Some("application/json")] {
+        let mut request = Request::get("/mcp");
+        if let Some(accept) = accept {
+            request = request.header(header::ACCEPT, accept);
+        }
+        let reply = send(&app, request.body(Body::empty()).unwrap()).await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{accept:?}");
+        let challenge = reply.headers[header::WWW_AUTHENTICATE].to_str().unwrap();
+        assert!(challenge.contains(&format!(
+            "resource_metadata=\"{ORIGIN}/.well-known/oauth-protected-resource/mcp\""
+        )));
+    }
 }
 
 #[tokio::test]
@@ -1846,4 +1878,453 @@ async fn frequent_refreshes_keep_constant_state_and_still_catch_any_replay() {
     assert!(devices.list().is_empty());
     let reply = refresh(&app, &current, &client_id).await;
     assert_eq!(reply.json()["error"], "invalid_grant");
+}
+
+// ---- client ID metadata documents (CIMD) ------------------------------------
+
+const CHATGPT_ID: &str = "https://chatgpt.com/oauth/client.json";
+const CHATGPT_JWKS: &str = "https://chatgpt.com/oauth/jwks.json";
+const CHATGPT_REDIRECT: &str = "https://chatgpt.com/connector_platform_oauth_redirect";
+
+/// `ChatGPT`'s live document, as it publishes it (`jwt-bearer` grant and
+/// all), pointing at `jwks`.
+fn chatgpt_document(method: &str) -> Value {
+    json!({
+        "client_id": CHATGPT_ID,
+        "client_uri": "https://chatgpt.com/",
+        "redirect_uris": [CHATGPT_REDIRECT],
+        "token_endpoint_auth_method": method,
+        "token_endpoint_auth_methods_supported": ["none", "private_key_jwt"],
+        "grant_types": ["authorization_code", "refresh_token", "urn:ietf:params:oauth:grant-type:jwt-bearer"],
+        "response_types": ["code"],
+        "client_name": "ChatGPT",
+        "token_endpoint_auth_signing_alg": "RS256",
+        "jwks_uri": CHATGPT_JWKS,
+    })
+}
+
+fn jwt_key() -> p256::ecdsa::SigningKey {
+    p256::ecdsa::SigningKey::from_slice(&[0x24; 32]).unwrap()
+}
+
+fn jwks() -> Value {
+    let point = jwt_key().verifying_key().to_sec1_point(false);
+    let bytes = point.as_bytes();
+    let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+    json!({"keys": [
+        {"kty": "oct", "k": b64(b"not-a-signing-key"), "kid": "hmac"},
+        {"kty": "EC", "crv": "P-256", "kid": "k1", "use": "sig", "alg": "ES256",
+         "x": b64(&bytes[1..33]), "y": b64(&bytes[33..65])},
+    ]})
+}
+
+fn assertion(claims: &Value) -> String {
+    use p256::ecdsa::{signature::Signer, Signature};
+    let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+    let header = json!({"alg": "ES256", "typ": "JWT", "kid": "k1"});
+    let input = format!(
+        "{}.{}",
+        b64(header.to_string().as_bytes()),
+        b64(claims.to_string().as_bytes())
+    );
+    let signature: Signature = jwt_key().sign(input.as_bytes());
+    format!("{input}.{}", b64(&signature.to_bytes()))
+}
+
+fn claims(jti: &str) -> Value {
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    json!({
+        "iss": CHATGPT_ID, "sub": CHATGPT_ID, "aud": format!("{ORIGIN}/oauth/token"),
+        "iat": now, "exp": now + 300, "jti": jti,
+    })
+}
+
+fn cimd_app(method: &str) -> Router {
+    let state = state_with(true);
+    state
+        .remote_mcp
+        .cimd
+        .fixture(CHATGPT_ID, &chatgpt_document(method));
+    state.remote_mcp.cimd.fixture(CHATGPT_JWKS, &jwks());
+    router(state)
+}
+
+fn cimd_authorize_uri(client_id: &str) -> String {
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs([
+            ("response_type", "code"),
+            ("client_id", client_id),
+            ("redirect_uri", CHATGPT_REDIRECT),
+            ("code_challenge", &challenge(VERIFIER)),
+            ("code_challenge_method", "S256"),
+            ("state", "xyz"),
+            ("resource", &format!("{ORIGIN}/mcp")),
+        ])
+        .finish();
+    format!("/oauth/authorize?{query}")
+}
+
+/// Authorize `ChatGPT` by its document, approve it, and return its code.
+async fn cimd_code(app: &Router) -> String {
+    let page = get(app, &cimd_authorize_uri(CHATGPT_ID)).await;
+    let (wait, user_code) = waiting(&page);
+    // The document's host, prominently, and that it was checked.
+    assert!(
+        page.text.contains(r#"<p class="host">chatgpt.com</p>"#),
+        "{}",
+        page.text
+    );
+    assert!(page.text.contains("checked against the document"));
+    let looked = post_json(
+        app,
+        "/api/devices/lookup",
+        Some(TOKEN),
+        &json!({"user_code": user_code}),
+    )
+    .await;
+    assert_eq!(looked.json()["request"]["name"], "ChatGPT · chatgpt.com");
+    let approved = post_json(
+        app,
+        "/api/devices/approve",
+        Some(TOKEN),
+        &json!({"user_code": user_code, "scope": "decide"}),
+    )
+    .await;
+    assert_eq!(approved.status, StatusCode::OK, "{}", approved.text);
+    let back = get(app, &wait).await;
+    assert_eq!(back.status, StatusCode::SEE_OTHER, "{}", back.text);
+    let location = back.location();
+    assert!(location.as_str().starts_with(CHATGPT_REDIRECT));
+    let pairs: std::collections::HashMap<_, _> = location.query_pairs().into_owned().collect();
+    assert_eq!(pairs["iss"], ORIGIN);
+    pairs["code"].clone()
+}
+
+fn code_form<'a>(code: &'a str, extra: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+    let mut form = vec![
+        ("grant_type", "authorization_code"),
+        ("code", code),
+        ("redirect_uri", CHATGPT_REDIRECT),
+        ("code_verifier", VERIFIER),
+    ];
+    form.extend_from_slice(extra);
+    form
+}
+
+#[tokio::test]
+async fn a_public_document_client_connects_with_pkce_alone() {
+    let app = cimd_app("none");
+    let code = cimd_code(&app).await;
+    let reply = token_request(&app, &code_form(&code, &[("client_id", CHATGPT_ID)])).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+    let token = reply.json()["access_token"].as_str().unwrap().to_owned();
+    let refresh_token = reply.json()["refresh_token"].as_str().unwrap().to_owned();
+    assert_eq!(
+        rpc(&app, &token, "ping", json!({})).await.status,
+        StatusCode::OK
+    );
+    // Its grant list asked for refresh tokens: they rotate as for any client.
+    let again = refresh(&app, &refresh_token, CHATGPT_ID).await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.text);
+}
+
+#[tokio::test]
+async fn a_document_that_drops_the_refresh_grant_stops_refreshing() {
+    let state = state_with(true);
+    state
+        .remote_mcp
+        .cimd
+        .fixture(CHATGPT_ID, &chatgpt_document("none"));
+    let remote = state.remote_mcp.clone();
+    let app = router(state);
+    let code = cimd_code(&app).await;
+    let reply = token_request(&app, &code_form(&code, &[("client_id", CHATGPT_ID)])).await;
+    let refresh_token = reply.json()["refresh_token"].as_str().unwrap().to_owned();
+    let mut no_refresh = chatgpt_document("none");
+    no_refresh["grant_types"] = json!(["authorization_code"]);
+    remote.cimd.fixture(CHATGPT_ID, &no_refresh);
+    let reply = refresh(&app, &refresh_token, CHATGPT_ID).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text);
+    assert_eq!(reply.json()["error"], "invalid_grant");
+}
+
+#[tokio::test]
+async fn a_signing_clients_grant_never_works_without_its_key() {
+    let state = state_with(true);
+    let cimd = &state.remote_mcp.cimd;
+    cimd.fixture(CHATGPT_ID, &chatgpt_document("private_key_jwt"));
+    cimd.fixture(CHATGPT_JWKS, &jwks());
+    let remote = state.remote_mcp.clone();
+    let app = router(state);
+    let code = cimd_code(&app).await;
+    let jwt_type = ("client_assertion_type", super::cimd::ASSERTION_TYPE);
+    let signed = assertion(&claims("d-1"));
+    let reply = token_request(
+        &app,
+        &code_form(&code, &[jwt_type, ("client_assertion", &signed)]),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+    let refresh_token = reply.json()["refresh_token"].as_str().unwrap().to_owned();
+    // The document now says `none` (or someone serves one that does): the
+    // refresh token, bound to a signing client, is not redeemable unsigned.
+    remote.cimd.fixture(CHATGPT_ID, &chatgpt_document("none"));
+    let reply = refresh(&app, &refresh_token, CHATGPT_ID).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text);
+    assert_eq!(reply.json()["error"], "invalid_grant");
+}
+
+#[tokio::test]
+async fn a_private_key_jwt_client_must_sign_a_fresh_assertion() {
+    let app = cimd_app("private_key_jwt");
+    let code = cimd_code(&app).await;
+    let jwt_type = ("client_assertion_type", super::cimd::ASSERTION_TYPE);
+    // No assertion: refused, and the code is still good.
+    let reply = token_request(&app, &code_form(&code, &[("client_id", CHATGPT_ID)])).await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{}", reply.text);
+    assert_eq!(reply.json()["error"], "invalid_client");
+    // Wrong audience, wrong issuer, expired, or signed by another key.
+    let mut wrong_aud = claims("a1");
+    wrong_aud["aud"] = json!("https://elsewhere.example/token");
+    let mut wrong_iss = claims("a2");
+    wrong_iss["iss"] = json!("https://claude.ai/oauth/client.json");
+    let mut expired = claims("a3");
+    expired["exp"] = json!(1_000_000);
+    let forged = {
+        let good = assertion(&claims("a4"));
+        let (input, _) = good.rsplit_once('.').unwrap();
+        format!(
+            "{input}.{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([7u8; 64])
+        )
+    };
+    for bad in [
+        assertion(&wrong_aud),
+        assertion(&wrong_iss),
+        assertion(&expired),
+        forged,
+    ] {
+        let form = code_form(&code, &[jwt_type, ("client_assertion", &bad)]);
+        let reply = token_request(&app, &form).await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{}", reply.text);
+    }
+    // A good assertion (client_id only inside it, issuer as audience).
+    let mut good = claims("ok-1");
+    good["aud"] = json!([ORIGIN]);
+    let good = assertion(&good);
+    let reply = token_request(
+        &app,
+        &code_form(&code, &[jwt_type, ("client_assertion", &good)]),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+    let refresh_token = reply.json()["refresh_token"].as_str().unwrap().to_owned();
+    // The same assertion again is a replay, even for a refresh.
+    let reused = token_request(
+        &app,
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", &refresh_token),
+            jwt_type,
+            ("client_assertion", &good),
+        ],
+    )
+    .await;
+    assert_eq!(reused.status, StatusCode::UNAUTHORIZED, "{}", reused.text);
+    let fresh = assertion(&claims("ok-2"));
+    let reply = token_request(
+        &app,
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", &refresh_token),
+            ("client_id", CHATGPT_ID),
+            jwt_type,
+            ("client_assertion", &fresh),
+        ],
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+}
+
+#[tokio::test]
+async fn documents_off_the_allowlist_or_not_naming_themselves_are_refused() {
+    let state = state_with(true);
+    let mut other = chatgpt_document("none");
+    other["client_id"] = json!("https://chatgpt.com/oauth/someone-else.json");
+    state
+        .remote_mcp
+        .cimd
+        .fixture("https://chatgpt.com/oauth/liar.json", &other);
+    let app = router(state);
+    for client_id in [
+        "https://evil.example/client.json",
+        "https://chatgpt.com/oauth/liar.json",
+        "https://127.0.0.1/client.json",
+    ] {
+        let reply = get(&app, &cimd_authorize_uri(client_id)).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{client_id}");
+        assert!(reply.headers.get(header::LOCATION).is_none());
+    }
+    // A redirect the document does not list never leaves the page.
+    let app = cimd_app("none");
+    let uri = cimd_authorize_uri(CHATGPT_ID).replace(
+        &url::form_urlencoded::byte_serialize(CHATGPT_REDIRECT.as_bytes()).collect::<String>(),
+        &url::form_urlencoded::byte_serialize(REDIRECT.as_bytes()).collect::<String>(),
+    );
+    let reply = get(&app, &uri).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    // DCR still works next to it.
+    let _ = connect(&app, "decide", "decide").await;
+}
+
+// ---- MCP 2026-07-28: stateless, no initialize --------------------------------
+
+async fn modern(
+    app: &Router,
+    token: &str,
+    method: &str,
+    params: Value,
+    headers: &[(&str, &str)],
+) -> Reply {
+    let mut params = params;
+    params["_meta"] = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": {"name": "openai-mcp", "version": "1.0.0"},
+        "io.modelcontextprotocol/clientCapabilities": {},
+    });
+    let mut request = Request::post("/mcp")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header("mcp-protocol-version", "2026-07-28")
+        .header("mcp-method", method);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let body = json!({"jsonrpc": "2.0", "id": "r1", "method": method, "params": params});
+    send(app, request.body(Body::from(body.to_string())).unwrap()).await
+}
+
+#[tokio::test]
+async fn a_modern_client_discovers_and_calls_without_initialize() {
+    let app = router(state_with(true));
+    let token = connect(&app, "decide", "decide").await;
+    let reply = modern(&app, &token, "server/discover", json!({}), &[]).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+    let result = &reply.json()["result"];
+    assert_eq!(result["resultType"], "complete");
+    assert_eq!(result["supportedVersions"][0], "2026-07-28");
+    assert!(result["supportedVersions"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("2025-06-18")));
+    assert!(result["capabilities"]["tools"].is_object());
+    assert_eq!(
+        result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "tend"
+    );
+    assert!(result["instructions"].as_str().is_some());
+    let reply = modern(&app, &token, "tools/list", json!({}), &[]).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+    assert_eq!(reply.json()["result"]["resultType"], "complete");
+    assert!(!reply.json()["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let reply = modern(
+        &app,
+        &token,
+        "tools/call",
+        json!({"name": "list_decisions", "arguments": {}}),
+        &[("mcp-name", "list_decisions")],
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+    assert_eq!(reply.json()["result"]["resultType"], "complete");
+    assert!(reply.json()["result"]["content"].is_array());
+    // Base64 sentinel names decode before comparing.
+    let encoded = format!(
+        "=?base64?{}?=",
+        base64::engine::general_purpose::STANDARD.encode("list_decisions")
+    );
+    let reply = modern(
+        &app,
+        &token,
+        "tools/call",
+        json!({"name": "list_decisions", "arguments": {}}),
+        &[("mcp-name", &encoded)],
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+    // An unknown method is a modern 404 with a JSON-RPC body.
+    let reply = modern(&app, &token, "nope/never", json!({}), &[]).await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    assert_eq!(reply.json()["error"]["code"], -32601);
+    // A legacy client still initializes, and is answered without resultType.
+    let reply = rpc(
+        &app,
+        &token,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18"}),
+    )
+    .await;
+    assert_eq!(reply.json()["result"]["protocolVersion"], "2025-06-18");
+    assert!(reply.json()["result"].get("resultType").is_none());
+}
+
+#[tokio::test]
+async fn modern_headers_must_agree_with_the_body() {
+    let app = router(state_with(true));
+    let token = connect(&app, "decide", "decide").await;
+    let reply = modern(
+        &app,
+        &token,
+        "tools/call",
+        json!({"name": "list_decisions", "arguments": {}}),
+        &[("mcp-name", "get_home")],
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert_eq!(reply.json()["error"]["code"], -32020);
+    // The body's version disagrees with the header's.
+    let body = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {
+        "_meta": {"io.modelcontextprotocol/protocolVersion": "2099-01-01"}}});
+    let reply = send(
+        &app,
+        Request::post("/mcp")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::from(body.to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert_eq!(reply.json()["error"]["code"], -32022);
+    assert_eq!(reply.json()["error"]["data"]["requested"], "2099-01-01");
+    // An unknown header version names what is supported.
+    let reply = send(
+        &app,
+        Request::post("/mcp")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header("mcp-protocol-version", "2099-01-01")
+            .body(Body::from(body.to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert_eq!(reply.json()["error"]["data"]["supported"][0], "2026-07-28");
+    // Unauthenticated, a modern request gets the OAuth challenge.
+    let reply = send(
+        &app,
+        Request::post("/mcp")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("mcp-protocol-version", "2026-07-28")
+            .body(Body::from(
+                json!({"jsonrpc": "2.0", "id": 1, "method": "server/discover"}).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
 }
