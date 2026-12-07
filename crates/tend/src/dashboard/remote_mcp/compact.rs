@@ -692,6 +692,105 @@ pub(super) fn in_group(line: &Value, filter: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+/// Longest pipeline name or project folder passed on. A longer one is
+/// never shortened (`start_work` needs it byte for byte): it is counted in
+/// `not_listable` instead.
+const MAX_CHOICE_BYTES: usize = 1024;
+
+/// `/api/device/work-options`, what `start_work` accepts on one host: the
+/// project folders (at most 12 there) and one page of pipelines (exact
+/// name, one-line description), from `page.offset`. Names and folders are
+/// never shortened; the page ends early rather than pass the cap, with
+/// `next_cursor` for the rest.
+pub(super) fn work_options(options: &Value, page: Page) -> Value {
+    let choice = |value: &Value| {
+        value
+            .as_str()
+            .filter(|text| !text.is_empty() && text.len() <= MAX_CHOICE_BYTES)
+            .map(str::to_owned)
+    };
+    let all_projects: Vec<Value> = options
+        .get("projects")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let pipelines: Vec<Value> = options
+        .get("pipelines")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|pipeline| {
+            let name = choice(pipeline.get("name")?)?;
+            let mut entry = json!({ "name": name });
+            if let Some(about) = pipeline
+                .get("description")
+                .and_then(Value::as_str)
+                .map(line)
+                .filter(|about| !about.is_empty())
+            {
+                entry["description"] = json!(about);
+            }
+            Some(entry)
+        })
+        .collect();
+    let all_pipelines = options
+        .get("pipelines")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let mut out = json!({
+        "allow_work_start": options.get("allow_work_start").cloned().unwrap_or(Value::Null),
+        "projects": [],
+        "pipelines": [],
+        "total": pipelines.len(),
+        "truncated": false,
+    });
+    // Room for the counts and `next_cursor`, and for `start_work`'s own
+    // refusal fields when these lists are passed on there. Folders take at
+    // most half, so a pipeline always has room.
+    let budget = MAX_RESULT_BYTES - 1024;
+    let mut not_listable = all_pipelines - pipelines.len();
+    for path in &all_projects {
+        let Some(path) = choice(path) else {
+            not_listable += 1;
+            continue;
+        };
+        push(&mut out, "projects", json!(path));
+        if size(&out) > budget / 2 {
+            out["projects"].as_array_mut().and_then(Vec::pop);
+            not_listable += 1;
+        }
+    }
+    let start = page.offset.min(pipelines.len());
+    let mut end = start;
+    for entry in pipelines.iter().skip(start).take(page.limit) {
+        push(&mut out, "pipelines", entry.clone());
+        if size(&out) > budget {
+            out["pipelines"].as_array_mut().and_then(Vec::pop);
+            if end > start {
+                break;
+            }
+            // One that fits no page is passed over, and counted.
+            not_listable += 1;
+        }
+        end += 1;
+    }
+    if not_listable > 0 {
+        out["not_listable"] = json!(not_listable);
+    }
+    if end < pipelines.len() {
+        out["truncated"] = json!(true);
+        out["next_cursor"] = json!(cursor(end));
+    }
+    out
+}
+
+fn push(out: &mut Value, key: &str, item: Value) {
+    if let Some(list) = out[key].as_array_mut() {
+        list.push(item);
+    }
+}
+
 // Hosts (`/api/device/hosts`, `/api/device/fleet`).
 
 /// `/api/device/hosts` (the read-safe summary), each host in one object.

@@ -14,7 +14,7 @@ ChatGPT나 Claude.ai 같은 클라우드 앱은 내 컴퓨터의 `tend mcp`를 �
 | 권한 | 할 수 있는 일 |
 | --- | --- |
 | `decide` (기본) | 나를 기다리는 일 보기(`get_home`, `list_decisions`, `get_decision`), host별 개수 보기(`list_hosts`), 질문에 답하고 결과 수락·거절하기(`answer_decision`) |
-| `operate` (체크해야 켜짐) | 위의 모든 것과 함께 host의 agent 목록과 최근 출력 보기(`list_hosts`의 `host`, `capture_agent`), 끝난 일 확인 처리(`mark_reviewed`), 새 작업 시작(`start_work`, `allow_work_start` 필요) |
+| `operate` (체크해야 켜짐) | 위의 모든 것과 함께 host의 agent 목록과 최근 출력 보기(`list_hosts`의 `host`, `capture_agent`), 끝난 일 확인 처리(`mark_reviewed`), 새 작업 시작(`list_work_options`로 고를 수 있는 파이프라인과 폴더 확인, `start_work`, `allow_work_start` 필요) |
 
 pane에 입력하기, Fleet 명령, operator 전용 기능, 비밀값 조회는 어떤 권한으로도 할 수
 없습니다. 다만 질문에 답하는 것은 실제 권한입니다. 답을 받은 agent는 그대로 진행합니다.
