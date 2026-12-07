@@ -2,7 +2,7 @@
 // the operator-only `remote_mcp` field of GET /api/devices.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { assistantCard } from "../src/dashboard/web/operators-admin.mjs";
+import { assistantCard, assistantTipShown } from "../src/dashboard/web/operators-admin.mjs";
 import { stringsFor } from "../src/dashboard/web/home-strings.mjs";
 
 const GUIDE = "https://github.com/Open330/tend/blob/main/docs/";
@@ -19,7 +19,10 @@ test("off but eligible: a suggestion with the config line, until dismissed", () 
   const off = { enabled: false, url: null, eligible: true };
   const card = assistantCard(off);
   assert.equal(card.kind, "suggest");
-  assert.equal(card.snippet, "[dashboard]\nremote_mcp = true");
+  // Only the line: a second [dashboard] header would break an existing config.
+  assert.equal(card.snippet, "remote_mcp = true");
+  assert.match(stringsFor("en").assistantSuggestLead, /existing \[dashboard\] section/);
+  assert.match(stringsFor("ko").assistantSuggestLead, /기존 \[dashboard\] 섹션/);
   assert.equal(assistantCard(off, { dismissed: true }), null);
 });
 
@@ -38,4 +41,15 @@ test("the card's words exist in English and Korean", () => {
   }
   assert.match(stringsFor("ko").assistantSteps[1], /기기에 표시된 코드/);
   assert.equal(stringsFor("ko").pairCode, "기기에 표시된 코드");
+});
+
+test("Home's tip: remote MCP on and no ChatGPT or Claude paired yet, until dismissed", () => {
+  const on = { enabled: true, url: "https://tend.example/mcp", eligible: true };
+  assert.equal(assistantTipShown({ devices: [], remote_mcp: on }), true);
+  assert.equal(assistantTipShown({ devices: [{ platform: "ios" }], remote_mcp: on }), true);
+  assert.equal(assistantTipShown({ devices: [{ platform: "mcp" }], remote_mcp: on }), false);
+  assert.equal(assistantTipShown({ devices: [], remote_mcp: on }, { dismissed: true }), false);
+  assert.equal(assistantTipShown({ devices: [], remote_mcp: { enabled: false, url: null, eligible: true } }), false);
+  assert.equal(assistantTipShown({ devices: [] }), false);
+  for (const lang of ["en", "ko"]) assert.equal(typeof stringsFor(lang).assistantTip, "string");
 });

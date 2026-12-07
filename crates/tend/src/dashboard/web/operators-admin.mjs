@@ -80,12 +80,22 @@ export function assistantCard(remoteMcp, { lang = "en", dismissed = false } = {}
   const guide = `${GUIDE}${lang === "ko" ? "REMOTE_MCP.ko.md" : "REMOTE_MCP.md"}`;
   if (remoteMcp?.enabled && remoteMcp.url) return { kind: "on", url: remoteMcp.url, guide };
   if (remoteMcp?.eligible && !dismissed) {
-    return { kind: "suggest", snippet: "[dashboard]\nremote_mcp = true", guide };
+    return { kind: "suggest", snippet: "remote_mcp = true", guide };
   }
   return null;
 }
 
-function remembered(key) {
+/// Remembers dismissing Home's tip that points to Access.
+export const ASSISTANT_TIP_KEY = "tend.home.remoteMcpTip";
+
+/// Home's one tip: remote MCP is on and no ChatGPT or Claude (platform
+/// `mcp`) is paired yet, and it was not dismissed.
+export function assistantTipShown(devicesData, { dismissed = false } = {}) {
+  if (dismissed || !devicesData?.remote_mcp?.enabled) return false;
+  return !(devicesData.devices || []).some((device) => device.platform === "mcp");
+}
+
+export function remembered(key) {
   try { return globalThis.localStorage?.getItem(key) === "dismissed"; } catch { return false; }
 }
 
