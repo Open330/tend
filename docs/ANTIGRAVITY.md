@@ -88,7 +88,11 @@ an empty (0-byte) file, which tend treats as no servers. Other servers and
 their `disabled` flags are kept, the file is backed up before each edit, and
 uninstall restores whatever `tend` entry was there before. `tend doctor` lists
 the agy files with the other agent integration checks, and reports a `tend`
-server turned off with `agy mcp disable tend`.
+server turned off with `agy mcp disable tend`. The `"disabled": false` that
+`agy mcp add` writes counts as the same entry, so re-adding it natively keeps
+it Tend-owned. agy's records in the ownership manifest stay readable by older
+Tend releases (they see a Claude-format JSON entry), so rolling back Tend does
+not break `tend init --uninstall` or `tend doctor`.
 
 agy also discovers skills in `~/.agents/skills`, where the Codex adapter links
 the same skill; the `~/.gemini` copy takes precedence, so it loads once. Like

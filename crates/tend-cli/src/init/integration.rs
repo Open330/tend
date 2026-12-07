@@ -139,7 +139,15 @@ enum RecordKind {
         owned: bool,
     },
     Mcp {
+        /// The config format. Written as `Codex` or `Claude` only, so a Tend
+        /// that predates agy still reads the whole manifest: agy's JSON
+        /// edits are the same as Claude's.
+        #[serde(serialize_with = "legacy_host")]
         host: Host,
+        /// The real client when `host` alone does not say it (agy); older
+        /// Tends ignore this field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<Host>,
         previous: Option<Value>,
         installed: Value,
         /// Entry observed when preparing this write-ahead installation record.
@@ -151,8 +159,16 @@ enum RecordKind {
     },
 }
 
+fn legacy_host<S: serde::Serializer>(host: &Host, serializer: S) -> Result<S::Ok, S::Error> {
+    match host {
+        Host::Antigravity => Host::Claude,
+        other => *other,
+    }
+    .serialize(serializer)
+}
+
 fn load_manifest(path: &Path) -> Result<Manifest> {
-    let manifest: Manifest = match fs::read_to_string(path) {
+    let mut manifest: Manifest = match fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(&text).context("reading agent integration manifest")?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Manifest::default(),
         Err(e) => return Err(e).context("reading agent integration manifest"),
@@ -162,6 +178,16 @@ fn load_manifest(path: &Path) -> Result<Manifest> {
             "unsupported agent integration manifest schema {}",
             manifest.schema
         );
+    }
+    for record in &mut manifest.records {
+        if let RecordKind::Mcp {
+            host,
+            agent: Some(agent),
+            ..
+        } = &mut record.kind
+        {
+            *host = *agent;
+        }
     }
     Ok(manifest)
 }
@@ -728,6 +754,23 @@ fn is_tend_server(server: &Value) -> bool {
         && server.get("url").is_none()
 }
 
+/// Equal entries, ignoring Tend's revision cache and agy's default
+/// `"disabled": false` (`agy mcp add` writes it, Tend does not; no other
+/// client reads the key).
+fn same_entry(a: Option<&Value>, b: Option<&Value>) -> bool {
+    let clean = |value: &Value| {
+        let mut value = value.clone();
+        if let Some(obj) = value.as_object_mut() {
+            if obj.get("disabled") == Some(&Value::Bool(false)) {
+                obj.remove("disabled");
+            }
+        }
+        value
+    };
+    let (a, b) = (a.map(clean), b.map(clean));
+    crate::mcp_revision::entries_equal(a.as_ref(), b.as_ref())
+}
+
 fn mcp(
     plan: &mut Plan,
     manifest: &mut Manifest,
@@ -753,9 +796,9 @@ fn mcp(
         ..
     }) = &prior
     {
-        if !crate::mcp_revision::entries_equal(current.as_ref(), Some(installed))
-            && !crate::mcp_revision::entries_equal(current.as_ref(), previous.as_ref())
-            && !crate::mcp_revision::entries_equal(current.as_ref(), before_apply.as_ref())
+        if !same_entry(current.as_ref(), Some(installed))
+            && !same_entry(current.as_ref(), previous.as_ref())
+            && !same_entry(current.as_ref(), before_apply.as_ref())
             && current.is_some()
         {
             warn_preserved(plan, &host.config, "Tend MCP registration changed since installation; reconcile it before re-running agent-mcp");
@@ -827,6 +870,7 @@ fn mcp(
             path: host.config.clone(),
             kind: RecordKind::Mcp {
                 host: host.host,
+                agent: (host.host == Host::Antigravity).then_some(host.host),
                 previous,
                 installed: desired,
                 before_apply,
@@ -888,18 +932,17 @@ fn uninstall_record(plan: &mut Plan, record: &Record) -> Result<bool> {
             previous,
             installed,
             before_apply,
+            ..
         } => {
             let (_, original) = file_base(&plan.actions, &record.path)?;
             let current = read_server(&original, *host)?;
             if current.is_some()
-                && (crate::mcp_revision::entries_equal(current.as_ref(), Some(installed))
-                    || crate::mcp_revision::entries_equal(current.as_ref(), before_apply.as_ref()))
+                && (same_entry(current.as_ref(), Some(installed))
+                    || same_entry(current.as_ref(), before_apply.as_ref()))
             {
                 let after = write_server(&original, *host, previous.as_ref())?;
                 edit(plan, component, record.path.clone(), after)?;
-            } else if current.is_some()
-                && !crate::mcp_revision::entries_equal(current.as_ref(), previous.as_ref())
-            {
+            } else if current.is_some() && !same_entry(current.as_ref(), previous.as_ref()) {
                 warn_preserved(
                     plan,
                     &record.path,
@@ -969,9 +1012,7 @@ fn diagnostics_with(
                     .ok()
                     .and_then(|s| read_server(&s, *host).ok().flatten())
                     .as_ref()
-                    .is_some_and(|current| {
-                        crate::mcp_revision::entries_equal(Some(current), Some(installed))
-                    })
+                    .is_some_and(|current| same_entry(Some(current), Some(installed)))
                     && installed.get("enabled").and_then(Value::as_bool) != Some(false)
                     && installed.get("disabled").and_then(Value::as_bool) != Some(true)
             }
@@ -2725,5 +2766,157 @@ mod tests {
         apply::run(&plan, false).unwrap();
         apply::run(&f.plan(Direction::Uninstall, &[Component::AgentMcp]), false).unwrap();
         assert_eq!(fs::read_to_string(&agy.config).unwrap(), original);
+    }
+
+    #[test]
+    fn agy_native_rewrite_of_the_same_entry_stays_owned() {
+        // `agy mcp add tend tend mcp` writes the entry with `"disabled": false`.
+        let f = Fixture::with_agy();
+        let agy = &f.hosts[2];
+        write(&agy.config, "");
+        apply::run(&f.plan(Direction::Install, &[Component::AgentMcp]), false).unwrap();
+        let text = fs::read_to_string(&agy.config).unwrap();
+        let mut native = read_server(&text, Host::Antigravity).unwrap().unwrap();
+        native["disabled"] = json!(false);
+        write(
+            &agy.config,
+            &write_server(&text, Host::Antigravity, Some(&native)).unwrap(),
+        );
+        assert!(f.checks().iter().all(|(ok, _)| *ok), "{:?}", f.checks());
+        let again = f.plan(Direction::Install, &[Component::AgentMcp]);
+        assert!(again.warnings.is_empty(), "{:?}", again.warnings);
+        let uninstall = f.plan(Direction::Uninstall, &[Component::AgentMcp]);
+        assert!(uninstall.warnings.is_empty(), "{:?}", uninstall.warnings);
+        apply::run(&uninstall, false).unwrap();
+        assert!(
+            read_server(&fs::read_to_string(&agy.config).unwrap(), Host::Antigravity)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn agy_disable_or_config_change_is_drift_and_left_installed() {
+        for change in [
+            json!({"disabled": true}),
+            json!({"args": ["--socket", "/other.sock", "mcp"]}),
+        ] {
+            let f = Fixture::with_agy();
+            let agy = &f.hosts[2];
+            apply::run(&f.plan(Direction::Install, &[Component::AgentMcp]), false).unwrap();
+            let text = fs::read_to_string(&agy.config).unwrap();
+            let mut changed = read_server(&text, Host::Antigravity).unwrap().unwrap();
+            for (key, value) in change.as_object().unwrap() {
+                changed[key] = value.clone();
+            }
+            write(
+                &agy.config,
+                &write_server(&text, Host::Antigravity, Some(&changed)).unwrap(),
+            );
+            assert!(
+                f.checks()
+                    .iter()
+                    .any(|(ok, m)| !ok && m.contains("mcp_config.json")),
+                "{change}: {:?}",
+                f.checks()
+            );
+            let uninstall = f.plan(Direction::Uninstall, &[Component::AgentMcp]);
+            assert_eq!(
+                uninstall.warnings.len(),
+                1,
+                "{change}: {:?}",
+                uninstall.warnings
+            );
+            apply::run(&uninstall, false).unwrap();
+            assert_eq!(
+                read_server(&fs::read_to_string(&agy.config).unwrap(), Host::Antigravity).unwrap(),
+                Some(changed),
+                "{change}"
+            );
+        }
+    }
+
+    /// The manifest as Tend 0.10.60 and older read it: only Codex and Claude.
+    mod legacy {
+        use serde::Deserialize;
+        use serde_json::Value;
+        use std::path::PathBuf;
+
+        #[derive(Debug, Deserialize)]
+        pub enum Host {
+            Codex,
+            Claude,
+        }
+
+        #[derive(Debug, Deserialize)]
+        pub struct Manifest {
+            pub schema: u32,
+            pub bundle_version: String,
+            pub records: Vec<Record>,
+        }
+
+        #[derive(Debug, Deserialize)]
+        pub struct Record {
+            pub component: String,
+            pub path: PathBuf,
+            #[serde(flatten)]
+            pub kind: RecordKind,
+        }
+
+        #[derive(Debug, Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        pub enum RecordKind {
+            Asset {
+                installed: String,
+                previous: Option<String>,
+            },
+            Instructions,
+            Symlink {
+                target: PathBuf,
+                owned: bool,
+            },
+            Mcp {
+                host: Host,
+                previous: Option<Value>,
+                installed: Value,
+                before_apply: Option<Value>,
+            },
+            Unmanaged {
+                reason: String,
+            },
+        }
+    }
+
+    #[test]
+    fn a_manifest_with_agy_records_still_parses_in_an_older_tend() {
+        let f = Fixture::with_agy();
+        apply::run(&f.all(Direction::Install), false).unwrap();
+        let text = fs::read_to_string(f.root.join("manifest.json")).unwrap();
+        let old: legacy::Manifest = serde_json::from_str(&text).unwrap();
+        assert_eq!(old.schema, 1);
+        assert!(!old.bundle_version.is_empty());
+        let agy = old
+            .records
+            .iter()
+            .find(|r| r.path == f.hosts[2].config)
+            .expect("agy MCP record");
+        assert_eq!(agy.component, "agent-mcp");
+        // An older Tend edits it as the same JSON shape as Claude's.
+        assert!(matches!(
+            agy.kind,
+            legacy::RecordKind::Mcp {
+                host: legacy::Host::Claude,
+                ..
+            }
+        ));
+        // And this Tend still knows it is agy's.
+        let manifest = load_manifest(&f.root.join("manifest.json")).unwrap();
+        assert!(manifest.records.iter().any(|r| matches!(
+            r.kind,
+            RecordKind::Mcp {
+                host: Host::Antigravity,
+                ..
+            }
+        )));
     }
 }
