@@ -24,7 +24,7 @@ that explicitly asks for `read` or `decide` is never granted more.
 | --- | --- |
 | `read` | `get_home` (Your turn), `list_decisions`, `get_decision`, `list_hosts` (counts) |
 | `decide` (default) | the above, plus `answer_decision` |
-| `operate` (opt-in) | the above, plus `mark_reviewed`, `capture_agent`, `start_work`, `list_hosts` with a host's agents, and `get_home`'s running and finished lanes |
+| `operate` (opt-in) | the above, plus `mark_reviewed`, `capture_agent`, `list_work_options`, `start_work`, `list_hosts` with a host's agents, and `get_home`'s running and finished lanes |
 
 | Tool | What it calls | Notes |
 | --- | --- | --- |
@@ -35,7 +35,8 @@ that explicitly asks for `read` or `decide` is never granted more.
 | `mark_reviewed` | `POST /api/device/home/reviewed` | Looks Good at the `review_key` `get_home` (`lane: finished`) showed |
 | `list_hosts` | `GET /api/device/hosts`; with `host`, `GET /api/device/fleet` | every scope: each host's name, reachability, version and agent counts by state, nothing about any agent. With `host` (`operate` only): that host's agents, one line each (`session_id`, `project` — the folder's name —, `kind`, `state`, `age`, `awaiting_reply`), for `capture_agent` |
 | `capture_agent` | `POST /api/device/capture` | sanitized, bounded recent output; the most recent end is kept |
-| `start_work` | `POST /api/device/work` | create-only, `idempotency_key` UUID; needs `allow_work_start` |
+| `list_work_options` | `GET /api/device/work-options` | `operate` only: the host's project folders (registered ones, then folders its agents already use; at most 12) and its pipelines (`name`, one-line `description`) in pages, exactly what `start_work` accepts; names and folders are never shortened |
+| `start_work` | `POST /api/device/work` | create-only, `idempotency_key` UUID; needs `allow_work_start`. `pipeline` and `project` must be values from `list_work_options`; a refused one returns `valid_pipelines` and `valid_projects` |
 
 ### Sized for a cloud agent
 

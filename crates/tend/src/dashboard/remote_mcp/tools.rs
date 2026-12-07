@@ -17,7 +17,8 @@
 //! | `mark_reviewed` | `POST /api/device/home/reviewed` | operate |
 //! | `list_hosts` | `GET /api/device/hosts` (`/api/device/fleet` with `host`, `operate`) | read |
 //! | `capture_agent` | `POST /api/device/capture` | operate |
-//! | `start_work` | `POST /api/device/work` | operate |
+//! | `list_work_options` | `GET /api/device/work-options` | operate |
+//! | `start_work` | `POST /api/device/work` (a refused pipeline or project re-reads `work-options`) | operate |
 //!
 //! The route's answer is then cut for a cloud agent ([`compact`]): lists
 //! are one short line per item, in pages, and no result is larger than
@@ -407,7 +408,7 @@ fn instructions(scope: Scope) -> String {
     let can = match scope {
         Scope::Read => "read what is waiting on the person (questions from coding agents, results to review)",
         Scope::Decide => "read what is waiting on the person and answer it",
-        Scope::Operate => "read and answer what is waiting on the person, mark finished results reviewed, see hosts and agents' recent output, and start new work",
+        Scope::Operate => "read and answer what is waiting on the person, mark finished results reviewed, see hosts and agents' recent output, and start new work (list_work_options names the pipelines and folders start_work accepts)",
     };
     format!(
         "Tend runs coding agents across the person's machines. This connection may {can}. \
@@ -522,7 +523,7 @@ const TOOLS: &[Tool] = &[
         name: "list_hosts",
         scope: Scope::Read,
         title: "List hosts",
-        description: "The hosts: name, reachability, version and how many agents are in each state. With operate access and host set, that host's agents, one line each (session_id, project, kind, state, age), for capture_agent; page with cursor/limit.",
+        description: "The hosts: name, reachability, version and how many agents are in each state. With operate access and host set, that host's agents, one line each (session_id, project, kind, state, age), for capture_agent; page with cursor/limit. For the pipelines and folders new work can use, call list_work_options.",
         read_only: true,
         schema: || {
             let mut properties = page_properties();
@@ -544,19 +545,31 @@ const TOOLS: &[Tool] = &[
         }),
     },
     Tool {
+        name: "list_work_options",
+        scope: Scope::Operate,
+        title: "List work options",
+        description: "What start_work accepts on one host: its project folders (folders registered for work, then folders its agents already use) and its pipelines (name, description), the pipelines in pages (cursor/limit). Asks the host itself, so it can take a few seconds. Call it before start_work and pass a pipeline name and a folder exactly as listed.",
+        read_only: true,
+        schema: || {
+            let mut properties = page_properties();
+            properties["host"] = json!({ "type": "string", "description": "A host alias from list_hosts." });
+            json!({ "type": "object", "properties": properties, "required": ["host"], "additionalProperties": false })
+        },
+    },
+    Tool {
         name: "start_work",
         scope: Scope::Operate,
         title: "Start new work",
-        description: "Start new work on a host with one of its pipelines and approved projects. Create-only; the idempotency_key (a UUID) makes a retry return the first start's outcome.",
+        description: "Start new work on a host. pipeline and project must be exactly a pipeline name and a project folder that list_work_options returns for that host (no other values are accepted; a refused one returns the valid lists). Create-only; the idempotency_key (a UUID) makes a retry return the first start's outcome.",
         read_only: false,
         schema: || json!({
             "type": "object",
             "properties": {
                 "idempotency_key": { "type": "string", "format": "uuid" },
-                "host": { "type": "string" },
-                "project": { "type": "string" },
-                "pipeline": { "type": "string" },
-                "request": { "type": "string" },
+                "host": { "type": "string", "description": "A host alias from list_hosts." },
+                "project": { "type": "string", "description": "A folder from list_work_options' projects, exactly." },
+                "pipeline": { "type": "string", "description": "A name from list_work_options' pipelines, exactly." },
+                "request": { "type": "string", "description": "What the agents should do." },
             },
             "required": ["idempotency_key", "host", "project", "pipeline", "request"],
             "additionalProperties": false,
@@ -642,6 +655,11 @@ fn result(status: StatusCode, value: Value) -> Value {
         value => value,
     };
     compact::envelope(&compact::fit(content), error)
+}
+
+#[cfg(test)]
+pub(super) fn result_for_test(value: &Value) -> Value {
+    result(StatusCode::OK, value.clone())
 }
 
 fn refuse(status: StatusCode, message: &str) -> (StatusCode, Value) {
@@ -818,23 +836,17 @@ async fn run(
             )
             .await
         }
-        "start_work" => {
-            let body = json!({
-                "idempotency_key": arg(args, "idempotency_key"),
-                "host": arg(args, "host"),
-                "project": arg(args, "project"),
-                "pipeline": arg(args, "pipeline"),
-                "request": arg(args, "request"),
-            });
-            route(
-                state,
-                headers,
-                Method::POST,
-                "/api/device/work",
-                Some(&body),
-            )
-            .await
+        "list_work_options" => {
+            let page = match Page::from_args(args) {
+                Ok(page) => page,
+                Err(message) => return refuse(StatusCode::BAD_REQUEST, &message),
+            };
+            let Some(host) = arg(args, "host") else {
+                return refuse(StatusCode::BAD_REQUEST, "host is required");
+            };
+            work_options(state, headers, host, page).await
         }
+        "start_work" => start(state, headers, args).await,
         _ => refuse(StatusCode::NOT_FOUND, "unknown tool"),
     }
 }
@@ -931,6 +943,83 @@ async fn hosts(
         |shown| json!({ "host": host, "agents": shown }),
     );
     (status, out)
+}
+
+/// `list_work_options`: the host's pipelines and project folders, as the
+/// phone's start form reads them, cut to what `start_work` takes.
+async fn work_options(
+    state: &AppState,
+    headers: &HeaderMap,
+    host: &str,
+    page: Page,
+) -> (StatusCode, Value) {
+    let path = format!("/api/device/work-options?host={}", segment(host));
+    let (status, options) = route(state, headers, Method::GET, &path, None).await;
+    if !status.is_success() {
+        return (status, options);
+    }
+    let mut out = compact::work_options(&options, page);
+    out["host"] = json!(host);
+    (status, out)
+}
+
+/// The device route's refusals of a `start_work` value a model can fix
+/// by choosing from `list_work_options`.
+const CHOOSE_AGAIN: [&str; 2] = [
+    "pipeline must be one of the host's pipelines",
+    "project must be one of the folders listed for this host",
+];
+
+/// `start_work`: `POST /api/device/work` as the phone sends it; when the
+/// route refuses the pipeline or project, the result also names the valid
+/// ones, so the model can retry with one of them.
+async fn start(state: &AppState, headers: &HeaderMap, args: &Value) -> (StatusCode, Value) {
+    let body = json!({
+        "idempotency_key": arg(args, "idempotency_key"),
+        "host": arg(args, "host"),
+        "project": arg(args, "project"),
+        "pipeline": arg(args, "pipeline"),
+        "request": arg(args, "request"),
+    });
+    let (status, mut answer) = route(
+        state,
+        headers,
+        Method::POST,
+        "/api/device/work",
+        Some(&body),
+    )
+    .await;
+    let refused = answer.get("error").and_then(Value::as_str);
+    let (Some(host), true) = (
+        arg(args, "host"),
+        status == StatusCode::BAD_REQUEST && refused.is_some_and(|e| CHOOSE_AGAIN.contains(&e)),
+    ) else {
+        return (status, answer);
+    };
+    let first = Page {
+        offset: 0,
+        limit: compact::MAX_LIMIT,
+    };
+    let (listed, options) = work_options(state, headers, host, first).await;
+    if listed.is_success() {
+        answer["valid_pipelines"] = options["pipelines"].as_array().map_or(Value::Null, |all| {
+            all.iter().map(|p| p["name"].clone()).collect()
+        });
+        answer["valid_projects"] = options["projects"].clone();
+        let mut hint = "retry start_work with a pipeline and a project exactly as listed here (list_work_options shows the pipelines' descriptions)".to_owned();
+        if let Some(next) = options.get("next_cursor") {
+            answer["pipelines_total"] = options["total"].clone();
+            answer["pipelines_next_cursor"] = next.clone();
+            hint.push_str(
+                "; for more pipelines call list_work_options with cursor = pipelines_next_cursor",
+            );
+        }
+        if let Some(count) = options.get("not_listable") {
+            answer["not_listable"] = count.clone();
+        }
+        answer["hint"] = json!(hint);
+    }
+    (status, answer)
 }
 
 /// One waiting item and the host section it is in.

@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - `tend init --component agent-mcp,agent-instructions,agent-skills` now covers the Antigravity CLI (`agy`): the `tend mcp` server in `~/.gemini/config/mcp_config.json` (an empty file counts as no servers), the collaboration entry point in `~/.gemini/GEMINI.md`, and the skill in `~/.gemini/config/skills/tend-collaboration`, with the same ownership, backup, uninstall, and `tend doctor` checks as Codex and Claude Code.
+- Access ▸ Devices suggests connecting ChatGPT or Claude. With `remote_mcp` on it shows the exact `/mcp` URL with a copy button, the three pairing steps and the guide; when this dashboard could serve it (token auth and an https public URL) it suggests adding `remote_mcp = true` under `[dashboard]`, dismissible. Home shows one dismissible tip pointing to Access while remote MCP is on and no ChatGPT or Claude is paired. `GET /api/devices` (operator only) gains `remote_mcp: {enabled, url, eligible}`. The public landing lists ChatGPT and Claude with a link to the guide.
+
+### Fixed
+- Remote MCP: a model can now find what `start_work` accepts. The new `list_work_options {host}` tool (operate) lists a host's project folders and its pipelines (exact name, one-line description; in pages), the same lists the phone's start form uses; `start_work` and `list_hosts` point to it, and a `start_work` refused for its pipeline or project now returns `valid_pipelines` and `valid_projects` to retry with. Names and folders are never shortened to fit. The device routes are unchanged.
 
 ### Documentation
 - README (English and Korean): a "Tend from ChatGPT or Claude" section, a row in What You Get, and links in More Docs. New Korean step-by-step guide `docs/REMOTE_MCP.ko.md`. `docs/REMOTE_MCP.md` covers ChatGPT's current Plugins form (10 KB PNG icon limit), example prompts, and a troubleshooting table. The `/mcp` browser page names ChatGPT Plugins.

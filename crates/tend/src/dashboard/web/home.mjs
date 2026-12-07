@@ -11,7 +11,7 @@ import { itemHash, linkedHostOf, linkedItemOf, reviewReturnTarget, safeHref } fr
 import { mountExplore } from "./explore.mjs";
 import { MESSAGES_PATH, messagesReturnPath } from "./messages-model.mjs";
 import { legacyLink } from "./legacy-link.mjs";
-import { openAccessManager } from "./operators-admin.mjs";
+import { ASSISTANT_TIP_KEY, assistantTipController, openAccessManager, remembered } from "./operators-admin.mjs";
 import { openShareManager } from "./sharing-admin.mjs";
 import { normalizeLogin, signInHref, signOut, TOKEN_KEY } from "./sign-in.mjs";
 import { checkBody, clearPending, dropPending, identityOf, loadPending, pendingEntry, putPending, reconcile } from "./pending-decisions.mjs";
@@ -3703,6 +3703,23 @@ function renderSettings() {
   box.replaceChildren(page);
 }
 
+/// Home's one tip: point an operator to Access when remote MCP is on and no
+/// ChatGPT or Claude is paired yet. Operators only; re-read at most once a
+/// minute, so pairing one hides it.
+const assistantTip = assistantTipController({
+  load: () => adminFetch("/api/devices", { method: "GET" }),
+  show: (shown) => { $("assistant-tip").hidden = !shown; },
+  isDismissed: () => remembered(ASSISTANT_TIP_KEY),
+});
+function checkAssistantTip(access) {
+  assistantTip.update(operatorAccess(access) && Boolean(access?.capabilities?.device_pairing));
+}
+
+function dismissAssistantTip() {
+  try { localStorage.setItem(ASSISTANT_TIP_KEY, "dismissed"); } catch { /* not remembered */ }
+  $("assistant-tip").hidden = true;
+}
+
 /// The admin dialogs' request helper:
 /// JSON in and out, the operator header on every call.
 async function adminFetch(path, options = {}) {
@@ -4040,6 +4057,7 @@ async function poll() {
   const accessNow = access.status === "fulfilled" ? access.value : null;
   narrowed ||= Boolean(state.data.access && (!accessNow || (state.data.access.write_authorized !== false && accessNow.write_authorized === false)));
   state.data.access = accessNow;
+  checkAssistantTip(accessNow);
   if (accessNow && operatorAccess(accessNow)) openKept(accessNow);
   else if (access.status === "rejected" && access.reason.auth && decisions.status === "fulfilled" && decisions.value) openKept(null, true);
   $("status").textContent = state.connection === "failed" ? S.disconnected : "";
@@ -4409,6 +4427,12 @@ export function start() {
   } catch {
     // ignore
   }
+  $("assistant-tip-dismiss").addEventListener("click", dismissAssistantTip);
+  $("assistant-tip-open").addEventListener("click", () => {
+    dismissAssistantTip();
+    const access = state.data.access;
+    openAccessManager(adminFetch, { login: Boolean(access?.login?.available), devices: true, workStart: Boolean(access?.capabilities?.work_start) });
+  });
   $("linked-review-host").addEventListener("click", () => {
     const host = linkedHostOf(window.location.hash);
     if (!host) return;

@@ -409,6 +409,7 @@ body[data-view="landing"] {
 }
 .landing .l-surface code { justify-self: start; background: none; padding: 0; color: var(--l-accent); font-size: 13.5px; font-weight: 600; }
 .l-surface span { color: var(--l-ink-2); font-size: 14.5px; }
+.l-surface code a { color: inherit; }
 
 .l-support {
   display: grid;

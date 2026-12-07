@@ -246,6 +246,26 @@ impl DashboardConfig {
             remote_mcp_origin: None,
         }
     }
+
+    /// The origin remote MCP would serve under if `remote_mcp = true` were
+    /// set: the same rule [`remote_mcp_origin`] enforces at startup (token
+    /// auth, a token, an https public URL from sign-in or sharing). Lets the
+    /// Access page suggest turning it on only where it would work.
+    #[cfg(feature = "dashboard")]
+    pub(in crate::dashboard) fn remote_mcp_candidate_origin(&self) -> Option<String> {
+        if !matches!(self.auth, DashboardAuthMode::Token) || self.token.is_none() {
+            return None;
+        }
+        self.login
+            .as_ref()
+            .map(super::operator::LoginConfig::public_origin)
+            .or_else(|| {
+                self.sharing
+                    .as_ref()
+                    .map(super::sharing::SharingConfig::origin)
+            })
+            .filter(|origin| origin.starts_with("https://"))
+    }
 }
 
 /// The origin `remote_mcp` serves under. Remote MCP clients are paired
