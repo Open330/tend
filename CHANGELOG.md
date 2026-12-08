@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.65] - 2026-12-08
+
+### Security
+- serde_json 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650). A crafted `RawValue` payload bypassed serde_json's nesting limit and could overflow the stack; the public remote MCP endpoint and the dashboard parse untrusted JSON.
+
 ## [0.10.64] - 2026-12-08
 
 ### Added
