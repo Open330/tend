@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.68] - 2026-12-08
+
+### Fixed
+- A peer request to a Worker that is still starting is no longer lost or delivered to the wrong process. The request is saved in the mailbox before the Worker is spawned, addressed by a verified launch grant until the intended session claims it, and bound to that Worker once its process is observable (also after a daemon restart). Terminal wakes recheck the launch, room, endpoint and readiness under the input guard; a replacement process receives no input. Held Workers are re-observed after Idle events and at reconciliation (the probe writes no keys); providers without a startup probe keep their Idle gate. Accepted or uncertain dispatches return the exact request id, repeated unkeyed calls reuse the active request for the same launch, and requests expire after a definite launch failure or a path conflict. A receipt reports held, unknown or the recorded delivery state; storage alone is not reported as terminal input.
+
 ## [0.10.67] - 2026-12-08
 
 ### Fixed
