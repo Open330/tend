@@ -7,9 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.66] - 2026-12-08
+
 ### Changed
 - `tools/list` is about a third smaller (30,053 → 20,184 bytes, −33%). Codex sends the whole list with every model request, so tool and parameter descriptions are cut to the calling contract, and the advertised `task_contract`/`report` schemas drop length and pattern limits the daemon checks itself. `tend_request_attention` no longer advertises the derived `thread_id`/`workspace_id`/`work_id`/`run_id` (still accepted), which a skipped branch had left listed. A test holds the list under 21,000 bytes.
 - A repeat `tend_guide` in the same conversation returns only the live room state when the guardrails are unchanged (`static_guide.unchanged`); `refresh=true` returns the full guide. One Codex session had read the ~6.5 KB guide 92 times.
+- Fleet decision-queue reads carry the last queue's token; a relay whose queue hasn't changed answers `decision_queue_unchanged` instead of resending it (Home rebuilds, `/api/decisions` and the push sender re-fetched an unchanged ~46 KB queue thousands of times an hour). Old relays still send the full queue. Concurrent reads of the same page each answer from the queue they asked about, so a queue changing mid-flight no longer errors.
+- `tend mcp` stops resending a reply body the same conversation already received (`reply.body_omitted`, re-read with `include_body=true`), keyed only by the host's conversation id, and trims envelope fields (caller's own `from`, room/socket copies, closed-request diagnostics). A reply from a call that ran past 3 seconds (the host may have abandoned it) isn't counted as seen.
+- The Stop hook no longer re-reminds a claimant that reported progress in the last 30 minutes; reminder text names ids and sender inline. A claimant that reports progress and then goes quiet is still escalated as `reply_overdue` after the quiet window.
+
+### Fixed
+- macOS Home's Finished cards show when the work last turned, not when a hook last refreshed its state, matching the age group they're filed under.
 
 ## [0.10.65] - 2026-12-08
 
