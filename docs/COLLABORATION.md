@@ -201,7 +201,9 @@ the intended pattern. Neither is a recipient that posted a progress update
 (`tend_update_request`) within the last 30 minutes: the reminder asks a
 recipient still working to post one, so reminding it again right after costs a
 full-context turn for nothing; that update also keeps it from `reply_overdue`
-until the 30 minutes pass. Every `Stop` without a reply is recorded
+until the 30 minutes pass. A `Stop` held back this way counts as a reminder
+for `reply_overdue` (`turn_offer.reminder_held_at`), so a recipient that posts
+progress and then goes quiet is still escalated after the window. Every `Stop` without a reply is recorded
 (`turn_offer.unanswered_stop_at`); seeing the recipient work or take a new
 prompt clears it, so an Idle inferred by a timeout never counts. If, after at
 least one reminder, the recipient is still Idle five minutes after its latest

@@ -1715,6 +1715,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_recipient_that_reports_progress_then_goes_quiet_is_still_overdue() {
+        use crate::collaboration::turn_offer::{TurnBoundaryEvent, OFFER_BACKOFF, PROGRESS_QUIET};
+        let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+        let (sender, coordinator) = actor("%1", "sender").await;
+        let (recipient, mut peer) = actor("%2", "peer").await;
+        let request = mailbox
+            .create(
+                sender.clone(),
+                recipient.clone(),
+                NewRequest {
+                    body: "long review".into(),
+                    ..NewRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        mailbox.claim_by_id(&recipient, &request.id).await.unwrap();
+        // Progress before the first Stop: that Stop is never reminded, and
+        // the claimant then stays Idle with no further Stop.
+        mailbox
+            .update_request(&recipient, &request.id, "on it".into())
+            .await
+            .unwrap();
+        peer.state = AgentState::Idle;
+        assert!(mailbox
+            .offer_turn_boundary(&recipient, TurnBoundaryEvent::Stop, None, None)
+            .await
+            .unwrap()
+            .is_empty());
+        age_reminders(&mailbox, OFFER_BACKOFF).await;
+        let agents = [coordinator.clone(), peer.clone()];
+        mailbox.reconcile_peer_interruptions(&agents).await.unwrap();
+        assert!(!mailbox
+            .get_for(&sender, &request.id)
+            .await
+            .unwrap()
+            .peer_interrupted());
+        {
+            let mut requests = mailbox.requests.write().await;
+            for update in &mut requests.get_mut(&request.id).unwrap().updates {
+                update.at -= PROGRESS_QUIET;
+            }
+        }
+        mailbox.reconcile_peer_interruptions(&agents).await.unwrap();
+        let held = mailbox.get_for(&sender, &request.id).await.unwrap();
+        assert_eq!(
+            held.interruption.as_ref().map(|i| i.reason.as_str()),
+            Some("reply_overdue"),
+            "a claim must not be silently abandoned after the quiet window"
+        );
+    }
+
+    #[tokio::test]
     async fn a_reminded_recipient_that_stays_idle_without_replying_is_interrupted() {
         use crate::collaboration::turn_offer::{TurnBoundaryEvent, OFFER_BACKOFF};
         let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
