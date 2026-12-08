@@ -8,6 +8,7 @@ fn pane(id: &str, window: &str, work: Option<&str>, role: Option<&str>) -> PaneI
         session_group: None,
         agent_program: None,
         worker_launch_id: None,
+        worker_input_readiness: None,
         agent_role: role.map(str::to_string),
         agent_alias: None,
         workspace_id: work.map(|_| "webapp".to_string()),

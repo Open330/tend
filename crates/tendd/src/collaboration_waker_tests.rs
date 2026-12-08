@@ -27,6 +27,53 @@ fn a_pending_request_is_offered_only_to_its_own_room() {
     assert_eq!(found, Some(launched));
 }
 
+#[tokio::test]
+async fn a_worker_with_an_idle_row_cannot_receive_a_wake_until_startup_is_ready() {
+    let store = tend::Store::shared();
+    add_agent(&store, "%1", "sender", AgentKind::ClaudeCode).await;
+    add_agent(&store, "%2", "worker", AgentKind::Codex).await;
+    let sender_pane = collaboration_pane("%1", "0");
+    let mut worker_pane = collaboration_pane("%2", "1");
+    worker_pane.worker_launch_id = Some("launch-1".into());
+    worker_pane.agent_program = Some("codex".into());
+    let participants = tend::collaboration::participants_from(
+        &store.snapshot().await,
+        &[sender_pane.clone(), worker_pane.clone()],
+    );
+    let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+    authorize_test_workers(&mailbox, &participants).await;
+    let sender = participants.iter().find(|p| p.pane == "%1").unwrap();
+    let worker = participants.iter().find(|p| p.pane == "%2").unwrap();
+    assert_eq!(worker.state, tend::AgentState::Idle);
+    let request = mailbox
+        .create(
+            sender.clone(),
+            worker.clone(),
+            NewRequest {
+                body: "review the worker change".into(),
+                ..NewRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    let sends = Arc::new(Mutex::new(Vec::new()));
+    for readiness in ["pending", "blocked", "ready"] {
+        worker_pane.worker_input_readiness = Some(readiness.into());
+        let backend: tend::SharedBackend = Arc::new(CollaborationWakeBackend {
+            panes: vec![sender_pane.clone(), worker_pane.clone()],
+            sends: sends.clone(),
+        });
+        wake_idle_collaboration_peers(&mailbox, &store, &[backend]).await;
+        if readiness != "ready" {
+            assert!(sends.lock().unwrap().is_empty(), "{readiness:?}");
+            assert_eq!(mailbox.pending_unnotified().await.len(), 1);
+        }
+    }
+    let sends = sends.lock().unwrap();
+    assert_eq!(sends.len(), 2, "one wake and one Enter: {sends:?}");
+    assert!(sends[0].1.contains(&request.id));
+}
+
 /// The junia case: a coordinator's review request to a window's reviewer
 /// whose pane was replaced before it was delivered. Addressed by role,
 /// it follows to the new reviewer in the same work; nothing is sent to
@@ -1599,12 +1646,13 @@ async fn a_sender_busy_again_since_the_scan_gets_no_reply_wake() {
 
         let sends = Arc::new(Mutex::new(Vec::new()));
         let backend: tend::SharedBackend = Arc::new(CollaborationWakeBackend {
-            panes,
+            panes: panes.clone(),
             sends: sends.clone(),
         });
         wake_senders_of_ready_replies(
             &mailbox,
             &participants,
+            &panes,
             std::slice::from_ref(&backend),
             replies,
             &mut HashSet::new(),
@@ -2206,12 +2254,13 @@ async fn a_moved_sender_receives_its_reply_at_its_current_pane() {
     let participants = worker_participants(&store.snapshot().await, &panes);
     let sends = Arc::new(Mutex::new(Vec::new()));
     let backend: tend::SharedBackend = Arc::new(CollaborationWakeBackend {
-        panes,
+        panes: panes.clone(),
         sends: sends.clone(),
     });
     wake_senders_of_ready_replies(
         &mailbox,
         &participants,
+        &panes,
         &[backend],
         mailbox.pending_reply_unnotified().await,
         &mut HashSet::new(),

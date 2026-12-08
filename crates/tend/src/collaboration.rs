@@ -5722,6 +5722,28 @@ pub fn resolve_pending_pane_target(
     Ok(pending)
 }
 
+/// Respect startup observations on the exact endpoint used for a terminal
+/// wake. An older or unavailable inventory leaves the usual Idle gate in charge.
+#[must_use]
+pub fn peer_input_ready(to: &Participant, panes: &[PaneInfo]) -> bool {
+    let Some(pane) = unique_pane(&to.pane, to.socket.as_deref(), panes) else {
+        return true;
+    };
+    if let (Some(actual), Some(expected)) = (pane.socket.as_deref(), to.socket.as_deref()) {
+        if !crate::backend::pane_endpoints_match(Some(&to.pane), actual, expected) {
+            return true;
+        }
+    }
+    let Some(readiness) = pane.worker_input_readiness.as_deref() else {
+        return true;
+    };
+    crate::worker_startup::allows_peer_input(
+        pane.worker_launch_id.as_deref().unwrap_or_default(),
+        pane.agent_program.as_deref().unwrap_or_default(),
+        readiness,
+    )
+}
+
 /// The recipient to deliver a *pending* request to, or `None` while the pane
 /// is not ready for input.
 ///
@@ -5744,7 +5766,7 @@ pub fn pending_recipient_ready(
     agents: &[Agent],
     panes: &[PaneInfo],
 ) -> Option<Participant> {
-    if !is_pending_session(&to.agent_session_id) {
+    if !is_pending_session(&to.agent_session_id) || !peer_input_ready(to, panes) {
         return None;
     }
     let pane = unique_pane(&to.pane, to.socket.as_deref(), panes)?;
@@ -7338,6 +7360,7 @@ mod tests {
             session_group: None,
             agent_program: None,
             worker_launch_id: None,
+            worker_input_readiness: None,
             agent_role: None,
             agent_alias: None,
             workspace_id: None,
@@ -7367,6 +7390,7 @@ mod tests {
         PaneInfo {
             agent_program: None,
             worker_launch_id: None,
+            worker_input_readiness: None,
             agent_role: Some(role.into()),
             agent_alias: Some(alias.into()),
             ..pane_info(pane_id)
@@ -7591,7 +7615,7 @@ mod tests {
         let sender = participant("%1", "sender");
         let mut launched = pane_info("%2");
         launched.agent_role = Some("peer".into());
-        let panes = vec![pane_info("%1"), launched];
+        let mut panes = vec![pane_info("%1"), launched];
         let agents = store.snapshot().await;
         let pending = resolve_pending_pane_target(
             &sender,
@@ -7608,6 +7632,14 @@ mod tests {
         let ready = pending_recipient_ready(&pending, &agents, &panes).expect("idle pane delivers");
         assert!(ready.same_endpoint(&pending), "identity must stay pinned");
         assert_eq!(ready.state, AgentState::Idle);
+
+        panes[1].worker_launch_id = Some("launch-1".into());
+        panes[1].agent_program = Some("codex".into());
+        assert!(pending_recipient_ready(&pending, &agents, &panes).is_some());
+        panes[1].worker_input_readiness = Some("blocked".into());
+        assert!(pending_recipient_ready(&pending, &agents, &panes).is_none());
+        panes[1].worker_input_readiness = Some("ready".into());
+        assert!(pending_recipient_ready(&pending, &agents, &panes).is_some());
 
         // The startup gate — screen detection's whole reason for covering
         // codex — must hold delivery rather than answer the question.

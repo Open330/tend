@@ -202,6 +202,7 @@ fn current_pane_info_from(
         session_group: None,
         agent_program: None,
         worker_launch_id: None,
+        worker_input_readiness: None,
         agent_role: None,
         agent_alias: None,
         workspace_id: None,

@@ -148,6 +148,7 @@ pub(crate) fn collaboration_pane(pane_id: &str, pane_index: &str) -> PaneInfo {
         session_group: None,
         agent_program: None,
         worker_launch_id: None,
+        worker_input_readiness: None,
         agent_role: None,
         agent_alias: None,
         workspace_id: None,

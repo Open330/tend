@@ -255,6 +255,9 @@ async fn wake_idle_collaboration_peers_with_inflight(
 
     let mut ready_pending = std::collections::HashMap::new();
     for request in requests {
+        if !tend::collaboration::peer_input_ready(&request.to, &panes) {
+            continue;
+        }
         if request.review_can_wake() {
             let wake_key = collaboration_wake_key(&request.to);
             if !wake_inflight.contains(&wake_key)
@@ -321,6 +324,7 @@ async fn wake_idle_collaboration_peers_with_inflight(
     wake_senders_of_ready_replies(
         collaboration,
         &participants,
+        &panes,
         backends,
         replies,
         wake_inflight,
@@ -497,6 +501,7 @@ async fn follow_vanished_senders(
 async fn wake_senders_of_ready_replies(
     collaboration: &CollaborationStore,
     participants: &[tend::collaboration::Participant],
+    panes: &[tend::tmux::PaneInfo],
     backends: &[tend::SharedBackend],
     replies: Vec<CollaborationRequest>,
     wake_inflight: &mut HashSet<(String, Option<String>, String)>,
@@ -507,6 +512,9 @@ async fn wake_senders_of_ready_replies(
         let Some(sender) = idle_collaboration_participant(participants, &request.from) else {
             continue;
         };
+        if !tend::collaboration::peer_input_ready(sender, panes) {
+            continue;
+        }
         let wake_key = collaboration_wake_key(sender);
         if !senders.contains(&wake_key) {
             senders.push(wake_key);
