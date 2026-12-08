@@ -15,6 +15,7 @@ use time::OffsetDateTime;
 
 pub const WORKER_SPAWN_CAPABILITY: &str = "collaboration_worker_spawn_v1";
 pub const WORKER_SPAWN_RELEASE_CAPABILITY: &str = "collaboration_worker_spawn_release_v1";
+pub const WORKER_SPAWN_MAILBOX_CAPABILITY: &str = "collaboration_worker_spawn_mailbox_v1";
 const LEASE_SECONDS: i64 = 30;
 const CLOSED_RETENTION_DAYS: i64 = 7;
 
@@ -96,6 +97,8 @@ pub enum WorkerSpawnAcquisition {
         pane: Option<String>,
         socket: Option<String>,
         detail: Option<String>,
+        #[serde(default)]
+        owned_by_caller: bool,
         /// A fenced pending pane, never a promoted real primary session.
         peer: Option<Participant>,
     },
@@ -206,6 +209,7 @@ pub(super) fn load_spawns(
         .map(|row| Ok(serde_json::from_str(&row?)?))
         .collect::<Result<_, CollaborationError>>()?;
     drop(statement);
+    let mut pruned = std::collections::HashSet::new();
     for record in &mut records {
         if record.phase != WorkerSpawnPhase::Failed
             && record
@@ -219,18 +223,187 @@ pub(super) fn load_spawns(
                 params![record.launch_id, serde_json::to_string(record)?],
             )?;
         }
-        if record.expired_history() {
+        // Keep the close as recovery evidence if the daemon stopped before
+        // expiring a saved request from this launch.
+        if record.expired_history()
+            && !connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM collaboration_requests
+                  WHERE to_agent_session_id = ?1 AND status = 'queued')",
+                [super::pending_launch_session_id(&record.launch_id)],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
             connection.execute(
                 "DELETE FROM collaboration_worker_spawns WHERE id=?1",
                 [&record.launch_id],
             )?;
+            pruned.insert(record.launch_id.clone());
         }
     }
-    records.retain(|r| !r.expired_history());
+    records.retain(|record| !pruned.contains(&record.launch_id));
     Ok(records)
 }
 
 impl CollaborationStore {
+    async fn expire_closed_worker_requests(
+        &self,
+        record: &WorkerSpawnRecord,
+    ) -> Result<(), CollaborationError> {
+        if record.phase != WorkerSpawnPhase::Failed {
+            return Ok(());
+        }
+        let _transaction = self.transaction_lock.lock().await;
+        let session = super::pending_launch_session_id(&record.launch_id);
+        let expired: Vec<_> = self
+            .requests
+            .read()
+            .await
+            .values()
+            .filter(|request| {
+                request.status == super::RequestStatus::Queued
+                    && request.to.agent_session_id == session
+                    && request.claimed_at.is_none()
+                    && request.notified_at.is_none()
+                    && request.wake_delivery.is_none()
+            })
+            .map(|request| {
+                let mut request = request.clone();
+                request.expire_worker_delivery(
+                    record.detail.as_deref().unwrap_or("worker launch closed"),
+                );
+                request
+            })
+            .collect();
+        if !expired.is_empty() {
+            self.commit_request_rows(&expired).await?;
+            self.publish_change();
+        }
+        Ok(())
+    }
+
+    /// Retire saved requests after a definite launch failure, including a
+    /// daemon restart between persisting the close and expiring its requests.
+    pub async fn reconcile_saved_worker_requests(&self) -> Result<(), CollaborationError> {
+        let pending: std::collections::HashSet<_> = self
+            .requests
+            .read()
+            .await
+            .values()
+            .filter(|request| request.status == super::RequestStatus::Queued)
+            .filter_map(|request| {
+                request
+                    .to
+                    .agent_session_id
+                    .strip_prefix(super::PENDING_LAUNCH_PREFIX)
+                    .map(str::to_owned)
+            })
+            .collect();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let now = OffsetDateTime::now_utc();
+        let mut records = self.worker_spawns.lock().await;
+        for record in records.iter_mut() {
+            if !pending.contains(&record.launch_id) {
+                continue;
+            }
+            let stopped =
+                if record.phase == WorkerSpawnPhase::Requested && record.lease_until <= now {
+                    Some("reservation expired before Begin")
+                } else if let Some(fence) = record
+                    .fence
+                    .clone()
+                    .filter(|_| record.phase != WorkerSpawnPhase::Failed)
+                {
+                    tokio::task::spawn_blocking(move || fence.definitely_exited())
+                        .await
+                        .unwrap_or(false)
+                        .then_some("observed worker process exited")
+                } else {
+                    None
+                };
+            if let Some(reason) = stopped {
+                let mut closed = record.clone();
+                closed.close(reason.into());
+                self.persist_spawn(&closed)?;
+                *record = closed;
+            }
+            self.expire_closed_worker_requests(record).await?;
+        }
+        Ok(())
+    }
+
+    /// Only the session that reserved this launch can queue work before its
+    /// physical pane exists.
+    pub(crate) async fn reserved_worker_recipient(
+        &self,
+        owner: &Participant,
+        launch_id: &str,
+    ) -> Result<Participant, CollaborationError> {
+        let records = self.worker_spawns.lock().await;
+        let record = records
+            .iter()
+            .find(|record| {
+                !owner.console
+                    && record.launch_id == launch_id
+                    && record.owner.same_session(owner)
+                    && record.room == owner.room
+                    && record.phase != WorkerSpawnPhase::Failed
+                    && (record.phase != WorkerSpawnPhase::Requested
+                        || record.lease_until > OffsetDateTime::now_utc())
+            })
+            .ok_or_else(|| CollaborationError::UnknownTarget(format!("reservation:{launch_id}")))?;
+        let mut recipient = owner.clone();
+        recipient.agent_session_id = super::pending_launch_session_id(launch_id);
+        recipient.verified_launch_id = Some(launch_id.to_owned());
+        recipient.agent_kind = record.agent_kind;
+        recipient.launch_purpose = LaunchPurpose::Worker;
+        recipient.state = AgentState::Starting;
+        recipient.pane.clear();
+        recipient.socket = None;
+        recipient.alias = None;
+        recipient.roles = vec![record.role.clone()];
+        Ok(recipient)
+    }
+
+    /// Join saved requests to their verified worker when the process becomes
+    /// observable. Running from the inventory pass also covers restart.
+    pub(crate) async fn bind_reserved_worker_requests(&self, participants: &[Participant]) {
+        if !participants.iter().any(|p| p.verified_launch_id.is_some()) {
+            return;
+        }
+        let queued: Vec<_> = self
+            .requests
+            .read()
+            .await
+            .values()
+            .filter(|r| {
+                r.status == super::RequestStatus::Queued
+                    && r.to.pane.is_empty()
+                    && r.to
+                        .agent_session_id
+                        .starts_with(super::PENDING_LAUNCH_PREFIX)
+            })
+            .map(|r| (r.id.clone(), r.to.clone()))
+            .collect();
+        for (id, pending) in queued {
+            let Some(launch) = pending.verified_launch_id.as_deref() else {
+                continue;
+            };
+            let Ok(recipient) = super::resolve_launch_target(
+                &pending,
+                launch,
+                participants,
+                crate::config::CollaborationScope::Window,
+            ) else {
+                continue;
+            };
+            if let Err(error) = self.rebind_recipient(&id, &pending, recipient).await {
+                tracing::warn!(request_id = id, %error, "joining a saved request to its worker failed");
+            }
+        }
+    }
+
     pub(super) fn close_drained_spawn(
         &self,
         record: &mut WorkerSpawnRecord,
@@ -303,6 +476,7 @@ impl CollaborationStore {
 
     /// The separate spawn mutex serializes acquisition across every IPC client.
     /// Never hold the mailbox transaction lock while observing a CLI process.
+    #[allow(clippy::too_many_lines)] // capacity and launch expiry share this transaction order
     pub async fn acquire_worker_spawn(
         &self,
         caller: &Participant,
@@ -321,6 +495,12 @@ impl CollaborationStore {
             let _transaction = self.transaction_lock.lock().await;
             self.admit_worker_work(caller).await?;
         }
+        for record in records
+            .iter()
+            .filter(|record| record.phase == WorkerSpawnPhase::Failed)
+        {
+            self.expire_closed_worker_requests(record).await?;
+        }
         self.prune_closed_spawns(&mut records)?;
         // Availability may have changed after this client's inventory scan.
         // Drain acquisition shares this spawn mutex, so refresh inside it.
@@ -337,6 +517,7 @@ impl CollaborationStore {
                 .await?;
             self.persist_spawn(&updated)?;
             *record = updated;
+            self.expire_closed_worker_requests(record).await?;
         }
         // Busy workers remain reusable: only Error/Stopped are excluded.
         let peer = participants
@@ -385,6 +566,7 @@ impl CollaborationStore {
                 socket: record.socket.clone(),
                 detail: record.detail.clone(),
                 peer: pending_worker(record, participants, panes),
+                owned_by_caller: record.owner.same_session(caller),
             });
         }
         let launch_id = uuid::Uuid::new_v4().to_string();
@@ -512,6 +694,7 @@ impl CollaborationStore {
         }
         self.persist_spawn(&updated)?;
         *record = updated;
+        self.expire_closed_worker_requests(record).await?;
         self.publish_change();
         Ok(())
     }
@@ -601,6 +784,7 @@ impl CollaborationStore {
         updated.close(format!("released: {reason}"));
         self.persist_spawn(&updated)?;
         *record = updated;
+        self.expire_closed_worker_requests(record).await?;
         self.publish_change();
         Ok(())
     }
@@ -896,6 +1080,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_expired_reservation_closes_its_saved_request_before_replacement() {
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let owner = caller();
+        let first = ticket(acquire(&store, None).await);
+        let mut other = owner.clone();
+        other.agent_session_id = "other".into();
+        assert!(store
+            .reserved_worker_recipient(&other, &first.launch_id)
+            .await
+            .is_err());
+        let target = store
+            .reserved_worker_recipient(&owner, &first.launch_id)
+            .await
+            .unwrap();
+        let saved = store
+            .create(
+                owner.clone(),
+                target,
+                super::super::NewRequest {
+                    body: "saved before start".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        expire(&store).await;
+        store.reconcile_saved_worker_requests().await.unwrap();
+        assert_eq!(
+            store.peek_for(&owner, &saved.id).await.unwrap().status,
+            super::super::RequestStatus::Expired
+        );
+        let next = ticket(acquire(&store, None).await);
+        assert_ne!(first.launch_id, next.launch_id);
+    }
+
+    #[tokio::test]
+    async fn a_saved_execute_request_expires_if_binding_would_overlap_another_worker() {
+        use crate::collaboration::{NewRequest, RequestStatus, WorkMode};
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = |name| dir.path().join(name).to_string_lossy().into_owned();
+        let mut owner = caller();
+        owner.cwd = Some(cwd("initial"));
+        let launch = ticket(acquire(&store, None).await);
+        let target = store
+            .reserved_worker_recipient(&owner, &launch.launch_id)
+            .await
+            .unwrap();
+        let input = NewRequest {
+            body: "edit".into(),
+            work_mode: WorkMode::Execute,
+            paths: vec!["src".into()],
+            ..Default::default()
+        };
+        let awaiting = store
+            .create(owner.clone(), target, input.clone())
+            .await
+            .unwrap();
+        let mut competing = owner.clone();
+        competing.pane = "%8".into();
+        competing.agent_session_id = "other-worker".into();
+        competing.cwd = Some(cwd("actual"));
+        let overlap = store.create(owner.clone(), competing, input).await.unwrap();
+        let mut launched = owner.clone();
+        launched.pane = "%2".into();
+        launched.agent_session_id = "worker".into();
+        launched.agent_kind = AgentKind::Codex;
+        launched.launch_purpose = LaunchPurpose::Worker;
+        launched.verified_launch_id = Some(launch.launch_id);
+        launched.cwd = Some(cwd("actual"));
+        store.bind_reserved_worker_requests(&[launched]).await;
+        let result = store.peek_for(&owner, &awaiting.id).await.unwrap();
+        assert_eq!(result.status, RequestStatus::Expired);
+        assert!(result.updates[0].body.contains(&overlap.id));
+    }
+
+    #[tokio::test]
     async fn concurrent_provider_and_role_calls_share_one_launch() {
         let store = CollaborationStore::in_memory(CollaborationOptions::default());
         let (provider, role) =
@@ -1068,6 +1329,83 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         (child, pane)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_saved_request_binds_after_restart_only_with_the_committed_grant() {
+        use crate::collaboration::{CollaborationQuery, MailboxScope, NewRequest, RequestMailbox};
+        let dir = tempfile::tempdir().unwrap();
+        let options = CollaborationOptions {
+            path: Some(dir.path().join("launch.sqlite3")),
+            ..Default::default()
+        };
+        let store = CollaborationStore::load(options.clone()).await.unwrap();
+        let owner = caller();
+        let first = ticket(acquire(&store, None).await);
+        let virtual_recipient = store
+            .reserved_worker_recipient(&owner, &first.launch_id)
+            .await
+            .unwrap();
+        let input = NewRequest {
+            body: "saved before physical start".into(),
+            dispatch_id: Some(uuid::Uuid::new_v4().to_string()),
+            ..Default::default()
+        };
+        let saved = store
+            .create(owner.clone(), virtual_recipient.clone(), input.clone())
+            .await
+            .unwrap();
+        store
+            .update_worker_spawn(&owner, &first.launch_id, WorkerSpawnAction::Begin, &[])
+            .await
+            .unwrap();
+        let (_child, pane) = worker_pane(&first.launch_id);
+        let panes = [pane.clone()];
+        let mut replacement = pane_participant(&pane, pane.socket.clone(), None);
+        replacement.agent_session_id = "other-worker".into();
+        replacement.verified_launch_id = Some(first.launch_id.clone());
+        assert!(store.claim_by_id(&replacement, &saved.id).await.is_err());
+        assert!(store
+            .query_for(
+                &replacement,
+                RequestMailbox::Incoming,
+                MailboxScope::Caller,
+                &CollaborationQuery::default()
+            )
+            .await
+            .unwrap()
+            .requests
+            .is_empty());
+        store.enrich_launch_purposes(&mut Vec::new(), &panes).await;
+        assert!(store
+            .peek_for(&owner, &saved.id)
+            .await
+            .unwrap()
+            .to
+            .pane
+            .is_empty());
+        store
+            .update_worker_spawn(
+                &owner,
+                &first.launch_id,
+                WorkerSpawnAction::Observe {
+                    pane: pane.pane_id.clone(),
+                    socket: pane.socket.clone(),
+                },
+                &panes,
+            )
+            .await
+            .unwrap();
+        drop(store);
+
+        let store = CollaborationStore::load(options).await.unwrap();
+        store.enrich_launch_purposes(&mut Vec::new(), &panes).await;
+        let bound = store.peek_for(&owner, &saved.id).await.unwrap();
+        assert_eq!(bound.to.pane, pane.pane_id);
+        assert_eq!(bound.to.verified_launch_id, Some(first.launch_id));
+        let replay = store.create(owner, virtual_recipient, input).await.unwrap();
+        assert_eq!(replay.id, saved.id);
     }
 
     #[cfg(target_os = "linux")]

@@ -7,6 +7,7 @@
 use super::*;
 use tend::collaboration::protected_review::Route as ReviewRoute;
 
+#[allow(clippy::too_many_lines)] // one event loop coordinates wakes and startup observations
 pub(super) fn spawn_collaboration_waker_task(
     cfg: &Config,
     collaboration: Arc<CollaborationStore>,
@@ -53,6 +54,9 @@ pub(super) fn spawn_collaboration_waker_task(
         ));
         reconcile.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         reconcile.tick().await;
+        let mut startup_probe = tokio::task::JoinSet::new();
+        let mut probe_cursor = 0usize;
+        let mut last_startup_probe = None;
         loop {
             let should_scan = tokio::select! {
                 changed = mailbox_changes.changed() => {
@@ -64,6 +68,17 @@ pub(super) fn spawn_collaboration_waker_task(
                 transition = agent_transitions.recv() => match transition {
                     Ok(transition) => {
                         let should_scan = transition.to == tend::AgentState::Idle;
+                        if should_scan && wake_enabled && startup_probe.is_empty()
+                            && last_startup_probe.is_none_or(|at: tokio::time::Instant| at.elapsed() >= std::time::Duration::from_secs(5))
+                        {
+                            if let Some(pane) = transition.agent.pane.clone() {
+                                last_startup_probe = Some(tokio::time::Instant::now());
+                                startup_probe.spawn(probe_held_worker(
+                                    collaboration.clone(), store.clone(), backends.clone(), 0,
+                                    Some((pane, transition.agent.tmux_socket.clone())),
+                                ));
+                            }
+                        }
                         if matches!(
                             transition.to,
                             tend::AgentState::Idle
@@ -89,7 +104,20 @@ pub(super) fn spawn_collaboration_waker_task(
                     // path if that event was lost; the authoritative state
                     // snapshot below still refuses non-idle recipients.
                     wake_inflight.clear();
+                    if let Err(error) = collaboration.reconcile_saved_worker_requests().await {
+                        tracing::warn!(%error, "retiring a closed worker's saved requests failed");
+                    }
+                    if wake_enabled && startup_probe.is_empty() {
+                        last_startup_probe = Some(tokio::time::Instant::now());
+                        startup_probe.spawn(probe_held_worker(
+                            collaboration.clone(), store.clone(), backends.clone(), probe_cursor, None,
+                        ));
+                        probe_cursor = probe_cursor.wrapping_add(1);
+                    }
                     true
+                },
+                result = startup_probe.join_next(), if !startup_probe.is_empty() => {
+                    matches!(result, Some(Ok(true)))
                 },
                 _ = shutdown_rx.recv() => break,
             };
@@ -120,6 +148,105 @@ pub(super) fn spawn_collaboration_waker_task(
             }
         }
     }))
+}
+
+/// One observational probe per reconciliation tick. Keep the slow terminal
+/// check off the waker and rotate across held launches.
+async fn probe_held_worker(
+    collaboration: Arc<CollaborationStore>,
+    store: tend::SharedStore,
+    backends: Vec<tend::SharedBackend>,
+    cursor: usize,
+    focus: Option<(String, Option<String>)>,
+) -> bool {
+    let requests: Vec<_> = collaboration
+        .pending_unnotified()
+        .await
+        .into_iter()
+        .filter(|request| {
+            request.to.verified_launch_id.is_some()
+                && focus.as_ref().is_none_or(|(pane, socket)| {
+                    &request.to.pane == pane && &request.to.socket == socket
+                })
+        })
+        .collect();
+    if requests.is_empty() {
+        return false;
+    }
+    let agents = store.snapshot().await;
+    let listed = backends.clone();
+    let (panes, mut participants) = tokio::task::spawn_blocking(move || {
+        let panes: Vec<_> = listed
+            .iter()
+            .flat_map(|backend| backend.list_panes())
+            .collect();
+        let participants = tend::collaboration::participants_from(&agents, &panes);
+        (panes, participants)
+    })
+    .await
+    .unwrap_or_default();
+    collaboration
+        .enrich_launch_purposes(&mut participants, &panes)
+        .await;
+    let mut candidates: Vec<_> = participants
+        .iter()
+        .filter_map(|peer| {
+            let launch_id = peer.verified_launch_id.as_deref()?;
+            let pane = panes.iter().find(|pane| {
+                pane.pane_id == peer.pane
+                    && pane.socket == peer.socket
+                    && pane.worker_launch_id.as_deref() == Some(launch_id)
+                    && pane.worker_input_readiness.as_deref() == Some("blocked")
+            })?;
+            requests
+                .iter()
+                .any(|request| tend::collaboration::addresses(&request.to, peer))
+                .then_some((launch_id, peer, pane))
+        })
+        .collect();
+    candidates.sort_by_key(|(launch_id, _, _)| *launch_id);
+    candidates.dedup_by_key(|(launch_id, _, _)| *launch_id);
+    let Some(index) = cursor.checked_rem(candidates.len()) else {
+        return false;
+    };
+    let (launch_id, peer, pane) = candidates[index];
+    let Some(host) = tend::backend::pane_id_host_kind(&peer.pane)
+        .filter(|host| tend_work::mux_control::supported(*host))
+    else {
+        return false;
+    };
+    let Some(socket) = peer.socket.clone() else {
+        return false;
+    };
+    let input_guard = tend::prompt_delivery::lock_pane(&collaboration, &peer.pane).await;
+    let Some(fence) = collaboration.worker_observation_fence(peer).await else {
+        return false;
+    };
+    let endpoint = tend::BackendEndpoint { host, socket };
+    let pane_id = peer.pane.clone();
+    let kind = peer.agent_kind;
+    let window_id = peer.room.window_id.clone();
+    let cwd = std::path::PathBuf::from(&pane.current_path);
+    // This directory only fences the observation against a concurrent move.
+    // The persisted grant supplies the launch authority.
+    let launch_id = launch_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let _input_guard = input_guard;
+        let mux_pane = pane_id.strip_prefix("rmux:").unwrap_or(&pane_id);
+        tend_work::mux_control::with_endpoint(Some(endpoint), || {
+            let owned = || {
+                tend_work::mux_control::resolve_pane(mux_pane).is_some_and(|pane| {
+                    pane.window_id == window_id
+                        && pane.worker_launch_id.as_deref() == Some(&launch_id)
+                        && fence.matches_worker_pane(&pane, kind)
+                })
+            };
+            tend_work::worker_startup::probe_while(mux_pane, &cwd, &launch_id, &owned)
+        })
+        .is_ok_and(|report| report.state == tend::worker_startup::State::Ready)
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// The full pass over tend's own items, the backlog included: what `tend

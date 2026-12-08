@@ -1381,6 +1381,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     collaboration::HUMAN_QUERY_CAPABILITY,
     collaboration::HUMAN_PRIORITY_CAPABILITY,
     collaboration::WORKER_SPAWN_CAPABILITY,
+    collaboration::WORKER_SPAWN_MAILBOX_CAPABILITY,
     collaboration::WORKER_DRAIN_CAPABILITY,
     collaboration::WORKER_SPAWN_RELEASE_CAPABILITY,
     collaboration::EXACT_SESSION_CAPABILITY,

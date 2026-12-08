@@ -37,7 +37,8 @@ mod spawn_coordination;
 use spawn_coordination::{load_spawns, WorkerSpawnRecord};
 pub use spawn_coordination::{
     WorkerSpawnAcquisition, WorkerSpawnAction, WorkerSpawnPhase, WorkerSpawnSpec,
-    WorkerSpawnTicket, WorkerSpawnView, WORKER_SPAWN_CAPABILITY, WORKER_SPAWN_RELEASE_CAPABILITY,
+    WorkerSpawnTicket, WorkerSpawnView, WORKER_SPAWN_CAPABILITY, WORKER_SPAWN_MAILBOX_CAPABILITY,
+    WORKER_SPAWN_RELEASE_CAPABILITY,
 };
 mod purpose;
 mod worker_drain;
@@ -187,7 +188,8 @@ fn pending_session_id(pane: &str, socket: Option<&str>) -> String {
 /// it too: a candidate it rejects can never be served.
 pub fn addresses(to: &Participant, caller: &Participant) -> bool {
     if let Some(launch_id) = to.agent_session_id.strip_prefix(PENDING_LAUNCH_PREFIX) {
-        return caller.verified_launch_id.as_deref() == Some(launch_id)
+        return !to.pane.is_empty()
+            && caller.verified_launch_id.as_deref() == Some(launch_id)
             && !caller.console
             && caller.pane == to.pane
             && caller.socket == to.socket
@@ -256,6 +258,15 @@ fn dispatch_matches(
             || addresses(&existing.to, to)
             || (to.agent_session_id.starts_with(PENDING_LAUNCH_PREFIX)
                 && addresses(to, &existing.to))
+            || (((to.pane.is_empty() && to.agent_session_id.starts_with(PENDING_LAUNCH_PREFIX))
+                || (existing.to.pane.is_empty()
+                    && existing
+                        .to
+                        .agent_session_id
+                        .starts_with(PENDING_LAUNCH_PREFIX)))
+                && to.room == existing.to.room
+                && to.verified_launch_id.is_some()
+                && to.verified_launch_id == existing.to.verified_launch_id)
             || same_slot == Some(true))
         && existing.task_contract == input.task_contract
         && existing.supersedes_request_id == input.supersedes_request_id
@@ -1100,6 +1111,15 @@ pub struct CollaborationRequest {
 }
 
 impl CollaborationRequest {
+    fn expire_worker_delivery(&mut self, reason: &str) {
+        self.status = RequestStatus::Expired;
+        self.append_update(
+            Participant::console(self.from.room.clone()),
+            format!("Tend closed the request before terminal delivery: {reason}"),
+            OffsetDateTime::now_utc(),
+        );
+    }
+
     pub fn observes_execution(&self) -> bool {
         self.status == RequestStatus::Claimed
             && self.work_mode == WorkMode::Execute
@@ -4966,16 +4986,27 @@ impl CollaborationStore {
             // by another agent.
             let scope = {
                 let current = self.requests.read().await;
-                match execute_overlap::rebind(current.values(), request, &to) {
-                    Ok(scope) => scope,
-                    Err(_) => return Ok(None),
-                }
+                execute_overlap::rebind(current.values(), request, &to)
             };
-            if scope.is_some() {
-                request.execute_scope = scope;
+            match scope {
+                Ok(scope) => {
+                    if scope.is_some() {
+                        request.execute_scope = scope;
+                    }
+                    let old = std::mem::replace(&mut request.to, to);
+                    request.rebound_from.push(old.agent_session_id);
+                }
+                Err(error)
+                    if request.to.pane.is_empty()
+                        && request
+                            .to
+                            .agent_session_id
+                            .starts_with(PENDING_LAUNCH_PREFIX) =>
+                {
+                    request.expire_worker_delivery(&error.to_string());
+                }
+                Err(_) => return Ok(None),
             }
-            let old = std::mem::replace(&mut request.to, to);
-            request.rebound_from.push(old.agent_session_id);
             request.clone()
         };
         self.commit_request_rows(std::slice::from_ref(&rebound))

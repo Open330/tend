@@ -697,6 +697,7 @@ async fn handler_budget_is_reserved_before_accepting_connections() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // one IPC lifecycle verifies acceptance, closure and audit
 async fn worker_spawn_release_is_console_scoped_and_audits_owner_and_operator_attempts() {
     use collaboration::{
         WorkerSpawnAcquisition, WorkerSpawnAction, WorkerSpawnPhase, WorkerSpawnSpec,
@@ -737,6 +738,26 @@ async fn worker_spawn_release_is_console_scoped_and_audits_owner_and_operator_at
         else {
             panic!("capacity not released")
         };
+        let reservation = format!("reservation:{}", ticket.launch_id);
+        let request = collaboration::NewRequest {
+            body: "save before Begin".into(),
+            dispatch_id: Some(uuid::Uuid::new_v4().to_string()),
+            ..Default::default()
+        };
+        assert!(client
+            .collaboration_send(&pane_origin("%2"), &reservation, &request)
+            .await
+            .is_err());
+        let saved = client
+            .collaboration_send(&ticket.origin, &reservation, &request)
+            .await
+            .unwrap();
+        assert!(saved.to.pane.is_empty());
+        let repeat = client
+            .collaboration_send(&ticket.origin, &reservation, &request)
+            .await
+            .unwrap();
+        assert_eq!(saved.id, repeat.id);
         client
             .collaboration_worker_spawn(&ticket, &WorkerSpawnAction::Begin)
             .await
@@ -784,6 +805,11 @@ async fn worker_spawn_release_is_console_scoped_and_audits_owner_and_operator_at
             .unwrap()
             .iter()
             .any(|r| r.launch_id == ticket.launch_id && r.phase == WorkerSpawnPhase::Failed));
+        let expired = client
+            .collaboration_get(&ticket.origin, &saved.id)
+            .await
+            .unwrap();
+        assert_eq!(expired.status, collaboration::RequestStatus::Expired);
     }
     let entries = audit.entries().await;
     let releases: Vec<_> = entries
