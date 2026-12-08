@@ -3202,6 +3202,8 @@ pub(crate) async fn call_peer(
             ]);
             let (mut allowed, launch_id) =
                 worker_dispatch_readiness(observed.as_deref().map_err(|_| ()));
+            let cwd = selected.peer.as_ref().and_then(|peer| peer.cwd.clone());
+            let mut detail = None;
             // A person may have resolved the retained worker's setup dialog.
             // Prove its composer ready without accepting any further dialog.
             let recover = blocked_worker_needs_probe(observed.as_deref().map_err(|_| ()));
@@ -3215,10 +3217,7 @@ pub(crate) async fn call_peer(
                             .is_some_and(|peer| peer.state == tend::event::AgentState::Idle),
                     ))
             {
-                if let (Some(launch), Some(cwd)) = (
-                    launch_id.clone(),
-                    selected.peer.as_ref().and_then(|peer| peer.cwd.clone()),
-                ) {
+                if let (Some(launch), Some(cwd)) = (launch_id.clone(), cwd.clone()) {
                     let pane = pane.to_owned();
                     let result = tokio::task::spawn_blocking(move || {
                         crate::mux_control::with_endpoint(Some(endpoint), || {
@@ -3239,13 +3238,21 @@ pub(crate) async fn call_peer(
                         })
                     })
                     .await;
-                    allowed = matches!(result, Ok(Ok(report)) if report.state == tend::worker_startup::State::Ready);
+                    match result {
+                        Ok(Ok(report)) => {
+                            allowed = report.state == tend::worker_startup::State::Ready;
+                            detail = report.reason;
+                        }
+                        Ok(Err(error)) => detail = Some(error.to_string()),
+                        Err(error) => detail = Some(error.to_string()),
+                    }
                 }
             }
             if !allowed {
                 return json_result(&json!({"sent": false, "reason": "worker_not_input_ready",
                     "pane": selected.pane, "socket": socket, "launch_id": launch_id,
-                    "next_step": "Run tend agent prepare with this pane, socket, launch id and its authorized cwd before retrying; no task was sent."}));
+                    "cwd": cwd, "detail": detail,
+                    "next_step": "Check the retained pane for a dialog. After resolving it, use tend agent prepare --observe-only with its exact pane, socket, launch ID and cwd, or retry the peer call. No task was sent."}));
             }
         }
     }
@@ -4490,12 +4497,8 @@ fn worker_dispatch_readiness(observed: std::result::Result<&str, ()>) -> (bool, 
     let launch = parts.next().unwrap_or_default();
     let kind = parts.next().unwrap_or_default();
     let state = parts.next().unwrap_or_default();
-    let supported = matches!(
-        tend::discovery::classify_command(kind),
-        Some(tend::event::AgentKind::ClaudeCode | tend::event::AgentKind::Codex)
-    );
     (
-        launch.is_empty() || (!supported && !kind.is_empty()) || state == "ready",
+        tend::worker_startup::allows_peer_input(launch, kind, state),
         (!launch.is_empty()).then(|| launch.to_owned()),
     )
 }
@@ -7315,6 +7318,7 @@ mod tests {
             session_group: None,
             agent_program: None,
             worker_launch_id: None,
+            worker_input_readiness: None,
             agent_role: None,
             agent_alias: None,
             workspace_id: None,

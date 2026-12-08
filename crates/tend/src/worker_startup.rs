@@ -28,6 +28,18 @@ pub struct Report {
     pub reason: Option<String>,
 }
 
+/// A stamped worker with startup observation must prove that it can take input.
+/// Older unstamped panes and providers without a startup watcher rely on the
+/// normal recipient state checks.
+#[must_use]
+pub fn allows_peer_input(launch: &str, program: &str, readiness: &str) -> bool {
+    let observed_provider = matches!(
+        crate::discovery::classify_command(program),
+        Some(AgentKind::ClaudeCode | AgentKind::Codex)
+    );
+    launch.is_empty() || (!observed_provider && !program.is_empty()) || readiness == "ready"
+}
+
 // Claude inserts hard line breaks in a narrow pane, so tmux's -J cannot
 // repair the two wrapped option labels. Normalize only an exact two-row
 // folder-trust menu and its exact footer, never arbitrary prose or approvals.
@@ -562,10 +574,19 @@ fn watch_prompted_with(
             break (State::Blocked, Some(reason.to_owned()));
         }
         let timed_out = now.saturating_duration_since(started) >= timing.timeout;
-        if turn_running(&screen) {
+        // A live menu outranks any old spinner text still visible above it.
+        // Let the settled-screen path handle both safe dismissals and holds.
+        if turn_running(&screen)
+            && !io::dialog_is_active(&screen)
+            && io::startup_blocker(&screen).is_none()
+        {
             let since = *working_since.get_or_insert(now);
             if now.saturating_duration_since(since) >= timing.working {
-                break (State::Ready, None);
+                break if alive() {
+                    (State::Ready, None)
+                } else {
+                    (State::Exited, Some(EXITED.into()))
+                };
             }
             last.clear();
         } else {
@@ -1201,6 +1222,35 @@ mod tests {
         // A turn that ends at once is started too.
         let (report, _) = watch(AgentKind::ClaudeCode, true, |_, _| Some(ANSWERED.into()));
         assert_eq!(report.state, State::Ready, "{report:?}");
+    }
+
+    #[test]
+    fn a_current_question_takes_precedence_over_old_working_text() {
+        for (kind, screen) in [
+            (AgentKind::Codex, "Earlier output said esc to interrupt\nChoose a connection\n› 1. Use server\n  2. Skip\nEnter to confirm"),
+            (AgentKind::ClaudeCode, "✻ Thinking… (12s · esc to interrupt)\nDo you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel"),
+        ] {
+            let (report, keys) = watch(kind, true, |_, _| Some(screen.into()));
+            assert_eq!(report.state, State::Blocked, "{report:?}");
+            assert!(keys.is_empty());
+            // A moving screen still reports the menu when the settling budget expires.
+            let (report, keys) = watch(kind, true, |elapsed, _| {
+                Some(format!("time: {}\n{screen}", elapsed.as_millis()))
+            });
+            assert_eq!(report.state, State::Blocked, "{report:?}");
+            assert!(keys.is_empty());
+        }
+
+        let update = format!("Earlier output said esc to interrupt\n{CODEX_UPDATE}");
+        let (report, keys) = watch(AgentKind::Codex, false, |_, keys| {
+            Some(if keys.is_empty() {
+                update.clone()
+            } else {
+                "› review this\n• Working (3s • esc to interrupt)".into()
+            })
+        });
+        assert_eq!(report.state, State::Ready, "{report:?}");
+        assert_eq!(keys, [ESC]);
     }
 
     #[test]

@@ -477,10 +477,14 @@ fn watch_pane(
     let target = target.to_owned();
     let command = &launched.command;
     let claude = runs_claude(pane, command);
+    let codex = runs_codex(pane, command);
     let up = if claude {
         pass_trust_prompt(endpoint, &target, &pane.path, report)
-    } else if is_agent(pane, command) {
+    } else if pane.agent.is_some() || codex {
         match wait_for_agent(endpoint, &target, report) {
+            AgentScreen::Unseen if codex => Err(Ending::Waiting(
+                "the agent's input prompt was not observed; automatic follow-up was held".into(),
+            )),
             AgentScreen::Ready | AgentScreen::Unseen => Ok(()),
             AgentScreen::Dialog(question) => Err(Ending::Waiting(waiting_note(&question))),
             AgentScreen::Blocked(reason) => Err(Ending::Failed(reason.to_owned())),
@@ -516,10 +520,12 @@ pub(super) fn interrupted(pane: &PaneShape) -> bool {
         .is_some_and(|agent| agent.working && agent::resumable(&agent.session_id))
 }
 
-/// Whether the pane runs an agent tend can read the screen of: one it
-/// tracked there, or a command line that starts Codex.
-fn is_agent(pane: &PaneShape, command: &str) -> bool {
-    pane.agent.is_some()
+/// Whether the snapshot tracked Codex or the command names its executable or
+/// account wrapper.
+fn runs_codex(pane: &PaneShape, command: &str) -> bool {
+    pane.agent
+        .as_ref()
+        .is_some_and(|agent| agent.kind == "codex")
         || command
             .split_whitespace()
             .any(|word| word.rsplit('/').next() == Some("codex") || word.ends_with("@codex"))

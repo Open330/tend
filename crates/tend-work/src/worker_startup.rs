@@ -121,14 +121,16 @@ fn prepare_inner(
         "worker pane {pane} no longer belongs to this launch and directory"
     );
     let matches = || observe(&control, pane).as_ref() == Some(&fence);
-    control.run(&[
-        "set-option",
-        "-p",
-        "-t",
-        pane,
-        "@tend_input_readiness",
-        "pending",
-    ])?;
+    if mode != Mode::Probe {
+        control.run(&[
+            "set-option",
+            "-p",
+            "-t",
+            pane,
+            "@tend_input_readiness",
+            "pending",
+        ])?;
+    }
     let capture = || {
         if !matches() {
             return None;
@@ -189,6 +191,11 @@ fn prepare_inner(
             reason: Some("the agent exited (or its pane changed) during startup".into()),
         });
     }
+    // A read-only probe promotes positive evidence. A busy composer, a
+    // person's draft, or a partial capture cannot invalidate startup proof.
+    if mode == Mode::Probe && report.state != worker_startup::State::Ready {
+        return Ok(report);
+    }
     let state = if report.state == worker_startup::State::Ready {
         "ready"
     } else {
@@ -216,14 +223,21 @@ pub struct Args {
     /// Explicit directory authorized for this worker.
     #[arg(long)]
     pub cwd: PathBuf,
-    /// Explicit tmux server name/path; never inferred from the caller pane.
+    /// Explicit tmux/rmux server name or path; never inferred from the caller.
     #[arg(long)]
     pub tmux_socket: String,
+    /// Confirm composer readiness without pressing keys or answering setup.
+    #[arg(long)]
+    pub observe_only: bool,
 }
 
 pub fn run(args: Args) -> Result<()> {
+    let host = tend::backend::pane_id_host_kind(&args.pane)
+        .filter(|host| crate::mux_control::supported(*host))
+        .context("expected an exact tmux or rmux pane id")?;
+    let pane = args.pane.strip_prefix("rmux:").unwrap_or(&args.pane);
     let endpoint = tend::BackendEndpoint {
-        host: tend::HostKind::Tmux,
+        host,
         socket: args.tmux_socket,
     };
     crate::mux_control::with_endpoint(Some(endpoint), || {
@@ -233,7 +247,7 @@ pub fn run(args: Args) -> Result<()> {
             "-p",
             "-v",
             "-t",
-            &args.pane,
+            pane,
             "@tend_worker_launch",
         ])?;
         anyhow::ensure!(
@@ -242,7 +256,11 @@ pub fn run(args: Args) -> Result<()> {
         );
         // Recovery never grants bypass permission. A worker explicitly launched
         // with it can finish that dialog in its original launch transaction.
-        let report = prepare(&args.pane, &args.cwd, &args.launch_id, false)?;
+        let report = if args.observe_only {
+            probe(pane, &args.cwd, &args.launch_id)?
+        } else {
+            prepare(pane, &args.cwd, &args.launch_id, false)?
+        };
         println!("{}", serde_json::to_string(&report)?);
         anyhow::ensure!(
             report.state == worker_startup::State::Ready,
@@ -271,9 +289,20 @@ mod tests {
     #[test]
     #[ignore = "live isolated tmux fixture; no coding agent or model is started"]
     fn trust_to_input_is_prepared_without_an_agent_turn() {
+        assert_worker_preparation(tend::HostKind::Tmux);
+    }
+
+    #[test]
+    #[ignore = "live isolated rmux fixture; no coding agent or model is started"]
+    fn rmux_probe_preserves_ready_while_the_worker_is_busy() {
+        assert_worker_preparation(tend::HostKind::Rmux);
+    }
+
+    #[allow(clippy::too_many_lines)] // same isolated terminal exercises the entire launch lifecycle
+    fn assert_worker_preparation(host: tend::HostKind) {
         let dir = tempfile::tempdir().unwrap();
         let endpoint = tend::BackendEndpoint {
-            host: tend::HostKind::Tmux,
+            host,
             socket: dir
                 .path()
                 .join("server.sock")
@@ -290,13 +319,19 @@ print('\x1b[2J\x1b[H ❯ No, exit\r\n   Yes, I trust this folder\r\n Enter to co
 data=b''
 while not data.endswith(b'\r'): data+=os.read(0,1)
 open('keys.hex','w').write(data.hex())
-print('\x1b[2J\x1b[HClaude Code\r\n❯ \r\n ? for shortcuts',end='',flush=True)
+ready='\x1b[2J\x1b[HClaude Code\r\n❯ \r\n ? for shortcuts'
+print(ready,end='',flush=True)
 while True:
-    if not os.read(0,1): break
+    key=os.read(0,1)
+    if not key: break
+    if key==b's': print(ready+'\r\n✻ Thinking… (12s · esc to interrupt)',end='',flush=True)
+    if key==b'r': print(ready,end='',flush=True)
 ").unwrap();
         let line = tend::shell::Dialect::Posix.command_line(&["python3", script.to_str().unwrap()]);
         let out = control
             .output(&[
+                "-f",
+                "/dev/null",
                 "new-session",
                 "-d",
                 "-P",
@@ -327,6 +362,16 @@ while True:
         control
             .run(&["set-option", "-p", "-t", pane, "@tend_agent", "claude"])
             .unwrap();
+        control
+            .run(&[
+                "set-option",
+                "-p",
+                "-t",
+                pane,
+                "@tend_worker_launch",
+                "fixture-launch",
+            ])
+            .unwrap();
         // A wrong launch id is rejected before any key can be sent.
         crate::mux_control::with_endpoint(Some(endpoint.clone()), || {
             assert!(prepare(pane, dir.path(), "wrong-launch", false).is_err());
@@ -343,9 +388,15 @@ while True:
             prepare(pane, dir.path(), "fixture-launch", false)
         })
         .unwrap();
-        assert_eq!(report.state, worker_startup::State::Ready);
-        assert_eq!(report.answered, ["trusted the folder"]);
         assert_eq!(
+            report.state,
+            worker_startup::State::Ready,
+            "{host:?}: {report:?}, keys={:?}, screen={:?}",
+            std::fs::read_to_string(dir.path().join("keys.hex")),
+            control.output(&["capture-pane", "-p", "-J", "-t", pane]),
+        );
+        assert_eq!(report.answered, ["trusted the folder"]);
+        let readiness = || {
             control
                 .output(&[
                     "show-options",
@@ -353,22 +404,33 @@ while True:
                     "-v",
                     "-t",
                     pane,
-                    "@tend_input_readiness"
+                    "@tend_input_readiness",
                 ])
                 .unwrap()
-                .trim(),
-            "ready"
-        );
+        };
+        assert_eq!(readiness().trim(), "ready");
         assert_eq!(
             std::fs::read_to_string(dir.path().join("keys.hex")).unwrap(),
             "1b5b420d"
         );
-        let recovered = crate::mux_control::with_endpoint(Some(endpoint), || {
-            probe(pane, dir.path(), "fixture-launch")
-        })
-        .unwrap();
-        assert_eq!(recovered.state, worker_startup::State::Ready);
-        assert!(recovered.answered.is_empty());
+        let observe = || {
+            run(Args {
+                pane: if host == tend::HostKind::Rmux {
+                    format!("rmux:{pane}")
+                } else {
+                    pane.to_owned()
+                },
+                launch_id: "fixture-launch".into(),
+                cwd: dir.path().to_owned(),
+                tmux_socket: endpoint.socket.clone(),
+                observe_only: true,
+            })
+        };
+        control.run(&["send-keys", "-t", pane, "s"]).unwrap();
+        assert!(observe().is_err(), "a busy composer is not ready for input");
+        assert_eq!(readiness().trim(), "ready", "startup proof remains valid");
+        control.run(&["send-keys", "-t", pane, "r"]).unwrap();
+        observe().unwrap();
         assert_eq!(
             std::fs::read_to_string(dir.path().join("keys.hex")).unwrap(),
             "1b5b420d"

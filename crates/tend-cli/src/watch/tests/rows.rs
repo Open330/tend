@@ -1682,6 +1682,7 @@ fn pane_display_resolves_against_cached_panes() {
         session_group: None,
         agent_program: None,
         worker_launch_id: None,
+        worker_input_readiness: None,
         agent_role: None,
         agent_alias: None,
         workspace_id: None,
