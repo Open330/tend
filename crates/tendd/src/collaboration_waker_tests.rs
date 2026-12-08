@@ -196,6 +196,22 @@ async fn a_worker_with_an_idle_row_cannot_receive_a_wake_until_startup_is_ready(
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_launch_address_wakes_only_its_pre_hook_worker_when_ready() {
+    assert_verified_launch_wake(AgentKind::Codex, "codex", "codex --no-daemon", true).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_launch_without_a_provider_probe_uses_its_verified_idle_worker() {
+    assert_verified_launch_wake(AgentKind::Opencode, "opencode", "opencode", false).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn assert_verified_launch_wake(
+    kind: AgentKind,
+    program: &str,
+    argv0: &str,
+    requires_ready: bool,
+) {
     struct Worker(std::process::Child);
     impl Drop for Worker {
         fn drop(&mut self) {
@@ -206,7 +222,7 @@ async fn a_launch_address_wakes_only_its_pre_hook_worker_when_ready() {
     let start = || {
         Worker(
             std::process::Command::new("bash")
-                .args(["-c", "exec -a 'codex --no-daemon' sleep 30"])
+                .args(["-c", "exec -a \"$1\" sleep 30", "fixture", argv0])
                 .spawn()
                 .unwrap(),
         )
@@ -218,14 +234,14 @@ async fn a_launch_address_wakes_only_its_pre_hook_worker_when_ready() {
     let launch_id = uuid::Uuid::new_v4().to_string();
     let mut pane = collaboration_pane("%2", "1");
     pane.pane_pid = worker.0.id();
-    pane.agent_program = Some("codex".into());
+    pane.agent_program = Some(program.into());
     pane.worker_launch_id = Some(launch_id.clone());
-    pane.worker_input_readiness = Some("blocked".into());
+    pane.worker_input_readiness = requires_ready.then(|| "blocked".into());
     mailbox
-        .register_worker_launch(launch_id.clone(), pane.clone(), AgentKind::Codex)
+        .register_worker_launch(launch_id.clone(), pane.clone(), kind)
         .await
         .unwrap();
-    add_agent(&store, "%2", "synthetic-default:%2", AgentKind::Codex).await;
+    add_agent(&store, "%2", "synthetic-default:%2", kind).await;
     let mut participants = Vec::new();
     mailbox
         .enrich_launch_purposes(&mut participants, std::slice::from_ref(&pane))
@@ -255,9 +271,11 @@ async fn a_launch_address_wakes_only_its_pre_hook_worker_when_ready() {
             wake_idle_collaboration_peers(&mailbox, &store, &[backend]).await;
         }
     };
-    wake(pane.clone()).await;
-    assert!(sends.lock().unwrap().is_empty());
-    pane.worker_input_readiness = Some("ready".into());
+    if requires_ready {
+        wake(pane.clone()).await;
+        assert!(sends.lock().unwrap().is_empty());
+        pane.worker_input_readiness = Some("ready".into());
+    }
     let mut wrong_process = pane.clone();
     wrong_process.pane_pid = replacement.0.id();
     wake(wrong_process).await;

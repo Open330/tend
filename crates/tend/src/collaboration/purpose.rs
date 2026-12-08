@@ -291,7 +291,8 @@ impl CollaborationStore {
         tokio::task::spawn_blocking(move || {
             backend.resolve_pane(&target.pane).is_some_and(|pane| {
                 pane.worker_launch_id.as_deref() == Some(launch_id.as_str())
-                    && pane.worker_input_readiness.as_deref() == Some("ready")
+                    && (!crate::worker_startup::has_startup_probe(target.agent_kind)
+                        || pane.worker_input_readiness.as_deref() == Some("ready"))
                     && pane.socket == target.socket
                     && pane_room(&pane.pane_id, &pane, pane.socket.clone()) == target.room
                     && ProcessFence::observe(&pane, target.agent_kind).as_ref() == Some(&fence)

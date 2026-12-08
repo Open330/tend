@@ -33,11 +33,13 @@ pub struct Report {
 /// normal recipient state checks.
 #[must_use]
 pub fn allows_peer_input(launch: &str, program: &str, readiness: &str) -> bool {
-    let observed_provider = matches!(
-        crate::discovery::classify_command(program),
-        Some(AgentKind::ClaudeCode | AgentKind::Codex)
-    );
+    let observed_provider =
+        crate::discovery::classify_command(program).is_some_and(has_startup_probe);
     launch.is_empty() || (!observed_provider && !program.is_empty()) || readiness == "ready"
+}
+
+pub(crate) fn has_startup_probe(kind: AgentKind) -> bool {
+    matches!(kind, AgentKind::ClaudeCode | AgentKind::Codex)
 }
 
 // Claude inserts hard line breaks in a narrow pane, so tmux's -J cannot
@@ -307,7 +309,7 @@ pub fn prepare(
     fresh: bool,
     timeout: Duration,
 ) -> Report {
-    if !matches!(kind, AgentKind::ClaudeCode | AgentKind::Codex) {
+    if !has_startup_probe(kind) {
         return Report {
             state: State::Blocked,
             answered: vec![],
