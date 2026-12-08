@@ -19,6 +19,7 @@ pub(crate) fn room_participant(
 ) -> tend::collaboration::Participant {
     tend::collaboration::Participant {
         launch_purpose: tend::collaboration::LaunchPurpose::Primary,
+        verified_launch_id: None,
         draining: false,
         agent_kind: AgentKind::Codex,
         agent_session_id: session.into(),

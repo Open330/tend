@@ -997,6 +997,7 @@ fn tool_definitions(config: &tend::config::Config) -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "target": { "type": "string", "description": "Default auto; or a provider, %N, @alias, role:<name>, workspace/work/role[@alias]." },
+                    "dispatch_id": { "type": "string", "description": "UUID. Reuse on retry; a different UUID requests new work. If accepted while held, wait on the returned request ID." },
                     "intent": { "type": "string", "enum": ["review", "question", "task", "notice"], "description": "Default review. notice is one-way, delivered exactly to target." },
                     "body": { "type": "string" },
                     "skill": { "type": "string", "description": "Message skill, expanded before body." },
@@ -2972,6 +2973,95 @@ async fn send_peer_call(
         .await
 }
 
+async fn queue_for_worker_launch(
+    client: &Client,
+    origin: &CollaborationOrigin,
+    launch_id: &str,
+    request: &NewRequest,
+    mut receipt: Value,
+) -> Value {
+    let dispatch_id = match request.dispatch_id.as_deref() {
+        Some(id) => match uuid::Uuid::parse_str(id) {
+            Ok(id) => id,
+            Err(_) => return error_result("dispatch_id must be a UUID"),
+        },
+        None => match held_launch_dispatch_id(origin, launch_id, request) {
+            Ok(id) => id,
+            Err(error) => return error_result(&error.to_string()),
+        },
+    };
+    let mut request = request.clone();
+    request.dispatch_id = Some(dispatch_id.to_string());
+    let result = client
+        .collaboration_send_view(
+            origin,
+            &format!("launch:{launch_id}"),
+            &request,
+            tend::collaboration::CollaborationReadView::Metadata,
+        )
+        .await;
+    receipt["dispatch_id"] = json!(dispatch_id);
+    match result {
+        Ok(queued) => {
+            receipt["accepted"] = json!(true);
+            if let Some(fields) = crate::collaboration_output::mutation_receipt(&queued).as_object()
+            {
+                receipt.as_object_mut().unwrap().extend(fields.clone());
+            }
+            receipt["next_step"] = if receipt["delivery_state"] == "queued" {
+                receipt["delivery_state"] = json!("held");
+                json!(format!(
+                    "The request is saved. Resolve any startup dialog and use tend agent prepare --observe-only for this pane, socket, launch ID and cwd. Use tend_wait with request ID {}; do not resend.",
+                    queued.id
+                ))
+            } else {
+                json!(format!(
+                    "Use tend_wait with request ID {}; do not resend.",
+                    queued.id
+                ))
+            };
+        }
+        Err(tend::ipc::RuntimeError::Daemon(error)) => {
+            // An old daemon does not recognize launch selectors. Never fall
+            // back to a bare pane whose current session could be different.
+            receipt["accepted"] = json!(false);
+            receipt["queue_error"] = json!(error);
+        }
+        Err(error) => {
+            receipt["delivery_state"] = json!("unknown");
+            receipt["request_id"] = json!(format!("dispatch-{dispatch_id}"));
+            receipt["queue_error"] = json!(error.to_string());
+            receipt["next_step"] =
+                json!("Look up this exact request with tend_wait before retrying. Reuse the same dispatch_id and payload.");
+        }
+    }
+    json_result(&receipt)
+}
+
+fn held_launch_dispatch_id(
+    origin: &CollaborationOrigin,
+    launch_id: &str,
+    request: &NewRequest,
+) -> serde_json::Result<uuid::Uuid> {
+    use sha2::{Digest, Sha256};
+    let mut contract = serde_json::to_value(request)?;
+    contract.as_object_mut().unwrap().remove("initiator");
+    contract["body"] = json!(request.body.trim());
+    let endpoint = origin
+        .socket
+        .as_deref()
+        .map(|socket| tend::backend::pane_endpoint_identity(Some(&origin.pane), socket));
+    let sender = (
+        &origin.pane,
+        endpoint,
+        &origin.agent_session_id,
+        origin.console,
+    );
+    let bytes = serde_json::to_vec(&("tend held worker request v1", sender, launch_id, contract))?;
+    let hash = Sha256::digest(bytes);
+    Ok(uuid::Builder::from_custom_bytes(hash[..16].try_into().unwrap()).into_uuid())
+}
+
 /// One high-level colleague call behind the conversational `@peer` protocol.
 /// The model still owns understanding the user's sentence; tend owns every
 /// deterministic and security-sensitive step after that: prompt expansion,
@@ -3143,7 +3233,7 @@ pub(crate) async fn call_peer(
                                 },
                             )
                             .await;
-                        let phase =
+                        let launch =
                             client
                                 .collaboration_worker_spawns()
                                 .await
@@ -3152,8 +3242,24 @@ pub(crate) async fn call_peer(
                                     records
                                         .into_iter()
                                         .find(|r| r.launch_id == ticket.launch_id)
-                                        .map(|r| r.phase)
                                 });
+                        let phase = launch.as_ref().map(|record| record.phase);
+                        if let Some(record) = launch.as_ref().filter(|record| {
+                            !context_bound
+                                && record.pane.is_some()
+                                && matches!(
+                                    record.phase,
+                                    tend::collaboration::WorkerSpawnPhase::PaneObserved
+                                        | tend::collaboration::WorkerSpawnPhase::SessionBound
+                                )
+                        }) {
+                            return queue_for_worker_launch(
+                                client, &origin, &ticket.launch_id, &request,
+                                json!({"sent":false, "reason":"worker_not_input_ready", "launch_id":ticket.launch_id,
+                                    "pane":record.pane, "socket":record.socket, "cwd":room.current.cwd, "detail":error,
+                                    "next_step":"Inspect the retained launch. No delivery was attempted."}),
+                            ).await;
+                        }
                         let failed = phase == Some(tend::collaboration::WorkerSpawnPhase::Failed);
                         return json_result(&json!({
                             "sent":false, "reason":if failed { "worker_spawn_failed" } else { "launch_pending" }, "launch_id":ticket.launch_id,
@@ -3246,10 +3352,15 @@ pub(crate) async fn call_peer(
                 }
             }
             if !allowed {
-                return json_result(&json!({"sent": false, "reason": "worker_not_input_ready",
+                let receipt = json!({"sent": false, "reason": "worker_not_input_ready",
                     "pane": selected.pane, "socket": socket, "launch_id": launch_id,
                     "cwd": cwd, "detail": detail,
-                    "next_step": "Check the retained pane for a dialog. After resolving it, use tend agent prepare --observe-only with its exact pane, socket, launch ID and cwd, or retry the peer call. No task was sent."}));
+                    "next_step": "Check the retained pane for a dialog. After resolving it, use tend agent prepare --observe-only with its exact pane, socket, launch ID and cwd, or retry the peer call. No task was sent."});
+                if let Some(launch_id) = launch_id.as_deref().filter(|_| !context_bound) {
+                    return queue_for_worker_launch(client, &origin, launch_id, &request, receipt)
+                        .await;
+                }
+                return json_result(&receipt);
             }
         }
     }
@@ -7406,6 +7517,52 @@ mod tests {
         )
         .await;
         assert_eq!(*seen.lock().unwrap(), ["role:reviewer", "pane:%2"]);
+    }
+
+    #[tokio::test]
+    async fn a_lost_launch_queue_receipt_preserves_the_id_and_never_falls_back_to_the_pane() {
+        let (_dir, socket, seen) = scripted_send_daemon(&[("launch:abc", None)]);
+        let origin = CollaborationOrigin {
+            exact_session: false,
+            pane: "%1".into(),
+            socket: None,
+            console: false,
+            agent_session_id: None,
+        };
+        let dispatch_id = "a20fa7e0-5f79-4f9b-b172-049154f305cf";
+        let result = queue_for_worker_launch(
+            &Client::new(socket),
+            &origin,
+            "abc",
+            &NewRequest {
+                body: "review the diff".into(),
+                dispatch_id: Some(dispatch_id.into()),
+                ..NewRequest::default()
+            },
+            json!({"sent":false,"pane":"%2"}),
+        )
+        .await;
+        let receipt: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(receipt["sent"], false);
+        assert!(receipt.get("accepted").is_none());
+        assert_eq!(receipt["delivery_state"], "unknown");
+        assert_eq!(receipt["request_id"], format!("dispatch-{dispatch_id}"));
+        assert_eq!(*seen.lock().unwrap(), ["launch:abc"]);
+
+        let request = NewRequest {
+            body: "review the diff".into(),
+            ..NewRequest::default()
+        };
+        let id = held_launch_dispatch_id(&origin, "abc", &request).unwrap();
+        assert_eq!(
+            id,
+            held_launch_dispatch_id(&origin, "abc", &request).unwrap()
+        );
+        assert_ne!(
+            id,
+            held_launch_dispatch_id(&origin, "other-launch", &request).unwrap()
+        );
     }
 
     /// `tend_call_peer` sends a named slot as itself, so the daemon records

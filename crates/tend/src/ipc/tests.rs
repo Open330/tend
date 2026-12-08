@@ -27,6 +27,7 @@ fn promote_topology(panes: &[(&str, &str)]) -> CollaborationTopology {
                 roles: Vec::new(),
                 console: false,
                 launch_purpose: collaboration::LaunchPurpose::Primary,
+                verified_launch_id: None,
                 draining: false,
             })
             .collect(),

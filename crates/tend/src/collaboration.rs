@@ -126,11 +126,41 @@ pub const CONSOLE_SESSION_ID: &str = "console";
 /// session-pinned; [`addresses`] is the single seam where a pane-scoped
 /// recipient is honoured.
 pub const PENDING_SESSION_PREFIX: &str = "pending-pane:";
+const PENDING_LAUNCH_PREFIX: &str = "pending-launch:";
 
 /// Is this the placeholder identity of a pane whose agent has not registered?
 #[must_use]
 pub fn is_pending_session(session_id: &str) -> bool {
-    session_id.starts_with(PENDING_SESSION_PREFIX)
+    session_id.starts_with(PENDING_SESSION_PREFIX) || session_id.starts_with(PENDING_LAUNCH_PREFIX)
+}
+
+fn pending_launch_session_id(launch_id: &str) -> String {
+    format!("{PENDING_LAUNCH_PREFIX}{launch_id}")
+}
+
+/// Resolve a local worker launch by the daemon's observed grant, even before
+/// the provider publishes a conversation ID.
+pub(crate) fn resolve_launch_target(
+    sender: &Participant,
+    launch_id: &str,
+    participants: &[Participant],
+    scope: crate::config::CollaborationScope,
+) -> Result<Participant, CollaborationError> {
+    let selector = format!("launch:{launch_id}");
+    let matches = participants
+        .iter()
+        .filter(|participant| {
+            participant.verified_launch_id.as_deref() == Some(launch_id)
+                && !participant.same_endpoint(sender)
+                && participant.accepts_peer_work()
+                && !participant.console
+                && (scope == crate::config::CollaborationScope::Host
+                    || participant.room == sender.room)
+        })
+        .collect();
+    let mut recipient = select_target(matches, &selector)?;
+    recipient.agent_session_id = pending_launch_session_id(launch_id);
+    Ok(recipient)
 }
 
 /// The placeholder session id for one pane on one control endpoint. Pane ids
@@ -156,6 +186,13 @@ fn pending_session_id(pane: &str, socket: Option<&str>) -> String {
 /// request through this predicate, so anything picking a recipient must use
 /// it too: a candidate it rejects can never be served.
 pub fn addresses(to: &Participant, caller: &Participant) -> bool {
+    if let Some(launch_id) = to.agent_session_id.strip_prefix(PENDING_LAUNCH_PREFIX) {
+        return caller.verified_launch_id.as_deref() == Some(launch_id)
+            && !caller.console
+            && caller.pane == to.pane
+            && caller.socket == to.socket
+            && caller.room == to.room;
+    }
     if to.same_session(caller) {
         return true;
     }
@@ -215,7 +252,11 @@ fn dispatch_matches(
     };
     existing.from.same_endpoint(from)
         && same_slot != Some(false)
-        && (existing.to.same_endpoint(to) || addresses(&existing.to, to) || same_slot == Some(true))
+        && (existing.to.same_endpoint(to)
+            || addresses(&existing.to, to)
+            || (to.agent_session_id.starts_with(PENDING_LAUNCH_PREFIX)
+                && addresses(to, &existing.to))
+            || same_slot == Some(true))
         && existing.task_contract == input.task_contract
         && existing.supersedes_request_id == input.supersedes_request_id
         && existing.kind == input.kind
@@ -331,6 +372,11 @@ fn pin_pending_recipient(request: &mut CollaborationRequest, caller: &Participan
     // has none of its own: they are what `@alias` / `role:` routing already
     // resolved this pane by.
     let mut pinned = caller.clone();
+    // Preserve the recorded launch only for requests that were addressed by
+    // launch. For ordinary pane routes the proof is live topology enrichment.
+    pinned
+        .verified_launch_id
+        .clone_from(&request.to.verified_launch_id);
     if pinned.alias.is_none() {
         pinned.alias.clone_from(&request.to.alias);
     }
@@ -494,6 +540,9 @@ pub struct Participant {
     /// Unknown and human-facing sessions are protected from inbound peer work.
     #[serde(default)]
     pub launch_purpose: LaunchPurpose,
+    /// Worker launch whose grant and process were observed at this endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_launch_id: Option<String>,
     #[serde(default)]
     pub draining: bool,
     pub agent_kind: AgentKind,
@@ -533,6 +582,7 @@ impl Participant {
     pub fn console(room: RoomId) -> Self {
         Self {
             launch_purpose: LaunchPurpose::Primary,
+            verified_launch_id: None,
             draining: false,
             agent_kind: AgentKind::Unknown,
             agent_session_id: CONSOLE_SESSION_ID.to_string(),
@@ -2302,6 +2352,17 @@ fn incoming_caller_clause(caller: &Participant, values: &mut Vec<Value>) -> Stri
         values.push(Value::Text(caller.pane.clone()));
         values.push(nullable_text(caller.socket.as_ref()));
         push_room_values(values, &caller.room);
+        if let Some(launch_id) = caller.verified_launch_id.as_deref() {
+            alternatives.push(
+                "(to_agent_session_id = ? AND to_pane = ? AND to_socket IS ?
+                  AND to_room_host = ? AND to_room_socket IS ? AND to_room_window_id = ?)"
+                    .to_string(),
+            );
+            values.push(Value::Text(pending_launch_session_id(launch_id)));
+            values.push(Value::Text(caller.pane.clone()));
+            values.push(nullable_text(caller.socket.as_ref()));
+            push_room_values(values, &caller.room);
+        }
     }
     format!("({})", alternatives.join(" OR "))
 }
@@ -3362,7 +3423,7 @@ impl CollaborationStore {
     pub(crate) async fn create_from_pane(
         &self,
         from: Participant,
-        to: Participant,
+        mut to: Participant,
         input: NewRequest,
         provenance: Option<CollaborationProvenance>,
         sender_work: Option<(String, String)>,
@@ -3430,13 +3491,35 @@ impl CollaborationStore {
         let _transaction = self.transaction_lock.lock().await;
         let now = OffsetDateTime::now_utc();
         let id = dispatch_request_id(&input, now)?;
-        if let Some(existing) = self.requests.read().await.get(&id) {
-            let same = dispatch_matches(existing, &from, &to, &input, &body);
-            return if same {
-                Ok(existing.clone())
-            } else {
-                Err(CollaborationError::DispatchConflict(id))
-            };
+        {
+            let requests = self.requests.read().await;
+            if let Some(existing) = requests.get(&id) {
+                let same = dispatch_matches(existing, &from, &to, &input, &body);
+                return if same {
+                    Ok(existing.clone())
+                } else {
+                    Err(CollaborationError::DispatchConflict(id))
+                };
+            }
+            // A repeated call without its dispatch ID may now see a ready
+            // worker and take the ordinary send path. Keep its outstanding
+            // launch-addressed request instead of starting a second task.
+            if let Some(launch_id) = to
+                .verified_launch_id
+                .as_ref()
+                .filter(|_| input.dispatch_id.is_none())
+            {
+                if let Some(existing) = requests.values().find(|existing| {
+                    !existing.status.is_terminal()
+                        && existing.to.verified_launch_id.as_ref() == Some(launch_id)
+                        && dispatch_matches(existing, &from, &to, &input, &body)
+                }) {
+                    return Ok(existing.clone());
+                }
+            }
+        }
+        if !to.agent_session_id.starts_with(PENDING_LAUNCH_PREFIX) {
+            to.verified_launch_id = None;
         }
         let execute_scope =
             execute_overlap::reserve(self.requests.read().await.values(), &to, &input)?;
@@ -5313,6 +5396,7 @@ pub fn participants_from(agents: &[Agent], panes: &[PaneInfo]) -> Vec<Participan
         let socket = pane.socket.clone().or(agent_socket);
         let participant = Participant {
             launch_purpose: LaunchPurpose::Primary,
+            verified_launch_id: None,
             draining: false,
             agent_kind: agent.kind,
             agent_session_id: agent.session_id.clone(),
@@ -5916,6 +6000,7 @@ fn tend_launched_agent_pane(pane: &PaneInfo, row: Option<&Agent>) -> bool {
 fn pane_participant(pane: &PaneInfo, socket: Option<String>, row: Option<&Agent>) -> Participant {
     Participant {
         launch_purpose: LaunchPurpose::Primary,
+        verified_launch_id: None,
         draining: false,
         agent_kind: row.map_or_else(
             || {
@@ -6053,6 +6138,7 @@ pub(crate) mod test_support {
     pub(crate) fn participant(pane: &str, session: &str) -> Participant {
         Participant {
             launch_purpose: LaunchPurpose::Worker,
+            verified_launch_id: None,
             draining: false,
             agent_kind: AgentKind::Codex,
             agent_session_id: session.into(),
@@ -7225,6 +7311,7 @@ mod tests {
     fn participant(pane: &str, session: &str) -> Participant {
         Participant {
             launch_purpose: LaunchPurpose::Worker,
+            verified_launch_id: None,
             draining: false,
             agent_kind: AgentKind::Codex,
             agent_session_id: session.into(),
@@ -7757,6 +7844,103 @@ mod tests {
 
         let same_room = participant("%2", "codex-session");
         assert_eq!(mailbox.claim_for(&same_room).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_launch_address_excludes_a_replacement_worker_and_reuses_its_dispatch_id() {
+        for durable in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mailbox = if durable {
+                CollaborationStore::load(CollaborationOptions {
+                    path: Some(dir.path().join("launch-mailbox.sqlite3")),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+            } else {
+                CollaborationStore::in_memory(CollaborationOptions::default())
+            };
+            let sender = participant("%1", "sender");
+            let mut launching = participant("%2", "pending-pane:default:%2");
+            launching.verified_launch_id = Some("first".into());
+            let before_hook = std::slice::from_ref(&launching);
+            let target =
+                resolve_launch_target(&sender, "first", before_hook, CollaborationScope::Window)
+                    .unwrap();
+            let request = NewRequest {
+                body: "review the diff".into(),
+                dispatch_id: Some(uuid::Uuid::new_v4().to_string()),
+                ..Default::default()
+            };
+            let queued = mailbox
+                .create(sender.clone(), target.clone(), request.clone())
+                .await
+                .unwrap();
+            let mut replacement = participant("%2", "replacement");
+            replacement.verified_launch_id = Some("second".into());
+            assert!(mailbox.peek_for(&replacement, &queued.id).await.is_err());
+            assert!(mailbox.claim_by_id(&replacement, &queued.id).await.is_err());
+            let query = CollaborationQuery::default();
+            let read = |caller| {
+                mailbox.query_for(
+                    caller,
+                    RequestMailbox::Incoming,
+                    MailboxScope::Caller,
+                    &query,
+                )
+            };
+            assert!(read(&replacement).await.unwrap().requests.is_empty());
+            let mut worker = participant("%2", "intended-session");
+            worker.verified_launch_id = Some("first".into());
+            assert_eq!(read(&worker).await.unwrap().requests.len(), 1);
+            let ordinary_call = NewRequest {
+                dispatch_id: None,
+                ..request.clone()
+            };
+            let pre_hook_target =
+                resolve_target(&sender, "pane:%2", before_hook, CollaborationScope::Window)
+                    .unwrap();
+            let pre_hook_retry = mailbox
+                .create(sender.clone(), pre_hook_target, ordinary_call.clone())
+                .await
+                .unwrap();
+            assert_eq!(
+                pre_hook_retry.id, queued.id,
+                "same request before first hook"
+            );
+            let ready_retry = mailbox
+                .create(sender.clone(), worker.clone(), ordinary_call.clone())
+                .await
+                .unwrap();
+            assert_eq!(ready_retry.id, queued.id, "same request after startup");
+            let claimed = mailbox.claim_by_id(&worker, &queued.id).await.unwrap();
+            assert_eq!(claimed.to.agent_session_id, "intended-session");
+            let retry = mailbox
+                .create(sender.clone(), target, request)
+                .await
+                .unwrap();
+            assert_eq!(retry.id, claimed.id);
+            let active_retry = mailbox
+                .create(sender.clone(), worker.clone(), ordinary_call.clone())
+                .await
+                .unwrap();
+            assert_eq!(active_retry.id, claimed.id, "same request after claim");
+            mailbox
+                .reply(
+                    &worker,
+                    &claimed.id,
+                    RequestStatus::Completed,
+                    "done".into(),
+                    Vec::new(),
+                )
+                .await
+                .unwrap();
+            let later = mailbox.create(sender, worker, ordinary_call).await.unwrap();
+            assert_ne!(
+                later.id, claimed.id,
+                "a later ordinary call can repeat the work"
+            );
+        }
     }
 
     /// The launch mark is a tmux *pane* option that outlives the process it was

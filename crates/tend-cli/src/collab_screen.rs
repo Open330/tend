@@ -589,6 +589,7 @@ mod tests {
     fn participant(pane: &str, session: &str, window: &str) -> Participant {
         Participant {
             launch_purpose: tend::collaboration::LaunchPurpose::Primary,
+            verified_launch_id: None,
             draining: false,
             agent_kind: AgentKind::ClaudeCode,
             agent_session_id: format!("session-{pane}"),

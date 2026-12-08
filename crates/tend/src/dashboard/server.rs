@@ -3570,6 +3570,7 @@ mod tests {
     ) -> Participant {
         Participant {
             launch_purpose: crate::collaboration::LaunchPurpose::Primary,
+            verified_launch_id: None,
             draining: false,
             agent_kind: AgentKind::Codex,
             agent_session_id: agent_session_id.to_string(),

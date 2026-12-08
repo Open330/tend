@@ -208,6 +208,15 @@ impl CollaborationTopology {
         ),
         collaboration::CollaborationError,
     > {
+        if let Some(launch_id) = target.strip_prefix("launch:") {
+            return collaboration::resolve_launch_target(
+                sender,
+                launch_id,
+                &self.participants,
+                scope,
+            )
+            .map(|recipient| (recipient, None));
+        }
         // An exact session pin is exclusive: that session or nothing, never
         // a slot, a pane holder or a pending pane.
         if target.starts_with("session:") {

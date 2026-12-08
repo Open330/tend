@@ -184,6 +184,19 @@ impl PurposeGrant {
             && self.socket == participant.socket
             && self.kind == participant.agent_kind
     }
+
+    fn owns_launch(&self, launch_id: &str, participant: &Participant) -> bool {
+        self.id == launch_id
+            && self.purpose == LaunchPurpose::Worker
+            && self.room == participant.room
+            && self.pane == participant.pane
+            && self.socket == participant.socket
+            && self.kind == participant.agent_kind
+            && match &self.consumed_by {
+                Some(session) => session == &participant.agent_session_id,
+                None => is_pending_session(&participant.agent_session_id),
+            }
+    }
 }
 
 pub(super) fn load_purposes(
@@ -227,6 +240,48 @@ fn verify_pending_grants(
 }
 
 impl CollaborationStore {
+    /// Recheck the known launch after the terminal input guard is acquired.
+    /// The periodic routing snapshot may be older than the current process.
+    pub async fn launch_address_is_current(
+        &self,
+        to: &Participant,
+        recipient: &Participant,
+        backend: Option<crate::SharedBackend>,
+    ) -> bool {
+        let Some(launch_id) = to
+            .agent_session_id
+            .strip_prefix(super::PENDING_LAUNCH_PREFIX)
+        else {
+            return true;
+        };
+        if !super::addresses(to, recipient) {
+            return false;
+        }
+        let fence = self
+            .purposes
+            .read()
+            .await
+            .iter()
+            .find(|grant| grant.owns_launch(launch_id, recipient))
+            .and_then(|grant| grant.fence.clone());
+        let (Some(fence), Some(backend)) = (fence, backend) else {
+            return false;
+        };
+        let target = to.clone();
+        let launch_id = launch_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            backend.resolve_pane(&target.pane).is_some_and(|pane| {
+                pane.worker_launch_id.as_deref() == Some(launch_id.as_str())
+                    && pane.worker_input_readiness.as_deref() == Some("ready")
+                    && pane.socket == target.socket
+                    && pane_room(&pane.pane_id, &pane, pane.socket.clone()) == target.room
+                    && ProcessFence::observe(&pane, target.agent_kind).as_ref() == Some(&fence)
+            })
+        })
+        .await
+        .unwrap_or(false)
+    }
+
     pub(crate) async fn effective_worker(&self, participant: &Participant) -> bool {
         self.purposes
             .read()
@@ -251,6 +306,10 @@ impl CollaborationStore {
             .filter(|grant| {
                 grant.consumed_by.is_none()
                     && grant.purpose == LaunchPurpose::Worker
+                    && recipient
+                        .verified_launch_id
+                        .as_ref()
+                        .is_none_or(|id| id == &grant.id)
                     && grant.room == recipient.room
                     && grant.pane == recipient.pane
                     && grant.socket == recipient.socket
@@ -545,6 +604,11 @@ impl CollaborationStore {
         participants: &mut Vec<Participant>,
         panes: &[PaneInfo],
     ) {
+        Box::pin(self.bind_launch_purposes(participants, panes)).await;
+        self.enrich_worker_launch_ids(participants, panes).await;
+    }
+
+    async fn bind_launch_purposes(&self, participants: &mut Vec<Participant>, panes: &[PaneInfo]) {
         // Probe only unconsumed launch grants, outside the store transaction.
         let pending: Vec<_> = self
             .purposes
@@ -634,6 +698,49 @@ impl CollaborationStore {
                 }
                 tracing::warn!(%error, "worker session binding failed; keeping sessions protected");
             }
+        }
+    }
+
+    /// A launch marker names the candidate grant. Only a grant whose fenced
+    /// process still occupies the exact pane can prove launch ownership.
+    async fn enrich_worker_launch_ids(&self, participants: &mut [Participant], panes: &[PaneInfo]) {
+        for participant in &mut *participants {
+            participant.verified_launch_id = None;
+        }
+        let grants = self.purposes.read().await;
+        let candidates: Vec<_> = participants
+            .iter()
+            .enumerate()
+            .filter_map(|(index, participant)| {
+                if participant.launch_purpose != LaunchPurpose::Worker || participant.console {
+                    return None;
+                }
+                let pane = unique_pane(&participant.pane, participant.socket.as_deref(), panes)?;
+                let launch_id = pane.worker_launch_id.as_deref()?;
+                let grant = grants.iter().find(|grant| {
+                    grant.owns_launch(launch_id, participant) && grant.socket == pane.socket
+                })?;
+                Some((index, pane.clone(), grant.clone()))
+            })
+            .collect();
+        drop(grants);
+        if candidates.is_empty() {
+            return;
+        }
+        let verified = tokio::task::spawn_blocking(move || {
+            candidates
+                .into_iter()
+                .filter_map(|(index, pane, grant)| {
+                    let fence = grant.fence.as_ref()?;
+                    (ProcessFence::observe(&pane, grant.kind).as_ref() == Some(fence))
+                        .then_some((index, grant.id))
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+        for (index, launch_id) in verified {
+            participants[index].verified_launch_id = Some(launch_id);
         }
     }
 }
@@ -857,7 +964,7 @@ mod tests {
                 .spawn()
                 .unwrap(),
         );
-        let pane: PaneInfo = serde_json::from_value(serde_json::json!({
+        let mut pane: PaneInfo = serde_json::from_value(serde_json::json!({
             "pane_id":"%2", "session":"main", "window_id":"@1", "window_index":"0",
             "pane_index":"1", "tty":"", "current_command":"bash", "title":"",
             "pane_pid":child.0.id(), "socket":"default", "agent_program":"codex"
@@ -870,6 +977,7 @@ mod tests {
         };
         let store = CollaborationStore::load(options.clone()).await.unwrap();
         let id = uuid::Uuid::new_v4().to_string();
+        pane.worker_launch_id = Some(id.clone());
         store
             .register_worker_launch(id.clone(), pane.clone(), AgentKind::Codex)
             .await
@@ -887,7 +995,9 @@ mod tests {
         );
         assert!(is_pending_session(&pending[0].agent_session_id));
         assert_eq!(pending[0].launch_purpose, LaunchPurpose::Worker);
+        assert_eq!(pending[0].verified_launch_id.as_ref(), Some(&id));
         let mut sessions = vec![participant("human-paneless-session")];
+        sessions[0].verified_launch_id = Some(id.clone());
         store
             .enrich_launch_purposes(&mut sessions, std::slice::from_ref(&pane))
             .await;
@@ -896,6 +1006,7 @@ mod tests {
             LaunchPurpose::Primary,
             "cwd attribution cannot consume a worker grant"
         );
+        assert!(sessions[0].verified_launch_id.is_none());
         let mut hook = crate::event::AgentId {
             kind: AgentKind::Codex,
             session_id: "human-paneless-session".into(),
@@ -914,6 +1025,7 @@ mod tests {
             .enrich_launch_purposes(&mut sessions, std::slice::from_ref(&pane))
             .await;
         assert_eq!(sessions[0].launch_purpose, LaunchPurpose::Worker);
+        assert_eq!(sessions[0].verified_launch_id.as_ref(), Some(&id));
         assert!(!store.has_pending_worker_launches().await);
         // Replaying a successful launch registration cannot create a second grant.
         store

@@ -74,6 +74,81 @@ async fn a_worker_with_an_idle_row_cannot_receive_a_wake_until_startup_is_ready(
     assert!(sends[0].1.contains(&request.id));
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_launch_address_wakes_only_its_pre_hook_worker_when_ready() {
+    struct Worker(std::process::Child);
+    impl Drop for Worker {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let start = || {
+        Worker(
+            std::process::Command::new("bash")
+                .args(["-c", "exec -a 'codex --no-daemon' sleep 30"])
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let worker = start();
+    let replacement = start();
+    let store = tend::Store::shared();
+    let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+    let launch_id = uuid::Uuid::new_v4().to_string();
+    let mut pane = collaboration_pane("%2", "1");
+    pane.pane_pid = worker.0.id();
+    pane.agent_program = Some("codex".into());
+    pane.worker_launch_id = Some(launch_id.clone());
+    pane.worker_input_readiness = Some("blocked".into());
+    mailbox
+        .register_worker_launch(launch_id.clone(), pane.clone(), AgentKind::Codex)
+        .await
+        .unwrap();
+    add_agent(&store, "%2", "synthetic-default:%2", AgentKind::Codex).await;
+    let mut participants = Vec::new();
+    mailbox
+        .enrich_launch_purposes(&mut participants, std::slice::from_ref(&pane))
+        .await;
+    let mut target = participants.remove(0);
+    assert_eq!(target.verified_launch_id.as_ref(), Some(&launch_id));
+    target.agent_session_id = format!("pending-launch:{launch_id}");
+    let sender = tend::collaboration::Participant::console(target.room.clone());
+    let request = mailbox
+        .create(
+            sender,
+            target,
+            NewRequest {
+                body: "review the worker change".into(),
+                ..NewRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    let sends = Arc::new(Mutex::new(Vec::new()));
+    let wake = |pane| {
+        let backend: tend::SharedBackend = Arc::new(CollaborationWakeBackend {
+            panes: vec![pane],
+            sends: sends.clone(),
+        });
+        async {
+            wake_idle_collaboration_peers(&mailbox, &store, &[backend]).await;
+        }
+    };
+    wake(pane.clone()).await;
+    assert!(sends.lock().unwrap().is_empty());
+    pane.worker_input_readiness = Some("ready".into());
+    let mut wrong_process = pane.clone();
+    wrong_process.pane_pid = replacement.0.id();
+    wake(wrong_process).await;
+    assert!(sends.lock().unwrap().is_empty());
+    wake(pane).await;
+    let sends = sends.lock().unwrap();
+    assert_eq!(sends.len(), 2, "{sends:?}");
+    assert!(sends[0].1.contains(&request.id));
+}
+
 /// The junia case: a coordinator's review request to a window's reviewer
 /// whose pane was replaced before it was delivered. Addressed by role,
 /// it follows to the new reviewer in the same work; nothing is sent to

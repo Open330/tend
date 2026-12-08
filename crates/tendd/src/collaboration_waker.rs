@@ -632,6 +632,7 @@ fn requested_ago(created_at: time::OffsetDateTime, now: time::OffsetDateTime) ->
     }
 }
 
+#[allow(clippy::too_many_lines)] // keep the launch check, reservation and writes under one guard
 pub(super) async fn deliver_full_collaboration_request(
     collaboration: &CollaborationStore,
     recipient: &tend::collaboration::Participant,
@@ -641,9 +642,16 @@ pub(super) async fn deliver_full_collaboration_request(
     wake_payload: CollaborationWakePayload,
 ) -> bool {
     let io_guard = tend::prompt_delivery::lock_pane(collaboration, &recipient.pane).await;
-    if collaboration
-        .worker_input_blocked(&recipient.pane, recipient.socket.as_deref())
+    if !collaboration
+        .launch_address_is_current(
+            &pending.to,
+            recipient,
+            text_backend(backends, &recipient.pane),
+        )
         .await
+        || collaboration
+            .worker_input_blocked(&recipient.pane, recipient.socket.as_deref())
+            .await
     {
         return false;
     }
@@ -904,7 +912,15 @@ async fn send_mailbox_wake(
     // no other Tend input to this pane can land between them and the paste.
     let guard = tend::prompt_delivery::lock_pane(collaboration, &recipient.pane).await;
     let agents = store.by_pane(&recipient.pane).await;
-    if !redelivery_still_due(collaboration, &agents, recipient, request).await {
+    if !collaboration
+        .launch_address_is_current(
+            &request.to,
+            recipient,
+            text_backend(backends, &recipient.pane),
+        )
+        .await
+        || !redelivery_still_due(collaboration, &agents, recipient, request).await
+    {
         return false;
     }
     if let Some(route @ (ReviewRoute::Notice { .. } | ReviewRoute::OptedIn)) =
@@ -1187,15 +1203,25 @@ fn ready_collaboration_recipient(
     idle_pending_recipient(participants, &request.to)
         .cloned()
         .or_else(|| {
-            let mut ready =
-                tend::collaboration::pending_recipient_ready(&request.to, agents, panes)?;
-            if let Some(enriched) = participants
+            let enriched = participants
                 .iter()
-                .find(|p| p.pane == ready.pane && p.socket == ready.socket && p.room == ready.room)
-            {
+                .find(|p| tend::collaboration::addresses(&request.to, p));
+            let pending = enriched
+                .filter(|p| tend::collaboration::is_pending_session(&p.agent_session_id))
+                .unwrap_or(&request.to);
+            let mut ready = tend::collaboration::pending_recipient_ready(pending, agents, panes)?;
+            if let Some(enriched) = enriched {
                 ready.launch_purpose = enriched.launch_purpose;
+                ready
+                    .verified_launch_id
+                    .clone_from(&enriched.verified_launch_id);
             }
-            Some(ready)
+            tend::collaboration::addresses(&request.to, &ready).then(|| {
+                ready
+                    .agent_session_id
+                    .clone_from(&request.to.agent_session_id);
+                ready
+            })
         })
 }
 
