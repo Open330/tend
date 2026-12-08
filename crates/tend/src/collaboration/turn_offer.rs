@@ -12,7 +12,10 @@
 //! The same Stop boundary also carries *reply reminders*: a recipient that
 //! claimed a request expecting a reply and ends its turn without replying is
 //! reminded of that request id, at most [`MAX_REPLY_REMINDERS`] times and once
-//! per [`OFFER_BACKOFF`]. If it then stays Idle, peer-interruption
+//! per [`OFFER_BACKOFF`]. A progress update the claimant posted within
+//! [`PROGRESS_QUIET`] answers the reminder: the reminder itself tells an agent
+//! still working to post one, so reminding it again right after it did only
+//! costs a full-context turn. If it then stays Idle, peer-interruption
 //! reconciliation raises `reply_overdue` (see `recovery.rs`) so the stall
 //! reaches the sender and, failing that, a human.
 use super::{addresses, CollaborationError, CollaborationStore, Participant, RequestStatus};
@@ -38,6 +41,11 @@ pub enum TypedWake {
     Allowed { reserved_at: Option<OffsetDateTime> },
 }
 
+/// How long a progress update from the claimant holds back reply reminders
+/// (and `reply_overdue`): it said it is still working, so ending a turn to
+/// wait on that work is not a stall. Silence longer than this is reminded
+/// as before, within the same [`MAX_REPLY_REMINDERS`] cap.
+pub const PROGRESS_QUIET: time::Duration = time::Duration::minutes(30);
 /// Offer kind telling a sender its reply is ready. Older hooks render every
 /// unknown offer as work to claim, so it is sent only to hooks that list it.
 pub const REPLY_READY_OFFER: &str = "reply_ready";
@@ -372,7 +380,10 @@ impl CollaborationStore {
                 // Every Stop while the reply is owed is recorded, reminded or
                 // not: it is the deterministic boundary `reply_overdue` needs.
                 offer.unanswered_stop_at = Some(now);
-                if offers.len() < max_requests && offer.reminder_eligible(now) {
+                if offers.len() < max_requests
+                    && offer.reminder_eligible(now)
+                    && !progress_reported_recently(&request, now)
+                {
                     let full = reminder_payload(&request, true);
                     let payload = if used + full.to_string().len() <= max_bytes {
                         Some(full)
@@ -557,6 +568,19 @@ pub(super) fn owes_reply(request: &super::CollaborationRequest, caller: &Partici
         && !request.peer_interrupted()
         && addresses(&request.to, caller)
         && (caller.accepts_peer_work() || request.awaits_turn_boundary(caller))
+}
+
+/// The claimant posted a progress update on `request` within
+/// [`PROGRESS_QUIET`] of `now`.
+pub(super) fn progress_reported_recently(
+    request: &super::CollaborationRequest,
+    now: OffsetDateTime,
+) -> bool {
+    request.updates.iter().rev().any(|update| {
+        now - update.at < PROGRESS_QUIET
+            && !update.author.console
+            && addresses(&request.to, &update.author)
+    })
 }
 
 /// Whether `participant` has a request of its own, sent at or after `since`,
@@ -937,6 +961,46 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_progress_update_from_the_claimant_holds_back_reminders() {
+        let store = store();
+        let id = claimed_by_worker(&store, "long migration").await;
+        // The sender's own note is not the claimant saying it is working.
+        store
+            .update_request(&sender(), &id, "one more detail".into())
+            .await
+            .unwrap();
+        assert_eq!(ids(&stop(&store, &worker()).await), vec![id.clone()]);
+        // The reminder asks a working claimant for a progress update; once it
+        // posts one, its next Stops are not continued again.
+        store
+            .update_request(&worker(), &id, "still running the suite".into())
+            .await
+            .unwrap();
+        for _ in 0..MAX_REPLY_REMINDERS {
+            age_offers(&store, OFFER_BACKOFF).await;
+            assert!(
+                stop(&store, &worker()).await.is_empty(),
+                "a fresh progress update answers the reminder"
+            );
+        }
+        let row = store.peek_for(&worker(), &id).await.unwrap();
+        let offer = row.turn_offer.unwrap();
+        assert_eq!(offer.reply_reminders, 1);
+        assert!(
+            offer.unanswered_stop_at.is_some(),
+            "the Stop is still recorded for reply_overdue"
+        );
+        // Silence past the quiet window is reminded as before.
+        {
+            let mut requests = store.requests.write().await;
+            for update in &mut requests.get_mut(&id).unwrap().updates {
+                update.at -= PROGRESS_QUIET;
+            }
+        }
+        assert_eq!(ids(&stop(&store, &worker()).await), vec![id]);
     }
 
     #[tokio::test]

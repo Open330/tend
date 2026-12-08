@@ -133,7 +133,8 @@ fn missing_binding_reason(
 
 /// The recipient claimed this request, was reminded at a Stop boundary to
 /// reply, and is still Idle a full backoff after its latest recorded Stop
-/// without a reply, with no prompt submitted since. The Stop and the prompt
+/// without a reply, with no prompt submitted since and no progress update
+/// within `PROGRESS_QUIET`. The Stop and the prompt
 /// are hook facts; a timeout-inferred Idle without a Stop never qualifies,
 /// because working again clears the recorded Stop (see the caller).
 fn reply_overdue<'a>(
@@ -150,6 +151,7 @@ fn reply_overdue<'a>(
         && agent.state == AgentState::Idle
         && agent.last_prompt_at.is_none_or(|at| at <= stop)
         && offer.reminder_overdue(now)
+        && !super::turn_offer::progress_reported_recently(request, now)
         && !super::turn_offer::waits_on_own_request(requests, &request.to, request.claimed_at))
     .then_some("reply_overdue")
 }
@@ -1660,6 +1662,56 @@ mod tests {
                 offer.unanswered_stop_at = offer.unanswered_stop_at.map(|at| at - by);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_recipient_that_reported_progress_is_not_overdue() {
+        use crate::collaboration::turn_offer::{TurnBoundaryEvent, OFFER_BACKOFF, PROGRESS_QUIET};
+        let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+        let (sender, coordinator) = actor("%1", "sender").await;
+        let (recipient, mut peer) = actor("%2", "peer").await;
+        let request = mailbox
+            .create(
+                sender.clone(),
+                recipient.clone(),
+                NewRequest {
+                    body: "long review".into(),
+                    ..NewRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        mailbox.claim_by_id(&recipient, &request.id).await.unwrap();
+        peer.state = AgentState::Idle;
+        let reminders = mailbox
+            .offer_turn_boundary(&recipient, TurnBoundaryEvent::Stop, None, None)
+            .await
+            .unwrap();
+        assert_eq!(reminders.len(), 1);
+        mailbox
+            .update_request(&recipient, &request.id, "halfway, still going".into())
+            .await
+            .unwrap();
+        age_reminders(&mailbox, OFFER_BACKOFF).await;
+        let agents = [coordinator.clone(), peer.clone()];
+        mailbox.reconcile_peer_interruptions(&agents).await.unwrap();
+        assert!(
+            !mailbox
+                .get_for(&sender, &request.id)
+                .await
+                .unwrap()
+                .peer_interrupted(),
+            "a fresh progress update is not a stall"
+        );
+        {
+            let mut requests = mailbox.requests.write().await;
+            for update in &mut requests.get_mut(&request.id).unwrap().updates {
+                update.at -= PROGRESS_QUIET;
+            }
+        }
+        mailbox.reconcile_peer_interruptions(&agents).await.unwrap();
+        let held = mailbox.get_for(&sender, &request.id).await.unwrap();
+        assert_eq!(held.interruption.as_ref().unwrap().reason, "reply_overdue");
     }
 
     #[tokio::test]
