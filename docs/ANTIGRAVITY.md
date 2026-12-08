@@ -191,7 +191,7 @@ exit. `tend hook agy` therefore:
 
 - writes **zero bytes** to stdout on every event — except a `pre_tool_use` in
   a [read-only session](#read-only-sessions---mode-plan), which always gets an
-  explicit `allow` or `deny` — and
+  explicit `auto_approve` or `deny` — and
 - exits `0` even when the payload is unparseable, the event flag is unknown, or
   tendd is down.
 
@@ -224,7 +224,11 @@ So the `PreToolUse` hook decides instead. When `tend hook agy --event
 pre_tool_use` runs, it walks its own process ancestry to the nearest `agy`
 process and reads that process's argv (exactly, not a joined command line, so
 `--mode plan` inside a prompt does not count; the last `--mode` wins). If it is
-plan mode, the hook prints a decision for **every** tool call and never `ask`:
+plan mode, the hook prints a decision for **every** tool call and never `ask`.
+Allowing is `{"decision":"auto_approve"}`: agy's documented `"allow"` — with or
+without `permissionOverrides` such as `command(git status)` — still shows the
+prompt in plan and accept-edits mode on agy 1.5.26 (verified live), while
+`auto_approve` runs the call without one. Below, *allow* means `auto_approve`:
 
 | Tool | Decision |
 | --- | --- |

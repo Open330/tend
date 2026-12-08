@@ -10,9 +10,11 @@
 //! deny rule for `command(*)` beats every specific allow, so settings cannot
 //! say "these commands, nothing else". What agy does offer is the
 //! `PreToolUse` hook Tend already installs (`tend hook agy --event
-//! pre_tool_use`): its `{"decision": "allow" | "deny"}` reply is final, and a
-//! deny reaches the model as a tool error it can read and work around, so the
-//! turn keeps going.
+//! pre_tool_use`). Its `{"decision": "auto_approve"}` runs the call without
+//! a prompt even in plan mode — a plain `"allow"` (with or without
+//! `permissionOverrides`) still prompts on agy 1.5.26 — and its `"deny"`
+//! reaches the model as a tool error it can read and work around, so the turn
+//! keeps going (choosing "No, cancel" in agy's own menu ends the turn).
 //!
 //! So when the hook runs under an agy whose own argv says `--mode plan`, it
 //! decides every tool call itself and never leaves one to a prompt:
@@ -43,11 +45,12 @@ pub enum Decision {
 
 impl Decision {
     /// The `PreToolUse` reply agy reads on stdout. agy parses it strictly
-    /// (protojson), so it carries only `decision` and `reason`.
+    /// (protojson), so it carries only `decision` and `reason`. Allowing is
+    /// `auto_approve`: agy's documented `allow` still shows its prompt.
     #[must_use]
     pub fn to_json(&self) -> String {
         match self {
-            Self::Allow => serde_json::json!({ "decision": "allow" }),
+            Self::Allow => serde_json::json!({ "decision": "auto_approve" }),
             Self::Deny(reason) => serde_json::json!({ "decision": "deny", "reason": reason }),
         }
         .to_string()
@@ -1162,7 +1165,7 @@ mod tests {
     #[test]
     fn the_reply_is_the_strict_pre_tool_use_shape() {
         let allow: Value = serde_json::from_str(&Decision::Allow.to_json()).unwrap();
-        assert_eq!(allow, serde_json::json!({ "decision": "allow" }));
+        assert_eq!(allow, serde_json::json!({ "decision": "auto_approve" }));
         let deny: Value = serde_json::from_str(&Decision::Deny("no".into()).to_json()).unwrap();
         assert_eq!(
             deny,

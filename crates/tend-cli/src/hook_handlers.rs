@@ -225,7 +225,7 @@ pub(super) async fn handle_hook(client: &Client, cmd: HookCmd) -> Result<()> {
             // swallowed rather than propagated to a non-zero exit.
             //
             // The one exception to "print nothing": a `PreToolUse` under an
-            // agy started with `--mode plan` gets an allow/deny verdict for
+            // agy started with `--mode plan` gets an auto_approve/deny verdict for
             // every tool call, so a read-only reviewer never stops on a
             // permission menu nobody answers. It is printed before the
             // ingest, whatever the ingest does.
