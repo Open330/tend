@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.64] - 2026-12-08
+
+### Added
+- `tend init --component agent-mcp,agent-instructions,agent-skills` now covers the Antigravity CLI (`agy`): the `tend mcp` server in `~/.gemini/config/mcp_config.json` (an empty file counts as no servers), the collaboration entry point in `~/.gemini/GEMINI.md`, and the skill in `~/.gemini/config/skills/tend-collaboration`, with the same ownership, backup, uninstall, and `tend doctor` checks as Codex and Claude Code.
+
 ## [0.10.63] - 2026-12-07
 
 ### Fixed
@@ -17,7 +22,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.10.61] - 2026-12-07
 
 ### Added
-- `tend init --component agent-mcp,agent-instructions,agent-skills` now covers the Antigravity CLI (`agy`): the `tend mcp` server in `~/.gemini/config/mcp_config.json` (an empty file counts as no servers), the collaboration entry point in `~/.gemini/GEMINI.md`, and the skill in `~/.gemini/config/skills/tend-collaboration`, with the same ownership, backup, uninstall, and `tend doctor` checks as Codex and Claude Code.
 - Access ▸ Devices suggests connecting ChatGPT or Claude. With `remote_mcp` on it shows the exact `/mcp` URL with a copy button, the three pairing steps and the guide; when this dashboard could serve it (token auth and an https public URL) it suggests adding `remote_mcp = true` under `[dashboard]`, dismissible. Home shows one dismissible tip pointing to Access while remote MCP is on and no ChatGPT or Claude is paired. `GET /api/devices` (operator only) gains `remote_mcp: {enabled, url, eligible}`. The public landing lists ChatGPT and Claude with a link to the guide.
 - Follow-ups to an existing session from remote MCP and paired devices: `send_followup` / `get_followup` (`POST /api/device/followup`, `GET /api/device/followup/{id}`), behind `operate` and a new `[dashboard] allow_session_followup` (default off). A follow-up goes only to the named live session, through its host's collaboration mailbox as an operator message pinned to that session (`fleet_collaboration_session_v1`), when it is idle (also idle without a question); it is `delivered`, `accepted` (queued while the session works or its host is offline, expiring after 6 hours, or being dispatched), `failed` (`session_ended`, `session_replaced` with handoff guidance, never re-routed) or `unknown` (the host cannot confirm what became of it; never reported as failed on a lost answer). Access is checked again under the device-removal lock after the hand-off is audited, and a follow-up is handed to the host once and never re-sent: a send the host did not confirm is `unknown` and read back by its dispatch id on the Fleet node it was authorized for, counting only a request for the same session. A waiting agent with no formal question (one that asked in prose) now points to `send_followup`: `answer_with` on its `list_decisions` / `get_home` / `get_decision` item, an `answer_decision` refusal that names the exact `send_followup` arguments, and a `followup` hint on `list_hosts` agent rows and `capture_agent`. Idempotent per device key, stored durably, text cleaned and capped at 8 KB, rate-limited per device, and every state change is an audit line without the text.
 
