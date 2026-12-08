@@ -2148,9 +2148,13 @@ final class AppModel: ObservableObject {
         await refreshFoldedQuestions(force: false)
     }
 
-    /// The hosts whose messages differ between two mailbox reads.
+    /// The hosts whose messages differ between two mailbox reads. Only the
+    /// requests count: `routePane` is whichever pane the read went through,
+    /// and its title and command change with the agent working there, which
+    /// says nothing about the host's queue (and asked for a re-read of it).
     static func changedHosts(_ old: [TendOperatorMessage], _ new: [TendOperatorMessage]) -> Set<TendFleetHostIdentity> {
-        let before = Dictionary(grouping: old, by: \.host), after = Dictionary(grouping: new, by: \.host)
+        let before = Dictionary(grouping: old, by: \.host).mapValues { $0.map(\.request) }
+        let after = Dictionary(grouping: new, by: \.host).mapValues { $0.map(\.request) }
         return Set(before.keys).union(after.keys).filter { before[$0] != after[$0] }
     }
 

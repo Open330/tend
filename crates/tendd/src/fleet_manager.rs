@@ -1469,6 +1469,9 @@ enum PendingReply {
 struct PendingRequest {
     reply: PendingReply,
     deadline: Instant,
+    /// A `decision_queue` read of this page: its reply goes through the
+    /// connection's queue cache (`if_unchanged`).
+    decision_queue_limit: Option<usize>,
 }
 
 impl PendingRequest {
@@ -1476,8 +1479,60 @@ impl PendingRequest {
         Self {
             reply,
             deadline: Instant::now() + timeout,
+            decision_queue_limit: None,
         }
     }
+}
+
+/// The last queue each page of a host's decision queue read over this
+/// connection, by limit, with the token the relay gave it.
+const DECISION_QUEUE_CACHE_PAGES: usize = 8;
+
+type DecisionQueueCache = HashMap<usize, (String, Box<tend::decision_queue::PendingQueue>)>;
+
+/// A `decision_queue` reply through the connection's cache: a whole queue
+/// with a token is kept for the next read's `if_unchanged`; an unchanged
+/// reply is answered with the kept queue, so callers always get one. A
+/// reply without a token (an older relay) forgets the page.
+fn resolve_decision_queue_reply(
+    cache: &mut DecisionQueueCache,
+    limit: usize,
+    mut result: FleetCommandResult,
+) -> Result<FleetCommandResult, String> {
+    if !result.accepted {
+        cache.remove(&limit);
+        return Ok(result);
+    }
+    if result.decision_queue_unchanged {
+        let token = result.decision_queue_token.as_deref();
+        return match cache.get(&limit) {
+            Some((kept, queue)) if Some(kept.as_str()) == token => {
+                result.decision_queue = Some(queue.clone());
+                result.decision_queue_unchanged = false;
+                Ok(result)
+            }
+            _ => {
+                cache.remove(&limit);
+                Err("decision queue: the host answered unchanged for a queue this host does not hold; read again".into())
+            }
+        };
+    }
+    match (
+        result.decision_queue_token.clone(),
+        result.decision_queue.as_ref(),
+    ) {
+        (Some(token), Some(queue)) => {
+            // Callers read a handful of pages; a stray limit never grows it.
+            if cache.len() >= DECISION_QUEUE_CACHE_PAGES && !cache.contains_key(&limit) {
+                cache.clear();
+            }
+            cache.insert(limit, (token, queue.clone()));
+        }
+        _ => {
+            cache.remove(&limit);
+        }
+    }
+    Ok(result)
 }
 
 impl HostTask {
@@ -1670,6 +1725,7 @@ impl HostTask {
             stderr_task,
             hello,
             last_frame: Instant::now(),
+            decision_queues: HashMap::new(),
         })
     }
 
@@ -2070,11 +2126,16 @@ impl HostTask {
                         }
                         FleetOperation::DecisionQueue { limit } => {
                             audit_operation(&self.alias, "decision_queue", 0);
-                            pending.insert(
-                                id.clone(),
-                                PendingRequest::new(PendingReply::Command(command.reply), command_timeout),
-                            );
-                            RelayRequest::DecisionQueue { request_id: id, limit }
+                            let mut request = PendingRequest::new(PendingReply::Command(command.reply), command_timeout);
+                            request.decision_queue_limit = Some(limit);
+                            pending.insert(id.clone(), request);
+                            // The queue this connection last read for the
+                            // page: an unchanged one comes back as a token.
+                            let if_unchanged = connected
+                                .decision_queues
+                                .get(&limit)
+                                .map(|(token, _)| token.clone());
+                            RelayRequest::DecisionQueue { request_id: id, limit, if_unchanged }
                         }
                         FleetOperation::DecisionHistory {
                             limit,
@@ -2444,9 +2505,17 @@ impl HostTask {
             RelayFrame::Result { request_id, result } => {
                 let result = sanitize_command_result(*result);
                 if let Some(request) = pending.remove(&request_id) {
+                    let result = match request.decision_queue_limit {
+                        Some(limit) => resolve_decision_queue_reply(
+                            &mut connected.decision_queues,
+                            limit,
+                            result,
+                        ),
+                        None => Ok(result),
+                    };
                     match request.reply {
                         PendingReply::Command(reply) | PendingReply::Refresh(reply) => {
-                            let _ = reply.send(Ok(result));
+                            let _ = reply.send(result);
                         }
                     }
                 }
@@ -2505,6 +2574,8 @@ struct Connected {
     stderr_task: tokio::task::JoinHandle<String>,
     hello: RelayHello,
     last_frame: Instant,
+    /// The decision queue pages read over this connection (`if_unchanged`).
+    decision_queues: DecisionQueueCache,
 }
 
 async fn read_relay_line(
@@ -2668,6 +2739,78 @@ fn unbounded_claim_refusal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn queue_reply(
+        queue: &tend::decision_queue::PendingQueue,
+        if_unchanged: Option<&str>,
+    ) -> FleetCommandResult {
+        // As a relay sends it: through the wire.
+        let result = FleetCommandResult::decision_queue_since(queue.clone(), if_unchanged);
+        serde_json::from_value(serde_json::to_value(result).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn an_unchanged_decision_queue_is_answered_from_the_connection_cache() {
+        let mut cache = DecisionQueueCache::new();
+        let queue = tend::decision_queue::assemble_queue(&[], &[], Vec::new(), 100);
+        let first =
+            resolve_decision_queue_reply(&mut cache, 100, queue_reply(&queue, None)).unwrap();
+        assert!(first.decision_queue.is_some());
+        let token = cache
+            .get(&100)
+            .map(|(token, _)| token.clone())
+            .expect("kept");
+
+        let reply = queue_reply(&queue, Some(&token));
+        assert!(reply.decision_queue_unchanged && reply.decision_queue.is_none());
+        let second = resolve_decision_queue_reply(&mut cache, 100, reply).unwrap();
+        assert!(!second.decision_queue_unchanged);
+        assert_eq!(
+            serde_json::to_value(second.decision_queue).unwrap(),
+            serde_json::to_value(Some(&queue)).unwrap(),
+            "callers get the queue they would have read"
+        );
+
+        // A changed queue replaces what is kept.
+        let mut changed = queue.clone();
+        changed.truncated = true;
+        resolve_decision_queue_reply(&mut cache, 100, queue_reply(&changed, Some(&token))).unwrap();
+        assert_ne!(
+            cache.get(&100).map(|(t, _)| t.as_str()),
+            Some(token.as_str())
+        );
+        // Other pages are kept apart.
+        assert!(!cache.contains_key(&500));
+    }
+
+    #[test]
+    fn a_decision_queue_reply_the_cache_cannot_serve_is_refused_and_forgotten() {
+        let mut cache = DecisionQueueCache::new();
+        let queue = tend::decision_queue::assemble_queue(&[], &[], Vec::new(), 100);
+        let token = tend::decision_queue::queue_token(&queue).unwrap();
+        let error =
+            resolve_decision_queue_reply(&mut cache, 100, queue_reply(&queue, Some(&token)))
+                .unwrap_err();
+        assert!(error.contains("read again"), "{error}");
+        assert!(cache.is_empty());
+
+        // An older relay sends no token: nothing is kept for it.
+        resolve_decision_queue_reply(&mut cache, 100, queue_reply(&queue, None)).unwrap();
+        assert_eq!(cache.len(), 1);
+        let old_relay = FleetCommandResult::decision_queue(queue);
+        resolve_decision_queue_reply(&mut cache, 100, old_relay).unwrap();
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn the_decision_queue_cache_stays_bounded() {
+        let mut cache = DecisionQueueCache::new();
+        let queue = tend::decision_queue::assemble_queue(&[], &[], Vec::new(), 1);
+        for limit in 0..DECISION_QUEUE_CACHE_PAGES * 3 {
+            resolve_decision_queue_reply(&mut cache, limit, queue_reply(&queue, None)).unwrap();
+        }
+        assert!(cache.len() <= DECISION_QUEUE_CACHE_PAGES);
+    }
 
     #[test]
     fn a_scan_that_changes_only_who_owns_a_work_still_invalidates() {
@@ -3482,6 +3625,7 @@ mod tests {
             PendingRequest {
                 reply: PendingReply::Command(reply),
                 deadline: now,
+                decision_queue_limit: None,
             },
         )]);
         expire_pending(&mut pending, now, 7);

@@ -25,6 +25,23 @@ pub const DECISION_QUEUE_CAPABILITY: &str = "decision_queue_v1";
 /// also lists the items tendd closed itself ([`DecidedItem::ClosedByTend`]).
 /// Without the flag the history is exactly what older readers decode.
 pub const DECISION_HISTORY_CLOSURES_CAPABILITY: &str = "decision_history_closures_v1";
+/// A validator for one read of the queue: the SHA-256 of its JSON, so two
+/// reads that would send the same bytes share it, whichever process read
+/// them. `None` only when the queue cannot be serialized.
+#[must_use]
+pub fn queue_token(queue: &PendingQueue) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    let bytes = serde_json::to_vec(queue).ok()?;
+    let digest = Sha256::digest(&bytes);
+    let mut token = String::with_capacity(4 + 32);
+    token.push_str("dq1:");
+    for byte in &digest[..16] {
+        let _ = write!(token, "{byte:02x}");
+    }
+    Some(token)
+}
+
 /// Upper bound on one queue or history read.
 pub const MAX_QUEUE_LIMIT: usize = 500;
 /// Serialized-size budget for one read, well under the IPC line cap: a

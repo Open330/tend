@@ -4235,6 +4235,34 @@ func inboxAttentionRowSelectsWithoutLeavingInbox() throws {
     #expect(open.map(\.request.id) == ["unread", "waiting"])
 }
 
+/// A mailbox read routed through another pane (or the same pane with a new
+/// title) is not a change to the host's queue, so it asks for no re-read.
+@MainActor @Test func changedHostsIgnoresTheRoutePane() throws {
+    func request(id: String, status: String) throws -> TendCollaborationRequest {
+        try JSONDecoder().decode(
+            TendCollaborationRequest.self,
+            from: Data(#"""
+            {
+              "id":"\#(id)",
+              "from":{"agent_kind":"claude_code","agent_session_id":"agent-1","pane":"%7","room":{"host":"tmux","window_id":"@2"}},
+              "to":{"agent_kind":"unknown","agent_session_id":"__tend_console__","pane":"console","room":{"host":"tmux","window_id":"@4"},"console":true},
+              "kind":"question","body":"Body of \#(id)","expects_reply":true,"work_mode":"read_only","status":"\#(status)","created_at":"2026-09-03T10:00:00Z"
+            }
+            """#.utf8)
+        )
+    }
+    let devbox = TendFleetHostIdentity(alias: "devbox", local: false, state: "online", mode: "control")
+    let asked = try request(id: "q1", status: "queued")
+    let old = [TendOperatorMessage(host: devbox, routePane: try inboxShellsTestPane(id: "%1"), request: asked)]
+    let rerouted = [TendOperatorMessage(host: devbox, routePane: try inboxShellsTestPane(id: "%2"), request: asked)]
+    #expect(old != rerouted)
+    #expect(AppModel.changedHosts(old, rerouted).isEmpty)
+
+    let answered = [TendOperatorMessage(host: devbox, routePane: try inboxShellsTestPane(id: "%2"), request: try request(id: "q1", status: "completed"))]
+    #expect(AppModel.changedHosts(old, answered) == [devbox])
+    #expect(AppModel.changedHosts(old, []) == [devbox])
+}
+
 // MARK: - Ask provider instances (providers-ui)
 
 /// `ask_providers` from a daemon that understands instances: two Anthropic
