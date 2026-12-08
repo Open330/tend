@@ -298,6 +298,7 @@ mod tests {
         assert_worker_preparation(tend::HostKind::Rmux);
     }
 
+    #[allow(clippy::too_many_lines)] // same isolated terminal exercises the entire launch lifecycle
     fn assert_worker_preparation(host: tend::HostKind) {
         let dir = tempfile::tempdir().unwrap();
         let endpoint = tend::BackendEndpoint {

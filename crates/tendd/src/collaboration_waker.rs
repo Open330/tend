@@ -211,6 +211,7 @@ async fn wake_idle_collaboration_peers_with_full_payload(
     .await;
 }
 
+#[allow(clippy::too_many_lines)] // one snapshot governs routing and all wake paths in this pass
 async fn wake_idle_collaboration_peers_with_inflight(
     collaboration: &Arc<CollaborationStore>,
     store: &tend::SharedStore,
