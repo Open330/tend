@@ -9,7 +9,7 @@ use tend::work_queue::{QueueAddRequest, QueueTargetSpec};
 pub(crate) fn definition() -> Value {
     json!({
         "name": "tend_work_queue",
-        "description": "Queue work instead of starting it now. action=add: prompt plus a target (pane or session_id: sent as that agent's next turn once it is idle; work: one agent of that Work; new_work=true with cwd: started as a new Work when few agents are busy). tendd sends each item at most once and never to a busy, waiting or rate-limited agent; an unknown outcome shows as uncertain. list, cancel(id), run_now(id). CLI: `tend work queue`.",
+        "description": "Queue a prompt for an agent's next idle turn (pane, session_id or work), or a new Work (new_work + cwd). Sent at most once, never to a busy or rate-limited agent.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -17,12 +17,12 @@ pub(crate) fn definition() -> Value {
                 "prompt": {"type": "string"},
                 "pane": {"type": "string"},
                 "session_id": {"type": "string"},
-                "work": {"type": "string", "description": "WORKSPACE/WORK[@ALIAS]; with new_work, a name for the new Work."},
+                "work": {"type": "string", "description": "WORKSPACE/WORK[@ALIAS]."},
                 "new_work": {"type": "boolean"},
-                "cwd": {"type": "string", "description": "new_work: absolute directory."},
+                "cwd": {"type": "string", "description": "Absolute; for new_work."},
                 "pipeline": {"type": "string"},
                 "title": {"type": "string"},
-                "request_key": {"type": "string", "description": "Your key for this add; reuse it on retry so it is added once. Pass one: if the reply is lost entirely, the key tendd made is lost with it."},
+                "request_key": {"type": "string", "description": "Idempotency key; reuse on retry."},
                 "id": {"type": "string"},
                 "include_finished": {"type": "boolean"}
             },
