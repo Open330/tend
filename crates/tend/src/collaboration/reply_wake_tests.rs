@@ -6,6 +6,7 @@ use super::*;
 fn participant(pane: &str, session: &str) -> Participant {
     Participant {
         launch_purpose: crate::collaboration::LaunchPurpose::Worker,
+        verified_launch_id: None,
         draining: false,
         agent_kind: AgentKind::Codex,
         agent_session_id: session.into(),

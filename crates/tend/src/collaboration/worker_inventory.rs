@@ -257,6 +257,7 @@ mod tests {
     fn worker(pane: &str, session: &str, window: &str, kind: AgentKind) -> Participant {
         Participant {
             launch_purpose: LaunchPurpose::Worker,
+            verified_launch_id: None,
             draining: false,
             agent_kind: kind,
             agent_session_id: session.into(),

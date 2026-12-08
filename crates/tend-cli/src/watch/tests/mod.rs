@@ -252,6 +252,7 @@ pub(super) fn fake_collaboration_participant(
 ) -> Participant {
     Participant {
         launch_purpose: tend::collaboration::LaunchPurpose::Primary,
+        verified_launch_id: None,
         draining: false,
         agent_kind: AgentKind::Codex,
         agent_session_id: session_id.into(),
@@ -921,6 +922,7 @@ pub(super) fn app_with_paneless_and_pane() -> App {
 pub(super) fn collab_participant(pane: &str, session: &str, window: &str) -> Participant {
     Participant {
         launch_purpose: tend::collaboration::LaunchPurpose::Primary,
+        verified_launch_id: None,
         draining: false,
         agent_kind: AgentKind::ClaudeCode,
         agent_session_id: format!("agent-{pane}"),
