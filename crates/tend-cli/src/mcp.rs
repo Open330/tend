@@ -3280,7 +3280,7 @@ pub(crate) async fn call_peer(
                                     == Some(&ticket.launch_id)
                                 && !saved.status.is_terminal() =>
                         {
-                            saved_before_start = Some(saved)
+                            saved_before_start = Some(saved);
                         }
                         Ok(saved) => {
                             return json_result(&crate::collaboration_output::mutation_receipt(
