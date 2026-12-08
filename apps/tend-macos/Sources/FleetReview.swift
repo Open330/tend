@@ -93,7 +93,8 @@ extension FleetBoard {
     }
 
     /// Finished units the person asked for and has not reviewed, finished
-    /// within the scope, newest first.
+    /// (`finishedTime`, as Home's Finished lane and the web's Review) within
+    /// the scope, newest first.
     static func reviewQueue(
         _ works: [FleetWork],
         marks: FleetReviewMarks,
@@ -105,9 +106,9 @@ extension FleetBoard {
             .filter { work in
                 guard work.lane == .finished, isRequestedByPerson(work), !marks.hides(work) else { return false }
                 guard let start else { return true }
-                return (work.lastChange ?? work.since ?? .distantPast) >= start
+                return (work.finishedTime ?? .distantPast) >= start
             }
-            .sorted { ($0.lastChange ?? .distantPast) > ($1.lastChange ?? .distantPast) }
+            .sorted { ($0.finishedTime ?? .distantPast) > ($1.finishedTime ?? .distantPast) }
     }
 
     /// What the person asked, in a few lines.
