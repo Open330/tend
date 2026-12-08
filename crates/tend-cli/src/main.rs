@@ -28,6 +28,7 @@ mod logs;
 mod mcp;
 mod mcp_output;
 mod mcp_reload;
+mod mcp_reply_ledger;
 mod mcp_revision;
 mod mcp_surface;
 mod mcp_work_queue;

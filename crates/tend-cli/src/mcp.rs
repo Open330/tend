@@ -1003,6 +1003,7 @@ fn tool_definitions(config: &tend::config::Config) -> Vec<Value> {
                 "properties": {
                     "target": { "type": "string", "description": "Optional report author filter: peer/auto/@tend-peer, provider, pane id, @alias, or role:<name>. Default newest report from any peer." },
                     "request_id": { "type": "string", "description": "Retrieve one exact prior Tend request/reply instead of selecting the newest report." },
+                    "include_body": { "type": "boolean", "description": "Return the reply body even when this session already received it. Default false: a repeat read returns body_omitted." },
                     "full": { "type": "boolean", "description": "Return the legacy full request record. Default false: only receipt and reply." }
                 },
                 "additionalProperties": false
@@ -2651,7 +2652,7 @@ async fn peer_report(client: &Client, args: &Value) -> Value {
         {
             Ok(request) if request.reply.is_some() => json_result(&json!({
                 "selection_reason": "explicit request_id",
-                if args.get("full").and_then(Value::as_bool).unwrap_or(false) { "request" } else { "result" }: report_view(&request, args),
+                if args.get("full").and_then(Value::as_bool).unwrap_or(false) { "request" } else { "result" }: lean_report_view(&origin, &request, args),
             })),
             Ok(_) => error_result(&format!(
                 "Tend request {request_id:?} has no final reply yet"
@@ -2676,7 +2677,7 @@ async fn peer_report(client: &Client, args: &Value) -> Value {
     {
         Ok(request) => json_result(&json!({
             "selection_reason": format!("newest received report matching {target:?}"),
-            if args.get("full").and_then(Value::as_bool).unwrap_or(false) { "request" } else { "result" }: report_view(&request, args),
+            if args.get("full").and_then(Value::as_bool).unwrap_or(false) { "request" } else { "result" }: lean_report_view(&origin, &request, args),
         })),
         Err(error) => error_result(&format!("peer_report failed: {error}")),
     }
@@ -3312,7 +3313,16 @@ pub(crate) async fn call_peer(
                 .extend(request_outcome(&request).as_object().unwrap().clone());
             if compact_short_reply && request.status.is_terminal() && request.reply.is_some() {
                 payload = crate::collaboration_output::short_call_outcome(payload, &request);
+            } else {
+                crate::mcp_reply_ledger::compact_outcome(&mut payload, &request);
             }
+            // Recorded, so a later report or wait on this id is not a second copy.
+            crate::mcp_reply_ledger::dedupe_reply(
+                &crate::mcp_reply_ledger::caller_key(&origin),
+                &request,
+                &mut payload,
+                false,
+            );
             json_result(&payload)
         }
         Ok(None) => {
@@ -5086,11 +5096,11 @@ async fn wait_for_reply(client: &Client, args: &Value) -> Value {
         )
         .await
     {
-        Ok(request) if request.status.is_terminal() || request.peer_interrupted() => {
-            json_result(&request_outcome(&request))
-        }
+        Ok(request) if request.status.is_terminal() || request.peer_interrupted() => json_result(
+            &lean_outcome(&origin, &request, request_outcome(&request), args),
+        ),
         Ok(request) => {
-            let mut value = request_outcome(&request);
+            let mut value = lean_outcome(&origin, &request, request_outcome(&request), args);
             value["reason"] = json!("timeout");
             json_result(&value)
         }
@@ -5694,6 +5704,36 @@ fn report_view(request: &CollaborationRequest, args: &Value) -> Value {
     }
 }
 
+/// A requester's outcome as MCP returns it: compact envelope, and a reply
+/// body this session already received replaced by a note (`include_body` or
+/// `full` returns it again). `full` keeps the legacy record.
+fn lean_outcome(
+    origin: &CollaborationOrigin,
+    request: &CollaborationRequest,
+    mut value: Value,
+    args: &Value,
+) -> Value {
+    if args.get("full").and_then(Value::as_bool) == Some(true) {
+        return value;
+    }
+    crate::mcp_reply_ledger::compact_outcome(&mut value, request);
+    crate::mcp_reply_ledger::dedupe_reply(
+        &crate::mcp_reply_ledger::caller_key(origin),
+        request,
+        &mut value,
+        crate::mcp_reply_ledger::wants_body(args),
+    );
+    value
+}
+
+fn lean_report_view(
+    origin: &CollaborationOrigin,
+    request: &CollaborationRequest,
+    args: &Value,
+) -> Value {
+    lean_outcome(origin, request, report_view(request, args), args)
+}
+
 #[cfg(test)]
 fn message_page(mut requests: Vec<CollaborationRequest>, args: &Value) -> Value {
     requests.sort_by(|left, right| {
@@ -5730,6 +5770,7 @@ fn message_view(request: &CollaborationRequest, args: &Value) -> Value {
             .and_then(Value::as_bool)
             .unwrap_or(false),
     );
+    crate::mcp_reply_ledger::compact_message(&mut value);
     if args.get("request_id").is_some() {
         if let Some(reply) = &request.reply {
             value["reply"] = json!(reply);
@@ -7835,6 +7876,51 @@ mod tests {
         assert!(report["result"].get("body").is_none());
         assert_eq!(
             report["result"]["reply"]["body"],
+            "pending text in a final failure reply"
+        );
+        assert!(report["result"].get("from").is_none());
+        // This session already has the reply: a repeat read, through report
+        // or wait, says so instead of carrying the body again.
+        let repeat = decode(
+            dispatch(
+                &client,
+                &tool("tend_peer_report", json!({"request_id":request.id})),
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(repeat["result"]["reply"].get("body").is_none());
+        assert!(repeat["result"]["reply"]["body_omitted"]
+            .as_str()
+            .unwrap()
+            .contains("include_body=true"));
+        assert_eq!(repeat["result"]["reported_status"], "failed");
+        let waited = decode(
+            dispatch(
+                &client,
+                &tool(
+                    "tend_wait_reply",
+                    json!({"request_id":request.id,"timeout_secs":1}),
+                ),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(waited["final_reply_received"], true);
+        assert!(waited["reply"].get("body").is_none());
+        let again = decode(
+            dispatch(
+                &client,
+                &tool(
+                    "tend_peer_report",
+                    json!({"request_id":request.id,"include_body":true}),
+                ),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(
+            again["result"]["reply"]["body"],
             "pending text in a final failure reply"
         );
         let legacy = decode(
