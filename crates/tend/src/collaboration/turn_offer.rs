@@ -116,6 +116,16 @@ pub struct TurnOffer {
         skip_serializing_if = "Option::is_none"
     )]
     pub unanswered_stop_at: Option<OffsetDateTime>,
+    /// A Stop whose reply reminder was held back because the claimant had
+    /// just reported progress. It stands in for a reminder in
+    /// `reminder_overdue`, so a claimant that posts progress and then goes
+    /// quiet is still escalated once `PROGRESS_QUIET` passes.
+    #[serde(
+        default,
+        with = "time::serde::rfc3339::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reminder_held_at: Option<OffsetDateTime>,
     /// `hook_transport = "primary"`: turn-boundary notices that this
     /// request's reply is ready, offered to its sender.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -181,10 +191,11 @@ impl TurnOffer {
                 .is_none_or(|at| now - at >= OFFER_BACKOFF)
     }
 
-    /// At least one reminder was offered, and the claimant's latest Stop
-    /// without a reply is a full backoff old and still the current episode.
+    /// At least one reminder was offered (or held back by a progress
+    /// update), and the claimant's latest Stop without a reply is a full
+    /// backoff old and still the current episode.
     pub fn reminder_overdue(&self, now: OffsetDateTime) -> bool {
-        self.reply_reminders > 0
+        (self.reply_reminders > 0 || self.reminder_held_at.is_some())
             && self
                 .unanswered_stop_at
                 .is_some_and(|at| now - at >= OFFER_BACKOFF)
@@ -376,14 +387,15 @@ impl CollaborationStore {
         let mut used = 0usize;
         if event == TurnBoundaryEvent::Stop {
             for mut request in self.reply_owing_requests(caller).await {
+                let progressing = progress_reported_recently(&request, now);
                 let offer = request.turn_offer.get_or_insert_with(TurnOffer::default);
                 // Every Stop while the reply is owed is recorded, reminded or
                 // not: it is the deterministic boundary `reply_overdue` needs.
                 offer.unanswered_stop_at = Some(now);
-                if offers.len() < max_requests
-                    && offer.reminder_eligible(now)
-                    && !progress_reported_recently(&request, now)
-                {
+                let eligible = offer.reminder_eligible(now);
+                if eligible && progressing {
+                    offer.reminder_held_at = Some(now);
+                } else if offers.len() < max_requests && eligible {
                     let full = reminder_payload(&request, true);
                     let payload = if used + full.to_string().len() <= max_bytes {
                         Some(full)
@@ -577,7 +589,9 @@ pub(super) fn progress_reported_recently(
     now: OffsetDateTime,
 ) -> bool {
     request.updates.iter().rev().any(|update| {
-        now - update.at < PROGRESS_QUIET
+        // An update stamped in the future (the clock stepped back) does
+        // not hold reminders back indefinitely.
+        (time::Duration::ZERO..PROGRESS_QUIET).contains(&(now - update.at))
             && !update.author.console
             && addresses(&request.to, &update.author)
     })
