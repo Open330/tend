@@ -535,10 +535,13 @@ async fn dispatch_object(
         "initialize" => success(&id, initialize_result(config)),
         "ping" => success(&id, json!({})),
         "tools/list" => success(&id, json!({ "tools": tool_definitions(config) })),
-        "tools/call" => match CALLER_SESSION
+        "tools/call" => match CALL_STARTED
             .scope(
-                caller_session_hint(req.get("params")),
-                call_tool(client, req.get("params"), config),
+                std::time::Instant::now(),
+                CALLER_SESSION.scope(
+                    caller_session_hint(req.get("params")),
+                    call_tool(client, req.get("params"), config),
+                ),
             )
             .await
         {
@@ -3322,6 +3325,7 @@ pub(crate) async fn call_peer(
                 &request,
                 &mut payload,
                 false,
+                call_answer_is_attended(),
             );
             json_result(&payload)
         }
@@ -4833,6 +4837,21 @@ async fn await_collaboration_reply(
 tokio::task_local! {
     /// Agent session id the MCP host stamped on the current `tools/call`.
     static CALLER_SESSION: Option<String>;
+    /// When the current `tools/call` started.
+    static CALL_STARTED: std::time::Instant;
+}
+
+/// A `tools/call` answered within this is taken as seen by the model. A
+/// longer one (a blocking wait) may have been interrupted or timed out by
+/// the host, which still discards a late result; `notifications/cancelled`
+/// is not honoured here, so the server cannot tell.
+const ATTENDED_CALL: Duration = Duration::from_secs(3);
+
+/// Whether a reply returned by this call may be recorded as delivered.
+fn call_answer_is_attended() -> bool {
+    CALL_STARTED
+        .try_with(|started| started.elapsed() <= ATTENDED_CALL)
+        .unwrap_or(true)
 }
 
 /// The calling thread's session id from a `tools/call`'s `_meta`. Codex sends
@@ -5725,6 +5744,7 @@ fn lean_outcome(request: &CollaborationRequest, mut value: Value, args: &Value) 
         request,
         &mut value,
         crate::mcp_reply_ledger::wants_body(args),
+        call_answer_is_attended(),
     );
     value
 }
@@ -6951,6 +6971,48 @@ mod tests {
         assert_eq!(tail["has_more"], false);
         assert!(tail["next_offset"].is_null());
         assert_eq!(tail["requests"][0]["body"], "original instructions");
+    }
+
+    #[tokio::test]
+    async fn a_reply_from_a_long_blocking_call_is_not_recorded_as_seen() {
+        let mut request = crate::collaboration_output::fixture();
+        request.id = "req_long_wait_unseen_1".into();
+        request.status = RequestStatus::Completed;
+        request.reply = Some(tend::collaboration::CollaborationReply {
+            submission: None,
+            operator_approval: None,
+            report: None,
+            status: RequestStatus::Completed,
+            body: "arrived after the person pressed Esc".into(),
+            artifacts: vec![],
+            at: time::OffsetDateTime::UNIX_EPOCH,
+        });
+        let read = |started: std::time::Instant| {
+            CALL_STARTED.scope(
+                started,
+                CALLER_SESSION.scope(Some("long-wait-conversation".into()), async {
+                    lean_outcome(&request, request_outcome(&request), &json!({}))
+                }),
+            )
+        };
+        let long_ago = std::time::Instant::now()
+            .checked_sub(ATTENDED_CALL * 10)
+            .expect("monotonic clock past boot");
+        // A wait that blocked past the host's patience: body, not recorded.
+        let waited = read(long_ago).await;
+        assert_eq!(
+            waited["reply"]["body"],
+            "arrived after the person pressed Esc"
+        );
+        // So the next prompt read still carries the body...
+        let report = read(std::time::Instant::now()).await;
+        assert_eq!(
+            report["reply"]["body"],
+            "arrived after the person pressed Esc"
+        );
+        // ...and only after that is a repeat omitted.
+        let repeat = read(std::time::Instant::now()).await;
+        assert!(repeat["reply"].get("body").is_none());
     }
 
     #[tokio::test]

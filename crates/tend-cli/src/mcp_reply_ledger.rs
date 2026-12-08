@@ -63,8 +63,8 @@ fn fingerprint(request: &CollaborationRequest) -> Option<u64> {
 }
 
 /// When this caller was already given this exact reply, the time it was;
-/// otherwise records it as given now and returns `None`.
-fn seen_before(caller: &str, request: &CollaborationRequest) -> Option<String> {
+/// otherwise returns `None` and, when `record`, records it as given now.
+fn seen_before(caller: &str, request: &CollaborationRequest, record: bool) -> Option<String> {
     let print = fingerprint(request)?;
     let mut ledger = LEDGER
         .lock()
@@ -76,6 +76,9 @@ fn seen_before(caller: &str, request: &CollaborationRequest) -> Option<String> {
         {
             return Some(at.clone());
         }
+    }
+    if !record {
+        return None;
     }
     if !ledger.callers.contains_key(caller) {
         if ledger.order.len() >= CALLERS {
@@ -105,11 +108,18 @@ fn seen_before(caller: &str, request: &CollaborationRequest) -> Option<String> {
 /// thread/session id on this call). A pane or process outlives its
 /// conversation (`/clear`, a new TUI session in the same pane), so without
 /// such an id the body is always returned and nothing is recorded.
+///
+/// `record` is false when the host may have stopped waiting for this result
+/// (a long-blocking call the person interrupted, or one past the host's tool
+/// timeout): the server cannot tell whether the model ever saw it, and
+/// `notifications/cancelled` is not honoured, so such a result never makes a
+/// later read omit the body. It still omits a body recorded earlier.
 pub(crate) fn dedupe_reply(
     conversation: Option<&str>,
     request: &CollaborationRequest,
     value: &mut Value,
     force_body: bool,
+    record: bool,
 ) {
     let Some(caller) = conversation.map(str::trim).filter(|id| !id.is_empty()) else {
         return;
@@ -120,10 +130,10 @@ pub(crate) fn dedupe_reply(
     }
     if force_body {
         // A forced read is a delivery too: a later plain read is a repeat.
-        let _ = seen_before(caller, request);
+        let _ = seen_before(caller, request, record);
         return;
     }
-    let Some(first) = seen_before(caller, request) else {
+    let Some(first) = seen_before(caller, request, record) else {
         return;
     };
     let Some(reply) = value.get_mut("reply").and_then(Value::as_object_mut) else {
@@ -226,12 +236,12 @@ mod tests {
         let caller = Some("ledger-repeat");
         let request = completed("req_ledger_repeat_1", &"검토 결과 ".repeat(800));
         let mut first = crate::collaboration_output::outcome(&request);
-        dedupe_reply(caller, &request, &mut first, false);
+        dedupe_reply(caller, &request, &mut first, false, true);
         assert_eq!(first["reply"]["body"], request.reply.as_ref().unwrap().body);
 
         let mut again = crate::collaboration_output::outcome(&request);
         let before = bytes(&again);
-        dedupe_reply(caller, &request, &mut again, false);
+        dedupe_reply(caller, &request, &mut again, false, true);
         assert!(again["reply"].get("body").is_none());
         assert!(again["reply"]["body_omitted"]
             .as_str()
@@ -245,7 +255,7 @@ mod tests {
 
         // Asked for explicitly: the body comes back.
         let mut forced = crate::collaboration_output::outcome(&request);
-        dedupe_reply(caller, &request, &mut forced, true);
+        dedupe_reply(caller, &request, &mut forced, true, true);
         assert_eq!(
             forced["reply"]["body"],
             request.reply.as_ref().unwrap().body
@@ -257,13 +267,13 @@ mod tests {
         let request = completed("req_ledger_anonymous_1", &"본문 ".repeat(200));
         for id in [None, Some(""), Some("  "), None] {
             let mut value = crate::collaboration_output::outcome(&request);
-            dedupe_reply(id, &request, &mut value, false);
+            dedupe_reply(id, &request, &mut value, false, true);
             assert_eq!(value["reply"]["body"], request.reply.as_ref().unwrap().body);
             assert!(value["reply"].get("body_omitted").is_none());
         }
         // An anonymous read records nothing a later named read could match.
         let mut named = crate::collaboration_output::outcome(&request);
-        dedupe_reply(Some("ledger-anonymous"), &request, &mut named, false);
+        dedupe_reply(Some("ledger-anonymous"), &request, &mut named, false, true);
         assert_eq!(named["reply"]["body"], request.reply.as_ref().unwrap().body);
     }
 
@@ -272,16 +282,33 @@ mod tests {
         let caller = Some("ledger-changed");
         let mut request = completed("req_ledger_changed_1", "first answer");
         let mut value = crate::collaboration_output::outcome(&request);
-        dedupe_reply(caller, &request, &mut value, false);
+        dedupe_reply(caller, &request, &mut value, false, true);
 
         let mut other = crate::collaboration_output::outcome(&request);
-        dedupe_reply(Some("ledger-other"), &request, &mut other, false);
+        dedupe_reply(Some("ledger-other"), &request, &mut other, false, true);
         assert_eq!(other["reply"]["body"], "first answer");
 
         request.reply.as_mut().unwrap().body = "corrected answer".into();
         let mut changed = crate::collaboration_output::outcome(&request);
-        dedupe_reply(caller, &request, &mut changed, false);
+        dedupe_reply(caller, &request, &mut changed, false, true);
         assert_eq!(changed["reply"]["body"], "corrected answer");
+    }
+
+    #[test]
+    fn a_result_the_host_may_have_abandoned_never_hides_a_later_body() {
+        let caller = Some("ledger-abandoned");
+        let request = completed("req_ledger_abandoned_1", "reply nobody saw");
+        // A long wait the person interrupted: returned, but not recorded.
+        let mut abandoned = crate::collaboration_output::outcome(&request);
+        dedupe_reply(caller, &request, &mut abandoned, false, false);
+        assert_eq!(abandoned["reply"]["body"], "reply nobody saw");
+        let mut next = crate::collaboration_output::outcome(&request);
+        dedupe_reply(caller, &request, &mut next, false, true);
+        assert_eq!(next["reply"]["body"], "reply nobody saw");
+        // Once recorded by a prompt read, an unrecorded read still omits.
+        let mut repeat = crate::collaboration_output::outcome(&request);
+        dedupe_reply(caller, &request, &mut repeat, false, false);
+        assert!(repeat["reply"].get("body").is_none());
     }
 
     #[test]
