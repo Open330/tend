@@ -256,21 +256,37 @@ pub fn decide(payload: &str) -> Decision {
     }
     if tool == "call_mcp_tool" {
         let server = args["ServerName"].as_str().unwrap_or_default();
-        return if server == TEND_MCP_SERVER {
+        if server != TEND_MCP_SERVER {
+            return Decision::Deny(format!(
+                "{READ_ONLY}; only Tend's own MCP tools are allowed here, not `{server}`."
+            ));
+        }
+        let name = args["ToolName"].as_str().unwrap_or_default();
+        return if tend_tool_reads(name, &args["Arguments"]) {
             Decision::Allow
         } else {
             Decision::Deny(format!(
-                "{READ_ONLY}; only Tend's own MCP tools are allowed here, not `{server}`."
+                "{READ_ONLY}; Tend's `{name}` starts, stops or drives agents. Report what you \
+                 found with tend_reply or tend_file_result instead."
             ))
         };
     }
     if WRITE_TOOLS.contains(&tool) {
         let artifacts = value["artifactDirectoryPath"].as_str();
-        let target = ["Path", "TargetFile", "AbsolutePath", "FilePath", "File"]
+        // Every path the call names must pass, so a harmless `Path` cannot
+        // vouch for a `TargetFile` elsewhere.
+        let mut targets = ["Path", "TargetFile", "AbsolutePath", "FilePath", "File"]
             .iter()
-            .find_map(|key| args[*key].as_str());
-        if let (Some(artifacts), Some(target)) = (artifacts, target) {
-            if within(Path::new(target), Path::new(artifacts)) {
+            .filter_map(|key| args.get(*key))
+            .peekable();
+        if let Some(artifacts) = artifacts {
+            if targets.peek().is_some()
+                && targets.all(|target| {
+                    target.as_str().is_some_and(|target| {
+                        artifact_file(Path::new(target), Path::new(artifacts))
+                    })
+                })
+            {
                 return Decision::Allow;
             }
         }
@@ -284,14 +300,64 @@ pub fn decide(payload: &str) -> Decision {
     ))
 }
 
-/// `path` lies inside `dir`, both absolute, with no `..` to climb out.
-fn within(path: &Path, dir: &Path) -> bool {
+/// `path` is a file directly in `dir`, both absolute with no `..` to climb
+/// out, whose name does not start with a dot. Not deeper and not a dotfile:
+/// files in subdirectories could build a git directory (`config` with
+/// `core.fsmonitor`, `objects/`, `refs/`, `HEAD`) that a later
+/// `git -C <dir> status` would run code from.
+fn artifact_file(path: &Path, dir: &Path) -> bool {
     let plain = |p: &Path| {
         p.is_absolute()
             && p.components()
                 .all(|c| !matches!(c, Component::ParentDir | Component::CurDir))
     };
-    plain(path) && plain(dir) && path != dir && path.starts_with(dir)
+    plain(path)
+        && plain(dir)
+        && path.parent() == Some(dir)
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| !name.starts_with('.'))
+}
+
+/// Tend MCP tools a read-only session may call: reading, waiting and
+/// reporting. Starting, stopping, typing into or re-accounting agents, and
+/// handing a peer a task to execute, are not read-only.
+fn tend_tool_reads(name: &str, arguments: &Value) -> bool {
+    // agy may pass the arguments as an object or as JSON text.
+    let parsed;
+    let arguments = match arguments.as_str() {
+        Some(text) => {
+            parsed = serde_json::from_str::<Value>(text).unwrap_or(Value::Null);
+            &parsed
+        }
+        None => arguments,
+    };
+    let field = |key: &str| arguments.get(key).and_then(Value::as_str);
+    match name {
+        "tend_guide"
+        | "tend_status"
+        | "tend_agent_search"
+        | "tend_inbox"
+        | "tend_reply"
+        | "tend_file_result"
+        | "tend_update_request"
+        | "tend_request_attention"
+        | "tend_wait"
+        | "tend_set_identity" => true,
+        "tend_call_peer" => {
+            field("intent") != Some("task")
+                && arguments.get("execute").and_then(Value::as_bool) != Some(true)
+        }
+        "tend_manage_tmux" => field("action").is_some_and(|action| {
+            matches!(
+                action,
+                "list_workspace" | "show_workspace" | "list_work" | "show_work"
+            )
+        }),
+        "tend_work_queue" => field("action") == Some("list"),
+        _ => false,
+    }
 }
 
 /// Whether a shell command line only reads: every command in it (split on
@@ -306,10 +372,22 @@ pub fn classify_command(command: &str) -> Result<(), String> {
     }
     for words in &segments {
         if let Err(why) = read_only(words) {
-            return Err(format!("`{}` {why}", clip(&words.join(" "))));
+            let text: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+            return Err(format!("`{}` {why}", clip(&text.join(" "))));
         }
     }
     Ok(())
+}
+
+/// One shell word with its quotes removed. `dynamic` when the shell may
+/// turn it into something else than `text` before the program sees it — a
+/// parameter expansion (`$X`, `${X}`), ANSI-C or locale quoting (`$'…'`,
+/// `$"…"`), brace expansion (`{a,b}`), a glob at its start (which can
+/// expand to a file named like an option), or history expansion (`!x`).
+#[derive(Debug, Clone)]
+struct Word {
+    text: String,
+    dynamic: bool,
 }
 
 fn clip(text: &str) -> String {
@@ -324,33 +402,107 @@ fn clip(text: &str) -> String {
 
 /// Split a command line into its simple commands' words, with quotes
 /// removed. `Err` names a construct Tend will not reason about.
-fn lex(command: &str) -> Result<Vec<Vec<String>>, &'static str> {
-    let mut lexer = Lexer {
-        chars: command.chars().collect(),
-        segments: Vec::new(),
-        words: Vec::new(),
-        word: None,
-    };
-    let mut i = 0;
-    while i < lexer.chars.len() {
-        i = lexer.step(i)?;
-    }
+fn lex(command: &str) -> Result<Vec<Vec<Word>>, &'static str> {
+    let mut lexer = Lexer::new(command.chars().collect(), Vec::new());
+    lexer.run()?;
     lexer.end_segment();
     Ok(lexer.segments)
 }
 
 struct Lexer {
     chars: Vec<char>,
-    segments: Vec<Vec<String>>,
-    words: Vec<String>,
+    segments: Vec<Vec<Word>>,
+    words: Vec<Word>,
     /// The word being read; `Some("")` after an empty quoted word.
     word: Option<String>,
+    /// Whether the word being read is [`Word::dynamic`].
+    dynamic: bool,
 }
 
 impl Lexer {
+    fn new(chars: Vec<char>, words: Vec<Word>) -> Self {
+        Self {
+            chars,
+            segments: Vec::new(),
+            words,
+            word: None,
+            dynamic: false,
+        }
+    }
+
+    fn run(&mut self) -> Result<(), &'static str> {
+        let mut i = 0;
+        while i < self.chars.len() {
+            i = self.step(i)?;
+        }
+        Ok(())
+    }
+
     fn end_word(&mut self) {
-        if let Some(w) = self.word.take() {
-            self.words.push(w);
+        if let Some(text) = self.word.take() {
+            self.words.push(Word {
+                text,
+                dynamic: std::mem::take(&mut self.dynamic),
+            });
+        }
+        self.dynamic = false;
+    }
+
+    /// A comment from `#` (at `i`) to the end of its line. A shell may not
+    /// treat it as one (interactive zsh without `interactivecomments` runs
+    /// it), so its text is also read as code, bounded at the newline: any
+    /// command in it must be read-only as well, and it cannot open a quote
+    /// that swallows the lines after it.
+    fn comment(&mut self, i: usize) -> Result<usize, &'static str> {
+        let end = self.chars[i..]
+            .iter()
+            .position(|c| *c == '\n')
+            .map_or(self.chars.len(), |n| i + n);
+        let mut inner = Lexer::new(
+            self.chars[i + 1..end].to_vec(),
+            std::mem::take(&mut self.words),
+        );
+        inner.word = self.word.take();
+        inner.dynamic = self.dynamic;
+        inner.run()?;
+        self.segments.append(&mut inner.segments);
+        self.words = inner.words;
+        self.word = inner.word;
+        self.dynamic = inner.dynamic;
+        Ok(end)
+    }
+
+    /// `$` at `i`, outside single quotes. Command substitution and
+    /// arithmetic are refused; `${…}` only as a plain `${NAME}` (its other
+    /// forms assign, evaluate arithmetic, or — zsh `${(e)…}`, bash
+    /// `${x@P}` — run code); anything else marks the word dynamic.
+    fn dollar(&mut self, i: usize) -> Result<usize, &'static str> {
+        match self.chars.get(i + 1) {
+            Some('(') => Err("command substitution"),
+            Some('[') => Err("arithmetic expansion"),
+            Some('{') => {
+                let start = i + 2;
+                let len = self.chars[start..]
+                    .iter()
+                    .take_while(|c| c.is_ascii_alphanumeric() || **c == '_')
+                    .count();
+                if len == 0 || self.chars.get(start + len) != Some(&'}') {
+                    return Err("a parameter expansion Tend cannot read");
+                }
+                self.dynamic = true;
+                let text: String = self.chars[i..=start + len].iter().collect();
+                self.word.get_or_insert_with(String::new).push_str(&text);
+                Ok(start + len + 1)
+            }
+            Some(c) if !c.is_whitespace() => {
+                self.dynamic = true;
+                self.push('$');
+                Ok(i + 1)
+            }
+            _ => {
+                self.push('$');
+                Ok(i + 1)
+            }
         }
     }
 
@@ -411,10 +563,29 @@ impl Lexer {
             }
             '(' | ')' => return Err("a subshell"),
             '`' => return Err("command substitution"),
-            '$' if next == Some('(') => return Err("command substitution"),
-            '#' if self.word.is_none() => {
-                let rest = self.chars[i..].iter().position(|c| *c == '\n');
-                return Ok(rest.map_or(self.chars.len(), |n| i + n));
+            '$' => return self.dollar(i),
+            '#' if self.word.is_none() => return self.comment(i),
+            // A glob that starts a word can expand to a file named like an
+            // option; brace expansion (`{-x,}`) can make any word at all
+            // (`@{u}`, `HEAD@{1}` are git's, not the shell's); `!x` is
+            // history expansion in an interactive shell.
+            c @ ('*' | '?' | '[') => {
+                if self.word.as_deref().is_none_or(str::is_empty) {
+                    self.dynamic = true;
+                }
+                self.push(c);
+            }
+            '{' => {
+                if !self.word.as_deref().is_some_and(|w| w.ends_with('@')) {
+                    self.dynamic = true;
+                }
+                self.push('{');
+            }
+            '!' => {
+                if next.is_some_and(|n| !n.is_whitespace() && n != '=') {
+                    self.dynamic = true;
+                }
+                self.push('!');
             }
             '\\' => {
                 match next {
@@ -468,21 +639,36 @@ impl Lexer {
         }
     }
 
-    /// Inside double quotes `$(` and backticks still run commands.
+    /// Inside double quotes `$(`, `${…}` and backticks still expand, and
+    /// `\` + newline still joins lines.
     fn double_quoted(&mut self, mut at: usize) -> Result<usize, &'static str> {
-        let chars = &self.chars;
-        let w = self.word.get_or_insert_with(String::new);
+        self.word.get_or_insert_with(String::new);
         loop {
-            match chars.get(at) {
+            match self.chars.get(at).copied() {
                 None => return Err("an unterminated quote"),
                 Some('"') => return Ok(at + 1),
                 Some('`') => return Err("command substitution"),
-                Some('$') if chars.get(at + 1) == Some(&'(') => return Err("command substitution"),
-                Some('\\') if matches!(chars.get(at + 1), Some('"' | '\\' | '$' | '`')) => {
-                    w.push(chars[at + 1]);
+                Some('$') => {
+                    at = self.dollar(at)?;
+                    continue;
+                }
+                Some('\\') if self.chars.get(at + 1) == Some(&'\n') => at += 1,
+                Some('\\') if matches!(self.chars.get(at + 1), Some('"' | '\\' | '$' | '`')) => {
+                    let escaped = self.chars[at + 1];
+                    self.push(escaped);
                     at += 1;
                 }
-                Some(ch) => w.push(*ch),
+                Some('!') => {
+                    if self
+                        .chars
+                        .get(at + 1)
+                        .is_some_and(|n| !n.is_whitespace() && *n != '=' && *n != '"')
+                    {
+                        self.dynamic = true;
+                    }
+                    self.push('!');
+                }
+                Some(ch) => self.push(ch),
             }
             at += 1;
         }
@@ -531,27 +717,52 @@ const PLAIN_READERS: &[&str] = &[
 ];
 
 /// Why one simple command may change state, or `Ok` when it only reads.
-fn read_only(words: &[String]) -> Result<(), String> {
-    let Some(program) = words.first() else {
+fn read_only(words: &[Word]) -> Result<(), String> {
+    let Some(first) = words.first() else {
         return Ok(());
     };
-    let args: Vec<&str> = words[1..].iter().map(String::as_str).collect();
+    let program = first.text.as_str();
+    let args: Vec<&str> = words[1..].iter().map(|w| w.text.as_str()).collect();
     let is_assignment = program.split_once('=').is_some_and(|(name, _)| {
         !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
     });
     if is_assignment {
         return Err("sets an environment variable; run the command without it".into());
     }
-    match program.as_str() {
+    if first.dynamic {
+        return Err("names its program through a shell expansion".into());
+    }
+    // What the program sees of a dynamic word is not what Tend read, so
+    // only a reader whose options never write may take one.
+    let expands = words[1..].iter().any(|w| w.dynamic);
+    match program {
+        // bash's `printf -v 'a[$(cmd)]'` and `test -v 'a[$(cmd)]'` evaluate
+        // the array subscript, running the command.
+        "printf"
+            if expands
+                || args
+                    .first()
+                    .is_some_and(|a| a.starts_with('-') && *a != "--") =>
+        {
+            Err("uses a printf option or expansion, which may run code".into())
+        }
+        "test" if expands || args.iter().any(|a| matches!(*a, "-v" | "-R")) => {
+            Err("uses `test -v` or an expansion, which may run code".into())
+        }
         p if PLAIN_READERS.contains(&p) => Ok(()),
-        "git" => git(&args),
-        "sed" => sed(&args),
         "python" | "python3" | "node" | "ruby" | "perl" | "bash" | "sh" | "zsh" | "deno"
         | "bun" | "awk" | "gawk" | "osascript" => Err(
             "runs an inline script, which Tend cannot check is read-only; use cat, jq, rg or \
              sed -n to read files instead"
                 .into(),
         ),
+        _ if expands => Err(
+            "passes a shell expansion ($VAR, $'…', {a,b}, a leading glob) to a program whose \
+             options can write; spell the arguments out"
+                .into(),
+        ),
+        "git" => git(&args),
+        "sed" => sed(&args),
         p => match writing_option(p, &args) {
             Some(Ok(())) => Ok(()),
             Some(Err(what)) => Err(format!("{what}, which may change state")),
@@ -585,14 +796,15 @@ fn writing_option(program: &str, args: &[&str]) -> Option<Result<(), &'static st
             .iter()
             .any(|a| *a == "--pre" || a.starts_with("--pre="))
             .then_some("runs a preprocessor through rg"),
-        "sort" => (args.iter().any(|a| a.starts_with("--output")) || short(&['o']))
-            .then_some("writes a file through sort -o"),
+        // `--compress-program=sh` runs a program (fed the data) once sort
+        // spills to temp files, which `-S 1` forces.
+        "sort" => (long(args, &["--output", "--compress-program"]) || short(&['o']))
+            .then_some("writes a file or runs a program through sort"),
         "uniq" => (uniq_files(args) > 1).then_some("writes its output file"),
-        "tree" => args
-            .iter()
-            .any(|a| a.starts_with("-o"))
-            .then_some("writes a file through tree -o"),
-        "file" => has(&["-C", "--compile"]).then_some("compiles a magic file"),
+        // `-R` reruns tree with `-o 00Tree.html` in every directory.
+        "tree" => (short(&['o', 'R']) || long(args, &["--output"]))
+            .then_some("writes a file through tree -o/-R"),
+        "file" => (short(&['C']) || long(args, &["--compile"])).then_some("compiles a magic file"),
         "date" => (!args.iter().all(|a| {
             a.starts_with('+')
                 || matches!(*a, "-u" | "--utc" | "-R" | "--rfc-email")
@@ -604,6 +816,20 @@ fn writing_option(program: &str, args: &[&str]) -> Option<Result<(), &'static st
         _ => return None,
     };
     Some(found.map_or(Ok(()), Err))
+}
+
+/// Whether `args` has one of the `options` (long ones, `--name`), or an
+/// abbreviation of one: `getopt_long` and git accept any unique prefix
+/// (`sort --out=x`, `git grep --open-files=cmd`).
+fn long(args: &[&str], options: &[&str]) -> bool {
+    args.iter().any(|a| {
+        let name = a.split_once('=').map_or(*a, |(name, _)| name);
+        name.len() > 2
+            && name.starts_with("--")
+            && options
+                .iter()
+                .any(|option| option.starts_with(name) || name.starts_with(option))
+    })
 }
 
 /// How many file operands `uniq` has; a second one is its output file.
@@ -769,12 +995,23 @@ fn git(args: &[&str]) -> Result<(), String> {
 /// Whether `git <sub> <rest>` only reads.
 fn git_reads(sub: &str, rest: &[&str]) -> bool {
     // Options that write a file or run a program even under a reader.
-    let writes = rest.iter().any(|a| {
-        a.starts_with("--output")
-            || *a == "--ext-diff"
-            || *a == "--open-files-in-pager"
-            || (sub == "grep" && a.starts_with("-O"))
-    });
+    // `--upload-pack`/`--exec` (ls-remote) run a program; `-O` may sit in
+    // a cluster (`git grep -nOcmd`).
+    let short = |letter: char| {
+        rest.iter()
+            .any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains(letter))
+    };
+    let writes = long(
+        rest,
+        &[
+            "--output",
+            "--ext-diff",
+            "--open-files-in-pager",
+            "--upload-pack",
+            "--exec",
+        ],
+    ) || (sub == "grep" && short('O'))
+        || (sub == "ls-remote" && short('u'));
     if writes {
         return false;
     }
@@ -789,7 +1026,7 @@ fn git_reads(sub: &str, rest: &[&str]) -> bool {
             rest.iter().all(|a| matches!(*a, "-v" | "--verbose")) || first == Some("get-url")
         }
         "stash" | "notes" => matches!(first, Some("list" | "show")),
-        "reflog" => !matches!(first, Some("expire" | "delete" | "drop")),
+        "reflog" => !matches!(first, Some("expire" | "delete" | "drop" | "write")),
         "config" => config_reads(rest),
         _ => false,
     }
@@ -1056,6 +1293,188 @@ mod tests {
         ] {
             assert!(!allowed(command), "should deny: {command}");
         }
+    }
+
+    #[test]
+    fn shell_expansions_cannot_smuggle_a_writing_option() {
+        // Each of these runs a program or writes a file in bash or zsh
+        // (checked live) while its words, read literally, look harmless.
+        for command in [
+            "git diff ${u:---output=/tmp/x}",
+            "git diff \"${u:---output=/tmp/x}\"",
+            "git diff {--output=/tmp/x,HEAD}",
+            "git diff $'--output=/tmp/x'",
+            "git diff $\"--output=/tmp/x\"",
+            "git diff $X",
+            "find . {-delete,}",
+            "find . *",
+            "git diff \"--out\\\nput=/tmp/x\"",
+            "echo \"${(e):-\\$(touch /tmp/x)}\"",
+            "echo \"${x:=\\$(touch /tmp/x)}\" \"${x@P}\"",
+            "echo $[1]",
+            "printf -v 'a[$(touch /tmp/x)]' x",
+            "printf $'-v' 'a[$(touch /tmp/x)]' x",
+            "test -v 'a[$(touch /tmp/x)]'",
+            "$'rm' x",
+            "git log !$",
+            "echo hi # ; touch /tmp/x",
+            "git log -1 # '\n' ; touch /tmp/x",
+        ] {
+            assert!(!allowed(command), "should deny: {command}");
+        }
+        for command in [
+            "echo $HOME ${PWD} \"$USER\"",
+            "git log @{u}.. --oneline",
+            "git reflog show HEAD@{1}",
+            "git log -- src/*.rs",
+            "ls *.rs",
+            "test -f Cargo.toml && echo yes",
+            "printf '%s\\n' a b",
+            "git log -5 # newest first",
+            "test -d src || echo different",
+        ] {
+            assert!(
+                allowed(command),
+                "should allow: {command} ({:?})",
+                classify_command(command)
+            );
+        }
+    }
+
+    #[test]
+    fn abbreviated_and_clustered_writing_options_are_denied() {
+        for command in [
+            "sort --out=/tmp/x in",
+            "sort -S 1 --compress-program=sh in",
+            "sort --compress=sh in",
+            "git grep --open-files-in-pager='touch /tmp/x' a",
+            "git grep --open-fil='touch /tmp/x' a",
+            "git grep -nO'touch /tmp/x' a",
+            "git ls-remote --upload-pack='touch /tmp/x' .",
+            "git ls-remote --upl='touch /tmp/x' .",
+            "git ls-remote --exec='touch /tmp/x' .",
+            "git ls-remote -qu 'touch /tmp/x' .",
+            "git diff --ext",
+            "git reflog write HEAD a b msg",
+            "tree -ao out",
+            "tree -R -L 1 -H .",
+            "file --comp m",
+        ] {
+            assert!(!allowed(command), "should deny: {command}");
+        }
+        for command in [
+            "git log --oneline --exit-code",
+            "git ls-remote --heads origin",
+            "git ls-files --exclude-standard -o",
+            "sort -rn",
+            "tree -L 2 -a",
+        ] {
+            assert!(
+                allowed(command),
+                "should allow: {command} ({:?})",
+                classify_command(command)
+            );
+        }
+    }
+
+    #[test]
+    fn writes_stay_plain_files_directly_in_the_artifact_directory() {
+        let dir = "/home/u/.gemini/antigravity-cli/brain/c";
+        let write = |args: Value| decide(&payload("write_file", args));
+        assert_eq!(
+            write(serde_json::json!({ "Path": format!("{dir}/task.md") })),
+            Decision::Allow
+        );
+        // A git directory built there would run code on `git -C … status`.
+        for path in [
+            format!("{dir}/r/config"),
+            format!("{dir}/r/objects/x"),
+            format!("{dir}/.git"),
+            format!("{dir}/.gitattributes"),
+            dir.to_string(),
+        ] {
+            assert!(
+                matches!(
+                    write(serde_json::json!({ "Path": path })),
+                    Decision::Deny(_)
+                ),
+                "{path}"
+            );
+        }
+        // A harmless `Path` cannot vouch for a `TargetFile` elsewhere.
+        assert!(matches!(
+            decide(&payload(
+                "replace_file_content",
+                serde_json::json!({ "Path": format!("{dir}/a.md"), "TargetFile": "/repo/src/main.rs" }),
+            )),
+            Decision::Deny(_)
+        ));
+        assert!(matches!(
+            write(serde_json::json!({ "Path": ["/repo/x"] })),
+            Decision::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn tend_mcp_tools_that_drive_agents_are_denied() {
+        let call = |tool: &str, arguments: Value| {
+            decide(&payload(
+                "call_mcp_tool",
+                serde_json::json!({ "ServerName": "tend", "ToolName": tool, "Arguments": arguments }),
+            ))
+        };
+        for (tool, arguments) in [
+            (
+                "tend_start_agent",
+                serde_json::json!({ "brief": "rm -rf ." }),
+            ),
+            ("tend_start_work", serde_json::json!({})),
+            (
+                "tend_send_prompt",
+                serde_json::json!({ "pane": "%1", "text": "x" }),
+            ),
+            ("tend_swap_account", serde_json::json!({})),
+            (
+                "tend_manage_tmux",
+                serde_json::json!({ "action": "terminate_agent" }),
+            ),
+            ("tend_manage_tmux", serde_json::json!({})),
+            ("tend_work_queue", serde_json::json!({ "action": "add" })),
+            (
+                "tend_call_peer",
+                serde_json::json!({ "intent": "task", "execute": true }),
+            ),
+            ("tend_dispatch_work", serde_json::json!({})),
+            ("", serde_json::json!({})),
+        ] {
+            assert!(
+                matches!(call(tool, arguments), Decision::Deny(_)),
+                "{tool} must be denied"
+            );
+        }
+        for (tool, arguments) in [
+            ("tend_reply", serde_json::json!({})),
+            ("tend_file_result", serde_json::json!({})),
+            ("tend_status", serde_json::json!({})),
+            (
+                "tend_manage_tmux",
+                serde_json::json!({ "action": "list_work" }),
+            ),
+            (
+                "tend_manage_tmux",
+                serde_json::json!("{\"action\":\"show_work\"}"),
+            ),
+            ("tend_call_peer", serde_json::json!({ "intent": "review" })),
+        ] {
+            assert_eq!(call(tool, arguments), Decision::Allow, "{tool}");
+        }
+        assert!(matches!(
+            decide(&payload(
+                "call_mcp_tool",
+                serde_json::json!({ "ServerName": "tend-evil", "ToolName": "tend_reply" }),
+            )),
+            Decision::Deny(_)
+        ));
     }
 
     #[test]

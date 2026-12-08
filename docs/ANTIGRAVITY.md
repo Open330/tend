@@ -234,8 +234,8 @@ prompt in plan and accept-edits mode on agy 1.5.26 (verified live), while
 | --- | --- |
 | `run_command` | `allow` only when every command in the line is read-only (below); otherwise `deny` |
 | `read_file`, `search_web`, `manage_task`, `update_steps`, other read/list/search tools | `allow` |
-| `write_file`, `edit_file` and other file writers | `allow` only inside the session's own `artifactDirectoryPath` (plan mode keeps its plan there); otherwise `deny` |
-| `call_mcp_tool` | `allow` for server `tend` (a reviewer reports through Tend's MCP tools); `deny` for other servers |
+| `write_file`, `edit_file` and other file writers | `allow` only for a plain file (not a dotfile) directly in the session's own `artifactDirectoryPath` (plan mode keeps its plan there), every path argument checked; otherwise `deny`. Subdirectories are refused so no git directory (with `core.fsmonitor`) can be built there for a later `git -C … status` |
+| `call_mcp_tool` | `allow` for server `tend` and its reading/reporting tools (`tend_reply`, `tend_file_result`, `tend_status`, `tend_wait`, `tend_inbox`, `tend_call_peer` except `intent=task`, `tend_manage_tmux` list/show, …); `deny` for tools that start, stop, type into or re-account agents, and for other servers |
 | anything else (subagents, browser actions, unknown tools) | `deny` |
 
 A deny reaches the model as a tool error carrying the reason —
@@ -265,7 +265,14 @@ A command line is read-only when, after splitting on `&&`, `||`, `;`, `|`,
 and the line has no command substitution (`$(…)`, backticks, even inside
 double quotes), subshell, here-document, process substitution, leading
 `VAR=value`, or output redirection other than to `/dev/null` (`2>&1` is
-fine; `> file`, `>> file` and `tee` are not). Inline interpreters
+fine; `> file`, `>> file` and `tee` are not). `${…}` is accepted only as a
+plain `${NAME}`, and `$[…]` not at all. A word the shell may still rewrite
+(`$VAR`, `$'…'`, `{a,b}`, a leading glob, `!x`) is passed only to the plain
+readers above, never to `git`, `sed`, `find`, `sort`, … whose options can
+write; abbreviated long options (`sort --out=`, `git grep --open-files=`)
+count as the option they abbreviate. `printf -v` and `test -v` are denied
+(bash evaluates their array subscript). A `# comment` is checked as code
+too, since an interactive zsh may run it. Inline interpreters
 (`python3 -c`, `node -e`, `awk`, `sh -c`, …) and programs run by path are
 denied: Tend cannot show them read-only. The model is told to read with
 `cat`, `jq`, `rg` or `sed -n` instead.
