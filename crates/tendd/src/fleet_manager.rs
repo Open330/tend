@@ -1472,6 +1472,10 @@ struct PendingRequest {
     /// A `decision_queue` read: its reply goes through the connection's
     /// queue cache (`if_unchanged`).
     decision_queue: Option<DecisionQueueRead>,
+    /// Callers that asked for the same `decision_queue` page while this read
+    /// was in flight and nothing had changed since it left: they get its
+    /// answer instead of a read of their own.
+    followers: Vec<oneshot::Sender<Result<FleetCommandResult, String>>>,
 }
 
 impl PendingRequest {
@@ -1480,8 +1484,149 @@ impl PendingRequest {
             reply,
             deadline: Instant::now() + timeout,
             decision_queue: None,
+            followers: Vec::new(),
         }
     }
+
+    /// Answers the caller and every follower.
+    fn finish(self, result: Result<FleetCommandResult, String>) {
+        for follower in self.followers {
+            let _ = follower.send(result.clone());
+        }
+        match self.reply {
+            PendingReply::Command(reply) | PendingReply::Refresh(reply) => {
+                let _ = reply.send(result);
+            }
+        }
+    }
+
+    fn fail(self, error: String) {
+        self.finish(Err(error));
+    }
+}
+
+/// How long a host's decision queue page read over this connection answers
+/// further reads of the same page without asking the host again. Any sign
+/// the queue may have changed ends it at once: a mailbox revision, an agent
+/// transition, a changed snapshot, or a command that writes on that host.
+/// Review items carry no change signal of their own over the relay, so this
+/// bounds how late one can show up.
+const DECISION_QUEUE_REUSE: Duration = Duration::from_secs(10);
+
+/// A page of a host's decision queue read over this connection, kept to
+/// answer reads within [`DECISION_QUEUE_REUSE`].
+struct FreshDecisionQueue {
+    at: Instant,
+    epoch: u64,
+    queue: Arc<tend::decision_queue::PendingQueue>,
+}
+
+/// How a `decision_queue` read is served.
+enum DecisionQueueServe {
+    /// From the page read within the reuse window, nothing changed since.
+    Fresh(Arc<tend::decision_queue::PendingQueue>),
+    /// By the read of the same page already in flight (its request id).
+    Join(String),
+    /// By a new read from the host.
+    Read,
+}
+
+/// Rate control for a host's decision queue reads over one connection:
+/// every caller (Home, `/api/decisions`, push, the app) asks the host's
+/// queue through here, and they poll on their own clocks. Within the reuse
+/// window, and while nothing changed, they share one read.
+#[derive(Default)]
+struct DecisionQueueReuse {
+    /// Bumped by every sign the host's queue may have changed.
+    epoch: u64,
+    fresh: HashMap<usize, FreshDecisionQueue>,
+    /// The read of each page in flight: its request id and the epoch it
+    /// left at.
+    inflight: HashMap<usize, (String, u64)>,
+}
+
+impl DecisionQueueReuse {
+    fn invalidate(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.fresh.clear();
+    }
+
+    fn serve(
+        &self,
+        limit: usize,
+        pending: &HashMap<String, PendingRequest>,
+        now: Instant,
+    ) -> DecisionQueueServe {
+        if let Some(fresh) = self.fresh.get(&limit) {
+            if fresh.epoch == self.epoch
+                && now.saturating_duration_since(fresh.at) < DECISION_QUEUE_REUSE
+            {
+                return DecisionQueueServe::Fresh(Arc::clone(&fresh.queue));
+            }
+        }
+        if let Some((id, epoch)) = self.inflight.get(&limit) {
+            if *epoch == self.epoch && pending.contains_key(id) {
+                return DecisionQueueServe::Join(id.clone());
+            }
+        }
+        DecisionQueueServe::Read
+    }
+
+    fn sent(&mut self, limit: usize, request_id: String) {
+        self.inflight.insert(limit, (request_id, self.epoch));
+    }
+
+    /// The answer to read `request_id` of page `limit`, which left at
+    /// `epoch`: kept only when nothing changed since it left.
+    fn answered(
+        &mut self,
+        limit: usize,
+        request_id: &str,
+        epoch: u64,
+        queue: Option<&tend::decision_queue::PendingQueue>,
+        now: Instant,
+    ) {
+        if self
+            .inflight
+            .get(&limit)
+            .is_some_and(|(id, _)| id == request_id)
+        {
+            self.inflight.remove(&limit);
+        }
+        let Some(queue) = queue.filter(|_| epoch == self.epoch) else {
+            return;
+        };
+        if self.fresh.len() >= DECISION_QUEUE_CACHE_PAGES && !self.fresh.contains_key(&limit) {
+            self.fresh.clear();
+        }
+        self.fresh.insert(
+            limit,
+            FreshDecisionQueue {
+                at: now,
+                epoch,
+                queue: Arc::new(queue.clone()),
+            },
+        );
+    }
+}
+
+/// Whether a command may change the host's decision queue: everything but
+/// the reads.
+fn may_change_decision_queue(operation: &FleetOperation) -> bool {
+    !matches!(
+        operation,
+        FleetOperation::Refresh
+            | FleetOperation::Capture { .. }
+            | FleetOperation::CaptureWindow { .. }
+            | FleetOperation::WorktreeInventory
+            | FleetOperation::ServerInventory
+            | FleetOperation::DecisionQueue { .. }
+            | FleetOperation::DecisionHistory { .. }
+            | FleetOperation::ReviewEvidenceDiff { .. }
+            | FleetOperation::ReviewSubmissionCheck { .. }
+            | FleetOperation::CollaborationMailbox { .. }
+            | FleetOperation::CollaborationGet { .. }
+    )
 }
 
 /// The last queue each page of a host's decision queue read over this
@@ -1501,6 +1646,8 @@ type DecisionQueueCache = HashMap<usize, KeptDecisionQueue>;
 struct DecisionQueueRead {
     limit: usize,
     sent: Option<KeptDecisionQueue>,
+    /// [`DecisionQueueReuse::epoch`] when the read left.
+    epoch: u64,
 }
 
 impl DecisionQueueRead {
@@ -1508,6 +1655,7 @@ impl DecisionQueueRead {
         Self {
             limit,
             sent: cache.get(&limit).cloned(),
+            epoch: 0,
         }
     }
 
@@ -1755,6 +1903,7 @@ impl HostTask {
             hello,
             last_frame: Instant::now(),
             decision_queues: HashMap::new(),
+            decision_reuse: DecisionQueueReuse::default(),
         })
     }
 
@@ -2085,6 +2234,24 @@ impl HostTask {
                         let _ = command.reply.send(Err("fleet capture_policy is 'never'".into()));
                         continue;
                     }
+                    if let FleetOperation::DecisionQueue { limit } = &command.operation {
+                        match connected.decision_reuse.serve(*limit, &pending, Instant::now()) {
+                            DecisionQueueServe::Fresh(queue) => {
+                                let queue = Arc::try_unwrap(queue).unwrap_or_else(|queue| (*queue).clone());
+                                let _ = command.reply.send(Ok(FleetCommandResult::decision_queue(queue)));
+                                continue;
+                            }
+                            DecisionQueueServe::Join(id) => {
+                                if let Some(request) = pending.get_mut(&id) {
+                                    request.followers.push(command.reply);
+                                    continue;
+                                }
+                            }
+                            DecisionQueueServe::Read => {}
+                        }
+                    } else if may_change_decision_queue(&command.operation) {
+                        connected.decision_reuse.invalidate();
+                    }
                     if pending.len() >= MAX_PENDING_REQUESTS {
                         let _ = command.reply.send(Err(format!(
                             "host '{}' already has {MAX_PENDING_REQUESTS} commands awaiting acknowledgement",
@@ -2158,10 +2325,12 @@ impl HostTask {
                             let mut request = PendingRequest::new(PendingReply::Command(command.reply), command_timeout);
                             // The queue this connection last read for the
                             // page: an unchanged one comes back as a token.
-                            let read = DecisionQueueRead::of(&connected.decision_queues, limit);
+                            let mut read = DecisionQueueRead::of(&connected.decision_queues, limit);
+                            read.epoch = connected.decision_reuse.epoch;
                             let if_unchanged = read.if_unchanged();
                             request.decision_queue = Some(read);
                             pending.insert(id.clone(), request);
+                            connected.decision_reuse.sent(limit, id.clone());
                             RelayRequest::DecisionQueue { request_id: id, limit, if_unchanged }
                         }
                         FleetOperation::DecisionHistory {
@@ -2349,7 +2518,7 @@ impl HostTask {
                     };
                     if let Err(error) = send_request(&mut connected.stdin, &request).await {
                         if let Some(reply) = pending.remove(request.request_id()) {
-                            fail_pending(reply.reply, error.clone());
+                            reply.fail(error.clone());
                         }
                         break Err(error);
                     }
@@ -2409,10 +2578,7 @@ impl HostTask {
         };
 
         for (_, request) in pending {
-            fail_pending(
-                request.reply,
-                "SSH connection closed before command acknowledgement".into(),
-            );
+            request.fail("SSH connection closed before command acknowledgement".into());
         }
         let mut registry = self.node_registry.write().await;
         if registry.get(&connected.hello.node_id) == Some(&self.alias) {
@@ -2470,6 +2636,7 @@ impl HostTask {
                     host.error = None;
                 };
                 if changed {
+                    connected.decision_reuse.invalidate();
                     self.store.mutate_host(&self.alias, update).await;
                 } else {
                     self.store.mutate_host_silent(&self.alias, update).await;
@@ -2488,6 +2655,7 @@ impl HostTask {
                 revision,
                 transition,
             } => {
+                connected.decision_reuse.invalidate();
                 self.store
                     .apply_transition(&self.alias, revision, transition)
                     .await;
@@ -2514,6 +2682,7 @@ impl HostTask {
                     })
                     .await;
                 if let Some(mailbox_revision) = mailbox_revision {
+                    connected.decision_reuse.invalidate();
                     self.store
                         .notify_mailbox(&self.alias, mailbox_revision)
                         .await;
@@ -2531,20 +2700,31 @@ impl HostTask {
             }
             RelayFrame::Result { request_id, result } => {
                 let result = sanitize_command_result(*result);
-                if let Some(request) = pending.remove(&request_id) {
-                    let result = match request.decision_queue {
-                        Some(read) => resolve_decision_queue_reply(
-                            &mut connected.decision_queues,
-                            read,
-                            result,
-                        ),
+                if let Some(mut request) = pending.remove(&request_id) {
+                    let result = match request.decision_queue.take() {
+                        Some(read) => {
+                            let (limit, epoch) = (read.limit, read.epoch);
+                            let result = resolve_decision_queue_reply(
+                                &mut connected.decision_queues,
+                                read,
+                                result,
+                            );
+                            connected.decision_reuse.answered(
+                                limit,
+                                &request_id,
+                                epoch,
+                                result
+                                    .as_ref()
+                                    .ok()
+                                    .filter(|result| result.accepted)
+                                    .and_then(|result| result.decision_queue.as_deref()),
+                                Instant::now(),
+                            );
+                            result
+                        }
                         None => Ok(result),
                     };
-                    match request.reply {
-                        PendingReply::Command(reply) | PendingReply::Refresh(reply) => {
-                            let _ = reply.send(result);
-                        }
-                    }
+                    request.finish(result);
                 }
             }
             RelayFrame::Error {
@@ -2555,7 +2735,7 @@ impl HostTask {
                 let code = sanitize_remote_error(&code);
                 let message = sanitize_remote_error(&message);
                 if let Some(request) = pending.remove(&request_id) {
-                    fail_pending(request.reply, format!("remote {code}: {message}"));
+                    request.fail(format!("remote {code}: {message}"));
                 } else {
                     tracing::warn!(host = %self.alias, %code, %message, "unmatched relay error");
                 }
@@ -2603,6 +2783,8 @@ struct Connected {
     last_frame: Instant,
     /// The decision queue pages read over this connection (`if_unchanged`).
     decision_queues: DecisionQueueCache,
+    /// Shares one decision queue read among callers polling the same page.
+    decision_reuse: DecisionQueueReuse,
 }
 
 async fn read_relay_line(
@@ -2631,14 +2813,6 @@ fn request_id() -> String {
     Uuid::new_v4().to_string()
 }
 
-fn fail_pending(reply: PendingReply, error: String) {
-    match reply {
-        PendingReply::Command(reply) | PendingReply::Refresh(reply) => {
-            let _ = reply.send(Err(error));
-        }
-    }
-}
-
 fn expire_pending(pending: &mut HashMap<String, PendingRequest>, now: Instant, timeout_secs: u64) {
     let expired = pending
         .iter()
@@ -2646,10 +2820,9 @@ fn expire_pending(pending: &mut HashMap<String, PendingRequest>, now: Instant, t
         .collect::<Vec<_>>();
     for id in expired {
         if let Some(request) = pending.remove(&id) {
-            fail_pending(
-                request.reply,
-                format!("remote command timed out after {timeout_secs} seconds"),
-            );
+            request.fail(format!(
+                "remote command timed out after {timeout_secs} seconds"
+            ));
         }
     }
 }
@@ -2784,6 +2957,205 @@ mod tests {
     ) -> Result<FleetCommandResult, String> {
         let read = DecisionQueueRead::of(cache, limit);
         resolve_decision_queue_reply(cache, read, result)
+    }
+
+    fn pending_read(
+        epoch: u64,
+    ) -> (
+        PendingRequest,
+        oneshot::Receiver<Result<FleetCommandResult, String>>,
+    ) {
+        let (reply, response) = oneshot::channel();
+        let mut request = PendingRequest::new(PendingReply::Command(reply), Duration::from_secs(5));
+        request.decision_queue = Some(DecisionQueueRead {
+            limit: 100,
+            sent: None,
+            epoch,
+        });
+        (request, response)
+    }
+
+    /// One read answered: sent, then the host's queue arrives.
+    fn read_and_answer(
+        reuse: &mut DecisionQueueReuse,
+        pending: &mut HashMap<String, PendingRequest>,
+        id: &str,
+        queue: &tend::decision_queue::PendingQueue,
+        now: Instant,
+    ) {
+        let epoch = reuse.epoch;
+        let (request, _response) = pending_read(epoch);
+        pending.insert(id.into(), request);
+        reuse.sent(100, id.into());
+        pending.remove(id);
+        reuse.answered(100, id, epoch, Some(queue), now);
+    }
+
+    #[test]
+    fn a_page_read_within_the_reuse_window_answers_the_next_reads() {
+        let mut reuse = DecisionQueueReuse::default();
+        let mut pending = HashMap::new();
+        let queue = tend::decision_queue::assemble_queue(&[], &[], Vec::new(), 100);
+        let now = Instant::now();
+        assert!(matches!(
+            reuse.serve(100, &pending, now),
+            DecisionQueueServe::Read
+        ));
+        read_and_answer(&mut reuse, &mut pending, "r1", &queue, now);
+        assert!(matches!(
+            reuse.serve(100, &pending, now + Duration::from_secs(9)),
+            DecisionQueueServe::Fresh(kept) if *kept == queue
+        ));
+        // Another page is its own read.
+        assert!(matches!(
+            reuse.serve(500, &pending, now),
+            DecisionQueueServe::Read
+        ));
+        // Past the window the host is asked again.
+        assert!(matches!(
+            reuse.serve(100, &pending, now + DECISION_QUEUE_REUSE),
+            DecisionQueueServe::Read
+        ));
+    }
+
+    #[test]
+    fn a_change_on_the_host_ends_reuse_at_once() {
+        let mut reuse = DecisionQueueReuse::default();
+        let mut pending = HashMap::new();
+        let queue = tend::decision_queue::assemble_queue(&[], &[], Vec::new(), 100);
+        let now = Instant::now();
+        read_and_answer(&mut reuse, &mut pending, "r1", &queue, now);
+        reuse.invalidate();
+        assert!(matches!(
+            reuse.serve(100, &pending, now),
+            DecisionQueueServe::Read
+        ));
+
+        // A read that left before a change is answered but not kept: it
+        // may predate the change.
+        let epoch = reuse.epoch;
+        let (request, _response) = pending_read(epoch);
+        pending.insert("r2".into(), request);
+        reuse.sent(100, "r2".into());
+        reuse.invalidate();
+        assert!(
+            matches!(reuse.serve(100, &pending, now), DecisionQueueServe::Read),
+            "a read that left before the change is not joined"
+        );
+        pending.remove("r2");
+        reuse.answered(100, "r2", epoch, Some(&queue), now);
+        assert!(
+            reuse.fresh.is_empty(),
+            "an answer older than the change is not kept"
+        );
+        assert!(matches!(
+            reuse.serve(100, &pending, now),
+            DecisionQueueServe::Read
+        ));
+    }
+
+    #[test]
+    fn reads_of_a_page_in_flight_join_it_and_get_its_answer() {
+        let mut reuse = DecisionQueueReuse::default();
+        let mut pending = HashMap::new();
+        let (request, first) = pending_read(reuse.epoch);
+        pending.insert("r1".into(), request);
+        reuse.sent(100, "r1".into());
+        let DecisionQueueServe::Join(id) = reuse.serve(100, &pending, Instant::now()) else {
+            panic!("a read of the same page in flight is joined");
+        };
+        let (reply, follower) = oneshot::channel();
+        pending.get_mut(&id).unwrap().followers.push(reply);
+        let queue = tend::decision_queue::assemble_queue(&[], &[], Vec::new(), 100);
+        pending
+            .remove(&id)
+            .unwrap()
+            .finish(Ok(FleetCommandResult::decision_queue(queue.clone())));
+        for mut response in [first, follower] {
+            let result = response.try_recv().unwrap().unwrap();
+            assert_eq!(result.decision_queue.as_deref(), Some(&queue));
+        }
+        // A read that is gone (timed out, failed) is never joined.
+        reuse.sent(100, "gone".into());
+        assert!(matches!(
+            reuse.serve(100, &pending, Instant::now()),
+            DecisionQueueServe::Read
+        ));
+    }
+
+    #[test]
+    fn a_failed_read_fails_its_followers_too() {
+        let (request, mut first) = pending_read(0);
+        let (reply, mut follower) = oneshot::channel();
+        let mut request = request;
+        request.followers.push(reply);
+        request.fail("remote command timed out after 7 seconds".into());
+        for response in [&mut first, &mut follower] {
+            assert_eq!(
+                response.try_recv().unwrap().unwrap_err(),
+                "remote command timed out after 7 seconds"
+            );
+        }
+    }
+
+    #[test]
+    fn only_reads_leave_the_kept_queue_standing() {
+        assert!(!may_change_decision_queue(&FleetOperation::DecisionQueue {
+            limit: 100
+        }));
+        assert!(!may_change_decision_queue(&FleetOperation::Refresh));
+        assert!(!may_change_decision_queue(
+            &FleetOperation::DecisionHistory {
+                limit: 10,
+                include_closures: false,
+            }
+        ));
+        assert!(may_change_decision_queue(&FleetOperation::WorkCommand {
+            args: vec!["done".into()],
+            stdin: None,
+        }));
+    }
+
+    /// The caller mix seen live: Home rebuilds (2s reuse) and
+    /// `/api/decisions` polls from a few clients, about one limit-100 read
+    /// every 2.3s, plus push's limit-500 read every 15s. Over five quiet
+    /// minutes the host is asked once per page per reuse window.
+    #[test]
+    fn the_observed_caller_mix_reads_the_host_once_per_window() {
+        let mut reuse = DecisionQueueReuse::default();
+        let mut pending = HashMap::new();
+        let start = Instant::now();
+        let mut reads = 0;
+        let mut asks = 0;
+        let mut ms = 0_u64;
+        while ms < 300_000 {
+            let mut pages = vec![];
+            if ms.is_multiple_of(2_300) {
+                pages.push(100);
+            }
+            if ms.is_multiple_of(15_000) {
+                pages.push(500);
+            }
+            for limit in pages {
+                asks += 1;
+                let now = start + Duration::from_millis(ms);
+                if matches!(reuse.serve(limit, &pending, now), DecisionQueueServe::Read) {
+                    reads += 1;
+                    let queue = tend::decision_queue::assemble_queue(&[], &[], Vec::new(), limit);
+                    let id = format!("r{reads}");
+                    let epoch = reuse.epoch;
+                    let (request, _response) = pending_read(epoch);
+                    pending.insert(id.clone(), request);
+                    reuse.sent(limit, id.clone());
+                    pending.remove(&id);
+                    reuse.answered(limit, &id, epoch, Some(&queue), now);
+                }
+            }
+            ms += 100;
+        }
+        assert_eq!(asks, 131 + 20);
+        eprintln!("caller mix: {asks} asks, {reads} host reads");
+        assert!(reads <= 27 + 20, "{reads} host reads for {asks} asks");
     }
 
     #[test]
@@ -3693,6 +4065,7 @@ mod tests {
                 reply: PendingReply::Command(reply),
                 deadline: now,
                 decision_queue: None,
+                followers: Vec::new(),
             },
         )]);
         expire_pending(&mut pending, now, 7);
