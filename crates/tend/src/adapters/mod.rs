@@ -13,6 +13,7 @@
 //! events, which [`opencode::parse`] maps — see the [`opencode`] module.
 
 pub mod antigravity;
+pub mod antigravity_read_only;
 pub mod antigravity_transcript;
 pub mod claude;
 pub mod codex;

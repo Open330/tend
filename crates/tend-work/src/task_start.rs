@@ -291,7 +291,10 @@ pub fn first_run_guide(agent: AgentProgram) -> &'static [tend::worker_startup::F
             tend::worker_startup::first_run_guide(tend::event::AgentKind::ClaudeCode)
         }
         AgentProgram::Codex => tend::worker_startup::first_run_guide(tend::event::AgentKind::Codex),
-        AgentProgram::Antigravity | AgentProgram::Opencode => &[],
+        AgentProgram::Antigravity => {
+            tend::worker_startup::first_run_guide(tend::event::AgentKind::Antigravity)
+        }
+        AgentProgram::Opencode => &[],
     }
 }
 

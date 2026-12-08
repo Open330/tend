@@ -358,6 +358,29 @@ pub(crate) fn parent_and_cmdline(pid: u32) -> Option<(Option<u32>, String)> {
     Some((process.parent().map(sysinfo::Pid::as_u32), cmdline))
 }
 
+/// One process's parent pid and its argv as separate words (empty when the
+/// command line is unreadable), or `None` once it has exited. The
+/// single-process query of [`parent_and_cmdline`], for a caller that must
+/// tell an option from a word inside a prompt.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn parent_and_argv(pid: u32) -> Option<(Option<u32>, Vec<String>)> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let pid = Pid::from_u32(pid);
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+    );
+    let process = system.process(pid)?;
+    let argv = process
+        .cmd()
+        .iter()
+        .map(|argument| argument.to_string_lossy().into_owned())
+        .collect();
+    Some((process.parent().map(sysinfo::Pid::as_u32), argv))
+}
+
 /// The executable path of `pid` (its image name when the path is
 /// unreadable), or `None` once it has exited. No process is spawned.
 #[cfg(not(target_os = "linux"))]

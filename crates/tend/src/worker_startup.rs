@@ -99,6 +99,7 @@ const CLAUDE_SETUP: &str = "Claude needs first-run setup — open the agent to a
 const CODEX_TRUST: &str = "Codex is asking you to trust this folder — open the agent to answer";
 const CODEX_HOOKS: &str = "Codex is asking you to review hooks — open the agent to answer";
 const CODEX_SIGN_IN: &str = "Codex is asking you to sign in — open the agent to answer";
+const AGY_TRUST: &str = "Antigravity is asking you to trust this folder — open the agent to answer";
 
 /// One provider dialog a person may meet when an agent first starts, and the
 /// safe answer to it. `blocker` is the exact message [`operator_startup_prompt`]
@@ -152,6 +153,16 @@ const CODEX_FIRST_RUN: &[FirstRunStep] = &[
     },
 ];
 
+// agy has no verified startup probe, so tend never types into its menus; it
+// only names the folder-trust gate (asked once per exact folder, so in every
+// new worktree) for the person to answer.
+const AGY_FIRST_RUN: &[FirstRunStep] = &[FirstRunStep {
+    id: "agy_trust",
+    dialog: "Do you trust the contents of this project?",
+    answer: "Yes, I trust this folder: it is the project you picked.",
+    blocker: AGY_TRUST,
+}];
+
 /// What a person may see the first time this provider starts in a folder,
 /// in order, with the safe answer for each: the dialogs
 /// [`operator_startup_prompt`] recognizes. Empty for a provider without
@@ -161,6 +172,7 @@ pub fn first_run_guide(kind: AgentKind) -> &'static [FirstRunStep] {
     match kind {
         AgentKind::ClaudeCode => CLAUDE_FIRST_RUN,
         AgentKind::Codex => CODEX_FIRST_RUN,
+        AgentKind::Antigravity => AGY_FIRST_RUN,
         _ => &[],
     }
 }
@@ -170,6 +182,7 @@ pub fn is_operator_startup_prompt(kind: AgentKind, message: &str) -> bool {
     match kind {
         AgentKind::ClaudeCode => matches!(message, CLAUDE_TRUST | CLAUDE_SETTINGS | CLAUDE_SETUP),
         AgentKind::Codex => matches!(message, CODEX_TRUST | CODEX_HOOKS | CODEX_SIGN_IN),
+        AgentKind::Antigravity => message == AGY_TRUST,
         _ => false,
     }
 }
@@ -253,9 +266,30 @@ pub fn operator_startup_prompt(kind: AgentKind, screen: &str) -> Option<&'static
                 return Some(CODEX_SIGN_IN);
             }
         }
+        AgentKind::Antigravity if agy_folder_trust(screen) => return Some(AGY_TRUST),
         _ => {}
     }
     None
+}
+
+/// agy's folder-trust gate as the live menu at the bottom of the screen: its
+/// question above exactly two rows, one under the `>` cursor, and the
+/// key-hint footer last. The question quoted further up, or a menu with
+/// other rows, is not this gate.
+fn agy_folder_trust(screen: &str) -> bool {
+    const QUESTION: &str = "Do you trust the contents of this project?";
+    let tail = io::screen_tail(screen, 10);
+    let rows: Vec<&str> = tail.lines().map(str::trim).collect();
+    let [above @ .., yes, no, footer] = rows.as_slice() else {
+        return false;
+    };
+    let selected = |row: &str| row.starts_with('>');
+    let text = |row: &str| row.trim_start_matches('>').trim_start().to_owned();
+    above.contains(&QUESTION)
+        && selected(yes) != selected(no)
+        && text(yes) == "Yes, I trust this folder"
+        && text(no) == "No, exit"
+        && footer.to_lowercase().ends_with("enter confirm")
 }
 
 // Custom statusLine replaces Claude's default prompt hints. This probe is
@@ -878,6 +912,48 @@ mod tests {
             self.elapsed.set(self.elapsed.get() + d);
         }
     }
+    #[test]
+    fn agy_folder_trust_is_named_for_the_person_and_never_answered() {
+        // Captured from agy 1.5.26 in a fresh folder.
+        let trust = "Accessing workspace:\n/Users/u/.cache/repo\nDo you trust the contents of this project?\nAntigravity CLI requires permission to read, edit, and execute files here.\n> Yes, I trust this folder\n  No, exit\n  ↑/↓ Navigate · enter Confirm\n";
+        assert_eq!(
+            operator_startup_prompt(AgentKind::Antigravity, trust),
+            Some(AGY_TRUST)
+        );
+        assert!(is_operator_startup_prompt(
+            AgentKind::Antigravity,
+            AGY_TRUST
+        ));
+        assert_eq!(
+            first_run_guide(AgentKind::Antigravity)[0].blocker,
+            AGY_TRUST
+        );
+        // Only agy's own menu: another provider, a quoted question above a
+        // composer, or a command permission menu is not the gate.
+        assert_eq!(operator_startup_prompt(AgentKind::Codex, trust), None);
+        let quoted = "Do you trust the contents of this project?\n> Yes, I trust this folder\n  No, exit\n────\n> \n? for shortcuts";
+        assert_eq!(
+            operator_startup_prompt(AgentKind::Antigravity, quoted),
+            None
+        );
+        let command = "Requesting permission for:\n   git diff\nRun this command?\n> 1. Yes, run command\n  4. No, cancel\n  ↑/↓ Navigate · tab Amend";
+        assert_eq!(
+            operator_startup_prompt(AgentKind::Antigravity, command),
+            None
+        );
+        // agy has no startup probe: tend types nothing into it.
+        let report = prepare(
+            AgentKind::Antigravity,
+            || Some(trust.to_owned()),
+            || true,
+            |_| panic!("must not answer agy trust"),
+            false,
+            true,
+            Duration::from_millis(10),
+        );
+        assert_eq!(report.state, State::Blocked);
+    }
+
     #[test]
     fn codex_folder_trust_remains_blocked_without_a_verified_sandbox_flow() {
         let clock = FakeClock {
