@@ -1205,7 +1205,7 @@ enum HookCmd {
     ///
     /// Writes nothing to stdout, since agy reads a hook's stdout as a
     /// verdict, except one case: a `pre_tool_use` under an agy started with
-    /// `--mode plan` prints an auto_approve/deny decision for every tool call, so a
+    /// `--mode plan` prints an `auto_approve`/`deny` decision for every tool call, so a
     /// read-only session never stops on a permission prompt.
     Agy {
         #[arg(long)]
