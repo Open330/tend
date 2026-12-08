@@ -1203,9 +1203,10 @@ enum HookCmd {
     },
     /// Antigravity CLI (`agy`) hook handler. Reads hook JSON on stdin.
     ///
-    /// Writes NOTHING to stdout on any event: agy reads a hook's stdout as a
-    /// verdict, and a `PreToolUse` reply without a valid `decision` blocks the
-    /// tool call outright.
+    /// Writes nothing to stdout, since agy reads a hook's stdout as a
+    /// verdict, except one case: a `pre_tool_use` under an agy started with
+    /// `--mode plan` prints an allow/deny decision for every tool call, so a
+    /// read-only session never stops on a permission prompt.
     Agy {
         #[arg(long)]
         event: String,

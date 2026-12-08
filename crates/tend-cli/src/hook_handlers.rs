@@ -223,7 +223,25 @@ pub(super) async fn handle_hook(client: &Client, cmd: HookCmd) -> Result<()> {
             // be able to block the agent, so an unparseable payload — a shape
             // change in a future agy, a truncated stdin — is logged and
             // swallowed rather than propagated to a non-zero exit.
-            match run_hook::<AntigravityAdapter, _>(&event, &mut std::io::stdin()) {
+            //
+            // The one exception to "print nothing": a `PreToolUse` under an
+            // agy started with `--mode plan` gets an allow/deny verdict for
+            // every tool call, so a read-only reviewer never stops on a
+            // permission menu nobody answers. It is printed before the
+            // ingest, whatever the ingest does.
+            let mut text = String::new();
+            if let Err(e) = std::io::stdin().read_to_string(&mut text) {
+                tracing::debug!(error = %e, event, "agy hook stdin unreadable");
+            }
+            if event == "pre_tool_use"
+                && tend::adapters::antigravity_read_only::self_in_read_only_agy()
+            {
+                let decision = tend::adapters::antigravity_read_only::decide(&text);
+                let mut out = std::io::stdout().lock();
+                let _ = writeln!(out, "{}", decision.to_json());
+                let _ = out.flush();
+            }
+            match run_hook::<AntigravityAdapter, _>(&event, &mut text.as_bytes()) {
                 Ok(ev) => {
                     best_effort_ingest(client, &ev).await;
                     best_effort_default_alias(client, &ev).await;

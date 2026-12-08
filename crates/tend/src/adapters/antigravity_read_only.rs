@@ -1,0 +1,1172 @@
+//! Read-only Antigravity (`agy`) sessions answer their own permission prompts.
+//!
+//! Agents start agy reviewers as `agy --mode plan --prompt-interactive "…"`.
+//! Plan mode keeps the model from editing, but agy still stops on *every*
+//! shell command — `git diff` included — and on file reads outside the
+//! workspace, with a menu nobody is watching. The reviewer stalls.
+//!
+//! agy's own switches cannot fix that: `--dangerously-skip-permissions` and
+//! `--mode auto` both override plan mode and edit files, and a `--settings`
+//! deny rule for `command(*)` beats every specific allow, so settings cannot
+//! say "these commands, nothing else". What agy does offer is the
+//! `PreToolUse` hook Tend already installs (`tend hook agy --event
+//! pre_tool_use`): its `{"decision": "allow" | "deny"}` reply is final, and a
+//! deny reaches the model as a tool error it can read and work around, so the
+//! turn keeps going.
+//!
+//! So when the hook runs under an agy whose own argv says `--mode plan`, it
+//! decides every tool call itself and never leaves one to a prompt:
+//!
+//! - `run_command` is allowed only when every piece of the command line is a
+//!   known read-only command ([`classify_command`]); anything else is denied
+//!   with a reason the model can act on.
+//! - Reading, listing and searching tools are allowed; writes are allowed
+//!   only inside the session's own artifact directory (plan mode keeps its
+//!   plan there); Tend's own MCP server is allowed (a reviewer reports
+//!   through it); every other tool is denied.
+//!
+//! A session agy did not start in plan mode is not touched: the hook prints
+//! nothing and agy asks as it always has.
+
+use serde_json::Value;
+use std::path::{Component, Path};
+
+/// Maximum number of parent links followed looking for the agy process.
+const MAX_DEPTH: usize = 32;
+
+/// What the hook answers agy for one tool call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    Allow,
+    Deny(String),
+}
+
+impl Decision {
+    /// The `PreToolUse` reply agy reads on stdout. agy parses it strictly
+    /// (protojson), so it carries only `decision` and `reason`.
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        match self {
+            Self::Allow => serde_json::json!({ "decision": "allow" }),
+            Self::Deny(reason) => serde_json::json!({ "decision": "deny", "reason": reason }),
+        }
+        .to_string()
+    }
+}
+
+/// agy options that take a value, so a value that reads like `--mode` (a
+/// prompt, a model name) is never taken for the option itself.
+const VALUE_OPTIONS: &[&str] = &[
+    "--add-dir",
+    "--agent",
+    "--conversation",
+    "--effort",
+    "-i",
+    "--input-format",
+    "--json-schema",
+    "--log-file",
+    "--model",
+    "--output-format",
+    "-p",
+    "--print",
+    "--print-timeout",
+    "--project",
+    "--prompt",
+    "--prompt-interactive",
+    "-r",
+    "--resume",
+    "--settings",
+];
+
+/// Whether an agy command line starts the session in plan mode: its own
+/// `--mode plan` (or `--mode=plan`, or Go's single-dash spellings), the last
+/// one winning, not inside a prompt and not after `--`. The program is one
+/// of the first two words (`agy …`, or an interpreter in front of it).
+#[must_use]
+pub fn plan_mode(argv: &[String]) -> bool {
+    let Some(program) = argv.iter().take(2).position(|word| is_agy(word)) else {
+        return false;
+    };
+    let mut mode: Option<&str> = None;
+    let mut words = argv[program + 1..].iter().map(String::as_str);
+    while let Some(word) = words.next() {
+        if word == "--" {
+            break;
+        }
+        if let Some(value) = word
+            .strip_prefix("--mode=")
+            .or_else(|| word.strip_prefix("-mode="))
+        {
+            mode = Some(value);
+        } else if word == "--mode" || word == "-mode" {
+            mode = words.next();
+        } else if VALUE_OPTIONS.contains(&word) {
+            words.next();
+        }
+    }
+    mode.is_some_and(|mode| mode.eq_ignore_ascii_case("plan"))
+}
+
+fn is_agy(word: &str) -> bool {
+    crate::discovery::classify_command(word) == Some(crate::event::AgentKind::Antigravity)
+}
+
+/// Whether the nearest agy process above `start_pid` runs in plan mode.
+/// `lookup` gives a pid's parent and argv. No agy above (a hook run by hand,
+/// an unreadable chain) is not read-only: agy's own prompt stays in charge.
+pub fn read_only_agy_above<F>(start_pid: u32, lookup: F) -> bool
+where
+    F: Fn(u32) -> Option<(Option<u32>, Vec<String>)>,
+{
+    let mut cur = start_pid;
+    for _ in 0..MAX_DEPTH {
+        let Some((Some(parent), _)) = lookup(cur) else {
+            return false;
+        };
+        if parent <= 1 || parent == cur {
+            return false;
+        }
+        let Some((_, argv)) = lookup(parent) else {
+            return false;
+        };
+        if argv.iter().take(2).any(|word| is_agy(word)) {
+            return plan_mode(&argv);
+        }
+        cur = parent;
+    }
+    false
+}
+
+/// [`read_only_agy_above`] for this hook process.
+#[must_use]
+pub fn self_in_read_only_agy() -> bool {
+    let seen = std::cell::RefCell::new(std::collections::HashMap::new());
+    let lookup = |pid: u32| {
+        seen.borrow_mut()
+            .entry(pid)
+            .or_insert_with(|| parent_and_argv(pid))
+            .clone()
+    };
+    read_only_agy_above(std::process::id(), lookup)
+}
+
+#[cfg(target_os = "linux")]
+fn parent_and_argv(pid: u32) -> Option<(Option<u32>, Vec<String>)> {
+    let argv = crate::process_snapshot::process_argv(pid)?;
+    Some((super::proc_ancestry::parent_pid(pid), argv))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn parent_and_argv(pid: u32) -> Option<(Option<u32>, Vec<String>)> {
+    crate::process_snapshot::parent_and_argv(pid)
+}
+
+/// Tools that only read, list, search or report: always allowed.
+const READ_TOOLS: &[&str] = &[
+    "ask_question",
+    "browser_get_dom",
+    "browser_get_network_request",
+    "browser_list_network_requests",
+    "capture_browser_console_logs",
+    "capture_browser_screenshot",
+    "code_search",
+    "codebase_search",
+    "command_status",
+    "find",
+    "find_all_references",
+    "find_by_name",
+    "grep_search",
+    "list_browser_pages",
+    "list_dir",
+    "list_directory",
+    "list_resources",
+    // Lists, checks and stops the background commands this session started,
+    // each of which already passed `run_command`.
+    "manage_task",
+    "notify_user",
+    "read_browser_page",
+    "read_file",
+    "read_notebook",
+    "read_resource",
+    "read_terminal",
+    "read_url",
+    "read_url_content",
+    "retrieve_memory",
+    "search_web",
+    "suggested_responses",
+    "task_boundary",
+    "tool_search",
+    "trajectory_search",
+    "update_steps",
+    "view_code_item",
+    "view_content_chunk",
+    "view_file",
+    "view_file_outline",
+    "wait",
+];
+
+/// Tools that write a file: allowed only inside the session's own artifact
+/// directory.
+const WRITE_TOOLS: &[&str] = &[
+    "create_file",
+    "edit_file",
+    "edit_notebook",
+    "multi_replace_file_content",
+    "notebook_edit",
+    "replace_file_content",
+    "write_file",
+    "write_to_file",
+];
+
+/// The MCP server a read-only reviewer reports through.
+const TEND_MCP_SERVER: &str = "tend";
+
+const READ_ONLY: &str = "Tend: this agy session is read-only (--mode plan)";
+
+/// The decision for one `PreToolUse` payload of a read-only session. Never
+/// "ask": a question nobody answers is the stall this exists to prevent.
+#[must_use]
+pub fn decide(payload: &str) -> Decision {
+    let Ok(value) = serde_json::from_str::<Value>(payload) else {
+        return Decision::Deny(format!(
+            "{READ_ONLY}; Tend could not read this tool call, so it was not run."
+        ));
+    };
+    let call = &value["toolCall"];
+    let tool = call["name"].as_str().unwrap_or_default();
+    let args = &call["args"];
+    if tool == "run_command" {
+        let Some(command) = args["CommandLine"].as_str() else {
+            return Decision::Deny(format!("{READ_ONLY}; the command line was missing."));
+        };
+        return match classify_command(command) {
+            Ok(()) => Decision::Allow,
+            Err(why) => Decision::Deny(format!(
+                "{READ_ONLY}; {why}. Use read-only commands (git status/diff/log/show, rg, \
+                 grep, cat, head, ls, find, jq, sed -n 'N,Mp'), or report what you would run \
+                 instead."
+            )),
+        };
+    }
+    if READ_TOOLS.contains(&tool) {
+        return Decision::Allow;
+    }
+    if tool == "call_mcp_tool" {
+        let server = args["ServerName"].as_str().unwrap_or_default();
+        return if server == TEND_MCP_SERVER {
+            Decision::Allow
+        } else {
+            Decision::Deny(format!(
+                "{READ_ONLY}; only Tend's own MCP tools are allowed here, not `{server}`."
+            ))
+        };
+    }
+    if WRITE_TOOLS.contains(&tool) {
+        let artifacts = value["artifactDirectoryPath"].as_str();
+        let target = ["Path", "TargetFile", "AbsolutePath", "FilePath", "File"]
+            .iter()
+            .find_map(|key| args[*key].as_str());
+        if let (Some(artifacts), Some(target)) = (artifacts, target) {
+            if within(Path::new(target), Path::new(artifacts)) {
+                return Decision::Allow;
+            }
+        }
+        return Decision::Deny(format!(
+            "{READ_ONLY}; `{tool}` would change files. Describe the change in your report \
+             instead."
+        ));
+    }
+    Decision::Deny(format!(
+        "{READ_ONLY}; the `{tool}` tool is not known to be read-only."
+    ))
+}
+
+/// `path` lies inside `dir`, both absolute, with no `..` to climb out.
+fn within(path: &Path, dir: &Path) -> bool {
+    let plain = |p: &Path| {
+        p.is_absolute()
+            && p.components()
+                .all(|c| !matches!(c, Component::ParentDir | Component::CurDir))
+    };
+    plain(path) && plain(dir) && path != dir && path.starts_with(dir)
+}
+
+/// Whether a shell command line only reads: every command in it (split on
+/// `&&`, `||`, `;`, `|`, `&` and newlines) is a known read-only command, with
+/// no command substitution, subshell, here-document, environment
+/// assignment, or output redirection other than to `/dev/null`. `Err` says
+/// why not, for the model to read.
+pub fn classify_command(command: &str) -> Result<(), String> {
+    let segments = lex(command).map_err(|what| format!("`{}` uses {what}", clip(command)))?;
+    if segments.is_empty() {
+        return Err("the command line is empty".into());
+    }
+    for words in &segments {
+        if let Err(why) = read_only(words) {
+            return Err(format!("`{}` {why}", clip(&words.join(" "))));
+        }
+    }
+    Ok(())
+}
+
+fn clip(text: &str) -> String {
+    const MAX: usize = 120;
+    let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.chars().count() <= MAX {
+        one_line
+    } else {
+        format!("{}…", one_line.chars().take(MAX).collect::<String>())
+    }
+}
+
+/// Split a command line into its simple commands' words, with quotes
+/// removed. `Err` names a construct Tend will not reason about.
+fn lex(command: &str) -> Result<Vec<Vec<String>>, &'static str> {
+    let mut lexer = Lexer {
+        chars: command.chars().collect(),
+        segments: Vec::new(),
+        words: Vec::new(),
+        word: None,
+    };
+    let mut i = 0;
+    while i < lexer.chars.len() {
+        i = lexer.step(i)?;
+    }
+    lexer.end_segment();
+    Ok(lexer.segments)
+}
+
+struct Lexer {
+    chars: Vec<char>,
+    segments: Vec<Vec<String>>,
+    words: Vec<String>,
+    /// The word being read; `Some("")` after an empty quoted word.
+    word: Option<String>,
+}
+
+impl Lexer {
+    fn end_word(&mut self) {
+        if let Some(w) = self.word.take() {
+            self.words.push(w);
+        }
+    }
+
+    fn end_segment(&mut self) {
+        self.end_word();
+        if !self.words.is_empty() {
+            self.segments.push(std::mem::take(&mut self.words));
+        }
+    }
+
+    fn push(&mut self, c: char) {
+        self.word.get_or_insert_with(String::new).push(c);
+    }
+
+    /// `2>`, `2<`: the digits before a redirection name a descriptor, not
+    /// a word.
+    fn drop_descriptor(&mut self) {
+        if self
+            .word
+            .as_deref()
+            .is_some_and(|w| !w.is_empty() && w.chars().all(|c| c.is_ascii_digit()))
+        {
+            self.word = None;
+        }
+        self.end_word();
+    }
+
+    /// Read the character at `i`; the index of the next one to read.
+    fn step(&mut self, i: usize) -> Result<usize, &'static str> {
+        let next = self.chars.get(i + 1).copied();
+        match self.chars[i] {
+            '\n' | ';' => self.end_segment(),
+            c if c.is_whitespace() => self.end_word(),
+            '&' if next == Some('>') => {
+                self.end_word();
+                return redirect_target(&self.chars, i + 2);
+            }
+            '&' | '|' => {
+                self.end_segment();
+                // `&&`, `||`, `|&`.
+                if matches!(next, Some('&' | '|')) {
+                    return Ok(i + 2);
+                }
+            }
+            '>' => {
+                self.drop_descriptor();
+                return self.output_redirect(i + 1);
+            }
+            '<' => {
+                match next {
+                    Some('<') => return Err("a here-document"),
+                    Some('(') => return Err("process substitution"),
+                    _ => {}
+                }
+                self.drop_descriptor();
+                // Input from a file only reads it; skip the file name.
+                return read_word(&self.chars, i + 1).map(|(_, end)| end);
+            }
+            '(' | ')' => return Err("a subshell"),
+            '`' => return Err("command substitution"),
+            '$' if next == Some('(') => return Err("command substitution"),
+            '#' if self.word.is_none() => {
+                let rest = self.chars[i..].iter().position(|c| *c == '\n');
+                return Ok(rest.map_or(self.chars.len(), |n| i + n));
+            }
+            '\\' => {
+                match next {
+                    // A line continuation joins the lines.
+                    Some('\n') => {}
+                    Some(escaped) => self.push(escaped),
+                    None => self.push('\\'),
+                }
+                return Ok(i + 2);
+            }
+            '\'' => return self.single_quoted(i + 1),
+            '"' => return self.double_quoted(i + 1),
+            c => self.push(c),
+        }
+        Ok(i + 1)
+    }
+
+    /// After `>`: `>>`, `>|` and `>` to `/dev/null`, or a descriptor
+    /// duplication (`>&2`, `2>&1`, `>&-`).
+    fn output_redirect(&self, mut at: usize) -> Result<usize, &'static str> {
+        match self.chars.get(at) {
+            Some('>' | '|') => at += 1,
+            Some('(') => return Err("process substitution"),
+            Some('&') => {
+                let start = at + 1;
+                let end = start
+                    + self.chars[start..]
+                        .iter()
+                        .take_while(|c| c.is_ascii_digit() || **c == '-')
+                        .count();
+                return if end == start {
+                    Err("output redirection to a file")
+                } else {
+                    Ok(end)
+                };
+            }
+            _ => {}
+        }
+        redirect_target(&self.chars, at)
+    }
+
+    fn single_quoted(&mut self, mut at: usize) -> Result<usize, &'static str> {
+        let w = self.word.get_or_insert_with(String::new);
+        loop {
+            match self.chars.get(at) {
+                None => return Err("an unterminated quote"),
+                Some('\'') => return Ok(at + 1),
+                Some(ch) => w.push(*ch),
+            }
+            at += 1;
+        }
+    }
+
+    /// Inside double quotes `$(` and backticks still run commands.
+    fn double_quoted(&mut self, mut at: usize) -> Result<usize, &'static str> {
+        let chars = &self.chars;
+        let w = self.word.get_or_insert_with(String::new);
+        loop {
+            match chars.get(at) {
+                None => return Err("an unterminated quote"),
+                Some('"') => return Ok(at + 1),
+                Some('`') => return Err("command substitution"),
+                Some('$') if chars.get(at + 1) == Some(&'(') => return Err("command substitution"),
+                Some('\\') if matches!(chars.get(at + 1), Some('"' | '\\' | '$' | '`')) => {
+                    w.push(chars[at + 1]);
+                    at += 1;
+                }
+                Some(ch) => w.push(*ch),
+            }
+            at += 1;
+        }
+    }
+}
+
+/// Past the file name of an output redirection starting at `at`, which must
+/// be `/dev/null`: anything else writes a file.
+fn redirect_target(chars: &[char], at: usize) -> Result<usize, &'static str> {
+    let (target, end) = read_word(chars, at)?;
+    if target == "/dev/null" {
+        Ok(end)
+    } else {
+        Err("output redirection to a file")
+    }
+}
+
+/// The plain word starting at `at` (after blanks), and where it ends.
+/// Quoting or expansion in a redirection target is not reasoned about.
+fn read_word(chars: &[char], mut at: usize) -> Result<(String, usize), &'static str> {
+    while chars.get(at).is_some_and(|c| *c == ' ' || *c == '\t') {
+        at += 1;
+    }
+    let mut word = String::new();
+    while let Some(c) = chars.get(at) {
+        if c.is_whitespace() || matches!(c, ';' | '&' | '|' | '<' | '>' | '(' | ')') {
+            break;
+        }
+        if matches!(c, '\'' | '"' | '`' | '$' | '\\') {
+            return Err("a redirection Tend cannot read");
+        }
+        word.push(*c);
+        at += 1;
+    }
+    if word.is_empty() {
+        return Err("a redirection Tend cannot read");
+    }
+    Ok((word, at))
+}
+
+/// Commands that only read whatever their options.
+const PLAIN_READERS: &[&str] = &[
+    "basename", "cat", "cd", "cmp", "comm", "cut", "diff", "dirname", "du", "echo", "egrep",
+    "false", "fgrep", "grep", "head", "hexdump", "jq", "ls", "nl", "od", "printf", "pwd",
+    "readlink", "realpath", "stat", "tail", "test", "tr", "true", "type", "wc", "which",
+];
+
+/// Why one simple command may change state, or `Ok` when it only reads.
+fn read_only(words: &[String]) -> Result<(), String> {
+    let Some(program) = words.first() else {
+        return Ok(());
+    };
+    let args: Vec<&str> = words[1..].iter().map(String::as_str).collect();
+    let is_assignment = program.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    });
+    if is_assignment {
+        return Err("sets an environment variable; run the command without it".into());
+    }
+    match program.as_str() {
+        p if PLAIN_READERS.contains(&p) => Ok(()),
+        "git" => git(&args),
+        "sed" => sed(&args),
+        "python" | "python3" | "node" | "ruby" | "perl" | "bash" | "sh" | "zsh" | "deno"
+        | "bun" | "awk" | "gawk" | "osascript" => Err(
+            "runs an inline script, which Tend cannot check is read-only; use cat, jq, rg or \
+             sed -n to read files instead"
+                .into(),
+        ),
+        p => match writing_option(p, &args) {
+            Some(Ok(())) => Ok(()),
+            Some(Err(what)) => Err(format!("{what}, which may change state")),
+            None if p.contains('/') => {
+                Err("runs a program by path, which Tend cannot check is read-only".into())
+            }
+            None => Err("is not a command Tend knows to be read-only".into()),
+        },
+    }
+}
+
+/// For a reader that some options turn into a writer: `Some(Ok)` when
+/// `args` has none of them, `Some(Err(what))` naming the one it has, and
+/// `None` for a program not handled here.
+fn writing_option(program: &str, args: &[&str]) -> Option<Result<(), &'static str>> {
+    let has = |flags: &[&str]| args.iter().any(|a| flags.contains(a));
+    // A cluster of single-letter options (`-rno`) holding `letters`.
+    let short = |letters: &[char]| {
+        args.iter()
+            .any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains(letters))
+    };
+    let found = match program {
+        "find" => has(&[
+            "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf",
+            "-fls",
+        ])
+        .then_some("runs or deletes through find"),
+        "fd" | "fdfind" => (args.iter().any(|a| a.starts_with("--exec")) || short(&['x', 'X']))
+            .then_some("runs a command through fd"),
+        "rg" => args
+            .iter()
+            .any(|a| *a == "--pre" || a.starts_with("--pre="))
+            .then_some("runs a preprocessor through rg"),
+        "sort" => (args.iter().any(|a| a.starts_with("--output")) || short(&['o']))
+            .then_some("writes a file through sort -o"),
+        "uniq" => (uniq_files(args) > 1).then_some("writes its output file"),
+        "tree" => args
+            .iter()
+            .any(|a| a.starts_with("-o"))
+            .then_some("writes a file through tree -o"),
+        "file" => has(&["-C", "--compile"]).then_some("compiles a magic file"),
+        "date" => (!args.iter().all(|a| {
+            a.starts_with('+')
+                || matches!(*a, "-u" | "--utc" | "-R" | "--rfc-email")
+                || a.starts_with("-I")
+                || a.starts_with("--iso-8601")
+                || a.starts_with("--rfc-3339")
+        }))
+        .then_some("may set the clock"),
+        _ => return None,
+    };
+    Some(found.map_or(Ok(()), Err))
+}
+
+/// How many file operands `uniq` has; a second one is its output file.
+fn uniq_files(args: &[&str]) -> usize {
+    let mut files = 0;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match *a {
+            "-f" | "-s" | "-w" => {
+                it.next();
+            }
+            a if a.starts_with('-') && a.len() > 1 => {}
+            _ => files += 1,
+        }
+    }
+    files
+}
+
+/// `sed` only as a line printer: `-n` with `N`, `N,M`, `$` or `N,$` + `p`
+/// scripts. Any other script can write (`w`), run (`e`) or edit in place.
+fn sed(args: &[&str]) -> Result<(), String> {
+    let mut quiet = false;
+    let mut scripts: Vec<&str> = Vec::new();
+    let mut explicit = false;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match *a {
+            "-n" | "--quiet" | "--silent" => quiet = true,
+            "-E" | "-r" | "--regexp-extended" => {}
+            "-e" => {
+                explicit = true;
+                scripts.extend(it.next());
+            }
+            a if a.starts_with('-') && a.len() > 1 => {
+                return Err(format!(
+                    "uses sed option `{a}`; only `sed -n 'N,Mp'` is allowed here"
+                ));
+            }
+            a if !explicit && scripts.is_empty() => scripts.push(a),
+            _ => {}
+        }
+    }
+    let prints = |script: &str| {
+        script.split([';', '\n']).all(|part| {
+            let part = part.trim();
+            let Some(range) = part.strip_suffix('p') else {
+                return false;
+            };
+            let address =
+                |a: &str| a == "$" || (!a.is_empty() && a.chars().all(|c| c.is_ascii_digit()));
+            match range.split_once(',') {
+                Some((from, to)) => address(from) && address(to),
+                None => address(range),
+            }
+        })
+    };
+    if quiet && !scripts.is_empty() && scripts.iter().all(|s| prints(s)) {
+        Ok(())
+    } else {
+        Err("is not a plain `sed -n 'N,Mp'` line print".into())
+    }
+}
+
+/// git subcommands that only read.
+const GIT_READERS: &[&str] = &[
+    "annotate",
+    "blame",
+    "cat-file",
+    "check-attr",
+    "check-ignore",
+    "cherry",
+    "count-objects",
+    "describe",
+    "diff",
+    "diff-files",
+    "diff-index",
+    "diff-tree",
+    "for-each-ref",
+    "grep",
+    "help",
+    "log",
+    "ls-files",
+    "ls-remote",
+    "ls-tree",
+    "merge-base",
+    "name-rev",
+    "range-diff",
+    "rev-list",
+    "rev-parse",
+    "shortlog",
+    "show",
+    "show-branch",
+    "show-ref",
+    "status",
+    "var",
+    "version",
+    "whatchanged",
+];
+
+/// Options `git branch` and `git tag` list with.
+const LIST_FLAGS: &[&str] = &[
+    "-a",
+    "--all",
+    "-r",
+    "--remotes",
+    "-v",
+    "-vv",
+    "--verbose",
+    "--show-current",
+    "--no-color",
+    "--color",
+    "-i",
+    "--ignore-case",
+    "--omit-empty",
+    "--no-column",
+    "--column",
+];
+
+/// Listing filters of `git branch` and `git tag` that take a value.
+const LIST_FILTERS: &[&str] = &[
+    "--contains",
+    "--no-contains",
+    "--merged",
+    "--no-merged",
+    "--points-at",
+    "--sort",
+    "--format",
+];
+
+fn git(args: &[&str]) -> Result<(), String> {
+    let mut i = 0;
+    while let Some(arg) = args.get(i) {
+        match *arg {
+            "-C" | "--git-dir" | "--work-tree" | "--namespace" => i += 2,
+            "--no-pager"
+            | "-P"
+            | "--no-optional-locks"
+            | "--literal-pathspecs"
+            | "--no-replace-objects"
+            | "--bare" => i += 1,
+            a if a.starts_with("--git-dir=")
+                || a.starts_with("--work-tree=")
+                || a.starts_with("--namespace=") =>
+            {
+                i += 1;
+            }
+            a if a.starts_with('-') => {
+                return Err(format!("uses git option `{a}`, which may change state"));
+            }
+            _ => break,
+        }
+    }
+    let Some(sub) = args.get(i) else {
+        return Ok(());
+    };
+    if git_reads(sub, &args[i + 1..]) {
+        Ok(())
+    } else {
+        Err(format!("runs `git {sub}` in a way that may change state"))
+    }
+}
+
+/// Whether `git <sub> <rest>` only reads.
+fn git_reads(sub: &str, rest: &[&str]) -> bool {
+    // Options that write a file or run a program even under a reader.
+    let writes = rest.iter().any(|a| {
+        a.starts_with("--output")
+            || *a == "--ext-diff"
+            || *a == "--open-files-in-pager"
+            || (sub == "grep" && a.starts_with("-O"))
+    });
+    if writes {
+        return false;
+    }
+    let first = rest.first().copied();
+    match sub {
+        s if GIT_READERS.contains(&s) => true,
+        // Without `--list`, a name creates one; every listing option is
+        // harmless to both.
+        "branch" | "tag" => listing_only(rest, LIST_FLAGS, LIST_FILTERS),
+        "worktree" => first == Some("list"),
+        "remote" => {
+            rest.iter().all(|a| matches!(*a, "-v" | "--verbose")) || first == Some("get-url")
+        }
+        "stash" | "notes" => matches!(first, Some("list" | "show")),
+        "reflog" => !matches!(first, Some("expire" | "delete" | "drop")),
+        "config" => config_reads(rest),
+        _ => false,
+    }
+}
+
+/// `git branch`/`git tag` that only lists: every option is a listing one,
+/// and a name is given only with `--list`/`-l` (without it, a name creates).
+fn listing_only(rest: &[&str], flags: &[&str], valued: &[&str]) -> bool {
+    let mut list = false;
+    let mut positional = false;
+    let mut it = rest.iter().peekable();
+    while let Some(a) = it.next() {
+        match *a {
+            "-l" | "--list" => list = true,
+            a if flags.contains(&a) => {}
+            a if valued.contains(&a) => {
+                if it.peek().is_some_and(|next| !next.starts_with('-')) {
+                    it.next();
+                }
+            }
+            a if a.starts_with("--")
+                && a.split_once('=')
+                    .is_some_and(|(name, _)| valued.contains(&name) || flags.contains(&name)) => {}
+            // `git tag -n3`: how many annotation lines to list.
+            a if a.starts_with("-n") && a[2..].chars().all(|c| c.is_ascii_digit()) => {}
+            a if a.starts_with('-') => return false,
+            _ => positional = true,
+        }
+    }
+    !positional || list
+}
+
+/// `git config` that reads: a get/list form, and no write form.
+fn config_reads(rest: &[&str]) -> bool {
+    const READS: &[&str] = &[
+        "--get",
+        "--get-all",
+        "--get-regexp",
+        "--get-urlmatch",
+        "--get-color",
+        "--get-colorbool",
+        "--list",
+        "-l",
+        "get",
+        "list",
+    ];
+    const WRITES: &[&str] = &[
+        "--add",
+        "--unset",
+        "--unset-all",
+        "--replace-all",
+        "--rename-section",
+        "--remove-section",
+        "-e",
+        "--edit",
+        "set",
+        "unset",
+        "rename-section",
+        "remove-section",
+        "edit",
+    ];
+    rest.iter().any(|a| READS.contains(a)) && !rest.iter().any(|a| WRITES.contains(a))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(words: &[&str]) -> Vec<String> {
+        words.iter().map(|w| (*w).to_owned()).collect()
+    }
+
+    #[test]
+    fn plan_mode_is_read_from_agy_own_options() {
+        assert!(plan_mode(&argv(&["agy", "--mode", "plan", "-i", "review"])));
+        assert!(plan_mode(&argv(&[
+            "/Users/x/.local/bin/agy",
+            "--mode=plan"
+        ])));
+        assert!(plan_mode(&argv(&["agy", "-mode", "plan"])));
+        assert!(plan_mode(&argv(&[
+            "agy",
+            "--prompt-interactive",
+            "x",
+            "--mode",
+            "PLAN"
+        ])));
+        // The last one wins.
+        assert!(!plan_mode(&argv(&[
+            "agy", "--mode", "plan", "--mode", "auto"
+        ])));
+        assert!(!plan_mode(&argv(&["agy", "--mode", "auto"])));
+        assert!(!plan_mode(&argv(&["agy", "--mode", "accept-edits"])));
+        assert!(!plan_mode(&argv(&["agy"])));
+        // Inside a prompt, or as another option's value, it is not the mode.
+        assert!(!plan_mode(&argv(&["agy", "-i", "--mode plan"])));
+        assert!(!plan_mode(&argv(&[
+            "agy",
+            "--prompt-interactive",
+            "--mode",
+            "plan"
+        ])));
+        assert!(!plan_mode(&argv(&["agy", "--", "--mode", "plan"])));
+        // Not agy at all.
+        assert!(!plan_mode(&argv(&["claude", "--mode", "plan"])));
+        assert!(!plan_mode(&argv(&[])));
+    }
+
+    #[test]
+    fn the_nearest_agy_ancestor_decides() {
+        use std::collections::HashMap;
+        // hook (40) <- sh (30) <- agy (20) <- aas (10) <- launchd (1)
+        let table: HashMap<u32, (Option<u32>, Vec<String>)> = [
+            (40, (Some(30), argv(&["tend", "hook", "agy"]))),
+            (
+                30,
+                (
+                    Some(20),
+                    argv(&["sh", "-c", "tend hook agy --event pre_tool_use"]),
+                ),
+            ),
+            (
+                20,
+                (Some(10), argv(&["agy", "--mode", "plan", "-i", "review"])),
+            ),
+            (
+                10,
+                (
+                    Some(1),
+                    argv(&["aas", "e", "x@agy", "--", "--mode", "auto"]),
+                ),
+            ),
+        ]
+        .into();
+        let lookup = |pid| table.get(&pid).cloned();
+        assert!(read_only_agy_above(40, lookup));
+
+        let mut auto = table.clone();
+        auto.insert(20, (Some(10), argv(&["agy", "--mode", "auto"])));
+        assert!(!read_only_agy_above(40, |pid| auto.get(&pid).cloned()));
+
+        // No agy above: a hook run by hand.
+        let mut none = table.clone();
+        none.remove(&20);
+        assert!(!read_only_agy_above(40, |pid| none.get(&pid).cloned()));
+        // A loop ends the walk.
+        let looped: HashMap<u32, (Option<u32>, Vec<String>)> =
+            [(5, (Some(5), argv(&["tend"])))].into();
+        assert!(!read_only_agy_above(5, |pid| looped.get(&pid).cloned()));
+    }
+
+    fn allowed(command: &str) -> bool {
+        classify_command(command).is_ok()
+    }
+
+    #[test]
+    fn read_only_commands_are_allowed() {
+        for command in [
+            "git diff",
+            "git diff --stat && echo \"--- SHOW STAT ---\" && git show --stat a5805c9",
+            "pwd && git diff --stat",
+            "git status --short; git log --oneline -20",
+            "git -C /tmp/repo --no-pager log -p -- src/main.rs",
+            "git branch",
+            "git branch -a -vv",
+            "git branch --list 'fix/*'",
+            "git branch --contains HEAD",
+            "git tag",
+            "git tag -l 'v0.10.*' --sort=-v:refname",
+            "git worktree list --porcelain",
+            "git remote -v",
+            "git config --get remote.origin.url",
+            "git config --list --show-origin",
+            "git stash list",
+            "git merge-base HEAD origin/main",
+            "git ls-files | wc -l",
+            "git grep -n 'fn main' -- '*.rs'",
+            "rg -n 'TODO|FIXME' crates/ 2>/dev/null | head -50",
+            "rg foo >/dev/null 2>&1 || echo missing",
+            "grep -rn hello . | sort | uniq -c",
+            "find . -name '*.rs' -type f | head",
+            "fd -e rs src",
+            "sed -n '10,40p' src/lib.rs",
+            "sed -n -e 1p -e '$p' Cargo.toml",
+            "cat Cargo.toml | jq . 2>/dev/null; ls -la",
+            "cd /tmp/repo && git log -1",
+            "wc -l < src/lib.rs",
+            "tail -n 20 log.txt\nhead -5 README.md",
+            "git log --format='%h %s' -5 # newest first",
+            "diff a.txt b.txt; stat a.txt; du -sh .; tree -L 2",
+            "which agy && date +%Y-%m-%d",
+            "echo $HOME ${PWD}",
+        ] {
+            assert!(
+                allowed(command),
+                "should allow: {command} ({:?})",
+                classify_command(command)
+            );
+        }
+    }
+
+    #[test]
+    fn commands_that_may_change_state_are_denied() {
+        for command in [
+            "git branch -D x",
+            "git branch -d old",
+            "git branch new-branch",
+            "git branch -m a b",
+            "git branch --contains HEAD -D x",
+            "git tag v1.0",
+            "git tag -d v1.0",
+            "git push",
+            "git commit -am test",
+            "git checkout main",
+            "git stash",
+            "git stash pop",
+            "git worktree add ../x",
+            "git remote add up url",
+            "git config user.name x",
+            "git config --get a --unset b",
+            "git -c core.pager='sh -c x' log",
+            "git diff --output=patch.txt",
+            "git diff --ext-diff",
+            "git grep -O foo",
+            "git reflog expire --all",
+            "find . -delete",
+            "find . -name '*.tmp' -exec rm {} \\;",
+            "fd -x rm",
+            "cat a > b",
+            "cat a >> b",
+            "echo hi >| b",
+            "echo x &> out.log",
+            "git diff | tee x",
+            "rg foo $(rm x)",
+            "rg foo \"$(rm x)\"",
+            "rg foo `rm x`",
+            "sed -i 's/a/b/' f",
+            "sed -i.bak -n 1p f",
+            "sed -n 'w out' f",
+            "sed 's/a/b/' f",
+            "sed -n '1e rm x' f",
+            "sort -o out in",
+            "uniq in out",
+            "rg --pre ./x foo",
+            "date -s 2020-01-01",
+            "awk '{print > \"f\"}' a",
+            "python3 -c 'import os; print(os.listdir())'",
+            "python3 -c '\nimport json\nprint(1)\n'",
+            "node -e 'console.log(1)'",
+            "./script.sh",
+            "/bin/rm x",
+            "rm -rf build",
+            "npm test",
+            "cargo build",
+            "FOO=1 git log",
+            "(cd x && rm y)",
+            "cat <<EOF > f\nhi\nEOF",
+            "diff <(ls a) <(ls b)",
+            "git status\nrm -rf target",
+            "git log &&\ngit push",
+            "touch x",
+            "mkdir y",
+            "echo 'unterminated",
+        ] {
+            assert!(!allowed(command), "should deny: {command}");
+        }
+    }
+
+    #[test]
+    fn quotes_keep_operators_literal() {
+        // A quoted pipe or semicolon is a pattern, not a separator.
+        assert!(allowed("rg 'a|b;c' src"));
+        assert!(allowed("grep -E \"x && y\" f"));
+        // Single quotes make `$(` literal; double quotes do not.
+        assert!(allowed("rg '\\$\\(' f"));
+        assert!(!allowed("echo \"$(id)\""));
+        // A quoted `>` is text.
+        assert!(allowed("echo 'a > b'"));
+    }
+
+    fn payload(tool: &str, args: Value) -> String {
+        serde_json::json!({
+            "toolCall": { "id": "call_1", "name": tool, "args": args },
+            "stepIdx": 3,
+            "conversationId": "c",
+            "artifactDirectoryPath": "/home/u/.gemini/antigravity-cli/brain/c",
+            "hookEventName": "PreToolUse",
+            "cwd": "",
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn every_tool_call_gets_a_decision() {
+        let run = |cmd: &str| {
+            decide(&payload(
+                "run_command",
+                serde_json::json!({ "CommandLine": cmd, "WaitMsBeforeAsync": 5000 }),
+            ))
+        };
+        assert_eq!(run("git diff --stat"), Decision::Allow);
+        let Decision::Deny(reason) = run("git commit -am test") else {
+            panic!("commit must be denied");
+        };
+        assert!(reason.starts_with("Tend: this agy session is read-only (--mode plan)"));
+        assert!(reason.contains("git commit -am test"), "{reason}");
+
+        let read = payload("read_file", serde_json::json!({ "Path": "/etc/hosts" }));
+        assert_eq!(decide(&read), Decision::Allow);
+        assert_eq!(
+            decide(&payload("update_steps", serde_json::json!({}))),
+            Decision::Allow
+        );
+        assert_eq!(
+            decide(&payload(
+                "manage_task",
+                serde_json::json!({ "Action": "list" })
+            )),
+            Decision::Allow
+        );
+
+        let write = payload(
+            "write_file",
+            serde_json::json!({ "Path": "/repo/x.txt", "Content": "hi" }),
+        );
+        assert!(matches!(decide(&write), Decision::Deny(_)));
+        let edit = payload(
+            "edit_file",
+            serde_json::json!({ "Path": "/repo/a.txt", "Target": "a", "Replacement": "b" }),
+        );
+        assert!(matches!(decide(&edit), Decision::Deny(_)));
+        // Plan mode keeps its own plan in the artifact directory.
+        let plan = payload(
+            "write_file",
+            serde_json::json!({ "Path": "/home/u/.gemini/antigravity-cli/brain/c/plan.md" }),
+        );
+        assert_eq!(decide(&plan), Decision::Allow);
+        let escape = payload(
+            "write_file",
+            serde_json::json!({ "Path": "/home/u/.gemini/antigravity-cli/brain/c/../../x" }),
+        );
+        assert!(matches!(decide(&escape), Decision::Deny(_)));
+    }
+
+    #[test]
+    fn only_tends_mcp_server_and_known_readers_pass() {
+        let tend = payload(
+            "call_mcp_tool",
+            serde_json::json!({ "ServerName": "tend", "ToolName": "tend_reply", "Arguments": {} }),
+        );
+        assert_eq!(decide(&tend), Decision::Allow);
+        let other = payload(
+            "call_mcp_tool",
+            serde_json::json!({ "ServerName": "github", "ToolName": "create_issue" }),
+        );
+        assert!(matches!(decide(&other), Decision::Deny(_)));
+
+        assert!(matches!(
+            decide(&payload("invoke_subagent", serde_json::json!({}))),
+            Decision::Deny(_)
+        ));
+        assert!(matches!(
+            decide(&payload("browser_click_element", serde_json::json!({}))),
+            Decision::Deny(_)
+        ));
+        assert!(matches!(decide("not json"), Decision::Deny(_)));
+        assert!(matches!(
+            decide(&payload("run_command", serde_json::json!({}))),
+            Decision::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn the_reply_is_the_strict_pre_tool_use_shape() {
+        let allow: Value = serde_json::from_str(&Decision::Allow.to_json()).unwrap();
+        assert_eq!(allow, serde_json::json!({ "decision": "allow" }));
+        let deny: Value = serde_json::from_str(&Decision::Deny("no".into()).to_json()).unwrap();
+        assert_eq!(
+            deny,
+            serde_json::json!({ "decision": "deny", "reason": "no" })
+        );
+    }
+}

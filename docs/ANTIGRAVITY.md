@@ -189,7 +189,9 @@ a `PreToolUse` reply that is JSON but carries no valid `decision` blocks the
 call outright (`tool call denied by pre-tool hook`), and so does a non-zero
 exit. `tend hook agy` therefore:
 
-- writes **zero bytes** to stdout on every event, and
+- writes **zero bytes** to stdout on every event — except a `pre_tool_use` in
+  a [read-only session](#read-only-sessions---mode-plan), which always gets an
+  explicit `allow` or `deny` — and
 - exits `0` even when the payload is unparseable, the event flag is unknown, or
   tendd is down.
 
@@ -200,6 +202,85 @@ outside it. Every non-hook subcommand still fails loudly on a bad config.
 
 Observation must never be able to block the agent. This is the one hook handler
 in tend that swallows its own errors for that reason.
+
+## Read-only sessions (`--mode plan`)
+
+Agents start agy reviewers read-only as
+`agy --mode plan --prompt-interactive "<review brief>"`. Plan mode keeps the
+model from editing, but agy still stops on **every** shell command — `git diff`
+included — with a `Requesting permission for: … Run this command?` menu, and on
+reads outside the workspace with `Allow access to this file?`. Nobody watches a
+reviewer's pane, so it stalls.
+
+agy's own switches cannot fix this (verified on agy 1.5.26):
+
+- `--dangerously-skip-permissions` overrides plan mode: the session edits
+  files. `--mode auto` auto-approves edits too.
+- `--settings '{"permissions":{"allow":[…],"deny":[…]}}'` can allow listed
+  commands, but a `deny: ["command(*)"]` beats every specific allow, so it
+  cannot say "these commands, nothing else" — unlisted commands still prompt.
+
+So the `PreToolUse` hook decides instead. When `tend hook agy --event
+pre_tool_use` runs, it walks its own process ancestry to the nearest `agy`
+process and reads that process's argv (exactly, not a joined command line, so
+`--mode plan` inside a prompt does not count; the last `--mode` wins). If it is
+plan mode, the hook prints a decision for **every** tool call and never `ask`:
+
+| Tool | Decision |
+| --- | --- |
+| `run_command` | `allow` only when every command in the line is read-only (below); otherwise `deny` |
+| `read_file`, `search_web`, `manage_task`, `update_steps`, other read/list/search tools | `allow` |
+| `write_file`, `edit_file` and other file writers | `allow` only inside the session's own `artifactDirectoryPath` (plan mode keeps its plan there); otherwise `deny` |
+| `call_mcp_tool` | `allow` for server `tend` (a reviewer reports through Tend's MCP tools); `deny` for other servers |
+| anything else (subagents, browser actions, unknown tools) | `deny` |
+
+A deny reaches the model as a tool error carrying the reason —
+`Tend: this agy session is read-only (--mode plan); <why>. Use read-only
+commands …, or report what you would run instead.` — and the turn keeps going.
+(Answering agy's own menu with *No, cancel* ends the turn instead.)
+
+A command line is read-only when, after splitting on `&&`, `||`, `;`, `|`,
+`&` and newlines (quotes respected), every command is one of:
+
+- `git` with a reading subcommand (`status`, `diff`, `show`, `log`,
+  `rev-parse`, `merge-base`, `ls-files`, `ls-tree`, `blame`, `grep`,
+  `describe`, `shortlog`, `cat-file`, `rev-list`, `for-each-ref`, …),
+  `branch`/`tag` that only list (a name only with `--list`), `worktree list`,
+  `remote [-v]`/`remote get-url`, `stash list|show`, `config --get…/--list`.
+  Global `-C`, `--no-pager`, `--git-dir`, `--work-tree` are fine; `-c` and
+  `--output`, `--ext-diff`, `git grep -O` are not.
+- `ls`, `cat`, `head`, `tail`, `wc`, `pwd`, `cd`, `echo`, `printf`, `rg`
+  (not `--pre`), `grep`, `find` (not `-exec`/`-execdir`/`-ok`/`-delete`/
+  `-fprint*`/`-fls`), `fd` (not `-x`/`-X`), `sort` (not `-o`), `uniq` (one
+  file), `cut`, `tr`, `file`, `stat`, `du`, `tree` (not `-o`), `jq`, `diff`,
+  `cmp`, `comm`, `nl`, `od`, `hexdump`, `which`, `type`, `test`, `date`
+  (display only), `basename`, `dirname`, `realpath`, `readlink`, `true`,
+  `false`.
+- `sed` only as a line printer: `sed -n 'N,Mp'` (`N`, `N,M`, `$`).
+
+and the line has no command substitution (`$(…)`, backticks, even inside
+double quotes), subshell, here-document, process substitution, leading
+`VAR=value`, or output redirection other than to `/dev/null` (`2>&1` is
+fine; `> file`, `>> file` and `tee` are not). Inline interpreters
+(`python3 -c`, `node -e`, `awk`, `sh -c`, …) and programs run by path are
+denied: Tend cannot show them read-only. The model is told to read with
+`cat`, `jq`, `rg` or `sed -n` instead.
+
+A session started without `--mode plan` is untouched: the hook prints
+nothing and agy prompts as before. There is no environment switch; the
+launch argv is the single source. Switching modes inside the TUI
+(`shift+tab`) does not change the launch argv, so a session started in plan
+mode stays read-only for the hook — relaunch without `--mode plan` to write.
+
+### Folder trust
+
+agy asks "Do you trust the contents of this project?" once per exact folder
+(not its subfolders), so every new worktree asks again, before the session
+starts. Tend has no verified startup probe for agy and never types into its
+menus; the screen manifest marks the pane as waiting, and Tend names the gate
+("Antigravity is asking you to trust this folder — open the agent to
+answer") on Your turn and in the first-run guide. Choose *Yes, I trust this
+folder* for the project you picked.
 
 ## What agy does not expose
 
