@@ -15,6 +15,7 @@ mod config_sync_cmd;
 mod daemon;
 mod dashboard_cmd;
 mod decision_record;
+mod dismiss_seen;
 mod doctor;
 mod doctor_report;
 mod fleet_cli;
@@ -27,6 +28,7 @@ mod logs;
 mod mcp;
 mod mcp_output;
 mod mcp_reload;
+mod mcp_reply_ledger;
 mod mcp_revision;
 mod mcp_surface;
 mod mcp_work_queue;
@@ -48,6 +50,8 @@ mod stale_agents;
 mod start;
 mod stats;
 mod swap;
+mod task_finish;
+mod task_start;
 mod theme;
 mod time_range;
 mod timeline;
@@ -140,25 +144,49 @@ enum AgentViewCmd {
 
 #[derive(Debug, Subcommand)]
 enum Cmd {
-    /// Open Tend: find running agents, start one, or try the short demo.
+    /// Open Tend: watch running agents, start a task, or try the short demo.
     Start,
+    /// Start a task with one local agent in the selected checkout.
+    #[command(
+        long_about = "Start a task with one local agent in the selected checkout. Requires tmux (rmux on Windows) and a running tendd. Use work up for route-managed checkouts and work dispatch for Fleet placement."
+    )]
+    New(task_start::Args),
     #[command(flatten)]
     AgentView(AgentViewCmd),
-    /// List active agents as a human-readable table.
+    /// What needs you, what is working, and one line for the rest.
+    ///
+    /// Lists your turn (decisions and agents waiting on you) and working
+    /// agents, plus counts of idle agents and sessions idle > 1 day.
+    /// `--all` shows every agent in the session / window / pane tree.
     Status {
+        /// Expand the project and host groups in Your turn.
+        #[arg(long, conflicts_with_all = ["all", "flat"])]
+        expand_turn: bool,
         /// One-shot visual theme override.
         #[arg(long, value_enum, conflicts_with = "json")]
         theme: Option<ThemeArg>,
-        /// One row per agent instead of the session / window / pane tree.
+        /// Every agent, in the session / window / pane tree.
+        #[arg(short, long, conflicts_with = "json")]
+        all: bool,
+        /// One row per agent (every agent) instead of the tree.
         #[arg(long, conflicts_with = "json")]
         flat: bool,
         /// Emit a stable JSON snapshot for desktop widgets and other integrations.
         #[arg(long)]
         json: bool,
-        /// Also list where each agent's current state came from (a hook, the
+        /// Show prompts as delivered (tend's `[tend:…]` markers included), and
+        /// list where each agent's current state came from (a hook, the
         /// Codex rollout, the screen, a timer, …); `~` marks a heuristic.
         #[arg(short, long, conflicts_with = "json")]
         verbose: bool,
+        /// Fold every Older and Unknown row you have seen, with a receipt per
+        /// row. Nothing is answered or closed; a row comes back on its own
+        /// when it changes. Prints the batch to undo.
+        #[arg(long, conflicts_with_all = ["all", "flat", "expand_turn", "verbose", "undo_dismiss"])]
+        dismiss_seen: bool,
+        /// Bring back the rows one `--dismiss-seen` folded.
+        #[arg(long, value_name = "BATCH", conflicts_with_all = ["all", "flat", "expand_turn", "verbose"])]
+        undo_dismiss: Option<String>,
     },
     /// Print a one-liner status suitable for tmux `status-right`.
     #[command(hide = true)]
@@ -197,15 +225,17 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Send a peer request through dedicated workers, creating one when needed.
+    /// Delegate to worker. Tend can create a worker when needed.
+    #[command(visible_alias = "delegate")]
     Peer(peer_cli::Args),
-    /// Durable request/reply messaging with agents in the current tmux window.
+    /// Message agent through the durable request/reply mailbox.
+    #[command(visible_alias = "messages")]
     Msg {
         #[command(subcommand)]
         action: MsgCmd,
     },
     /// Ask a headless provider and print the durable reply. The built-ins
-    /// are claude, codex, anthropic, and openai — plus apple on a
+    /// are claude, codex, agy, anthropic, and openai — plus apple on a
     /// Mac; add your own with `tend ask provider add`, and `tend ask
     /// providers` lists every one the daemon can drive.
     #[command(args_conflicts_with_subcommands = true)]
@@ -250,6 +280,8 @@ enum Cmd {
     /// Results someone asked to have reviewed, kept visible until accepted,
     /// returned or withdrawn.
     Review(Box<review_cmd::Args>),
+    /// Your turn: questions, approvals, and results waiting on you.
+    YourTurn(review_cmd::QueueArgs),
     /// Git worktrees tend created on this host, whether each could be
     /// cleaned up, and the cleanup: set aside, restore, delete. Lists only
     /// worktrees tend holds a receipt for; changes need --yes.
@@ -273,12 +305,14 @@ enum Cmd {
         #[command(subcommand)]
         action: WindowCmd,
     },
-    /// Manage Tend Work and its current tmux Run window.
+    /// Manage tasks and their Runs.
+    #[command(visible_alias = "task")]
     Work {
         #[command(subcommand)]
         action: WorkCmd,
     },
-    /// Manage workspace/project tmux sessions.
+    /// Manage the terminal sessions that host a project's task Runs.
+    #[command(visible_alias = "project")]
     Workspace {
         #[command(subcommand)]
         action: WorkspaceCmd,
@@ -289,14 +323,18 @@ enum Cmd {
         action: IdentityCmd,
     },
     /// Summarize retained prompt history, live agents, and session duration.
+    /// Labs: listed by `tend --help --all` (see `help_groups::ADVANCED`).
+    #[command(hide = true)]
     Stats(stats::StatsCommand),
     /// Former name of `tend stats report`.
     #[command(hide = true)]
     Report(stats::ReportInvocation),
     /// Explore agent work/wait/error intervals as an interactive timeline.
+    /// Labs: listed by `tend --help --all`.
+    #[command(hide = true)]
     Timeline(timeline::Args),
-    /// The Work board: `tend watch` opened on its board screen, tracking Work,
-    /// Runs, external issues, agents and their collaboration.
+    /// Open Home to see tasks, Runs, and work that needs your attention.
+    #[command(visible_alias = "home")]
     Dashboard(dashboard_cmd::Args),
     /// Former name of `tend stats activity`.
     #[command(hide = true)]
@@ -326,7 +364,8 @@ enum Cmd {
     Peek(peek::Args),
     /// Persistent left/right agent tree, with sidebar-aware focus zoom.
     Sidebar(sidebar::Args),
-    /// Fullscreen nested session/window/pane topology of tracked agents.
+    /// Open Explore in its live Watch layout.
+    #[command(visible_alias = "explore")]
     Watch {
         /// Open watch in a popup on the current tmux or rmux server.
         #[arg(long)]
@@ -338,14 +377,15 @@ enum Cmd {
         /// Kubernetes-style host label selector used with `--fleet`.
         #[arg(short = 'l', long = "selector", requires = "fleet")]
         selector: Option<String>,
-        /// Show agents that have no tmux pane attached. Default behavior
-        /// (governed by `[watch] hide_paneless = true`) hides them
-        /// because Enter on the picker can't attach to them anyway —
-        /// the footer surfaces a count instead. This flag flips the
-        /// filter off for one invocation, e.g. when debugging a
-        /// detached SDK session.
+        /// Start with agents without a pane shown. Shift+P toggles them at runtime.
         #[arg(long)]
         include_paneless: bool,
+        /// Show agents idle for over a day in local watch (the default).
+        #[arg(short, long)]
+        all: bool,
+        /// Fold agents idle for over a day in local watch. Shift+E toggles the fold.
+        #[arg(long, conflicts_with = "all")]
+        fold_earlier: bool,
         /// Default expansion depth: session, window (default), or pane.
         #[arg(long, value_enum)]
         view: Option<WatchViewArg>,
@@ -441,6 +481,15 @@ enum Cmd {
         /// List every check, including the ones that pass.
         #[arg(short, long)]
         verbose: bool,
+        /// Can Tend see your agents? Per provider: hook installed and the
+        /// last event's age. Per pane: observed or not, and why. Read-only.
+        #[arg(long)]
+        observe: bool,
+        /// With `--observe`: in a private tend (its own tendd and tmux
+        /// server), make a stand-in agent wait and check hook → tendd →
+        /// `tend go`. Removes it all after; a failed step fails the command.
+        #[arg(long, requires = "observe")]
+        self_test: bool,
     },
     /// Start, stop, restart, or inspect the local tendd process.
     Daemon {
@@ -583,17 +632,30 @@ enum MsgCmd {
         body: String,
         #[arg(long, default_value = "information", value_parser = ["approval", "choice", "information"])]
         action: String,
+        /// Information to see, not a decision: no answer owed, you are not
+        /// woken, and it is not counted as the person's turn. It clears
+        /// when they mark it seen (`tend review seen`). Only with
+        /// `--action information`.
+        #[arg(long)]
+        fyi: bool,
         #[arg(long)]
         json: bool,
         /// Return the legacy full request, including bodies and audit data.
         #[arg(long, requires = "json")]
         full: bool,
     },
-    /// Send to `peer`, `%N`, `@alias`, `role:<role>`, or a
-    /// `workspace/work/role[@alias]` path.
+    /// Message agent by @alias, or use `peer` for the room's sole worker.
+    ///
+    /// Advanced targeting accepts an exact pane (%N), role:<role>, or
+    /// a project/task/role[@alias] path.
+    #[command(visible_alias = "agent")]
     Send {
         target: String,
-        body: String,
+        #[arg(required_unless_present = "preview")]
+        body: Option<String>,
+        /// Show the resolved recipient without sending a message.
+        #[arg(long)]
+        preview: bool,
         /// Typed v1 task contract JSON file (requires a supporting daemon).
         #[arg(long)]
         task_contract: Option<PathBuf>,
@@ -829,6 +891,8 @@ enum MsgCmd {
 enum AskEngineArg {
     Claude,
     Codex,
+    /// Antigravity CLI. Uses the existing agy sign-in and sandboxed plan mode.
+    Agy,
     Anthropic,
     #[value(name = "openai")]
     OpenAi,
@@ -841,6 +905,7 @@ impl AskEngineArg {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Agy => "agy",
             Self::Anthropic => "anthropic",
             Self::OpenAi => "openai",
             Self::Apple => "apple",
@@ -996,17 +1061,16 @@ enum WorkCmd {
     Init(work_init::InitArgs),
     /// Draft one pipeline from a description as the JSON `work pipeline
     /// set` reads, with a read-only agent turn. Prints it; writes nothing.
+    #[command(hide = true)]
     Compose(work_compose::ComposeArgs),
     /// Converge a Work's current Run to its pipeline: optionally link an
     /// external issue, route the Work, and create missing agent sessions.
     /// Re-running converges instead of duplicating.
     Up(work_up::UpArgs),
-    /// Queue a prompt for an agent once it is free, or a new Work for when
-    /// fewer agents are busy. tendd sends each item at most once on its own.
+    /// Scheduled to start. Sends prompts and starts tasks when capacity is available.
     #[command(subcommand)]
     Queue(work_queue_cmd::QueueCmd),
-    /// Add or edit a planned Work in the backlog without launching it.
-    /// `tend work up WORK` later starts it from the plan.
+    /// Add or edit a Planned task. Start it manually with `tend task up TASK`.
     Plan(work_backlog::PlanArgs),
     /// Attach a GitHub issue/PR or Linear issue to a Work record, read from
     /// the tracker without an agent turn.
@@ -1015,9 +1079,9 @@ enum WorkCmd {
     Refresh(work_external::RefreshArgs),
     /// Create a work window with its first agent, or add an agent when it exists.
     Start(agent_launch::WorkStartArgs),
-    /// List tend-managed work windows.
+    /// List tasks with their current Runs.
     List(work_cmds::WorkListArgs),
-    /// Show one work window and its agent panes.
+    /// Show a task, its Run and its results.
     Show(tmux_work::WorkShowArgs),
     /// Report that this agent finished its part of the work, which opens
     /// any `after` edge waiting on it. Run it from the agent's own pane.
@@ -1029,24 +1093,34 @@ enum WorkCmd {
     Close(tmux_work::WorkCloseArgs),
     /// Counterpart to `up`: close the work window and every agent in it.
     Down(tmux_work::WorkCloseArgs),
+    /// Open a pull request from a task's own branch: `--dry-run` shows
+    /// the remote, branch and base, then `--expect TOKEN` pushes and runs
+    /// `gh pr create`.
+    Pr(task_finish::Args),
+    /// Close the agents tend started for a task and remove its clean
+    /// worktree. Panes a person opened and trees with changes stay.
+    Cleanup(task_finish::Args),
     /// Print the routes, pipelines, message skills, and built-in presets a
     /// Work launcher can offer, so a GUI never has to parse config.toml.
     Options(work_options::OptionsArgs),
     /// Built-in pipeline presets: list them, or write one into config.toml
     /// as `[pipeline.<name>]` without spending an agent turn.
+    #[command(hide = true)]
     Preset(work_options::PresetArgs),
     /// Write, replace, or remove a `[pipeline.<name>]` from the JSON shape
     /// `work options` prints, so an editor never parses config.toml.
+    #[command(hide = true)]
     Pipeline(work_pipeline::PipelineArgs),
     /// Add, update, or remove one `[[route]]` by its `match` regex.
+    #[command(hide = true)]
     Route(work_pipeline::RouteArgs),
 }
 
 #[derive(Debug, Subcommand)]
 enum WorkspaceCmd {
-    /// List tend-managed workspace sessions.
+    /// List project sessions.
     List(tmux_work::WorkspaceListArgs),
-    /// Show one workspace session with its work windows.
+    /// Show a project session and its task Runs.
     Show(tmux_work::WorkspaceShowArgs),
     /// Close a workspace session, including every work and agent.
     Close(tmux_work::WorkspaceCloseArgs),
@@ -1101,6 +1175,14 @@ enum HookCmd {
         /// Forward stdin to this shell command and pass through its stdout.
         #[arg(long, value_name = "CMD")]
         forward: Option<String>,
+    },
+    #[cfg(unix)]
+    #[command(hide = true)]
+    CodexTask {
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        tui: String,
     },
     /// Codex hook handler.
     Codex {
@@ -1242,24 +1324,37 @@ fn collaboration_client_kind(command: &Cmd) -> CollaborationClientKind {
     }
 }
 
-/// Parse argv with the grouped top-level help (see `help_groups`).
+/// Parse argv with the grouped top-level help (see `help_groups`). Help
+/// with `--all` also lists the Labs and authoring commands it hides.
 fn parse_args() -> Args {
     use clap::{CommandFactory, FromArgMatches};
-    let command = Args::command();
+    let (argv, all) = help_groups::take_help_all(std::env::args_os().collect());
+    let command = help_groups::with_advanced(Args::command(), all);
     let template = format!(
         "{{before-help}}{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\n{}\
          Options:\n{{options}}{{after-help}}",
-        help_groups::grouped_commands(&command)
+        help_groups::grouped_commands(&command, all)
     );
     let mut command = command.help_template(template);
-    let matches = command.clone().get_matches();
+    let matches = command.clone().get_matches_from(argv);
     stats::check_flag_placement(&mut command, &matches).unwrap_or_else(|error| error.exit());
     Args::from_arg_matches(&matches).unwrap_or_else(|error| error.exit())
 }
-#[allow(clippy::large_futures)] // delegates the existing command future without changing its allocation
-#[tokio::main]
-async fn main() -> Result<()> {
-    command_dispatch::main().await
+fn main() -> Result<()> {
+    let args = parse_args();
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    if matches!(args.cmd, Some(Cmd::Mcp)) {
+        // One `tend mcp` lives beside every agent for the agent's whole
+        // life, mostly waiting on stdin: two workers serve it, not one per
+        // core (each idle worker still costs a stack and, on glibc, a
+        // malloc arena).
+        runtime.worker_threads(2);
+    }
+    let runtime = runtime
+        .enable_all()
+        .build()
+        .context("starting the async runtime")?;
+    runtime.block_on(Box::pin(command_dispatch::main(args)))
 }
 
 #[cfg(test)]
@@ -1293,10 +1388,14 @@ use navigation::{
     jump_to_topology_pane, jump_to_topology_pane_logged, CALLER_CLIENT,
 };
 
+#[cfg(unix)]
+mod codex_task;
 mod hook_handlers;
 use hook_handlers::handle_hook;
 
 mod status_handlers;
+mod status_triage;
+mod turn_batch;
 use status_handlers::{
     cmd_panes, cmd_recap, cmd_status, cmd_status_line, icon_set, pane_display, relative_time,
     set_icon_set, state_icon, state_style, terminal_width, truncate_cell, use_colors,

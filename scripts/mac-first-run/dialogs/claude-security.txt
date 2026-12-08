@@ -1,0 +1,11 @@
+ Security notes:
+
+ 1. Claude can make mistakes
+    You should always review Claude's responses, especially when
+    running code.
+
+ 2. Due to prompt injection risks, only use it with code you trust
+    For more details see:
+    https://code.claude.com/docs/en/security
+
+ Press Enter to continue

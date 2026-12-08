@@ -383,10 +383,14 @@ import Testing
     #expect(options.pipelines.map(\.name) == ["solo", "triad"])
     #expect(options.route(matching: "cal-123")?.pipeline == "triad")
     #expect(options.route(matching: "CAL-9")?.workspace == "callabo")
+    #expect(TendWorkOptions.normalizedTaskID("cal-é") == "CAL-é")
     #expect(options.route(matching: "auth-cleanup")?.match == ".*")
     #expect(options.route(matching: "   ") == nil)
     #expect(options.defaultPipeline(for: "cal-1")?.name == "triad")
     #expect(options.defaultPipeline(for: "misc")?.name == "solo")
+    #expect(options.route(matching: "misc", externalIssue: "  CAL-9  ")?.workspace == "callabo")
+    #expect(options.defaultPipeline(for: "misc", externalIssue: "CAL-9")?.name == "triad")
+    #expect(options.defaultPipeline(for: "cal-1", externalIssue: "  ")?.name == "triad")
     #expect(options.skills.first?.summary == "Review the current diff")
     #expect(options.presets.first?.stages.map { $0.map(\.alias) } == [["impl"], ["review"]])
     #expect(options.pipeline(named: "triad")?.agents[1].direction == "down")
@@ -1187,6 +1191,7 @@ struct TendIPCTests {
 
     @Test
     func askIPCExposesDurableHistoryAndAgentSelection() async throws {
+        let runtimeID = UUID()
         let handler: TendIPCRequestHandler = { _, payload in
             let object = try #require(JSONSerialization.jsonObject(with: payload) as? [String: Any])
             switch object["kind"] as? String {
@@ -1211,9 +1216,13 @@ struct TendIPCTests {
             case "ask_status":
                 return try JSONSerialization.data(withJSONObject: [
                     "ok": true,
-                    "ask_enabled": true,
+                    "ask_enabled": true, "ask_permission_mode": "plan",
+                    "ask_runtime_id": runtimeID.uuidString,
                 ])
-            case "ask_send":
+            case "ask_send_checked":
+                #expect(object["provider"] as? String == "codex")
+                #expect(object["runtime_id"] as? String == runtimeID.uuidString)
+                #expect(object["conversation_id"] as? String == "conversation-1")
                 let credential = try #require(object["credential"] as? [String: Any])
                 #expect(credential["agent"] as? String == "codex")
                 #expect(credential["api_key"] as? String == "test-only-secret")
@@ -1277,12 +1286,17 @@ struct TendIPCTests {
         let client = TendIPCClient(socketPath: "/tmp/tend-ask-test.sock", request: handler)
         try await client.hello()
 
-        #expect(try await client.askStatus())
+        let runtime = try await client.askStatus()
+        #expect(runtime.enabled)
+        #expect(runtime.permissionMode == "plan")
+        #expect(runtime.runtimeID == runtimeID)
         #expect(try await client.selectAskAgent("codex") == "codex")
         let pending = try await client.sendAsk(
             "Review the plan",
             agent: "codex",
-            apiKey: "test-only-secret"
+            apiKey: "test-only-secret",
+            runtimeID: runtime.runtimeID,
+            conversationID: "conversation-1"
         )
         #expect(pending.prompt == "Review the plan")
         #expect(pending.status == "running")
@@ -1456,7 +1470,7 @@ struct TendIPCTests {
 
     @Test
     func operatorInboxSeparatesHumanDecisionsFromOrdinaryReplies() throws {
-        func message(replyStatus: String) throws -> TendOperatorMessage {
+        func message(replyStatus: String, requestStatus: String? = nil) throws -> TendOperatorMessage {
             let request = try JSONDecoder().decode(
                 TendCollaborationRequest.self,
                 from: Data("""
@@ -1464,7 +1478,7 @@ struct TendIPCTests {
                   "id":"request-\(replyStatus)",
                   "from":{"agent_kind":"unknown","agent_session_id":"__tend_console__","pane":"console","room":{"host":"tmux","window_id":"@4"},"console":true},
                   "to":{"agent_kind":"codex","agent_session_id":"agent-17","pane":"%17","room":{"host":"tmux","window_id":"@4"},"alias":"impl"},
-                  "kind":"review","body":"Review this","expects_reply":true,"work_mode":"read_only","status":"\(replyStatus)","created_at":"2026-08-31T10:00:00Z",
+                  "kind":"review","body":"Review this","expects_reply":true,"work_mode":"read_only","status":"\(requestStatus ?? replyStatus)","created_at":"2026-08-31T10:00:00Z",
                   "reply":{"status":"\(replyStatus)","body":"Result","at":"2026-08-31T10:01:00Z"}
                 }
                 """.utf8)
@@ -1495,6 +1509,10 @@ struct TendIPCTests {
         #expect(try message(replyStatus: "blocked").needsHumanDecision)
         #expect(try message(replyStatus: "declined").needsHumanDecision)
         #expect(!(try message(replyStatus: "completed").needsHumanDecision))
+        let cancelled = try message(replyStatus: "failed", requestStatus: "cancelled")
+        #expect(cancelled.isCancelled)
+        #expect(!cancelled.needsHumanDecision)
+        #expect(!cancelled.isAwaitingAgentReply)
     }
 
     @Test
@@ -2648,17 +2666,29 @@ private let onboardingTestReleases = [
     ]),
 ]
 
-@Test func onboardingShowsTheFullGuideOnlyOnFirstLaunch() {
+@Test func onboardingOpensNothingOnFirstLaunch() {
+    // The first run opens Home. The guide is available from Help.
     #expect(OnboardingPreferences.launchPresentation(
         currentVersion: "0.2.0", completedVersion: nil, releases: onboardingTestReleases
-    ) == .welcomeGuide)
+    ) == nil)
     #expect(OnboardingPreferences.launchPresentation(
         currentVersion: "0.2.0", completedVersion: " ", releases: onboardingTestReleases
-    ) == .welcomeGuide)
-    // First run with no highlights at all is still the full guide.
-    #expect(OnboardingPreferences.launchPresentation(
-        currentVersion: "0.2.0", completedVersion: nil, releases: []
-    ) == .welcomeGuide)
+    ) == nil)
+}
+
+@Test func onboardingFirstRunIsAnUnrecordedVersionOutsideTests() throws {
+    let suite = "dev.tend.tests.onboarding.first.\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let app = ["PATH": "/usr/bin"]
+    #expect(OnboardingPreferences.isFirstRun(defaults: defaults, environment: app))
+    defaults.set(" ", forKey: OnboardingPreferences.completedVersionKey)
+    #expect(OnboardingPreferences.isFirstRun(defaults: defaults, environment: app))
+    OnboardingPreferences.markCompleted(version: "0.2.0", defaults: defaults)
+    #expect(!OnboardingPreferences.isFirstRun(defaults: defaults, environment: app))
+    // Inside a test host nothing is a first run, so nothing gets recorded.
+    defaults.removeObject(forKey: OnboardingPreferences.completedVersionKey)
+    #expect(!OnboardingPreferences.isFirstRun(defaults: defaults))
 }
 
 @Test func onboardingShowsWhatsNewAfterAnUpgradeWithHighlights() {
@@ -2704,7 +2734,7 @@ private let onboardingTestReleases = [
 
     #expect(OnboardingPreferences.launchPresentationOnLaunch(
         defaults: defaults, currentVersion: "0.1.0", environment: environment, releases: onboardingTestReleases
-    ) == .welcomeGuide)
+    ) == nil)
     OnboardingPreferences.markCompleted(version: "0.1.0", defaults: defaults)
     #expect(defaults.string(forKey: OnboardingPreferences.completedVersionKey) == "0.1.0")
     #expect(OnboardingPreferences.launchPresentationOnLaunch(
@@ -4108,7 +4138,7 @@ func remoteShellHostsListOnlyReachableFleetHosts() {
     #expect(model.remoteShellHosts.map(\.alias) == ["alpha", "zeta"])
 }
 
-@Test func shellRowStateTextDescribesExitOutcome() {
+@Test func shellRowStateTextDescribesAttachmentAndExit() {
     func session(exited: Bool, status: Int32?, attached: Int = 0) -> TendSession {
         TendSession(
             id: "s",
@@ -4126,7 +4156,7 @@ func remoteShellHostsListOnlyReachableFleetHosts() {
     #expect(session(exited: true, status: 0).shellStateText == "Exited")
     #expect(session(exited: true, status: nil).shellStateText == "Exited")
     #expect(session(exited: true, status: 130).shellStateText == "Exited with status 130")
-    #expect(session(exited: false, status: nil).shellStateText == "Running")
+    #expect(session(exited: false, status: nil).shellStateText == "Running · Detached")
     #expect(session(exited: false, status: nil, attached: 2).shellStateText == "2 attached")
 }
 
@@ -4203,6 +4233,34 @@ func inboxAttentionRowSelectsWithoutLeavingInbox() throws {
     // Unread replies lead, then the request the agent still owes; other
     // agents and other hosts never appear.
     #expect(open.map(\.request.id) == ["unread", "waiting"])
+}
+
+/// A mailbox read routed through another pane (or the same pane with a new
+/// title) is not a change to the host's queue, so it asks for no re-read.
+@MainActor @Test func changedHostsIgnoresTheRoutePane() throws {
+    func request(id: String, status: String) throws -> TendCollaborationRequest {
+        try JSONDecoder().decode(
+            TendCollaborationRequest.self,
+            from: Data(#"""
+            {
+              "id":"\#(id)",
+              "from":{"agent_kind":"claude_code","agent_session_id":"agent-1","pane":"%7","room":{"host":"tmux","window_id":"@2"}},
+              "to":{"agent_kind":"unknown","agent_session_id":"__tend_console__","pane":"console","room":{"host":"tmux","window_id":"@4"},"console":true},
+              "kind":"question","body":"Body of \#(id)","expects_reply":true,"work_mode":"read_only","status":"\#(status)","created_at":"2026-09-03T10:00:00Z"
+            }
+            """#.utf8)
+        )
+    }
+    let devbox = TendFleetHostIdentity(alias: "devbox", local: false, state: "online", mode: "control")
+    let asked = try request(id: "q1", status: "queued")
+    let old = [TendOperatorMessage(host: devbox, routePane: try inboxShellsTestPane(id: "%1"), request: asked)]
+    let rerouted = [TendOperatorMessage(host: devbox, routePane: try inboxShellsTestPane(id: "%2"), request: asked)]
+    #expect(old != rerouted)
+    #expect(AppModel.changedHosts(old, rerouted).isEmpty)
+
+    let answered = [TendOperatorMessage(host: devbox, routePane: try inboxShellsTestPane(id: "%2"), request: try request(id: "q1", status: "completed"))]
+    #expect(AppModel.changedHosts(old, answered) == [devbox])
+    #expect(AppModel.changedHosts(old, []) == [devbox])
 }
 
 // MARK: - Ask provider instances (providers-ui)
@@ -4527,6 +4585,43 @@ func askProviderExecutablePathDetectionSkipsThePathProbe() throws {
 }
 
 @Test
+func askAGYUsesCLILoginAndRequiresDaemonSupport() throws {
+    let engine = AskProviderEngine.agy
+    #expect(engine.kind == .cli)
+    #expect(engine.defaultExecutable == "agy")
+    #expect(engine.defaultCredentialEnv.isEmpty)
+    #expect(engine.defaultModel == nil)
+    #expect(!engine.takesCredential)
+    #expect(!engine.credentialRequired)
+    #expect(engine.logo == .antigravity)
+
+    let row = try JSONDecoder().decode(TendAskProvider.self, from: Data(#"""
+    {"id":"agy","title":"Antigravity CLI (agy)","engine":"agy","kind":"cli",
+     "executable":"agy","credential_env":"","builtin":true}
+    """#.utf8))
+    #expect(row.id == "agy")
+    #expect(!row.takesCredential)
+    #expect(row.offersCLILogin)
+    #expect(!row.isConfigured)
+    #expect(!TendAskProvider.apple.offersCLILogin)
+    #expect(TendAskProvider.claude.offersCLILogin)
+    #expect(TendAskProvider(rawValue: "agy")?.environmentKey == "")
+    #expect(TendAskProvider(rawValue: "agy")?.title == "Antigravity CLI (agy)")
+    #expect(!AskProviderStore.availableEngines(listed: TendAskProvider.builtIn, supportsAGY: false).contains(.agy))
+    #expect(!AskProviderStore.availableEngines(listed: [.agy], supportsAGY: false).contains(.agy))
+    #expect(AskProviderStore.availableEngines(listed: [row], supportsAGY: false).contains(.agy))
+
+    let legacy = try JSONDecoder().decode(TendAskProvider.self, from: Data(#"""
+    {"id":"agy","engine":"anthropic","kind":"api","credential_env":"ANTHROPIC_API_KEY"}
+    """#.utf8))
+    #expect(legacy.takesCredential)
+    #expect(legacy.keychainAccount == row.keychainAccount)
+    #expect(!AskProviderStore.availableEngines(listed: [legacy], supportsAGY: false).contains(.agy))
+    #expect(AskProviderStore.availableEngines(listed: [legacy], supportsAGY: true).contains(.agy))
+    #expect(AskProviderDraft.suggestedIdentifier(for: .agy, taken: [legacy.id]) == "agy-2")
+}
+
+@Test
 func askAppleEngineIsAKeylessCLIShippedInTheBundle() throws {
     let engine = AskProviderEngine.apple
     #expect(engine.kind == .cli)
@@ -4678,7 +4773,7 @@ func askProviderDraftValidatesIdsTheWayTheDaemonDoes() {
     #expect(draft.validationMessage(taken: none)?.isEmpty == false)
 
     // The engine supplies every default the sheet only hints at.
-    #expect(AskProviderEngine.allCases.map(\.rawValue) == ["claude", "codex", "anthropic", "openai", "apple"])
+    #expect(AskProviderEngine.allCases.map(\.rawValue) == ["claude", "codex", "agy", "anthropic", "openai", "apple"])
     // The Gemini CLI engine was removed from tendd; a stored id no longer decodes.
     #expect(AskProviderEngine(rawValue: "gemini") == nil)
     #expect(AskProviderEngine.codex.defaultExecutable == "codex")
@@ -6531,4 +6626,27 @@ func workCapableHostsSkipDisabledHosts() {
     // A slice keeps its own indices.
     let slice = Data("xx\nyy\nzz".utf8)[3...]
     #expect(UnixSocket.newlineIndex(in: slice, from: 0) == 5)
+}
+
+@Test func taskFinishUsesTheRemoteOwnerAndReturnsPendingReceipt() async throws {
+    let client = TendIPCClient(socketPath: "/tmp/tend-task-finish-test.sock") { _, payload in
+        let envelope = try #require(JSONSerialization.jsonObject(with: payload) as? [String: Any])
+        #expect(envelope["kind"] as? String == "task_finish")
+        #expect(envelope["host"] as? String == "builder")
+        let request = try #require(envelope["request"] as? [String: Any])
+        #expect(request["action"] as? String == "cleanup")
+        #expect(request["token"] as? String == "preview")
+        #expect(request["identity"] as? [String: String] == ["workspace_id": "app", "work_id": "TASK-7"])
+        return Data(#"{"ok":true,"task_finish":{"error":"builder is offline","receipt":{"state":"pending","host":"builder"}}}"#.utf8)
+    }
+    do {
+        let _: TendTaskFinish.CleanupDone = try await client.taskFinish(
+            "cleanup", identity: TendWorkIdentity(workspaceID: "app", workID: "TASK-7"),
+            host: "builder", token: "preview"
+        )
+        Issue.record("The offline finish must carry its pending receipt.")
+    } catch let failure as TendTaskFinish.Failure {
+        #expect(failure.receipt?.state == "pending")
+        #expect(failure.receipt?.host == "builder")
+    }
 }

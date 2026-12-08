@@ -133,6 +133,8 @@ pub struct AgentStartRequest {
     /// Native placement only; keys limited to [`NATIVE_ENV_KEYS`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub provider_permissions: bool,
 }
 
 /// The CLI's `schema_version: 1` envelope, reduced to what a client acts on.
@@ -311,6 +313,9 @@ impl AgentStartRequest {
                 args.push(format!("--direction={direction}"));
             }
         }
+        if self.provider_permissions {
+            args.push("--provider-permissions".into());
+        }
         args.push(format!("--cwd={}", self.cwd.display()));
         if let Some(prompt) = self
             .prompt
@@ -357,7 +362,7 @@ pub fn validate_relay_argv(args: &[String]) -> Result<(), String> {
         return Err("`agent start` over Fleet must pass --host=tmux".into());
     }
     for arg in rest {
-        if arg == "--json" {
+        if matches!(arg.as_str(), "--json" | "--provider-permissions") {
             continue;
         }
         let allowed = arg
@@ -527,6 +532,7 @@ mod tests {
             role: None,
             options: None,
             env: BTreeMap::new(),
+            provider_permissions: false,
         }
     }
 

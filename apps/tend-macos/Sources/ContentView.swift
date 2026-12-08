@@ -117,7 +117,10 @@ struct ContentView: View, @MainActor Equatable {
             FleetDispatchView(model: model)
         }
         .sheet(isPresented: binding(\.isPresentingWorkStart, \.isPresentingWorkStart)) {
-            WorkStartView(model: model, isPresented: binding(\.isPresentingWorkStart, \.isPresentingWorkStart))
+            FleetStartTaskBox(
+                model: model,
+                isPresented: binding(\.isPresentingWorkStart, \.isPresentingWorkStart)
+            )
         }
         .sheet(isPresented: binding(\.isPresentingHostRegistration, \.isPresentingHostRegistration)) {
             HostRegistrationView(model: model)
@@ -185,13 +188,15 @@ struct ContentView: View, @MainActor Equatable {
             }
             .help("Go to Anything (⌘P)")
 
-            Button {
-                model.presentWorkStart()
-            } label: {
-                Label("Start Work", systemImage: "play.square.stack")
+            if tabs.focusedSelection != .workBoard {
+                Button {
+                    model.presentStartTask()
+                } label: {
+                    Label("Start task", systemImage: "play.fill")
+                }
+                .help("Start task")
+                .disabled(!shown.isConnected || shown.isStartingWork)
             }
-            .help("Start Work")
-            .disabled(!shown.isConnected || shown.isStartingWork)
 
             Button {
                 model.createShell()
@@ -201,16 +206,10 @@ struct ContentView: View, @MainActor Equatable {
             .help("New shell")
             .disabled(!shown.isConnected || shown.isCreatingSession)
 
-            // WS-B: new agent
-            Button {
-                model.presentNewAgent()
-            } label: {
-                Label("New Agent…", systemImage: "sparkles.rectangle.stack")
-            }
-            .help("New Agent… (⌥⇧⌘T)")
-            .disabled(!shown.isConnected || shown.isStartingAgent)
-
             Menu {
+                Button("Add agent…") { model.presentNewAgent() }
+                    .disabled(!shown.isConnected || shown.isStartingAgent)
+                Divider()
                 Button("Open File…") { chooseFile() }
                 Button("Show Files") { showFiles() }
                 Divider()
@@ -233,6 +232,7 @@ struct ContentView: View, @MainActor Equatable {
             .menuIndicator(.hidden)
             .fixedSize()
             .frame(width: 22, height: 22)
+            .accessibilityLabel("More Actions")
             .help("More Actions")
         }
         .buttonStyle(.tendIcon)
@@ -330,8 +330,11 @@ struct ContentView: View, @MainActor Equatable {
         if case .workBoard? = selection {
             // Equatable: Home's state wrappers would otherwise make SwiftUI
             // treat it as changed each time this view redraws.
-            FleetHomeView(model: model, homeBoard: model.homeBoard)
-                .equatable()
+            FleetHomeView(
+                model: model, homeBoard: model.homeBoard, pendingMessageID: model.pendingYourTurnMessageID,
+                pendingUnitID: model.pendingHomeUnitID
+            )
+            .equatable()
         } else {
             TendEditorDetail(
                 model: model,
@@ -518,7 +521,7 @@ struct ContentView: View, @MainActor Equatable {
         case .command(let command):
             guard command.disabledReason(model: model) == nil else { return }
             switch command {
-            case .startWork: model.presentWorkStart()
+            case .startWork: model.presentStartTask()
             case .workCommandCenter: openEditor(.workBoard)
             case .liveWatch: openEditor(.watch)
             case .ask: openEditor(.ask)
@@ -575,6 +578,7 @@ func agentStateLabel(_ state: String) -> String {
     case "done": String(localized: "Done")
     case "pending": String(localized: "Pending")
     case "stopped": String(localized: "Stopped")
+    case "unknown": String(localized: "Unknown — tend doctor --observe")
     default: state.replacingOccurrences(of: "_", with: " ").capitalized
     }
 }
@@ -769,8 +773,11 @@ private struct TendEditorDetail: View {
             ArtifactPreviewView(location: location, model: model, isFocused: groupID == tabs.focusedGroupID, openFile: openFile)
                 .id(location)
         case .workBoard:
-            FleetHomeView(model: model, homeBoard: model.homeBoard)
-                .equatable()
+            FleetHomeView(
+                model: model, homeBoard: model.homeBoard, pendingMessageID: model.pendingYourTurnMessageID,
+                pendingUnitID: model.pendingHomeUnitID
+            )
+            .equatable()
         case .watch:
             NativeWatchView(model: model)
         case .inbox:

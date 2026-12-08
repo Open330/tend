@@ -25,6 +25,23 @@ pub const DECISION_QUEUE_CAPABILITY: &str = "decision_queue_v1";
 /// also lists the items tendd closed itself ([`DecidedItem::ClosedByTend`]).
 /// Without the flag the history is exactly what older readers decode.
 pub const DECISION_HISTORY_CLOSURES_CAPABILITY: &str = "decision_history_closures_v1";
+/// A validator for one read of the queue: the SHA-256 of its JSON, so two
+/// reads that would send the same bytes share it, whichever process read
+/// them. `None` only when the queue cannot be serialized.
+#[must_use]
+pub fn queue_token(queue: &PendingQueue) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    let bytes = serde_json::to_vec(queue).ok()?;
+    let digest = Sha256::digest(&bytes);
+    let mut token = String::with_capacity(4 + 32);
+    token.push_str("dq1:");
+    for byte in &digest[..16] {
+        let _ = write!(token, "{byte:02x}");
+    }
+    Some(token)
+}
+
 /// Upper bound on one queue or history read.
 pub const MAX_QUEUE_LIMIT: usize = 500;
 /// Serialized-size budget for one read, well under the IPC line cap: a
@@ -68,6 +85,7 @@ pub fn operator_origin() -> crate::collaboration::CollaborationOrigin {
 /// One thing waiting on the person.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)] // a question is the common item; boxing it moves every read
 pub enum PendingItem {
     /// An agent asked the person through `tend_request_attention`.
     HumanRequest(HumanRequestEntry),
@@ -109,6 +127,17 @@ pub struct HumanRequestEntry {
     pub work_id: Option<String>,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
+    /// [`CollaborationRequest::generation`] when read: a client sends it
+    /// back with its answer, which is refused if the asker added to the
+    /// question since (`decision_submission_v1`). Absent from older hosts,
+    /// whose answers are then not checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    /// What the asker added to the question since asking, newest last
+    /// (the last [`MAX_LISTED_UPDATES`], each cut to
+    /// [`MAX_UPDATE_CHARS`]): what an answer at `generation` has read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub updates: Vec<QuestionUpdate>,
     /// tendd opened this item itself (peer recovery, a reply for a gone
     /// sender), not an agent. Listed after agents' questions and results.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -118,6 +147,52 @@ pub struct HumanRequestEntry {
     /// group; only a person closes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unanswerable: Option<Box<crate::collaboration::subject_check::Unanswerable>>,
+    /// Decide or FYI, from the declared flag (`collaboration/fyi.rs`).
+    /// Absent from an older tendd, which has no FYI: Decide.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention: Option<crate::collaboration::fyi::Attention>,
+    /// When the person saw this FYI. Only in history: Seen answers it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<Box<crate::collaboration::fyi::SeenMark>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_on_you: Option<Box<crate::collaboration::outside::Plan>>,
+    /// The source socket for exact wait-episode matching.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_socket: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub source_wait_since: Option<OffsetDateTime>,
+}
+
+/// The most updates a queue entry lists.
+pub const MAX_LISTED_UPDATES: usize = 5;
+/// Each listed update is cut to this many characters.
+pub const MAX_UPDATE_CHARS: usize = 600;
+
+/// One addition to an open question (`decision_submission_v1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionUpdate {
+    pub sequence: u64,
+    pub body: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
+}
+
+impl QuestionUpdate {
+    fn listed(update: &crate::collaboration::CollaborationUpdate) -> Self {
+        let body = match update.body.char_indices().nth(MAX_UPDATE_CHARS) {
+            None => update.body.clone(),
+            Some((end, _)) => format!("{}\u{2026}", update.body[..end].trim_end()),
+        };
+        Self {
+            sequence: update.sequence,
+            body,
+            at: update.at,
+        }
+    }
 }
 
 impl HumanRequestEntry {
@@ -134,8 +209,22 @@ impl HumanRequestEntry {
             workspace_id: request.workspace_id.clone(),
             work_id: request.work_id.clone(),
             created_at: request.created_at,
+            generation: Some(request.generation()),
+            updates: request
+                .updates
+                .iter()
+                .rev()
+                .take(MAX_LISTED_UPDATES)
+                .rev()
+                .map(QuestionUpdate::listed)
+                .collect(),
             system: crate::collaboration::system_asks::system_ask_kind(request).is_some(),
             unanswerable: None,
+            attention: Some(crate::collaboration::fyi::attention_of(request)),
+            seen: request.seen.clone().map(Box::new),
+            waiting_on_you: request.waiting_on_you.clone().map(Box::new),
+            from_socket: request.from.socket.clone(),
+            source_wait_since: request.source_wait_since,
         }
     }
 }
@@ -149,6 +238,8 @@ pub struct AgentWaitingEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tmux_socket: Option<String>,
     pub state: AgentState,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_approvals: Vec<crate::provider_approval::Card>,
     /// The question the turn ended on, the notification, or the last prompt,
     /// first line, shortened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -160,6 +251,10 @@ pub struct AgentWaitingEntry {
 /// The queue, bounded; `truncated` says a source had more than was read.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PendingQueue {
+    /// Authenticated recipients and Work owners, keyed by queue kind and source ID or live Work session.
+    /// Consumed by the controller before the queue reaches a dashboard or device.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub turn_people: std::collections::BTreeMap<String, Vec<String>>,
     pub items: Vec<PendingItem>,
     #[serde(default)]
     pub truncated: bool,
@@ -310,6 +405,7 @@ fn agent_entry(agent: &Agent) -> AgentWaitingEntry {
         pane: agent.pane.clone(),
         tmux_socket: agent.tmux_socket.clone(),
         state: agent.state,
+        provider_approvals: Vec::new(),
         message,
         since,
     }
@@ -385,6 +481,18 @@ pub async fn read_pending(
         &human.folded,
         human.unanswerable_count,
     );
+    if operator {
+        for item in &mut queue.items {
+            if let PendingItem::AgentWaiting(entry) = item {
+                if let Some(agent) = agents
+                    .iter()
+                    .find(|agent| agent.session_id == entry.session_id)
+                {
+                    entry.provider_approvals = crate::provider_approval::for_agent(agent);
+                }
+            }
+        }
+    }
     queue.truncated |= truncated;
     queue.unavailable = unavailable;
     queue
@@ -432,6 +540,13 @@ pub async fn read_history(
     history
 }
 
+/// An FYI the person has seen: no longer waiting on them, even if the
+/// reply Seen sends has not landed yet.
+#[must_use]
+pub fn is_seen_fyi(request: &CollaborationRequest) -> bool {
+    request.seen.is_some() && crate::collaboration::fyi::attention_of(request).is_fyi()
+}
+
 /// Join the three sources into one ordered, bounded queue. Inputs need not
 /// be sorted; `human` and `reviews` should already be open-only.
 #[must_use]
@@ -464,9 +579,10 @@ pub fn assemble_queue_folded(
     folded: &std::collections::HashMap<String, crate::collaboration::subject_check::Unanswerable>,
     unanswerable_count: usize,
 ) -> PendingQueue {
+    // A seen FYI is done with: it is listed in history, not here.
     let human: Vec<&CollaborationRequest> = human
         .iter()
-        .filter(|request| request.needs_human_response())
+        .filter(|request| request.needs_human_response() && !is_seen_fyi(request))
         .collect();
     let (gone, mut human): (Vec<_>, Vec<_>) = human
         .into_iter()
@@ -485,6 +601,9 @@ pub fn assemble_queue_folded(
             .then(a.request_id.cmp(&b.request_id))
     });
     human.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+    // FYIs after every decision, before the unanswerable: a page cut by
+    // `limit` drops FYIs first, never a decision.
+    let (fyi, human): (Vec<_>, Vec<_>) = human.into_iter().partition(|request| request.fyi);
     // tendd's own items (recovery, gone-sender replies) go last: an agent's
     // question or a result to review is never buried under them.
     let (system, human): (Vec<_>, Vec<_>) = human
@@ -522,10 +641,14 @@ pub fn assemble_queue_folded(
                 .chain(system.into_iter().map(|request| {
                     PendingItem::HumanRequest(HumanRequestEntry::from_request(request))
                 }))
+                .chain(fyi.into_iter().map(|request| {
+                    PendingItem::HumanRequest(HumanRequestEntry::from_request(request))
+                }))
                 .chain(gone.into_iter().map(PendingItem::HumanRequest)),
             limit,
         );
     PendingQueue {
+        turn_people: std::collections::BTreeMap::new(),
         truncated,
         items,
         unavailable: Vec::new(),
@@ -603,6 +726,7 @@ mod tests {
             },
             generation: 1,
             verification: None,
+            patch_incomplete: None,
             summary: "check".into(),
             anchor: None,
             idempotency_key: None,
@@ -613,6 +737,7 @@ mod tests {
             },
             decision: None,
             disposition: decided.map(|at| ReviewDisposition {
+                accepted_patch: None,
                 kind: DispositionKind::Accepted,
                 by: ReviewActor {
                     kind: ActorKind::User,
@@ -620,7 +745,10 @@ mod tests {
                 },
                 at,
                 note: Some("fine".into()),
+                submission: None,
             }),
+            work_close: None,
+            bound_by_launch: None,
         }
     }
 

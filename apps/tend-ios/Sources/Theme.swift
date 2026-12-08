@@ -125,7 +125,7 @@ enum TendColor {
 enum Lane: String, CaseIterable, Identifiable, Hashable, Sendable {
     /// Planned Work, not started; shown left of Your turn only when there
     /// is some (the Mac's `FleetBacklogColumn`).
-    case backlog
+    case backlog, scheduled
     case yourTurn, inProgress, finished
 
     /// The three lanes every Home shows.
@@ -135,34 +135,37 @@ enum Lane: String, CaseIterable, Identifiable, Hashable, Sendable {
 
     var title: String {
         switch self {
-        case .backlog: String(localized: "Backlog")
+        case .backlog: String(localized: "Planned")
+        case .scheduled: String(localized: "Scheduled to start")
         case .yourTurn: String(localized: "Your turn")
         case .inProgress: String(localized: "In progress")
-        case .finished: String(localized: "Finished")
+        case .finished: String(localized: "Recent activity")
         }
     }
 
     var subtitle: String {
         switch self {
-        case .backlog: String(localized: "Planned, not started")
+        case .backlog: String(localized: "Start manually")
+        case .scheduled: String(localized: "Starts automatically")
         case .yourTurn: String(localized: "Decide or review")
         case .inProgress: String(localized: "Agents are on it")
-        case .finished: String(localized: "Ready for the next instruction")
+        case .finished: String(localized: "Agent results and decisions")
         }
     }
 
     var empty: String {
         switch self {
         case .backlog: String(localized: "Nothing planned.")
+        case .scheduled: String(localized: "Nothing scheduled.")
         case .yourTurn: String(localized: "Nothing needs you right now.")
         case .inProgress: String(localized: "No agent is working.")
-        case .finished: String(localized: "Nothing finished yet.")
+        case .finished: String(localized: "No recent activity.")
         }
     }
 
     var tint: Color {
         switch self {
-        case .backlog: TendInk.secondary
+        case .backlog, .scheduled: TendInk.secondary
         case .yourTurn: TendPalette.orange
         case .inProgress: TendPalette.blue
         case .finished: TendPalette.green

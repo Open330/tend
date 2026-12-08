@@ -122,6 +122,7 @@ struct MetaRow: View {
 /// A decision already taken, in Finished.
 struct DecidedCard: View {
     let past: PastDecision
+    @Environment(AppModel.self) private var model
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
@@ -157,6 +158,19 @@ struct DecidedCard: View {
             .font(TendType.meta)
             .foregroundStyle(TendSurface.metaText)
             .accessibilityElement(children: .combine)
+            // Back to Create PR and Clean up, whenever and wherever the
+            // task's result was accepted.
+            if let task = past.finishedTask {
+                if model.canFinishTasks && task.hostCanFinish {
+                    Button(String(localized: "Create PR or Clean up…")) { model.finishedTask = task }
+                        .font(TendType.body)
+                        .accessibilityIdentifier("finishTask")
+                } else {
+                    Text("Ask an operator on \(task.host) to finish this task.")
+                        .font(TendType.meta)
+                        .foregroundStyle(TendInk.secondary)
+                }
+            }
         }
         .tendCard()
         .accessibilityElement(children: .contain)
@@ -252,7 +266,7 @@ extension Lane {
     /// The state word on a card's meta row (`FleetLane.statusLabel`).
     var statusLabel: String {
         switch self {
-        case .backlog: String(localized: "Planned")
+        case .backlog, .scheduled: title
         case .yourTurn: String(localized: "Your turn")
         case .inProgress: String(localized: "Working")
         case .finished: String(localized: "Finished")
@@ -262,6 +276,7 @@ extension Lane {
     var statusImage: String {
         switch self {
         case .backlog: "tray"
+        case .scheduled: "clock"
         case .yourTurn: "hand.raised.fill"
         case .inProgress: "circle.dotted.circle"
         case .finished: "checkmark.circle.fill"
@@ -481,10 +496,10 @@ struct WorkCard: View {
     }
 }
 
-/// Planned Work in the backlog (`FleetBacklogCard`), without Start: a
-/// phone starts new work only, never a Work that already exists.
+/// A planned task links to the exact card on the operator dashboard.
 struct BacklogCard: View {
     let record: BacklogRecord
+    @Environment(AppModel.self) private var model
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
@@ -501,13 +516,21 @@ struct BacklogCard: View {
             if let line = record.line?.nonEmpty {
                 Text(verbatim: line).font(TendType.body).foregroundStyle(TendInk.secondary).lineLimit(TendLines.more(2, typeSize))
             }
-            let meta = [record.workspace, record.pipeline].compactMap { $0?.nonEmpty }
+            if let origin = model.pairing?.origin, let url = record.operatorURL(at: origin) {
+                Link(destination: url) {
+                    Label("Open task on dashboard", systemImage: "arrow.up.right.square")
+                        .font(TendType.meta.weight(.medium))
+                }
+                .accessibilityIdentifier("openPlannedTask")
+            }
+            let project = record.workspace?.nonEmpty.map { String(localized: "Project · \($0)") }
+            let meta = [project, record.pipeline].compactMap { $0?.nonEmpty }
             if !meta.isEmpty {
                 Text(verbatim: meta.joined(separator: " · ")).font(TendType.meta).foregroundStyle(TendSurface.metaText).lineLimit(1)
             }
         }
         .tendCard()
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("backlogCard")
     }
 }

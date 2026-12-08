@@ -357,6 +357,10 @@ impl LocalTask {
                 }
                 command = self.commands.recv() => {
                     let Some(command) = command else { break; };
+                    if command.expected_node.is_some() {
+                        let _ = command.reply.send(Err("this Fleet command requires a remote relay".into()));
+                        continue;
+                    }
                     // A `work` child may run for its whole budget; never let
                     // it stall local refreshes and transition handling.
                     let Some(command) = self.spawn_work_command(command) else { continue; };
@@ -502,6 +506,31 @@ impl LocalTask {
                     .map(FleetCommandResult::decision_history)
                     .map_err(|error| error.to_string())
             }
+            FleetOperation::ReviewEvidenceDiff { review_id } => {
+                audit_operation(LOCAL_HOST_ALIAS, "review_evidence_diff", 0);
+                self.client
+                    .review_evidence_diff(&review_id)
+                    .await
+                    .map(FleetCommandResult::review_evidence_diff)
+                    .map_err(|error| error.to_string())
+            }
+            FleetOperation::ReviewSubmissionCheck { check } => self
+                .client
+                .review_submission_check(&check)
+                .await
+                .map(FleetCommandResult::review_submission_check)
+                .map_err(|error| error.to_string()),
+            FleetOperation::StartRecovery { .. } => {
+                Err("start recovery needs a remote owner".into())
+            }
+            FleetOperation::TaskFinish { request, target } => {
+                audit_operation(LOCAL_HOST_ALIAS, "task_finish", 0);
+                self.client
+                    .task_finish(&request, Some(&target))
+                    .await
+                    .map(FleetCommandResult::task_finish)
+                    .map_err(|error| error.to_string())
+            }
             FleetOperation::ReviewDispose { dispose } => {
                 audit_operation(LOCAL_HOST_ALIAS, "review_dispose", 0);
                 self.client
@@ -516,6 +545,30 @@ impl LocalTask {
                     .decision_keep_from_fleet(&keep)
                     .await
                     .map(FleetCommandResult::decision_keep)
+                    .map_err(|error| error.to_string())
+            }
+            FleetOperation::DecisionSeen { seen } => {
+                audit_operation(LOCAL_HOST_ALIAS, "decision_seen", 0);
+                self.client
+                    .decision_seen_from_fleet(&seen)
+                    .await
+                    .map(FleetCommandResult::decision_seen)
+                    .map_err(|error| error.to_string())
+            }
+            FleetOperation::DecisionOutside { action } => {
+                audit_operation(LOCAL_HOST_ALIAS, "decision_outside", 0);
+                self.client
+                    .decision_outside(&action)
+                    .await
+                    .map(|()| FleetCommandResult::accepted("waiting status recorded"))
+                    .map_err(|error| error.to_string())
+            }
+            FleetOperation::DecisionOlder { action } => {
+                audit_operation(LOCAL_HOST_ALIAS, "decision_older", action.items.len());
+                self.client
+                    .decision_older(&action)
+                    .await
+                    .map(FleetCommandResult::decision_older)
                     .map_err(|error| error.to_string())
             }
             FleetOperation::DecisionCloseUnanswerable { close } => {
@@ -536,11 +589,15 @@ impl LocalTask {
             | FleetOperation::ServerInventory => {
                 Err("worktree operations run in their own task".into())
             }
-            FleetOperation::CollaborationSend { pane, request } => {
+            FleetOperation::CollaborationSend {
+                pane,
+                request,
+                session,
+            } => {
                 exact_local_backend(&self.backends, &pane).await?;
                 audit_operation(LOCAL_HOST_ALIAS, "collaboration_send", request.body.len());
                 let origin = fleet_collaboration_origin(&pane, true);
-                let target = format!("pane:{}", pane.pane_id);
+                let target = collaboration_send_target(&pane, session.as_deref());
                 self.client
                     .collaboration_send(&origin, &target, &request)
                     .await
@@ -624,6 +681,27 @@ impl LocalTask {
                         &[],
                         report.as_ref(),
                         tend::collaboration::CollaborationReadView::Full,
+                    )
+                    .await
+                    .map(FleetCommandResult::collaboration_request)
+                    .map_err(|error| error.to_string())
+            }
+            FleetOperation::DecisionAnswer {
+                request_id,
+                status,
+                body,
+                generation,
+                submission,
+            } => {
+                audit_operation(LOCAL_HOST_ALIAS, "decision_answer", body.len());
+                self.client
+                    .collaboration_reply_as_operator(
+                        &tend::decision_queue::operator_origin(),
+                        &request_id,
+                        status,
+                        &body,
+                        generation,
+                        &submission,
                     )
                     .await
                     .map(FleetCommandResult::collaboration_request)
@@ -760,7 +838,19 @@ fn decision_queue_refusal(
     operation: &FleetOperation,
 ) -> Option<String> {
     let (capability, what) = match operation {
+        FleetOperation::TaskFinish { .. } => (tend::task_control::FINISH_CAPABILITY, "task finish"),
+        FleetOperation::ReviewSubmissionCheck { .. } => (
+            tend::decision::SUBMISSION_CHECK_CAPABILITY,
+            "submission receipt",
+        ),
+        FleetOperation::StartRecovery { .. } => (
+            tend::collaboration::start_failed::START_RECOVERY_CAPABILITY,
+            "start recovery",
+        ),
         FleetOperation::DecisionQueue { .. } => (FLEET_DECISION_QUEUE_CAPABILITY, "queue"),
+        FleetOperation::ReviewEvidenceDiff { .. } => {
+            (tend::review_evidence::CAPABILITY, "review evidence diff")
+        }
         // Asking for tend's own closures needs a relay that passes the
         // flag on; an older one would answer the plain history, which is
         // not what was asked for.
@@ -779,6 +869,34 @@ fn decision_queue_refusal(
     }
     Some(format!(
         "host '{alias}' cannot send its decision {what}; upgrade tend on that host"
+    ))
+}
+
+/// A keyed decision (`decision_submission_v1`) goes only to a relay that
+/// checks and records it in its host's own transaction: an older one would
+/// drop the key and generation, or refuse the unknown fields.
+fn decision_submission_refusal(
+    alias: &str,
+    hello: &RelayHello,
+    operation: &FleetOperation,
+) -> Option<String> {
+    let keyed = match operation {
+        FleetOperation::DecisionAnswer { .. } => true,
+        FleetOperation::ReviewDispose { dispose } => {
+            dispose.submission.is_some() || dispose.generation.is_some()
+        }
+        _ => false,
+    };
+    if !keyed
+        || hello
+            .capabilities
+            .iter()
+            .any(|c| c == tend::fleet::FLEET_DECISION_SUBMISSION_CAPABILITY)
+    {
+        return None;
+    }
+    Some(format!(
+        "host '{alias}' cannot check a decision's submission; upgrade tend on that host"
     ))
 }
 
@@ -816,11 +934,27 @@ fn unanswerable_refusal(
 ) -> Option<String> {
     let has = |capability: &str| hello.capabilities.iter().any(|c| c == capability);
     match operation {
+        FleetOperation::DecisionOutside { .. } if !has(tend::collaboration::outside::CAPABILITY) => Some(format!("host '{alias}' does not support waiting outside Tend")),
+        FleetOperation::DecisionOutside { action } => action.verify_node(Some(hello.node_id.as_str())).err().map(str::to_owned),
+        FleetOperation::DecisionOlder { .. } if !has(tend::fleet::FLEET_DECISION_OLDER_CAPABILITY) => {
+            Some(format!("host '{alias}' cannot use Bulk Older over Fleet; upgrade tend on that host"))
+        }
+        FleetOperation::DecisionOlder { action } => action
+            .verify_fleet_node(Some(hello.node_id.as_str()))
+            .err()
+            .map(str::to_owned),
         FleetOperation::DecisionKeep { .. } | FleetOperation::DecisionCloseUnanswerable { .. }
             if !has(FLEET_DECISION_UNANSWERABLE_CAPABILITY) =>
         {
             Some(format!(
                 "host '{alias}' cannot keep or close unanswerable questions over Fleet; upgrade tend on that host"
+            ))
+        }
+        FleetOperation::DecisionSeen { .. }
+            if !has(tend::fleet::FLEET_DECISION_SEEN_CAPABILITY) =>
+        {
+            Some(format!(
+                "host '{alias}' cannot record Seen over Fleet (an older tend, or a Windows host); mark it seen on that host's own dashboard"
             ))
         }
         FleetOperation::DecisionCloseUnanswerable { .. }
@@ -863,6 +997,9 @@ fn relay_timeout(configured: Duration, operation: &FleetOperation) -> Duration {
     match operation {
         FleetOperation::WorktreeInventory | FleetOperation::ServerInventory => {
             configured.max(tend::worktree_inventory::SCAN_BUDGET + slack)
+        }
+        FleetOperation::TaskFinish { .. } => {
+            configured.max(tend::task_control::FINISH_LIMITS.timeout + slack)
         }
         FleetOperation::WorktreeChange { .. } => {
             configured.max(tend::worktree_change::CHANGE_BUDGET + slack)
@@ -955,16 +1092,38 @@ fn relay_supports_work_command(capabilities: &[String]) -> bool {
 /// Ignore observation timestamps/revision churn when deciding whether a
 /// periodic authoritative scan needs to invalidate native clients.
 fn remote_payload_changed(left: &RemoteSnapshot, right: &RemoteSnapshot) -> bool {
-    let left = serde_json::to_vec(&(&left.agents, &left.panes, &left.sessions, &left.backends));
+    // Who owns which Work (Runs, accepted tasks) is part of the payload: a
+    // scan that changes only that still has to reach clients.
+    let left = serde_json::to_vec(&(
+        &left.agents,
+        &left.panes,
+        &left.sessions,
+        &left.backends,
+        &left.pipeline_runs,
+        &left.owned_tasks,
+        &left.projects,
+    ));
     let right = serde_json::to_vec(&(
         &right.agents,
         &right.panes,
         &right.sessions,
         &right.backends,
+        &right.pipeline_runs,
+        &right.owned_tasks,
+        &right.projects,
     ));
     match (left, right) {
         (Ok(left), Ok(right)) => left != right,
         _ => true,
+    }
+}
+
+/// Who a Fleet collaboration send addresses: the exact agent session when
+/// the caller pinned one, else whoever holds the pane.
+fn collaboration_send_target(pane: &PaneKey, session: Option<&str>) -> String {
+    match session {
+        Some(session) => format!("session:{session}"),
+        None => format!("pane:{}", pane.pane_id),
     }
 }
 
@@ -1024,6 +1183,9 @@ async fn collect_local_snapshot(
         panes,
         sessions,
         backends: local_backend_info(backends),
+        pipeline_runs: Vec::new(),
+        owned_tasks: Vec::new(),
+        projects: tend::home_board::ProjectObservation::default(),
     }
 }
 
@@ -1273,6 +1435,7 @@ fn local_boot_id() -> String {
 }
 
 struct HostCommand {
+    expected_node: Option<NodeId>,
     operation: FleetOperation,
     reply: oneshot::Sender<Result<FleetCommandResult, String>>,
 }
@@ -1280,6 +1443,7 @@ struct HostCommand {
 impl From<FleetCommandEnvelope> for HostCommand {
     fn from(value: FleetCommandEnvelope) -> Self {
         Self {
+            expected_node: value.expected_node,
             operation: value.operation,
             reply: value.reply,
         }
@@ -1305,6 +1469,9 @@ enum PendingReply {
 struct PendingRequest {
     reply: PendingReply,
     deadline: Instant,
+    /// A `decision_queue` read of this page: its reply goes through the
+    /// connection's queue cache (`if_unchanged`).
+    decision_queue_limit: Option<usize>,
 }
 
 impl PendingRequest {
@@ -1312,8 +1479,60 @@ impl PendingRequest {
         Self {
             reply,
             deadline: Instant::now() + timeout,
+            decision_queue_limit: None,
         }
     }
+}
+
+/// The last queue each page of a host's decision queue read over this
+/// connection, by limit, with the token the relay gave it.
+const DECISION_QUEUE_CACHE_PAGES: usize = 8;
+
+type DecisionQueueCache = HashMap<usize, (String, Box<tend::decision_queue::PendingQueue>)>;
+
+/// A `decision_queue` reply through the connection's cache: a whole queue
+/// with a token is kept for the next read's `if_unchanged`; an unchanged
+/// reply is answered with the kept queue, so callers always get one. A
+/// reply without a token (an older relay) forgets the page.
+fn resolve_decision_queue_reply(
+    cache: &mut DecisionQueueCache,
+    limit: usize,
+    mut result: FleetCommandResult,
+) -> Result<FleetCommandResult, String> {
+    if !result.accepted {
+        cache.remove(&limit);
+        return Ok(result);
+    }
+    if result.decision_queue_unchanged {
+        let token = result.decision_queue_token.as_deref();
+        return match cache.get(&limit) {
+            Some((kept, queue)) if Some(kept.as_str()) == token => {
+                result.decision_queue = Some(queue.clone());
+                result.decision_queue_unchanged = false;
+                Ok(result)
+            }
+            _ => {
+                cache.remove(&limit);
+                Err("decision queue: the host answered unchanged for a queue this host does not hold; read again".into())
+            }
+        };
+    }
+    match (
+        result.decision_queue_token.clone(),
+        result.decision_queue.as_ref(),
+    ) {
+        (Some(token), Some(queue)) => {
+            // Callers read a handful of pages; a stray limit never grows it.
+            if cache.len() >= DECISION_QUEUE_CACHE_PAGES && !cache.contains_key(&limit) {
+                cache.clear();
+            }
+            cache.insert(limit, (token, queue.clone()));
+        }
+        _ => {
+            cache.remove(&limit);
+        }
+    }
+    Ok(result)
 }
 
 impl HostTask {
@@ -1339,6 +1558,10 @@ impl HostTask {
                             FleetOperation::Connect => {
                                 desired = true;
                                 let _ = command.reply.send(Ok(FleetCommandResult::accepted("connecting")));
+                            }
+                            FleetOperation::TaskFinish { request, .. } => {
+                                let answer = tend::task_control::finish_offline(&request, &self.alias);
+                                let _ = command.reply.send(Ok(FleetCommandResult::task_finish(answer)));
                             }
                             _ => {
                                 let _ = command.reply.send(Err(format!(
@@ -1397,6 +1620,10 @@ impl HostTask {
                         }
                         FleetOperation::Connect | FleetOperation::Refresh => {
                             let _ = command.reply.send(Ok(FleetCommandResult::accepted("reconnecting")));
+                        }
+                        FleetOperation::TaskFinish { request, .. } => {
+                            let answer = tend::task_control::finish_offline(&request, &self.alias);
+                            let _ = command.reply.send(Ok(FleetCommandResult::task_finish(answer)));
                         }
                         _ => {
                             let _ = command.reply.send(Err("host is offline; command was not sent".into()));
@@ -1498,6 +1725,7 @@ impl HostTask {
             stderr_task,
             hello,
             last_frame: Instant::now(),
+            decision_queues: HashMap::new(),
         })
     }
 
@@ -1511,6 +1739,12 @@ impl HostTask {
         command: HostCommand,
         relay_capabilities: Option<&[String]>,
     ) -> Option<HostCommand> {
+        if relay_capabilities.is_none() && command.expected_node.is_some() {
+            let _ = command
+                .reply
+                .send(Err("host is offline; command was not sent".into()));
+            return None;
+        }
         let FleetOperation::WorkCommand { args, stdin } = command.operation else {
             return Some(command);
         };
@@ -1521,6 +1755,7 @@ impl HostTask {
         }
         if relay_capabilities.is_some_and(relay_supports_work_command) {
             return Some(HostCommand {
+                expected_node: command.expected_node,
                 operation: FleetOperation::WorkCommand { args, stdin },
                 reply,
             });
@@ -1594,6 +1829,9 @@ impl HostTask {
                     panes: Vec::new(),
                     sessions: Vec::new(),
                     backends: hello.backends.clone(),
+                    pipeline_runs: Vec::new(),
+                    owned_tasks: Vec::new(),
+                    projects: tend::home_board::ProjectObservation::default(),
                 });
             })
             .await;
@@ -1650,6 +1888,10 @@ impl HostTask {
                         *desired = false;
                         break Ok(());
                     };
+                    if command.expected_node.as_ref().is_some_and(|node| node != &connected.hello.node_id) {
+                        let _ = command.reply.send(Err("fleet host is connected to a different node".into()));
+                        continue;
+                    }
                     let Some(command) = self.intercept_work_command(
                         command,
                         Some(&connected.hello.capabilities),
@@ -1687,6 +1929,22 @@ impl HostTask {
                             tend::prompt_delivery::TARGET_NOT_IDLE,
                             self.alias,
                             tend::fleet::FLEET_SEND_PROMPT_GATE_CAPABILITY,
+                        )));
+                        continue;
+                    }
+                    // A send pinned to one session must reach a relay that
+                    // honours the pin: an older one would hand it to
+                    // whoever holds the pane now.
+                    if matches!(
+                        command.operation,
+                        FleetOperation::CollaborationSend { session: Some(_), .. }
+                    ) && !connected.hello.capabilities.iter().any(|capability| {
+                        capability == tend::fleet::FLEET_COLLABORATION_SESSION_CAPABILITY
+                    }) {
+                        let _ = command.reply.send(Err(format!(
+                            "host '{}' cannot address one agent session (no {}); upgrade tend on that host; nothing was sent",
+                            self.alias,
+                            tend::fleet::FLEET_COLLABORATION_SESSION_CAPABILITY,
                         )));
                         continue;
                     }
@@ -1738,6 +1996,13 @@ impl HostTask {
                             })
                             .or_else(|| {
                                 review_dispose_refusal(
+                                    &self.alias,
+                                    &connected.hello,
+                                    &command.operation,
+                                )
+                            })
+                            .or_else(|| {
+                                decision_submission_refusal(
                                     &self.alias,
                                     &connected.hello,
                                     &command.operation,
@@ -1861,11 +2126,16 @@ impl HostTask {
                         }
                         FleetOperation::DecisionQueue { limit } => {
                             audit_operation(&self.alias, "decision_queue", 0);
-                            pending.insert(
-                                id.clone(),
-                                PendingRequest::new(PendingReply::Command(command.reply), command_timeout),
-                            );
-                            RelayRequest::DecisionQueue { request_id: id, limit }
+                            let mut request = PendingRequest::new(PendingReply::Command(command.reply), command_timeout);
+                            request.decision_queue_limit = Some(limit);
+                            pending.insert(id.clone(), request);
+                            // The queue this connection last read for the
+                            // page: an unchanged one comes back as a token.
+                            let if_unchanged = connected
+                                .decision_queues
+                                .get(&limit)
+                                .map(|(token, _)| token.clone());
+                            RelayRequest::DecisionQueue { request_id: id, limit, if_unchanged }
                         }
                         FleetOperation::DecisionHistory {
                             limit,
@@ -1882,6 +2152,43 @@ impl HostTask {
                                 include_closures,
                             }
                         }
+                        FleetOperation::ReviewEvidenceDiff { review_id } => {
+                            audit_operation(&self.alias, "review_evidence_diff", 0);
+                            pending.insert(
+                                id.clone(),
+                                PendingRequest::new(PendingReply::Command(command.reply), command_timeout),
+                            );
+                            RelayRequest::ReviewEvidenceDiff { request_id: id, review_id }
+                        }
+                        FleetOperation::ReviewSubmissionCheck { check } => {
+                            audit_operation(&self.alias, "review_submission_check", 0);
+                            pending.insert(id.clone(), PendingRequest::new(PendingReply::Command(command.reply), command_timeout));
+                            RelayRequest::ReviewSubmissionCheck { request_id: id, check }
+                        }
+                        FleetOperation::StartRecovery { recovery, target } => {
+                            if target != connected.hello.node_id {
+                                let _ = command.reply.send(Err("start recovery target is not this daemon".into()));
+                                continue;
+                            }
+                            audit_operation(&self.alias, "start_recovery", 0);
+                            pending.insert(id.clone(), PendingRequest::new(PendingReply::Command(command.reply), command_timeout));
+                            RelayRequest::StartRecovery { request_id: id, recovery, target }
+                        }
+                        FleetOperation::TaskFinish { request, target } => {
+                            if target != connected.hello.node_id {
+                                let result = tend::task_control::finish_failure(
+                                    &request, &self.alias, "refused", "This is not the task's owning host.",
+                                );
+                                let _ = command.reply.send(Ok(FleetCommandResult::task_finish(result)));
+                                continue;
+                            }
+                            audit_operation(&self.alias, "task_finish", 0);
+                            pending.insert(
+                                id.clone(),
+                                PendingRequest::new(PendingReply::Command(command.reply), command_timeout),
+                            );
+                            RelayRequest::TaskFinish { request_id: id, request, target }
+                        }
                         FleetOperation::ReviewDispose { dispose } => {
                             audit_operation(&self.alias, "review_dispose", 0);
                             pending.insert(
@@ -1897,6 +2204,27 @@ impl HostTask {
                                 PendingRequest::new(PendingReply::Command(command.reply), command_timeout),
                             );
                             RelayRequest::DecisionKeep { request_id: id, keep }
+                        }
+                        FleetOperation::DecisionSeen { seen } => {
+                            audit_operation(&self.alias, "decision_seen", 0);
+                            pending.insert(
+                                id.clone(),
+                                PendingRequest::new(PendingReply::Command(command.reply), command_timeout),
+                            );
+                            RelayRequest::DecisionSeen { request_id: id, seen }
+                        }
+                        FleetOperation::DecisionOutside { action } => {
+                            audit_operation(&self.alias, "decision_outside", 0);
+                            pending.insert(id.clone(), PendingRequest::new(PendingReply::Command(command.reply), command_timeout));
+                            RelayRequest::DecisionOutside { request_id: id, action }
+                        }
+                        FleetOperation::DecisionOlder { action } => {
+                            audit_operation(&self.alias, "decision_older", action.items.len());
+                            pending.insert(
+                                id.clone(),
+                                PendingRequest::new(PendingReply::Command(command.reply), command_timeout),
+                            );
+                            RelayRequest::DecisionOlder { request_id: id, action }
                         }
                         FleetOperation::DecisionCloseUnanswerable { close } => {
                             audit_operation(
@@ -1918,13 +2246,13 @@ impl HostTask {
                             );
                             RelayRequest::ServerInventory { request_id: id }
                         }
-                        FleetOperation::CollaborationSend { pane, request } => {
+                        FleetOperation::CollaborationSend { pane, request, session } => {
                             audit_operation(&self.alias, "collaboration_send", request.body.len());
                             pending.insert(
                                 id.clone(),
                                 PendingRequest::new(PendingReply::Command(command.reply), command_timeout),
                             );
-                            if request.task_contract.is_some() || request.supersedes_request_id.is_some() { RelayRequest::CollaborationSendContract {request_id:id,pane,request} } else { RelayRequest::CollaborationSend { request_id: id, pane, request } }
+                            if request.task_contract.is_some() || request.supersedes_request_id.is_some() { RelayRequest::CollaborationSendContract {request_id:id,pane,request,session} } else { RelayRequest::CollaborationSend { request_id: id, pane, request, session } }
                         }
                         FleetOperation::CollaborationMailbox { pane, operator_only, if_unchanged } => {
                             audit_operation(&self.alias, "collaboration_mailbox", 0);
@@ -1970,6 +2298,14 @@ impl HostTask {
                             } else {
                                 RelayRequest::CollaborationReply {request_id:id,pane,collaboration_request_id:request_id,status,body,report}
                             }
+                        }
+                        FleetOperation::DecisionAnswer { request_id, status, body, generation, submission } => {
+                            audit_operation(&self.alias, "decision_answer", body.len());
+                            pending.insert(
+                                id.clone(),
+                                PendingRequest::new(PendingReply::Command(command.reply), command_timeout),
+                            );
+                            RelayRequest::DecisionAnswer { request_id: id, collaboration_request_id: request_id, status, body, generation, submission }
                         }
                         FleetOperation::WorkCommand { args, stdin } => {
                             audit_operation(&self.alias, "work_command", stdin.as_ref().map_or(0, String::len));
@@ -2169,9 +2505,17 @@ impl HostTask {
             RelayFrame::Result { request_id, result } => {
                 let result = sanitize_command_result(*result);
                 if let Some(request) = pending.remove(&request_id) {
+                    let result = match request.decision_queue_limit {
+                        Some(limit) => resolve_decision_queue_reply(
+                            &mut connected.decision_queues,
+                            limit,
+                            result,
+                        ),
+                        None => Ok(result),
+                    };
                     match request.reply {
                         PendingReply::Command(reply) | PendingReply::Refresh(reply) => {
-                            let _ = reply.send(Ok(result));
+                            let _ = reply.send(result);
                         }
                     }
                 }
@@ -2230,6 +2574,8 @@ struct Connected {
     stderr_task: tokio::task::JoinHandle<String>,
     hello: RelayHello,
     last_frame: Instant,
+    /// The decision queue pages read over this connection (`if_unchanged`).
+    decision_queues: DecisionQueueCache,
 }
 
 async fn read_relay_line(
@@ -2393,8 +2739,140 @@ fn unbounded_claim_refusal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn queue_reply(
+        queue: &tend::decision_queue::PendingQueue,
+        if_unchanged: Option<&str>,
+    ) -> FleetCommandResult {
+        // As a relay sends it: through the wire.
+        let result = FleetCommandResult::decision_queue_since(queue.clone(), if_unchanged);
+        serde_json::from_value(serde_json::to_value(result).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn an_unchanged_decision_queue_is_answered_from_the_connection_cache() {
+        let mut cache = DecisionQueueCache::new();
+        let queue = tend::decision_queue::assemble_queue(&[], &[], Vec::new(), 100);
+        let first =
+            resolve_decision_queue_reply(&mut cache, 100, queue_reply(&queue, None)).unwrap();
+        assert!(first.decision_queue.is_some());
+        let token = cache
+            .get(&100)
+            .map(|(token, _)| token.clone())
+            .expect("kept");
+
+        let reply = queue_reply(&queue, Some(&token));
+        assert!(reply.decision_queue_unchanged && reply.decision_queue.is_none());
+        let second = resolve_decision_queue_reply(&mut cache, 100, reply).unwrap();
+        assert!(!second.decision_queue_unchanged);
+        assert_eq!(
+            serde_json::to_value(second.decision_queue).unwrap(),
+            serde_json::to_value(Some(&queue)).unwrap(),
+            "callers get the queue they would have read"
+        );
+
+        // A changed queue replaces what is kept.
+        let mut changed = queue.clone();
+        changed.truncated = true;
+        resolve_decision_queue_reply(&mut cache, 100, queue_reply(&changed, Some(&token))).unwrap();
+        assert_ne!(
+            cache.get(&100).map(|(t, _)| t.as_str()),
+            Some(token.as_str())
+        );
+        // Other pages are kept apart.
+        assert!(!cache.contains_key(&500));
+    }
+
+    #[test]
+    fn a_decision_queue_reply_the_cache_cannot_serve_is_refused_and_forgotten() {
+        let mut cache = DecisionQueueCache::new();
+        let queue = tend::decision_queue::assemble_queue(&[], &[], Vec::new(), 100);
+        let token = tend::decision_queue::queue_token(&queue).unwrap();
+        let error =
+            resolve_decision_queue_reply(&mut cache, 100, queue_reply(&queue, Some(&token)))
+                .unwrap_err();
+        assert!(error.contains("read again"), "{error}");
+        assert!(cache.is_empty());
+
+        // An older relay sends no token: nothing is kept for it.
+        resolve_decision_queue_reply(&mut cache, 100, queue_reply(&queue, None)).unwrap();
+        assert_eq!(cache.len(), 1);
+        let old_relay = FleetCommandResult::decision_queue(queue);
+        resolve_decision_queue_reply(&mut cache, 100, old_relay).unwrap();
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn the_decision_queue_cache_stays_bounded() {
+        let mut cache = DecisionQueueCache::new();
+        let queue = tend::decision_queue::assemble_queue(&[], &[], Vec::new(), 1);
+        for limit in 0..DECISION_QUEUE_CACHE_PAGES * 3 {
+            resolve_decision_queue_reply(&mut cache, limit, queue_reply(&queue, None)).unwrap();
+        }
+        assert!(cache.len() <= DECISION_QUEUE_CACHE_PAGES);
+    }
+
+    #[test]
+    fn a_scan_that_changes_only_who_owns_a_work_still_invalidates() {
+        let base: RemoteSnapshot = serde_json::from_value(serde_json::json!({
+            "revision": 1, "observed_at": "2026-12-01T00:00:00Z",
+            "agents": [], "panes": [], "sessions": [], "backends": [],
+        }))
+        .unwrap();
+        let mut later = base.clone();
+        later.revision = 2;
+        later.observed_at = base.observed_at + time::Duration::minutes(1);
+        assert!(
+            !remote_payload_changed(&base, &later),
+            "churn alone is quiet"
+        );
+        let mut with_run = later.clone();
+        with_run.pipeline_runs = vec![tend::pipeline_run::PipelineRun {
+            identity: tend::work::WorkIdentity::new("app", "TASK-1"),
+            pipeline: "impl".into(),
+            desired: Vec::new(),
+            cwd: "/w".into(),
+            generation: 1,
+            window_id: None,
+            aliases: std::collections::BTreeMap::new(),
+            updated_at: base.observed_at,
+            queue_lease: None,
+        }];
+        assert!(remote_payload_changed(&later, &with_run), "a Run added");
+        assert!(remote_payload_changed(&with_run, &later), "a Run removed");
+        let mut with_task = later.clone();
+        with_task.owned_tasks = vec![tend::work::WorkIdentity::new("app", "TASK-2")];
+        assert!(
+            remote_payload_changed(&later, &with_task),
+            "an accepted task"
+        );
+    }
     use tend::event::{AgentEvent, AgentId, AgentKind, AgentState};
     use tend::state::Store;
+
+    #[test]
+    fn a_session_pinned_send_names_the_session_not_the_pane() {
+        let pane = PaneKey {
+            window: WindowKey {
+                session: tend::SessionKey {
+                    endpoint: tend::BackendEndpoint {
+                        host: HostKind::Tmux,
+                        socket: "default".into(),
+                    },
+                    session_id: "$1".into(),
+                },
+                window_id: "@1".into(),
+            },
+            pane_id: "%3".into(),
+        };
+        assert_eq!(collaboration_send_target(&pane, None), "pane:%3");
+        assert_eq!(
+            collaboration_send_target(&pane, Some("s1")),
+            "session:s1",
+            "a replaced pane cannot take it"
+        );
+        assert!(FLEET_CAPABILITIES.contains(&tend::fleet::FLEET_COLLABORATION_SESSION_CAPABILITY));
+    }
 
     #[test]
     fn unbounded_relays_cannot_claim_but_can_still_list_mailboxes() {
@@ -2444,11 +2922,8 @@ mod tests {
         assert!(unbounded_claim_refusal("remote", &current, &list).is_none());
     }
 
-    #[test]
-    fn keep_and_close_all_reach_only_relays_that_apply_them() {
-        use tend::collaboration::subject_check::CloseItem;
-        use tend::fleet::{FleetCloseUnanswerable, FleetDecisionKeep};
-        let hello = |capabilities: &[&str]| RelayHello {
+    fn decision_hello(capabilities: &[&str]) -> RelayHello {
+        RelayHello {
             fleet_protocol: FLEET_PROTOCOL_VERSION,
             min_fleet_protocol: FLEET_PROTOCOL_VERSION,
             node_id: NodeId::generate(),
@@ -2461,7 +2936,40 @@ mod tests {
             boot_id: "boot".into(),
             backends: Vec::new(),
             server_time: OffsetDateTime::now_utc(),
-        };
+        }
+    }
+
+    #[test]
+    fn bulk_older_checks_the_connected_relay_even_after_an_alias_reconnects() {
+        use tend::collaboration::older::OnHost;
+        let owner = decision_hello(FLEET_CAPABILITIES);
+        let replacement = decision_hello(FLEET_CAPABILITIES);
+        for confirm in [false, true] {
+            let operation = |node_id| FleetOperation::DecisionOlder {
+                action: OnHost {
+                    node_id,
+                    items: vec![],
+                    confirm,
+                    actor: "operator".into(),
+                    surface: "web".into(),
+                },
+            };
+            let bound = operation(Some(owner.node_id.clone()));
+            assert!(unanswerable_refusal("alias", &owner, &bound).is_none());
+            assert!(unanswerable_refusal("alias", &replacement, &bound).is_some());
+            assert!(unanswerable_refusal("alias", &owner, &operation(None)).is_some());
+            let legacy = RelayHello {
+                capabilities: vec!["fleet_decision_older_v1".into()],
+                ..owner.clone()
+            };
+            assert!(unanswerable_refusal("alias", &legacy, &bound).is_some());
+        }
+    }
+
+    #[test]
+    fn keep_and_close_all_reach_only_relays_that_apply_them() {
+        use tend::collaboration::subject_check::CloseItem;
+        use tend::fleet::{FleetCloseUnanswerable, FleetDecisionKeep};
         let keep = FleetOperation::DecisionKeep {
             keep: FleetDecisionKeep {
                 id: "rq_1".into(),
@@ -2484,20 +2992,20 @@ mod tests {
         };
         assert!(keep.is_control() && close.is_control());
         // An older relay: neither, with an upgrade.
-        let older = hello(&[FLEET_REVIEW_DISPOSE_CAPABILITY]);
+        let older = decision_hello(&[FLEET_REVIEW_DISPOSE_CAPABILITY]);
         for operation in [&keep, &close] {
             let refusal = unanswerable_refusal("remote", &older, operation).unwrap();
             assert!(refusal.contains("upgrade tend"), "{refusal}");
         }
         // Close all off on that host: Keep goes, Close all is refused with
         // that reason, not an upgrade.
-        let keep_only = hello(&[FLEET_DECISION_UNANSWERABLE_CAPABILITY]);
+        let keep_only = decision_hello(&[FLEET_DECISION_UNANSWERABLE_CAPABILITY]);
         assert!(unanswerable_refusal("remote", &keep_only, &keep).is_none());
         let refusal = unanswerable_refusal("remote", &keep_only, &close).unwrap();
         assert!(refusal.contains("turned off"), "{refusal}");
         assert!(!refusal.contains("upgrade"), "{refusal}");
         // Both.
-        let current = hello(FLEET_CAPABILITIES);
+        let current = decision_hello(FLEET_CAPABILITIES);
         assert!(unanswerable_refusal("remote", &current, &keep).is_none());
         assert!(unanswerable_refusal("remote", &current, &close).is_none());
         // Nothing else is judged here.
@@ -2549,6 +3057,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // one hello per capability, side by side
     fn navigation_keys_reach_only_relays_that_take_them() {
         let pane = PaneKey {
             window: WindowKey {
@@ -2646,8 +3155,10 @@ mod tests {
         // and only to a control-mode host.
         let dispose = FleetOperation::ReviewDispose {
             dispose: tend::fleet::FleetReviewDispose {
+                generation: None,
+                submission: None,
                 id: "rv_1".into(),
-                disposition: tend::review::DispositionKind::Accepted,
+                disposition: tend::review::ReviewAction::Accepted,
                 by: "web:token".into(),
                 option: None,
                 note: None,
@@ -2659,6 +3170,33 @@ mod tests {
         assert!(review_dispose_refusal("remote", &older, &queue).is_none());
         assert!(dispose.is_control());
         assert!(!queue.is_control());
+        // A keyed decision goes only to a relay that checks the key in its
+        // host's store (`fleet_decision_submission_v1`); an unkeyed one as
+        // before.
+        let submission = tend::decision::Submission {
+            key: "6f1c2b3a-0000-4000-8000-000000000001".into(),
+            actor: "web:token".into(),
+            by: None,
+        };
+        let answer = FleetOperation::DecisionAnswer {
+            request_id: "rq_1".into(),
+            status: tend::collaboration::RequestStatus::Completed,
+            body: "yes".into(),
+            generation: Some(0),
+            submission: submission.clone(),
+        };
+        let mut keyed = dispose.clone();
+        if let FleetOperation::ReviewDispose { dispose } = &mut keyed {
+            dispose.submission = Some(submission);
+        }
+        let checking = hello(&[tend::fleet::FLEET_DECISION_SUBMISSION_CAPABILITY]);
+        for operation in [&answer, &keyed] {
+            let refusal = decision_submission_refusal("remote", &older, operation).unwrap();
+            assert!(refusal.contains("upgrade tend"), "{refusal}");
+            assert!(decision_submission_refusal("remote", &checking, operation).is_none());
+        }
+        assert!(decision_submission_refusal("remote", &older, &dispose).is_none());
+        assert!(answer.is_control());
     }
 
     #[test]
@@ -2678,6 +3216,9 @@ mod tests {
             panes: Vec::new(),
             sessions: Vec::new(),
             backends: Vec::new(),
+            pipeline_runs: Vec::new(),
+            owned_tasks: Vec::new(),
+            projects: tend::home_board::ProjectObservation::default(),
         };
         let host = local_host(&cfg, NodeId::generate(), 9, remote, None);
         assert!(host.local);
@@ -2712,6 +3253,9 @@ mod tests {
                     panes: Vec::new(),
                     sessions: Vec::new(),
                     backends: Vec::new(),
+                    pipeline_runs: Vec::new(),
+                    owned_tasks: Vec::new(),
+                    projects: tend::home_board::ProjectObservation::default(),
                 },
                 None,
             ))
@@ -2767,6 +3311,83 @@ mod tests {
             .unwrap();
     }
 
+    /// A dashboard follow-up to this machine must go unpinned: the local
+    /// manager refuses any node-pinned command, and serves an unpinned one.
+    #[tokio::test]
+    async fn the_local_manager_refuses_node_pinned_follow_up_reads_and_serves_unpinned_ones() {
+        let store = Arc::new(FleetStore::new());
+        let cfg = FleetConfig {
+            refresh_secs: 3600,
+            ..FleetConfig::default()
+        };
+        let agents = tend::Store::shared();
+        let (_changes, mailbox_changes) = watch::channel(0_u64);
+        let (commands, receiver) = mpsc::channel(4);
+        let (stop, shutdown) = broadcast::channel(1);
+        let dir = tempfile::tempdir().unwrap();
+        let task = LocalTask {
+            fleet: cfg,
+            store,
+            transitions: agents.subscribe(),
+            agents,
+            backends: Vec::new(),
+            collaboration: tend::collaboration::CollaborationStore::in_memory(
+                tend::collaboration::CollaborationOptions::default(),
+            ),
+            client: tend::ipc::Client::new(dir.path().join("absent.sock")),
+            mailbox_changes,
+            commands: receiver,
+            revision: Arc::new(AtomicU64::new(0)),
+            identity_error: None,
+            shutdown,
+        };
+        let task = tokio::spawn(task.run());
+        let pane = PaneKey {
+            window: WindowKey {
+                session: tend::SessionKey {
+                    endpoint: tend::BackendEndpoint {
+                        host: HostKind::Tmux,
+                        socket: "default".into(),
+                    },
+                    session_id: "$1".into(),
+                },
+                window_id: "@1".into(),
+            },
+            pane_id: "%3".into(),
+        };
+        let read = |expected_node: Option<NodeId>| {
+            let (reply, answer) = oneshot::channel();
+            let command = HostCommand {
+                expected_node,
+                operation: FleetOperation::CollaborationGet {
+                    pane: pane.clone(),
+                    request_id: "dispatch-x".into(),
+                },
+                reply,
+            };
+            (command, answer)
+        };
+        let (pinned, answer) = read(Some(NodeId::generate()));
+        commands.send(pinned).await.unwrap();
+        let refused = answer.await.unwrap().unwrap_err();
+        assert!(refused.contains("requires a remote relay"), "{refused}");
+        let (unpinned, answer) = read(None);
+        commands.send(unpinned).await.unwrap();
+        let served = tokio::time::timeout(Duration::from_secs(5), answer)
+            .await
+            .unwrap()
+            .unwrap();
+        // It reached the local daemon client (absent here), not the refusal.
+        if let Err(error) = served {
+            assert!(!error.contains("requires a remote relay"), "{error}");
+        }
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn saturated_host_queue_rejects_work_without_blocking_other_hosts() {
         let (busy, _busy_rx) = mpsc::channel(1);
@@ -2775,6 +3396,7 @@ mod tests {
         route_host_command(
             &busy,
             HostCommand {
+                expected_node: None,
                 operation: FleetOperation::Refresh,
                 reply,
             },
@@ -2783,6 +3405,7 @@ mod tests {
         route_host_command(
             &busy,
             HostCommand {
+                expected_node: None,
                 operation: FleetOperation::Refresh,
                 reply,
             },
@@ -2792,6 +3415,7 @@ mod tests {
         route_host_command(
             &free,
             HostCommand {
+                expected_node: None,
                 operation: FleetOperation::Refresh,
                 reply,
             },
@@ -2805,6 +3429,7 @@ mod tests {
         route_host_command(
             &free,
             HostCommand {
+                expected_node: None,
                 operation: FleetOperation::Refresh,
                 reply,
             },
@@ -2840,6 +3465,7 @@ mod tests {
         let (reply, receiver) = oneshot::channel();
         (
             HostCommand {
+                expected_node: None,
                 operation: FleetOperation::WorkCommand {
                     args: args.iter().map(ToString::to_string).collect(),
                     stdin: None,
@@ -2879,6 +3505,7 @@ mod tests {
         let (reply, _receiver) = oneshot::channel();
         let passthrough = observe.intercept_work_command(
             HostCommand {
+                expected_node: None,
                 operation: FleetOperation::Refresh,
                 reply,
             },
@@ -2959,6 +3586,9 @@ mod tests {
             panes: Vec::new(),
             sessions: Vec::new(),
             backends: Vec::new(),
+            pipeline_runs: Vec::new(),
+            owned_tasks: Vec::new(),
+            projects: tend::home_board::ProjectObservation::default(),
         };
         let stale_scan = tend::fleet::RemoteSnapshot {
             revision: 1,
@@ -2967,6 +3597,9 @@ mod tests {
             panes: Vec::new(),
             sessions: Vec::new(),
             backends: Vec::new(),
+            pipeline_runs: Vec::new(),
+            owned_tasks: Vec::new(),
+            projects: tend::home_board::ProjectObservation::default(),
         };
 
         let merged = merge_remote_snapshot(Some(current), stale_scan);
@@ -2992,6 +3625,7 @@ mod tests {
             PendingRequest {
                 reply: PendingReply::Command(reply),
                 deadline: now,
+                decision_queue_limit: None,
             },
         )]);
         expire_pending(&mut pending, now, 7);

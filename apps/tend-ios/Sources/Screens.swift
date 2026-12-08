@@ -9,9 +9,10 @@ import UIKit
 /// its cards.
 struct HostSectionView: View {
     let section: HostQueue
+    var filter: TurnFilter = .all
 
     var body: some View {
-        let decisions = PendingDecision.from(section).filter { $0.unanswerable == nil }
+        let decisions = PendingDecision.waiting(section)
         VStack(alignment: .leading, spacing: 10) {
             ForEach(section.unavailable, id: \.self) { reason in
                 Label(String(localized: "\(section.alias): not everything could be read: \(reason)"), systemImage: "exclamationmark.triangle")
@@ -29,8 +30,8 @@ struct HostSectionView: View {
                     .foregroundStyle(TendPalette.orange)
                     .accessibilityIdentifier("undecoded")
             }
-            ForEach(decisions) { decision in
-                DecisionCard(decision: decision)
+            ForEach(decisions.filter { filter.includes($0.turnCategory) }) { decision in
+                DecisionWithChanges(decision: decision)
             }
         }
     }
@@ -96,7 +97,7 @@ struct DeviceSettingsView: View {
 }
 
 enum SidebarItem: Hashable {
-    case home, host(String), settings
+    case home, explore, host(String), settings
 }
 
 struct RootView: View {
@@ -153,12 +154,12 @@ struct RootView: View {
                 HomeView().withAgentDestinations()
             }
             .tabItem { Label(String(localized: "Home"), systemImage: "house") }
-            .badge(model.badgeCount)
+            .badge(model.badgeLabel.map { Text(verbatim: $0) })
             .tag(0)
             NavigationStack {
                 HostsView().withAgentDestinations()
             }
-            .tabItem { Label(String(localized: "Hosts"), systemImage: "server.rack") }
+            .tabItem { Label(String(localized: "Explore"), systemImage: "sidebar.left") }
             .tag(1)
             NavigationStack { DeviceSettingsView() }
                 .tabItem { Label(String(localized: "Settings"), systemImage: "gearshape") }
@@ -170,10 +171,13 @@ struct RootView: View {
         NavigationSplitView {
             List(selection: $selection) {
                 Label(String(localized: "Home"), systemImage: "house")
-                    .badge(model.badgeCount)
+                    .badge(model.badgeLabel.map { Text(verbatim: $0) })
                     .tag(SidebarItem.home)
                     .accessibilityIdentifier("sidebarHome")
-                Section(String(localized: "Hosts")) {
+                Label(String(localized: "Explore"), systemImage: "sidebar.left")
+                    .tag(SidebarItem.explore)
+                    .accessibilityIdentifier("sidebarExplore")
+                Section(String(localized: "Watch")) {
                     if let fleet = model.visibleFleet {
                         ForEach(fleet.ordered) { host in
                             HostRow(host: host)
@@ -201,6 +205,7 @@ struct RootView: View {
             NavigationStack(path: $homePath) {
                 switch selection ?? .home {
                 case .home: HomeView().withAgentDestinations()
+                case .explore: HostsView().withAgentDestinations()
                 case .host(let alias): HostDetailView(alias: alias).withAgentDestinations()
                 case .settings: DeviceSettingsView()
                 }
@@ -228,11 +233,8 @@ struct TendApp: App {
                 // the environment itself (`@EnvironmentObject`).
                 RootView()
                     .environment(model)
-                    // The icon says Your turn's number, as the tab and every
-                    // other client do (COUNTS.md); tendd's pushes carry the
-                    // same number, and the app sets it from its own read
-                    // too, since APNs may drop or reorder updates.
-                    .onChange(of: model.badgeCount) { _, count in
+                    // The icon uses the same full queue total as APNs.
+                    .onChange(of: model.iconBadgeCount) { _, count in
                         if model.notificationsWanted {
                             UNUserNotificationCenter.current().setBadgeCount(count)
                         }

@@ -437,6 +437,11 @@ pub(super) fn unanswerable(
     confirmed: Option<(&str, OffsetDateTime)>,
     now: OffsetDateTime,
 ) -> Option<Unanswerable> {
+    // An FYI needs nobody to answer it: Seen still clears it after its
+    // sender is gone, so it is never folded or closed as unanswerable.
+    if request.fyi {
+        return None;
+    }
     let check = request.subject_check.as_ref()?;
     let since = check.gone_since?;
     (request.needs_human_response()
@@ -502,7 +507,7 @@ fn subjects<'a>(
             continue;
         };
         let subject = match kind {
-            SystemAskKind::Recovery => &parent.to,
+            SystemAskKind::Recovery | SystemAskKind::ReviewHandoff => &parent.to,
             SystemAskKind::ReplyWake => {
                 if parent.source_node_id.is_some() || parent.delegation_parent.is_some() {
                     return None;
@@ -1463,6 +1468,7 @@ impl CollaborationStore {
             let mut row = request.clone();
             row.status = RequestStatus::Declined;
             row.reply = Some(CollaborationReply {
+                submission: None,
                 operator_approval: None,
                 status: RequestStatus::Declined,
                 body: DISMISSED_BODY.to_owned(),
@@ -1532,7 +1538,11 @@ impl CollaborationStore {
         let confirmed = self.subject.snapshot();
         let mut open: Vec<(&CollaborationRequest, Option<Unanswerable>)> = requests
             .values()
-            .filter(|request| request.needs_human_response())
+            .filter(|request| {
+                request.needs_human_response()
+                    && !crate::decision_queue::is_seen_fyi(request)
+                    && super::protected_review::handoff_pending(&requests, request)
+            })
             .map(|request| {
                 let folded = unanswerable(
                     request,
@@ -1548,8 +1558,11 @@ impl CollaborationStore {
         open.sort_by(|(a, fa), (b, fb)| {
             let system =
                 |r: &CollaborationRequest| super::system_asks::system_ask_kind(r).is_some();
+            // Every decision before any FYI, so FYIs never crowd one out of
+            // the page.
             fa.is_some()
                 .cmp(&fb.is_some())
+                .then(a.fyi.cmp(&b.fyi))
                 .then(system(a).cmp(&system(b)))
                 .then(a.created_at.cmp(&b.created_at))
                 .then(a.id.cmp(&b.id))
@@ -1614,3 +1627,6 @@ pub struct FoldedPage {
 #[cfg(test)]
 #[path = "subject_check_tests.rs"]
 mod tests;
+
+#[path = "older_store.rs"]
+mod older_store;

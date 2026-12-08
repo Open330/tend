@@ -22,7 +22,7 @@ pub const REVIEW_CAPABILITY: &str = "review_items_v1";
 /// ([`ReviewStore::record`]).
 pub const REVIEW_RECORD_CAPABILITY: &str = "review_record_v1";
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS review_items (
     id TEXT PRIMARY KEY,
@@ -34,6 +34,13 @@ CREATE TABLE IF NOT EXISTS review_items (
     body TEXT NOT NULL,
     UNIQUE (target_key, generation)
 );
+CREATE TABLE IF NOT EXISTS filed_patches (
+    item_id TEXT PRIMARY KEY REFERENCES review_items(id),
+    evidence TEXT NOT NULL,
+    omissions TEXT NOT NULL,
+    digest TEXT,
+    checkout_digest TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS review_items_open
     ON review_items (disposed_at_ns, requested_at_ns);
 CREATE TABLE IF NOT EXISTS review_events (
@@ -43,7 +50,25 @@ CREATE TABLE IF NOT EXISTS review_events (
     event TEXT NOT NULL,
     actor_kind TEXT NOT NULL
 );
+-- Accepting a Work's latest result closes the Work (`work_accept_done_v1`).
+-- The acceptance and this row are written in one transaction. `phase` is
+-- where tendd got to: 0 nothing written to the Work, 1 Done being written
+-- there (`previous_stage` is what it was), 2 the fence failed after Done
+-- was written and the Work is being put back. `applied_at_ns` is set once
+-- the Work and the outcome agree, so a crash anywhere is finished at the
+-- next start, never lost, applied twice, or left contradicting itself.
+CREATE TABLE IF NOT EXISTS work_closures (
+    item_id TEXT PRIMARY KEY,
+    at_ns INTEGER NOT NULL,
+    applied_at_ns INTEGER,
+    phase INTEGER NOT NULL DEFAULT 0,
+    previous_stage TEXT
+);
 ";
+
+/// Why accepting a result left its Work open: another result was filed on
+/// the Work after it.
+pub const NEWER_RESULT: &str = "a newer result was filed for this task";
 
 const MAX_SUMMARY_BYTES: usize = 1024;
 const MAX_ANCHOR_BYTES: usize = 2048;
@@ -201,6 +226,38 @@ impl DispositionKind {
     }
 }
 
+/// An operator's requested action. Older hosts reject the explicit exception
+/// as an unknown action, and a saved disposition always has its ordinary kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewAction {
+    Accepted,
+    AcceptWithoutCompletePatch,
+    Returned,
+    Withdrawn,
+}
+
+impl ReviewAction {
+    #[must_use]
+    pub fn kind(self) -> DispositionKind {
+        match self {
+            Self::Accepted | Self::AcceptWithoutCompletePatch => DispositionKind::Accepted,
+            Self::Returned => DispositionKind::Returned,
+            Self::Withdrawn => DispositionKind::Withdrawn,
+        }
+    }
+}
+
+impl From<DispositionKind> for ReviewAction {
+    fn from(kind: DispositionKind) -> Self {
+        match kind {
+            DispositionKind::Accepted => Self::Accepted,
+            DispositionKind::Returned => Self::Returned,
+            DispositionKind::Withdrawn => Self::Withdrawn,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewDisposition {
     pub kind: DispositionKind,
@@ -209,6 +266,13 @@ pub struct ReviewDisposition {
     pub at: OffsetDateTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// The person's client key and sender (`decision_submission_v1`), when
+    /// decided through the operator routes with one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission: Option<crate::decision::Submission>,
+    /// The owning host binds these changes in the same transaction as Accept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_patch: Option<crate::review_evidence::filed::AcceptedPatch>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,6 +287,9 @@ pub struct ReviewItem {
     /// Set only by tendd (`work_verify_v1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<crate::work_verify::Verification>,
+    /// Only the reason travels with the card. The evidence endpoint holds the patch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch_incomplete: Option<String>,
     /// What to inspect, in the claimer's words.
     pub summary: String,
     /// Optional caller-supplied pointer to the evidence (a commit, a log
@@ -240,6 +307,57 @@ pub struct ReviewItem {
     pub decision: Option<crate::decision::Decision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disposition: Option<ReviewDisposition>,
+    /// What accepting this result did to its Work (`work_accept_done_v1`).
+    /// Set by tendd, never by a client: `pending` in the transaction that
+    /// records the acceptance, then `done` or `left_open` with the reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_close: Option<WorkClose>,
+    /// Filed on a session, recorded on the Work that session's own launch
+    /// was started for (set by tendd, never by a client).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_by_launch: Option<Box<crate::launch_identity::LaunchBinding>>,
+}
+
+/// A closure not finished yet ([`ReviewStore::pending_work_closes`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingClose {
+    pub item: ReviewItem,
+    pub phase: ClosePhase,
+    /// The Work's stage before Done was written (from `WritingDone` on).
+    pub previous: Option<crate::work::WorkStage>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClosePhase {
+    /// Recorded with the acceptance; nothing written to the Work.
+    Intent,
+    /// Done may have been written to the Work.
+    WritingDone,
+    /// The outcome is `left_open`; the Work's stage is being put back.
+    PuttingBack,
+}
+
+/// Whether accepting a Work-targeted result closed the Work.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkClose {
+    pub state: WorkCloseState,
+    /// Why the Work stayed open (`left_open` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkCloseState {
+    /// Recorded with the acceptance; tendd has not marked the Work yet.
+    Pending,
+    /// The Work is done.
+    Done,
+    /// The acceptance stands, the Work does not close: it is not the Work's
+    /// current result or run any more.
+    LeftOpen,
 }
 
 impl ReviewItem {
@@ -351,6 +469,10 @@ pub enum ReviewError {
     NotFound(String),
     #[error("{0}")]
     Conflict(String),
+    /// A decision sent for another generation of this item; nothing was
+    /// recorded (`decision_submission_v1`).
+    #[error("review {id} is generation {generation}")]
+    Changed { id: String, generation: u64 },
     #[error("review store unavailable: {0}")]
     Unavailable(String),
     #[error("review store: {0}")]
@@ -389,12 +511,14 @@ fn nanos(at: OffsetDateTime) -> i64 {
 #[derive(Clone)]
 pub struct ReviewStore {
     inner: Result<Arc<Mutex<Connection>>, String>,
+    works: Option<crate::dashboard::work_store::SharedWorkStore>,
 }
 
 impl std::fmt::Debug for ReviewStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReviewStore")
             .field("available", &self.inner.is_ok())
+            .field("captures_patches", &self.works.is_some())
             .finish()
     }
 }
@@ -439,6 +563,7 @@ impl ReviewStore {
     pub fn unavailable(reason: impl Into<String>) -> Self {
         Self {
             inner: Err(reason.into()),
+            works: None,
         }
     }
 
@@ -461,6 +586,7 @@ impl ReviewStore {
         }
         Ok(Self {
             inner: Ok(Arc::new(Mutex::new(connection))),
+            works: None,
         })
     }
 
@@ -479,6 +605,69 @@ impl ReviewStore {
         .map_err(|error| ReviewError::Storage(error.to_string()))?
     }
 
+    #[must_use]
+    pub fn with_work_store(mut self, works: crate::dashboard::work_store::SharedWorkStore) -> Self {
+        self.works = Some(works);
+        self
+    }
+
+    pub(crate) async fn capture_patch(
+        &self,
+        new: &NewReview,
+    ) -> Option<crate::review_evidence::filed::FiledPatch> {
+        let ReviewTarget::Work {
+            workspace, work, ..
+        } = &new.target
+        else {
+            return None;
+        };
+        // Review rows are immutable by key and never deleted. The write
+        // transaction still checks for conflicting targets and concurrent filings.
+        if let Some(key) = new.idempotency_key.clone() {
+            let filed = self
+                .with(move |db| {
+                    Ok(db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM review_items WHERE idempotency_key = ?1)",
+                        [key],
+                        |row| row.get::<_, bool>(0),
+                    )?)
+                })
+                .await;
+            if matches!(filed, Ok(true)) {
+                return None;
+            }
+        }
+        let checkout = self
+            .works
+            .as_ref()?
+            .lock()
+            .await
+            .get(&crate::work::WorkIdentity::new(workspace, work))?
+            .plan?
+            .checkout?;
+        checkout.source.as_ref()?;
+        Some(crate::review_evidence::filed::capture(&checkout).await)
+    }
+
+    pub(crate) async fn filed_patch(
+        &self,
+        id: String,
+    ) -> Result<Option<crate::review_evidence::DiffStatus>, ReviewError> {
+        self.with(move |db| {
+            let evidence: Option<String> = db
+                .query_row(
+                    "SELECT evidence FROM filed_patches WHERE item_id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            evidence
+                .map(|body| serde_json::from_str(&body).map_err(Into::into))
+                .transpose()
+        })
+        .await
+    }
+
     /// Record a claim. A retry with the same idempotency key and target
     /// returns the original item; the same key for another target conflicts.
     pub async fn create(&self, new: NewReview) -> Result<ReviewItem, ReviewError> {
@@ -491,9 +680,123 @@ impl ReviewStore {
         new: NewReview,
         verification: Option<crate::work_verify::Verification>,
     ) -> Result<ReviewItem, ReviewError> {
+        self.create_bound(new, verification, None).await
+    }
+
+    /// [`Self::create_verified`], recording that tendd moved the item from
+    /// its session to the Work the session's launch was started for.
+    pub async fn create_bound(
+        &self,
+        new: NewReview,
+        verification: Option<crate::work_verify::Verification>,
+        binding: Option<crate::launch_identity::LaunchBinding>,
+    ) -> Result<ReviewItem, ReviewError> {
+        new.validate()?;
+        let filed = Filing {
+            patch: self.capture_patch(&new).await,
+            new,
+        };
+        self.with(move |connection| {
+            create(
+                connection,
+                filed,
+                verification,
+                binding,
+                OffsetDateTime::now_utc(),
+            )
+        })
+        .await
+    }
+
+    /// File a task agent's turn result, in one transaction with the checks
+    /// that make it stale: nothing is filed when the Work already has this
+    /// or a later turn's result, a result the agent filed itself since the
+    /// turn began, or an acceptance since then. Older open turn results are
+    /// withdrawn in the same transaction.
+    pub async fn create_turn_result(
+        &self,
+        new: NewReview,
+        verification: Option<crate::work_verify::Verification>,
+        binding: Option<crate::launch_identity::LaunchBinding>,
+        claim: TurnClaim,
+    ) -> Result<Option<ReviewItem>, ReviewError> {
+        let patch = self.capture_patch(&new).await;
+        self.file_turn_result(new, verification, binding, claim, patch)
+            .await
+    }
+
+    pub(crate) async fn file_turn_result(
+        &self,
+        new: NewReview,
+        verification: Option<crate::work_verify::Verification>,
+        binding: Option<crate::launch_identity::LaunchBinding>,
+        claim: TurnClaim,
+        patch: Option<crate::review_evidence::filed::FiledPatch>,
+    ) -> Result<Option<ReviewItem>, ReviewError> {
         new.validate()?;
         self.with(move |connection| {
-            create(connection, new, verification, OffsetDateTime::now_utc())
+            create_turn_result(
+                connection,
+                Filing { new, patch },
+                verification,
+                binding,
+                &claim,
+                OffsetDateTime::now_utc(),
+            )
+        })
+        .await
+    }
+
+    /// Withdraw the open turn results (keys under `prefix`) on `work`, or
+    /// only the one with id `only`, in one transaction.
+    pub async fn withdraw_turn_results(
+        &self,
+        work: crate::work::WorkIdentity,
+        prefix: &'static str,
+        only: Option<String>,
+        by: ReviewActor,
+        note: String,
+    ) -> Result<(), ReviewError> {
+        self.with(move |connection| {
+            withdraw_turn_results(
+                connection,
+                &work,
+                prefix,
+                only.as_deref(),
+                &by,
+                &note,
+                OffsetDateTime::now_utc(),
+            )
+        })
+        .await
+    }
+
+    /// [`Self::create_bound`], and in the same transaction an agent's own
+    /// result on a Work withdraws the turn results (keys under `prefix`)
+    /// filed before it. A replay of an existing key changes nothing.
+    pub async fn create_superseding(
+        &self,
+        new: NewReview,
+        verification: Option<crate::work_verify::Verification>,
+        binding: Option<crate::launch_identity::LaunchBinding>,
+        prefix: &'static str,
+        note: String,
+    ) -> Result<ReviewItem, ReviewError> {
+        new.validate()?;
+        let filed = Filing {
+            patch: self.capture_patch(&new).await,
+            new,
+        };
+        self.with(move |connection| {
+            create_superseding(
+                connection,
+                filed,
+                verification,
+                binding,
+                prefix,
+                &note,
+                OffsetDateTime::now_utc(),
+            )
         })
         .await
     }
@@ -576,12 +879,7 @@ impl ReviewStore {
     ) -> Result<ReviewPage, ReviewError> {
         let limit = limit.clamp(1, MAX_LIST_LIMIT);
         self.with(move |connection| {
-            // Target keys are JSON tuples ("work", workspace, work, alias);
-            // matching the encoded prefix selects every alias of this Work
-            // and nothing else (a quote inside a name stays escaped).
-            let mut prefix = serde_json::to_string(&("work", &workspace, &work))?;
-            prefix.pop();
-            prefix.push(',');
+            let prefix = work_key_prefix(&workspace, &work)?;
             let order = if newest { "DESC" } else { "ASC" };
             let mut statement = connection.prepare(&format!(
                 "SELECT body FROM review_items
@@ -662,8 +960,14 @@ impl ReviewStore {
         if let Some(note) = &note {
             bounded("note", note, MAX_NOTE_BYTES, Text::Prose)?;
         }
-        self.with(move |connection| record(connection, new, kind, note, OffsetDateTime::now_utc()))
-            .await
+        let filed = Filing {
+            patch: self.capture_patch(&new).await,
+            new,
+        };
+        self.with(move |connection| {
+            record(connection, filed, kind, note, OffsetDateTime::now_utc())
+        })
+        .await
     }
 
     /// Record a disposition. Repeating the same disposition is idempotent;
@@ -683,13 +987,176 @@ impl ReviewStore {
             dispose(
                 connection,
                 &id,
-                kind,
+                kind.into(),
                 by,
                 note,
-                false,
+                Exact::Kind,
+                true,
                 OffsetDateTime::now_utc(),
             )
             .map(|(item, _)| item)
+        })
+        .await
+    }
+
+    /// Accepted Work results whose closure has not finished, oldest first
+    /// (`work_closures` rows not applied), with where it got to.
+    pub async fn pending_work_closes(&self) -> Result<Vec<PendingClose>, ReviewError> {
+        self.with(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT i.body, c.phase, c.previous_stage FROM work_closures c
+                 JOIN review_items i ON i.id = c.item_id
+                 WHERE c.applied_at_ns IS NULL ORDER BY c.at_ns, c.rowid",
+            )?;
+            let rows = statement.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })?;
+            rows.map(|row| {
+                let (body, phase, previous) = row?;
+                Ok(PendingClose {
+                    item: serde_json::from_str(&body)?,
+                    phase: match phase {
+                        1 => ClosePhase::WritingDone,
+                        2 => ClosePhase::PuttingBack,
+                        _ => ClosePhase::Intent,
+                    },
+                    previous: previous.and_then(|stage| serde_json::from_str(&stage).ok()),
+                })
+            })
+            .collect::<Result<Vec<_>, ReviewError>>()
+        })
+        .await
+    }
+
+    /// Record, before Done is written to the Work, what its stage was: the
+    /// next settle can then put it back whatever happened in between.
+    pub async fn mark_writing_done(
+        &self,
+        id: String,
+        previous: crate::work::WorkStage,
+    ) -> Result<(), ReviewError> {
+        let previous = serde_json::to_string(&previous)?;
+        self.with(move |connection| {
+            connection.execute(
+                "UPDATE work_closures SET phase = 1, previous_stage = ?2
+                 WHERE item_id = ?1 AND applied_at_ns IS NULL AND phase = 0",
+                params![id, previous],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// The Work was put back after a failed fence: the closure is finished.
+    pub async fn mark_put_back(&self, id: String) -> Result<(), ReviewError> {
+        self.with(move |connection| {
+            connection.execute(
+                "UPDATE work_closures SET applied_at_ns = ?2
+                 WHERE item_id = ?1 AND applied_at_ns IS NULL AND phase = 2",
+                params![id, nanos(OffsetDateTime::now_utc())],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Take Clean up's hold on a Work (`work_hold_v1`) only while `accepted`
+    /// is its newest result, accepted and having closed it. Checked and taken
+    /// under the store's connection lock, the one every insertion takes, and
+    /// an insertion on a held Work is refused: no result can land between the
+    /// check and the hold, or while it stands.
+    pub async fn take_hold_if_newest(
+        &self,
+        identity: crate::work::WorkIdentity,
+        accepted: String,
+        ttl: std::time::Duration,
+    ) -> Result<Result<String, String>, ReviewError> {
+        self.with(move |connection| {
+            if newest_on_work(connection, &identity.workspace_id, &identity.work_id)?.as_deref()
+                != Some(accepted.as_str())
+            {
+                return Ok(Err(
+                    "the accepted result is not the task's newest any more".into()
+                ));
+            }
+            let item = load(connection, &accepted)?
+                .ok_or_else(|| ReviewError::NotFound(accepted.clone()))?;
+            let closed = item
+                .disposition
+                .as_ref()
+                .is_some_and(|d| d.kind == DispositionKind::Accepted)
+                && item
+                    .work_close
+                    .as_ref()
+                    .is_some_and(|close| close.state == WorkCloseState::Done);
+            if !closed {
+                return Ok(Err("the result did not close the task".into()));
+            }
+            Ok(crate::work_hold::take(&identity, ttl))
+        })
+        .await
+    }
+
+    /// Whether `id` is still the newest item filed on its Work.
+    pub async fn is_newest_on_work(
+        &self,
+        id: String,
+        workspace: String,
+        work: String,
+    ) -> Result<bool, ReviewError> {
+        self.with(move |connection| {
+            Ok(newest_on_work(connection, &workspace, &work)?.as_deref() == Some(id.as_str()))
+        })
+        .await
+    }
+
+    /// Record what closing an accepted result's Work did. Only a pending
+    /// closure changes; anything else returns the item as it is.
+    pub async fn finish_work_close(
+        &self,
+        id: String,
+        state: WorkCloseState,
+        reason: Option<String>,
+    ) -> Result<ReviewItem, ReviewError> {
+        self.with(move |connection| {
+            finish_work_close(
+                connection,
+                &id,
+                state,
+                reason,
+                false,
+                OffsetDateTime::now_utc(),
+            )
+        })
+        .await
+    }
+
+    /// [`Self::finish_work_close`] recording `done` only while the item is
+    /// still its Work's newest result, checked in the same transaction (the
+    /// current-result fence). A result filed since records `left_open`
+    /// instead. Returns the item and whether the fence held.
+    pub async fn finish_work_done_fenced(
+        &self,
+        id: String,
+    ) -> Result<(ReviewItem, bool), ReviewError> {
+        self.with(move |connection| {
+            let item = finish_work_close(
+                connection,
+                &id,
+                WorkCloseState::Done,
+                None,
+                true,
+                OffsetDateTime::now_utc(),
+            )?;
+            let held = item
+                .work_close
+                .as_ref()
+                .is_some_and(|close| close.state == WorkCloseState::Done);
+            Ok((item, held))
         })
         .await
     }
@@ -702,9 +1169,32 @@ impl ReviewStore {
     pub async fn dispose_exact(
         &self,
         id: String,
-        kind: DispositionKind,
+        kind: impl Into<ReviewAction>,
         by: ReviewActor,
         note: Option<String>,
+    ) -> Result<(ReviewItem, bool), ReviewError> {
+        self.dispose_content(id, kind.into(), by, note, None).await
+    }
+
+    pub(crate) async fn dispose_exact_at_generation(
+        &self,
+        id: String,
+        kind: impl Into<ReviewAction>,
+        by: ReviewActor,
+        note: Option<String>,
+        generation: u64,
+    ) -> Result<(ReviewItem, bool), ReviewError> {
+        self.dispose_content(id, kind.into(), by, note, Some(generation))
+            .await
+    }
+
+    async fn dispose_content(
+        &self,
+        id: String,
+        kind: ReviewAction,
+        by: ReviewActor,
+        note: Option<String>,
+        generation: Option<u64>,
     ) -> Result<(ReviewItem, bool), ReviewError> {
         by.validate_client()?;
         if let Some(note) = &note {
@@ -717,12 +1207,221 @@ impl ReviewStore {
                 kind,
                 by,
                 note,
+                Exact::Content { generation },
                 true,
                 OffsetDateTime::now_utc(),
             )
         })
         .await
     }
+
+    /// [`Self::dispose`] (or, with `exact`, [`Self::dispose_exact`]) where
+    /// the caller says whether a person's acceptance may close the Work:
+    /// tendd passes false for a request from an agent's pane, whatever
+    /// actor it declares.
+    pub async fn dispose_closing(
+        &self,
+        id: String,
+        kind: impl Into<ReviewAction>,
+        by: ReviewActor,
+        note: Option<String>,
+        exact: bool,
+        may_close: bool,
+    ) -> Result<(ReviewItem, bool), ReviewError> {
+        by.validate_client()?;
+        if let Some(note) = &note {
+            bounded("note", note, MAX_NOTE_BYTES, Text::Prose)?;
+        }
+        let kind = kind.into();
+        self.with(move |connection| {
+            dispose(
+                connection,
+                &id,
+                kind,
+                by,
+                note,
+                if exact {
+                    Exact::Content { generation: None }
+                } else {
+                    Exact::Kind
+                },
+                may_close,
+                OffsetDateTime::now_utc(),
+            )
+        })
+        .await
+    }
+
+    /// [`Self::dispose_exact`] for a person's decision sent under a client
+    /// key (`decision_submission_v1`), checked in the same transaction: a
+    /// `generation` other than the item's is [`ReviewError::Changed`]; an
+    /// existing disposition is a replay only when recorded under the same
+    /// key and sender with the same kind and note, anything else a
+    /// conflict. `may_close` as in [`Self::dispose_closing`].
+    #[allow(clippy::too_many_arguments)] // the decision, its submission, and whether it may close
+    pub async fn dispose_submitted(
+        &self,
+        id: String,
+        kind: impl Into<ReviewAction>,
+        by: ReviewActor,
+        note: Option<String>,
+        generation: Option<u64>,
+        submission: crate::decision::Submission,
+        may_close: bool,
+    ) -> Result<(ReviewItem, bool), ReviewError> {
+        by.validate_client()?;
+        if let Some(note) = &note {
+            bounded("note", note, MAX_NOTE_BYTES, Text::Prose)?;
+        }
+        if !submission.valid() {
+            return Err(ReviewError::Invalid("invalid submission".into()));
+        }
+        let kind = kind.into();
+        self.with(move |connection| {
+            dispose(
+                connection,
+                &id,
+                kind,
+                by,
+                note,
+                Exact::Submitted {
+                    generation,
+                    submission,
+                },
+                may_close,
+                OffsetDateTime::now_utc(),
+            )
+        })
+        .await
+    }
+}
+
+/// Clean up holds the Work (`work_hold_v1`): no new result on it until
+/// the hold is released.
+fn refuse_if_held(target: &ReviewTarget) -> Result<(), ReviewError> {
+    if let ReviewTarget::Work {
+        workspace, work, ..
+    } = target
+    {
+        if crate::work_hold::is_held(&crate::work::WorkIdentity::new(
+            workspace.clone(),
+            work.clone(),
+        )) {
+            return Err(ReviewError::Conflict(crate::work_hold::HELD.into()));
+        }
+    }
+    Ok(())
+}
+
+/// Target keys are JSON tuples ("work", workspace, work, alias); matching
+/// this encoded prefix selects every alias of one Work and nothing else (a
+/// quote inside a name stays escaped).
+fn work_key_prefix(workspace: &str, work: &str) -> Result<String, ReviewError> {
+    let mut prefix = serde_json::to_string(&("work", workspace, work))?;
+    prefix.pop();
+    prefix.push(',');
+    Ok(prefix)
+}
+
+/// The id of the newest item filed on one Work, any alias.
+fn newest_on_work(
+    connection: &Connection,
+    workspace: &str,
+    work: &str,
+) -> Result<Option<String>, ReviewError> {
+    let prefix = work_key_prefix(workspace, work)?;
+    Ok(connection
+        .query_row(
+            "SELECT id FROM review_items
+             WHERE substr(target_key, 1, length(?1)) = ?1
+             ORDER BY requested_at_ns DESC, rowid DESC LIMIT 1",
+            params![prefix],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?)
+}
+
+fn finish_work_close(
+    connection: &mut Connection,
+    id: &str,
+    state: WorkCloseState,
+    reason: Option<String>,
+    fenced: bool,
+    now: OffsetDateTime,
+) -> Result<ReviewItem, ReviewError> {
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut item = load(&tx, id)?.ok_or_else(|| ReviewError::NotFound(id.to_owned()))?;
+    let (state, reason) = match (&item.target, fenced) {
+        (
+            ReviewTarget::Work {
+                workspace, work, ..
+            },
+            true,
+        ) if newest_on_work(&tx, workspace, work)?.as_deref() != Some(id) => {
+            (WorkCloseState::LeftOpen, Some(NEWER_RESULT.to_owned()))
+        }
+        _ => (state, reason),
+    };
+    let row: Option<(Option<i64>, i64)> = tx
+        .query_row(
+            "SELECT applied_at_ns, phase FROM work_closures WHERE item_id = ?1",
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    // Not pending (never was, or already finished), or already decided and
+    // being put back: what is recorded stands.
+    let Some((None, phase)) = row else {
+        return Ok(item);
+    };
+    if phase == 2 {
+        return Ok(item);
+    }
+    item.work_close = Some(WorkClose {
+        state,
+        reason,
+        at: now,
+    });
+    tx.execute(
+        "UPDATE review_items SET body = ?2 WHERE id = ?1",
+        params![id, serde_json::to_string(&item)?],
+    )?;
+    // Left open after Done was written to the Work: finished only once the
+    // Work is put back (`mark_put_back`).
+    if state == WorkCloseState::LeftOpen && phase == 1 {
+        tx.execute(
+            "UPDATE work_closures SET phase = 2 WHERE item_id = ?1",
+            params![id],
+        )?;
+    } else {
+        tx.execute(
+            "UPDATE work_closures SET applied_at_ns = ?2 WHERE item_id = ?1",
+            params![id, nanos(now)],
+        )?;
+    }
+    let event = match state {
+        WorkCloseState::Done => "work_done",
+        WorkCloseState::LeftOpen | WorkCloseState::Pending => "work_left_open",
+    };
+    tx.execute(
+        "INSERT INTO review_events (item_id, at_ns, event, actor_kind) VALUES (?1, ?2, ?3, 'policy')",
+        params![id, nanos(now), event],
+    )?;
+    tx.commit()?;
+    Ok(item)
+}
+
+/// How an existing disposition must match for a new one to be a replay.
+enum Exact {
+    /// The same kind.
+    Kind,
+    /// The same kind and note.
+    Content { generation: Option<u64> },
+    /// The same kind, note and submission; and the item at `generation`.
+    Submitted {
+        generation: Option<u64>,
+        submission: crate::decision::Submission,
+    },
 }
 
 /// Create the database owner-only, or tighten an existing one, through the
@@ -790,13 +1489,57 @@ fn load(connection: &Connection, id: &str) -> Result<Option<ReviewItem>, ReviewE
         .transpose()
 }
 
+struct Filing {
+    new: NewReview,
+    patch: Option<crate::review_evidence::filed::FiledPatch>,
+}
+
+fn accepted_patch(
+    tx: &rusqlite::Transaction<'_>,
+    item: &ReviewItem,
+    action: ReviewAction,
+) -> Result<Option<crate::review_evidence::filed::AcceptedPatch>, ReviewError> {
+    if action.kind() != DispositionKind::Accepted {
+        return Ok(None);
+    }
+    let row: Option<(Option<String>, String, Option<String>)> = tx
+        .query_row(
+            "SELECT digest, checkout_digest, json_extract(evidence, '$.base_revision') FROM filed_patches WHERE item_id = ?1",
+            [&item.id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((digest, checkout_digest, base_revision)) = row else {
+        return Ok(None);
+    };
+    let incomplete = item.patch_incomplete.clone();
+    if digest.is_none()
+        && (action != ReviewAction::AcceptWithoutCompletePatch || incomplete.is_none())
+    {
+        return Err(ReviewError::Invalid(
+            "Patch incomplete. Review the omissions and confirm Accept without a complete patch."
+                .into(),
+        ));
+    }
+    Ok(Some(crate::review_evidence::filed::AcceptedPatch {
+        digest,
+        base_revision,
+        incomplete,
+        generation: item.generation,
+        checkout_digest,
+    }))
+}
+
 fn create(
     connection: &mut Connection,
-    new: NewReview,
+    filing: Filing,
     verification: Option<crate::work_verify::Verification>,
+    binding: Option<crate::launch_identity::LaunchBinding>,
     now: OffsetDateTime,
 ) -> Result<ReviewItem, ReviewError> {
+    let new = &filing.new;
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    refuse_if_held(&new.target)?;
     if let Some(key) = &new.idempotency_key {
         let existing: Option<String> = tx
             .query_row(
@@ -816,6 +1559,19 @@ fn create(
             return Ok(item);
         }
     }
+    let item = insert(&tx, filing, verification, binding, now)?;
+    tx.commit()?;
+    Ok(item)
+}
+
+fn insert(
+    tx: &rusqlite::Transaction<'_>,
+    filing: Filing,
+    verification: Option<crate::work_verify::Verification>,
+    binding: Option<crate::launch_identity::LaunchBinding>,
+    now: OffsetDateTime,
+) -> Result<ReviewItem, ReviewError> {
+    let Filing { new, patch } = filing;
     let target_key = new.target.key();
     let previous: i64 = tx.query_row(
         "SELECT COALESCE(MAX(generation), 0) FROM review_items WHERE target_key = ?1",
@@ -827,6 +1583,12 @@ fn create(
         target: new.target,
         generation: u64::try_from(previous).unwrap_or(0) + 1,
         verification,
+        patch_incomplete: patch.as_ref().and_then(|p| match &p.evidence {
+            crate::review_evidence::DiffStatus::Unavailable { message, .. } => {
+                Some(message.clone())
+            }
+            crate::review_evidence::DiffStatus::Available { .. } => None,
+        }),
         summary: new.summary,
         anchor: new.anchor,
         idempotency_key: new.idempotency_key,
@@ -836,6 +1598,8 @@ fn create(
             .decision
             .and_then(crate::decision::Decision::into_option),
         disposition: None,
+        work_close: None,
+        bound_by_launch: binding.map(Box::new),
     };
     tx.execute(
         "INSERT INTO review_items
@@ -854,19 +1618,215 @@ fn create(
         "INSERT INTO review_events (item_id, at_ns, event, actor_kind) VALUES (?1, ?2, 'requested', ?3)",
         params![item.id, nanos(now), item.requested_by.kind.as_str()],
     )?;
+    if let Some(patch) = patch {
+        let digest = match &patch.evidence {
+            crate::review_evidence::DiffStatus::Available { patch_digest, .. } => {
+                patch_digest.as_deref()
+            }
+            crate::review_evidence::DiffStatus::Unavailable { .. } => None,
+        };
+        tx.execute("INSERT INTO filed_patches (item_id, evidence, omissions, digest, checkout_digest) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![item.id, serde_json::to_string(&patch.evidence)?, serde_json::to_string(&patch.omissions)?, digest, patch.checkout_digest])?;
+    }
+    Ok(item)
+}
+
+/// What a turn result's transaction holds it to ([`crate::turn_result`]).
+#[derive(Debug, Clone)]
+pub struct TurnClaim {
+    /// When the turn's prompt was submitted.
+    pub began: OffsetDateTime,
+    /// The idempotency-key prefix every turn result carries.
+    pub prefix: &'static str,
+    /// Orders turn results: a later turn's key sorts after.
+    pub ended: i128,
+}
+
+fn turn_end(item: &ReviewItem, prefix: &str) -> Option<i128> {
+    item.idempotency_key
+        .as_deref()?
+        .strip_prefix(prefix)?
+        .rsplit(':')
+        .next()?
+        .parse()
+        .ok()
+}
+
+fn work_items(
+    tx: &rusqlite::Transaction<'_>,
+    workspace: &str,
+    work: &str,
+) -> Result<Vec<ReviewItem>, ReviewError> {
+    let prefix = work_key_prefix(workspace, work)?;
+    let mut statement =
+        tx.prepare("SELECT body FROM review_items WHERE substr(target_key, 1, length(?1)) = ?1")?;
+    let rows = statement.query_map(params![prefix], |row| row.get::<_, String>(0))?;
+    rows.map(|body| Ok(serde_json::from_str(&body?)?)).collect()
+}
+
+/// Withdraw `items` in `tx` (open ones only), as tend.
+fn withdraw_in(
+    tx: &rusqlite::Transaction<'_>,
+    items: impl IntoIterator<Item = ReviewItem>,
+    by: &ReviewActor,
+    note: &str,
+    now: OffsetDateTime,
+) -> Result<(), ReviewError> {
+    for mut item in items.into_iter().filter(ReviewItem::is_open) {
+        item.disposition = Some(ReviewDisposition {
+            kind: DispositionKind::Withdrawn,
+            by: by.clone(),
+            at: now,
+            note: Some(note.to_owned()),
+            submission: None,
+            accepted_patch: None,
+        });
+        tx.execute(
+            "UPDATE review_items SET disposed_at_ns = ?2, body = ?3 WHERE id = ?1",
+            params![item.id, nanos(now), serde_json::to_string(&item)?],
+        )?;
+        tx.execute(
+            "INSERT INTO review_events (item_id, at_ns, event, actor_kind) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                item.id,
+                nanos(now),
+                DispositionKind::Withdrawn.as_str(),
+                by.kind.as_str()
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// [`ReviewStore::create_turn_result`] in one transaction.
+fn create_turn_result(
+    connection: &mut Connection,
+    filing: Filing,
+    verification: Option<crate::work_verify::Verification>,
+    binding: Option<crate::launch_identity::LaunchBinding>,
+    claim: &TurnClaim,
+    now: OffsetDateTime,
+) -> Result<Option<ReviewItem>, ReviewError> {
+    let new = &filing.new;
+    let ReviewTarget::Work {
+        workspace, work, ..
+    } = &new.target
+    else {
+        return Ok(None);
+    };
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    refuse_if_held(&new.target)?;
+    let items = work_items(&tx, workspace, work)?;
+    let superseded = items.iter().any(|item| match turn_end(item, claim.prefix) {
+        // A result of this turn or a later one is already there.
+        Some(ended) => ended >= claim.ended,
+        // The agent reported its own result since the turn began, or the
+        // person accepted one (the Work closed or is closing).
+        None => item.requested_at >= claim.began,
+    }) || items.iter().any(|item| {
+        item.disposition
+            .as_ref()
+            .is_some_and(|d| d.kind == DispositionKind::Accepted && d.at >= claim.began)
+    });
+    if superseded {
+        return Ok(None);
+    }
+    let by = new.requested_by.clone();
+    let item = insert(&tx, filing, verification, binding, now)?;
+    let older = items
+        .into_iter()
+        .filter(|old| turn_end(old, claim.prefix).is_some());
+    withdraw_in(&tx, older, &by, "replaced by the agent's next turn", now)?;
+    tx.commit()?;
+    Ok(Some(item))
+}
+
+/// [`ReviewStore::withdraw_turn_results`] in one transaction.
+fn withdraw_turn_results(
+    connection: &mut Connection,
+    work: &crate::work::WorkIdentity,
+    prefix: &str,
+    only: Option<&str>,
+    by: &ReviewActor,
+    note: &str,
+    now: OffsetDateTime,
+) -> Result<(), ReviewError> {
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let open = work_items(&tx, &work.workspace_id, &work.work_id)?
+        .into_iter()
+        .filter(|item| turn_end(item, prefix).is_some())
+        .filter(|item| only.is_none_or(|id| item.id == id));
+    withdraw_in(&tx, open, by, note, now)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// [`ReviewStore::create_superseding`] in one transaction.
+fn create_superseding(
+    connection: &mut Connection,
+    filing: Filing,
+    verification: Option<crate::work_verify::Verification>,
+    binding: Option<crate::launch_identity::LaunchBinding>,
+    prefix: &str,
+    note: &str,
+    now: OffsetDateTime,
+) -> Result<ReviewItem, ReviewError> {
+    let new = &filing.new;
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    refuse_if_held(&new.target)?;
+    if let Some(key) = &new.idempotency_key {
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT body FROM review_items WHERE idempotency_key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(body) = existing {
+            // A replay: the original stands and nothing else changes.
+            let item: ReviewItem = serde_json::from_str(&body)?;
+            if item.target != new.target {
+                return Err(ReviewError::Conflict(format!(
+                    "idempotency key {key:?} already names review {} for another target",
+                    item.id
+                )));
+            }
+            return Ok(item);
+        }
+    }
+    let item = insert(&tx, filing, verification, binding, now)?;
+    let own_result =
+        item.requested_by.kind == ActorKind::Agent && turn_end(&item, prefix).is_none();
+    if let (
+        true,
+        ReviewTarget::Work {
+            workspace, work, ..
+        },
+    ) = (own_result, &item.target)
+    {
+        // The agent's own result replaces the turn results filed before it,
+        // never a later turn's.
+        let older = work_items(&tx, workspace, work)?
+            .into_iter()
+            .filter(|old| old.id != item.id && old.requested_at < item.requested_at)
+            .filter(|old| turn_end(old, prefix).is_some());
+        withdraw_in(&tx, older, &item.requested_by, note, now)?;
+    }
     tx.commit()?;
     Ok(item)
 }
 
 fn record(
     connection: &mut Connection,
-    new: NewReview,
+    filing: Filing,
     kind: DispositionKind,
     note: Option<String>,
     now: OffsetDateTime,
 ) -> Result<ReviewItem, ReviewError> {
+    let new = &filing.new;
     let by = new.requested_by.clone();
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    refuse_if_held(&new.target)?;
     let key = new.idempotency_key.clone().unwrap_or_default();
     let existing: Option<String> = tx
         .query_row(
@@ -895,52 +1855,16 @@ fn record(
         }
         item
     } else {
-        let target_key = new.target.key();
-        let previous: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(generation), 0) FROM review_items WHERE target_key = ?1",
-            params![target_key],
-            |row| row.get(0),
-        )?;
-        let item = ReviewItem {
-            id: format!("rv_{}", uuid::Uuid::new_v4().simple()),
-            target: new.target,
-            generation: u64::try_from(previous).unwrap_or(0) + 1,
-            verification: None,
-            summary: new.summary,
-            anchor: new.anchor,
-            idempotency_key: new.idempotency_key,
-            requested_at: now,
-            requested_by: new.requested_by,
-            decision: new
-                .decision
-                .and_then(crate::decision::Decision::into_option),
-            disposition: None,
-        };
-        tx.execute(
-            "INSERT INTO review_items
-                   (id, target_key, generation, idempotency_key, requested_at_ns, body)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                item.id,
-                target_key,
-                i64::try_from(item.generation).unwrap_or(i64::MAX),
-                item.idempotency_key,
-                nanos(now),
-                serde_json::to_string(&item)?,
-            ],
-        )?;
-        tx.execute(
-                "INSERT INTO review_events (item_id, at_ns, event, actor_kind) VALUES (?1, ?2, 'requested', ?3)",
-                params![item.id, nanos(now), item.requested_by.kind.as_str()],
-            )?;
-        item
+        insert(&tx, filing, None, None, now)?
     };
     let actor_kind = by.kind;
     item.disposition = Some(ReviewDisposition {
+        accepted_patch: accepted_patch(&tx, &item, kind.into())?,
         kind,
         by,
         at: now,
         note,
+        submission: None,
     });
     tx.execute(
         "UPDATE review_items SET disposed_at_ns = ?2, body = ?3 WHERE id = ?1",
@@ -958,17 +1882,36 @@ fn record(
 fn dispose(
     connection: &mut Connection,
     id: &str,
-    kind: DispositionKind,
+    action: ReviewAction,
     by: ReviewActor,
     note: Option<String>,
-    exact: bool,
+    exact: Exact,
+    may_close: bool,
     now: OffsetDateTime,
 ) -> Result<(ReviewItem, bool), ReviewError> {
+    let kind = action.kind();
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut item = load(&tx, id)?.ok_or_else(|| ReviewError::NotFound(id.to_owned()))?;
     if let Some(existing) = &item.disposition {
-        if existing.kind == kind && (!exact || existing.note == note) {
+        let same = match &exact {
+            Exact::Kind => existing.kind == kind,
+            Exact::Content { .. } => existing.kind == kind && existing.note == note,
+            Exact::Submitted { submission, .. } => {
+                existing.kind == kind
+                    && existing.note == note
+                    && existing.submission.as_ref().is_some_and(|recorded| {
+                        recorded.key == submission.key && recorded.actor == submission.actor
+                    })
+            }
+        };
+        if same {
             return Ok((item, true));
+        }
+        if matches!(exact, Exact::Submitted { .. }) {
+            return Err(ReviewError::Conflict(format!(
+                "review {id} is already {}",
+                existing.kind.as_str()
+            )));
         }
         if existing.kind == kind {
             return Err(ReviewError::Conflict(format!(
@@ -981,13 +1924,62 @@ fn dispose(
             existing.kind.as_str()
         )));
     }
+    let submission = match exact {
+        Exact::Submitted {
+            generation: Some(seen),
+            ..
+        }
+        | Exact::Content {
+            generation: Some(seen),
+        } if seen != item.generation => {
+            return Err(ReviewError::Changed {
+                id: id.to_owned(),
+                generation: item.generation,
+            });
+        }
+        Exact::Submitted { submission, .. } => Some(submission),
+        Exact::Kind | Exact::Content { .. } => None,
+    };
     let actor_kind = by.kind;
     item.disposition = Some(ReviewDisposition {
+        accepted_patch: accepted_patch(&tx, &item, action)?,
         kind,
         by,
         at: now,
         note,
+        submission,
     });
+    // A person accepting a Work's result closes the Work, in this same
+    // transaction: only its newest result, so an older review never closes
+    // newer work.
+    if let (
+        true,
+        DispositionKind::Accepted,
+        ActorKind::User,
+        ReviewTarget::Work {
+            workspace, work, ..
+        },
+    ) = (may_close, kind, actor_kind, &item.target)
+    {
+        let newest = newest_on_work(&tx, workspace, work)?;
+        item.work_close = Some(if newest.as_deref() == Some(id) {
+            tx.execute(
+                "INSERT OR IGNORE INTO work_closures (item_id, at_ns) VALUES (?1, ?2)",
+                params![id, nanos(now)],
+            )?;
+            WorkClose {
+                state: WorkCloseState::Pending,
+                reason: None,
+                at: now,
+            }
+        } else {
+            WorkClose {
+                state: WorkCloseState::LeftOpen,
+                reason: Some(NEWER_RESULT.into()),
+                at: now,
+            }
+        });
+    }
     tx.execute(
         "UPDATE review_items SET disposed_at_ns = ?2, body = ?3 WHERE id = ?1",
         params![id, nanos(now), serde_json::to_string(&item)?],
@@ -1023,6 +2015,107 @@ mod tests {
             },
             decision: None,
         }
+    }
+
+    #[tokio::test]
+    async fn older_marks_only_standalone_non_blocking_results_reviewed() {
+        use crate::collaboration::{
+            older::{self, Fence, Kind, OnHost, Status},
+            CollaborationOptions, CollaborationStore,
+        };
+        let reviews = ReviewStore::in_memory();
+        let items = reviews
+            .with(|connection| {
+                let at = OffsetDateTime::now_utc() - time::Duration::days(4);
+                let plain = create(
+                    connection,
+                    Filing {
+                        new: claim(session("standalone"), None),
+                        patch: None,
+                    },
+                    None,
+                    None,
+                    at,
+                )?;
+                let mut options = claim(session("decision"), None);
+                options.decision = Some(crate::decision::Decision {
+                    options: vec!["Deploy".into()],
+                    ..crate::decision::Decision::default()
+                });
+                let blocking = create(
+                    connection,
+                    Filing {
+                        new: options,
+                        patch: None,
+                    },
+                    None,
+                    None,
+                    at,
+                )?;
+                Ok([plain, blocking])
+            })
+            .await
+            .unwrap();
+        let collaboration = CollaborationStore::in_memory(CollaborationOptions::default());
+        let registry = crate::state::Store::default();
+        let request = OnHost {
+            node_id: None,
+            items: items
+                .iter()
+                .map(|item| Fence {
+                    id: item.id.clone(),
+                    kind: Kind::Result,
+                    generation: item.generation,
+                })
+                .collect(),
+            confirm: false,
+            actor: "operator".into(),
+            surface: "web".into(),
+        };
+        let read = |confirm| {
+            older::on_host(
+                &collaboration,
+                &registry,
+                &reviews,
+                OnHost {
+                    confirm,
+                    ..request.clone()
+                },
+            )
+        };
+        let preview = read(false).await.unwrap();
+        assert_eq!(preview[0].status, Status::Eligible);
+        assert_eq!(preview[1].status, Status::Kept);
+        assert!(reviews.get(items[0].id.clone()).await.unwrap().is_open());
+        let result = read(true).await.unwrap();
+        assert_eq!(result[0].status, Status::Removed);
+        assert_eq!(result[1].status, Status::Kept);
+        // A retry can recover the owner's durable receipt after a lost reply.
+        assert_eq!(read(true).await.unwrap(), result);
+        let unreadable = ReviewStore::unavailable("fixture");
+        let retry = older::on_host(
+            &collaboration,
+            &registry,
+            &unreadable,
+            OnHost {
+                confirm: true,
+                ..request
+            },
+        )
+        .await
+        .unwrap();
+        assert!(retry
+            .iter()
+            .all(|receipt| receipt.status == Status::Unconfirmed));
+        let recorded = reviews.get(items[0].id.clone()).await.unwrap();
+        assert!(recorded.work_close.is_none());
+        let disposition = recorded.disposition.unwrap();
+        assert_eq!(disposition.kind, DispositionKind::Withdrawn);
+        assert_eq!(
+            disposition.note.as_deref(),
+            Some("Marked reviewed in Older.")
+        );
+        assert!(reviews.get(items[1].id.clone()).await.unwrap().is_open());
     }
 
     fn page(open_only: bool, limit: usize, offset: usize) -> ReviewQuery {

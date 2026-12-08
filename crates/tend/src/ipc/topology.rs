@@ -208,6 +208,12 @@ impl CollaborationTopology {
         ),
         collaboration::CollaborationError,
     > {
+        // An exact session pin is exclusive: that session or nothing, never
+        // a slot, a pane holder or a pending pane.
+        if target.starts_with("session:") {
+            return collaboration::resolve_target(sender, target, &self.participants, scope)
+                .map(|recipient| (recipient, None));
+        }
         if let Some(resolved) =
             collaboration::resolve_slot_path(sender, target, &self.participants, &self.panes)
         {
@@ -240,6 +246,9 @@ impl CollaborationTopology {
         target: &str,
         scope: crate::config::CollaborationScope,
     ) -> Result<collaboration::Participant, collaboration::CollaborationError> {
+        if target.starts_with("session:") {
+            return collaboration::resolve_target(sender, target, &self.participants, scope);
+        }
         collaboration::resolve_target(sender, target, &self.participants, scope).or_else(|error| {
             collaboration::resolve_pending_pane_target(
                 sender,

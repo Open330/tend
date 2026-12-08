@@ -1,6 +1,7 @@
 // The choice an agent is waiting on, answered from Home: the question and
 // options read off its screen, an option sent by its number, or the
 // person's own words through a "Type something" option.
+import AppKit
 import SwiftUI
 
 /// What an agent waiting on the person takes, decided by what is on its
@@ -57,6 +58,25 @@ struct FleetChoicePanel<Fallback: View>: View {
     /// flight: swapping bodies mid-read cancelled the read, and the
     /// cancellation showed as an error and started the read over.
     var body: some View {
+        if Self.providerWait(hosted) {
+            FleetProviderPermissionPanel(model: model, hosted: hosted)
+        } else {
+            paneChoice
+        }
+    }
+
+    static func providerWait(_ hosted: TendHostedAgent) -> Bool {
+        if hosted.pane?.workID?.hasPrefix("TASK-") == true, hosted.agent.awaitingReply == nil {
+            return true
+        }
+        guard let message = hosted.agent.lastNotification else { return false }
+        return message.hasPrefix("Open the agent to answer")
+            || message == "Provider permission requested"
+            || message.hasPrefix("Claude approval required:")
+            || message.hasPrefix("codex permission:")
+    }
+
+    private var paneChoice: some View {
         Group {
             if dialog != nil || hosted.agent.state == "waiting_choice" {
                 choiceBody
@@ -105,6 +125,7 @@ struct FleetChoicePanel<Fallback: View>: View {
                                 if dialog.isMultipleSelection {
                                     Image(systemName: multiSelection.contains(option.number) ? "checkmark.square.fill" : "square")
                                         .foregroundStyle(multiSelection.contains(option.number) ? Color.accentColor : Color.secondary)
+                                        .accessibilityHidden(true)
                                 }
                                 Text("\(option.number)")
                                     .font(TendType.label.weight(.semibold).monospacedDigit())
@@ -129,6 +150,7 @@ struct FleetChoicePanel<Fallback: View>: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityAddTraits(dialog.isMultipleSelection && multiSelection.contains(option.number) ? .isSelected : [])
                         .background((dialog.isMultipleSelection && multiSelection.contains(option.number) ? Color.accentColor : Color.secondary).opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                         .disabled(sending)
                     }
@@ -184,10 +206,6 @@ struct FleetChoicePanel<Fallback: View>: View {
                             .disabled(sending || ownWordsAreStale || ownWords.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 }
-            } else if !loading {
-                Text("No numbered choice is on screen. Open the pane to see what it is asking.")
-                    .font(TendType.meta)
-                    .foregroundStyle(.secondary)
             }
             if sending {
                 ProgressView().controlSize(.small)
@@ -348,6 +366,69 @@ struct FleetChoicePanel<Fallback: View>: View {
 /// Another agent in the same unit that waits on the person: who it is, what
 /// it asks, and its own answer, so one unit with several asking agents does
 /// not hide all but the first.
+struct FleetProviderPermissionPanel: View {
+    let model: AppModel
+    let hosted: TendHostedAgent
+    @State private var approvals: [TendProviderApproval] = []
+    @State private var resolved: Set<String> = []
+    @State private var sending: Set<String> = []
+    @State private var problem: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(approvals.filter { !resolved.contains($0.id) }) { approval in
+                Label("Permission requested", systemImage: "hand.raised")
+                    .font(TendType.label.weight(.semibold))
+                DisclosureGroup {
+                    Text(verbatim: approval.detail)
+                        .font(TendType.detail.monospaced())
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                } label: { Text(verbatim: approval.tool) }
+                HStack {
+                    Button("Allow once") { Task { await resolve(approval, choice: .allowOnce) } }
+                        .buttonStyle(.tendPrimary)
+                    Button("Deny") { Task { await resolve(approval, choice: .deny) } }
+                        .buttonStyle(.tendSecondary)
+                }
+                .disabled(sending.contains(approval.id))
+            }
+            if let problem {
+                Text(problem).font(TendType.detail).foregroundStyle(.secondary)
+            } else if approvals.contains(where: { resolved.contains($0.id) }) {
+                Text("Sent to the agent.").font(TendType.detail).foregroundStyle(.secondary)
+            }
+        }
+        .task(id: hosted.id) {
+            guard hosted.host.local else { return }
+            while !Task.isCancelled {
+                if let queue = try? await model.client.decisionQueue() {
+                    approvals = queue.items.flatMap { item -> [TendProviderApproval] in
+                        guard case .agentWaiting(let waiting) = item,
+                              waiting.sessionID == hosted.agent.agentSessionID else { return [] }
+                        return waiting.providerApprovals ?? []
+                    }
+                } else {
+                    approvals = []
+                }
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+    }
+
+    private func resolve(_ approval: TendProviderApproval, choice: TendProviderApproval.Choice) async {
+        guard sending.insert(approval.id).inserted else { return }
+        defer { sending.remove(approval.id) }
+        do {
+            try await model.client.resolvePermission(approval, choice: choice)
+            resolved.insert(approval.id)
+            problem = nil
+        } catch {
+            problem = error.localizedDescription
+        }
+    }
+}
+
 struct FleetWaitingAgent<Answer: View>: View {
     @ObservedObject var model: AppModel
     let hosted: TendHostedAgent
@@ -361,23 +442,94 @@ struct FleetWaitingAgent<Answer: View>: View {
                 TendAgentLogo(kind: hosted.agent.kind, size: 15)
                 Text(FleetBoard.owner(hosted))
                     .font(TendType.body.weight(.medium))
-                Spacer(minLength: 4)
-                Button("Open") { open(hosted) }
-                    .buttonStyle(.tendSecondary)
-                    .controlSize(.small)
             }
             Text(FleetBoard.question(for: hosted.agent, now: .now))
                 .font(TendType.body)
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
             FleetAskedContext(agent: hosted.agent)
-            if hosted.pane != nil, ["waiting_input", "waiting_choice"].contains(hosted.agent.state) {
+            if FleetBlockerAction.canControl(hosted, model: model)
+                   || (model.isConnected && hosted.host.local && FleetChoicePanel<Answer>.providerWait(hosted)),
+               hosted.pane != nil || FleetChoicePanel<Answer>.providerWait(hosted),
+               ["waiting_input", "waiting_choice"].contains(hosted.agent.state) {
                 FleetChoicePanel(model: model, hosted: hosted, fallback: answer)
                     .id(hosted.id)
+            } else if FleetBlockerAction.canControl(hosted, model: model) {
+                answer()
             }
+            FleetBlockerAction(model: model, hosted: hosted, open: open)
         }
         .padding(10)
         .background(Color.orange.opacity(0.07), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+}
+
+/// Open the exact live pane when this Mac can control it. A snapshot from
+/// an observe-only host still carries a usable address for another client.
+struct FleetBlockerAction: View {
+    @ObservedObject var model: AppModel
+    let hosted: TendHostedAgent
+    let open: (TendHostedAgent) -> Void
+    @State private var copiedTarget: String?
+
+    @MainActor
+    static func canControl(_ hosted: TendHostedAgent, model: AppModel) -> Bool {
+        guard model.isConnected,
+              let id = TendAgentAttentionCenter.paneIdentity(for: hosted),
+              let live = model.executionSnapshot.watchPane(id: id),
+              live.agent?.agentSessionID == hosted.agent.agentSessionID else { return false }
+        return TendNotificationActions.replyBlocker(live) == nil
+    }
+
+    var body: some View {
+        let agent = hosted.agent
+        let status = agent.status
+        let isWaiting = ["waiting_input", "waiting_choice"].contains(agent.state)
+        let providerPrompt = isWaiting && FleetChoicePanel<EmptyView>.providerWait(hosted)
+        let note = isWaiting ? agent.lastNotification ?? "" : ""
+        let handoff = BlockerHandoff(
+            state: agent.state, status: status.isLimited ? "limited" : agent.awaitingReply == nil ? nil : "asked",
+            note: note, providerPrompt: providerPrompt
+        )
+        VStack(alignment: .leading, spacing: 6) {
+            Text(handoff.instruction).font(TendType.meta)
+            if Self.canControl(hosted, model: model) {
+                if status.isLimited {
+                    TendAgentPrimaryActionButton(model: model, target: TendAgentActionTarget(hosted))
+                }
+                if TendDialogHandoff.isProviderDialog(hosted) {
+                    // The provider draws this dialog in its terminal: go
+                    // there typing, and back to the task once it is
+                    // answered (C9-B).
+                    Button("Answer in Agent") { model.answerProviderDialog(hosted) }
+                        .buttonStyle(.tendPrimary)
+                        .help("Open the agent's terminal at the dialog, ready to type; Tend returns to the task when it is answered")
+                        .accessibilityIdentifier("tend.task.answerDialog")
+                } else {
+                    Button("Open Pane") { open(hosted) }
+                        .buttonStyle(.tendSecondary)
+                        .help("Use Click to Type to enter interactive mode")
+                }
+            } else if hosted.pane == nil, hosted.host.local, model.isConnected {
+                Button("Open Agent") { open(hosted) }
+                    .buttonStyle(.tendSecondary)
+            } else if let address = BlockerHandoff.target(
+                hosted.host.alias, agent.agentSessionID, hosted.pane?.endpointSocket ?? agent.tmuxSocket,
+                hosted.pane?.paneID ?? agent.pane
+            ) {
+                Text("Use a terminal on the target host.")
+                    .font(TendType.meta)
+                    .foregroundStyle(.secondary)
+                Text(verbatim: address)
+                    .font(TendType.meta.monospaced())
+                    .textSelection(.enabled)
+                Button(copiedTarget == address ? "Target Copied" : "Copy Target") {
+                    NSPasteboard.general.clearContents()
+                    if NSPasteboard.general.setString(address, forType: .string) { copiedTarget = address }
+                }
+                .buttonStyle(.tendSecondary)
+            }
+        }
     }
 }
 

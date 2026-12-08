@@ -621,6 +621,10 @@ mod tests {
             system_ask: None,
             subject_check: None,
             subject_bindings: std::collections::BTreeMap::default(),
+            fyi: false,
+            seen: None,
+            waiting_on_you: None,
+            source_wait_since: None,
             closure: None,
             user_authorized: false,
             task_contract: None,
@@ -659,9 +663,11 @@ mod tests {
             wake_delivery: None,
             notified_at: None,
             wake_prompt_observed_at: None,
+            protected_review: None,
             reply_notified_at: None,
             reply_read_at: None,
             reply_wake: None,
+            execution_observation: None,
             reply: None,
             withdrew_reply_wakes: Vec::new(),
             rebound_from: Vec::new(),
@@ -830,6 +836,7 @@ mod tests {
         first.created_at = now - time::Duration::minutes(5);
         first.status = RequestStatus::Completed;
         first.reply = Some(CollaborationReply {
+            submission: None,
             operator_approval: None,
             report: None,
             status: RequestStatus::Completed,

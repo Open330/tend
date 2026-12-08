@@ -4,8 +4,8 @@ import SwiftUI
 // The launch decision, checklist evaluation, and other pure pieces live in
 // OnboardingLogic.swift; this file is the Welcome window itself.
 
-/// Attached to the workbench root in `TendApp`: opens the Welcome window on
-/// the first launch, or What's New after an upgrade, once the workbench has
+/// Attached to the workbench root in `TendApp`: opens What's New after an
+/// upgrade (a first launch opens nothing; Home leads), once the workbench has
 /// finished its own make-key-and-order-front retries so it lands on top.
 struct OnboardingLaunchPresenter: ViewModifier {
     @Environment(\.openWindow) private var openWindow
@@ -20,8 +20,6 @@ struct OnboardingLaunchPresenter: ViewModifier {
                 return
             }
             switch presentation {
-            case .welcomeGuide:
-                openWindow(id: OnboardingPreferences.windowID)
             case .whatsNew:
                 openWindow(id: OnboardingPreferences.whatsNewWindowID)
             }
@@ -31,8 +29,8 @@ struct OnboardingLaunchPresenter: ViewModifier {
 }
 
 extension View {
-    /// Opens the Welcome guide on first launch, What's New after an upgrade
-    /// (see `OnboardingPreferences`). Never fires inside unit tests.
+    /// Opens What's New after an upgrade (see `OnboardingPreferences`).
+    /// Never fires inside unit tests.
     func presentsOnboardingOnLaunch() -> some View {
         modifier(OnboardingLaunchPresenter())
     }
@@ -57,6 +55,7 @@ private struct OnboardingWelcomeGuideMenuItem: View {
             openWindow(id: OnboardingPreferences.windowID)
             NSApp.activate(ignoringOtherApps: true)
         }
+        MacUsageGuideButton()
         Button("What's New in Tend") {
             openWindow(id: OnboardingPreferences.whatsNewWindowID)
             NSApp.activate(ignoringOtherApps: true)
@@ -88,7 +87,6 @@ struct OnboardingView: View {
     @Environment(\.openWindow) private var openWindow
     @Environment(\.colorScheme) private var colorScheme
     @State private var step: OnboardingStep
-    @State private var dontShowAgain = true
     @State private var detectedTools: [InstalledTool]?
     @State private var isDetectingTools = false
     @State private var supportsAgentStart: Bool?
@@ -175,7 +173,7 @@ struct OnboardingView: View {
         case .flow:
             OnboardingScrollPage { OnboardingFlowPage(model: model, openMainWindow: openMainWindow) }
         case .done:
-            OnboardingDonePage(dontShowAgain: $dontShowAgain)
+            OnboardingDonePage()
                 .padding(TendSpace.xxl)
         }
     }
@@ -212,9 +210,6 @@ struct OnboardingView: View {
     }
 
     private func finish() {
-        if dontShowAgain {
-            OnboardingPreferences.markCompleted()
-        }
         // Only ever close the guide itself. Falling back to `NSApp.keyWindow`
         // could close the workbench, which left the app with no window.
         (hostWindow ?? OnboardingPreferences.existingWindow())?.close()
@@ -364,9 +359,9 @@ private struct OnboardingWelcomePage: View {
                     Text("Every tmux pane on every host, live, whether or not Tend started it.")
                 }
                 OnboardingSurfaceCard(systemImage: TendSidebarMode.inbox.systemImage) {
-                    Text("Inbox")
+                    Text("Messages")
                 } detail: {
-                    Text("Agents waiting on you: a question, a choice, or an error.")
+                    Text("Commands you sent to agents and their replies.")
                 }
                 OnboardingSurfaceCard(systemImage: TendSidebarMode.ask.systemImage) {
                     Text("Ask")
@@ -592,7 +587,7 @@ private struct OnboardingChecklistPage: View {
             Text("Work folder")
         } detail: {
             if workDirectory.isEmpty {
-                Text("Optional. Choose a default project folder so Start Work and your first agent open in the right place.")
+                Text("Optional. Choose a default project folder for new tasks and agents.")
             } else if workFolderStatus == .ready {
                 Text(verbatim: workDirectory)
             } else {
@@ -733,9 +728,10 @@ private struct OnboardingAgentToolLine: View {
 /// A shell command with Copy and Run in Shell. Run in Shell opens a new
 /// Tend shell tab with the command typed but not run, so the operator sees
 /// exactly what will execute and presses Return themselves.
-private struct OnboardingCommandLine: View {
+struct OnboardingCommandLine: View {
     @ObservedObject var model: AppModel
     let command: String
+    var willOpenShell: (() -> Void)?
     @Environment(\.colorScheme) private var colorScheme
     @State private var copied = false
 
@@ -776,6 +772,7 @@ private struct OnboardingCommandLine: View {
                 copied = false
             }
             Button {
+                willOpenShell?()
                 model.createShell(typing: command)
                 TendWorkbenchPresenter.present()
             } label: {
@@ -912,7 +909,7 @@ private struct OnboardingFirstAgentPage: View {
                         TendSegmented(
                             selection: Binding(get: { selectedProgram }, set: { program = $0 }),
                             options: installed,
-                            label: { Text(verbatim: $0.displayName) },
+                            label: { Text(verbatim: $0.pickerTitle) },
                             logo: { $0.logo }
                         )
                     } else if installed == nil {
@@ -1129,12 +1126,12 @@ private struct OnboardingWorkbenchPage: View {
                 OnboardingAnatomyRow(systemImage: "rectangle.topthird.inset.filled") {
                     Text("Title row")
                 } detail: {
-                    Text("Open tabs, then the window's actions at the right end: Go to Anything, Start Work, New Shell, New Agent, and a … menu for the rest.")
+                    Text("Use the window actions to go to anything, start a task, or open a new shell. Add an agent from the More menu.")
                 }
                 OnboardingAnatomyRow(systemImage: "sidebar.squares.left") {
                     Text("Activity bar")
                 } detail: {
-                    Text("The strip on the left edge switches between Work, Explore, Inbox, Ask, Shells, and Files.")
+                    Text("The strip on the left edge switches between Home, Explore, Messages, Ask, Shells, and Files.")
                 }
                 OnboardingAnatomyRow(systemImage: "sidebar.left") {
                     Text("Side bar")
@@ -1216,9 +1213,9 @@ private struct OnboardingFlowPage: View {
 
             HStack(alignment: .top, spacing: TendSpace.s) {
                 OnboardingFlowNode(systemImage: "play.square.stack") {
-                    Text("Start Work")
+                    Text("Start task")
                 } detail: {
-                    Text("Pick a pipeline and say what done looks like.")
+                    Text("Describe the task. Use Task options to choose a team or route.")
                 }
                 OnboardingFlowArrow()
                 OnboardingFlowNode(systemImage: "rectangle.3.group") {
@@ -1227,23 +1224,23 @@ private struct OnboardingFlowPage: View {
                     Text("Agents run in stages and hand their results to the next stage.")
                 }
                 OnboardingFlowArrow()
-                OnboardingFlowNode(systemImage: TendSidebarMode.inbox.systemImage) {
-                    Text("Inbox")
+                OnboardingFlowNode(systemImage: "house") {
+                    Text("Your turn")
                 } detail: {
                     Text("An agent that needs a decision or an answer shows up here.")
                 }
                 OnboardingFlowArrow()
                 OnboardingFlowNode(systemImage: "eye") {
-                    Text("Live Watch")
+                    Text("Watch")
                 } detail: {
                     Text("Open the pane to see exactly what the agent is doing.")
                 }
             }
 
             VStack(alignment: .leading, spacing: TendSpace.m) {
-                Label("Start Work is in the title row's actions, or press ⌥⌘N.", systemImage: "play.square.stack")
+                Label("Choose Start task or press ⌥⌘N.", systemImage: "play.square.stack")
                 Label("Press ⇧⌘P for the command palette: every action, one keystroke away.", systemImage: "command")
-                Label("Open Live Watch with ⇧⌘W to see every pane on every host side by side.", systemImage: "rectangle.on.rectangle")
+                Label("Open Watch in Explore with ⌃⌘W to see every pane on every host side by side.", systemImage: "rectangle.on.rectangle")
             }
             .font(TendType.detail)
             .foregroundStyle(.secondary)
@@ -1251,9 +1248,9 @@ private struct OnboardingFlowPage: View {
             HStack {
                 Button {
                     openMainWindow()
-                    model.presentWorkStart()
+                    model.presentStartTask()
                 } label: {
-                    Label("Start Work…", systemImage: "play.square.stack")
+                    Label("Start task", systemImage: "play.square.stack")
                 }
                 .buttonStyle(.tendSecondary)
                 .disabled(!model.isConnected || model.isStartingWork)
@@ -1304,7 +1301,6 @@ private struct OnboardingFlowArrow: View {
 // MARK: - Page 7: Done
 
 private struct OnboardingDonePage: View {
-    @Binding var dontShowAgain: Bool
 
     var body: some View {
         VStack(spacing: TendSpace.l) {
@@ -1314,16 +1310,15 @@ private struct OnboardingDonePage: View {
                 .foregroundStyle(Color.accentColor)
             Text("You're ready")
                 .font(TendType.page)
-            Text("Start an agent with ⌥⌘T or Work with ⌥⌘N, jump to whichever agent needs you with ⌘J, and keep an eye on the Inbox.")
+            Text("Start an agent with ⌥⌘T or Work with ⌥⌘N, jump to whichever agent needs you with ⌘J, and check Your turn on Home.")
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            Label("Show this guide again from Help › Welcome Guide.", systemImage: "questionmark.circle")
+            MacUsageGuideButton()
+                .buttonStyle(.link)
+            Label("Reopen the Mac guide from Help › Mac Usage Guide.", systemImage: "questionmark.circle")
                 .font(TendType.detail)
                 .foregroundStyle(.secondary)
-            Toggle("Don't show this guide again", isOn: $dontShowAgain)
-                .toggleStyle(.checkbox)
-                .padding(.top, TendSpace.s)
             Spacer(minLength: 0)
         }
         .frame(maxWidth: 480)

@@ -1,19 +1,20 @@
 use super::{
     agent_matches_query, agent_needs_attention, agent_pane_display, annotate_work_rows,
     build_watch_topology, build_work_rows, compare_topology_siblings, contains_ci,
-    default_tree_expanded, pane_display, pulse_kind, resolve_display_columns, row_matches_query,
-    row_needs_attention, sort_agents, sort_panes, sort_works, target_pane, topology_keys,
-    tree_pane_relevant, tree_session_relevant, tree_window_relevant,
-    unambiguous_session_activity_secs, visible_tree_parent_key, ActionOutcome, Agent, AgentKind,
-    AgentState, AskComposer, AskPanelState, BTreeMap, BackendEndpoint, BoardCollab,
-    BoardMailboxCache, BoardPending, BoardRefresher, BoardScreen, BoardStats, BoardWorkers,
-    BroadcastReport, CollabScreen, CollaborationComposeDefaults, CollaborationComposer,
-    CollaborationMailboxState, CollaborationMark, ConfirmPopup, DaemonError, HashMap, HashSet,
-    InitialPaneHint, InspectorSplit, Instant, MessageSkillEditor, OffsetDateTime, PaneGeometry,
-    PaneInfo, PaneKey, PaneNode, Pulse, PulseKind, RenameComposer, RenameLevel, RequestKind,
-    RowIdentity, SessionActivity, SessionInfo, SessionKey, SessionNode, SortContext, SpawnComposer,
-    TableState, Text, TopologyNodeKey, TopologyNodeRef, TopologySnapshot, TopologySortFacts,
-    TreeTarget, VecDeque, VersionSkew, VisibleTarget, WatchCollaboration, WatchColumn, WatchConfig,
+    default_tree_expanded, earlier_agents, pane_display, pane_is_earlier, pulse_kind,
+    resolve_display_columns, row_matches_query, row_needs_attention, session_is_earlier,
+    sort_agents, sort_panes, sort_works, target_pane, topology_keys, tree_pane_relevant,
+    tree_session_relevant, tree_window_relevant, unambiguous_session_activity_secs,
+    visible_tree_parent_key, window_is_earlier, ActionOutcome, Agent, AgentKind, AgentState,
+    AskComposer, AskPanelState, BTreeMap, BackendEndpoint, BoardCollab, BoardMailboxCache,
+    BoardPending, BoardRefresher, BoardScreen, BoardStats, BoardWorkers, BroadcastReport,
+    CollabScreen, CollaborationComposeDefaults, CollaborationComposer, CollaborationMailboxState,
+    CollaborationMark, ConfirmPopup, DaemonError, HashMap, HashSet, InitialPaneHint,
+    InspectorSplit, Instant, MessageSkillEditor, OffsetDateTime, PaneGeometry, PaneInfo, PaneKey,
+    PaneNode, Pulse, PulseKind, RenameComposer, RenameLevel, RequestKind, RowIdentity,
+    SessionActivity, SessionInfo, SessionKey, SessionNode, SortContext, SpawnComposer, TableState,
+    Text, TopologyNodeKey, TopologyNodeRef, TopologySnapshot, TopologySortFacts, TreeTarget,
+    VecDeque, VersionSkew, VisibleTarget, WatchCollaboration, WatchColumn, WatchConfig,
     WatchEventEntry, WatchEventKind, WatchHistoryCache, WatchLayout, WatchRow, WatchScreen,
     WatchSortPreset, WatchTreeExpansion, WatchView, WindowKey, WindowNode, WorkComposer,
     WorkIdentity, FOOTER_HINT_TTL, MAX_WATCH_EVENTS, PULSE_WINDOW, WINDOW_CAPTURE_PARALLELISM,
@@ -109,6 +110,23 @@ pub(super) fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
     s.char_indices()
         .nth(char_idx)
         .map_or_else(|| s.len(), |(idx, _)| idx)
+}
+
+/// "2 panes unobserved · 1 Working unknown — tend doctor --observe", or
+/// `None` when Tend sees everything it lists.
+pub(super) fn coverage_gap_line(unobserved: usize, unknown: usize) -> Option<String> {
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    let mut parts = Vec::new();
+    if unobserved > 0 {
+        parts.push(format!(
+            "{unobserved} pane{} unobserved",
+            plural(unobserved)
+        ));
+    }
+    if unknown > 0 {
+        parts.push(format!("{unknown} Working unknown"));
+    }
+    (!parts.is_empty()).then(|| format!("{} — tend doctor --observe", parts.join(" · ")))
 }
 
 /// A transient hint pinned to the footer for ~2 s after a quick action
@@ -254,6 +272,9 @@ pub(crate) struct App {
     /// users know the rows aren't lost — they just aren't actionable from
     /// the picker. Always 0 when `hide_paneless = false`.
     pub paneless_hidden: usize,
+    /// Agent panes Tend does not observe (`tend doctor --observe`), read
+    /// once when Watch opens; `None` until then.
+    pub unobserved_panes: Option<usize>,
     /// Of the `paneless_hidden` agents, how many are blocked on a human
     /// (`WaitingInput` / `WaitingChoice` / `Error`). These would otherwise
     /// be completely invisible — no row, and the plain `+N paneless` footer
@@ -652,6 +673,7 @@ impl App {
             initial_pane: None,
             preview: None,
             paneless_hidden: 0,
+            unobserved_panes: None,
             paneless_attention: 0,
             pane_capture: None,
             window_capture: None,
@@ -735,6 +757,20 @@ impl App {
                 WatchRow::BarePane(_) => Vec::new(),
             })
             .collect()
+    }
+
+    fn cached_agents_for_rebuild(&self) -> Vec<Agent> {
+        let mut agents = self.current_agents();
+        if self.watch_cfg.hide_paneless {
+            agents.extend(
+                self.topology
+                    .unassigned_agents
+                    .iter()
+                    .filter(|agent| agent.pane.is_none() && agent.kind != AgentKind::Task)
+                    .cloned(),
+            );
+        }
+        agents
     }
 
     /// Diff the current agent states against the previous snapshot and record a
@@ -968,9 +1004,7 @@ impl App {
             return;
         }
         let selected = self.selection_identity_for_rebuild();
-        let paneless_hidden = self.paneless_hidden;
-        let paneless_attention = self.paneless_attention;
-        let agents = self.current_agents();
+        let agents = self.cached_agents_for_rebuild();
         let panes = self.panes.clone();
         let sessions = self.sessions.clone();
         let session_activity = self.session_activity.clone();
@@ -981,12 +1015,6 @@ impl App {
         self.expanded_nodes.clear();
         self.tree_expansion_initialized = false;
         self.set_data_with_sessions(agents, panes, sessions, session_activity);
-        // Hidden paneless agents are not present in `current_agents()`, so a
-        // cache-only view rebuild cannot recount them. Preserve the counts
-        // until the next full daemon refresh supplies the complete agent set.
-        self.paneless_hidden = paneless_hidden;
-        self.paneless_attention = paneless_attention;
-
         if let Some(selected) = selected {
             self.restore_selection(Some(selected));
         }
@@ -1076,7 +1104,7 @@ impl App {
             self.previous_layout = self.watch_cfg.layout;
         }
         let selected = self.selection_identity_for_rebuild();
-        let agents = self.current_agents();
+        let agents = self.cached_agents_for_rebuild();
         let panes = self.panes.clone();
         let sessions = self.sessions.clone();
         let activity = self.session_activity.clone();
@@ -1180,6 +1208,7 @@ impl App {
             return;
         };
         match key {
+            TopologyNodeKey::Paneless { .. } => {}
             TopologyNodeKey::Session(session) => {
                 if matches!(self.watch_cfg.view, WatchView::Window | WatchView::Pane) {
                     self.expanded_nodes
@@ -1215,22 +1244,33 @@ impl App {
     }
 
     pub(super) fn tree_targets(&self) -> Vec<TreeTarget> {
-        if self.watch_cfg.layout == WatchLayout::Work {
-            return self.work_targets();
-        }
+        let mut targets = if self.watch_cfg.layout == WatchLayout::Work {
+            self.work_targets()
+        } else {
+            self.session_tree_targets()
+        };
+        self.append_paneless_targets(&mut targets);
+        targets
+    }
+
+    fn session_tree_targets(&self) -> Vec<TreeTarget> {
         let query = self.search_query.trim().to_lowercase();
         let filtering = !query.is_empty() || self.attention_only;
         let sessions = self.sorted_sessions();
+        let fold = self.folds_earlier();
+        let now = OffsetDateTime::now_utc();
 
         let mut targets = Vec::new();
         let matching_sessions: Vec<_> = sessions
             .into_iter()
             .filter(|session| tree_session_relevant(session, &query, self.attention_only))
+            .filter(|session| !(fold && session_is_earlier(session, now)))
             .collect();
         let session_count = matching_sessions.len();
         for (session_index, session) in matching_sessions.into_iter().enumerate() {
             let windows = self.sorted_windows(session.windows.iter().filter(|window| {
                 tree_window_relevant(window, session, &query, self.attention_only)
+                    && !(fold && window_is_earlier(window, now))
             }));
             // Pane view is about reaching agents. When the unfiltered
             // topology has a single window, a separate session -> window
@@ -1263,7 +1303,12 @@ impl App {
             }
 
             if let Some(window) = compacted_window {
-                let panes = self.sorted_panes(window.panes.iter());
+                let panes = self.sorted_panes(
+                    window
+                        .panes
+                        .iter()
+                        .filter(|pane| !(fold && pane_is_earlier(pane, now))),
+                );
                 let pane_count = panes.len();
                 for (pane_index, pane) in panes.into_iter().enumerate() {
                     targets.push(TreeTarget {
@@ -1283,6 +1328,7 @@ impl App {
             for (window_index, window) in windows.into_iter().enumerate() {
                 let panes = self.sorted_panes(window.panes.iter().filter(|pane| {
                     tree_pane_relevant(pane, session, window, &query, self.attention_only)
+                        && !(fold && pane_is_earlier(pane, now))
                 }));
                 let window_key = window.node_key();
                 let window_expanded =
@@ -1316,6 +1362,44 @@ impl App {
         targets
     }
 
+    fn append_paneless_targets(&self, targets: &mut Vec<TreeTarget>) {
+        if self.watch_cfg.hide_paneless {
+            return;
+        }
+        let query = self.search_query.trim().to_lowercase();
+        targets.extend(
+            self.topology
+                .unassigned_agents
+                .iter()
+                .filter(|agent| {
+                    agent.pane.is_none()
+                        && (!self.attention_only || agent_needs_attention(agent.state))
+                        && super::agent_matches_query(agent, &[], &query)
+                })
+                .map(|agent| TreeTarget {
+                    key: TopologyNodeKey::Paneless {
+                        kind: agent.kind,
+                        session_id: agent.session_id.clone(),
+                    },
+                    compacted_window: None,
+                    depth: 0,
+                    is_last_sibling: true,
+                    parent_is_last_sibling: true,
+                    has_children: false,
+                    expanded: false,
+                }),
+        );
+    }
+
+    pub(super) fn paneless_agent(&self, key: &TopologyNodeKey) -> Option<&Agent> {
+        let TopologyNodeKey::Paneless { kind, session_id } = key else {
+            return None;
+        };
+        self.topology.unassigned_agents.iter().find(|agent| {
+            agent.pane.is_none() && agent.kind == *kind && agent.session_id == *session_id
+        })
+    }
+
     /// One row per Work, in the sibling order the tree would have used.
     ///
     /// Window nodes, not a parallel row type: everything that acts on the
@@ -1324,6 +1408,8 @@ impl App {
     /// the selection survives a layout switch without translation.
     fn work_targets(&self) -> Vec<TreeTarget> {
         let query = self.search_query.trim().to_lowercase();
+        let fold = self.folds_earlier();
+        let now = OffsetDateTime::now_utc();
         let mut targets = Vec::new();
         let sessions: Vec<_> = self
             .sorted_sessions()
@@ -1333,6 +1419,7 @@ impl App {
         for session in sessions {
             for window in self.sorted_windows(session.windows.iter().filter(|window| {
                 tree_window_relevant(window, session, &query, self.attention_only)
+                    && !(fold && window_is_earlier(window, now))
             })) {
                 targets.push(TreeTarget {
                     key: window.node_key(),
@@ -1438,7 +1525,10 @@ impl App {
             }
             TopologyNodeRef::Pane(pane) => (pane.node_key(), RenameLevel::Pane, pane.title.clone()),
         };
-        if !crate::mux_control::supported(key.endpoint().host) {
+        if !key
+            .endpoint()
+            .is_some_and(|endpoint| crate::mux_control::supported(endpoint.host))
+        {
             self.set_hint("rename is unavailable for this backend", HintLevel::Warn);
             return;
         }
@@ -1669,7 +1759,7 @@ impl App {
                     TopologyNodeKey::Window(window) => {
                         vec![TopologyNodeKey::Session(window.session.clone())]
                     }
-                    TopologyNodeKey::Session(_) => Vec::new(),
+                    TopologyNodeKey::Session(_) | TopologyNodeKey::Paneless { .. } => Vec::new(),
                 };
                 for ancestor in ancestors {
                     if let Some(index) =
@@ -2344,6 +2434,52 @@ impl App {
         });
     }
 
+    /// Whether agents idle for over a day are folded out of the tree. A
+    /// search looks through everything, so it lifts the fold.
+    pub(super) fn folds_earlier(&self) -> bool {
+        !self.watch_cfg.show_earlier && self.search_query.trim().is_empty()
+    }
+
+    /// Agents the fold currently hides: the footer's `Earlier (N)`.
+    /// The one-line coverage gap: agent panes Tend does not observe, and
+    /// Working rows it no longer vouches for. `None` when there is none.
+    pub(super) fn coverage_gap(&self) -> Option<String> {
+        let unknown = self
+            .current_agents()
+            .iter()
+            .filter(|agent| agent.working_unverified().is_some())
+            .count();
+        coverage_gap_line(self.unobserved_panes.unwrap_or(0), unknown)
+    }
+
+    pub(super) fn earlier_hidden(&self) -> usize {
+        if self.folds_earlier() && !self.attention_only {
+            earlier_agents(&self.topology, OffsetDateTime::now_utc())
+        } else {
+            0
+        }
+    }
+
+    /// `E`: list the Earlier agents, or fold them again.
+    pub(super) fn toggle_earlier(&mut self) {
+        let selected = self.selected_identity();
+        self.watch_cfg.show_earlier = !self.watch_cfg.show_earlier;
+        self.restore_selection(selected);
+    }
+
+    pub(super) fn toggle_paneless(&mut self) {
+        let selected = self.selection_identity_for_rebuild();
+        let agents = self.cached_agents_for_rebuild();
+        self.watch_cfg.hide_paneless = !self.watch_cfg.hide_paneless;
+        self.set_data_with_sessions(
+            agents,
+            self.panes.clone(),
+            self.sessions.clone(),
+            self.session_activity.clone(),
+        );
+        self.restore_selection(selected);
+    }
+
     pub(super) fn toggle_attention_only(&mut self) {
         let was_filtering = self.topology_filtering();
         if self.uses_tree() && !was_filtering {
@@ -2411,5 +2547,23 @@ impl App {
             level,
             set_at: Instant::now(),
         });
+    }
+}
+
+#[cfg(test)]
+mod coverage_gap_tests {
+    use super::coverage_gap_line;
+
+    #[test]
+    fn the_coverage_gap_is_one_line_or_nothing() {
+        assert_eq!(coverage_gap_line(0, 0), None);
+        assert_eq!(
+            coverage_gap_line(1, 0).as_deref(),
+            Some("1 pane unobserved — tend doctor --observe")
+        );
+        assert_eq!(
+            coverage_gap_line(2, 1).as_deref(),
+            Some("2 panes unobserved · 1 Working unknown — tend doctor --observe")
+        );
     }
 }

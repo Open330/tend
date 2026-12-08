@@ -166,6 +166,113 @@ final class DecideFlowUITests: XCTestCase {
         XCTAssertFalse(names.contains(deviceName))
     }
 
+    @MainActor
+    func testTimedRemoteDecisionAfterLostReply() throws {
+        guard ProcessInfo.processInfo.environment["TEND_MOBILE_DECISION"] == "1",
+              URL(string: server)?.host == "127.0.0.1", !isPad else {
+            throw XCTSkip("requires the hosted iPhone decision fixture")
+        }
+        let app = XCUIApplication()
+        let arguments = ["-TendSkipOwnerCheck", "-TendLaunchTimings", "-AppleLanguages", "(en)"]
+        app.launchEnvironment["TEND_SERVER"] = server
+        app.launchArguments = arguments + ["-TendResetState"]
+        app.launch()
+        let name = app.textFields["deviceName"]
+        XCTAssertTrue(name.waitForExistence(timeout: 15))
+        name.tap()
+        name.typeText("Timed decision phone")
+        app.buttons["scope-decide"].tap()
+        app.buttons["pairButton"].tap()
+        let code = app.staticTexts["userCode"]
+        XCTAssertTrue(code.waitForExistence(timeout: 30))
+        let (status, _) = try operatorCall("POST", "/api/devices/approve", body: ["user_code": code.label])
+        XCTAssertEqual(status, 200)
+        XCTAssertTrue(app.buttons["acceptButton"].firstMatch.waitForExistence(timeout: 30))
+        app.terminate()
+        app.launchArguments = arguments
+
+        // Two clocks. The test's own clock includes XCTest's launch work
+        // (automation session, waiting for the app to idle), which on a
+        // hosted simulator has alone taken most of a minute. The app's
+        // marks (`-TendLaunchTimings`, LaunchTimings.swift) count from its
+        // own process start: that is what a person waits for, and what
+        // the gate holds.
+        let clock = ProcessInfo.processInfo
+        let start = clock.systemUptime
+        app.launch()
+        let launched = clock.systemUptime
+        let title = "Publish the remote decision fixture?"
+        XCTAssertTrue(app.staticTexts[title].firstMatch.waitForExistence(timeout: 15))
+        let accept = app.buttons.matching(identifier: "acceptButton")
+        XCTAssertEqual(accept.count, 1)
+        let found = clock.systemUptime
+        let first = try launchMarks(accept.element, needs: "card")
+        accept.element.tap()
+        // The app retries under the same key; the fixture drops every reply
+        // until at least three are lost in a row, then the app is relaunched.
+        var drops = 0
+        while drops < 3, clock.systemUptime - found < 12 {
+            let (_, status) = try operatorCall("GET", "/__fixture/status")
+            drops = (status as? [String: Any])?["drops"] as? Int ?? 0
+            if drops < 3 { Thread.sleep(forTimeInterval: 0.1) }
+        }
+        XCTAssertGreaterThanOrEqual(drops, 3, "replies lost in a row before the relaunch")
+        let dropped = clock.systemUptime
+        app.terminate()
+        XCTAssertEqual(try operatorCall("POST", "/__fixture/reopen", body: [:]).0, 200)
+        let relaunching = clock.systemUptime
+        app.launch()
+        let relaunched = clock.systemUptime
+        let receipt = app.descendants(matching: .any).matching(identifier: "keptNotice")
+            .matching(NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@", "Recorded earlier", title))
+        XCTAssertTrue(receipt.firstMatch.waitForExistence(timeout: 15))
+        XCTAssertEqual(receipt.count, 1)
+        let end = clock.systemUptime
+        let second = try launchMarks(receipt.firstMatch, needs: "receipt")
+        let cardAt = try XCTUnwrap(first["card"])
+        let receiptAt = try XCTUnwrap(second["receipt"])
+        // Gated: what the app took (find, relaunch to receipt) plus the
+        // tap, drop, terminate and reopen in between.
+        let phases = ["find": cardAt, "decide_and_drop": dropped - found,
+                      "relaunch_and_receipt": (relaunching - dropped) + receiptAt]
+        var detail: [String: Double] = ["first_card": cardAt, "relaunch_receipt": receiptAt,
+                                        "terminate_and_reopen": relaunching - dropped]
+        detail["first_ready"] = try XCTUnwrap(first["ready"])
+        detail["relaunch_ready"] = try XCTUnwrap(second["ready"])
+        // Reported, not gated: the test's clock, and XCTest's share of it.
+        let harness = ["find": found - start, "relaunch_and_receipt": end - dropped,
+                       "launch": launched - start, "relaunch": relaunched - relaunching,
+                       "total": end - start]
+        var body: [String: Any] = phases
+        body["detail"] = detail
+        body["harness"] = harness
+        XCTAssertEqual(try operatorCall("POST", "/__fixture/timings", body: body).0, 200)
+        let total = phases.values.reduce(0, +)
+        XCTAssertLessThan(total, 60, "App timings in seconds: \(phases) \(detail); test clock: \(harness)")
+        // XCTest's own launch work is not gated, but a hung run still fails.
+        XCTAssertLessThan(end - start, 150, "Test clock in seconds: \(harness); app: \(phases) \(detail)")
+    }
+
+    /// The app's own launch marks on `element` (`-TendLaunchTimings`):
+    /// seconds from its process start, by name. The element carries only
+    /// its own mark (`needs`, recorded for its decision as it first appears
+    /// in the right state) and "ready"; waits briefly for both.
+    @MainActor
+    private func launchMarks(_ element: XCUIElement, needs: String) throws -> [String: Double] {
+        let limit = ProcessInfo.processInfo.systemUptime + 5
+        repeat {
+            let marks = Dictionary(((element.value as? String) ?? "").split(separator: ";").compactMap { pair -> (String, Double)? in
+                let parts = pair.split(separator: "=", maxSplits: 1)
+                guard parts.count == 2, let seconds = Double(parts[1]) else { return nil }
+                return (String(parts[0]), seconds)
+            }, uniquingKeysWith: { first, _ in first })
+            if marks[needs] != nil, marks["ready"] != nil { return marks }
+            Thread.sleep(forTimeInterval: 0.2)
+        } while ProcessInfo.processInfo.systemUptime < limit
+        XCTFail("no \(needs) and ready launch marks on \(element)")
+        return [:]
+    }
+
     private func attach(_ app: XCUIApplication, _ name: String) {
         let shot = XCTAttachment(screenshot: app.screenshot())
         shot.name = name

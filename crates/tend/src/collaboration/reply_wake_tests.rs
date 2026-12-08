@@ -447,6 +447,7 @@ fn legacy_rows_derive_their_release_from_timestamps() {
     let now = OffsetDateTime::now_utc();
     let mut request = CollaborationRequest {
         reply: Some(CollaborationReply {
+            submission: None,
             operator_approval: None,
             report: None,
             status: RequestStatus::Completed,
@@ -488,6 +489,10 @@ fn legacy_rows_derive_their_release_from_timestamps() {
 
 fn legacy_request(pair: &Pair) -> CollaborationRequest {
     CollaborationRequest {
+        fyi: false,
+        seen: None,
+        waiting_on_you: None,
+        source_wait_since: None,
         execute_scope: None,
         allow_path_overlap: false,
         decision: None,
@@ -536,9 +541,11 @@ fn legacy_request(pair: &Pair) -> CollaborationRequest {
         wake_delivery: None,
         notified_at: None,
         wake_prompt_observed_at: None,
+        protected_review: None,
         reply_notified_at: None,
         reply_read_at: None,
         reply_wake: None,
+        execution_observation: None,
         reply: None,
         rebound_from: Vec::new(),
         to_slot: None,

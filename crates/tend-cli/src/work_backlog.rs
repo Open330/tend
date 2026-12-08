@@ -27,7 +27,7 @@ pub struct PlanArgs {
     /// The next concrete step.
     #[arg(long = "next")]
     pub next_action: Option<String>,
-    /// `queued` (default for a new plan), `in_progress`, `review`, `done` or `auto`.
+    /// `planned` (also `queued`, the default for a new plan), `in_progress`, `review`, `done` or `auto`.
     #[arg(long, value_parser = parse_stage)]
     pub stage: Option<WorkStage>,
     /// Directory to start in. A new plan defaults to the current one.
@@ -172,8 +172,11 @@ pub(crate) async fn require_verify(client: &Client) -> Result<()> {
 }
 
 pub(crate) fn parse_stage(raw: &str) -> Result<WorkStage, String> {
+    if raw.trim() == "planned" {
+        return Ok(WorkStage::Queued);
+    }
     serde_json::from_value(serde_json::Value::String(raw.trim().replace('-', "_")))
-        .map_err(|_| format!("unknown stage {raw:?}: auto, queued, in_progress, review or done"))
+        .map_err(|_| format!("unknown stage {raw:?}: auto, planned, in_progress, review or done"))
 }
 
 async fn require_backlog(client: &Client) -> Result<()> {
@@ -253,6 +256,8 @@ pub async fn run_plan(args: PlanArgs, client: &Client) -> Result<()> {
         external: args.external,
         priority: args.priority,
         clear_priority: args.no_priority,
+        checkout: None,
+        create_only: false,
     };
     let record = client.work_edit(&identity, &edit).await?;
     if args.json {
@@ -288,7 +293,7 @@ pub async fn run_list_stage(
     if json {
         println!("{}", serde_json::to_string_pretty(&records)?);
     } else if records.is_empty() {
-        println!("no Work at stage {}", stage.label());
+        println!("No tasks at stage {}", stage_label(stage));
     } else {
         for record in &records {
             println!("{}", backlog_line(record));
@@ -297,12 +302,20 @@ pub async fn run_list_stage(
     Ok(())
 }
 
+fn stage_label(stage: WorkStage) -> &'static str {
+    if stage == WorkStage::Queued {
+        "Planned"
+    } else {
+        stage.label()
+    }
+}
+
 fn backlog_line(record: &WorkRecord) -> String {
     let plan = record.plan.clone().unwrap_or_default();
     let mut line = format!(
         "{}  {:<11}",
         record.identity.key(),
-        record.metadata.stage.label()
+        stage_label(record.metadata.stage)
     );
     if let Some(priority) = plan.priority {
         let _ = write!(line, " p{priority}");
@@ -328,11 +341,26 @@ fn first_line(text: &str) -> &str {
 /// The record section of `tend work show`: what was asked, what was done
 /// (the durable Run), and what was decided (result records and their
 /// dispositions).
-pub(crate) fn render_show(show: &WorkShow, now: OffsetDateTime) -> String {
+pub(crate) fn render_show(
+    show: &WorkShow,
+    host: &str,
+    has_live_run: bool,
+    now: OffsetDateTime,
+) -> String {
     let mut out = String::new();
+    if !has_live_run {
+        if let Some(identity) = show
+            .record
+            .as_ref()
+            .map(|record| &record.identity)
+            .or_else(|| show.run.as_ref().map(|run| &run.identity))
+        {
+            let _ = writeln!(out, "Project · {}", identity.workspace_id);
+            let _ = writeln!(out, "Task · {}", identity.work_id);
+        }
+    }
     if let Some(record) = &show.record {
-        let _ = writeln!(out, "record:     {}", record.identity.key());
-        let _ = writeln!(out, "stage:      {}", record.metadata.stage.label());
+        let _ = writeln!(out, "stage:      {}", stage_label(record.metadata.stage));
         if let Some(title) = &record.metadata.title {
             let _ = writeln!(out, "title:      {title}");
         }
@@ -382,10 +410,7 @@ pub(crate) fn render_show(show: &WorkShow, now: OffsetDateTime) -> String {
         }
     }
     if let Some(run) = &show.run {
-        let _ = writeln!(out, "done:       run generation {}", run.generation);
-        for state in run.aliases.values() {
-            let _ = writeln!(out, "  {:<12} {:?}", state.alias, state.status);
-        }
+        write_run(&mut out, show, run, host, has_live_run);
     }
     if !show.reviews.is_empty() {
         let _ = writeln!(out, "decided:");
@@ -422,6 +447,34 @@ pub(crate) fn render_show(show: &WorkShow, now: OffsetDateTime) -> String {
         let _ = writeln!(out, "unavailable: {error}");
     }
     out
+}
+
+fn write_run(
+    out: &mut String,
+    show: &WorkShow,
+    run: &tend::pipeline_run::PipelineRun,
+    host: &str,
+    has_live_run: bool,
+) {
+    if !has_live_run {
+        let _ = writeln!(out, "Run · {}", run.generation);
+        let _ = writeln!(out, "  Host      {host}");
+        let _ = writeln!(out, "  Checkout  {}", run.cwd.display());
+        if let Some(branch) = show
+            .record
+            .as_ref()
+            .and_then(|record| record.plan.as_ref())
+            .and_then(|plan| plan.checkout.as_ref())
+            .filter(|checkout| std::path::Path::new(&checkout.path) == run.cwd)
+            .and_then(|checkout| checkout.branch.as_deref())
+        {
+            let _ = writeln!(out, "  Branch    {branch}");
+        }
+    }
+    let _ = writeln!(out, "Progress");
+    for state in run.aliases.values() {
+        let _ = writeln!(out, "  {:<12} {:?}", state.alias, state.status);
+    }
 }
 
 /// Which Work `tend work show WORK` means once its window is gone: the
@@ -659,6 +712,8 @@ mod tests {
                 reviews_more: false,
                 reviews_error: None,
             },
+            "local",
+            false,
             datetime!(2026-11-12 12:00 UTC),
         );
         assert!(out.contains("stage:      review"), "{out}");

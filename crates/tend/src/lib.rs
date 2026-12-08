@@ -89,6 +89,8 @@ pub mod process_snapshot;
 pub mod process_tree;
 mod prompt_headline;
 pub mod provenance;
+pub mod provider_approval;
+pub mod task_control;
 #[cfg(test)]
 pub(crate) mod test_paths;
 #[cfg(unix)]
@@ -100,6 +102,7 @@ pub mod reconcile;
 pub mod request;
 pub mod retention;
 pub mod review;
+pub mod review_evidence;
 pub mod scope_filter;
 pub mod screen;
 pub mod session;
@@ -122,7 +125,10 @@ pub mod work_control;
 // WS-F: snapshot
 pub mod listener_inventory;
 pub mod mux_snapshot_control;
+pub mod turn_result;
+pub mod work_accept;
 pub mod work_complete;
+pub mod work_hold;
 pub mod work_pipeline_spec;
 pub mod work_presets;
 pub mod work_queue;

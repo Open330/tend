@@ -8,6 +8,11 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
         var status: Int
         var body: String
         var delay: TimeInterval = 0
+        /// The connection dies with no answer (the request may have been
+        /// applied).
+        var drop = false
+        /// No answer in time: the request times out.
+        var timeOut = false
     }
 
     nonisolated(unsafe) static var replies: [String: [Reply]] = [:]
@@ -17,10 +22,12 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
     /// The last body sent to each path, and each request's query.
     nonisolated(unsafe) static var bodies: [String: Data] = [:]
     nonisolated(unsafe) static var queries: [String] = []
+    /// Every body sent, in order, with its path.
+    nonisolated(unsafe) static var sent: [(path: String, body: Data)] = []
     static let lock = NSLock()
 
     static func reset() {
-        lock.withLock { replies = [:]; seen = []; authorized = []; bodies = [:]; queries = [] }
+        lock.withLock { replies = [:]; seen = []; authorized = []; bodies = [:]; queries = []; sent = [] }
     }
 
     static func on(_ path: String, _ replies: Reply...) {
@@ -51,7 +58,7 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
             let bearer = request.value(forHTTPHeaderField: "Authorization").map { $0.replacingOccurrences(of: "Bearer ", with: "") }
             Self.authorized.append((path, bearer))
             Self.queries.append("\(path)?\(query)")
-            if let body, !body.isEmpty { Self.bodies[path] = body }
+            if let body, !body.isEmpty { Self.bodies[path] = body; Self.sent.append((path, body)) }
             guard var queue = Self.replies[path], !queue.isEmpty else {
                 return Reply(status: 404, body: #"{"error":"no stub"}"#)
             }
@@ -60,10 +67,21 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
             return next
         }
         let url = request.url!
+        // `$SUBMISSION` in a stubbed answer is the key the request sent.
+        let sentKey = body.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["submission"] as? String
+        let replyBody = reply.body.replacingOccurrences(of: "$SUBMISSION", with: sentKey ?? "")
         DispatchQueue.global().asyncAfter(deadline: .now() + reply.delay) { [self] in
+            if reply.timeOut {
+                client?.urlProtocol(self, didFailWithError: URLError(.timedOut))
+                return
+            }
+            if reply.drop {
+                client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
+                return
+            }
             let response = HTTPURLResponse(url: url, statusCode: reply.status, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-            client?.urlProtocol(self, didLoad: Data(reply.body.utf8))
+            client?.urlProtocol(self, didLoad: Data(replyBody.utf8))
             client?.urlProtocolDidFinishLoading(self)
         }
     }
@@ -119,6 +137,22 @@ final class LifecycleTests: XCTestCase {
         XCTAssertEqual(code, "NEWC-ODE2")
         XCTAssertNil(model.pairingProblem)
         model.cancelPairing()
+    }
+
+    func testAPairingTimeoutIsToldApartFromOtherTransportFailures() async {
+        StubProtocol.on("/auth/devices/request",
+                        .init(status: 0, body: "", timeOut: true),
+                        .init(status: 0, body: "", drop: true))
+        let model = AppModel()
+        model.startPairing(address: "https://tend.test", name: "phone")
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertNotNil(model.pairingProblem)
+        XCTAssertTrue(model.pairingTimedOut)
+        // The next attempt starts clean, and a dropped connection is not a timeout.
+        model.startPairing(address: "https://tend.test", name: "phone")
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertNotNil(model.pairingProblem)
+        XCTAssertFalse(model.pairingTimedOut)
     }
 
     func testACancelledAttemptNeverPairs() async {
@@ -775,5 +809,88 @@ extension LifecycleTests {
         XCTAssertEqual(sent["answer"] as? String, "")
         XCTAssertEqual(sent["declined"] as? Bool, true)
         XCTAssertEqual(model.outcome, "Declined.")
+    }
+}
+
+/// An unchanged 10 s poll writes nothing Home observes: @Observable
+/// notifies on every assignment, equal or not.
+extension LifecycleTests {
+    /// Whether `tick` notified an observer of what Home reads.
+    private func notifies(_ model: AppModel, _ tick: () async -> Void) async -> Bool {
+        let fired = Fired()
+        withObservationTracking {
+            _ = model.hosts; _ = model.loaded; _ = model.problem; _ = model.fleet
+            _ = model.fleetProblem; _ = model.board; _ = model.boardIsCurrent
+            _ = model.history; _ = model.past; _ = model.historyLoaded; _ = model.historyIsCurrent
+        } onChange: { fired.value = true }
+        await tick()
+        return fired.value
+    }
+
+    private final class Fired: @unchecked Sendable { var value = false }
+
+    func testAnUnchangedQueueTickWritesNothing() async {
+        StubProtocol.on("/api/decisions", .init(status: 200, body: Self.emptyQueue))
+        let history = #"{"hosts":[{"alias":"here","local":true,"history":{"items":[{"kind":"human_answer","request_id":"r1","body":"Ship?","from_session_id":"s","from_pane":"%1","created_at":"2020-01-01T00:00:00Z","status":"completed","answer":"yes","answered_at":"2020-01-02T00:00:00.250Z"}]}}]}"#
+        StubProtocol.on("/api/decisions/history", .init(status: 200, body: history))
+        let model = pairedModel()
+        await model.refresh()
+        await model.refreshHistory()
+        XCTAssertTrue(model.loaded)
+        XCTAssertEqual(model.past.count, 1)
+        XCTAssertNotNil(model.past.first?.at, "fractional seconds parse")
+        let changed = await notifies(model) {
+            await model.refresh()
+            await model.refreshHistory()
+        }
+        XCTAssertFalse(changed)
+    }
+
+    func testAnUnchangedBoardTickWritesNothing() async {
+        StubProtocol.on("/api/device", .init(status: 200, body: Self.homeDevice))
+        StubProtocol.on("/api/device/fleet", .init(status: 200, body: Self.fleetJSON))
+        StubProtocol.on("/api/device/home", .init(status: 200, body: #"{"decision_hosts":[{"alias":"here","local":true}],"lanes":{"needs_you":{"groups":[]},"finished":{"groups":[]}}}"#))
+        let model = operateModel()
+        await model.refreshDevice()
+        await model.refresh()
+        XCTAssertNotNil(model.board)
+        let changed = await notifies(model) { await model.refresh() }
+        XCTAssertFalse(changed)
+    }
+
+    func testARepeatedFailureWritesNothingNew() async {
+        StubProtocol.on("/api/decisions", .init(status: 500, body: #"{"error":"down"}"#))
+        let model = pairedModel()
+        await model.refresh()
+        XCTAssertNotNil(model.problem)
+        let changed = await notifies(model) { await model.refresh() }
+        XCTAssertFalse(changed)
+    }
+
+    func testTimestampParsesBothFormsFromAnyThread() async {
+        let whole = Date(timeIntervalSince1970: 1_764_547_200)
+        XCTAssertEqual(Timestamp.parse("2025-12-01T00:00:00Z"), whole)
+        XCTAssertEqual(Timestamp.parse("2025-12-01T09:00:00+09:00"), whole)
+        XCTAssertEqual(Timestamp.parse("2025-12-01T00:00:00.250Z")?.timeIntervalSince1970 ?? 0, 1_764_547_200.25, accuracy: 0.001)
+        XCTAssertNil(Timestamp.parse("yesterday"))
+        // Decoders call it off the main actor, many at once.
+        let parsed = await withTaskGroup(of: Date?.self) { group in
+            for _ in 0..<200 { group.addTask { Timestamp.parse("2025-12-01T00:00:00.250Z") } }
+            var all: [Date?] = []
+            for await date in group { all.append(date) }
+            return all
+        }
+        XCTAssertEqual(parsed.count, 200)
+        for date in parsed {
+            XCTAssertEqual(date?.timeIntervalSince1970 ?? 0, 1_764_547_200.25, accuracy: 0.001)
+        }
+    }
+
+    func testPastIsNewestFirst() async {
+        let history = #"{"hosts":[{"alias":"here","local":true,"history":{"items":[{"kind":"human_answer","request_id":"old","body":"A?","from_session_id":"s","from_pane":"%1","created_at":"2020-01-01T00:00:00Z","status":"completed","answer":"yes","answered_at":"2020-01-02T00:00:00Z"},{"kind":"human_answer","request_id":"new","body":"B?","from_session_id":"s","from_pane":"%1","created_at":"2020-01-01T00:00:00Z","status":"completed","answer":"yes","answered_at":"2020-01-03T00:00:00.5Z"}]}}]}"#
+        StubProtocol.on("/api/decisions/history", .init(status: 200, body: history))
+        let model = pairedModel()
+        await model.refreshHistory()
+        XCTAssertEqual(model.past.map(\.id), ["here/q/new", "here/q/old"])
     }
 }

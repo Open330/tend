@@ -36,6 +36,7 @@ pub const DEFAULT_PANE_CACHE_TTL: Duration = Duration::from_secs(2);
 /// Fully-resolved dashboard configuration. Constructed via
 /// [`DashboardConfig::resolve`]; the HTTP server takes this by reference.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)] // independent operator switches, each its own grant
 pub struct DashboardConfig {
     #[cfg(feature = "dashboard")]
     pub sharing: Option<super::sharing::SharingConfig>,
@@ -51,9 +52,18 @@ pub struct DashboardConfig {
     /// Whether `POST /api/work-control/up` may launch agents. See
     /// [`crate::config::DashboardTomlConfig::allow_work_start`].
     pub allow_work_start: bool,
+    /// Whether an `operate` device may send follow-ups to an existing
+    /// session. See
+    /// [`crate::config::DashboardTomlConfig::allow_session_followup`].
+    pub allow_session_followup: bool,
+    pub work_projects: Vec<std::path::PathBuf>,
     /// The raw `[dashboard.push]` section, parsed and checked when the
     /// dashboard starts (`dashboard::push`); never a startup error.
     pub push: Option<toml::Value>,
+    /// The public origin (`https://host[:port]`) the remote MCP endpoint
+    /// and its OAuth metadata name, when `[dashboard] remote_mcp = true`;
+    /// `None` (the default) serves none of those routes.
+    pub remote_mcp_origin: Option<String>,
 }
 
 /// Per-field overrides captured by the binary layer (CLI flags + env
@@ -94,6 +104,9 @@ pub enum DashboardConfigError {
 
     #[error("invalid dashboard login configuration: {0}")]
     Login(String),
+
+    #[error("invalid dashboard remote_mcp configuration: {0}")]
+    RemoteMcp(String),
 
     #[error(
         "dashboard.bind={addr} is non-loopback; set allow_public=true (or pass --allow-public) \
@@ -149,6 +162,7 @@ impl DashboardConfig {
 
         let allow_public = ov.allow_public.or(toml.allow_public).unwrap_or(false);
         let allow_work_start = toml.allow_work_start.unwrap_or(false);
+        let allow_session_followup = toml.allow_session_followup.unwrap_or(false);
 
         let pane_cache_ttl = toml
             .pane_cache_ttl_ms
@@ -194,6 +208,11 @@ impl DashboardConfig {
                 ));
             }
         }
+        let remote_mcp_origin = if enabled && toml.remote_mcp.unwrap_or(false) {
+            Some(remote_mcp_origin(toml, auth, token.as_deref())?)
+        } else {
+            None
+        };
         Ok(Self {
             #[cfg(feature = "dashboard")]
             sharing: toml.sharing.as_deref().cloned(),
@@ -206,7 +225,10 @@ impl DashboardConfig {
             allow_public,
             pane_cache_ttl,
             allow_work_start,
+            allow_session_followup,
+            work_projects: toml.work_projects.clone(),
             push: toml.push.clone(),
+            remote_mcp_origin,
         })
     }
 
@@ -226,8 +248,71 @@ impl DashboardConfig {
             allow_public: false,
             pane_cache_ttl: DEFAULT_PANE_CACHE_TTL,
             allow_work_start: false,
+            allow_session_followup: false,
+            work_projects: Vec::new(),
             push: None,
+            remote_mcp_origin: None,
         }
+    }
+
+    /// The origin remote MCP would serve under if `remote_mcp = true` were
+    /// set: the same rule [`remote_mcp_origin`] enforces at startup (token
+    /// auth, a token, an https public URL from sign-in or sharing). Lets the
+    /// Access page suggest turning it on only where it would work.
+    #[cfg(feature = "dashboard")]
+    pub(in crate::dashboard) fn remote_mcp_candidate_origin(&self) -> Option<String> {
+        if !matches!(self.auth, DashboardAuthMode::Token) || self.token.is_none() {
+            return None;
+        }
+        self.login
+            .as_ref()
+            .map(super::operator::LoginConfig::public_origin)
+            .or_else(|| {
+                self.sharing
+                    .as_ref()
+                    .map(super::sharing::SharingConfig::origin)
+            })
+            .filter(|origin| origin.starts_with("https://"))
+    }
+}
+
+/// The origin `remote_mcp` serves under. Remote MCP clients are paired
+/// devices, so it needs the operator token, and cloud hosts reach it at a
+/// public origin, the one sign-in or sharing already names.
+fn remote_mcp_origin(
+    toml: &DashboardTomlConfig,
+    auth: DashboardAuthMode,
+    token: Option<&str>,
+) -> Result<String, DashboardConfigError> {
+    if !matches!(auth, DashboardAuthMode::Token) || token.is_none() {
+        return Err(DashboardConfigError::RemoteMcp(
+            "remote_mcp requires auth = \"token\" and an operator token".into(),
+        ));
+    }
+    #[cfg(feature = "dashboard")]
+    {
+        let origin = toml
+            .login
+            .as_ref()
+            .map(|login| login.public_origin())
+            .or_else(|| toml.sharing.as_ref().map(|sharing| sharing.origin()));
+        match origin {
+            Some(origin) if origin.starts_with("https://") => Ok(origin),
+            Some(_) => Err(DashboardConfigError::RemoteMcp(
+                "remote_mcp requires an https public_url".into(),
+            )),
+            None => Err(DashboardConfigError::RemoteMcp(
+                "remote_mcp requires dashboard.login.public_url or dashboard.sharing.public_url"
+                    .into(),
+            )),
+        }
+    }
+    #[cfg(not(feature = "dashboard"))]
+    {
+        let _ = toml;
+        Err(DashboardConfigError::RemoteMcp(
+            "this build has no dashboard".into(),
+        ))
     }
 }
 

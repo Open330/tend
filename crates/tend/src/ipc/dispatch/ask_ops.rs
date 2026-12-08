@@ -16,6 +16,7 @@ pub(super) async fn handle(
         body @ RequestBody::AskOneShot { .. } => ask_one_shot(ctx, conn, turn, body).await,
         body @ RequestBody::AskSend { .. } => ask_send(ctx, conn, turn, body).await,
         body @ RequestBody::AskSendNew { .. } => ask_send_new(ctx, conn, turn, body).await,
+        body @ RequestBody::AskSendChecked { .. } => ask_send_checked(ctx, turn, body).await,
         body @ RequestBody::AskStatus { .. } => ask_status(ctx, conn, turn, body).await,
         body @ RequestBody::AskList { .. } => ask_list(ctx, conn, turn, body).await,
         body @ RequestBody::AskConversationList { .. } => {
@@ -107,6 +108,39 @@ async fn ask_send(
     Ok(Flow::Respond(response))
 }
 
+async fn ask_send_checked(
+    ctx: &ServerCtx,
+    turn: &mut Turn,
+    body: RequestBody,
+) -> Result<Flow, RuntimeError> {
+    let RequestBody::AskSendChecked {
+        prompt,
+        credential,
+        runtime_id,
+        provider,
+        conversation_id,
+    } = body
+    else {
+        unreachable!("dispatch routed another request to ask_send_checked")
+    };
+    turn.kind = "ask_send_checked";
+    let response = match ctx
+        .ask
+        .ask_checked(
+            &prompt,
+            credential,
+            runtime_id,
+            &provider,
+            conversation_id.as_deref(),
+        )
+        .await
+    {
+        Ok(entry) => Response::with_ask_entry(entry),
+        Err(error) => Response::err(error.to_string()),
+    };
+    Ok(Flow::Respond(response))
+}
+
 async fn ask_send_new(
     ctx: &ServerCtx,
     _conn: &mut Conn,
@@ -144,7 +178,7 @@ async fn ask_status(
     };
     let response = {
         *kind = "ask_status";
-        Response::with_ask_status(ask.enabled())
+        Response::with_ask_status(ask.enabled(), ask.permission_mode(), ask.runtime_id())
     };
     Ok(Flow::Respond(response))
 }
@@ -434,6 +468,7 @@ pub(super) fn shared_kind(body: &RequestBody) -> Option<&'static str> {
     Some(match body {
         RequestBody::AskSend { .. } => "ask_send",
         RequestBody::AskSendNew { .. } => "ask_send_new",
+        RequestBody::AskSendChecked { .. } => "ask_send_checked",
         RequestBody::AskStatus { .. } => "ask_status",
         RequestBody::AskList { .. } => "ask_list",
         RequestBody::AskConversationList { .. } => "ask_conversation_list",

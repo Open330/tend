@@ -194,7 +194,7 @@ private func message(host: TendFleetHostIdentity, id: String, created: String, s
         ])
         #expect(attached[0].askerCwd == "/src/tend")
         #expect(attached[0].askerAgentID == "mac:\(agent.id)")
-        #expect(attached[0].repo == "tend")
+        #expect(attached[0].project == "tend")
     }
 
     @Test func aQuestionWhoseAskerItsHostDoesNotListIsFlaggedOnlyAfterAGrace() throws {
@@ -570,4 +570,188 @@ private func message(host: TendFleetHostIdentity, id: String, created: String, s
         #expect(TendDashboardLink.item("rv 1&x", host: "my host", on: origin)?.absoluteString
             == "http://127.0.0.1:7878/needs#item=rv%201%26x&host=my%20host")
     }
+}
+
+// MARK: - FYI (C1-A)
+
+private let fyiQueueJSON = """
+{"items":[
+  {"kind":"human_request","request_id":"rq_decide","action":"decision","body":"Ship it?","attention":"decide",
+   "from_session_id":"s-a","from_pane":"%1","created_at":"2026-11-30T01:00:00Z"},
+  {"kind":"human_request","request_id":"rq_old","action":"decision","body":"Which schema?",
+   "from_session_id":"s-b","from_pane":"%2","created_at":"2026-11-30T01:01:00Z"},
+  {"kind":"human_request","request_id":"rq_fyi","action":"information","body":"Deployed v2 to staging.","attention":"fyi",
+   "from_session_id":"s-c","from_pane":"%3","from_alias":"deploy","created_at":"2026-11-30T01:02:00Z"},
+  {"kind":"human_request","request_id":"rq_gone","action":"information","body":"Done.","attention":"fyi",
+   "from_session_id":"s-d","from_pane":"%4","created_at":"2026-11-30T01:03:00Z",
+   "unanswerable":{"cause":"pane_gone","episode":"ep_d","since":"2026-11-30T01:10:00Z"}}
+],"truncated":false,"unavailable":[]}
+"""
+
+private func fyiMessage(host: TendFleetHostIdentity, id: String, fyi: Bool) throws -> TendOperatorMessage {
+    let json = """
+    {"id":"\(id)","kind":"question","body":"FYI: merged","expects_reply":true,"work_mode":"read_only",
+     "status":"queued","created_at":"2026-11-30T02:00:00Z","human_action":"information"\(fyi ? ",\"fyi\":true" : ""),
+     "from":{"agent_kind":"codex","agent_session_id":"s-\(id)","pane":"%9","room":{"host":"tmux","window_id":"@1"},"alias":"db"},
+     "to":{"agent_kind":"unknown","agent_session_id":"__tend_console__","pane":"console","room":{"host":"tmux","window_id":"@1"},"console":true}}
+    """
+    let request = try JSONDecoder().decode(TendCollaborationRequest.self, from: Data(json.utf8))
+    return TendOperatorMessage(host: host, routePane: .operatorRoute, request: request)
+}
+
+@Suite struct FYITests {
+    /// `attention` absent (an older tendd) or `decide` is a decision; only
+    /// `fyi` is an FYI, and a folded question stays folded.
+    @Test func anFYIIsListedApartAndNeverCountedAsYourTurn() throws {
+        let queue = try JSONDecoder().decode(TendPendingQueue.self, from: Data(fyiQueueJSON.utf8))
+        let attention = queue.items.compactMap { item -> TendRequestAttention?? in
+            if case .humanRequest(let entry) = item { return .some(entry.attention) }
+            return nil
+        }
+        #expect(attention == [.decide, nil, .fyi, .fyi])
+        let decisions = FleetDecisions.merge(queue: queue, reviews: [], messages: [], localHost: local)
+        #expect(decisions.filter(\.isFYI).map(\.id) == ["human:mac:rq_fyi"])
+        #expect(decisions.filter(\.isYourTurn).map(\.id) == ["human:mac:rq_decide", "human:mac:rq_old"])
+        #expect(FleetFYI.items(decisions).map(\.id) == ["human:mac:rq_fyi"])
+
+        let counts = FleetBoard.counts(works: [], decisions: decisions, marks: FleetReviewMarks())
+        #expect(counts.yourTurn == 2, "the FYI and the folded question are not your turn")
+        #expect(counts.fyi == 1)
+        #expect(counts.count(.needsYou) == 2)
+    }
+
+    /// The mailbox's copy (another host's, or this Mac's from an older
+    /// queue read) carries the declared flag too; the Dock and menu bar
+    /// never count it, and nothing alerts for it.
+    @Test func aMailboxFYIIsNotOnAnyBadge() throws {
+        let fyi = try fyiMessage(host: remote, id: "rq_r", fyi: true)
+        let decide = try fyiMessage(host: remote, id: "rq_q", fyi: false)
+        #expect(fyi.request.isFYI && !decide.request.isFYI)
+        #expect(FleetDecision(humanRequest: fyi).isFYI)
+        #expect(!FleetDecision(humanRequest: decide).isFYI)
+        let merged = FleetDecisions.merge(queue: TendPendingQueue(), reviews: [], messages: [fyi, decide], localHost: local)
+        #expect(FleetBoard.counts(works: [], decisions: merged, marks: FleetReviewMarks()).yourTurn == 1)
+        let summary = TendAttentionSummary.make(agents: [], messages: [fyi, decide], unread: [], paneKey: { $0.id })
+        #expect(summary.decisions == 1)
+        #expect(summary.dock == 1)
+        #expect(summary.needsYouLine == "1 decision")
+    }
+
+    /// The operator Inbox lists an FYI labelled FYI, never under Needs
+    /// Action, Need you or Waiting, and offers no answer box for it.
+    @Test func theInboxNeverListsAnFYIAsNeedingYou() throws {
+        let fyi = try fyiMessage(host: remote, id: "rq_r", fyi: true)
+        let decide = try fyiMessage(host: remote, id: "rq_q", fyi: false)
+        #expect(fyi.request.isOpenFYI && !fyi.request.asksPersonToDecide)
+        #expect(!fyi.needsHumanDecision && !fyi.needsReply && !fyi.isAwaitingAgentReply)
+        #expect(decide.request.asksPersonToDecide && decide.needsHumanDecision && decide.needsReply)
+    }
+
+    /// Seen goes to this Mac's tendd as `decision_seen`, to another host
+    /// as `decision_seen_on_host`, both as the console from the Mac; a
+    /// refusal is tendd's words; a daemon without the capability is never
+    /// asked.
+    @Test func seenSendsTheContractBodyAndShowsARefusal() async throws {
+        let requests = Requests()
+        let client = TendIPCClient(socketPath: "/tmp/tend-fyi.sock") { _, payload in
+            let object = try #require(JSONSerialization.jsonObject(with: payload) as? [String: Any])
+            requests.add(object)
+            switch object["kind"] as? String {
+            case "hello":
+                return try hello(["decision_queue_v1", "collaboration_fyi_v1"])
+            case "decision_seen":
+                if object["request_id"] as? String == "rq_decide" {
+                    return try JSONSerialization.data(withJSONObject: [
+                        "ok": false, "error": "request rq_decide is a decision, not an FYI: answer it instead",
+                    ])
+                }
+                return try JSONSerialization.data(withJSONObject: ["ok": true, "decision_seen": [
+                    "request_id": "rq_fyi", "seen": ["at": "2026-11-30T03:00:00Z", "surface": "mac"],
+                ]])
+            case "decision_seen_on_host":
+                return try JSONSerialization.data(withJSONObject: ["ok": false, "error": "mini is in observe mode"])
+            default:
+                return try JSONSerialization.data(withJSONObject: ["ok": true])
+            }
+        }
+        try await client.hello()
+        let outcome = try #require(try await client.decisionSeen(requestID: "rq_fyi"))
+        #expect(outcome.requestID == "rq_fyi" && outcome.seen.surface == "mac" && !outcome.replay)
+        let local = try #require(requests.all.last)
+        #expect(local["kind"] as? String == "decision_seen")
+        #expect(local["request_id"] as? String == "rq_fyi")
+        #expect(local["by_label"] as? String == "mac")
+        #expect(local["host"] == nil)
+        let origin = try #require(local["origin"] as? [String: Any])
+        #expect(origin["console"] as? Bool == true && origin["pane"] as? String == "")
+
+        let refused = await #expect(throws: (any Error).self) { try await client.decisionSeen(requestID: "rq_decide") }
+        #expect(refused?.localizedDescription.contains("is a decision, not an FYI") == true)
+
+        let remoteRefused = await #expect(throws: (any Error).self) {
+            try await client.decisionSeenOnHost(host: "mini", requestID: "rq_r")
+        }
+        #expect(remoteRefused?.localizedDescription.contains("mini is in observe mode") == true)
+        let onHost = try #require(requests.all.last)
+        #expect(onHost["kind"] as? String == "decision_seen_on_host")
+        #expect(onHost["host"] as? String == "mini" && onHost["request_id"] as? String == "rq_r")
+        #expect(onHost["by_label"] as? String == "mac")
+        #expect((onHost["origin"] as? [String: Any])?["console"] as? Bool == true)
+
+        let older = TendIPCClient(socketPath: "/tmp/tend-fyi-old.sock") { _, payload in
+            let object = try #require(JSONSerialization.jsonObject(with: payload) as? [String: Any])
+            #expect(object["kind"] as? String == "hello", "an older daemon is never sent Seen")
+            return try hello(["decision_queue_v1"])
+        }
+        try await older.hello()
+        await #expect(throws: (any Error).self) { try await older.decisionSeen(requestID: "rq_fyi") }
+        await #expect(throws: (any Error).self) { try await older.decisionSeenOnHost(host: "mini", requestID: "rq_r") }
+    }
+
+    /// A seen FYI shows in history as Seen, not as the words Seen replied.
+    @Test func aSeenFYIIsSeenInHistory() throws {
+        let json = """
+        {"items":[
+          {"kind":"human_answer","request_id":"rq_fyi","body":"Deployed v2.","attention":"fyi",
+           "from_session_id":"s","from_pane":"%3","from_alias":"deploy","created_at":"2026-11-30T01:00:00Z",
+           "status":"completed","answer":"Seen by the person. This FYI needed no answer.",
+           "answered_at":"2026-11-30T03:00:00Z",
+           "seen":{"at":"2026-11-30T03:00:00Z","surface":"ios","by":"phone"}},
+          {"kind":"human_answer","request_id":"rq_q","body":"Ship?","from_session_id":"s","from_pane":"%1",
+           "created_at":"2026-11-30T01:00:00Z","status":"completed","answer":"Yes","answered_at":"2026-11-30T02:00:00Z"}
+        ]}
+        """
+        let history = try JSONDecoder().decode(TendDecisionHistory.self, from: Data(json.utf8))
+        #expect(history.undecoded == 0)
+        guard case .humanAnswer(let answer) = history.items[0] else { Issue.record("not an answer"); return }
+        #expect(answer.seen == TendSeenMark(at: "2026-11-30T03:00:00Z", surface: "ios", by: "phone"))
+        #expect(answer.request.isFYI)
+        let rows = history.items.map(FleetDecidedRow.init)
+        #expect(rows.map(\.verdict) == [.seen, .answered])
+        #expect(rows[0].label == "Seen")
+        #expect(rows[0].said == nil, "not the reply Seen sent")
+        #expect(rows[1].said == "Yes")
+    }
+}
+
+/// A "did not start" item's answers operate its own host (`start_failed_card_v1`):
+/// decided on this Mac when the host is this one, a handoff for another host's.
+@Test func aStartThatDidNotStartIsDecidedOnItsOwnHost() throws {
+    let json = """
+    {"items":[{"kind":"human_request","request_id":"req_s","body":"The task did not start",
+      "decision":{"options":["Retry","Edit draft","Discard"]},
+      "from_session_id":"tend:start-failed","from_pane":"tend-start","from_alias":"Tend start",
+      "created_at":"2026-12-01T01:00:00Z"}]}
+    """
+    let queue = try JSONDecoder().decode(TendPendingQueue.self, from: Data(json.utf8))
+    guard case .humanRequest(let entry) = try #require(queue.items.first) else {
+        Issue.record("expected a question")
+        return
+    }
+    let here = FleetDecision(humanRequest: entry, host: local)
+    #expect(!here.observeOnly)
+    #expect(here.options == ["Retry", "Edit draft", "Discard"])
+    let there = FleetDecision(humanRequest: entry, host: remote)
+    #expect(there.observeOnly, "another host's start item is decided there")
+    #expect(there.decidedElsewhere)
 }

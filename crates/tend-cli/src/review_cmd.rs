@@ -8,6 +8,7 @@
 
 use anyhow::{bail, Context, Result};
 use std::fmt::Write as _;
+use tend::collaboration::fyi::Attention;
 use tend::collaboration::subject_check::{
     CloseItem, CloseOutcome, GoneCause as SubjectGoneCause, CLOSE_UNANSWERABLE_CAPABILITY,
     CLOSE_UNANSWERABLE_OFF, DECISION_ON_HOST_CAPABILITY, SUBJECT_CHECK_CAPABILITY,
@@ -68,6 +69,9 @@ struct DisposeArgs {
 /// Structured decision context for a review item (`review_decision_v1`).
 #[derive(Debug, Default, clap::Args)]
 pub(crate) struct DecisionArgs {
+    /// Decision deadline as an RFC 3339 timestamp.
+    #[arg(long, value_name = "TIMESTAMP")]
+    pub deadline: Option<String>,
     /// The decision the person is asked to make.
     #[arg(long, value_name = "TEXT")]
     pub decision_needed: Option<String>,
@@ -108,7 +112,15 @@ impl DecisionArgs {
             .iter()
             .map(|spec| Evidence::parse(spec, repo.as_deref()).map_err(anyhow::Error::msg))
             .collect::<Result<Vec<_>>>()?;
+        let deadline = self
+            .deadline
+            .map(|at| {
+                time::OffsetDateTime::parse(&at, &time::format_description::well_known::Rfc3339)
+            })
+            .transpose()
+            .context("invalid decision deadline")?;
         let decision = Decision {
+            deadline,
             needed: self.decision_needed,
             options: self.options,
             recommendation: self.recommend,
@@ -139,6 +151,7 @@ impl ResultRecordArgs {
         let d = &self.decision;
         self.summary.is_none()
             && self.commits.is_empty()
+            && d.deadline.is_none()
             && d.decision_needed.is_none()
             && d.options.is_empty()
             && d.recommend.is_none()
@@ -252,6 +265,15 @@ pub(crate) async fn require_decision_capability(client: &Client) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum LaterWhen {
+    #[value(name = "1h")]
+    Hour,
+    Tomorrow,
+    Change,
+    Clear,
+}
+
 #[derive(Debug, clap::Subcommand)]
 #[allow(clippy::large_enum_variant)] // parsed once per invocation
 enum Action {
@@ -314,12 +336,7 @@ enum Action {
     /// blocked in their pane, open review items, then the items tend opened
     /// itself (peer recovery, replies for a gone sender), oldest first in
     /// each.
-    Queue {
-        #[arg(long, default_value_t = 50)]
-        limit: usize,
-        #[arg(long)]
-        json: bool,
-    },
+    Queue(QueueArgs),
     /// What was decided: review dispositions, answered human requests and
     /// the items tend closed itself, newest first, with their notes,
     /// answers and reasons.
@@ -368,6 +385,17 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
+    /// Mark one FYI seen: it leaves your turn's FYI list on every device.
+    /// Its sender is not woken. A decision is refused: answer it instead.
+    Seen {
+        /// The request id, as `tend review queue` prints it.
+        id: String,
+        /// The Fleet host the FYI is on. Only from your own terminal.
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Close one question that can't be answered, as Close all would close
     /// it: its asker gets the declined reply, and it is recorded as closed
     /// by you. Only while it is folded and not kept.
@@ -381,6 +409,17 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
+    /// Preview Older questions by host and confirm the exact generations.
+    CloseOlder {
+        /// Print the preview without prompting or changing the queue.
+        #[arg(long, conflicts_with = "confirm")]
+        preview: bool,
+        /// Confirm the eligible questions in a previously saved JSON preview.
+        #[arg(long, value_name = "PREVIEW_FILE")]
+        confirm: Option<std::path::PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
     /// One review item in full, with the command that opens each piece of
     /// evidence (git in its recorded checkout, gh for a pull request).
     Show {
@@ -388,17 +427,64 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
+    /// Triage specific card IDs or every currently listed card in a project/host group.
+    Triage(crate::turn_batch::Args),
+    /// Show Stale cards in Your turn and the decisions available for them.
+    Stale {
+        /// Preview dismissal of these exact ID@REVISION selections.
+        #[arg(long, num_args = 1.., conflicts_with = "confirm", value_name = "ID@REVISION")]
+        close: Vec<String>,
+        /// Confirm the eligible cards in a previously saved signed JSON preview.
+        #[arg(long, value_name = "PREVIEW_FILE")]
+        confirm: Option<std::path::PathBuf>,
+        /// Print the list, signed preview, or receipts as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Mark a question as waiting on you outside Tend, or return it now.
+    Waiting {
+        /// Request ID or full Home card ID (from status --all).
+        id: String,
+        /// Re-check instant, for example 2026-12-10T09:00:00+09:00.
+        #[arg(long, required_unless_present = "clear", conflicts_with = "clear")]
+        recheck: Option<String>,
+        #[arg(long, requires = "recheck")]
+        note: Option<String>,
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Put a Your turn card aside, or bring it back.
+    Later {
+        /// Request ID, review ID, or the card ID shown in status --all.
+        id: String,
+        /// When the card should return.
+        when: LaterWhen,
+    },
     /// Record that the result was looked at and accepted.
-    Accept(DisposeArgs),
+    Accept {
+        #[command(flatten)]
+        args: DisposeArgs,
+        /// Accept an incomplete task patch and allow a confirmed PR preview.
+        #[arg(long)]
+        without_complete_patch: bool,
+    },
     /// Record that the result was sent back for more work.
     Return(DisposeArgs),
     /// Record that the item no longer needs review.
     Withdraw(DisposeArgs),
 }
 
+#[allow(clippy::too_many_lines)] // Direct dispatch for the review subcommands.
 pub(crate) async fn run(args: Args, client: &Client) -> Result<()> {
     require_capability(client).await?;
     match args.action {
+        Action::Triage(args) => crate::turn_batch::run(client, args).await,
+        Action::Stale {
+            close,
+            confirm,
+            json,
+        } => stale(client, &close, confirm, json).await,
+        Action::Later { id, when } => later(client, &id, when).await,
         Action::Request {
             summary,
             session,
@@ -462,18 +548,39 @@ pub(crate) async fn run(args: Args, client: &Client) -> Result<()> {
             }
             Ok(())
         }
-        Action::Queue { limit, json } => {
-            require_queue_capability(client).await?;
-            let queue = client
-                .decision_queue(&tend::decision_queue::operator_origin(), limit)
+        Action::Waiting {
+            id,
+            recheck,
+            note,
+            clear: _,
+        } => {
+            let board = client.home_turn().await?;
+            let (_, card) = find_card(&board, &id)?;
+            let waiting = recheck
+                .map(|date| {
+                    time::OffsetDateTime::parse(
+                        &date,
+                        &time::format_description::well_known::Rfc3339,
+                    )
+                })
+                .transpose()?
+                .map(|recheck_at| tend::collaboration::outside::Plan { recheck_at, note });
+            client
+                .home_outside(&tend::collaboration::outside::Change {
+                    authority: card["authority"]
+                        .as_str()
+                        .context("upgrade tendd to set waiting status")?
+                        .into(),
+                    generation: card["generation"]
+                        .as_u64()
+                        .context("the question has no generation")?,
+                    waiting,
+                })
                 .await?;
-            if json {
-                println!("{}", serde_json::to_string(&queue)?);
-            } else {
-                print!("{}", render_queue(&queue, OffsetDateTime::now_utc()));
-            }
+            println!("Waiting status updated.");
             Ok(())
         }
+        Action::Queue(args) => show_queue(client, args).await,
         Action::History {
             limit,
             json,
@@ -488,12 +595,191 @@ pub(crate) async fn run(args: Args, client: &Client) -> Result<()> {
             Some(host) => keep_on_host(client, &host, &id, json).await,
             None => keep(client, &id, json).await,
         },
+        Action::Seen { id, host, json } => seen(client, host.as_deref(), &id, json).await,
         Action::Close { id, host, json } => close(client, host.as_deref(), &id, json).await,
+        Action::CloseOlder {
+            preview,
+            confirm,
+            json,
+        } => {
+            close_older(
+                client,
+                preview,
+                confirm,
+                json,
+                &tend::collaboration::older::Request::Preview { selection: None },
+            )
+            .await
+        }
         Action::Show { id, json } => show(client, &id, json).await,
-        Action::Accept(a) => dispose(client, DispositionKind::Accepted, a).await,
+        Action::Accept {
+            args,
+            without_complete_patch,
+        } => {
+            let action = if without_complete_patch {
+                tend::review::ReviewAction::AcceptWithoutCompletePatch
+            } else {
+                tend::review::ReviewAction::Accepted
+            };
+            dispose(client, action, args).await
+        }
         Action::Return(a) => dispose(client, DispositionKind::Returned, a).await,
         Action::Withdraw(a) => dispose(client, DispositionKind::Withdrawn, a).await,
     }
+}
+
+async fn stale(
+    client: &Client,
+    close: &[String],
+    confirm: Option<std::path::PathBuf>,
+    json: bool,
+) -> Result<()> {
+    use tend::collaboration::older::Request;
+    if close.is_empty() && confirm.is_none() {
+        return crate::turn_batch::show_stale(&client.home_turn_details().await?, json);
+    }
+    let cards = if close.is_empty() {
+        Vec::new()
+    } else {
+        crate::turn_batch::stale_close_selection(&client.home_turn().await?, close)?
+    };
+    close_older(
+        client,
+        false,
+        confirm,
+        json,
+        &Request::PreviewStale { cards },
+    )
+    .await
+}
+
+/// Review by host before sending the exact generations back to Tend.
+async fn close_older(
+    client: &Client,
+    preview_only: bool,
+    confirm: Option<std::path::PathBuf>,
+    json: bool,
+    request: &tend::collaboration::older::Request,
+) -> Result<()> {
+    use std::io::{IsTerminal as _, Write as _};
+    use tend::collaboration::older::{Outcome, Request, Status};
+
+    let from_file = confirm.is_some();
+    let preview: Outcome = match confirm {
+        Some(path) => serde_json::from_reader(std::fs::File::open(path)?)?,
+        None => client.home_older(request).await?,
+    };
+    if !from_file {
+        emit_older(&preview, json)?;
+    }
+    let items = preview.eligible();
+    if preview_only || items.is_empty() {
+        return if from_file {
+            emit_older(&preview, json)
+        } else {
+            Ok(())
+        };
+    }
+    if !from_file {
+        if json || !std::io::stdin().is_terminal() {
+            return Ok(());
+        }
+        let label = if matches!(request, Request::PreviewStale { .. }) {
+            "Stale"
+        } else {
+            "Older"
+        };
+        print!(
+            "Close or mark reviewed {} {label} items? [y/N] ",
+            items.len()
+        );
+        std::io::stdout().flush()?;
+        let mut reply = String::new();
+        std::io::stdin().read_line(&mut reply)?;
+        if !matches!(reply.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            return Ok(());
+        }
+    }
+    let confirmation = preview
+        .confirmation
+        .context("Older preview is missing its confirmation. Preview the items again.")?;
+    let confirmed = client
+        .home_older(&Request::Confirm {
+            items,
+            confirmation,
+        })
+        .await?;
+    let mut hosts: std::collections::BTreeMap<_, Vec<_>> = confirmed
+        .hosts
+        .into_iter()
+        .map(|host| ((host.host, host.node_id), host.items))
+        .collect();
+    for host in preview.hosts {
+        hosts.entry((host.host, host.node_id)).or_default().extend(
+            host.items
+                .into_iter()
+                .filter(|receipt| receipt.status == Status::Kept),
+        );
+    }
+    let outcome = Outcome::new(
+        hosts
+            .into_iter()
+            .map(
+                |((host, node_id), items)| tend::collaboration::older::HostReceipt {
+                    host,
+                    node_id,
+                    items,
+                },
+            )
+            .collect(),
+    );
+    emit_older(&outcome, json)
+}
+
+fn emit_older(outcome: &tend::collaboration::older::Outcome, json: bool) -> Result<()> {
+    use tend::collaboration::older::Status;
+    if json {
+        println!("{}", serde_json::to_string(outcome)?);
+        return Ok(());
+    }
+    for host in &outcome.hosts {
+        let mut categories = std::collections::BTreeMap::new();
+        for receipt in &host.items {
+            *categories.entry(receipt.item.kind).or_insert(0) += 1;
+        }
+        let counts = categories
+            .into_iter()
+            .map(|(kind, n)| format!("{} ({n})", kind.label()))
+            .collect::<Vec<_>>();
+        println!(
+            "{} · {}",
+            tend::fleet::sanitize_terminal_text(&host.host),
+            counts.join(" · ")
+        );
+        for receipt in &host.items {
+            let status = match receipt.status {
+                Status::Eligible => "eligible",
+                Status::Removed => "removed",
+                Status::Kept => "kept",
+                Status::Unconfirmed => "unconfirmed",
+            };
+            let detail = receipt
+                .reason
+                .as_deref()
+                .or(receipt.title.as_deref())
+                .unwrap_or("");
+            let detail =
+                tend::fleet::sanitize_terminal_text(detail).replace(['\n', '\r', '\t'], " ");
+            let id = tend::fleet::sanitize_terminal_text(&receipt.item.id)
+                .replace(['\n', '\r', '\t'], " ");
+            println!("  {}  {id}  {status}  {detail}", receipt.item.kind.label());
+        }
+    }
+    println!(
+        "{} removed · {} kept · {} unconfirmed",
+        outcome.removed, outcome.kept, outcome.unconfirmed
+    );
+    Ok(())
 }
 
 /// Decided items, newest first, with tend's own closures from a daemon that
@@ -565,14 +851,14 @@ pub(crate) async fn queue_supported(client: &Client) -> bool {
         })
 }
 
-fn first_line(text: &str) -> &str {
+pub(crate) fn first_line(text: &str) -> &str {
     text.lines()
         .find(|line| !line.trim().is_empty())
         .unwrap_or("")
         .trim()
 }
 
-fn asker(entry: &HumanRequestEntry) -> String {
+pub(crate) fn asker(entry: &HumanRequestEntry) -> String {
     let who = entry
         .from_alias
         .as_ref()
@@ -604,6 +890,136 @@ pub(crate) fn render_human_request(entry: &HumanRequestEntry, now: OffsetDateTim
     line
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum TurnFilter {
+    Questions,
+    Approvals,
+    Results,
+}
+
+pub(crate) fn turn_title() -> &'static str {
+    use crate::onboarding::{Language, UiLanguage};
+    match Language::Auto.resolve() {
+        UiLanguage::En => "Your turn",
+        UiLanguage::Ko => "내 차례",
+    }
+}
+
+impl TurnFilter {
+    pub(crate) fn label(self) -> &'static str {
+        use crate::onboarding::{Language, UiLanguage};
+        match (self, Language::Auto.resolve()) {
+            (Self::Questions, UiLanguage::En) => "Questions",
+            (Self::Questions, UiLanguage::Ko) => "질문",
+            (Self::Approvals, UiLanguage::En) => "Approvals",
+            (Self::Approvals, UiLanguage::Ko) => "승인",
+            (Self::Results, UiLanguage::En) => "Results",
+            (Self::Results, UiLanguage::Ko) => "결과",
+        }
+    }
+
+    pub(crate) fn human(entry: &HumanRequestEntry) -> Self {
+        if entry.action == Some(tend::collaboration::HumanAction::Approval) {
+            Self::Approvals
+        } else {
+            Self::Questions
+        }
+    }
+
+    pub(crate) fn waiting(has_approval: bool) -> Self {
+        if has_approval {
+            Self::Approvals
+        } else {
+            Self::Questions
+        }
+    }
+
+    fn matches(self, item: &PendingItem) -> bool {
+        self == match item {
+            PendingItem::HumanRequest(entry) => Self::human(entry),
+            PendingItem::AgentWaiting(agent) => Self::waiting(!agent.provider_approvals.is_empty()),
+            PendingItem::Review(_) => Self::Results,
+        } && !matches!(item, PendingItem::HumanRequest(entry)
+            if entry.unanswerable.is_some() || entry.attention.is_some_and(Attention::is_fyi))
+    }
+}
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct QueueArgs {
+    #[arg(long, default_value_t = 50)]
+    limit: usize,
+    #[arg(long)]
+    json: bool,
+    /// Show only questions, approvals, or results.
+    #[arg(long, value_enum)]
+    filter: Option<TurnFilter>,
+}
+
+pub(crate) async fn show_queue(client: &Client, args: QueueArgs) -> Result<()> {
+    require_queue_capability(client).await?;
+    let fetch_limit = if args.filter.is_some() {
+        tend::decision_queue::MAX_QUEUE_LIMIT
+    } else {
+        args.limit
+    };
+    let mut queue = client
+        .decision_queue(&tend::decision_queue::operator_origin(), fetch_limit)
+        .await?;
+    if let Some(filter) = args.filter {
+        queue.items.retain(|item| filter.matches(item));
+        let limit = args.limit.clamp(1, tend::decision_queue::MAX_QUEUE_LIMIT);
+        queue.truncated |= queue.items.len() > limit;
+        queue.items.truncate(limit);
+        queue.unanswerable_count = 0;
+    }
+    if args.json {
+        println!("{}", serde_json::to_string(&queue)?);
+    } else {
+        println!("{}", turn_title());
+        if let Some(filter) = args.filter {
+            println!("{}", filter.label());
+        }
+        print!("{}", render_queue(&queue, OffsetDateTime::now_utc()));
+    }
+    Ok(())
+}
+
+fn render_waiting_groups(
+    out: &mut String,
+    waiting: &[&PendingItem],
+    fyi: &[&PendingItem],
+    now: OffsetDateTime,
+) {
+    if !waiting.is_empty() {
+        let _ = writeln!(out, "Waiting on you ({})", waiting.len());
+        for item in waiting {
+            if let PendingItem::HumanRequest(entry) = item {
+                let mut line = render_human_request(entry, now);
+                if let Some(date) = entry.waiting_on_you.as_ref().and_then(|plan| {
+                    plan.recheck_at
+                        .format(&time::format_description::well_known::Rfc3339)
+                        .ok()
+                }) {
+                    let _ = write!(line, " · re-check {date}");
+                }
+                let _ = writeln!(out, "  {line}");
+            }
+        }
+    }
+    if !fyi.is_empty() {
+        let _ = writeln!(
+            out,
+            "FYI ({}): not your turn; `tend review seen ID` clears one",
+            fyi.len()
+        );
+        for item in fyi {
+            if let PendingItem::HumanRequest(entry) = item {
+                let _ = writeln!(out, "  i fyi     {}", render_human_request(entry, now));
+            }
+        }
+    }
+}
+
 fn render_queue(queue: &PendingQueue, now: OffsetDateTime) -> String {
     let mut out = String::new();
     let folded = queue
@@ -613,14 +1029,29 @@ fn render_queue(queue: &PendingQueue, now: OffsetDateTime) -> String {
             |item| matches!(item, PendingItem::HumanRequest(entry) if entry.unanswerable.is_some()),
         )
         .count();
-    let live = queue.items.len() - folded;
+    let is_fyi = |item: &PendingItem| {
+        matches!(item, PendingItem::HumanRequest(entry)
+            if entry.unanswerable.is_none() && entry.attention.is_some_and(Attention::is_fyi))
+    };
+    let fyi: Vec<&PendingItem> = queue.items.iter().filter(|item| is_fyi(item)).collect();
+    let is_waiting = |item: &PendingItem| {
+        matches!(item, PendingItem::HumanRequest(q) if q.unanswerable.is_none() && !is_fyi(item)
+        && q.waiting_on_you.as_ref().is_some_and(|p| p.recheck_at > now)
+        && q.decision.as_ref().and_then(|d| d.deadline).is_none_or(|due| due > now))
+    };
+    let waiting: Vec<_> = queue.items.iter().filter(|item| is_waiting(item)).collect();
+    let live = queue.items.len() - folded - fyi.len() - waiting.len();
     if live == 0 {
         out.push_str("nothing is waiting on you\n");
     } else {
         let _ = writeln!(out, "{live} waiting on you:");
     }
     let mut group = false;
-    for item in &queue.items {
+    for item in queue
+        .items
+        .iter()
+        .filter(|item| !is_fyi(item) && !is_waiting(item))
+    {
         match item {
             PendingItem::HumanRequest(entry) if entry.unanswerable.is_some() => {
                 if !group {
@@ -677,6 +1108,7 @@ fn render_queue(queue: &PendingQueue, now: OffsetDateTime) -> String {
             }
         }
     }
+    render_waiting_groups(&mut out, &waiting, &fyi, now);
     if queue.truncated {
         out.push_str("… more than shown: --limit N\n");
     }
@@ -855,6 +1287,85 @@ fn render_questions(report: &CleanupReport, now: OffsetDateTime) -> String {
 }
 
 /// `tend review keep <id>`: keep the question through its current episode.
+async fn seen(client: &Client, host: Option<&str>, id: &str, json: bool) -> Result<()> {
+    crate::require_capability(client, tend::collaboration::fyi::FYI_CAPABILITY, "Seen").await?;
+    let seen = match host {
+        Some(host) => client.decision_seen_on_host(host, id).await?,
+        None => client.decision_seen(id, "cli").await?,
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&seen)?);
+    } else if seen.replay {
+        println!("{id} was already seen ({})", seen.seen.surface);
+    } else {
+        println!("seen  {id}");
+    }
+    Ok(())
+}
+
+pub(crate) fn find_card<'a>(
+    board: &'a serde_json::Value,
+    id: &str,
+) -> Result<(&'a String, &'a serde_json::Value)> {
+    let cards = board["cards"]
+        .as_object()
+        .context("tendd sent no Home cards")?;
+    Ok(if let Some(found) = cards.get_key_value(id) {
+        found
+    } else {
+        let mut matches = cards
+            .iter()
+            .filter(|(_, card)| card["request_id"] == id || card["review_id"] == id);
+        let found = matches
+            .next()
+            .context("this card is no longer in the queue")?;
+        if matches.next().is_some() {
+            bail!("more than one host has that ID; use its full card ID from tend status --all");
+        }
+        found
+    })
+}
+
+async fn later(client: &Client, id: &str, when: LaterWhen) -> Result<()> {
+    let board = client
+        .home_turn()
+        .await
+        .context("reading Your turn from tendd")?;
+    let (id, card) = find_card(&board, id)?;
+    let revision = card["revision"]
+        .as_str()
+        .context("tendd sent no card revision")?;
+    let choice = match when {
+        LaterWhen::Hour => Some("hour"),
+        LaterWhen::Tomorrow => Some("tomorrow"),
+        LaterWhen::Change => Some("until_change"),
+        LaterWhen::Clear => None,
+    };
+    let tomorrow = if matches!(when, LaterWhen::Tomorrow) {
+        let now =
+            time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+        let date = now.date().next_day().context("invalid date")?;
+        let at = date.with_time(time::macros::time!(9:00));
+        let offset = time::UtcOffset::local_offset_at(at.assume_offset(now.offset()))
+            .unwrap_or(now.offset());
+        Some(
+            at.assume_offset(offset)
+                .format(&time::format_description::well_known::Rfc3339)?,
+        )
+    } else {
+        None
+    };
+    client
+        .home_later(id, revision, choice, tomorrow.as_deref())
+        .await?;
+    if choice.is_some() {
+        println!("Put aside {id}");
+    } else {
+        println!("Returned {id}");
+    }
+    Ok(())
+}
+
 async fn keep(client: &Client, id: &str, json: bool) -> Result<()> {
     require_queue_capability(client).await?;
     let hello = client
@@ -1006,6 +1517,7 @@ fn render_cleanup(cleanup: &SystemAskCleanup, now: OffsetDateTime) -> String {
         let kind = match ask.kind {
             SystemAskKind::Recovery => "recovery",
             SystemAskKind::ReplyWake => "reply",
+            SystemAskKind::ReviewHandoff => "review handoff",
         };
         let why = match (ask.reason, &ask.into) {
             (SystemAskCloseReason::Collapsed, Some(into)) => format!("merged into {into}"),
@@ -1083,7 +1595,11 @@ fn render_history(history: &DecisionHistory, now: OffsetDateTime) -> String {
                         .trim_end()
                         .to_owned(),
                     ),
-                    None => (label, first_line(&answer.answer).to_owned()),
+                    None => match &answer.request.seen {
+                        // Seen answered it: who saw it, from where.
+                        Some(seen) => ("seen", format!("seen from {}", seen.surface)),
+                        None => (label, first_line(&answer.answer).to_owned()),
+                    },
                 };
                 let _ = writeln!(
                     out,
@@ -1151,7 +1667,11 @@ fn target(
     bail!("name what to review: --session, --work or --request")
 }
 
-async fn dispose(client: &Client, kind: DispositionKind, args: DisposeArgs) -> Result<()> {
+async fn dispose(
+    client: &Client,
+    kind: impl Into<tend::review::ReviewAction>,
+    args: DisposeArgs,
+) -> Result<()> {
     let by = ReviewActor {
         kind: args.actor.into(),
         label: args.label,
@@ -1278,6 +1798,37 @@ fn render_item(item: &ReviewItem, now: OffsetDateTime) -> String {
             }
         }
     }
+    if let Some(close) = &item.work_close {
+        let line = match (close.state, &close.reason) {
+            (tend::review::WorkCloseState::Done, _) => {
+                "done (closed by this acceptance)".to_owned()
+            }
+            (tend::review::WorkCloseState::Pending, _) => "closing".to_owned(),
+            (tend::review::WorkCloseState::LeftOpen, Some(reason)) => {
+                format!("left open: {reason}")
+            }
+            (tend::review::WorkCloseState::LeftOpen, None) => "left open".to_owned(),
+        };
+        let _ = writeln!(out, "task:       {line}");
+    }
+    if let Some(issue) = &item.patch_incomplete {
+        let _ = writeln!(out, "{issue}");
+    }
+    if let Some(receipt) = item
+        .disposition
+        .as_ref()
+        .and_then(|d| d.accepted_patch.as_ref())
+    {
+        let state = receipt
+            .digest
+            .as_deref()
+            .unwrap_or("accepted without a complete patch");
+        let _ = writeln!(
+            out,
+            "patch:      {state} (generation {})",
+            receipt.generation
+        );
+    }
     if let Some(verification) = &item.verification {
         render_verification(&mut out, verification, now);
         out.push_str("\nthe agent's account:\n");
@@ -1311,6 +1862,9 @@ fn render_verification(
 /// The decision block of `tend review show`: question, options,
 /// recommendation, evidence, in that order.
 pub(crate) fn render_decision(out: &mut String, decision: &Decision) {
+    if let Some(deadline) = decision.deadline {
+        let _ = writeln!(out, "  Deadline: {deadline}");
+    }
     if let Some(needed) = &decision.needed {
         let _ = writeln!(out, "\ndecision needed:\n  {}", indent(needed));
     }
@@ -1394,6 +1948,7 @@ mod tests {
     fn decision_flags_build_a_validated_decision() {
         assert!(DecisionArgs::default().build().unwrap().is_none());
         let decision = DecisionArgs {
+            deadline: None,
             decision_needed: Some("merge?".into()),
             options: vec!["merge".into(), "hold".into()],
             recommend: Some("merge".into()),
@@ -1470,6 +2025,10 @@ mod tests {
     fn queue_and_history_render_one_line_per_item() {
         let now = datetime!(2026-11-12 12:00 UTC);
         let entry = HumanRequestEntry {
+            attention: None,
+            seen: None,
+            waiting_on_you: None,
+            source_wait_since: None,
             request_id: "rq_1".into(),
             action: None,
             body: "Merge #12?\nmore".into(),
@@ -1479,11 +2038,14 @@ mod tests {
                 ..Decision::default()
             }),
             from_session_id: "s".into(),
+            from_socket: None,
             from_pane: "%3".into(),
             from_alias: Some("impl".into()),
             workspace_id: Some("tend".into()),
             work_id: Some("storage".into()),
             created_at: datetime!(2026-11-12 11:00 UTC),
+            generation: None,
+            updates: Vec::new(),
             system: false,
             unanswerable: None,
         };
@@ -1492,9 +2054,48 @@ mod tests {
             truncated: true,
             unavailable: vec!["review items: closed".into()],
             unanswerable_count: 0,
+            turn_people: std::collections::BTreeMap::new(),
         };
         let out = render_queue(&queue, now);
         assert!(out.contains("1 waiting on you:"), "{out}");
+        let mut waiting = entry.clone();
+        waiting.waiting_on_you = Some(Box::new(tend::collaboration::outside::Plan {
+            note: None,
+            recheck_at: datetime!(2026-11-13 12:00 UTC),
+        }));
+        let outside = render_queue(
+            &PendingQueue {
+                items: vec![PendingItem::HumanRequest(waiting)],
+                ..PendingQueue::default()
+            },
+            now,
+        );
+        assert!(outside.contains("Waiting on you (1)"));
+        assert!(
+            outside.contains("re-check 2026-11-13T12:00:00Z"),
+            "{outside}"
+        );
+        // An FYI is listed apart and never counted as waiting on you.
+        let mut note = entry.clone();
+        note.request_id = "rq_fyi".into();
+        note.body = "Deployed 1.2 to staging.".into();
+        note.decision = None;
+        note.attention = Some(Attention::Fyi);
+        let with_fyi = PendingQueue {
+            items: vec![
+                PendingItem::HumanRequest(entry.clone()),
+                PendingItem::HumanRequest(note),
+            ],
+            ..PendingQueue::default()
+        };
+        let fyi_out = render_queue(&with_fyi, now);
+        assert!(fyi_out.contains("1 waiting on you:"), "{fyi_out}");
+        assert!(
+            fyi_out.contains(
+                "FYI (1): not your turn; `tend review seen ID` clears one\n  i fyi     rq_fyi"
+            ),
+            "{fyi_out}"
+        );
         assert!(
             out.contains("rq_1    1h  @impl tend/storage  Merge #12?  [merge | hold] → merge"),
             "{out}"

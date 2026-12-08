@@ -1,0 +1,165 @@
+# ChatGPT·Claude에서 Tend 쓰기 (원격 MCP)
+
+[English reference](REMOTE_MCP.md)
+
+ChatGPT나 Claude.ai 같은 클라우드 앱은 내 컴퓨터의 `tend mcp`를 실행할 수 없습니다.
+그래서 대시보드가 HTTPS로 **원격 MCP** 주소(`https://<대시보드 주소>/mcp`)를
+제공합니다. 앱은 휴대폰처럼 **페어링한 기기**로 취급되고, 내가 대시보드에서 승인해야
+연결됩니다. 기본값은 꺼져 있습니다.
+
+## 앱이 할 수 있는 일
+
+권한은 앱을 승인할 때 고릅니다.
+
+| 권한 | 할 수 있는 일 |
+| --- | --- |
+| `decide` (기본) | 나를 기다리는 일 보기(`get_home`, `list_decisions`, `get_decision`), host별 개수 보기(`list_hosts`), 질문에 답하고 결과 수락·거절하기(`answer_decision`) |
+| `operate` (체크해야 켜짐) | 위의 모든 것과 함께 host의 agent 목록과 최근 출력 보기(`list_hosts`의 `host`, `capture_agent`), 끝난 일 확인 처리(`mark_reviewed`), 새 작업 시작(`list_work_options`로 고를 수 있는 파이프라인과 폴더 확인, `start_work`, `allow_work_start` 필요), 이미 일하고 있는 session에 후속 지시 보내기(`send_followup`, `get_followup`, `allow_session_followup` 필요) |
+
+pane에 직접 입력하기, Fleet 명령, operator 전용 기능, 비밀값 조회는 어떤 권한으로도 할
+수 없습니다. agent에게 글이 들어가는 유일한 길은 [후속 지시](#후속-지시)이고, 내가 켰을
+때만 됩니다. 후속 지시 대기열을 거쳐, 지정한 살아 있는 session 하나에만, 그 host의
+mailbox가 session이 쉬고 있을 때 전달합니다. 질문에 답하는 것도 실제 권한입니다. 답을
+받은 agent는 그대로 진행합니다.
+
+## 후속 지시
+
+`send_followup`은 이미 일하고 있는 agent에게 "테스트도 추가해", "끝나면 PR 열어"처럼
+일을 더 맡깁니다. 정식 질문 없이 글로만 물어본 session("커밋할까요?")에 답하는 길도
+이것입니다. `operate`에 더해 따로 켜야 합니다.
+
+```toml
+[dashboard]
+allow_session_followup = true   # 기본값 false
+```
+
+- **지정한 session 하나에만.** host와 `session_id`(`list_hosts`에 `host`를 넣어 확인)를
+  지정합니다. 대시보드는 pane에 아무것도 입력하지 않습니다. 그 host의 mailbox에 그
+  session 앞으로(`session:<id>`) operator 메시지로 넘기고, host가 평소 operator
+  메시지처럼 쉬고 있는 입력창에만 전달합니다. 일하는 중이거나 권한·선택 창이 떠 있으면
+  기다립니다.
+- **상태.** `delivered`(전달됨, `delivered_at`), `accepted`(보관 중: `phase`가
+  `reserving` 감사 기록을 쓰는 중, `queued_until_idle` 일하는 중, `host_unreachable`
+  host 오프라인, `dispatching` host에 넘기는 중이라 답을 기다림, `handed_off` 그
+  session의 mailbox에 들어가 다음에 쉴 때 전달), `failed`(아무에게도 안 감,
+  `reason`), `unknown`(host에 갔을 수도 있지만 host가 어떻게 됐는지 답하지 못함).
+  host에는 한 번만 넘기고 자동으로 다시 보내지 않습니다. host가 요청을 돌려주거나
+  거절했을 때만 결과가 정해지고, 오류·시간 초과·답 유실처럼 그 밖의 경우는 host에
+  들어갔을 수도 있으니 `unknown`입니다. 권한을 받은 그 기기(Fleet node)에서 dispatch
+  id로 하루 동안 다시 읽고, dispatch id와 session이 모두 맞을 때만 `delivered`로
+  바꿉니다. node 정보가 없는 원격 host에는 보내지 않습니다(`host_unsupported`).
+  `unknown`은 "전달됐을 수도 있음"이니 `capture_agent`로 확인하고, 그래도 필요하면 새
+  키로 새 후속 지시를 보냅니다.
+  질문이 없는 idle session도 바로 받습니다. 보관된 것은 `get_followup`으로 나중에
+  확인합니다. 6시간 안에 넘기지 못하면 `expired`로 실패합니다.
+- **기다리는 agent에게 답하기.** `list_decisions`, `get_home`, `get_decision`의 기다리는
+  agent 항목(`kind: agent_waiting`, `id`는 `session_id`)에는 `answer_with`로
+  `send_followup`과 host, `session_id`가 붙습니다. `answer_decision`으로 답하면 거절하고
+  대신 부를 `send_followup` 인자를 알려 줍니다. `list_hosts`의 agent 줄과
+  `capture_agent`에는 `followup`(보낼 수 있는지, 없으면 이유)이 붙습니다.
+  `start_work`는 새 session만 만듭니다.
+- **끝났거나 바뀐 session.** `session_ended` 또는 `session_replaced`로 실패하고, 다른
+  session으로 절대 보내지 않습니다. 답의 `handoff`가 방법을 알려 줍니다: 그 host와
+  프로젝트에서 `start_work`로 새 작업 시작, 사람에게 묻기, 또는 사람이 원하면
+  `handoff.replacement_session_id`를 새 키로 다시 지정하기.
+- **한 번만.** 같은 앱이 같은 `idempotency_key`(UUID)로 다시 보내면 처음 것의 상태를
+  돌려주고 다시 보내지 않습니다. 다른 앱의 키와는 겹치지 않습니다.
+- **제한.** 정리한 뒤 8 KB까지(제어 문자·escape sequence 제거), 앱마다 대기 10개,
+  시간당 30개. 글은 넘길 때까지만 기기 저장소에 남고, 감사 기록에는 크기만 남습니다.
+  Access에서 앱을 지우거나 권한을 낮추면 아직 넘기지 않은 후속 지시는 보내지 않습니다.
+  넘기기 직전, 감사 기록을 쓴 뒤 앱을 지우는 것과 같은 잠금 안에서 권한을 다시
+  확인하고 `dispatching`으로 저장한 다음에야 보냅니다.
+
+## 1. 켜기
+
+필요한 것:
+- 클라우드 앱이 접속할 수 있는 **HTTPS** 대시보드 주소. 휴대폰에서 쓰는 것과 같은
+  reverse proxy나 Cloudflare 터널이면 됩니다.
+- `auth = "token"`과 토큰
+- `[dashboard.login]` 또는 `[dashboard.sharing]`의 `public_url`
+
+```toml
+[dashboard]
+enabled = true
+remote_mcp = true
+[dashboard.login]
+public_url = "https://tend.example.com"
+```
+
+저장한 뒤 `tendd`를 다시 시작합니다. 브라우저로 `https://<대시보드 주소>/mcp`를 열면
+"Tend remote MCP" 안내 페이지가 보입니다. 이 페이지가 보이면 준비가 끝난 것입니다.
+
+## 2. 앱에 추가하기
+
+### ChatGPT
+
+1. 웹 ChatGPT에서 **Plugins**를 열고 사용자 지정 MCP 서버를 추가합니다. 플랜에 따라
+   **Settings ▸ Apps & Connectors**에 있고, 개발자 모드를 켜야 할 수도 있습니다.
+2. 입력값:
+   - **Name**: `Tend` (Description은 비워도 됩니다)
+   - **Connection**: `https://<대시보드 주소>/mcp`. 끝에 `/`나 공백이 없어야 합니다.
+   - **Authentication**: **OAuth**. Client ID와 Secret은 비워 둡니다. ChatGPT가 자기
+     클라이언트 문서(`https://chatgpt.com/oauth/client.json`)로 스스로를 밝힙니다.
+   - **Icon**(선택): **10KB 이하 PNG**, 256×256 이상. 거부되면 아이콘 없이 먼저 연결하고
+     나중에 넣습니다.
+   - **I understand and want to continue**에 체크합니다.
+3. 저장하면 ChatGPT가 8자리 코드가 적힌 Tend 페이지를 엽니다.
+
+### Claude.ai
+
+1. **Settings ▸ Connectors ▸ Add custom connector**를 엽니다.
+2. 이름과 `https://<대시보드 주소>/mcp`를 넣고, OAuth Client 칸은 비워 둡니다.
+3. **Connect**를 누르면 8자리 코드가 적힌 Tend 페이지가 열립니다.
+
+## 3. 승인하기
+
+1. 대시보드에 operator로 로그인하고 **Access ▸ Pair a device**를 엽니다.
+2. 앱의 Tend 페이지에 나온 코드를 입력합니다.
+3. 이름이 `ChatGPT · chatgpt.com`(또는 `Claude · claude.ai`)이고 플랫폼이 `mcp`인지
+   확인합니다. 지금 내 앱 화면에 나온 코드만 승인하세요. 남이 보낸 코드를 승인하면 그
+   사람의 앱이 연결됩니다.
+4. `operate`가 필요하면 **Allow this device to see hosts, agents, and recent output**에
+   체크하고 **Approve**를 누릅니다.
+5. 앱 쪽 Tend 페이지가 저절로 넘어가 앱으로 돌아갑니다. 승인 요청은 10분 동안 유효합니다.
+
+**복사할 토큰은 없습니다.** OAuth가 앱 전용 키를 직접 발급하고, tendd는 그 해시만
+보관합니다.
+
+## 4. 써 보기
+
+처음에는 읽기만 하는 질문으로 시작하세요.
+
+- "Tend에서 내가 봐야 할 거 있어?" (`get_home`)
+- "rtzr에 열린 결정 목록 보여 줘" (`list_decisions`)
+- "배포 질문 보여 주고 yes로 답해 줘" (`get_decision` 다음 `answer_decision`)
+- `operate`일 때: "jiun-mini에서 돌고 있는 agent 알려 주고 api 쪽은 뭐 하고 있는지
+  봐 줘" (`list_hosts`, `capture_agent`), "api 폴더에서 리뷰 파이프라인 시작해 줘"
+  (`start_work`)
+
+무언가를 바꾸는 도구는 앱이 실행 전에 확인을 묻습니다.
+
+## 관리와 해제
+
+| 하고 싶은 일 | 위치 |
+| --- | --- |
+| 연결된 앱 보기 | **Access ▸ Paired devices**: 플랫폼 `mcp`, 권한, 승인한 사람, 마지막 사용 시각 |
+| 권한 낮추기 | 해당 줄의 **Limit** (`operate` → `decide`) |
+| 연결 끊기 | 해당 줄의 **Remove**. 다음 호출부터 `401` |
+| 기록 보기 | 결정 감사 로그의 `mcp_*` 항목 |
+
+앱의 접근은 30일 동안 쓰지 않거나 승인 후 90일이 지나면 끝납니다. 그때는 다시
+연결하고 다시 승인합니다.
+
+## 문제 해결
+
+| 증상 | 원인과 해결 |
+| --- | --- |
+| 브라우저에서 `/mcp`를 열면 안내 페이지가 나옴 | 정상입니다. 이 주소는 앱에 넣는 주소입니다. |
+| ChatGPT: "Some app settings were rejected" | 로그인 전에 ChatGPT가 서버 설정을 거부한 것입니다. `/.well-known/oauth-protected-resource/mcp`와 `/.well-known/oauth-authorization-server`가 터널을 거쳐 JSON으로 나오는지, URL이 정확한지, 아이콘이 10KB 이하 PNG인지(또는 없는지) 확인합니다. 0.10.60보다 오래된 서버는 ChatGPT가 쓰는 CIMD를 지원하지 않으니 먼저 업그레이드합니다. |
+| 코드가 나왔는데 넘어가지 않음 | 아직 승인하지 않았습니다. **Access ▸ Pair a device**에서 승인합니다. 10분이 지났으면 다시 연결해 새 코드를 받습니다. |
+| 모든 호출이 `401` | 접근이 끝났습니다(Remove, 30일 미사용, 90일 경과). 다시 연결하고 승인합니다. |
+| Cloudflare 뒤에서 `403`이나 1010 오류 | 봇 차단 규칙이 응답하고 있습니다. `/mcp`, `/oauth/`, `/.well-known/oauth-` 경로는 Bot Fight Mode와 브라우저 무결성 검사에서 제외합니다. |
+| `operate`가 필요하다는 응답 | 체크하지 않고 승인했습니다. **Remove**한 뒤 다시 연결하고 이번에는 체크합니다. **Limit**은 권한을 낮추기만 합니다. |
+| 업그레이드 뒤 새 도구가 ChatGPT에 안 보임 | ChatGPT는 앱을 연결하거나 새로고침할 때 도구 목록을 한 번 읽어 두고 그 목록을 계속 씁니다. Tend 서버는 연결을 유지하지 않아(`listChanged: false`) 바뀐 사실을 먼저 알릴 수 없습니다. ChatGPT의 **설정 ▸ 앱**(버전에 따라 **Apps & Connectors**, **Connectors** 또는 **Plugins**)에서 Tend를 열고 **새로고침(Refresh)**을 누른 뒤 새 채팅을 시작합니다. 열려 있던 채팅은 예전 목록을 그대로 씁니다. 데스크톱·모바일 앱에 새로고침 버튼이 없으면 chatgpt.com에서 합니다. 그래도 안 보이면 연결을 끊고 다시 연결합니다. Business·Enterprise 워크스페이스에서는 관리자가 워크스페이스 앱 설정의 **Tool control ▸ Refresh**로 새로고침합니다. 후속 지시 도구는 `operate` 권한과 `allow_session_followup`도 있어야 보입니다. |
+
+프로토콜, OAuth 세부 사항, 롤백 방법은 [REMOTE_MCP.md](REMOTE_MCP.md)에 있습니다.

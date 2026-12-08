@@ -48,9 +48,9 @@ enum TendPaletteCommand: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .startWork: String(localized: "Work: Start configured Work")
+        case .startWork: String(localized: "Start task")
         case .workCommandCenter: String(localized: "Work: Open Command Center")
-        case .liveWatch: String(localized: "Watch: Open native Live Watch")
+        case .liveWatch: String(localized: "Explore: Open Watch")
         case .ask: String(localized: "Ask: Open global Ask")
         case .newShell: String(localized: "Shell: New native shell")
         case .showWork: String(localized: "View: Show Home")
@@ -71,7 +71,7 @@ enum TendPaletteCommand: String, CaseIterable, Identifiable {
         case .showShortcuts: String(localized: "Help: Keyboard shortcuts")
         case .markAllRead: String(localized: "Agents: Mark all as read") // WS-A
         case .showChanges: String(localized: "Go: Show changes") // WS-D
-        case .newAgent: String(localized: "Agent: New agent…")
+        case .newAgent: String(localized: "Add agent…")
         case .newDefaultAgent: String(localized: "Agent: New default agent here")
         case .saveSnapshot: String(localized: "Session: Save snapshot") // WS-F: snapshot
         case .restoreSnapshot: String(localized: "Session: Restore snapshot…") // WS-F: snapshot

@@ -22,6 +22,10 @@ enum TendAgentProgram: String, CaseIterable, Codable, Identifiable, Sendable {
         }
     }
 
+    var pickerTitle: String {
+        self == .agy ? "Antigravity CLI (agy)" : displayName
+    }
+
     /// The CLI's own aliases, so a config value such as `claude-code` or
     /// `cx` still names a provider.
     init?(configValue: String?) {
@@ -258,6 +262,7 @@ struct TendAgentStartRequest: Equatable, Sendable {
     var options: [String]?
     /// Native only: the login PATH and terminal identity for the PTY.
     var environment: [String: String] = [:]
+    var providerPermissions = false
 
     /// Keys tendd accepts in `env` (its `NATIVE_ENV_KEYS`).
     static let nativeEnvironmentKeys: Set<String> = [
@@ -281,7 +286,8 @@ struct TendAgentStartRequest: Equatable, Sendable {
         role: String? = nil,
         options: [String]? = nil,
         guideDirection: String? = nil,
-        environment: [String: String] = [:]
+        environment: [String: String] = [:],
+        providerPermissions: Bool = false
     ) -> TendAgentStartRequest {
         var request = TendAgentStartRequest(
             program: program,
@@ -291,7 +297,8 @@ struct TendAgentStartRequest: Equatable, Sendable {
             prompt: prompt.nonBlank,
             name: name.nonBlank,
             role: placement == .native ? nil : role.nonBlank,
-            options: options
+            options: options,
+            providerPermissions: providerPermissions
         )
         let local = hostAlias == nil
         switch placement {
@@ -328,6 +335,7 @@ struct TendAgentStartRequest: Equatable, Sendable {
         if let role { object["role"] = role }
         if let options { object["options"] = options }
         if !environment.isEmpty { object["env"] = environment }
+        if providerPermissions { object["provider_permissions"] = true }
         return object
     }
 
@@ -350,6 +358,7 @@ struct TendAgentStartRequest: Equatable, Sendable {
             if let target { arguments.append("--target=\(target)") }
             if let direction { arguments.append("--direction=\(direction)") }
         }
+        if providerPermissions { arguments.append("--provider-permissions") }
         arguments.append("--cwd=\(cwd)")
         if let prompt { arguments.append("--prompt=\(prompt)") }
         if let name { arguments.append("--name=\(name)") }

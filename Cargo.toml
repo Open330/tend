@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.10.42"
+version = "0.10.65"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
@@ -19,9 +19,9 @@ authors = ["Open330 Contributors"]
 
 [workspace.dependencies]
 # internal
-tend = { path = "crates/tend", version = "0.10.42" }
-tend-aas = { path = "crates/tend-aas", version = "0.10.42" }
-tend-work = { path = "crates/tend-work", version = "0.10.42" }
+tend = { path = "crates/tend", version = "0.10.46" }
+tend-aas = { path = "crates/tend-aas", version = "0.10.46" }
+tend-work = { path = "crates/tend-work", version = "0.10.46" }
 
 # external
 anyhow = "1.0.103"
@@ -40,7 +40,7 @@ strum = { version = "0.27", features = ["derive"] }
 subtle = "2"
 axum = "0.8"
 tower = "0.5"
-tower-http = { version = "0.6", features = ["trace"] }
+tower-http = { version = "0.6", features = ["trace", "compression-gzip", "compression-br"] }
 futures = "0.3"
 tokio-stream = { version = "0.1", features = ["sync"] }
 rust-embed = "8"

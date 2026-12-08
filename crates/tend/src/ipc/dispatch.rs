@@ -3,6 +3,7 @@
 //! family module holds the `match` arms for its requests.
 
 use super::*;
+use std::{future::Future, pin::Pin};
 
 mod agents;
 mod ask_ops;
@@ -35,6 +36,8 @@ pub(super) struct ServerCtx {
     pub(super) fleet: Option<FleetRuntime>,
     pub(super) pipeline_runs: Arc<PipelineRunStore>,
     pub(super) reviews: crate::review::ReviewStore,
+    #[cfg(feature = "dashboard")]
+    pub(super) home_state: Option<crate::dashboard::AppState>,
     pub(super) work_store: crate::dashboard::work_store::SharedWorkStore,
     pub(super) work_up: Arc<WorkUpManager>,
     pub(super) work_queue: Arc<super::work_queue::QueueRuntime>,
@@ -252,19 +255,25 @@ pub(super) async fn handle(
     }
 }
 
-/// Hand a request to the family that owns it.
+type Routed<'a> = Pin<Box<dyn Future<Output = Result<Flow, RuntimeError>> + Send + 'a>>;
+
+/// Select a handler and give up this routing frame before polling it.
+/// Individual handlers have large debug stack frames of their own.
 #[allow(clippy::too_many_lines)] // the routing table
-async fn route(
-    ctx: &ServerCtx,
-    conn: &mut Conn,
-    turn: &mut Turn,
+fn route<'a>(
+    ctx: &'a ServerCtx,
+    conn: &'a mut Conn,
+    turn: &'a mut Turn,
     body: RequestBody,
-) -> Result<Flow, RuntimeError> {
+) -> Routed<'a> {
     match body {
+        RequestBody::ProviderPermissionWait { .. } => {
+            unreachable!("provider wait takes over its connection")
+        }
         body @ (RequestBody::Hello { .. }
         | RequestBody::Health
         | RequestBody::Stop
-        | RequestBody::Restart) => Box::pin(daemon::handle(ctx, conn, turn, body)).await,
+        | RequestBody::Restart) => Box::pin(daemon::handle(ctx, conn, turn, body)),
         body @ (RequestBody::Ingest { .. }
         | RequestBody::Register { .. }
         | RequestBody::ForgetAgent { .. }
@@ -282,28 +291,71 @@ async fn route(
         | RequestBody::SendPrompt { .. }
         | RequestBody::ExpectPrompt { .. }
         | RequestBody::ForgetExpectedPrompt { .. }
-        | RequestBody::Capture { .. }) => Box::pin(agents::handle(ctx, conn, turn, body)).await,
+        | RequestBody::Capture { .. }) => Box::pin(agents::handle(ctx, conn, turn, body)),
+        RequestBody::ProviderPermissionDecide {
+            id,
+            session_id,
+            choice,
+        } => Box::pin(async move {
+            turn.kind = "provider_permission_decide";
+            Ok(Flow::Respond(
+                Box::pin(decisions::resolve_permission(
+                    ctx,
+                    conn,
+                    id,
+                    &session_id,
+                    choice,
+                ))
+                .await,
+            ))
+        }),
+        #[cfg(feature = "dashboard")]
+        body @ (RequestBody::HomeOlder { .. } | RequestBody::HomeOutside { .. }) => {
+            Box::pin(decisions::older(ctx, conn, turn, body))
+        }
+        body @ (RequestBody::DecisionOlder { .. } | RequestBody::DecisionOutside { .. }) => {
+            Box::pin(decisions::older(ctx, conn, turn, body))
+        }
+        #[cfg(feature = "dashboard")]
+        body @ (RequestBody::HomeTriage { .. }
+        | RequestBody::HomeDismissSeen { .. }
+        | RequestBody::HomeWhy { .. }
+        | RequestBody::HomeTurn { .. }
+        | RequestBody::HomeLater { .. }) => Box::pin(decisions::handle(ctx, conn, turn, body)),
         body @ (RequestBody::ReviewCreate { .. }
         | RequestBody::ReviewGet { .. }
+        | RequestBody::ReviewEvidenceDiff { .. }
         | RequestBody::ReviewList { .. }
         | RequestBody::ReviewSummary
         | RequestBody::ReviewDispose { .. }
+        | RequestBody::ReviewDisposeSubmitted { .. }
         | RequestBody::ReviewRecord { .. }
         | RequestBody::DecisionQueue { .. }
         | RequestBody::DecisionHistory { .. }
         | RequestBody::SystemAskCleanup { .. }
+        | RequestBody::ReviewSubmissionCheck { .. }
+        | RequestBody::StartRecovery { .. }
+        | RequestBody::StartFailed { .. }
+        | RequestBody::StartSettled { .. }
         | RequestBody::DecisionKeep { .. }
         | RequestBody::DecisionCloseUnanswerable { .. }
+        | RequestBody::DecisionSeen { .. }
+        | RequestBody::DecisionSeenOnHost { .. }
         | RequestBody::DecisionKeepOnHost { .. }
         | RequestBody::DecisionCloseOnHost { .. }) => {
-            Box::pin(decisions::handle(ctx, conn, turn, body)).await
+            Box::pin(decisions::handle(ctx, conn, turn, body))
         }
         body @ (RequestBody::WorkBacklog { .. }
         | RequestBody::WorkEdit { .. }
         | RequestBody::WorkRecordShow { .. }
-        | RequestBody::WorkExternalUpsert { .. }) => {
+        | RequestBody::WorkExternalUpsert { .. }
+        | RequestBody::WorkHold { .. }
+        | RequestBody::WorkHoldCheck { .. }
+        | RequestBody::WorkRelease { .. }) => Box::pin(async move {
             let declarer = match &body {
-                RequestBody::WorkEdit { edit, .. } if edit.touches_verification() => {
+                RequestBody::WorkEdit { edit, .. }
+                    if edit.touches_verification() || edit.checkout.is_some() =>
+                {
                     Some(Box::pin(work_ops::declarer(ctx, conn)).await)
                 }
                 _ => None,
@@ -318,7 +370,7 @@ async fn route(
             .await;
             turn.kind = name;
             Ok(Flow::Respond(response))
-        }
+        }),
         body @ (RequestBody::WorkQueueList { .. }
         | RequestBody::WorkQueueAdd { .. }
         | RequestBody::WorkQueueEdit { .. }
@@ -327,7 +379,7 @@ async fn route(
         | RequestBody::WorkQueueRemove { .. }
         | RequestBody::WorkQueueRunNow { .. }
         | RequestBody::WorkQueueResolve { .. }
-        | RequestBody::WorkQueueClear) => {
+        | RequestBody::WorkQueueClear) => Box::pin(async move {
             let actor = match &body {
                 // Reading needs no identity; skip the pane scan.
                 RequestBody::WorkQueueList { .. } => crate::work_queue::QueueActor::Unknown,
@@ -336,38 +388,39 @@ async fn route(
             let (name, response) = Box::pin(super::work_queue::response(ctx, actor, body)).await;
             turn.kind = name;
             Ok(Flow::Respond(response))
-        }
+        }),
         body @ (RequestBody::PipelineRuns
         | RequestBody::PipelineRegister { .. }
         | RequestBody::PipelineDone { .. }
         | RequestBody::PipelineInvalidate { .. }
         | RequestBody::PipelineClaim { .. }
-        | RequestBody::PipelineReport { .. }) => {
-            Box::pin(pipelines::handle(ctx, conn, turn, body)).await
-        }
+        | RequestBody::PipelineReport { .. }) => Box::pin(pipelines::handle(ctx, conn, turn, body)),
         body @ (RequestBody::WorkUp { .. }
         | RequestBody::WorkUpStatus { .. }
         | RequestBody::WorkCommand { .. }
         | RequestBody::AgentStart { .. }
+        | RequestBody::TaskFinish { .. }
+        | RequestBody::TaskPreview { .. }
+        | RequestBody::TaskStartNeedsDaemon
+        | RequestBody::TaskStart { .. }
         | RequestBody::MuxSnapshotList
         | RequestBody::MuxSnapshotSave
         | RequestBody::MuxSnapshotPlan { .. }
         | RequestBody::MuxSnapshotDelete { .. }
         | RequestBody::MuxSnapshotRestore { .. }
         | RequestBody::MuxSnapshotRestoreStatus { .. }
-        | RequestBody::WorkCompose { .. }) => {
-            Box::pin(work_ops::handle(ctx, conn, turn, body)).await
-        }
+        | RequestBody::WorkCompose { .. }) => Box::pin(work_ops::handle(ctx, conn, turn, body)),
         body @ (RequestBody::SwapJobStart { .. }
         | RequestBody::SwapJobRetry { .. }
         | RequestBody::SwapAccounts
         | RequestBody::SwapHealth
         | RequestBody::SwapJobCancel { .. }
         | RequestBody::SwapJobStatus { .. }
-        | RequestBody::SwapPlan { .. }) => Box::pin(swap_jobs::handle(ctx, conn, turn, body)).await,
+        | RequestBody::SwapPlan { .. }) => Box::pin(swap_jobs::handle(ctx, conn, turn, body)),
         body @ (RequestBody::AskOneShot { .. }
         | RequestBody::AskSend { .. }
         | RequestBody::AskSendNew { .. }
+        | RequestBody::AskSendChecked { .. }
         | RequestBody::AskStatus { .. }
         | RequestBody::AskList { .. }
         | RequestBody::AskConversationList { .. }
@@ -381,13 +434,11 @@ async fn route(
         | RequestBody::AskProviderAdd { .. }
         | RequestBody::AskProviderDefault { .. }
         | RequestBody::AskProviderRemove { .. }) => {
-            Box::pin(ask_ops::handle(ctx, conn, turn, body)).await
+            Box::pin(ask_ops::handle(ctx, conn, turn, body))
         }
         body @ (RequestBody::FleetSnapshot { .. }
         | RequestBody::FleetCommand { .. }
-        | RequestBody::FleetWaitReply { .. }) => {
-            Box::pin(fleet_ops::handle(ctx, conn, turn, body)).await
-        }
+        | RequestBody::FleetWaitReply { .. }) => Box::pin(fleet_ops::handle(ctx, conn, turn, body)),
         body @ (RequestBody::CollaborationContext { .. }
         | RequestBody::CollaborationIssueHandle { .. }
         | RequestBody::CollaborationSetIdentity { .. }
@@ -402,6 +453,7 @@ async fn route(
         | RequestBody::CollaborationList { .. }
         | RequestBody::CollaborationUpdate { .. }
         | RequestBody::CollaborationReply { .. }
+        | RequestBody::CollaborationReplySubmitted { .. }
         | RequestBody::CollaborationGet { .. }
         | RequestBody::CollaborationPeek { .. }
         | RequestBody::CollaborationWait { .. }
@@ -412,16 +464,14 @@ async fn route(
         | RequestBody::CollaborationRetire { .. }
         | RequestBody::CollaborationCancel { .. }
         | RequestBody::CollaborationWithdrawReplyWakes { .. }) => {
-            Box::pin(mailbox::handle(ctx, conn, turn, body)).await
+            Box::pin(mailbox::handle(ctx, conn, turn, body))
         }
         body @ (RequestBody::ConfigRead { .. }
         | RequestBody::ConfigOrchestrationRead { .. }
         | RequestBody::ConfigOrchestrationWrite { .. }
         | RequestBody::ConfigLaunchRead { .. }
         | RequestBody::ConfigLaunchWrite { .. }
-        | RequestBody::ConfigWrite { .. }) => {
-            Box::pin(config_ops::handle(ctx, conn, turn, body)).await
-        }
+        | RequestBody::ConfigWrite { .. }) => Box::pin(config_ops::handle(ctx, conn, turn, body)),
         body @ (RequestBody::AutomationList { .. }
         | RequestBody::AutomationLog { .. }
         | RequestBody::AutomationSetEnabled { .. }
@@ -430,7 +480,7 @@ async fn route(
         | RequestBody::AutomationRemoveRule { .. }
         | RequestBody::AutomationTest { .. }
         | RequestBody::AutomationJudgeTest { .. }) => {
-            Box::pin(automation_ops::handle(ctx, conn, turn, body)).await
+            Box::pin(automation_ops::handle(ctx, conn, turn, body))
         }
         body @ (RequestBody::WorkerDrainPlan { .. }
         | RequestBody::WorkerDrainAcquire { .. }
@@ -444,7 +494,7 @@ async fn route(
         | RequestBody::CollaborationWorkerSpawn { .. }
         | RequestBody::CollaborationWorkerLaunch { .. }
         | RequestBody::CollaborationWorkers { .. }) => {
-            Box::pin(workers::handle(ctx, conn, turn, body)).await
+            Box::pin(workers::handle(ctx, conn, turn, body))
         }
         body @ (RequestBody::SpawnSession { .. }
         | RequestBody::ListSessions
@@ -456,7 +506,7 @@ async fn route(
         | RequestBody::ResizeSession { .. }
         | RequestBody::SetSessionAttached { .. }
         | RequestBody::TerminateSession { .. }) => {
-            Box::pin(sessions::handle(ctx, conn, turn, body)).await
+            Box::pin(sessions::handle(ctx, conn, turn, body))
         }
         body @ (RequestBody::PipelineSubscribe
         | RequestBody::FleetSubscribe { .. }

@@ -1,8 +1,8 @@
 //! `tend daemon logs` — tail tendd's stdout/stderr without remembering paths.
 //!
-//! Default sources are `/tmp/tendd.log` and `/tmp/tendd.err` (the paths the
-//! macOS launchd plist redirects to, and where the install wizard's
-//! `nohup`-fallback sends tendd on Linux). On Linux hosts that ran
+//! Sources are the log `tend daemon start` wrote beside the selected socket
+//! (`detached_log`), then `/tmp/tendd.log` and `/tmp/tendd.err` (the paths
+//! the macOS launchd plist redirects to). On Linux hosts that ran
 //! `tend init` with the systemd user unit, the unit doesn't redirect —
 //! logs go to journald — so we transparently fall back to
 //! `journalctl --user -u tendd` when `/tmp/tendd.log` is missing and
@@ -28,6 +28,19 @@ pub(crate) fn default_log() -> PathBuf {
         std::env::temp_dir().join("tendd.log")
     } else {
         PathBuf::from("/tmp/tendd.log")
+    }
+}
+
+/// Where a daemon `tend daemon start` detached for `socket` logs: beside
+/// its socket (`/tmp/tend-501.sock` → `/tmp/tend-501.log`), so a second
+/// daemon on another socket (a scratch one under its own runtime dir) never
+/// appends to the service's shared `/tmp/tendd.log`. Windows keeps its one
+/// temp-directory log: its socket path names a pipe, not a file.
+pub(crate) fn detached_log(socket: &Path) -> PathBuf {
+    if cfg!(windows) || socket.file_name().is_none() {
+        default_log()
+    } else {
+        socket.with_extension("log")
     }
 }
 
@@ -76,10 +89,10 @@ enum Source {
     Journalctl { argv: Vec<String> },
 }
 
-pub async fn run(args: Args) -> Result<()> {
+pub async fn run(args: Args, socket: &Path) -> Result<()> {
     let colored = use_colors();
     let filter = args.filter.as_deref().map(str::to_ascii_lowercase);
-    let source = resolve_source(args.err_only, args.no_follow, args.lines)?;
+    let source = resolve_source(socket, args.err_only, args.no_follow, args.lines)?;
 
     print_header(&source, args.no_follow);
 
@@ -112,11 +125,15 @@ pub async fn run(args: Args) -> Result<()> {
     Ok(())
 }
 
-fn resolve_source(err_only: bool, no_follow: bool, lines: usize) -> Result<Source> {
+fn resolve_source(socket: &Path, err_only: bool, no_follow: bool, lines: usize) -> Result<Source> {
     let log = default_log();
     let err = default_err();
+    let detached = detached_log(socket);
 
     let mut files: Vec<PathBuf> = Vec::new();
+    if !err_only && detached != log && detached.exists() {
+        files.push(detached);
+    }
     if !err_only && log.exists() {
         files.push(log.clone());
     }
@@ -391,6 +408,20 @@ fn use_colors() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_detached_daemon_logs_beside_its_own_socket() {
+        assert_eq!(
+            detached_log(Path::new("/tmp/tend-501.sock")),
+            PathBuf::from("/tmp/tend-501.log")
+        );
+        // A scratch daemon under its own runtime dir never shares the
+        // service's `/tmp/tendd.log`.
+        let scratch = detached_log(Path::new("/private/tmp/scratch/run/tend.sock"));
+        assert_eq!(scratch, PathBuf::from("/private/tmp/scratch/run/tend.log"));
+        assert_ne!(scratch, default_log());
+    }
 
     /// A closed reader surfaces as `BrokenPipe` from the write, which
     /// `emit_line` turns into a quiet exit instead of a panic.

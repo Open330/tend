@@ -15,6 +15,7 @@ tend watch
 tend watch --layout work
 tend watch --view pane
 tend watch --include-paneless
+tend watch --fold-earlier
 ```
 
 기본값 `view = "window"`는 tmux window 기준으로 묶고 parent를 `workspace › work`로
@@ -59,6 +60,8 @@ window였던 것처럼 보이지 않도록 전체 session → window → pane an
 | `Alt-I` | 넓은 화면의 상시 inspector toggle. |
 | `Alt-E` | 완료·오류·입력 요청 event inbox 열기. |
 | `Alt-A` | error/input/choice만 보는 attention filter. |
+| Shift+E | 하루 넘게 쉬고 있는 agent를 접거나 표시합니다. 기본값은 표시이며 `--fold-earlier` 또는 `[watch] show_earlier = false`로 접은 채 시작할 수 있습니다. `--all`은 설정과 관계없이 표시합니다. |
+| Shift+P | pane이 없는 agent를 표시하거나 숨깁니다. 기본값은 숨김이며 `--include-paneless`를 지정하면 표시한 채 시작합니다. |
 | `[` / `]` | preview에서 선택 work의 이전 / 다음 agent 보기. |
 | `c` | preview 안에서 content toggle. |
 | `f` | popup/fullscreen preview toggle. |

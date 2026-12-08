@@ -1,11 +1,13 @@
-# Tend Work domain
+# Projects, tasks and Runs
 
-The dashboard and execution topology use related but different identities.
-Tend owns the logical work model; tmux supplies an execution surface.
+A Project groups saved tasks. A task records an outcome and keeps the same
+identity across Runs. Each Run is an execution attempt with its own host,
+checkout, branch when known, and terminal bindings. The CLI uses `tend project`
+and `tend task`, with `tend workspace` and `tend work` still available.
 
 ```text
-Workspace
-└── Work (tend-owned outcome)
+Project
+└── Task (saved outcome)
     ├── External issue reference (optional: Linear, GitHub, Jira, ...)
     └── Run (execution attempt)
         └── Agent session
@@ -14,8 +16,8 @@ Workspace
 
 | Entity | Identity | State |
 | --- | --- | --- |
-| Workspace | `workspace_id` | aggregate counts only |
-| Work | `{workspace_id, work_id}` | queued / in progress / review / done |
+| Project | `workspace_id` | aggregate counts only |
+| Task | `{workspace_id, work_id}` | planned / in progress / review / done |
 | External issue | provider + stable ID (display key kept separately) | provider-owned status |
 | Run | host + socket + session ID + window ID | starting / running / waiting / idle / failed / completed |
 | Agent session | agent runtime session ID | starting / working / waiting / idle / error / stopped |
@@ -33,15 +35,15 @@ Workspace
 - Unmanaged windows remain `Unlinked executions` and are inspected through
   execution-focused surfaces such as `tend watch`.
 
-## Backlog
+## Planned
 
-A Work can be planned before anything runs, and its record stays after its
-window closes:
+A planned task waits for a manual start. Its record stays after its Run's
+window closes.
 
 ```sh
 tend work plan web/ENG-1 --title "Fix login" --goal "users land on /home" \
   --prompt "Fix the login redirect" --pipeline pair --priority 1
-tend work list --stage queued      # the backlog, priority then age
+tend task list --stage planned     # priority then age; queued still works
 tend work up ENG-1                 # starts it from the plan; stage → in_progress
 tend work show ENG-1               # asked, done (durable Run), decided (result records)
 ```
@@ -119,6 +121,25 @@ the record and complete the alias as one tendd operation, so the checks run
 once, and a crash between the two halves is finished when tendd next starts:
 a filed result is never left with its alias still open.
 
+A task's own agent (`tend new`, Start a task) does not have to report at
+all. When its provider's hook ends a turn (Working → Idle, with a response),
+and the launch record proves the session is the one Tend started for that
+Work (the session id Tend generated, the pane still running that launch),
+tendd files the turn's response on the Work as the agent's result
+(`turn-result:` idempotency keys, requested by "task agent (turn ended)").
+Declared checks gate it like any agent result. It is not filed when the
+Work is done, when the agent filed its own result during that turn, or for
+a pipeline alias (those report with `tend work done`); a newer turn
+withdraws the older turn result that is still open, and so does a result
+the agent files itself (only the turn results filed before it). When the
+agent starts another turn, its open turn result is withdrawn: the card a
+person can accept is always the agent's resting state, and Accept refuses
+a turn result whose agent has a newer prompt or is working again (CLI,
+app and dashboard alike), so a late withdrawal never lets it close a
+running task. A turn that ends
+by asking the person something is not a result. A Codex task is not
+covered yet: Tend cannot name a Codex session, so its launch proves none.
+
 The filed record keeps tend's results apart from the agent's account
 (`verification` on the review item), and every surface shows them first:
 `tend review queue` prefixes the item with `[3/3 checks passed]`, and
@@ -145,7 +166,10 @@ with, and GitHub owner/repo spellings that differ only in case are one item.
 fetched (`work_external_upsert`, `work_external_v1`) after checking it for
 control characters and size.
 
-## Work queue
+## Scheduled to start
+
+Scheduled entries go when the target agent or host has capacity.
+`tend task queue list` shows the current wait reason.
 
 The backlog plans Work; the queue sends it. tendd keeps queued items in
 `$XDG_DATA_HOME/tend/work-queue.json` and works through them on its own:

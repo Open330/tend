@@ -1,4 +1,4 @@
-// Home: Tend for Mac's three lanes (Your turn, In progress, Finished).
+// Home: Tend for Mac's three lanes (Your turn, In progress, Recent activity).
 //
 // iPad shows them side by side as the Mac does. iPhone shows a lane strip
 // with all three lanes and their counts, always on screen, over the list of
@@ -13,6 +13,12 @@ struct HomeView: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var lane: Lane = .yourTurn
     @State private var startingWork = false
+    @State private var startedTaskID: String?
+    @State private var revealTaskUntil = Date.distantPast
+    @State private var selectedTask: BoardUnit?
+    @State private var later: LaterCard?
+    @State private var suggestedOlder: TendOlderOutcome?
+    @State private var olderSelection: [TendOlderSelection]?
 
     var body: some View {
         // The Mac's columns need room: below 900 pt (iPad portrait with the
@@ -33,18 +39,65 @@ struct HomeView: View {
                 ToolbarItem(placement: .topBarLeading) { HostsSummary() }
             }
             ToolbarItem(placement: .topBarTrailing) {
-                if model.canStartWork {
-                Button {
-                    startingWork = true
-                } label: {
-                    Label(String(localized: "Start Work"), systemImage: "play.fill")
+                if let pairing = model.pairing {
+                    Link(destination: pairing.origin.endpoint("/explore/messages")) {
+                        Label("Messages", systemImage: "tray.full")
+                    }
                 }
-                .accessibilityIdentifier("startWork")
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                if model.canStartWork {
+                    Button {
+                        startingWork = true
+                    } label: {
+                        Label(String(localized: "Start task"), systemImage: "play.fill")
+                    }
+                    .accessibilityIdentifier("startWork")
                 }
             }
         }
-        .sheet(isPresented: $startingWork) {
-            StartWorkView()
+        .environment(\.showLater, { later = $0 })
+        .environment(\.showOlderBatch, { selection, preview in
+            suggestedOlder = preview
+            olderSelection = selection
+        })
+        .sheet(isPresented: Binding(get: { olderSelection != nil }, set: { if !$0 { olderSelection = nil } })) {
+            if let olderSelection {
+                TendOlderSheet(selection: olderSelection, suggested: suggestedOlder) { try await model.older($0) }
+            }
+        }
+        .sheet(item: $later) { card in
+            LaterOptions(card: card)
+        }
+        .sheet(isPresented: $startingWork, onDismiss: revealStartedTask) {
+            StartWorkView {
+                startedTaskID = $0.boardID
+                revealTaskUntil = Date().addingTimeInterval(30)
+            }
+        }
+        // Accept just closed a task on this host: Create PR and Clean up.
+        .sheet(item: Binding(get: { model.finishedTask }, set: { model.finishedTask = $0 })) { task in
+            TaskFinishSheet(task: task)
+        }
+        .navigationDestination(item: $selectedTask) { WorkDetailView(unit: $0) }
+        .onChange(of: model.visibleBoard) { _, _ in
+            if !startingWork { revealStartedTask() }
+        }
+    }
+
+    private func revealStartedTask() {
+        guard let id = startedTaskID, let board = model.visibleBoard else { return }
+        guard Date() < revealTaskUntil else { startedTaskID = nil; return }
+        for lane in Lane.board {
+            if let unit = board.items(lane).compactMap({ entry -> BoardUnit? in
+                if case .unit(let unit) = entry, unit.id == id { return unit }
+                return nil
+            }).first {
+                startedTaskID = nil
+                self.lane = lane
+                selectedTask = unit
+                return
+            }
         }
     }
 
@@ -60,12 +113,12 @@ struct HomeView: View {
                 ForEach(model.lanes) { lane in
                     ScrollViewReader { proxy in
                         ScrollView {
-                            LaneContent(lane: lane)
-                                .padding(16)
+                            LaneContent(lane: lane) { id in
+                                proxy.scrollTo(id, anchor: .top)
+                            }
+                            .padding(16)
                         }
-                        .onChange(of: model.focusedDecision) { _, id in
-                            if let id { withAnimation { proxy.scrollTo(id, anchor: .top) } }
-                        }
+                        .accessibilityIdentifier("laneList-\(lane.rawValue)")
                     }
                     .refreshable { await model.refresh(); await model.refreshHistory() }
                     .tag(lane)
@@ -99,7 +152,7 @@ struct LaneStrip: View {
     @Environment(\.dynamicTypeSize) private var typeSize
 
     private var twoRows: Bool {
-        typeSize >= (model.lanes.count > 3 ? .xxLarge : .accessibility1)
+        model.lanes.contains(.scheduled) || typeSize >= (model.lanes.count > 3 ? .xxLarge : .accessibility1)
     }
 
     var body: some View {
@@ -140,7 +193,7 @@ struct LaneStrip: View {
                         .accessibilityLabel(String(localized: "Not shown on this device"))
                 } else {
                     HStack(alignment: .firstTextBaseline, spacing: 4) {
-                        Text(verbatim: "\(count)")
+                        Text(verbatim: "\(count)\(mayBeMore ? "+" : "")")
                             .font(.title2.weight(.bold))
                             .monospacedDigit()
                             .foregroundStyle(lane == .yourTurn && count > 0 ? lane.tint : Color.primary)
@@ -157,7 +210,7 @@ struct LaneStrip: View {
                     }
                     Text(lane.title)
                         .font(TendType.meta.weight(.semibold))
-                        .lineLimit(1)
+                        .lineLimit(2, reservesSpace: true)
                         .minimumScaleFactor(0.8)
                 }
                 .foregroundStyle(selected ? Color.primary : TendInk.secondary)
@@ -198,7 +251,7 @@ struct LaneColumn: View {
                     if lane == .inProgress, !model.operates {
                         Image(systemName: "lock").font(TendType.meta).foregroundStyle(TendInk.secondary)
                     } else {
-                        Text(verbatim: "\(count)")
+                        Text(verbatim: "\(count)\(lane == .yourTurn && model.yourTurnMayBeMore ? "+" : "")")
                             .font(TendType.meta.weight(.semibold))
                             .monospacedDigit()
                             .foregroundStyle(TendInk.secondary)
@@ -218,13 +271,13 @@ struct LaneColumn: View {
             .accessibilityIdentifier("laneHeader-\(lane.rawValue)")
             ScrollViewReader { proxy in
                 ScrollView {
-                    LaneContent(lane: lane, showsSubtitle: false)
-                        .padding(.horizontal, 10)
-                        .padding(.bottom, 12)
+                    LaneContent(lane: lane, showsSubtitle: false) { id in
+                        withAnimation { proxy.scrollTo(id, anchor: .top) }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 12)
                 }
-                .onChange(of: model.focusedDecision) { _, id in
-                    if let id, lane == .yourTurn { withAnimation { proxy.scrollTo(id, anchor: .top) } }
-                }
+                .accessibilityIdentifier("laneList-\(lane.rawValue)")
             }
             .refreshable { await model.refresh(); await model.refreshHistory() }
         }
@@ -237,44 +290,87 @@ struct LaneColumn: View {
 struct LaneContent: View {
     let lane: Lane
     var showsSubtitle = true
+    var revealDecision: (String) -> Void = { _ in }
     @Environment(AppModel.self) private var model
     @State private var showsOlder = false
-    @State private var showsOlderAgents = false
-    @State private var showsStaleAgents = false
+    @State private var showsEarlierAgents = false
+    @State private var turnFilter: TurnFilter = .all
 
     var body: some View {
-        LazyVStack(alignment: .leading, spacing: 10) {
-            if showsSubtitle {
-                HStack {
-                    Text(lane.subtitle)
-                        .font(TendType.meta)
-                        .foregroundStyle(TendInk.secondary)
-                    Spacer()
-                    HostsSummary().foregroundStyle(TendInk.secondary)
-                }
-            }
-            notices
-            if lane == .yourTurn { NotificationOffer() }
-            if let board = model.visibleBoard {
-                switch lane {
-                case .backlog: backlog(board)
-                case .yourTurn: BoardYourTurn(board: board)
-                case .inProgress: BoardLaneItems(board: board, lane: .inProgress)
-                case .finished:
-                    BoardLaneItems(board: board, lane: .finished)
-                    decidedItems(showsEmpty: FoldedLane(board, lane: .finished).count == 0)
-                }
+        Group {
+            if lane == .yourTurn {
+                // Opening an inline fold changes the height below the current
+                // scroll position. Lay out those rows once instead of letting
+                // SwiftUI repeatedly estimate their heights in a lazy stack.
+                VStack(alignment: .leading, spacing: 10) { rows }
             } else {
-                switch lane {
-                case .backlog: EmptyView()
-                case .yourTurn: yourTurn
-                case .inProgress: inProgress
-                case .finished: finished
-                }
+                LazyVStack(alignment: .leading, spacing: 10) { rows }
             }
         }
         .frame(maxWidth: 760, alignment: .leading)
         .frame(maxWidth: .infinity)
+        .onChange(of: model.focusedDecision) { _, id in
+            guard lane == .yourTurn, let id else { return }
+            turnFilter = .all
+            if model.yourTurnShowsMine && !model.pending.contains(where: { $0.id == id && $0.mine }) {
+                model.yourTurnShowsAll = true
+            }
+            if model.visibleBoard?.older.contains(where: { $0.id == "d:" + id }) == true {
+                showsOlder = true
+            }
+            Task { @MainActor in
+                await Task.yield()
+                revealDecision(id)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var rows: some View {
+        if showsSubtitle {
+            HStack {
+                Text(lane.subtitle)
+                    .font(TendType.meta)
+                    .foregroundStyle(TendInk.secondary)
+                Spacer()
+                HostsSummary().foregroundStyle(TendInk.secondary)
+            }
+        }
+        notices
+        if lane == .yourTurn {
+            NotificationOffer()
+            Picker("Your turn", selection: $turnFilter) {
+                ForEach(TurnFilter.allCases) { filter in Text(filter.title).tag(filter) }
+            }
+            .pickerStyle(.segmented)
+        }
+        if let board = model.visibleBoard, model.readsBoard || lane == .yourTurn {
+            switch lane {
+            case .backlog: backlog(board)
+            case .scheduled:
+                if board.scheduled.isEmpty { Empty(text: lane.empty) }
+                ForEach(board.scheduled) { item in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(verbatim: item.title).font(TendType.body.weight(.semibold))
+                        Text(item.detail).font(TendType.meta).foregroundStyle(TendInk.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .tendCard()
+                }
+            case .yourTurn: BoardYourTurn(board: board, filter: turnFilter, revealDecision: revealDecision)
+            case .inProgress: BoardLaneItems(board: board, lane: .inProgress)
+            case .finished:
+                BoardLaneItems(board: board, lane: .finished)
+                decidedItems(showsEmpty: FoldedLane(board, lane: .finished).count == 0)
+            }
+        } else {
+            switch lane {
+            case .backlog, .scheduled: EmptyView()
+            case .yourTurn: yourTurn
+            case .inProgress: inProgress
+            case .finished: finished
+            }
+        }
     }
 
     @ViewBuilder
@@ -285,6 +381,7 @@ struct LaneContent: View {
                 .foregroundStyle(TendPalette.green)
                 .accessibilityIdentifier("outcome")
         }
+        if lane == .yourTurn { KeptNoticesView() }
         if let problem = model.problem {
             Label(problem, systemImage: "exclamationmark.triangle")
                 .font(TendType.meta)
@@ -299,12 +396,6 @@ struct LaneContent: View {
     private func backlog(_ board: DeviceHome) -> some View {
         if board.backlog.isEmpty { Empty(text: lane.empty) }
         ForEach(board.backlog) { BacklogCard(record: $0) }
-        if !board.backlog.isEmpty {
-            Text("Planned Work starts from Tend for Mac or the dashboard; here you can start new work.")
-                .font(TendType.meta)
-                .foregroundStyle(TendInk.tertiary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
     }
 
     /// Finished's decided items (from the history), after the board's units.
@@ -357,10 +448,19 @@ struct LaneContent: View {
                 .foregroundStyle(TendPalette.orange)
                 .accessibilityIdentifier("coverageUnknown")
         }
-        ForEach(model.hosts) { section in
-            HostSectionView(section: section)
+        if turnFilter != .all && !AppModel.allClear(model.hosts)
+            && !model.hosts.contains(where: { section in
+                PendingDecision.waiting(section).contains { turnFilter.includes($0.turnCategory) }
+            }) {
+            Empty(text: String(localized: "No matching decisions"))
         }
-        CantAnswerGroup()
+        ForEach(model.hosts) { section in
+            HostSectionView(section: section, filter: turnFilter)
+        }
+        if turnFilter == .all {
+            FYIGroup()
+            CantAnswerGroup()
+        }
     }
 
     // MARK: In progress
@@ -446,12 +546,12 @@ struct LaneContent: View {
         let recent = model.recentPast
         let older = decided.count - recent.count
         let agents = model.finishedAgents
-        let folded = model.foldedFinishedAgents
+        let folded = model.earlierFinishedAgents
         let items: [FinishedItem] = (recent.map(FinishedItem.decided) + agents.map(FinishedItem.agent))
             .sorted { ($0.at ?? .distantPast) > ($1.at ?? .distantPast) }
         if !model.historyLoaded {
             ProgressView().frame(maxWidth: .infinity).padding(.top, 32)
-        } else if items.isEmpty, older == 0, folded.older.isEmpty, folded.stale.isEmpty {
+        } else if items.isEmpty, older == 0, folded.isEmpty {
             Empty(text: lane.empty)
         }
         ForEach(model.history.filter { !$0.history.isComplete || !$0.unavailable.isEmpty }) { section in
@@ -481,9 +581,8 @@ struct LaneContent: View {
                 }
             }
         }
-        // The agents' folds, as tendd's board folds its units.
-        agentFold(folded.older, shown: $showsOlderAgents, show: String(localized: "\(folded.older.count) older"), hide: String(localized: "Hide older"), id: "foldOlder")
-        agentFold(folded.stale, shown: $showsStaleAgents, show: String(localized: "\(folded.stale.count) idle over a week"), hide: String(localized: "Hide idle over a week"), id: "foldStale")
+        // The agents' one Earlier row, as tendd's board folds its units.
+        agentFold(folded, shown: $showsEarlierAgents, show: String(localized: "Earlier (\(folded.count))"), hide: String(localized: "Hide earlier"), id: "foldEarlier")
         // Decided history, apart from the agents' rows.
         if older > 0 {
             Button(showsOlder ? String(localized: "Hide older") : String(localized: "\(older) older decided")) {
@@ -535,6 +634,58 @@ struct MaybeMore: View {
 }
 
 /// A lane with nothing in it (the Mac's tertiary line).
+extension DeviceHome {
+    /// Nothing anywhere, and known to be nothing: every host online and
+    /// read whole, no entry in any lane (folded, reviewed, unreadable and
+    /// can't-be-answered ones included) and nothing planned.
+    var isEmptyEverywhere: Bool {
+        !hosts.isEmpty && hosts.allSatisfy { $0.state == "online" }
+            && allClear && coverageKnown && !serverPartial
+            && undecoded.values.allSatisfy { $0 == 0 }
+            && backlog.isEmpty && scheduled.isEmpty && cantAnswerCount == 0
+            && lanes.values.allSatisfy { groups in groups.allSatisfy(\.items.isEmpty) }
+    }
+}
+
+extension AppModel {
+    /// A fleet with no tasks yet, as far as anything can tell: a device
+    /// that may see agents reads an empty board and a complete, empty
+    /// history. Home then says how a task starts (docs/proposals/
+    /// APPROACHABLE.md, P1) instead of "nothing needs you".
+    var showsFirstRun: Bool {
+        guard operates, boardIsCurrent, historyIsCurrent, problem == nil,
+              let board = visibleBoard, board.isEmptyEverywhere else { return false }
+        // Every board host answered its history in full: one that is
+        // missing (it joined between the two reads) may hide a decided task.
+        let whole = Set(history.filter { $0.history.isComplete && $0.unavailable.isEmpty }.map(\.alias))
+        return historyLoaded && past.isEmpty
+            && board.hosts.allSatisfy { whole.contains($0.alias) }
+    }
+}
+
+/// Your turn on a fleet with no tasks yet.
+struct FirstRunEmpty: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        VStack(spacing: 12) {
+            TendMark(waiting: false, error: false, working: true, done: true)
+                .frame(width: 44, height: 44)
+            Text(String(localized: "No tasks yet"))
+                .font(TendType.body.weight(.semibold))
+            if !model.canStartWork {
+                Text(String(localized: "Start a task in Tend for Mac, or with the tend command in a terminal. It shows up here, and in Your turn when the agent needs you."))
+                    .font(TendType.detail)
+                    .foregroundStyle(TendInk.secondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 28)
+    }
+}
+
 struct Empty: View {
     let text: String
     var mark = false

@@ -51,6 +51,11 @@ pub struct LoginConfig {
     pub public_url: String,
     pub issuer_url: String,
     pub client_id: String,
+    /// Optional subject of the local owner at this issuer. It links the
+    /// owner's Home triage across local IPC, browser, and paired devices.
+    /// Operator access still requires the ordinary group or enrollment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_subject: Option<String>,
     /// Environment variable name; the secret itself is never serialized.
     /// Omit for a public client (PKCE only).
     pub client_secret_env: Option<String>,
@@ -135,6 +140,13 @@ impl LoginConfig {
             &self.client_id,
             self.client_secret_env.as_deref(),
         )?;
+        if self
+            .owner_subject
+            .as_deref()
+            .is_some_and(|subject| !is_token(subject, 255))
+        {
+            return Err("owner_subject must be a non-empty OIDC subject without spaces".into());
+        }
         match &self.required_group {
             Some(group) if !is_token(group, 256) => {
                 return Err("required_group must be a non-empty group name without spaces".into());

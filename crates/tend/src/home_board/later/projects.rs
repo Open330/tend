@@ -1,0 +1,257 @@
+//! Activity that can put a decision back in the operator's hands. Running output is deliberately absent.
+use super::{cards, identity, incomplete_decision_host, public_id, revision, str_of};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use time::OffsetDateTime;
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+pub(super) struct Sample {
+    hosts: BTreeMap<String, HostSample>,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+struct HostSample {
+    turn: BTreeSet<String>,
+    fyi: BTreeSet<String>,
+    backlog: BTreeSet<String>,
+    scheduled: BTreeSet<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Snooze {
+    project: String,
+    #[serde(default)]
+    host_scoped: bool,
+    baseline: Sample,
+    #[serde(default)]
+    backlog_observed: BTreeSet<String>,
+    #[serde(default)]
+    scheduled_observed: BTreeSet<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    observed: OffsetDateTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) wake: Option<Wake>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Wake {
+    pub(super) reason: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub(super) at: OffsetDateTime,
+}
+
+pub(super) struct Activity {
+    projects: HashMap<String, Sample>,
+    partial: HashSet<String>,
+    backlog_observed: HashSet<String>,
+    scheduled_observed: HashSet<String>,
+    card_projects: HashMap<String, String>,
+    observed: OffsetDateTime,
+}
+
+impl Snooze {
+    pub(super) fn returned(&mut self, wake: Wake) {
+        self.wake = Some(wake);
+        self.baseline = Sample::default();
+        self.backlog_observed.clear();
+        self.scheduled_observed.clear();
+    }
+}
+
+impl Activity {
+    pub(super) fn read(board: &Value) -> Self {
+        let mut projects: HashMap<String, Sample> = HashMap::new();
+        let mut card_projects = HashMap::new();
+        // Filed reviews appear in needs_you. An ordinary completed turn has no decision.
+        for lane in ["needs_you", "fyi"] {
+            for card in cards(board, lane) {
+                let Some(project) = super::project_id(card) else {
+                    continue;
+                };
+                if let Some(id) = identity(card) {
+                    card_projects.insert(format!("snooze:{}", public_id(id)), project.to_owned());
+                }
+                let host = str_of(card, "host")
+                    .or_else(|| str_of(&card["focus"], "host"))
+                    .or_else(|| card["host_aliases"].get(0)?.as_str())
+                    .unwrap_or("");
+                let sample = projects
+                    .entry(project.to_owned())
+                    .or_default()
+                    .hosts
+                    .entry(host.to_owned())
+                    .or_default();
+                let event = public_id(
+                    &json!([identity(card), revision(card), card["entry"]["updates"]]).to_string(),
+                );
+                if lane == "fyi" {
+                    sample.fyi.insert(event);
+                } else {
+                    sample.turn.insert(event);
+                }
+            }
+        }
+        let mut backlog_observed = HashSet::new();
+        let mut scheduled_observed = HashSet::new();
+        for host in board["project_activity"].as_array().into_iter().flatten() {
+            let Some(alias) = str_of(host, "host") else {
+                continue;
+            };
+            for (lane, observed) in [
+                ("backlog", &mut backlog_observed),
+                ("scheduled", &mut scheduled_observed),
+            ] {
+                let Some(items) = host[lane].as_object() else {
+                    continue;
+                };
+                observed.insert(alias.to_owned());
+                for (project, events) in items {
+                    let sample = projects
+                        .entry(project.clone())
+                        .or_default()
+                        .hosts
+                        .entry(alias.to_owned())
+                        .or_default();
+                    let set = if lane == "backlog" {
+                        &mut sample.backlog
+                    } else {
+                        &mut sample.scheduled
+                    };
+                    set.extend(
+                        events
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned),
+                    );
+                }
+            }
+        }
+        let partial = board["decision_hosts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|h| incomplete_decision_host(h))
+            .filter_map(|h| str_of(h, "alias").map(str::to_owned))
+            .collect();
+        Self {
+            projects,
+            partial,
+            backlog_observed,
+            scheduled_observed,
+            card_projects,
+            observed: super::parse_time(str_of(board, "generated_at"))
+                .unwrap_or_else(OffsetDateTime::now_utc),
+        }
+    }
+
+    pub(super) fn stamps(&self) -> HashMap<&str, String> {
+        self.projects
+            .iter()
+            .map(|(project, sample)| {
+                (
+                    project.as_str(),
+                    public_id(&json!([project, sample]).to_string()),
+                )
+            })
+            .collect()
+    }
+
+    pub(super) fn snooze(&self, project: &str) -> Option<Snooze> {
+        Some(Snooze {
+            project: project.to_owned(),
+            host_scoped: true,
+            baseline: self.projects.get(project)?.clone(),
+            backlog_observed: self.backlog_observed.iter().cloned().collect(),
+            scheduled_observed: self.scheduled_observed.iter().cloned().collect(),
+            observed: self.observed,
+            wake: None,
+        })
+    }
+
+    /// Older snoozes used a display name and an unscoped local queue sample.
+    /// Establish a baseline for the original card under the new identity.
+    pub(super) fn migrate(&self, key: &str, mark: &mut Snooze) -> bool {
+        if mark.host_scoped || self.observed < mark.observed {
+            return false;
+        }
+        let Some(replacement) = self
+            .card_projects
+            .get(key)
+            .and_then(|project| self.snooze(project))
+        else {
+            return false;
+        };
+        *mark = replacement;
+        true
+    }
+
+    /// The first readable queue establishes its baseline. Reconnection
+    /// alone is not evidence that pending work changed while it was unseen.
+    pub(super) fn observe_queues(&self, mark: &mut Snooze) -> bool {
+        if !mark.host_scoped || self.observed < mark.observed {
+            return false;
+        }
+        let mut changed = false;
+        let current = self.projects.get(&mark.project);
+        for (backlog, observed, covered) in [
+            (true, &self.backlog_observed, &mut mark.backlog_observed),
+            (
+                false,
+                &self.scheduled_observed,
+                &mut mark.scheduled_observed,
+            ),
+        ] {
+            for host in observed {
+                if covered.insert(host.clone()) {
+                    changed = true;
+                    if let Some(new) = current.and_then(|sample| sample.hosts.get(host)) {
+                        let baseline = mark.baseline.hosts.entry(host.clone()).or_default();
+                        if backlog {
+                            baseline.backlog.clone_from(&new.backlog);
+                        } else {
+                            baseline.scheduled.clone_from(&new.scheduled);
+                        }
+                    }
+                }
+            }
+        }
+        if changed {
+            mark.observed = self.observed;
+        }
+        changed
+    }
+
+    pub(super) fn wake_reason(&self, mark: &Snooze) -> Option<&'static str> {
+        if !mark.host_scoped || self.observed < mark.observed {
+            return None;
+        }
+        let empty = Sample::default();
+        let current = self.projects.get(&mark.project).unwrap_or(&empty);
+        let blank = HostSample::default();
+        for host in current.hosts.keys().chain(mark.baseline.hosts.keys()) {
+            let before = mark.baseline.hosts.get(host).unwrap_or(&blank);
+            let after = current.hosts.get(host).unwrap_or(&blank);
+            // Missing rows aren't evidence of activity when coverage is partial.
+            let whole = !self.partial.contains(host);
+            let changed = |old: &BTreeSet<String>, new: &BTreeSet<String>| {
+                !new.is_subset(old) || (whole && new != old)
+            };
+            if changed(&before.turn, &after.turn) {
+                return Some("your_turn");
+            }
+            if changed(&before.fyi, &after.fyi) {
+                return Some("fyi");
+            }
+            if self.backlog_observed.contains(host) && before.backlog != after.backlog {
+                return Some("backlog");
+            }
+            if self.scheduled_observed.contains(host) && before.scheduled != after.scheduled {
+                return Some("scheduled");
+            }
+        }
+        None
+    }
+}

@@ -2,12 +2,12 @@
 
 <img src="assets/logo.svg" alt="Tend logo" width="300" />
 
-**The operations platform for your team of coding agents.**
+**Start a task, see when it needs you, review the changes.**
 
-See which agent is waiting on you and jump to it — then run the whole team as
-Work: launch agents, let them review each other, and follow them across hosts.
-Start with zero setup on the Claude Code, Codex, and Antigravity CLI sessions you
-already run in tmux; let Tend launch and own agents when you want more.
+Tend starts coding agents (Claude Code, Codex, Antigravity CLI, opencode) on
+your own machines and follows the ones you already run, Copilot CLI
+included, without changing them. Give an agent a task in a project folder;
+Tend tells you when it needs you and takes you back to it.
 
 [![CI](https://github.com/Open330/tend/actions/workflows/ci.yml/badge.svg)](https://github.com/Open330/tend/actions/workflows/ci.yml)
 ![MSRV](https://img.shields.io/badge/MSRV-1.89-informational)
@@ -24,33 +24,28 @@ already run in tmux; let Tend launch and own agents when you want more.
 > **Muxa is now Tend.** Coming from Muxa? Move your install over with
 > `scripts/migrate-from-muxa.py`. See [docs/MIGRATING_FROM_MUXA.md](docs/MIGRATING_FROM_MUXA.md).
 
-## Try tend
-
-[Try tend in your browser](https://open330.github.io/tend/learn/) before installing.
-Type directly in the terminal and follow one key at a time.
-
-| Start here | What you can try |
-| --- | --- |
-| [tmux basics](https://open330.github.io/tend/learn/?track=basics) | Attach to a prepared session from a normal shell, learn session → window → pane, move and zoom panes, and switch windows. |
-| [Watch and collaboration](https://open330.github.io/tend/learn/?track=attention) | Answer a waiting agent, request a review, and read the reply in the mailbox. |
-| [Workspace navigation](https://open330.github.io/tend/learn/?track=workspace) | Browse and search the watch tree to connect to sessions, windows, and panes. |
-| [Inspect a screen](https://open330.github.io/tend/learn/?track=inspect) | Use previews, raw terminal output, inspector sizing, and help. |
-| [Free exploration](https://open330.github.io/tend/learn/?track=free) | Explore several sessions and windows with the shortcut reference alongside. |
-
-When a continue action appears, press **Alt + Enter** (Option + Return on Mac)
-to advance without clicking. Switching guides keeps the same terminal and
-request history. This is a browser-local simulation; it runs no real shell commands or agent API calls.
-For practice in real tmux, install Tend and use `tend onboard` below.
-
 ## Get started
 
-Needs tmux 3.x (or herdr) on macOS or Linux, or rmux on Windows 11; see
-[Platforms](#platforms) for what each one gets.
+### Tend for Mac
 
 ```bash
-brew install open330/tap/tend
-tend           # view existing agents, start one here, or try the demo
+brew install --cask open330/tap/tend-app
 ```
+
+Open Tend and choose **Start task**. Describe what needs to get done,
+pick a project folder and an installed agent, then press **Start**. The agent starts with its own permission prompts; each one
+shows on Home as a card you answer with **Allow once** or **Deny**. Tick
+**Run unattended** only for a project where you want the agent to act
+without asking (Tend remembers it per project). Anything Start still needs
+is listed above the button with its fix: tmux (one press when Homebrew is
+installed, `brew install tmux`), an agent CLI, signing in to it, or trusting
+the folder. Your text stays in the box while you fix it.
+When the agent asks something or hits an error, the task moves to
+**Your turn**; when it is done, to **Finished**. Open it to answer, and use
+Changes to see the diff. The app carries its own `tend` and `tendd`; you
+need an agent CLI (Claude Code, Codex, Antigravity CLI or opencode)
+installed. Choose **Task options** to use a team or route. The Welcome
+Guide (Help › Welcome Guide…) is there when you want a tour.
 
 <div align="center">
   <a href="docs/demo-video/tend-demo.mp4"><img src="docs/demo-video/poster.png" alt="Tend for Mac's Home after answering an agent's question: the answered card has moved to In progress and the agent's panel says Working" width="900" /></a>
@@ -58,59 +53,73 @@ tend           # view existing agents, start one here, or try the demo
   <sub>▶ <a href="docs/demo-video/tend-demo.mp4">Watch the 70-second demo</a> — Tend for Mac, then iPhone and iPad (<a href="docs/demo-video/tend-demo-ko.mp4">한국어 자막</a>).</sub>
 </div>
 
-<div align="center">
-  <img src="docs/demo.gif" alt="tend watch: seventeen agent sessions on one screen with the ones that need you first, the inspector, and tend attend jumping to the agent in error" width="900" />
-  <br />
-  <sub><code>tend watch</code> — the fleet, the inspector, and <code>tend attend</code>.</sub>
-</div>
-
-`tend` opens watch directly when agents are already tracked. Otherwise, choose
-an installed agent to start in the current folder, view existing terminals, or
-try the demo. Starting an agent previews and backs up the hook/tmux changes;
-cancelling setup also cancels the launch. MCP is not required.
-
-Try the core workflow outside tmux:
+### Or from the terminal
 
 ```bash
-tend onboard --quick
+brew install open330/tap/tend
+tend watch                      # watch existing agents
+tend new "Fix the login timeout" # start a task in the current checkout
+tend attend                     # jump to the agent waiting for your answer
 ```
 
-The three-step demo prepares practice agents, then lets you open watch, inspect
-their states, and attend the waiting agent. It makes no agent API calls and
-removes its private sandbox on exit. `tend onboard` keeps the full 16-step tour;
-`tend onboard --quick --print` shows the short written guide.
+`tend` opens watch directly when agents are already tracked. Otherwise,
+choose **Start task**, view existing terminals, or try the demo. First-time
+setup previews and backs up hook and tmux changes. Cancelling setup also
+cancels the launch. The agent keeps its own permission prompts and Tend
+opens its pane when a first-run or trust question needs an answer.
+Already working in tmux? `tend watch` and `tend status` start Tend's
+daemon on first use and pick up the Claude Code and Codex you started
+yourself, with no setup: their questions reach Your turn and `tend go`
+takes you to the pane. Nothing in your tmux is renamed or restarted.
+`tend init --component claude-hooks,codex-hooks` (shown before it is
+applied) adds their hooks for richer detail.
+Run `tend --help --all` for the full command list. MCP is optional. The
+terminal tools need tmux 3.x (or herdr) on macOS or Linux, or
+rmux on Windows 11; see [Platforms](#platforms).
 
-To try the actual CLI without installing it, take the full tour in a throwaway
-tmux server. The script runs the real `tend onboard` from a checksum-verified copy of the
-release binary, deletes it on exit, and never touches your existing tmux
-server. It needs network access and a supported release platform; the live
-tour also needs tmux. `tend onboard --print` gives a non-interactive guide.
+`tend onboard --quick` is a three-step practice run: open watch, inspect the
+agents' states, and jump to the one waiting on you. It makes no agent API
+calls and removes its private sandbox on exit.
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/Open330/tend/main/scripts/onboard.sh | sh
-```
+Linux, Windows and building from source: [More install options](#more-install-options).
+Your phone: [Tend on your phone](#tend-on-your-phone).
+
+## The words you need
+
+| Word | What it is |
+| --- | --- |
+| **Project** | The folder where the code changes. |
+| **Task** | One thing you asked for, from the first prompt to its result. The CLI and docs call it *Work*. |
+| **Agent** | The coding agent doing the task: a conversation you can return to. |
+| **Your turn** | Everything that is waiting on you: a question, an error, a result to accept. |
+
+"Review" can mean three different things. This guide uses:
+
+- **Ask for feedback** — another agent looks at the work (`tend peer`).
+- **Accept result** — you decide a result an agent reported (`tend review`, Your turn).
+- **View changes** — the Git diff of what changed.
+
+Workspaces, runs, panes, rooms, peers, workers, pipelines, routes and the
+fleet are all still there for when you want them; see
+[Organize work in tmux](#organize-work-in-tmux) and [docs/WORK_MODEL.md](docs/WORK_MODEL.md).
 
 ## Why tend
 
-Tend has two layers. **Attention** works on agents you already run; **Runtime**
-organizes the agents Tend launches into Work. Attention never requires Runtime.
-See [Direction](docs/DIRECTION.md).
-
 - **Keeps your setup.** Reads agent state from Claude Code, Codex,
-  Antigravity CLI (`agy`) and Copilot CLI hooks and opencode plugin events, with screen detection
-  for hook-less agents, and maps it onto the tmux panes you already have.
-  You can keep launching agents yourself, or use tend's optional agent and
-  pipeline launchers. tmux, [rmux](https://rmux.io),
-  and [herdr](https://herdr.dev) can be observed at the same time; zellij
-  has a CLI baseline.
-- **Tells you who is waiting.** tmux status line, the `tend watch` TUI,
-  and desktop notifications.
-- **Takes you there.** `tend attend` focuses the pane blocked longest;
-  `--cycle` tabs through every agent that needs you.
-- **Keeps reviews and replies together.** Press `m` in watch to send a peer
-  request, then `M` to read requests and replies in the mailbox.
-- **Lets one agent drive the rest.** `tend mcp` gives a coding agent the
-  same view, plus send-prompt and wait-for-change tools.
+  Antigravity CLI (`agy`) and Copilot CLI hooks and opencode plugin events,
+  with screen detection for hook-less agents. Agents you start yourself show
+  up too; nothing has to be relaunched through Tend.
+- **Tells you who is waiting.** Home's Your turn on Mac, web and phone,
+  notifications, the tmux status line and the `tend watch` TUI.
+- **Takes you there.** Open the task to answer it, or `tend attend` to focus
+  the pane blocked longest; `--cycle` tabs through every agent that needs you.
+- **Shows what changed.** On Mac, Changes shows the Git diff of an agent's
+  folder beside its terminal, and a result an agent reports waits in Your
+  turn for you to accept.
+- **Grows with you.** Let agents give each other feedback, run a team of
+  agents on one task, follow them across hosts, or let one agent drive the
+  rest through `tend mcp`. Attention never requires any of it; see
+  [Direction](docs/DIRECTION.md).
 
 > [!IMPORTANT]
 > Beta. Event ingest, the daemon, CLI, live TUI, desktop notifications,
@@ -120,6 +129,11 @@ See [Direction](docs/DIRECTION.md).
 
 | Surface | What it does |
 | --- | --- |
+| Tend for Mac | Native app that opens on Home (tasks in Your turn / In progress / Finished lanes), plus Explore, Inbox, Ask, Shells, and Files, with a libghostty terminal and notifications; native PTYs remain owned by `tendd`. |
+| Tend for iPhone and iPad | Home on your phone: answer questions and decide results, and, if you allow it, see hosts and agents and start new work. Pairs with one dashboard. See [Tend on your phone](#tend-on-your-phone). |
+| ChatGPT and Claude (remote MCP) | Ask ChatGPT or Claude.ai what needs you, answer it, and, if you allow it, check hosts and start new work, through the dashboard's `/mcp` endpoint. Each app is approved like a phone. See [Tend from ChatGPT or Claude](#tend-from-chatgpt-or-claude). |
+| Tend for Windows | Tray app with a Home window (WebView2) and toasts for what needs you. See [docs/WINDOWS.md](docs/WINDOWS.md#tend-for-windows-the-app). |
+| Dashboard | Optional loopback web UI served by `tendd`: Home (the Mac's lanes), Explore (every host's panes), Settings (access, paired devices, sharing), and Explore → Messages with the collaboration graph and sequence; plus [OIDC pane/window sharing](docs/DASHBOARD.md#invite-someone-to-a-pane) with view or prompt permissions. See [docs/DASHBOARD.md](docs/DASHBOARD.md). |
 | `tend status-line` | One-line tmux `status-right` summary for the active pane. |
 | `tend peek` | `prefix + q` overlay: each pane's live screen dimmed under a box with its handle (`@claude`) and tmux pane id, its agent's state, summary, and latest prompt/response; a separate Links panel below shows roles, primary/worker purpose and request/reply state, with full pane IDs and connecting arrows following the real pane layout — including how long ago you last prompted it and which pane was prompted most recently; press a digit to jump, or `|` for a scrollable reader (`Tab` toggles terminal history). |
 | `tend sidebar show` | Persistent left/right agent explorer, with matching pane colors and sidebar-aware focus zoom. [Usage](docs/SIDEBAR.md). |
@@ -131,10 +145,6 @@ See [Direction](docs/DIRECTION.md).
 | `tend stats activity` | Raw duration ledger query for debugging exactly what fed stats/report. |
 | `tend automation` | Rules that act on agent state — the built-in one resumes a session after its usage cap resets. |
 | `tend swap` | Restart agents on their own accounts with `--all --to same --when-idle`, or move agents onto another account (configured accounts, or the optional `aas` provider) and resume them in place — the rate-limited ones, named panes, or all. Part of the optional account module (`[modules] accounts`, on when your config already uses accounts). See [docs/ACCOUNT_SWAP.md](docs/ACCOUNT_SWAP.md). |
-| Tend for Mac | Native app that opens on Home (Work units in Your turn / In progress / Finished lanes), plus Explore, Inbox, Ask, Shells, and Files, with a libghostty terminal and notifications; native PTYs remain owned by `tendd`. |
-| Dashboard | Optional loopback web UI served by `tendd`: Home (the Mac's lanes), Explore (every host's panes), Settings (access, paired devices, sharing), and Explore → Messages with the collaboration graph and sequence; plus [OIDC pane/window sharing](docs/DASHBOARD.md#invite-someone-to-a-pane) with view or prompt permissions. See [docs/DASHBOARD.md](docs/DASHBOARD.md). |
-| Tend for iPhone and iPad | Home on your phone: answer questions and decide results, and, if you allow it, see hosts and agents and start new work. Pairs with one dashboard. See [Tend on your phone](#tend-on-your-phone). |
-| Tend for Windows | Tray app with a Home window (WebView2) and toasts for what needs you. See [docs/WINDOWS.md](docs/WINDOWS.md#tend-for-windows-the-app). |
 | BarShelf widget (macOS) | Menu-bar popover summary of active, working, waiting, and error agents, per host (local or SSH). See [docs/WATCH.md](docs/WATCH.md#macos-menu-bar-with-barshelf). |
 | Notifications | Optional desktop alerts when agents need attention. |
 
@@ -157,14 +167,10 @@ notarized; the Windows binaries are not code-signed.
 
 ### macOS
 
-Homebrew (above) installs `tend` and `tendd`. For the Mac app (notarized,
-updates through Homebrew since it has no built-in updater):
-
-```bash
-brew install --cask open330/tap/tend-app
-```
-
-The app carries its own `tend` and `tendd`, so it works without the formula.
+The cask (above) installs Tend for Mac: notarized, and updated through
+Homebrew since it has no built-in updater. The app carries its own `tend`
+and `tendd`, so it works without the formula; `brew install open330/tap/tend`
+puts the CLI on your `PATH`.
 See [docs/INSTALL.md](docs/INSTALL.md#tend-for-mac).
 
 ### Linux
@@ -215,6 +221,7 @@ Verify:
 ```bash
 tend daemon start
 tend daemon status
+tend doctor --observe
 tend status
 tend watch
 ```
@@ -274,6 +281,75 @@ device lasts at most 90 days (30 days unused). **Limit to deciding** or
 **Remove** it in the same Devices list the moment you lose it; removing the
 approving operator or rotating the dashboard token does not unpair it. The
 details are in [docs/DASHBOARD.md](docs/DASHBOARD.md#paired-devices).
+
+## Tend from ChatGPT or Claude
+
+The dashboard can serve a **remote MCP** endpoint, `https://<your
+dashboard>/mcp`, so a cloud assistant can read and answer Tend for you.
+Examples: "what needs me in Tend?", "answer the deploy question with
+yes", "what is rtzr doing?", "start the review pipeline in the api
+folder". It is off by default.
+
+1. **Turn it on.** It needs an HTTPS dashboard (the same reverse proxy or
+   tunnel the phone uses), `auth = "token"`, and `remote_mcp = true` under
+   `[dashboard]`. Restart `tendd`.
+2. **Add Tend to the app.** In ChatGPT, use **Plugins** (add a custom MCP
+   server); in Claude.ai, use **Settings → Connectors → Add custom
+   connector**. Enter the name `Tend` and the URL `https://<your
+   dashboard>/mcp`, and choose **OAuth**. Leave the client ID and secret
+   empty. ChatGPT's optional icon must be a PNG of at most 10 KB.
+3. **Approve it.** The app opens a Tend page with an 8-character code. In
+   the dashboard, open **Access → Pair a device**, enter the code, check
+   that the name reads `ChatGPT · chatgpt.com` (or `Claude · claude.ai`),
+   and **Approve**. Tick **Allow this device to see hosts, agents, and
+   recent output** only if the app should get **operate**.
+
+There is **no token to copy**: OAuth hands the app its own key, which you
+can **Limit** or **Remove** in **Access → Paired devices** at any time. The
+app gets the phone's scopes (**read**, **decide**, opt-in **operate**) and
+nothing else: no typing into panes, no Fleet commands, and no secrets.
+Answering a question is real authority, just as it is from the phone.
+Setup, troubleshooting and the protocol are in
+[docs/REMOTE_MCP.md](docs/REMOTE_MCP.md)
+([한국어 가이드](docs/REMOTE_MCP.ko.md)).
+
+## Advanced: learn tmux and `tend watch`
+
+[Try tend in your browser](https://open330.github.io/tend/learn/) before installing.
+Type directly in the terminal and follow one key at a time.
+
+| Start here | What you can try |
+| --- | --- |
+| [tmux basics](https://open330.github.io/tend/learn/?track=basics) | Attach to a prepared session from a normal shell, learn session → window → pane, move and zoom panes, and switch windows. |
+| [Watch and collaboration](https://open330.github.io/tend/learn/?track=attention) | Answer a waiting agent, request a review, and read the reply in the mailbox. |
+| [Workspace navigation](https://open330.github.io/tend/learn/?track=workspace) | Browse and search the watch tree to connect to sessions, windows, and panes. |
+| [Inspect a screen](https://open330.github.io/tend/learn/?track=inspect) | Use previews, raw terminal output, inspector sizing, and help. |
+| [Free exploration](https://open330.github.io/tend/learn/?track=free) | Explore several sessions and windows with the shortcut reference alongside. |
+
+When a continue action appears, press **Alt + Enter** (Option + Return on Mac)
+to advance without clicking. Switching guides keeps the same terminal and
+request history. This is a browser-local simulation; it runs no real shell commands or agent API calls.
+
+tmux, [rmux](https://rmux.io) and [herdr](https://herdr.dev) can be observed
+at the same time; zellij has a CLI baseline.
+
+<div align="center">
+  <img src="docs/demo.gif" alt="tend watch: seventeen agent sessions on one screen with the ones that need you first, the inspector, and tend attend jumping to the agent in error" width="900" />
+  <br />
+  <sub><code>tend watch</code> — the fleet, the inspector, and <code>tend attend</code>.</sub>
+</div>
+
+`tend onboard` is the full 16-step tour in real tmux;
+`tend onboard --quick --print` shows the short written guide. To take the
+full tour without installing, run it in a throwaway tmux server. The script
+runs the real `tend onboard` from a checksum-verified copy of the release
+binary, deletes it on exit, and never touches your existing tmux server. It
+needs network access and a supported release platform; the live tour also
+needs tmux. `tend onboard --print` gives a non-interactive guide.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Open330/tend/main/scripts/onboard.sh | sh
+```
 
 ## Organize work in tmux
 
@@ -359,7 +435,8 @@ wake_payload = "operator_full"
 ```
 
 Install shared collaboration instructions, the symlinked skill, and MCP for
-detected Codex and Claude Code installations, then restart running agents.
+detected Codex, Claude Code, and Antigravity CLI (`agy`) installations, then
+restart running agents.
 The standard preset includes this setup.
 
 ```bash
@@ -469,8 +546,11 @@ the tour. `--print` emits the same sixteen-step workflow without starting tmux.
 
 | Command | Purpose |
 | --- | --- |
-| `tend status [--flat\|--json] [-v]` | Agents as a session / window / pane tree (`--flat`: one row per agent), or a versioned JSON snapshot for desktop integrations. `-v` also lists where each row's state came from (`hook`, `provider_record`, `~screen`, `~timing`, …; `~` marks a heuristic). |
-| `tend watch [--view session\|window\|pane]` | Live workspace → work → agent TUI picker/dashboard. |
+| `tend status [--all\|--flat\|--json] [-v]` | What needs you: your turn (decisions and agents waiting on you), working agents, and one `Idle (N): … today · Earlier (M)` line for the rest (Earlier = idle over a day, as on Home). A prompt that is tend's own delivery marker reads as the task's title or sender. `--all`: every agent as a session / window / pane tree; `--flat`: one row per agent; `--json`: the versioned snapshot, unchanged. `-v` shows prompts as delivered and lists where each row's state came from (`hook`, `provider_record`, `~screen`, `~timing`, …; `~` marks a heuristic). |
+| `tend review waiting ID --recheck RFC3339 [--note TEXT]` | Record work happening outside Tend. The asker sees the update. The re-check is the earliest of the chosen date, 30 days from now, and the decision deadline. The question also returns when the asker updates it or with `tend review waiting ID --clear`. |
+| `tend your-turn [--filter questions\|approvals\|results]` | Show the decision queue or one category. `tend review queue` also opens this queue. |
+| `tend messages list --mailbox sent` | See sent commands and their replies. `tend msg` is also available. |
+| `tend watch [--view session\|window\|pane] [--fold-earlier]` | Live workspace → work → agent TUI picker/dashboard. Older sessions and their agents appear by default. Shift+E toggles the age fold, and Shift+P toggles agents without panes. |
 | `tend dashboard [--since today]` | The watch Work board: per-agent and Work-wide prompt/interrupt, messages and mailbox as an agent, collaboration counts, and an ACT/WACT summary. |
 | `tend attend [--cycle] [--list]` | Focus or list agents needing attention. |
 | `tend status-line [--pane %N]` | tmux status-line output. |
@@ -492,7 +572,7 @@ the tour. `--print` emits the same sixteen-step workflow without starting tmux.
 | `tend agent start --agent codex [--host auto\|native\|tmux]` | Start an allowlisted agent. `auto` uses tmux inside tmux and a tend-owned PTY in a plain terminal. |
 | `tend work init` | Describe a work pipeline in your own words; an agent writes the `[ticket]`/`[[route]]`/`[pipeline.*]` config, validated and shown before anything is written. |
 | `tend work compose "implementer in claude, reviewer in codex after it"` | Draft one pipeline from a description without writing anything: the reply is the same JSON `tend work pipeline set --from-json` accepts, validated like it, so Tend.app can show it for review first. |
-| `tend ask providers` / `tend ask provider add anthropic-work --engine anthropic` / `tend ask provider use codex` | List the Ask providers with what each needs, and compose the list: an instance names its engine (Claude Code, Codex CLIs; Anthropic, OpenAI APIs; Apple Intelligence on a Mac, with no key), its model, and its own key variable, so several keys for one engine can coexist. `use` makes one the default and saves it as `[ask] agent`. |
+| `tend ask providers` / `tend ask provider add anthropic-work --engine anthropic` / `tend ask provider use codex` | List the Ask providers with what each needs, and compose the list: an instance names its engine (Claude Code, Codex, Antigravity CLIs; Anthropic, OpenAI APIs; Apple Intelligence on a Mac, with no key), its model, and its own key variable, so several keys for one engine can coexist. `use` makes one the default and saves it as `[ask] agent`. |
 | `tend automation list` / `tend automation test resume-after-limit` | Inspect the rule engine and see what a rule would do right now without firing it. A rule reacts to an agent event (a session limit, a wait for input, an idle stretch) after a delay, with guards that a rule cannot opt out of. See [docs/AUTOMATION.md](docs/AUTOMATION.md). |
 | `tend config show` / `tend config set --from new.toml` | Read and replace the daemon's `config.toml` through tendd, which parses and validates before writing. Tend.app's Settings › Advanced edits the same file the same way. |
 | `tend work preset apply solo --route '.*'` | Write a built-in pipeline (`solo`, `pair`, `triad`) into `config.toml` without an agent turn; `tend work options --json` prints the routes, pipelines, skills, and presets a launcher can offer. |
@@ -512,6 +592,7 @@ the tour. `--print` emits the same sixteen-step workflow without starting tmux.
 | `tend reload mux [--snapshot DIR]` | Explicit name for the full multiplexer reload below. |
 | `tend reload [--snapshot DIR]` | Snapshot, restart the multiplexer, and put the workspace back — the way to pick up a new tmux/rmux build without rebuilding thirty panes by hand. Run it from outside the server it restarts; a pane tend tracked comes back on its own conversation, and an agent the reload cut off mid-turn is sent `continue` once it has resumed (`--continue TEXT` to change it, `--no-continue` to skip). |
 | `tend init` | Interactive install/uninstall wizard. |
+| `tend doctor [--observe [--self-test]] [-v]` | Setup diagnostics. `--observe` answers "can Tend see my agents?", read-only: per provider, hook installed and the last event's age; per pane, observed, seen without hooks, or not observed, with why and the fix. `--self-test` builds a private tend (its own tendd, socket, data and tmux server, the live tour's sandbox), makes a stand-in agent wait there, runs the real `tend go` from another pane and checks which pane tmux made active, then tears it all down; any failed step fails the command. |
 | `tendd` | Daemon process. |
 
 Common stats queries:
@@ -583,6 +664,7 @@ independent last-known cache per node. `observe` is the default, while
 `control` must be granted per host. No remote TCP listener is opened.
 
 ```bash
+tend fleet status --why --json            # queue counts by kind, action, age and host
 tend fleet status                         # local is already present
 tend fleet status -L environment,region   # opt-in label columns
 tend fleet status -o wide                 # hostname/version/latency when space permits
@@ -622,6 +704,7 @@ simultaneously.
 | Onboarding and work/agent policy (한국어) | [docs/ONBOARDING.ko.md](docs/ONBOARDING.ko.md) |
 | Work pipelines (`tend work up`) | [docs/PIPELINE.md](docs/PIPELINE.md) · [한국어](docs/PIPELINE.ko.md) |
 | MCP control plane (`tend mcp`) | [docs/MCP.md](docs/MCP.md) |
+| ChatGPT and Claude.ai (remote MCP) | [docs/REMOTE_MCP.md](docs/REMOTE_MCP.md) · [한국어](docs/REMOTE_MCP.ko.md) |
 | herdr host support | [docs/HERDR.md](docs/HERDR.md) |
 | rmux host support | [docs/RMUX.md](docs/RMUX.md) |
 | Native Windows (install, rmux, the tray app) | [docs/WINDOWS.md](docs/WINDOWS.md) |

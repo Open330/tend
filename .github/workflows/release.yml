@@ -365,8 +365,8 @@ jobs:
           gh release upload "$GITHUB_REF_NAME" \
             "${{ steps.dmg.outputs.path }}" "${{ steps.dmg.outputs.path }}.sha256" --clobber
 
+      # Also on a signed release: the first-run gate installs from it.
       - name: Upload the DMG as a workflow artifact
-        if: github.event_name == 'workflow_dispatch' || steps.signing.outputs.signed != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: Tend-${{ steps.ref.outputs.name }}-dmg
@@ -380,6 +380,101 @@ jobs:
           security delete-keychain "${{ steps.signing.outputs.keychain }}" || true
           rm -f "$RUNNER_TEMP/notary.p8"
 
+  # C3-A: the release's own DMG on a clean runner without tmux, timed from
+  # launch to Accept with a stand-in Claude (scripts/first-run-gate/run.sh).
+  # A first run that regresses or takes over 10 minutes holds the release.
+  first-run-gate:
+    name: first-run gate
+    needs: [macos-app]
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Resolve ref name
+        id: ref
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "name=${{ inputs.dry_run_tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/download-artifact@v4
+        with:
+          name: Tend-${{ steps.ref.outputs.name }}-dmg
+          path: ${{ runner.temp }}/dmg
+      - name: Install Tend from the DMG
+        id: app
+        run: |
+          set -euo pipefail
+          dmg=$(/bin/ls "$RUNNER_TEMP"/dmg/*.dmg | head -1)
+          mount=$(hdiutil attach -nobrowse -readonly "$dmg" | awk -F'\t' '/\/Volumes\//{print $NF}' | tail -1)
+          mkdir -p "$RUNNER_TEMP/Applications"
+          ditto "$mount/Tend.app" "$RUNNER_TEMP/Applications/Tend.app"
+          hdiutil detach "$mount" -quiet || true
+          echo "path=$RUNNER_TEMP/Applications/Tend.app" >> "$GITHUB_OUTPUT"
+      - name: First-run gate
+        timeout-minutes: 12
+        run: |
+          brew install cliclick
+          scripts/first-run-gate/run.sh "${{ steps.app.outputs.path }}" "$RUNNER_TEMP/first-run-gate-out"
+      - name: Upload the first-run gate
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: first-run-gate
+          path: ${{ runner.temp }}/first-run-gate-out
+          if-no-files-found: ignore
+
+  # C6-D: the measured Mac first run on the release's own DMG: a timed
+  # XCUITest from Start through the provider's first-run dialogs, Accept,
+  # Commit Them, Create PR and Clean up (scripts/mac-first-run/run.sh).
+  # It measures; the first-run gate above is what holds the release.
+  mac-first-run:
+    name: measured first run
+    needs: [macos-app]
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Resolve ref name
+        id: ref
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "name=${{ inputs.dry_run_tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/download-artifact@v4
+        with:
+          name: Tend-${{ steps.ref.outputs.name }}-dmg
+          path: ${{ runner.temp }}/dmg
+      - name: Install Tend from the DMG
+        id: app
+        run: |
+          set -euo pipefail
+          dmg=$(/bin/ls "$RUNNER_TEMP"/dmg/*.dmg | head -1)
+          mount=$(hdiutil attach -nobrowse -readonly "$dmg" | awk -F'\t' '/\/Volumes\//{print $NF}' | tail -1)
+          mkdir -p "$RUNNER_TEMP/Applications"
+          ditto "$mount/Tend.app" "$RUNNER_TEMP/Applications/Tend.app"
+          hdiutil detach "$mount" -quiet || true
+          echo "path=$RUNNER_TEMP/Applications/Tend.app" >> "$GITHUB_OUTPUT"
+      - name: Install xcodegen
+        run: brew install xcodegen
+      - name: Measured first run
+        timeout-minutes: 20
+        run: scripts/mac-first-run/run.sh "${{ steps.app.outputs.path }}" "$RUNNER_TEMP/mac-first-run-out"
+      - name: Upload the timings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mac-first-run
+          path: ${{ runner.temp }}/mac-first-run-out
+          if-no-files-found: ignore
+
   # Flip the draft once — and only once — every archive is attached.
   #
   # Ordering is the whole point. `tap-bump` fires on `release: published`, and
@@ -390,7 +485,7 @@ jobs:
   # draft for a human to look at instead of publishing a partial set.
   publish:
     name: publish release
-    needs: [create-release, build, macos-app]
+    needs: [create-release, build, macos-app, first-run-gate]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:

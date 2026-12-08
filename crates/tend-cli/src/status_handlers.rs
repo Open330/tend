@@ -6,13 +6,65 @@ use super::{
     MAX_STATUS_PROMPT_WIDTH, MIN_STATUS_PROMPT_WIDTH, STATUS_LINE_IPC_TIMEOUT, UTF8_BORDERS_ONLY,
 };
 
+/// A first `tend status` or `tend watch` right after installing starts
+/// Tend's daemon, as `tend` and `tend new` do, instead of failing with
+/// "daemon not reachable" (C7-C: the README's first command is `tend
+/// watch`). With `settle`, it then waits up to one screen-detection pass
+/// (plus slack) for the panes that already wait on the person, so the first
+/// `tend status` does not say "nothing needs you" while one does.
+pub(super) async fn start_daemon_for_first_look(
+    client: &Client,
+    cfg: &Config,
+    socket: &std::path::Path,
+    config_path: Option<&std::path::Path>,
+    settle: bool,
+) -> Result<()> {
+    if crate::daemon::socket_responding(socket) {
+        return Ok(());
+    }
+    crate::daemon::run(
+        crate::daemon::Action::Start { quiet: true },
+        client,
+        socket,
+        config_path,
+    )
+    .await?;
+    eprintln!("Started Tend's daemon (tendd); it watches your tmux panes from now on.");
+    if !settle {
+        return Ok(());
+    }
+    let budget = std::time::Duration::from_secs(cfg.screen_detect.interval_secs.clamp(1, 8) + 2);
+    let deadline = tokio::time::Instant::now() + budget;
+    loop {
+        // Each read and each pause ends by the deadline, whatever the IPC
+        // call's own timeout is.
+        let snapshot = tokio::time::timeout_at(deadline, client.snapshot()).await;
+        let waiting = matches!(&snapshot, Ok(Ok(agents)) if agents.iter().any(|agent| {
+            matches!(
+                agent.state,
+                AgentState::WaitingInput | AgentState::WaitingChoice | AgentState::Error
+            )
+        }));
+        if waiting || tokio::time::Instant::now() >= deadline {
+            return Ok(());
+        }
+        tokio::time::sleep_until(
+            deadline.min(tokio::time::Instant::now() + std::time::Duration::from_millis(250)),
+        )
+        .await;
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 pub(super) async fn cmd_status(
     client: &Client,
     cfg: &Config,
     theme: Option<ThemeArg>,
+    all: bool,
     flat: bool,
     json: bool,
     verbose: bool,
+    expand_turn: bool,
 ) -> Result<()> {
     let agents = client.snapshot().await?;
     if json {
@@ -20,10 +72,30 @@ pub(super) async fn cmd_status(
             .into_iter()
             .map(|backend| tend::TopologyInput::new(backend.kind(), backend.list_panes()))
             .collect();
-        return print_status_json(&agents, inputs, OffsetDateTime::now_utc());
+        let mut snapshot =
+            serde_json::to_value(status_json(&agents, inputs, OffsetDateTime::now_utc()))?;
+        let board = match client.home_turn_details().await {
+            Ok(board) => {
+                snapshot["your_turn_cards"] = crate::turn_batch::shown_cards(&board);
+                Some(board)
+            }
+            Err(error) if expand_turn => return Err(error).context("reading Your turn"),
+            // The daemon lets agent callers read counts without exposing card bodies.
+            Err(_) => client.home_turn().await.ok(),
+        };
+        if let Some(board) = board {
+            snapshot["your_turn"] = board["counts"]["your_turn"].clone();
+            snapshot["your_turn_stale"] = board["counts"]["stale"].clone();
+            snapshot["your_turn_coverage"] = board["counts"]["coverage"].clone();
+        }
+        println!("{}", serde_json::to_string(&snapshot)?);
+        return Ok(());
     }
-    if agents.is_empty() {
+    if agents.is_empty() && (all || flat) {
         println!("no active agents");
+        if all && !flat {
+            print_folded_cards(client).await;
+        }
         return Ok(());
     }
     // Resolve the full pane inventory once so `pane_display` does N lookups
@@ -37,6 +109,40 @@ pub(super) async fn cmd_status(
     let now = OffsetDateTime::now_utc();
     let sources =
         verbose.then(|| render_state_sources(&agents, &tend::tmux::canonical_panes(&panes), now));
+    if !all && !flat {
+        let panes = tend::tmux::canonical_panes(&panes);
+        let (pending, turn, unobserved) = tokio::join!(
+            crate::attend::pending_decisions(client),
+            async {
+                if expand_turn {
+                    client.home_turn_details().await
+                } else {
+                    client.home_turn().await
+                }
+            },
+            crate::doctor::observe::unobserved_panes(&panes, &agents, now),
+        );
+        let mut decisions: crate::status_triage::Decisions = pending.into();
+        decisions.board = if expand_turn { Some(turn?) } else { turn.ok() };
+        decisions.expand_turn = expand_turn;
+        decisions.unobserved = unobserved;
+        println!(
+            "{}",
+            crate::status_triage::render_triage(
+                &agents,
+                &panes,
+                &decisions,
+                now,
+                theme,
+                terminal_width(),
+                verbose,
+            )
+        );
+        if let Some(sources) = sources {
+            println!("{sources}");
+        }
+        return Ok(());
+    }
     if flat {
         print_table(&agents, &tend::tmux::canonical_panes(&panes), now, theme);
         if let Some(sources) = sources {
@@ -47,6 +153,19 @@ pub(super) async fn cmd_status(
     // The same session / window / pane tree `status --json` and `watch`
     // show, built from every host's panes (grouped `~view~` sessions fold
     // onto their base). Row inputs are grouped by host like `--json`.
+    let topology = tend::TopologySnapshot::build(now, topology_inputs(panes), agents);
+    println!(
+        "{}",
+        render_status_tree(&topology, now, theme, terminal_width())
+    );
+    if let Some(sources) = sources {
+        println!("{sources}");
+    }
+    print_folded_cards(client).await;
+    Ok(())
+}
+
+pub(super) fn topology_inputs(panes: Vec<tend::tmux::PaneInfo>) -> Vec<tend::TopologyInput> {
     let mut by_host: std::collections::BTreeMap<
         String,
         (tend::HostKind, Vec<tend::tmux::PaneInfo>),
@@ -59,19 +178,16 @@ pub(super) async fn cmd_status(
             .1
             .push(pane);
     }
-    let inputs = by_host
+    by_host
         .into_values()
         .map(|(host, panes)| tend::TopologyInput::new(host, panes))
-        .collect();
-    let topology = tend::TopologySnapshot::build(now, inputs, agents);
-    println!(
-        "{}",
-        render_status_tree(&topology, now, theme, terminal_width())
-    );
-    if let Some(sources) = sources {
-        println!("{sources}");
+        .collect()
+}
+
+async fn print_folded_cards(client: &Client) {
+    if let Ok(board) = client.home_turn_details().await {
+        print!("{}", crate::status_triage::folded_cards(&board));
     }
-    Ok(())
 }
 
 /// `tend status -v`: where each row's current state came from. A heuristic
@@ -345,19 +461,6 @@ pub(super) fn status_json(
     generated_at: OffsetDateTime,
 ) -> tend::TopologySnapshot {
     tend::TopologySnapshot::build(generated_at, inputs, agents.to_vec())
-}
-
-pub(super) fn print_status_json(
-    agents: &[Agent],
-    inputs: Vec<tend::TopologyInput>,
-    generated_at: OffsetDateTime,
-) -> Result<()> {
-    let stdout = std::io::stdout();
-    let mut out = stdout.lock();
-    serde_json::to_writer(&mut out, &status_json(agents, inputs, generated_at))
-        .context("serializing status JSON")?;
-    writeln!(out)?;
-    Ok(())
 }
 
 /// Format the global attention segment for tmux `status-right`. Empty when

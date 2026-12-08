@@ -8,6 +8,32 @@ something else. A new string for one of these concepts uses the word below.
 A new concept that two surfaces show belongs here first. See
 `docs/proposals/PARITY.md` §2.2.
 
+## User words first
+
+A newcomer meets four words: **Project, Task, Agent, Your turn**
+(`docs/proposals/APPROACHABLE.md`). The words in the right column are still
+correct and still used in the CLI, IPC, config and details views, but a
+first screen, an empty state or a primary button uses the left one.
+`glossary.json` lists them under `user_words`.
+
+| User word | English | Korean | Stands for (internal) |
+|---|---|---|---|
+| Project | Project | 프로젝트 | folder, cwd, repository |
+| Task | Task | 작업 | Work, Work ID, unit. Work stays the CLI/IPC/config name. |
+| Agent | Agent | 에이전트 | session, worker, primary, lead. Related, shown in details: a pane (the terminal it runs in, which can also hold a plain shell) and a run (one execution attempt of a Work). |
+| Your turn | Your turn | 내 차례 | needs you, attention, decision queue |
+
+"Review" can mean three things. Each gets its own label as the surfaces adopt these words:
+
+| Meaning | English | Korean | Internal |
+|---|---|---|---|
+| Another agent looks at the work | Ask for feedback | 의견 요청 | peer review, `tend peer` |
+| The person decides a reported result | Accept result | 결과 수락 | review request, `tend review` |
+| The Git diff | View changes | 변경 사항 보기 | Changes |
+
+Room, peer, worker, lead, pipeline, route and fleet stay behind details: a
+screen shows them once the person has opted into what they describe.
+
 ## Terms
 
 | Concept | English | Korean | Notes |
@@ -16,8 +42,8 @@ A new concept that two surfaces show belongs here first. See
 | Lanes | Your turn · In progress · Finished · Backlog | 내 차례 · 진행 중 · 완료 · 백로그 | |
 | Agent at work | Working | 작업 중 | |
 | An agent waiting on the person | Needs your decision | 결정이 필요합니다 | For the "now" box on an agent or unit. |
-| Decide a pending review | Accept · Return… | 수락 · 돌려보내기… | Push buttons use the same words. The reason is optional. |
-| Set a finished unit aside | Looks Good | 확인 완료 | It is not Accept: it marks a finished unit and decides nothing. |
+| Decide a pending review | Accept result · Return… | 결과 수락 · 돌려보내기… | Push buttons use the same words. The reason is optional. |
+| Set a finished unit aside | Looks Good | 확인 완료 | It is not Accept result: it marks a finished unit and decides nothing. |
 | Give a finished unit more work | Send Back | 다시 시키기 | |
 | Close a report | Dismiss | 닫기 | |
 | Answer field | Your answer | 답변 | |

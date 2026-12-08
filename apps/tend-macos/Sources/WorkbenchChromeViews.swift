@@ -225,9 +225,9 @@ struct WorkspaceTabBar: View {
         case .workBoard:
             String(localized: "Home")
         case .watch:
-            String(localized: "Live Watch")
+            String(localized: "Watch")
         case .inbox:
-            String(localized: "Inbox")
+            String(localized: "Messages")
         case .ask:
             String(localized: "Ask")
         case .work(let identity):
@@ -311,6 +311,18 @@ private struct EditorTab: View {
     let moveToWindow: (() -> Void)?
     @State private var hovering = false
 
+    private var tabHelp: Text {
+        if case .shell = selection { return Text(closeHelp) }
+        return preview ? Text("Preview — double-click to keep open") : Text(title)
+    }
+
+    private var closeHelp: String {
+        if case .shell = selection {
+            return String(localized: "Close tab. The shell keeps running and can be reopened in Shells.")
+        }
+        return String(localized: "Close \(title)")
+    }
+
     var body: some View {
         HStack(spacing: 4) {
             Button(action: activate) {
@@ -363,7 +375,7 @@ private struct EditorTab: View {
                 }
             }
             .accessibilityLabel("Close \(title)")
-            .help("Close \(title)")
+            .help(closeHelp)
             .padding(.trailing, 6)
         }
         .frame(minWidth: 120, maxWidth: 220, maxHeight: .infinity)
@@ -384,7 +396,7 @@ private struct EditorTab: View {
             TendTheme.border(colorScheme).frame(width: 1)
         }
         .onHover { hovering = $0 }
-        .help(preview ? Text("Preview — double-click to keep open") : Text(title))
+        .help(tabHelp)
         .contextMenu {
             if preview { Button("Keep Open", action: pin) }
             Button("Close", action: close)

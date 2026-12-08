@@ -1,0 +1,1715 @@
+//! Operator-scoped triage applied to the fleet board.
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::PathBuf,
+    sync::Arc,
+};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use time::{Duration, OffsetDateTime};
+use tokio::sync::Mutex;
+
+mod projects;
+mod seen;
+use super::triage::{Receipt, Target};
+use super::{format_time, grouped, parse_time, str_of};
+use projects::{Activity, Snooze, Wake};
+pub(super) use seen::{current as seen_current, preview as seen_preview, rows as seen_rows};
+
+const DEFAULT_STALE_AGE: Duration = Duration::days(7);
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaterChoice {
+    Hour,
+    Tomorrow,
+    UntilChange,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaterRequest {
+    /// Board card ID, or its authoritative ID.
+    pub id: String,
+    /// Revision from the card as displayed.
+    pub revision: String,
+    /// None clears the deferral.
+    pub choice: Option<LaterChoice>,
+    /// 09:00 tomorrow in the operator's time zone.
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub tomorrow: Option<OffsetDateTime>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Mark {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snooze: Option<Snooze>,
+    revision: String,
+    #[serde(with = "time::serde::rfc3339::option")]
+    until: Option<OffsetDateTime>,
+    /// Dismiss seen: the dismissal that set this mark, for Undo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    batch: Option<String>,
+    /// Dismiss seen: the row's title when it was dismissed, for receipts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+}
+
+type Marks = HashMap<String, Mark>;
+type Operators = HashMap<String, Marks>;
+
+#[derive(Clone, Default)]
+pub(super) struct Store {
+    path: Option<PathBuf>,
+    pub(super) stale_after: Option<Duration>,
+    operators: Arc<Mutex<Operators>>,
+}
+
+impl Store {
+    pub(super) fn open(path: Option<PathBuf>) -> Result<Self, String> {
+        let operators = match path.as_deref().map(std::fs::read) {
+            None => Operators::new(),
+            Some(Ok(data)) => serde_json::from_slice(&data).map_err(|error| error.to_string())?,
+            Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => Operators::new(),
+            Some(Err(error)) => return Err(error.to_string()),
+        };
+        Ok(Self {
+            path,
+            stale_after: None,
+            operators: Arc::new(Mutex::new(operators)),
+        })
+    }
+
+    pub(super) async fn apply(
+        &self,
+        mut board: Value,
+        actor: &str,
+        decide_only: bool,
+        person: Option<&str>,
+    ) -> Value {
+        let activity = Activity::read(&board);
+        if let Some(fields) = board.as_object_mut() {
+            fields.remove("project_activity");
+        }
+        let now = OffsetDateTime::now_utc();
+        let mut operators = self.operators.clone().lock_owned().await;
+        let changed = operators
+            .get_mut(actor)
+            .is_some_and(|marks| record_wakes(marks, &activity, now));
+        apply_projection(
+            &mut board,
+            operators.get(actor),
+            decide_only,
+            person,
+            now,
+            &activity,
+            self.stale_after.unwrap_or(DEFAULT_STALE_AGE),
+        );
+        if changed {
+            // Hold the lock through the atomic file replacement even if the reader disconnects.
+            let store = self.clone();
+            let _ = tokio::spawn(async move {
+                if let Err(error) = store.persist(&operators).await {
+                    tracing::warn!(%error, "could not persist project snooze returns");
+                }
+            })
+            .await;
+        }
+        board
+    }
+
+    /// Counts-only diagnostics sample clock and activity without writing operator state.
+    pub(super) async fn preview(&self, mut board: Value, actor: &str) -> Value {
+        let activity = Activity::read(&board);
+        let now = OffsetDateTime::now_utc();
+        let mut marks = self
+            .operators
+            .lock()
+            .await
+            .get(actor)
+            .cloned()
+            .unwrap_or_default();
+        record_wakes(&mut marks, &activity, now);
+        apply_projection(
+            &mut board,
+            Some(&marks),
+            false,
+            None,
+            now,
+            &activity,
+            self.stale_after.unwrap_or(DEFAULT_STALE_AGE),
+        );
+        board
+    }
+
+    pub(super) async fn suggested_older(&self, actor: &str) -> bool {
+        Self::recent_suggestion(
+            &*self.operators.lock().await,
+            actor,
+            OffsetDateTime::now_utc(),
+        )
+    }
+
+    fn recent_suggestion(operators: &Operators, actor: &str, now: OffsetDateTime) -> bool {
+        operators
+            .get(actor)
+            .and_then(|marks| marks.get("suggest:older"))
+            .and_then(|mark| mark.until)
+            .is_some_and(|end| end > now)
+    }
+
+    async fn persist(&self, updated: &Operators) -> Result<(), String> {
+        if let Some(path) = self.path.clone() {
+            let data = serde_json::to_string(updated).map_err(|error| error.to_string())?;
+            tokio::task::spawn_blocking(move || crate::automation::atomic_write(&path, &data))
+                .await
+                .map_err(|error| error.to_string())??;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn claim_older_suggestion(&self, actor: &str) -> Result<bool, String> {
+        let store = self.clone();
+        let actor = actor.to_owned();
+        tokio::spawn(async move {
+            let mut operators = store.operators.lock().await;
+            let now = OffsetDateTime::now_utc();
+            if Self::recent_suggestion(&operators, &actor, now) {
+                return Ok(false);
+            }
+            let mut updated = operators.clone();
+            updated.entry(actor).or_default().insert(
+                "suggest:older".into(),
+                Mark {
+                    until: Some(now + Duration::days(1)),
+                    ..Mark::default()
+                },
+            );
+            store.persist(&updated).await?;
+            *operators = updated;
+            Ok(true)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+
+    /// Save all eligible project snoozes in one atomic operator-store update.
+    pub(super) async fn snooze(
+        &self,
+        board: &Value,
+        actor: &str,
+        targets: Vec<Target>,
+        raw: &Value,
+    ) -> Result<Vec<Receipt>, String> {
+        let now = OffsetDateTime::now_utc();
+        let activity = Activity::read(raw);
+        let eligible: HashMap<_, _> = cards(board, "needs_you")
+            .filter_map(|card| Some((str_of(&card["triage"], "authority")?, card)))
+            .collect();
+        let mut changes = Vec::new();
+        let mut receipts = Vec::new();
+        for target in targets {
+            let card = eligible.get(target.authority.as_str());
+            let mark = card.and_then(|card| {
+                let stamp = str_of(&card["triage"], "project_revision")?;
+                if target.project_revision.as_deref() != Some(stamp)
+                    || card["later_revision"] != target.revision
+                {
+                    return None;
+                }
+                let until = (now + Duration::days(30))
+                    .min(deadline(card).unwrap_or(now + Duration::days(30)));
+                let snooze = activity.snooze(project_id(card)?)?;
+                (until > now).then(|| Mark {
+                    snooze: Some(snooze),
+                    revision: stamp.to_owned(),
+                    until: Some(until),
+                    ..Mark::default()
+                })
+            });
+            let error = if let Some(mark) = mark {
+                changes.push((target.authority.clone(), mark));
+                None
+            } else {
+                Some(
+                    if card.is_none_or(|card| card["later_revision"] != target.revision) {
+                        "changed since shown"
+                    } else {
+                        "project changed or this card cannot be snoozed; refresh Your turn"
+                    }
+                    .into(),
+                )
+            };
+            receipts.push(Receipt {
+                authority: target.authority,
+                error,
+            });
+        }
+        if !changes.is_empty() {
+            let store = self.clone();
+            let actor = actor.to_owned();
+            tokio::spawn(async move {
+                let mut operators = store.operators.lock().await;
+                let mut updated = operators.clone();
+                let marks = updated.entry(actor).or_default();
+                marks.retain(|_, mark| {
+                    mark.until.is_none_or(|end| {
+                        end > now || (mark.snooze.is_some() && end + Duration::days(1) > now)
+                    })
+                });
+                for (authority, mark) in changes {
+                    marks.insert(format!("snooze:{authority}"), mark);
+                }
+                store.persist(&updated).await?;
+                *operators = updated;
+                Ok::<_, String>(())
+            })
+            .await
+            .map_err(|error| error.to_string())??;
+        }
+        Ok(receipts)
+    }
+
+    pub(super) async fn record(
+        &self,
+        board: &Value,
+        actor: &str,
+        request: LaterRequest,
+        decide_only: bool,
+    ) -> Result<(), String> {
+        let now = OffsetDateTime::now_utc();
+        let card = cards(board, "needs_you")
+            .chain(cards(board, "fyi"))
+            .filter(|card| visible(card, decide_only))
+            .find(|card| {
+                str_of(card, "id") == Some(request.id.as_str())
+                    || identity(card).is_some_and(|id| public_id(id) == request.id)
+            })
+            .ok_or("this card is no longer in the queue")?;
+        let revision = revision(card);
+        if request.revision != revision {
+            return Err("this card changed; refresh before choosing Later".into());
+        }
+        let authority = identity(card).ok_or("this card has no identity")?;
+        let until = match request.choice {
+            Some(LaterChoice::Hour) => Some(now + Duration::hours(1)),
+            Some(LaterChoice::Tomorrow) => {
+                let date = now.date().next_day().ok_or("invalid date")?;
+                let until = request
+                    .tomorrow
+                    .unwrap_or_else(|| date.with_time(time::macros::time!(9:00)).assume_utc());
+                if until <= now || until > now + Duration::hours(35) {
+                    return Err("tomorrow must be within the next 35 hours".into());
+                }
+                Some(until)
+            }
+            Some(LaterChoice::UntilChange) | None => None,
+        };
+        let until = until.into_iter().chain(deadline(card)).min();
+        if request.choice.is_some() && until.is_some_and(|end| end <= now) {
+            return Err("the decision deadline has already arrived".into());
+        }
+        let store = self.clone();
+        let actor = actor.to_owned();
+        let authority = authority.to_owned();
+        tokio::spawn(async move {
+            let mut operators = store.operators.lock().await;
+            let mut updated = operators.clone();
+            let marks = updated.entry(actor).or_default();
+            marks.retain(|_, mark| {
+                mark.until.is_none_or(|end| {
+                    end > now || (mark.snooze.is_some() && end + Duration::days(1) > now)
+                })
+            });
+            marks.remove(&format!("snooze:{}", public_id(&authority)));
+            if request.choice.is_some() {
+                marks.insert(
+                    authority,
+                    Mark {
+                        revision,
+                        until,
+                        ..Mark::default()
+                    },
+                );
+            } else {
+                marks.remove(&authority);
+            }
+            store.persist(&updated).await?;
+            *operators = updated;
+            Ok(())
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+}
+
+fn record_wakes(marks: &mut Marks, activity: &Activity, now: OffsetDateTime) -> bool {
+    let mut changed = false;
+    for (key, mark) in marks {
+        let Some(snooze) = mark.snooze.as_mut().filter(|s| s.wake.is_none()) else {
+            continue;
+        };
+        changed |= activity.migrate(key, snooze);
+        changed |= activity.observe_queues(snooze);
+        let wake = if let Some(at) = mark.until.filter(|at| *at <= now) {
+            Some(("cap", at))
+        } else {
+            activity.wake_reason(snooze).map(|reason| (reason, now))
+        };
+        if let Some((reason, at)) = wake {
+            snooze.returned(Wake {
+                reason: reason.into(),
+                at,
+            });
+            changed = true;
+        }
+    }
+    changed
+}
+
+pub(crate) fn cards<'a>(board: &'a Value, lane: &str) -> impl Iterator<Item = &'a Value> {
+    board["lanes"][lane]["groups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|group| group["items"].as_array().into_iter().flatten())
+}
+
+fn visible(card: &Value, decide_only: bool) -> bool {
+    !decide_only || card["type"] == "decision" || card["scoped_waiting"].is_object()
+}
+
+fn project_for_scope(mut card: Value, decide_only: bool) -> Value {
+    let authority = identity(&card).map(public_id);
+    let waiting = card
+        .as_object_mut()
+        .and_then(|card| card.remove("scoped_waiting"));
+    card["authority"] = json!(authority);
+    if !decide_only {
+        return card;
+    }
+    if let Some(waiting) = waiting {
+        return json!({
+            "type": "decision", "id": authority, "authority": authority,
+            "later_revision": card["later_revision"], "deferred_until": card["deferred_until"],
+            "host": card["focus"]["host"], "local": card["focus"]["local"],
+            "mine": card["mine"], "triage": card["triage"], "snooze_wake": card["snooze_wake"],
+            "entry": waiting, "actionable": false, "needs_account": card["needs_account"],
+            "stale": card["stale"],
+        });
+    }
+    if let Some(fields) = card.as_object_mut() {
+        fields.remove("repo");
+        fields.remove("project");
+        fields.remove("project_id");
+        fields.remove("asker");
+        fields.remove("folded_wait");
+    }
+    if let Some(project) = card["entry"]["workspace_id"]
+        .as_str()
+        .or_else(|| card["entry"]["target"]["workspace"].as_str())
+        .map(str::to_owned)
+    {
+        card["project_id"] = json!(project);
+        card["project"] = json!(project);
+    }
+    card
+}
+
+fn project_id(card: &Value) -> Option<&str> {
+    str_of(card, "project_id").or_else(|| str_of(card, "project"))
+}
+
+fn identity(card: &Value) -> Option<&str> {
+    str_of(card, "authority").or_else(|| str_of(card, "id"))
+}
+
+fn public_id(id: &str) -> String {
+    format!("{:x}", Sha256::digest(id))
+}
+
+fn deadline(card: &Value) -> Option<OffsetDateTime> {
+    parse_time(
+        card.pointer("/entry/decision/deadline")
+            .and_then(Value::as_str),
+    )
+}
+
+fn revision(card: &Value) -> String {
+    let entry = &card["entry"];
+    let material = match entry["kind"].as_str() {
+        Some("human_request") => json!([
+            entry["generation"],
+            entry["body"],
+            entry["decision"],
+            entry["unanswerable"].is_object(),
+            entry["attention"],
+        ]),
+        Some("review") => json!([
+            entry["generation"],
+            entry["status"],
+            entry["decision"],
+            entry["summary"]
+        ]),
+        _ => json!([
+            card["focus"]["state"],
+            card["focus"]["state_entered_at"],
+            card["last_turn"],
+            card["headline"],
+            card["provider_approvals"],
+            card["stages"],
+        ]),
+    };
+    format!("{:x}", Sha256::digest(material.to_string()))
+}
+
+fn older(card: &Value, now: OffsetDateTime) -> bool {
+    let entry = &card["entry"];
+    let eligible_kind = match entry["kind"].as_str() {
+        Some("human_request") => true,
+        Some("review") => serde_json::from_value::<crate::review::ReviewItem>(entry.clone())
+            .is_ok_and(|item| crate::collaboration::older::non_blocking_result(&item)),
+        _ => false,
+    };
+    if !eligible_kind || deadline(card).is_some() {
+        return false;
+    }
+    turn_activity(card).is_some_and(|at| crate::collaboration::older::is_old(at, now))
+}
+
+fn turn_activity(card: &Value) -> Option<OffsetDateTime> {
+    let update = card["entry"]["updates"]
+        .as_array()
+        .and_then(|updates| updates.last());
+    parse_time(update.and_then(|u| str_of(u, "at"))).or_else(|| parse_time(str_of(card, "since")))
+}
+
+fn mark_turn_age(card: &mut Value, now: OffsetDateTime, stale_after: Duration) {
+    if older(card, now) {
+        card["older"] = json!(true);
+    }
+    if turn_activity(card).is_some_and(|at| now - at > stale_after) {
+        card["stale"] = json!(true);
+        if card["older"] == true
+            && card["entry"]["action"] != "approval"
+            && card["actionable"] == true
+        {
+            card["stale_close"] = json!(true);
+        }
+    }
+    if deadline(card).is_some_and(|at| at <= now) {
+        card["overdue"] = json!(true);
+    }
+}
+
+fn active_mark<'a>(
+    marks: Option<&'a Marks>,
+    card: &Value,
+    now: OffsetDateTime,
+) -> Option<&'a Mark> {
+    let mark = marks?.get(identity(card)?)?;
+    (mark
+        .until
+        .into_iter()
+        .chain(deadline(card))
+        .all(|at| at > now)
+        && mark.revision == revision(card))
+    .then_some(mark)
+}
+
+fn lane(items: Vec<Value>, count: usize) -> Value {
+    json!({"count": count, "groups": grouped(items.into_iter().map(|item| (
+        str_of(&item, "project").or_else(|| str_of(&item, "repo")).map(str::to_owned),
+        item["system"].as_bool().unwrap_or(false),
+        item,
+    )).collect())})
+}
+
+fn in_mine(
+    card: &Value,
+    audience: Option<&Value>,
+    person: &str,
+    decide_only: bool,
+    now: OffsetDateTime,
+) -> bool {
+    let unit = card["type"] != "decision";
+    let (entry, local) = if unit {
+        (&card["scoped_waiting"], card["focus"]["local"] == true)
+    } else {
+        (&card["entry"], card["local"] == true)
+    };
+    let kind = str_of(entry, "kind").unwrap_or_default();
+    let id = match kind {
+        "human_request" => str_of(entry, "request_id"),
+        "review" => str_of(entry, "id"),
+        "agent_waiting" => str_of(entry, "session_id"),
+        _ => None,
+    };
+    let approval = entry["action"] == "approval"
+        || entry["provider_approvals"]
+            .as_array()
+            .is_some_and(|v| !v.is_empty());
+    let allowed = if unit {
+        if decide_only {
+            local && approval
+        } else {
+            local || audience.is_some()
+        }
+    } else {
+        card["actionable"] == true
+            && (!decide_only
+                || (entry["from_session_id"]
+                    != crate::collaboration::start_failed::START_FAILED_SESSION
+                    && (!approval || local)))
+    };
+    if !allowed {
+        return false;
+    }
+    let people = audience
+        .and_then(|a| {
+            id.and_then(|id| a.get(format!("{kind}:{id}"))).or_else(|| {
+                let session = card.pointer("/focus/session_id")?.as_str()?;
+                a.get(format!("unit:{session}"))
+            })
+        })
+        .and_then(Value::as_array);
+    if let Some(people) = people.filter(|v| !v.is_empty()) {
+        return people.iter().any(|candidate| candidate == person);
+    }
+    // Unassigned time-sensitive decisions stay discoverable even on older hosts.
+    entry["unanswerable"].is_null()
+        && entry["attention"] != "fyi"
+        && (approval || deadline(card).is_some_and(|at| at <= now) || entry["state"] == "error")
+}
+
+/// The fallback web queue exposes the same per-viewer flag as the board.
+pub(crate) fn scope_queue(
+    section: &mut Value,
+    person: Option<&str>,
+    decide_only: bool,
+    now: OffsetDateTime,
+) {
+    let people = section["queue"]
+        .as_object_mut()
+        .and_then(|q| q.remove("turn_people"));
+    let Some(person) = person else { return };
+    let local = section["local"] == true;
+    let control = local || section["control"] == true;
+    let audience = control.then_some(people.unwrap_or_default());
+    let mut items = section["queue"]["items"].take();
+    for entry in items.as_array_mut().into_iter().flatten() {
+        let card = if entry["kind"] == "agent_waiting" {
+            json!({"focus": {"local": local, "session_id": entry["session_id"]}, "scoped_waiting": entry})
+        } else {
+            json!({"type": "decision", "local": local, "actionable": super::queue_actionable(entry, section), "entry": entry})
+        };
+        entry["mine"] = json!(in_mine(&card, audience.as_ref(), person, decide_only, now));
+    }
+    section["queue"]["items"] = items;
+}
+
+fn waits_outside(card: &Value, now: OffsetDateTime) -> bool {
+    card.pointer("/entry/unanswerable").is_none()
+        && parse_time(
+            card.pointer("/entry/waiting_on_you/recheck_at")
+                .and_then(Value::as_str),
+        )
+        .is_some_and(|at| at > now)
+        && deadline(card).is_none_or(|at| at > now)
+}
+
+fn take_host_audiences(board: &mut Value) -> HashMap<String, Value> {
+    let mut audiences = HashMap::new();
+    for host in board["decision_hosts"].as_array_mut().into_iter().flatten() {
+        let people = host
+            .as_object_mut()
+            .and_then(|row| row.remove("turn_people"))
+            .unwrap_or_default();
+        if host["control"] == true || host["local"] == true {
+            if let Some(alias) = str_of(host, "alias") {
+                audiences.insert(alias.to_owned(), people);
+            }
+        }
+    }
+    audiences
+}
+
+fn attach_triage(
+    card: &mut Value,
+    project: Option<&String>,
+    decide_only: bool,
+    now: OffsetDateTime,
+) {
+    // A decide-only device groups by a workspace already declared in the question or review.
+    // It never learns a project inferred from private agent or checkout metadata.
+    let declared = card["entry"]["workspace_id"]
+        .as_str()
+        .or_else(|| card["entry"]["target"]["workspace"].as_str());
+    let can_snooze = !card["system"].as_bool().unwrap_or(false)
+        && card["entry"]["action"] != "approval"
+        && card["focus"]["state"] != "error"
+        && card["focus"]["state"] != "waiting_choice"
+        && card["folded_wait"]["provider_approvals"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+        && card["has_provider_approval"] != true
+        && card["provider_approvals"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+        && deadline(card).is_none_or(|at| at > now)
+        && (!decide_only || declared.is_some_and(|name| project_id(card) == Some(name)));
+    if card.pointer("/entry/unanswerable").is_none()
+        && card["attention"] != "fyi"
+        && card["needs_account"] != true
+    {
+        card["triage"] = json!(Target {
+            authority: public_id(identity(card).unwrap_or_default()),
+            revision: revision(card),
+            project_revision: project.filter(|_| can_snooze).cloned(),
+        });
+    }
+}
+
+#[cfg(test)]
+fn apply(
+    board: &mut Value,
+    marks: Option<&Marks>,
+    decide_only: bool,
+    person: Option<&str>,
+    now: OffsetDateTime,
+) {
+    let activity = Activity::read(board);
+    apply_projection(
+        board,
+        marks,
+        decide_only,
+        person,
+        now,
+        &activity,
+        DEFAULT_STALE_AGE,
+    );
+}
+
+fn card_deferral<'a>(
+    card: &mut Value,
+    marks: Option<&'a Marks>,
+    now: OffsetDateTime,
+) -> Option<&'a Mark> {
+    let snooze = identity(card).and_then(|id| marks?.get(&format!("snooze:{}", public_id(id))));
+    let wake = snooze.and_then(|m| m.snooze.as_ref()?.wake.as_ref());
+    if let Some(wake) = wake {
+        card["snooze_wake"] = json!(wake);
+    }
+    active_mark(marks, card, now).or(snooze.filter(|m| {
+        wake.is_none()
+            && m.until.is_some_and(|at| at > now)
+            && deadline(card).is_none_or(|d| d > now)
+    }))
+}
+
+#[allow(clippy::too_many_lines)]
+fn apply_projection(
+    board: &mut Value,
+    marks: Option<&Marks>,
+    decide_only: bool,
+    person: Option<&str>,
+    now: OffsetDateTime,
+    activity: &Activity,
+    stale_after: Duration,
+) {
+    let projects = activity.stamps();
+    let audiences = take_host_audiences(board);
+    let mut deferred = Vec::new();
+    let mut turn = Vec::new();
+    let mut fyi = Vec::new();
+    let mut account = Vec::new();
+    let mut waiting = Vec::new();
+    let mut your_turn = 0;
+    let mut actionable = 0;
+    let mut older_count = 0;
+    let mut stale_count = 0;
+    let mut overdue_count = 0;
+    let mut cant_answer = 0;
+    let mut dismissed = Vec::new();
+    for card in cards(board, "needs_you").chain(cards(board, "fyi")) {
+        if !visible(card, decide_only) {
+            continue;
+        }
+        let mut card = card.clone();
+        card["later_revision"] = json!(revision(&card));
+        if decide_only && card["entry"]["action"] == "approval" && card["local"] != true {
+            if let Some(entry) = card["entry"].as_object_mut() {
+                entry.remove("can_wait_outside");
+            }
+        }
+        if let Some(person) = person {
+            let host = if card["type"] == "decision" {
+                &card["host"]
+            } else {
+                &card["focus"]["host"]
+            };
+            let audience = host.as_str().and_then(|h| audiences.get(h));
+            card["mine"] = json!(in_mine(&card, audience, person, decide_only, now));
+        }
+        let project = project_id(&card).and_then(|id| projects.get(id));
+        attach_triage(&mut card, project, decide_only, now);
+        if seen::hides(marks, &card) {
+            if older(&card, now) {
+                card["older"] = json!(true);
+            }
+            dismissed.push(project_for_scope(card, decide_only));
+            continue;
+        }
+        let mark = card_deferral(&mut card, marks, now);
+        if waits_outside(&card, now) {
+            waiting.push(project_for_scope(card, decide_only));
+        } else if let Some(mark) = mark {
+            card["deferred_until"] = json!(format_time(
+                mark.until.into_iter().chain(deadline(&card)).min()
+            ));
+            deferred.push(project_for_scope(card, decide_only));
+        } else if card["needs_account"] == true {
+            account.push(project_for_scope(card, decide_only));
+        } else if card["attention"] == "fyi" {
+            if older(&card, now) {
+                card["older"] = json!(true);
+            }
+            fyi.push(project_for_scope(card, decide_only));
+        } else {
+            if card.pointer("/entry/unanswerable").is_none() {
+                your_turn += 1;
+                actionable += usize::from(card["actionable"] == true);
+                mark_turn_age(&mut card, now, stale_after);
+                older_count += usize::from(card["older"] == true);
+                stale_count += usize::from(card["stale"] == true);
+                overdue_count += usize::from(card["overdue"] == true);
+            } else {
+                cant_answer += 1;
+            }
+            turn.push(project_for_scope(card, decide_only));
+        }
+    }
+    board["turn_targeting"] = json!(person.is_some());
+    board["person_targeting"] = json!(person.is_some());
+    board["bulk_older"] = json!(true);
+    board["batch_triage"] = json!(true);
+    board["older_suggestions"] = json!(true);
+    board["counts"]["your_turn"] = json!(your_turn);
+    board["counts"]["actionable"] = json!(actionable);
+    board["counts"]["fyi"] = json!(fyi.len());
+    board["counts"]["older"] = json!(older_count);
+    board["counts"]["stale"] = json!(stale_count);
+    board["counts"]["overdue"] = json!(overdue_count);
+    board["counts"]["deferred"] = json!(deferred.len());
+    let waiting_count = waiting.len();
+    board["counts"]["waiting_on_you"] = json!(waiting_count);
+    board["lanes"]["waiting_on_you"] = lane(waiting, waiting_count);
+    board["counts"]["needs_account"] = json!(account.len());
+    let deferred_unanswerable = deferred
+        .iter()
+        .filter(|card| card.pointer("/entry/unanswerable").is_some())
+        .count();
+    let unanswerable = board["counts"]["cant_answer"]
+        .as_u64()
+        .and_then(|count| usize::try_from(count).ok())
+        .unwrap_or(0);
+    board["counts"]["cant_answer"] =
+        json!(cant_answer.max(unanswerable.saturating_sub(deferred_unanswerable)));
+    board["lanes"]["needs_you"] = lane(turn, your_turn);
+    let fyi_count = fyi.len();
+    let deferred_count = deferred.len();
+    let account_count = account.len();
+    board["lanes"]["fyi"] = lane(fyi, fyi_count);
+    board["lanes"]["deferred"] = lane(deferred, deferred_count);
+    board["lanes"]["needs_account"] = lane(account, account_count);
+    board["dismiss_seen"] = json!(true);
+    board["counts"]["dismissed"] = json!(dismissed.len());
+    let dismissed_count = dismissed.len();
+    board["lanes"]["dismissed"] = lane(dismissed, dismissed_count);
+    board["dismissed_agents"] = seen::agents(marks);
+}
+
+/// Wire projection for local Home clients, the fleet status table,
+/// and the operator's expanded terminal status.
+pub fn turn_summary(board: &Value, details: bool) -> Value {
+    let local = board["hosts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|host| host["local"] == true)
+        .and_then(|host| str_of(host, "alias"));
+    let card_summaries = [
+        "needs_you",
+        "fyi",
+        "deferred",
+        "needs_account",
+        "waiting_on_you",
+        "dismissed",
+    ]
+    .into_iter()
+    .flat_map(|lane| {
+        cards(board, lane).filter_map(move |card| {
+            let id = str_of(card, "id")?;
+            let entry = &card["entry"];
+            let mut summary = json!({
+                "lane": lane, "revision": card["later_revision"],
+                "snooze_wake": card["snooze_wake"], "triage": card["triage"], "project": card["project"], "project_id": card["project_id"], "system": card["system"],
+                "older": card["older"], "stale": card["stale"], "stale_close": card["stale_close"],
+                "overdue": card["overdue"],
+                "request_id": entry["request_id"],
+                "authority": card["authority"], "generation": entry["generation"],
+                "can_wait_outside": entry["can_wait_outside"],
+                "recheck_at": entry["waiting_on_you"]["recheck_at"],
+                "review_id": entry["id"],
+                "session_id": card["focus"]["session_id"],
+                "host": str_of(card, "host").or_else(|| str_of(&card["focus"], "host"))
+                    .or_else(|| card.pointer("/host_aliases/0").and_then(Value::as_str)).or(local),
+                "local": card["local"].as_bool().or_else(|| card["focus"]["local"].as_bool()),
+                "review": entry["kind"] == "review",
+                "urgent": deadline(card).is_some() || entry["action"] == "approval"
+                    || card["has_provider_approval"] == true || card["focus"]["state"] == "error"
+                    || card["provider_approvals"].as_array().is_some_and(|v| !v.is_empty())
+                    || card["folded_wait"]["provider_approvals"].as_array().is_some_and(|v| !v.is_empty()),
+                "counted": lane == "needs_you" && entry.get("unanswerable").is_none(),
+            });
+            if details {
+                summary["title"] = json!(entry
+                    .pointer("/decision/needed")
+                    .and_then(Value::as_str)
+                    .or_else(|| str_of(entry, "body"))
+                    .or_else(|| str_of(entry, "summary"))
+                    .or_else(|| str_of(card, "headline"))
+                    .and_then(super::first_line)
+                    .or_else(|| super::line_of(card, "title"))
+                    .or_else(|| super::line_of(card, "headline"))
+                    .or_else(|| super::line_of(&card["focus"], "owner"))
+                    .or_else(|| Some("Untitled card".to_owned())));
+                summary["deferred_until"] = card["deferred_until"].clone();
+            }
+            Some((id.to_owned(), summary))
+        })
+    })
+    .collect::<serde_json::Map<_, _>>();
+    let hosts = board["hosts"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let has_remote_hosts = hosts.iter().any(|host| host["local"] == false);
+    let local_partial = local.is_none_or(|alias| {
+        board["decision_hosts"].as_array().is_none_or(|sections| {
+            !sections.iter().any(|host| host["alias"] == alias)
+                || sections
+                    .iter()
+                    .any(|host| host["alias"] == alias && incomplete_decision_host(host))
+        })
+    });
+    let partial_hosts: Vec<_> = board["decision_hosts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|host| incomplete_decision_host(host))
+        .filter_map(|host| str_of(host, "alias"))
+        .collect();
+    // Native Home builds its own units and needs the same checkout keys
+    // for active and recent Work as it receives on decision cards.
+    let work_project_ids: BTreeMap<_, _> = board["lanes"]
+        .as_object()
+        .into_iter()
+        .flat_map(|lanes| lanes.keys())
+        .flat_map(|lane| cards(board, lane))
+        .filter(|card| card["source"]["kind"] == "work" && card["source"]["workspace"] == "")
+        .filter_map(|card| Some((str_of(card, "id")?, str_of(card, "project_id")?)))
+        .collect();
+    let mut summary = json!({
+        "bulk_older": board["bulk_older"], "older_suggestions": board["older_suggestions"],
+        "dismiss_seen": board["dismiss_seen"], "dismissed_agents": board["dismissed_agents"],
+        "batch_triage": board["batch_triage"], "counts": board["counts"], "cards": card_summaries, "partial_hosts": partial_hosts,
+        "has_remote_hosts": has_remote_hosts, "local_partial": local_partial,
+    });
+    if !work_project_ids.is_empty() {
+        summary["work_project_ids"] = json!(work_project_ids);
+    }
+    summary
+}
+
+/// Aggregate only authoritative cards. Home reconciles relay copies before
+/// this projection. Last asker activity, not a relay refresh, determines age.
+pub(crate) fn queue_counts(
+    board: &Value,
+    aliases: Option<&[String]>,
+    eligible: usize,
+    now: OffsetDateTime,
+) -> Value {
+    use std::collections::HashSet;
+    let selected = |host: &str| aliases.is_none_or(|list| list.iter().any(|alias| alias == host));
+    let mut seen = HashSet::new();
+    let mut kinds = BTreeMap::new();
+    let mut actions = BTreeMap::new();
+    let mut ages = BTreeMap::new();
+    let mut hosts = BTreeMap::new();
+    let mut waiting = 0;
+    let mut decide_now = 0;
+    let mut deferred = 0;
+    let mut recently_woke = 0;
+    for lane in [
+        "needs_you",
+        "fyi",
+        "needs_account",
+        "deferred",
+        "waiting_on_you",
+    ] {
+        for card in cards(board, lane) {
+            let host = str_of(card, "host")
+                .or_else(|| str_of(&card["focus"], "host"))
+                .unwrap_or("this host");
+            let Some(id) = identity(card) else { continue };
+            if !selected(host) || !seen.insert(id) {
+                continue;
+            }
+            let entry = &card["entry"];
+            let kind = str_of(entry, "kind").unwrap_or_else(|| {
+                if card["source"]["kind"] == "work" {
+                    "work"
+                } else {
+                    "agent_waiting"
+                }
+            });
+            let action = str_of(entry, "action")
+                .or_else(|| str_of(&card["focus"], "state"))
+                .unwrap_or(kind);
+            let at = entry["updates"]
+                .as_array()
+                .and_then(|items| items.last())
+                .and_then(|v| str_of(v, "at"))
+                .or_else(|| str_of(card, "since"));
+            let age = match parse_time(at).map(|at| (now - at).whole_hours()) {
+                None => "unknown",
+                Some(..24) => "under_24h",
+                Some(24..72) => "24h_to_72h",
+                Some(72..168) => "72h_to_7d",
+                _ => "7d_or_more",
+            };
+            *hosts.entry(host).or_insert(0usize) += 1;
+            *kinds.entry(kind).or_insert(0usize) += 1;
+            *actions.entry(action).or_insert(0usize) += 1;
+            *ages.entry(age).or_insert(0usize) += 1;
+            waiting += usize::from(lane == "waiting_on_you");
+            deferred += usize::from(lane == "deferred");
+            recently_woke += usize::from(
+                lane == "needs_you"
+                    && parse_time(str_of(&card["snooze_wake"], "at"))
+                        .is_some_and(|at| at > now - Duration::hours(1)),
+            );
+            decide_now += usize::from(lane == "needs_you" && entry.get("unanswerable").is_none());
+        }
+    }
+    let partial = board["decision_hosts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|host| {
+            str_of(host, "alias").is_some_and(selected) && incomplete_decision_host(host)
+        })
+        .count();
+    json!({"decide_now": decide_now, "deferred": deferred, "recently_woke": recently_woke, "waiting_on_you": waiting, "safe_older": eligible, "partial_hosts": partial,
+           "by_kind": kinds, "by_action": actions, "by_age": ages, "by_host": hosts})
+}
+
+fn incomplete_decision_host(host: &Value) -> bool {
+    host["truncated"] == true
+        || host["covers"]
+            .as_array()
+            .is_none_or(|covers| covers.len() < 3)
+        || host["unavailable"]
+            .as_array()
+            .is_some_and(|reasons| !reasons.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::home_board::{build, host_from_snapshot, BoardInput};
+
+    const FIXTURE: &str = include_str!("../../../../apps/shared/Fixtures/home-turn-c3.json");
+
+    fn fixture() -> (Value, OffsetDateTime) {
+        let fixture: Value = serde_json::from_str(FIXTURE).unwrap();
+        let now = parse_time(str_of(&fixture, "now")).unwrap();
+        let board = build(&BoardInput {
+            hosts: fixture["hosts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(host_from_snapshot)
+                .collect(),
+            decisions: fixture["decisions"].as_array().unwrap().clone(),
+            now: Some(now),
+            ..BoardInput::default()
+        });
+        (board, now)
+    }
+
+    fn card<'a>(board: &'a Value, lane: &str, id: &str) -> &'a Value {
+        cards(board, lane)
+            .find(|card| card["entry"]["request_id"] == id)
+            .unwrap()
+    }
+
+    #[test]
+    fn stale_age_uses_the_last_asker_update_and_the_configured_cutoff() {
+        let now = time::macros::datetime!(2026-12-01 12:00 UTC);
+        let mut question = json!({
+            "since": "2026-11-23T12:00:00Z", "actionable": true,
+            "entry": { "kind": "human_request", "generation": 2 }
+        });
+        let mut default = question.clone();
+        mark_turn_age(&mut default, now, DEFAULT_STALE_AGE);
+        assert_eq!(default["stale_close"], true);
+
+        let mut longer = question.clone();
+        mark_turn_age(&mut longer, now, Duration::days(8));
+        assert_eq!(longer["older"], true);
+        assert!(longer["stale"].is_null());
+
+        question["entry"]["updates"] = json!([{ "at": "2026-11-30T12:00:00Z" }]);
+        mark_turn_age(&mut question, now, DEFAULT_STALE_AGE);
+        assert!(question["stale"].is_null());
+    }
+
+    #[test]
+    fn duplicate_relay_offline_host_and_older_folds_keep_one_count() {
+        let (mut board, now) = fixture();
+        apply(&mut board, None, false, None, now);
+        assert_eq!(board["counts"]["your_turn"], 4);
+        assert_eq!(board["counts"]["coverage"], "partial");
+        assert_eq!(board["counts"]["older"], 1);
+        assert_eq!(board["counts"]["needs_account"], 1);
+        assert_eq!(card(&board, "needs_you", "old")["older"], true);
+        assert!(card(&board, "needs_you", "deadline")["older"].is_null());
+        assert!(card(&board, "needs_you", "edited")["older"].is_null());
+        let duplicate = card(&board, "needs_you", "duplicate");
+        assert_eq!(duplicate["host"], "relay-one");
+        assert_eq!(duplicate["entry"]["generation"], 1);
+    }
+
+    #[test]
+    fn mine_follows_the_person_across_hosts_and_keeps_unassigned_urgent_visible() {
+        let (mut board, now) = fixture();
+        for host in board["decision_hosts"].as_array_mut().unwrap() {
+            host["turn_people"] = if host["local"] == true {
+                json!({"human_request:old": ["bob"]})
+            } else {
+                json!({"human_request:duplicate": ["alice"]})
+            };
+        }
+        for decide in [false, true] {
+            let mut alice = board.clone();
+            apply(&mut alice, None, decide, Some("alice"), now);
+            assert_eq!(card(&alice, "needs_you", "old")["mine"], false);
+            assert_eq!(card(&alice, "needs_you", "duplicate")["mine"], true);
+            assert_eq!(alice["counts"]["coverage"], "partial");
+            assert!(alice["decision_hosts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|h| h.get("turn_people").is_none()));
+        }
+        let mut bob = board.clone();
+        apply(&mut bob, None, false, Some("bob"), now + Duration::hours(1));
+        assert_eq!(card(&bob, "needs_you", "old")["mine"], true);
+        assert_eq!(card(&bob, "needs_you", "duplicate")["mine"], false);
+        assert_eq!(card(&bob, "needs_you", "deadline")["mine"], true);
+        apply(&mut board, None, true, None, now);
+        assert_eq!(board["turn_targeting"], false);
+        assert!(card(&board, "needs_you", "duplicate")["mine"].is_null());
+    }
+
+    #[test]
+    fn a_deferred_deadline_returns_when_due_or_when_the_ask_changes() {
+        let (board, now) = fixture();
+        let ask = card(&board, "needs_you", "deadline");
+        let authority = identity(ask).unwrap();
+        let mut marks = Marks::from([(
+            authority.to_owned(),
+            Mark {
+                revision: revision(ask),
+                until: Some(now + Duration::hours(1)),
+                ..Mark::default()
+            },
+        )]);
+        let mut deferred = board.clone();
+        apply(&mut deferred, Some(&marks), false, None, now);
+        assert_eq!(deferred["counts"]["your_turn"], 3);
+        assert_eq!(
+            card(&deferred, "deferred", "deadline")["deferred_until"],
+            "2026-11-30T08:30:00Z"
+        );
+
+        let mut due = board.clone();
+        apply(
+            &mut due,
+            Some(&marks),
+            false,
+            None,
+            now + Duration::minutes(30),
+        );
+        assert_eq!(due["counts"]["your_turn"], 4);
+        assert_eq!(due["counts"]["deferred"], 0);
+        assert_eq!(due["counts"]["overdue"], 1);
+        assert_eq!(card(&due, "needs_you", "deadline")["overdue"], true);
+
+        marks.get_mut(authority).unwrap().until = None;
+        let mut unchanged = ask.clone();
+        unchanged["heartbeat"] = json!("2026-11-30T08:01:00Z");
+        assert!(active_mark(Some(&marks), &unchanged, now).is_some());
+        unchanged["entry"]["generation"] = json!(1);
+        assert!(active_mark(Some(&marks), &unchanged, now).is_none());
+    }
+
+    fn fleet_input(now: OffsetDateTime) -> BoardInput {
+        let mut input = BoardInput::default();
+        for h in 0..4 {
+            let host = format!("host-{h}");
+            let mut agents = Vec::new();
+            for i in 0..52 {
+                agents.push(json!({"agent_session_id": format!("{h}-{i}"), "kind":"codex",
+                    "state":"idle", "cwd":"/scratch/project", "last_activity_at":format_time(Some(now))}));
+            }
+            if h == 3 {
+                agents[45]["state"] = json!("working");
+            }
+            input.hosts.push(host_from_snapshot(
+                &json!({"alias":host,"node_id":host,"local":h==0,
+                "state":"online","mode":"control","remote":{"agents":agents}}),
+            ));
+            let mut items = Vec::new();
+            let mut people = serde_json::Map::new();
+            for i in 0..if h == 0 { 19 } else { 18 } {
+                let id = format!("q{h}-{i}");
+                let action = if i == 1 && h == 0 {
+                    "approval"
+                } else {
+                    "information"
+                };
+                items.push(json!({"kind":"human_request","request_id":id,"generation":0,"body":id,
+                    "from_session_id":format!("{h}-{i}"),"action":action,"workspace_id":"project","work_id":"work"}));
+                if i == 0 {
+                    people.insert(format!("human_request:{id}"), json!(["alice"]));
+                }
+            }
+            input
+                .decisions
+                .push(json!({"alias":host,"control":true,"local":h==0,
+                "covers":["questions","waiting agents","review items"],"queue":{"items":items,"turn_people":people}}));
+        }
+        input
+    }
+
+    async fn snooze_card(store: &Store, input: &BoardInput, id: &str) {
+        let raw = build(input);
+        let visible = store.apply(raw.clone(), "alice", false, None).await;
+        let target =
+            serde_json::from_value(card(&visible, "needs_you", id)["triage"].clone()).unwrap();
+        let receipts = store
+            .snooze(&visible, "alice", vec![target], &raw)
+            .await
+            .unwrap();
+        assert!(receipts[0].error.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_remote_backlog_or_schedule_change_independently_wakes_a_local_snooze() {
+        for lane in ["backlog", "scheduled"] {
+            let mut input = fleet_input(OffsetDateTime::now_utc());
+            input.hosts.truncate(2);
+            input.decisions.truncate(2);
+            let remote = |state, revision| {
+                let events = json!({"project": [format!("item:{revision}")]});
+                let activity = if lane == "backlog" {
+                    json!({"backlog": events, "scheduled": {"workspaces": {}}})
+                } else {
+                    json!({"backlog": {}, "scheduled": {"workspaces": events}})
+                };
+                host_from_snapshot(&json!({
+                    "alias": "host-1", "node_id": "host-1", "state": state,
+                    "remote": {"projects": activity}
+                }))
+            };
+            for coverage in ["online", "offline", "legacy"] {
+                input.hosts[1] = if coverage == "legacy" {
+                    host_from_snapshot(
+                        &json!({"alias": "host-1", "node_id": "host-1", "state": "online"}),
+                    )
+                } else {
+                    remote(coverage, 1)
+                };
+                let store = Store::default();
+                snooze_card(&store, &input, "q0-0").await;
+                input.hosts[1] = remote("online", 1);
+                let reconnected = store.apply(build(&input), "alice", false, None).await;
+                assert_eq!(
+                    card(&reconnected, "deferred", "q0-0")["snooze_wake"],
+                    Value::Null,
+                    "{coverage} {lane}"
+                );
+                input.hosts[1] = remote("offline", 1);
+                let offline = store.apply(build(&input), "alice", false, None).await;
+                assert_eq!(
+                    card(&offline, "deferred", "q0-0")["snooze_wake"],
+                    Value::Null
+                );
+                input.hosts[1] = remote("online", 2);
+                let changed = store.apply(build(&input), "alice", false, None).await;
+                assert_eq!(
+                    card(&changed, "needs_you", "q0-0")["snooze_wake"]["reason"],
+                    lane
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn turn_summary_includes_project_keys_for_running_and_recent_workspace_less_work() {
+        let unit = |work: &str, workspace: &str, key: &str| json!({"type": "unit", "id": work, "source": {"kind": "work", "workspace": workspace}, "project_id": key});
+        let board = json!({"lanes": {
+            "running": {"groups": [{"items": [unit("running", "", "checkout:a")]}]},
+            "finished": {"groups": [{"items": [unit("recent", "", "checkout:a"), unit("named", "workspace", "workspace")]}]}
+        }});
+        let summary = turn_summary(&board, false);
+        assert_eq!(summary["cards"], json!({}));
+        assert_eq!(
+            summary["work_project_ids"],
+            json!({"running": "checkout:a", "recent": "checkout:a"})
+        );
+    }
+
+    #[tokio::test]
+    async fn same_basename_checkouts_neither_group_nor_wake_each_other() {
+        let mut input = fleet_input(OffsetDateTime::now_utc());
+        input.hosts.truncate(2);
+        input.decisions.truncate(2);
+        for (i, host) in input.hosts.iter_mut().enumerate() {
+            host.agents.truncate(1);
+            let root = format!("/scratch/{i}/app");
+            let subdir = format!("{root}/src");
+            host.agents[0]["cwd"] = json!(subdir);
+            host.projects.roots.insert(subdir, root);
+            let queue = input.decisions[i]["queue"]["items"].as_array_mut().unwrap();
+            queue.truncate(1);
+            queue[0].as_object_mut().unwrap().remove("workspace_id");
+        }
+        let raw = build(&input);
+        let groups = raw["lanes"]["needs_you"]["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 2);
+        assert!(groups.iter().all(|group| group["project"] == "app"));
+        assert_ne!(groups[0]["project_id"], groups[1]["project_id"]);
+        let store = Store::default();
+        snooze_card(&store, &input, "q0-0").await;
+        input.decisions[1]["queue"]["items"][0]["body"] = json!("Unrelated change");
+        let unchanged = store.apply(build(&input), "alice", false, None).await;
+        assert_eq!(
+            card(&unchanged, "deferred", "q0-0")["snooze_wake"],
+            Value::Null
+        );
+        input.decisions[0]["queue"]["items"][0]["body"] = json!("Same checkout change");
+        let changed = store.apply(build(&input), "alice", false, None).await;
+        assert_eq!(
+            card(&changed, "needs_you", "q0-0")["snooze_wake"]["reason"],
+            "your_turn"
+        );
+    }
+
+    #[tokio::test]
+    async fn scale_keeps_mine_small_and_wakes_only_the_selected_project() {
+        let now = OffsetDateTime::now_utc();
+        let mut input = fleet_input(now);
+        let store = Store::default();
+        let original = build(&input);
+        let visible = store
+            .apply(original.clone(), "alice", false, Some("alice"))
+            .await;
+        assert_eq!(visible["agent_count"], 208);
+        assert_eq!(visible["counts"]["your_turn"], 73);
+        let mine: Vec<_> = cards(&visible, "needs_you")
+            .filter(|c| c["mine"] == true)
+            .collect();
+        assert_eq!(mine.len(), 5);
+        assert!(mine.iter().any(|c| c["entry"]["action"] == "approval"));
+        let targets: Vec<Target> = cards(&visible, "needs_you")
+            .filter(|c| c["mine"] != true)
+            .map(|c| serde_json::from_value(c["triage"].clone()).unwrap())
+            .collect();
+        let stale = vec![targets[0].clone()];
+        let receipts = store
+            .snooze(&visible, "alice", targets, &original)
+            .await
+            .unwrap();
+        assert!(receipts.iter().all(|r| r.error.is_none()));
+        let snoozed = store
+            .apply(original.clone(), "alice", true, Some("alice"))
+            .await;
+        assert_eq!(snoozed["counts"]["your_turn"], 5);
+        assert_eq!(snoozed["counts"]["deferred"], 68);
+        assert!(cards(&snoozed, "needs_you").all(|c| c["mine"] == true));
+        assert_eq!(
+            store.apply(original, "bob", false, None).await["counts"]["your_turn"],
+            73
+        );
+        input.hosts[3].state = "offline".into();
+        input.decisions[3]["unavailable"] = json!(["offline"]);
+        let outage = store
+            .apply(build(&input), "alice", false, Some("alice"))
+            .await;
+        assert_eq!(outage["counts"]["coverage"], "partial");
+        assert!(cards(&outage, "needs_you")
+            .any(|c| c["mine"] == true && c["entry"]["action"] == "approval"));
+        input.hosts[3].state = "online".into();
+        input.decisions[3]["unavailable"] = json!([]);
+        input.hosts[3].agents[45]["last_activity_at"] =
+            json!(format_time(Some(now + Duration::minutes(1))));
+        let unchanged = store.apply(build(&input), "alice", false, None).await;
+        assert_eq!(unchanged["counts"]["deferred"], 68);
+        let first = input.decisions[0]["queue"]["items"][0].clone();
+        input.decisions[0]["queue"]["items"][0]["body"] = json!("Changed decision");
+        let recovered = store.apply(build(&input), "alice", false, None).await;
+        input.decisions[0]["queue"]["items"][0] = first;
+        let reverted = store.apply(build(&input), "alice", false, None).await;
+        assert_eq!(reverted["counts"]["deferred"], 0);
+        assert_eq!(
+            cards(&reverted, "needs_you")
+                .filter(|c| c["snooze_wake"]["reason"] == "your_turn")
+                .count(),
+            68
+        );
+        assert_eq!(recovered["counts"]["coverage"], "complete");
+        assert_eq!(recovered["counts"]["your_turn"], 73);
+        assert!(store
+            .snooze(&recovered, "alice", stale, &build(&input))
+            .await
+            .unwrap()[0]
+            .error
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn deferral_persists_and_is_shared_with_the_same_operator_in_decide_scope() {
+        let (board, _) = fixture();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("later.json");
+        let store = Store::open(Some(path.clone())).unwrap();
+        let ask = card(&board, "needs_you", "duplicate");
+        let request = |revision, choice| LaterRequest {
+            id: public_id(identity(ask).unwrap()),
+            revision,
+            choice,
+            tomorrow: None,
+        };
+        assert!(store
+            .record(
+                &board,
+                "alice",
+                request("old revision".to_owned(), Some(LaterChoice::Hour)),
+                true
+            )
+            .await
+            .is_err());
+        store
+            .record(
+                &board,
+                "alice",
+                request(revision(ask), Some(LaterChoice::UntilChange)),
+                true,
+            )
+            .await
+            .unwrap();
+        let reopened = Store::open(Some(path)).unwrap();
+        let operate = reopened.apply(board.clone(), "alice", false, None).await;
+        let decide = reopened.apply(board.clone(), "alice", true, None).await;
+        let other = reopened.apply(board.clone(), "bob", false, None).await;
+        assert_eq!(operate["counts"]["your_turn"], 3);
+        assert_eq!(decide["counts"]["your_turn"], 3);
+        assert_eq!(other["counts"]["your_turn"], 4);
+        assert_eq!(
+            card(&decide, "deferred", "duplicate")["entry"]["body"],
+            "Publish the benchmark?"
+        );
+
+        reopened
+            .record(&board, "alice", request(revision(ask), None), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened.apply(board, "alice", false, None).await["counts"]["deferred"],
+            0
+        );
+    }
+
+    /// Dismiss seen folds Older cards and Unknown agents at the revision
+    /// shown, Undo brings exactly that batch back, and a change brings a
+    /// dismissed row back on its own.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn dismiss_seen_folds_older_and_unknown_until_they_change_and_undo_restores() {
+        use crate::home_board::dismiss::{Kind, Status, Target};
+        let (board, _) = fixture();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("later.json");
+        let store = Store::open(Some(path.clone())).unwrap();
+        let shown = store.apply(board.clone(), "owner", false, None).await;
+        let older = shown["counts"]["older"].as_u64().unwrap();
+        assert!(older > 0, "{}", shown["counts"]);
+        let now = OffsetDateTime::now_utc();
+        let mut silent = crate::agent_locator::tests::agent("silent", None);
+        silent.state_entered_at = now - Duration::hours(50);
+        silent.last_activity_at = now - Duration::hours(50);
+        silent.working_unverified_since = Some(now - Duration::hours(1));
+        let busy = crate::agent_locator::tests::agent("busy", None);
+        let agents = vec![silent.clone(), busy];
+
+        let rows = seen_rows(&shown, Some(&agents));
+        let preview = seen_preview(&rows);
+        let mut targets = preview.eligible();
+        assert_eq!(targets.len(), usize::try_from(older).unwrap() + 1);
+        assert!(targets
+            .iter()
+            .any(|t| t.kind == Kind::Agent && t.id == "silent"));
+        assert!(!targets.iter().any(|t| t.id == "busy"));
+        // One row read before it changed is kept, with a reason.
+        targets.push(Target {
+            kind: Kind::Card,
+            id: "gone".into(),
+            revision: "r".into(),
+        });
+        let outcome = store
+            .dismiss_seen(
+                "owner",
+                &rows,
+                seen_current(&shown, Some(&agents)),
+                targets.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.kept, 1);
+        assert_eq!(outcome.dismissed, usize::try_from(older).unwrap() + 1);
+        let batch = outcome.batch.clone().unwrap();
+        assert!(outcome
+            .items
+            .iter()
+            .filter(|item| item.status == Status::Dismissed)
+            .all(|item| item.title.is_some()));
+        // The same rows again (a second click, a second client): kept.
+        let again = store
+            .dismiss_seen("owner", &rows, seen_current(&shown, Some(&agents)), targets)
+            .await
+            .unwrap();
+        assert_eq!(again.dismissed, 0);
+        assert!(again.batch.is_none());
+        assert!(again
+            .items
+            .iter()
+            .filter(|item| item.target.id != "gone")
+            .all(|item| item.reason.as_deref() == Some("already dismissed")));
+
+        // Persisted, and only for this operator.
+        let reopened = Store::open(Some(path)).unwrap();
+        let folded = reopened.apply(board.clone(), "owner", false, None).await;
+        assert_eq!(folded["counts"]["older"], 0);
+        assert_eq!(folded["counts"]["dismissed"], older);
+        assert_eq!(
+            folded["counts"]["your_turn"].as_u64().unwrap() + older,
+            shown["counts"]["your_turn"].as_u64().unwrap()
+                + cards(&shown, "fyi").filter(|c| c["older"] == true).count() as u64
+        );
+        assert_eq!(
+            folded["dismissed_agents"]["silent"],
+            crate::home_board::dismiss::agent_revision(&silent)
+        );
+        let other = reopened.apply(board.clone(), "bob", false, None).await;
+        assert_eq!(other["counts"]["older"], older);
+        let summary = turn_summary(&folded, false);
+        assert!(summary["cards"]
+            .as_object()
+            .unwrap()
+            .values()
+            .any(|card| card["lane"] == "dismissed" && card["counted"] == false));
+
+        // New activity on a dismissed ask brings it back.
+        let mut changed = board.clone();
+        let target = cards(&shown, "needs_you")
+            .find(|card| card["older"] == true)
+            .unwrap()["entry"]["request_id"]
+            .clone();
+        for lane in ["needs_you", "fyi"] {
+            for group in changed["lanes"][lane]["groups"]
+                .as_array_mut()
+                .into_iter()
+                .flatten()
+            {
+                for item in group["items"].as_array_mut().into_iter().flatten() {
+                    if item["entry"]["request_id"] == target {
+                        item["entry"]["generation"] = json!(99);
+                    }
+                }
+            }
+        }
+        let back = reopened.apply(changed, "owner", false, None).await;
+        assert_eq!(back["counts"]["older"], 1);
+
+        // Undo restores the batch, once; the row that changed is already
+        // back and says so.
+        let undone = reopened
+            .undo_seen("owner", seen_current(&back, Some(&agents)), &batch)
+            .await
+            .unwrap();
+        assert_eq!(undone.restored, outcome.dismissed - 1);
+        assert_eq!(undone.kept, 1);
+        assert!(undone
+            .items
+            .iter()
+            .any(|item| item.reason.as_deref() == Some("changed since; already showing")));
+        assert!(reopened
+            .undo_seen("owner", seen_current(&back, Some(&agents)), &batch)
+            .await
+            .is_err());
+        let restored = reopened.apply(board, "owner", false, None).await;
+        assert_eq!(restored["counts"]["older"], older);
+        assert_eq!(restored["counts"]["dismissed"], 0);
+        assert_eq!(restored["dismissed_agents"], json!({}));
+    }
+
+    /// A second dismissal keeps the first one's folded rows, and each
+    /// batch undoes only its own.
+    #[tokio::test]
+    async fn successive_dismissals_keep_each_other_and_undo_independently() {
+        use crate::home_board::dismiss::Kind;
+        let (board, _) = fixture();
+        let store = Store::default();
+        let now = OffsetDateTime::now_utc();
+        let mut silent = crate::agent_locator::tests::agent("silent", None);
+        silent.state_entered_at = now - Duration::hours(50);
+        silent.last_activity_at = now - Duration::hours(50);
+        silent.working_unverified_since = Some(now - Duration::hours(1));
+        let agents = vec![silent];
+
+        let shown = store.apply(board.clone(), "owner", false, None).await;
+        let older = shown["counts"]["older"].clone();
+        let rows = seen_rows(&shown, Some(&agents));
+        let cards_only: Vec<_> = seen_preview(&rows)
+            .eligible()
+            .into_iter()
+            .filter(|t| t.kind == Kind::Card)
+            .collect();
+        let first = store
+            .dismiss_seen(
+                "owner",
+                &rows,
+                seen_current(&shown, Some(&agents)),
+                cards_only,
+            )
+            .await
+            .unwrap();
+
+        // The cards now sit in the dismissed lane, not in this read's rows.
+        let folded = store.apply(board.clone(), "owner", false, None).await;
+        let rows = seen_rows(&folded, Some(&agents));
+        assert_eq!(rows.len(), 1, "only the agent is left to dismiss");
+        let second = store
+            .dismiss_seen(
+                "owner",
+                &rows,
+                seen_current(&folded, Some(&agents)),
+                seen_preview(&rows).eligible(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.dismissed, 1);
+        let both = store.apply(board.clone(), "owner", false, None).await;
+        assert_eq!(both["counts"]["dismissed"], older);
+        assert_eq!(both["counts"]["older"], 0);
+        assert!(both["dismissed_agents"]["silent"].is_string());
+
+        // Undo the first: the cards come back, the agent stays folded.
+        let undone = store
+            .undo_seen(
+                "owner",
+                seen_current(&both, Some(&agents)),
+                first.batch.as_deref().unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(undone.restored, first.dismissed);
+        let after = store.apply(board, "owner", false, None).await;
+        assert_eq!(after["counts"]["older"], older);
+        assert!(after["dismissed_agents"]["silent"].is_string());
+    }
+
+    #[test]
+    fn decide_scope_gets_the_waiting_card_without_its_work_or_pane_inventory() {
+        let mut board = json!({ "counts": {}, "lanes": {"needs_you": {"groups": [{"items": [
+            {"type": "unit", "id": "work:private", "authority": "work:private",
+             "focus": {"host": "build", "local": false}, "agents": [{"pane": "%8"}],
+             "scoped_waiting": {"kind": "agent_waiting", "session_id": "visible", "message": "Ready?"}},
+            {"type": "unit", "id": "work:other", "authority": "work:other"},
+            {"type": "unit", "id": "work:cap", "authority": "work:cap", "needs_account": true},
+        ]}]}}});
+        apply(
+            &mut board,
+            None,
+            true,
+            Some("alice"),
+            OffsetDateTime::now_utc(),
+        );
+        assert_eq!(board["counts"]["your_turn"], 1);
+        let card = cards(&board, "needs_you").next().unwrap();
+        assert!(card.get("agents").is_none());
+        assert_eq!(card["entry"]["session_id"], "visible");
+    }
+
+    #[test]
+    fn decide_mine_uses_the_permission_actions_available_on_this_dashboard() {
+        let mut board = json!({ "counts": {}, "lanes": {"needs_you": {"groups": [{"items": [
+            {"type": "unit", "id": "local-wait", "focus": {"host": "here", "local": true},
+             "scoped_waiting": {"kind": "agent_waiting", "session_id": "local-session",
+                               "provider_approvals": [{"id": "permission"}]}},
+            {"type": "decision", "id": "remote-approval", "host": "remote", "local": false,
+             "actionable": true, "entry": {"kind": "human_request", "action": "approval"}},
+        ]}]}}});
+        apply(
+            &mut board,
+            None,
+            true,
+            Some("alice"),
+            OffsetDateTime::now_utc(),
+        );
+        let rows = cards(&board, "needs_you").collect::<Vec<_>>();
+        assert_eq!(rows.len(), 2);
+        assert!(rows
+            .iter()
+            .any(|card| card["entry"]["session_id"] == "local-session" && card["mine"] == true));
+        assert!(rows
+            .iter()
+            .any(|card| card["id"] == "remote-approval" && card["mine"] == false));
+    }
+}
+
+#[cfg(test)]
+mod outside_tests {
+    use super::*;
+    #[tokio::test]
+    async fn daily_suggestion_has_one_winner_and_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("later.json");
+        let store = Store::open(Some(file.clone())).unwrap();
+        let (mac, phone) = tokio::join!(
+            store.claim_older_suggestion("owner"),
+            store.claim_older_suggestion("owner")
+        );
+        assert_ne!(mac.unwrap(), phone.unwrap());
+        let restarted = Store::open(Some(file)).unwrap();
+        assert!(restarted.suggested_older("owner").await);
+        assert!(!restarted.suggested_older("other").await);
+    }
+}

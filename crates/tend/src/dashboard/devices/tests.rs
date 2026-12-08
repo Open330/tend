@@ -10,7 +10,7 @@ use axum::Router;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
-const TOKEN: &str = "s3cret";
+pub(super) const TOKEN: &str = "s3cret";
 
 fn state(token: Option<&str>) -> AppState {
     let mut cfg = DashboardConfig::loopback_default();
@@ -23,7 +23,7 @@ fn state(token: Option<&str>) -> AppState {
     )
 }
 
-async fn call(
+pub(super) async fn call(
     app: &Router,
     method: &str,
     uri: &str,
@@ -51,6 +51,40 @@ async fn call(
     )
 }
 
+#[tokio::test]
+async fn pairing_qr_is_operator_only_and_encodes_a_bare_https_address() {
+    let app = router(state(Some(TOKEN)));
+    let path = "/api/devices/pairing-qr";
+    let origin = "https://dashboard.example:8443";
+    let body = json!({"origin": origin});
+    let (status, _) = call(&app, "POST", path, None, Some(body.clone())).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, qr) = call(&app, "POST", path, Some(TOKEN), Some(body)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(qr["address"], origin);
+    let width = usize::try_from(qr["width"].as_u64().unwrap()).unwrap();
+    assert_eq!(qr["modules"].as_array().unwrap().len(), width * width);
+
+    for invalid in [
+        "http://dashboard.example",
+        "https://localhost",
+        "https://127.0.0.2",
+        "https://[::1]",
+        "https://dashboard.example/path",
+        "https://dashboard.example/?token=abc",
+    ] {
+        let (status, _) = call(
+            &app,
+            "POST",
+            path,
+            Some(TOKEN),
+            Some(json!({"origin": invalid})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+    }
+}
+
 /// Request, approve with the operator token, and collect the device token.
 async fn pair(app: &Router, name: &str) -> (String, String) {
     pair_with(app, name, None, None).await
@@ -58,7 +92,7 @@ async fn pair(app: &Router, name: &str) -> (String, String) {
 
 /// `pair`, asking for and granting the given scopes (absent: the field is
 /// not sent, as a phase 1 app and dashboard page do).
-async fn pair_with(
+pub(super) async fn pair_with(
     app: &Router,
     name: &str,
     ask: Option<&str>,
@@ -1063,6 +1097,7 @@ async fn fleet_with_an_agent() -> (
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // one device walked through every refusal
 async fn an_operate_device_reads_one_agents_output_and_nothing_else() {
     let dir = tempfile::tempdir().unwrap();
     let audit = dir.path().join("decisions.jsonl");
@@ -1074,7 +1109,17 @@ async fn an_operate_device_reads_one_agents_output_and_nothing_else() {
     );
     let (token, device) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
     let (_, me) = call(&app, "GET", "/api/device", Some(&token), None).await;
-    assert_eq!(me["features"], json!(["home", "capture", "work"]));
+    assert_eq!(
+        me["features"],
+        json!([
+            "decision_submission",
+            "decision_submission_check",
+            "home",
+            "task_finish",
+            "capture",
+            "work"
+        ])
+    );
     let body = |session: &str| Some(json!({"host": "mini", "session_id": session}));
 
     let (status, out) = call(
@@ -1254,6 +1299,7 @@ async fn work_app(
                             "pipelines": [{"name": "solo", "description": "one implementer",
                                            "agents": [{"prompt": "secret prompt"}]}],
                             "routes": routes,
+                            "work_projects": ["/w/approved"],
                         })
                         .to_string(),
                     );
@@ -1319,7 +1365,7 @@ async fn work_options_list_only_what_a_phone_chooses_from() {
     .await;
     assert_eq!(status, StatusCode::OK, "{options}");
     assert_eq!(options["allow_work_start"], true);
-    assert_eq!(options["projects"], json!(["/w/tend"]));
+    assert_eq!(options["projects"], json!(["/w/approved", "/w/tend"]));
     assert_eq!(options["pipelines"][0]["name"], "solo");
     assert_eq!(options["pipelines"][0]["agents"], 1);
     let text = options.to_string();
@@ -1328,7 +1374,17 @@ async fn work_options_list_only_what_a_phone_chooses_from() {
         "{text}"
     );
     let (_, me) = call(&app, "GET", "/api/device", Some(&token), None).await;
-    assert_eq!(me["features"], json!(["home", "capture", "work"]));
+    assert_eq!(
+        me["features"],
+        json!([
+            "decision_submission",
+            "decision_submission_check",
+            "home",
+            "task_finish",
+            "capture",
+            "work"
+        ])
+    );
 }
 
 #[tokio::test]
@@ -1709,6 +1765,50 @@ async fn a_retry_gets_its_outcome_even_after_starting_is_turned_off() {
 }
 
 #[tokio::test]
+async fn later_from_decide_scope_reaches_the_linked_operator_and_other_devices() {
+    let (reviews, _) = review_store().await;
+    let app = router(state(Some(TOKEN)).with_reviews(reviews));
+    let (decide, _) = pair(&app, "phone").await;
+    let (operate, _) = pair_with(&app, "tablet", Some("operate"), Some("operate")).await;
+    let (status, turn) = call(&app, "GET", "/api/decisions/turn", Some(&decide), None).await;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    assert!(turn.get("hosts").is_none() && turn["lanes"].get("running").is_none());
+    assert_eq!(turn["counts"]["your_turn"], 1);
+    let card = &turn["lanes"]["needs_you"]["groups"][0]["items"][0];
+    let request = json!({
+        "id": card["authority"], "revision": card["later_revision"], "choice": "until_change"
+    });
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/api/decisions/later",
+        None,
+        Some(request.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, result) = call(
+        &app,
+        "POST",
+        "/api/decisions/later",
+        Some(&decide),
+        Some(request),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{result}");
+    for (path, token) in [
+        ("/api/home", TOKEN),
+        ("/api/device/home", &operate),
+        ("/api/decisions/turn", &decide),
+    ] {
+        let (status, board) = call(&app, "GET", path, Some(token), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(board["counts"]["your_turn"], 0, "{board}");
+        assert_eq!(board["lanes"]["deferred"]["count"], 1, "{board}");
+    }
+}
+
+#[tokio::test]
 async fn an_operate_device_reads_homes_board_without_panes_and_a_deciding_one_does_not() {
     let (runtime, _asked) = fleet_with_an_agent().await;
     let app = router(state(Some(TOKEN)).with_fleet(Some(runtime)));
@@ -1771,6 +1871,24 @@ async fn an_operate_device_reads_homes_board_without_panes_and_a_deciding_one_do
             );
         }
     }
+}
+
+#[test]
+fn a_device_board_carries_stale_triage_for_units_and_decisions() {
+    let triage = json!({"authority": "exact", "revision": "shown"});
+    let board = json!({ "lanes": { "needs_you": { "groups": [{ "items": [
+        { "type": "unit", "id": "unit", "stale": true, "triage": triage },
+        { "type": "decision", "stale": true, "stale_close": true, "triage": triage,
+          "entry": { "kind": "review", "id": "rv_1" } }
+    ] }] } } });
+    let projected = super::operate::device_board(&board, None);
+    let items = &projected["lanes"]["needs_you"]["groups"][0]["items"];
+    assert_eq!(items[0]["kind"], "unit");
+    assert_eq!(items[0]["stale"], true);
+    assert_eq!(items[1]["kind"], "review");
+    assert_eq!(items[1]["stale"], true);
+    assert_eq!(items[1]["stale_close"], true);
+    assert_eq!(items[1]["triage"], triage);
 }
 
 #[test]
@@ -1918,6 +2036,7 @@ async fn mailbox_with_a_closure() -> Arc<crate::collaboration::CollaborationStor
     closed.system_ask = Some(SystemAskState {
         subject_session: "a".into(),
         covers: Vec::new(),
+        start: None,
         closed: Some(SystemAskClosure {
             reason: SystemAskCloseReason::Stale,
             at: time::OffsetDateTime::now_utc(),
@@ -1979,4 +2098,524 @@ async fn the_http_history_lists_closures_only_when_asked() {
         !board.to_string().contains("closed_by_tend"),
         "the device board keeps the plain history: {board}"
     );
+}
+
+#[tokio::test]
+async fn review_evidence_respects_decision_scope_and_accepts_only_the_review_locator() {
+    let (reviews, id) = review_store().await;
+    let dir = tempfile::tempdir().unwrap();
+    let audit = dir.path().join("decisions.jsonl");
+    let app = router(
+        state(Some(TOKEN))
+            .with_reviews(reviews)
+            .with_decision_audit(Some(audit.clone())),
+    );
+    let (decide, device) = pair(&app, "decision phone").await;
+    let (operate, _) = pair_with(&app, "operator phone", Some("operate"), Some("operate")).await;
+    let uri = format!("/api/decisions/reviews/{id}/evidence");
+
+    for bearer in [None, Some("wrong")] {
+        assert_eq!(
+            call(&app, "GET", &uri, bearer, None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    for bearer in [TOKEN, &decide, &operate] {
+        let (status, body) = call(&app, "GET", &uri, Some(bearer), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["review_id"], id);
+        assert_eq!(body["reason"], "no_checkout_record");
+    }
+    let audit = std::fs::read_to_string(audit).unwrap();
+    assert!(audit
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .any(|line| {
+            line["action"] == "review_evidence_diff"
+                && line["id"] == id
+                && line["account"]["device"] == device
+                && line["outcome"] == "no_checkout_record"
+        }));
+
+    for query in ["path=%2Ftmp", "revision=main", "host=local&host=rtzr"] {
+        let uri = format!("{uri}?{query}");
+        let (status, _) = call(&app, "GET", &uri, Some(&decide), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    let revocation = format!("/api/devices/{device}/remove");
+    assert!(call(&app, "POST", &revocation, Some(TOKEN), None)
+        .await
+        .0
+        .is_success());
+    assert_eq!(
+        call(&app, "GET", &uri, Some(&decide), None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // One task, its failed attempts, and its durable receipt.
+async fn single_agent_task_start_keeps_scope_project_and_retry_boundaries() {
+    use crate::dashboard::{TaskAgent, TaskAgents, TaskLauncher, TaskReceipt, TaskRunError};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("devices.sqlite3");
+    let devices = Devices::open(Some(database.clone())).await.unwrap();
+    let store = Arc::new(crate::fleet::FleetStore::new());
+    let now = "2026-11-16T00:00:00Z";
+    store
+        .upsert_host(
+            serde_json::from_value(json!({
+                "alias": "mini", "local": true, "ssh_target": "", "labels": {}, "annotations": {},
+                "mode": "control", "state": "online",
+                "remote": {
+                    "revision": 1, "observed_at": now, "sessions": [], "backends": [], "panes": [],
+                    "agents": []
+                }
+            }))
+            .unwrap(),
+        )
+        .await;
+    let (runtime, _commands) = crate::fleet::FleetRuntime::new(store);
+    let launches = Arc::new(AtomicUsize::new(0));
+    let seen = launches.clone();
+    let mut state = state(Some(TOKEN))
+        .with_fleet(Some(runtime))
+        .with_devices(devices);
+    let project = directory.path().canonicalize().unwrap();
+    let cfg = Arc::make_mut(&mut state.config);
+    cfg.allow_work_start = true;
+    cfg.work_projects = vec![
+        project.clone(),
+        directory.path().join("missing"),
+        "relative".into(),
+    ];
+    let expected_project = project.clone();
+    state.task_launcher = Some(TaskLauncher {
+        agents: Arc::new(|| TaskAgents {
+            agents: vec![TaskAgent {
+                id: "claude".into(),
+                label: "Claude".into(),
+            }],
+            default_agent: Some("claude".into()),
+        }),
+        mint_id: |_| "TASK-CHECK-12345678".into(),
+        run: Arc::new(move |task, work| {
+            let attempt = seen.fetch_add(1, Ordering::Relaxed);
+            let expected_project = expected_project.clone();
+            Box::pin(async move {
+                assert_eq!(std::path::Path::new(&task.project), expected_project);
+                assert_eq!(task.expect_head.as_deref(), Some("abc"));
+                assert_eq!(work.as_deref(), Some("TASK-CHECK-12345678"));
+                if attempt == 0 {
+                    return Err(TaskRunError {
+                        message: "launch stopped after saving".into(),
+                        saved: Some(TaskReceipt {
+                            workspace_id: "tend".into(),
+                            needs_you: false,
+                        }),
+                    });
+                }
+                if attempt == 1 {
+                    return Err(TaskRunError::refused("checkout changed".into()));
+                }
+                Ok(json!({"identity": {"work_id": work, "workspace_id": "tend"}}))
+            })
+        }),
+    });
+    let app = router(state);
+    let (operate, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
+    let (decide, _) = pair_with(&app, "decide", Some("decide"), Some("decide")).await;
+    let body = json!({"idempotency_key": KEY, "task": {
+        "host": "mini", "project": project, "request": "check", "agent": "claude",
+        "expect_head": "abc", "worktree": false,
+    }});
+    let (status, options) = call(
+        &app,
+        "GET",
+        "/api/work-control/task-options",
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(options["projects"], json!([project]));
+    let start = "/api/device/task-start";
+    for (path, token) in [
+        (start, decide.as_str()),
+        ("/api/work-control/task-start", operate.as_str()),
+    ] {
+        let (status, _) = call(&app, "POST", path, Some(token), Some(body.clone())).await;
+        assert!(
+            matches!(status, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED),
+            "{status}"
+        );
+    }
+    let mut unlisted = body.clone();
+    unlisted["task"]["project"] = json!("/unlisted");
+    let (status, _) = call(&app, "POST", start, Some(&operate), Some(unlisted)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(launches.load(Ordering::Relaxed), 0);
+
+    let (status, failed) = call(&app, "POST", start, Some(&operate), Some(body.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{failed}");
+    assert_eq!(failed["state"], "launch_failed");
+    assert_eq!(failed["work"], "TASK-CHECK-12345678");
+    assert_eq!(failed["task"]["workspace_id"], "tend");
+    let (_, replayed) = call(&app, "POST", start, Some(&operate), Some(body.clone())).await;
+    assert_eq!(replayed, failed);
+    assert_eq!(launches.load(Ordering::Relaxed), 1);
+    let mut retry = body.clone();
+    retry["retry"] = json!(true);
+    let (_, refreshed) = call(&app, "POST", start, Some(&operate), Some(retry.clone())).await;
+    assert_eq!(refreshed["state"], "launch_failed");
+    assert_eq!(refreshed["work"], failed["work"]);
+    assert_eq!(refreshed["task"], failed["task"]);
+    assert_eq!(refreshed["detail"], "checkout changed");
+    let (status, started) = call(&app, "POST", start, Some(&operate), Some(retry)).await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    assert_eq!(started["state"], "started");
+    assert_eq!(started["work"], failed["work"]);
+    assert_eq!(started["task"], failed["task"]);
+    let mut changed = body;
+    changed["task"]["worktree"] = json!(true);
+    let (status, _) = call(&app, "POST", start, Some(&operate), Some(changed)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(launches.load(Ordering::Relaxed), 3);
+
+    drop(app);
+    let devices = Devices::open(Some(database)).await.unwrap();
+    let auth = devices
+        .authenticate(Some(&format!("Bearer {operate}")))
+        .unwrap();
+    let stored = devices.find_start(&auth.id, KEY).unwrap();
+    assert_eq!(stored.state, "started");
+    assert_eq!(stored.task_receipt.unwrap().workspace_id, "tend");
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one route table, every finish action
+async fn create_pr_and_clean_up_need_operate_on_a_phone_and_the_token_on_the_web() {
+    use crate::task_control::FinishAction;
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let runner: crate::dashboard::task_finish::FinishRunner =
+        Arc::new(move |action, identity, token| {
+            log.lock().unwrap().push((action, identity, token.clone()));
+            Box::pin(async move {
+                match (action, token.as_deref()) {
+                    (FinishAction::PrPreview, _) => Ok(json!({"enabled": true, "token": "00ff"})),
+                    (FinishAction::Pr, Some("00ff")) => {
+                        Ok(json!({"url": "https://github.com/me/app/pull/1", "created": true}))
+                    }
+                    (FinishAction::Commit, Some("c0ff")) => {
+                        Ok(json!({"commit": "abc", "branch": "task/x", "files": 2}))
+                    }
+                    _ => Err("The task changed since you looked; check again.".to_owned()),
+                }
+            })
+        });
+    let app = router(state(Some(TOKEN)).with_task_finish(runner));
+    let path = "/api/device/tasks/app/TASK-1/pr";
+    let (decide, _) = pair(&app, "watch").await;
+    let (status, _) = call(
+        &app,
+        "POST",
+        path,
+        Some(&decide),
+        Some(json!({"dry_run": true, "host": "remote-builder"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "deciding is not enough");
+    assert!(seen.lock().unwrap().is_empty());
+    let (operate, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
+    let (status, preview) = call(
+        &app,
+        "POST",
+        path,
+        Some(&operate),
+        Some(json!({"dry_run": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["token"], "00ff");
+    let (status, made) = call(
+        &app,
+        "POST",
+        path,
+        Some(&operate),
+        Some(json!({"token": "00ff"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    assert_eq!(made["created"], true);
+    // "Commit them" is its own action, operate-only too.
+    let commit = "/api/device/tasks/app/TASK-1/commit";
+    let (status, _) = call(
+        &app,
+        "POST",
+        commit,
+        Some(&decide),
+        Some(json!({"token": "c0ff"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, committed) = call(
+        &app,
+        "POST",
+        commit,
+        Some(&operate),
+        Some(json!({"token": "c0ff"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{committed}");
+    assert_eq!(committed["files"], 2);
+    // A stale token is a conflict; the web needs the operator's token.
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/api/tasks/app/TASK-1/cleanup",
+        Some(TOKEN),
+        Some(json!({"token": "beef"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/api/tasks/app/TASK-1/cleanup",
+        None,
+        Some(json!({"dry_run": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let seen = seen.lock().unwrap();
+    assert_eq!(
+        seen.iter().map(|(action, ..)| *action).collect::<Vec<_>>(),
+        [
+            FinishAction::PrPreview,
+            FinishAction::Pr,
+            FinishAction::Commit,
+            FinishAction::Cleanup
+        ]
+    );
+    assert_eq!(seen[1].1, crate::work::WorkIdentity::new("app", "TASK-1"));
+}
+
+#[tokio::test]
+async fn accepting_a_tasks_result_on_a_phone_closes_the_task_and_says_so() {
+    use crate::work::{WorkEdit, WorkIdentity, WorkStage};
+    let reviews = ReviewStore::in_memory();
+    let item = reviews
+        .create(NewReview {
+            target: ReviewTarget::Work {
+                workspace: "app".into(),
+                work: "TASK-1".into(),
+                alias: None,
+                pipeline_generation: None,
+            },
+            summary: "fixed the login".into(),
+            anchor: None,
+            idempotency_key: None,
+            requested_by: ReviewActor {
+                kind: ActorKind::Agent,
+                label: None,
+            },
+            decision: None,
+        })
+        .await
+        .unwrap();
+    let works: crate::dashboard::work_store::SharedWorkStore = Arc::new(tokio::sync::Mutex::new(
+        crate::dashboard::work_store::WorkStore::memory(),
+    ));
+    let identity = WorkIdentity::new("app", "TASK-1");
+    works
+        .lock()
+        .await
+        .edit(
+            identity.clone(),
+            WorkEdit {
+                title: Some("Fix the login".into()),
+                stage: Some(WorkStage::Review),
+                ..WorkEdit::default()
+            },
+        )
+        .await
+        .unwrap();
+    let app = router(
+        state(Some(TOKEN))
+            .with_reviews(reviews)
+            .with_work_store_path(None, Some(works.clone())),
+    );
+    let (token, _) = pair(&app, "phone").await;
+    let (status, decided) = call(
+        &app,
+        "POST",
+        &format!("/api/decisions/reviews/{}", item.id),
+        Some(&token),
+        Some(json!({"disposition": "accepted"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{decided}");
+    assert_eq!(decided["review"]["work_close"]["state"], "done");
+    assert_eq!(
+        works.lock().await.get(&identity).unwrap().metadata.stage,
+        WorkStage::Done
+    );
+}
+
+#[test]
+fn the_hosts_summary_names_hosts_and_counts_agents_only() {
+    let snapshot = json!({
+        "generated_at": "2026-12-06T00:00:00Z",
+        "hosts": [{
+            "alias": "mini", "local": false, "mode": "control", "state": "reachable",
+            "tend_version": "0.10.54", "ssh_target": "june@mini", "labels": {"a": "b"},
+            "remote": {"agents": [
+                {"agent_session_id": "s1", "state": "busy", "cwd": "/secret/path", "last_prompt": "PROMPT"},
+                {"agent_session_id": "s2", "state": "busy"},
+                {"agent_session_id": "s3", "state": "idle"}
+            ], "panes": [{"pane_id": "%1"}]}
+        }]
+    });
+    let summary = super::operate::summary(&snapshot);
+    let text = summary.to_string();
+    for hidden in ["s1", "/secret/path", "PROMPT", "june@mini", "%1", "labels"] {
+        assert!(!text.contains(hidden), "{hidden} leaked: {text}");
+    }
+    let host = &summary["hosts"][0];
+    assert_eq!(host["alias"], "mini");
+    assert_eq!(host["state"], "reachable");
+    assert_eq!(host["agent_count"], 3);
+    assert_eq!(host["agents_by_state"], json!({"busy": 2, "idle": 1}));
+}
+
+#[tokio::test]
+async fn every_scope_reaches_the_hosts_summary_route() {
+    let app = router(state(Some(TOKEN)));
+    let (token, _) = pair(&app, "phone").await;
+    // No Fleet here: the route exists for a decide device and says so.
+    let (status, body) = call(&app, "GET", "/api/device/hosts", Some(&token), None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let (status, _) = call(&app, "GET", "/api/device/hosts", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_read_client_survives_a_restart_and_marks_the_store_v3() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("devices.sqlite3");
+    let devices = Devices::open(Some(path.clone())).await.unwrap();
+    // A phone first: the store stays at version 2.
+    let (phone_code, phone_user, _, _) = devices.request("phone", "ios", Scope::Decide).unwrap();
+    devices
+        .approve(&phone_user, token_by(), Scope::Decide)
+        .unwrap();
+    assert!(matches!(devices.poll(&phone_code), Poll::Issued(..)));
+    let version = |path: &std::path::Path| -> i64 {
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap()
+    };
+    assert_eq!(version(&path), 2);
+    let (code, user, _, _) = devices
+        .request_for_client(
+            "Agent · client.example",
+            "mcp",
+            Scope::Read,
+            Some("abc123".into()),
+        )
+        .unwrap();
+    devices.approve(&user, token_by(), Scope::Operate).unwrap();
+    let Poll::Issued(device, token) = devices.poll(&code) else {
+        panic!("issued");
+    };
+    assert_eq!(device.scope, Scope::Read, "never more than it asked");
+    drop(devices);
+    assert_eq!(version(&path), 3, "an older tendd refuses this store");
+    let reopened = Devices::open(Some(path)).await.unwrap();
+    let auth = reopened
+        .authenticate(Some(&format!("Bearer {token}")))
+        .unwrap();
+    assert_eq!(auth.scope, Scope::Read);
+    assert_eq!(auth.client.as_deref(), Some("abc123"));
+    let listed = reopened.list();
+    assert_eq!(listed.len(), 2);
+    assert!(listed
+        .iter()
+        .any(|d| d.platform == "mcp" && d.client.as_deref() == Some("abc123")));
+    assert!(listed
+        .iter()
+        .any(|d| d.platform == "ios" && d.client.is_none()));
+}
+
+fn state_with_config(edit: impl FnOnce(&mut DashboardConfig)) -> AppState {
+    let mut cfg = DashboardConfig::loopback_default();
+    cfg.token = Some(TOKEN.to_owned());
+    edit(&mut cfg);
+    AppState::new(
+        Store::shared(),
+        Arc::new(cfg),
+        Arc::new(PaneCache::new(Duration::from_secs(60))),
+        crate::session::PtySessionBackend::shared(),
+    )
+}
+
+fn sharing_at(public_url: &str) -> crate::dashboard::sharing::SharingConfig {
+    crate::dashboard::sharing::SharingConfig {
+        public_url: public_url.into(),
+        issuer_url: "https://issuer.example.com".into(),
+        client_id: "tend".into(),
+        client_secret_env: None,
+        storage_path: None,
+    }
+}
+
+#[tokio::test]
+async fn the_device_list_tells_only_the_operator_about_remote_mcp() {
+    // On: the exact /mcp URL.
+    let app = router(state_with_config(|cfg| {
+        cfg.remote_mcp_origin = Some("https://tend.example".into());
+    }));
+    let (status, listed) = call(&app, "GET", "/api/devices", Some(TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        listed["remote_mcp"],
+        json!({"enabled": true, "url": "https://tend.example/mcp", "eligible": true})
+    );
+    // Nobody else reads it: no credential, or a paired device's token.
+    let (status, body) = call(&app, "GET", "/api/devices", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(body.get("remote_mcp").is_none());
+    let (token, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
+    let (status, body) = call(&app, "GET", "/api/devices", Some(&token), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(body.get("remote_mcp").is_none());
+
+    // Off, but an https public URL and a token: it could be turned on.
+    let app = router(state_with_config(|cfg| {
+        cfg.sharing = Some(sharing_at("https://share.example.com"));
+    }));
+    let (_, listed) = call(&app, "GET", "/api/devices", Some(TOKEN), None).await;
+    assert_eq!(
+        listed["remote_mcp"],
+        json!({"enabled": false, "url": null, "eligible": true})
+    );
+
+    // Off and not eligible: loopback only, or a public URL without https.
+    for app in [
+        router(state(Some(TOKEN))),
+        router(state_with_config(|cfg| {
+            cfg.sharing = Some(sharing_at("http://share.example.com"));
+        })),
+    ] {
+        let (_, listed) = call(&app, "GET", "/api/devices", Some(TOKEN), None).await;
+        assert_eq!(
+            listed["remote_mcp"],
+            json!({"enabled": false, "url": null, "eligible": false})
+        );
+    }
 }

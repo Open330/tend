@@ -3,10 +3,11 @@
     {
       "counts": {
         "finished": 1,
+        "finished_earlier": 0,
         "finished_older": 0,
         "finished_shown": 1,
         "finished_stale": 0,
-        "in_progress": 1,
+        "in_progress": 2,
         "reviewed": 0,
         "your_turn": 1
       },
@@ -120,6 +121,41 @@
               }
             ],
             "title": "Port the board to Rust"
+          },
+          {
+            "age_group": null,
+            "agents": [
+              "mba:u"
+            ],
+            "empty_session": false,
+            "focus": {
+              "agent": "mba:u",
+              "state": "working"
+            },
+            "handled_limit": false,
+            "helpers": [],
+            "id": "agent:mba:u",
+            "lane": "running",
+            "orphan_helper": false,
+            "probable_helper": false,
+            "repo": "tend",
+            "requested_by_person": true,
+            "review_key": "home:15ef8586cf96c2a9e12029406330d904c3c4291b7fa8ac9a32848aa083d4a42a",
+            "reviewed": false,
+            "revision": "mba:u|working|2026-11-15T20:00:00Z",
+            "since": "2026-11-15T20:00:00Z",
+            "source": {
+              "host": "mba",
+              "kind": "agent",
+              "session_id": "u"
+            },
+            "stages": [
+              {
+                "name": "codex",
+                "state": "waiting"
+              }
+            ],
+            "title": "Resume the migration"
           }
         ]
       },
@@ -128,6 +164,7 @@
     {
       "counts": {
         "finished": 0,
+        "finished_earlier": 0,
         "finished_older": 0,
         "finished_shown": 0,
         "finished_stale": 0,
@@ -186,6 +223,7 @@
     {
       "counts": {
         "finished": 1,
+        "finished_earlier": 0,
         "finished_older": 0,
         "finished_shown": 1,
         "finished_stale": 0,
@@ -277,6 +315,7 @@
     {
       "counts": {
         "finished": 1,
+        "finished_earlier": 0,
         "finished_older": 0,
         "finished_shown": 1,
         "finished_stale": 0,
@@ -366,6 +405,7 @@
     {
       "counts": {
         "finished": 4,
+        "finished_earlier": 0,
         "finished_older": 0,
         "finished_shown": 3,
         "finished_stale": 0,
@@ -524,6 +564,7 @@
     {
       "counts": {
         "finished": 1,
+        "finished_earlier": 0,
         "finished_older": 0,
         "finished_shown": 1,
         "finished_stale": 0,
@@ -683,6 +724,7 @@
     {
       "counts": {
         "finished": 4,
+        "finished_earlier": 3,
         "finished_older": 1,
         "finished_shown": 1,
         "finished_stale": 2,

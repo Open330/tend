@@ -5,15 +5,16 @@
 // Windows app, in which case the page never sees it) or the OIDC operator
 // session cookie. Everything an agent wrote is set with textContent only.
 
-import { boardAttention, buildBoard, byProject, digest, fromServerBoard, hostHue, keepPayload, LANES, productOf, replyTarget, reviewQueue, sameTarget, TEND_PROJECT, withLater } from "./home-board.mjs";
+import { blockerHandoff, blockerTarget, boardAttention, buildBoard, byProject, digest, fromServerBoard, historyComplete, hostHue, keepPayload, LANES, productOf, replyTarget, reviewQueue, sameTarget, seenPayload, TEND_PROJECT, turnCategory, withLater } from "./home-board.mjs";
 import { languageOf, relativeTime, stringsFor, textOf } from "./home-strings.mjs";
-import { itemHash, linkedHostOf, linkedItemOf } from "./needs-model.mjs";
+import { itemHash, linkedHostOf, linkedItemOf, reviewReturnTarget, safeHref } from "./needs-model.mjs";
 import { mountExplore } from "./explore.mjs";
 import { MESSAGES_PATH, messagesReturnPath } from "./messages-model.mjs";
 import { legacyLink } from "./legacy-link.mjs";
-import { openAccessManager } from "./operators-admin.mjs";
+import { ASSISTANT_TIP_KEY, assistantTipController, openAccessManager, remembered } from "./operators-admin.mjs";
 import { openShareManager } from "./sharing-admin.mjs";
 import { normalizeLogin, signInHref, signOut, TOKEN_KEY } from "./sign-in.mjs";
+import { checkBody, clearPending, dropPending, identityOf, loadPending, pendingEntry, putPending, reconcile } from "./pending-decisions.mjs";
 /// The card layout, a per-browser preference like the Mac's
 /// `tend.home.cardLayout`: "emphasis" (the default) or "compact".
 const LAYOUT_KEY = "tend.home.cardLayout";
@@ -37,6 +38,14 @@ const state = {
   readOnly: false,
   selected: null,
   lane: "needsYou",
+  turnFilter: "all",
+  allTurns: false,
+  olderBatch: null,
+  /// Dismiss seen on the Older fold: { busy } | { outcome } | { error }.
+  dismissSeen: null,
+  turnBatch: null,
+  collapsedTurn: new Set(),
+  olderSuggestion: null,
   layout: "emphasis",
   /// Which page of the shell is showing: home, explore or settings.
   route: "home",
@@ -51,6 +60,9 @@ const state = {
   folds: { needsYou: {}, running: {}, finished: {}, reviewed: false },
   /// Can't be answered: Close all asked for its one confirmation.
   confirmCloseAll: false,
+  /// Create PR and Clean up on an accepted task, by decided card id:
+  /// `{ kind, preview, busy, result, error }` (C2-C).
+  finish: new Map(),
   reviewScope: "day",
   /// The review sheet's own state: the mode, what was put off with Later
   /// while it is open, the selection, and whether Send Back is open.
@@ -61,7 +73,25 @@ const state = {
   /// Inspector replies by unit: { text, target } (see replyTarget).
   replyDrafts: new Map(),
   busy: new Set(),
+  /// FYIs marked Seen here: gone from the page before the next read
+  /// confirms it (card keys).
+  seen: new Set(),
   results: new Map(),
+  // A card's decision in flight or unconfirmed: the body sent and its
+  // submission key, reused for every retry of that same body
+  // (`decision_submission_v1`, docs in decision_submit.rs).
+  submissions: new Map(),
+  /// Keyed decisions kept across a reload until their receipt is read
+  /// (pending-decisions.mjs): for whom, and what. `notices` are what the
+  /// check on reopen said, shown atop Your turn until dismissed.
+  kept: { identity: null },
+  notices: [],
+  /// A result's changes by `host\nreview id` (GET …/evidence): {loading},
+  /// {data}, or {error}; `open` shows the files and the patch.
+  evidence: new Map(),
+  /// Bumped whenever access may have changed: an evidence read started
+  /// before never lands after.
+  accessEpoch: 0,
   revealed: null,
   timer: null,
   board: null,
@@ -97,10 +127,11 @@ function authHeaders() {
 }
 
 class ApiError extends Error {
-  constructor(message, status, auth = false) {
+  constructor(message, status, auth = false, payload = null) {
     super(message);
     this.status = status;
     this.auth = auth;
+    this.payload = payload;
   }
 }
 
@@ -120,18 +151,260 @@ async function read(path) {
 /// A state change: the credential plus the header the server requires
 /// before a session cookie may change anything.
 async function write(path, body) {
-  const resp = await fetch(path, {
-    method: "POST",
-    credentials: "same-origin",
-    headers: { "Content-Type": "application/json", "X-Tend-Operator": "1", ...authHeaders() },
-    body: JSON.stringify(body),
-  });
+  let resp;
+  try {
+    resp = await fetch(path, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", "X-Tend-Operator": "1", ...authHeaders() },
+      body: JSON.stringify(body),
+    });
+  } catch (error) {
+    // No answer at all: the write may or may not have happened.
+    throw new ApiError(error.message || "network", 0);
+  }
   const payload = await resp.json().catch(() => null);
   // The auth gate answers with a bare status; a handler's own refusal
   // ("not addressed to you") carries a JSON error and keeps the page.
   if (resp.status === 401 || (resp.status === 403 && !payload?.error)) throw new ApiError("signed in without operator access", resp.status, true);
-  if (!resp.ok) throw new ApiError(payload?.error || `${resp.status}`, resp.status);
+  if (!resp.ok) throw new ApiError(payload?.error || `${resp.status}`, resp.status, false, payload);
   return payload;
+}
+
+function storage() {
+  try {
+    return globalThis.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+const inMemoryPending = new WeakSet();
+
+/// Keep a card's decision across a reload, or (with `null`) forget the
+/// one under `submission`. Each submission is its own storage key: another
+/// tab's records are never read back and rewritten, and a newer decision
+/// on the same card is never forgotten for an older one.
+function keep(card, entry, submission = null) {
+  const { identity } = state.kept;
+  if (entry) {
+    if (!putPending(storage(), identity, entry)) inMemoryPending.add(entry);
+  } else {
+    dropPending(storage(), identity, card, submission);
+  }
+}
+
+/// The card's in-memory key, dropped only when it is this submission's.
+function dropSubmission(card, submission) {
+  if (state.submissions.get(card)?.key === submission) state.submissions.delete(card);
+}
+
+/// The page opened (or the identity changed) with decisions still kept:
+/// load this identity's — anyone else's are dropped — and ask what became
+/// of each. Asking never sends a decision again.
+function openKept(access, queueAuthorized = false) {
+  let token = null;
+  try {
+    token = storage()?.getItem(TOKEN_KEY) || null;
+  } catch {
+    // ignore
+  }
+  // A paired device can read its decision queue even when /api/access
+  // refuses its token. Scope its receipts to that accepted credential.
+  const identity = identityOf(access || (queueAuthorized && token ? {} : null), token, window.location.origin);
+  if (!identity || identity === state.kept.identity) return;
+  state.kept = { identity };
+  state.notices = [];
+  for (const entry of loadPending(storage(), identity)) {
+    if (entry.startRecovery) settleKept(entry, null);
+    checkKept(entry);
+  }
+}
+
+/// Whether `entry` is still what is kept for its card (here or by another
+/// tab): a newer decision, or one already settled, supersedes it.
+function stillKept(entry) {
+  if (inMemoryPending.has(entry)) return state.submissions.get(entry.card)?.key === entry.submission;
+  return loadPending(storage(), state.kept.identity).some((e) => e.card === entry.card && e.submission === entry.submission);
+}
+
+async function checkKept(entry) {
+  const epoch = state.accessEpoch;
+  let receipt = null;
+  try {
+    receipt = (await write("/api/decisions/submissions", checkBody(entry)))?.receipt || null;
+  } catch (error) {
+    if (error.auth) return;
+    receipt = null;
+  }
+  if (epoch !== state.accessEpoch || state.busy.has(entry.card) || !stillKept(entry)) return;
+  settleKept(entry, receipt);
+  render();
+}
+
+/// What a check (or a press of Send again) found for a kept decision.
+function settleKept(entry, receipt) {
+  const plan = reconcile(receipt);
+  if (!plan.keep) keep(entry.card, null, entry.submission);
+  if (plan.draft && entry.draft && !state.drafts.has(entry.draft.key)) {
+    state.drafts.set(entry.draft.key, entry.draft.text);
+    if (!state.composer) state.composer = { key: entry.card, mode: entry.draft.mode, option: entry.draft.option, surface: "board" };
+  }
+  const held = state.submissions.get(entry.card);
+  if (plan.resend && (!held || held.key === entry.submission)) {
+    // The card's own button sends this same submission again.
+    const { submission, ...unsent } = entry.sent;
+    state.submissions.set(entry.card, { sent: `${entry.path}\u0000${JSON.stringify(unsent)}`, key: submission });
+  } else if (!plan.resend) {
+    dropSubmission(entry.card, entry.submission);
+  }
+  const words = {
+    recorded: S.keptRecorded,
+    pending: S.keptPending,
+    changed: S.keptChanged,
+    gone: S.keptGone,
+    unknown: S.keptUnknown,
+  };
+  const recheck = entry.startRecovery === true && plan.notice === "unknown";
+  const earlierRecovery = entry.startRecovery === true && receipt?.state === "recorded_earlier";
+  const text = recheck ? S.startUnconfirmed(entry.host)
+    : earlierRecovery ? receiptText(receipt, S.recorded)
+    : entry.startRecovery && receipt?.host && plan.notice === "recorded" ? S.startRecorded(receipt.host)
+    : plan.notice === "elsewhere" ? receiptText(receipt, S.answeredElsewhere("")) : words[plan.notice];
+  const notice = { card: entry.card, entry, text, ok: plan.notice === "recorded" && !earlierRecovery, resend: plan.resend && !recheck, recheck, earlierRecovery };
+  state.notices = [...state.notices.filter((n) => n.card !== entry.card), notice];
+}
+
+/// Send again, pressed: the same submission, as kept. It shares the
+/// card's busy state, and a decision made on the card meanwhile retires
+/// this notice: then only this submission's own record is touched.
+async function sendKept(notice) {
+  const { card, entry } = notice;
+  if (state.busy.has(card)) return;
+  // Another tab may have decided this card since the notice was shown:
+  // then this submission is no longer the one kept, and nothing is sent.
+  if (!stillKept(entry)) {
+    state.notices = state.notices.filter((n) => n !== notice);
+    dropSubmission(card, entry.submission);
+    render();
+    return;
+  }
+  state.busy.add(card);
+  render();
+  const current = () => state.notices.includes(notice);
+  try {
+    const response = await submit(entry.path, entry.sent, !entry.startRecovery);
+    keep(card, null, entry.submission);
+    dropSubmission(card, entry.submission);
+    if (current()) Object.assign(notice, { text: entry.startRecovery ? S.startRecorded(response.receipt.host || entry.host) : S.recorded, ok: true, resend: false });
+    setTimeout(refresh, 400);
+  } catch (error) {
+    if (error.auth) return lostAccess(error);
+    const receipt = error.payload?.receipt;
+    if (receipt && current() && !(entry.startRecovery && error.status >= 500)) {
+      settleKept(entry, receipt);
+    } else if (receipt && !current()) {
+      if (!reconcile(receipt).keep) keep(card, null, entry.submission);
+    } else if (current()) {
+      if (entry.startRecovery && (error.status === 0 || error.status >= 500)) {
+        settleKept(entry, null);
+      } else {
+        notice.text = error.status === 0 || error.status >= 500 ? S.stillPending : error.message;
+      }
+    }
+  } finally {
+    state.busy.delete(card);
+    render();
+  }
+}
+
+/// What the check on reopen said, atop Your turn.
+function keptNotices() {
+  if (!state.notices.length) return null;
+  const box = el("div", "kept-notices");
+  for (const notice of state.notices) {
+    const row = el("div", `kept-notice ${notice.ok ? "ok" : notice.resend ? "pending" : "settled"}`);
+    row.setAttribute("role", "status");
+    const words = el("span", "kept-words");
+    words.append(el("strong", null, notice.text));
+    if (notice.entry.title) words.append(el("span", "kept-title", notice.entry.title));
+    row.append(icon(notice.ok ? "check" : "exclaim"), words);
+    const actions = el("span", "kept-actions");
+    if (notice.recheck) {
+      actions.append(button(S.checkStatus, () => checkKept(notice.entry), "btn small"));
+      row.append(actions);
+      box.append(row);
+      continue;
+    }
+    if (notice.resend) {
+      const busy = state.busy.has(notice.card);
+      const again = button(busy ? S.sending : S.sendAgain, () => sendKept(notice), "btn small");
+      again.disabled = busy || (notice.entry.startRecovery ? !canOperate() : !canWrite());
+      actions.append(again);
+    }
+    const dismiss = button(notice.resend ? S.keptDiscard : S.dismissReport, () => {
+      state.notices = state.notices.filter((n) => n !== notice);
+      if (notice.resend) {
+        keep(notice.card, null, notice.entry.submission);
+        dropSubmission(notice.card, notice.entry.submission);
+      }
+      render();
+    }, "btn ghost small");
+    dismiss.disabled = state.busy.has(notice.card);
+    actions.append(dismiss);
+    row.append(actions);
+    box.append(row);
+  }
+  return box;
+}
+
+/// A v4 UUID. `crypto.randomUUID` needs a secure context, which a
+/// dashboard on a LAN address over plain HTTP is not.
+function uuid() {
+  if (globalThis.crypto?.randomUUID) {
+    try { return globalThis.crypto.randomUUID(); } catch { /* insecure context */ }
+  }
+  const bytes = new Uint8Array(16);
+  globalThis.crypto.getRandomValues(bytes);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+/// The key for this card's decision: the one already used for exactly
+/// this body, else a new one. An edited answer is a new submission.
+function submissionKey(card, path, body) {
+  const sent = `${path}\u0000${JSON.stringify(body)}`;
+  const held = state.submissions.get(card);
+  if (held?.sent === sent) return held.key;
+  const key = uuid();
+  state.submissions.set(card, { sent, key });
+  return key;
+}
+
+const RETRY_DELAYS_MS = [400, 1500];
+
+/// Send a decision; on no answer, a 5xx, or a 2xx that does not say this
+/// submission is recorded (a keyed decision needs that receipt), send the
+/// same submission again a few times. A settled refusal ends it. Throws
+/// the last failure; status 0 means not confirmed.
+async function submit(path, body, retry = true) {
+  let failure;
+  for (let attempt = 0; attempt <= (retry ? RETRY_DELAYS_MS.length : 0); attempt += 1) {
+    if (attempt) await new Promise((resolve) => setTimeout(resolve, RETRY_DELAYS_MS[attempt - 1]));
+    try {
+      const payload = await write(path, body);
+      if (!body.submission) return payload;
+      const receipt = payload?.receipt;
+      if (receipt?.state === "recorded" && receipt.submission === body.submission) return payload;
+      failure = new ApiError(S.stillPending, 0);
+    } catch (error) {
+      if (error.auth || (error.status >= 400 && error.status < 500)) throw error;
+      failure = error;
+    }
+  }
+  throw failure;
 }
 
 // ---- DOM helpers -------------------------------------------------------
@@ -218,7 +491,7 @@ function canWrite() {
   return operatorAccess(state.data.access);
 }
 
-// Looks Good marks a finished unit of the daemon's board. Where /api/access
+// Mark reviewed marks a finished unit of the daemon's board. Where /api/access
 // answers, it takes write authority; where it is not forwarded (the Windows
 // app's proxy forwards the board and this mark, nothing else of the
 // operator's), the board read itself is the proof: tendd serves it only to
@@ -245,23 +518,237 @@ function resultLine(key) {
 
 async function decide(unit, path, body, done) {
   const key = cardKey(unit);
+  // One decision in flight per card, a recovered Send again included.
+  if (state.busy.has(key)) return;
   state.busy.add(key);
   state.results.delete(key);
   render();
+  const sent = unit.remote ? { ...body, host: unit.host } : { ...body };
+  // Answers and review decisions only (`decision_submission_v1`); Keep
+  // takes neither field.
+  const keyed = /^\/api\/decisions\/(requests|reviews)\//.test(path);
+  if (keyed && Number.isInteger(unit.generation)) sent.generation = unit.generation;
+  if (keyed) sent.submission = submissionKey(key, path, sent);
+  // A decision made on the card supersedes what a reopen recovered for it.
+  state.notices = state.notices.filter((n) => n.card !== key);
+  // Saved before it is sent: a reload or a killed tab reads it back.
+  const startRecovery = unit.remote && unit.startRecovery && keyed;
+  let entry = null;
+  if (keyed) {
+    const text = typeof body.answer === "string" ? body.answer : typeof body.note === "string" ? body.note : "";
+    const open = state.composer?.key === key ? state.composer : null;
+    const draft = open && text ? { key: draftKey(key, open.mode, open.option), mode: open.mode, option: open.option || null, text } : null;
+    entry = pendingEntry({ card: key, path, sent, title: unit.title, draft, startRecovery, hostNode: unit.hostNode });
+    keep(key, entry);
+  }
   try {
-    await write(path, unit.remote ? { ...body, host: unit.host } : body);
+    const response = await submit(path, sent, !startRecovery);
     // Every composer's draft for this card: the decision is made.
     for (const draft of [...state.drafts.keys()]) if (draft === key || draft.startsWith(`${key}#`)) state.drafts.delete(draft);
     if (state.composer?.key === key) state.composer = null;
-    state.results.set(key, { ok: true, text: done });
+    state.submissions.delete(key);
+    if (keyed) keep(key, null, sent.submission);
+    if (startRecovery && entry) settleKept(entry, response.receipt);
+    else state.results.set(key, { ok: true, text: `${done} · ${S.recorded}` });
     setTimeout(refresh, 400);
   } catch (error) {
     if (error.auth) return lostAccess(error);
-    state.results.set(key, { ok: false, text: error.message });
+    const receipt = error.payload?.receipt;
+    if (startRecovery && (error.status === 0 || error.status >= 500)) {
+      if (entry) settleKept(entry, null);
+    } else if (receipt && receipt.state !== "pending") {
+      // Settled without this decision: a new one gets a new key.
+      state.submissions.delete(key);
+      if (keyed) keep(key, null, sent.submission);
+      state.results.set(key, { ok: false, text: receiptText(receipt, error.message) });
+      setTimeout(refresh, 400);
+    } else if (receipt || error.status === 0 || error.status >= 500) {
+      // Not known to be recorded: the draft and the key stay, and the same
+      // button sends this submission again.
+      state.results.set(key, { ok: false, text: S.stillPending });
+    } else {
+      state.submissions.delete(key);
+      if (keyed) keep(key, null, sent.submission);
+      state.results.set(key, { ok: false, text: error.message });
+    }
   } finally {
     state.busy.delete(key);
     render();
   }
+}
+
+/// The task's path under `/api/tasks/`.
+function taskPath(task, what) {
+  return `/api/tasks/${encodeURIComponent(task.workspace)}/${encodeURIComponent(task.work)}/${what}`;
+}
+
+/// Preview (`{dry_run: true}`) or, with the preview's token, do Create PR
+/// ("pr") or Clean up ("cleanup") on an accepted task.
+async function finishStep(unit, kind, token = null) {
+  const entry = { ...(state.finish.get(unit.id) || {}), kind, busy: true, error: null };
+  if (!token) {
+    entry.preview = null;
+    entry.result = null;
+    entry.committed = null;
+  }
+  state.finish.set(unit.id, entry);
+  render();
+  try {
+    const body = token ? { token } : { dry_run: true };
+    if (unit.remote) body.host = unit.host;
+    const answer = await write(taskPath(unit.task, kind), body);
+    if (token) {
+      entry.preview = null;
+      entry.result = answer;
+    } else {
+      entry.preview = answer;
+    }
+  } catch (error) {
+    if (error.auth) return lostAccess(error);
+    const receipt = error.payload?.receipt;
+    if (token && receipt?.state !== "pending") entry.preview = null;
+    entry.error = token && error.status === 0 ? S.finishUnconfirmed(unit.host) : error.message;
+  } finally {
+    entry.busy = false;
+    render();
+  }
+}
+
+/// "Commit them as <title>": exactly the files Create PR's preview listed,
+/// on the task's branch; then Create PR is previewed again.
+async function commitStep(unit, token) {
+  const entry = state.finish.get(unit.id) || {};
+  entry.busy = true;
+  entry.error = null;
+  render();
+  try {
+    const body = { token };
+    if (unit.remote) body.host = unit.host;
+    const answer = await write(taskPath(unit.task, "commit"), body);
+    await finishStep(unit, "pr");
+    const after = state.finish.get(unit.id);
+    if (after) after.committed = answer;
+    render();
+  } catch (error) {
+    if (error.auth) return lostAccess(error);
+    if (error.payload?.receipt?.state !== "pending") entry.preview = null;
+    entry.error = error.status === 0 ? S.finishUnconfirmed(unit.host) : error.message;
+    entry.busy = false;
+    render();
+  }
+}
+
+/// The commit Create PR offers first, line by line.
+function commitLines(offer) {
+  const lines = [];
+  if (offer.files?.length) {
+    lines.push(S.commitAs(offer.message || ""));
+    for (const file of offer.files) lines.push(S.commitFile(file.change, file.path));
+  }
+  for (const left of offer.left_out || []) lines.push(S.commitLeftOut(left.path, left.reason));
+  return lines;
+}
+
+/// What the preview says, line by line.
+function finishLines(kind, preview) {
+  if (kind === "pr") {
+    const offer = preview.commit ? commitLines(preview.commit) : [];
+    if (preview.reason) return [String(preview.reason), ...offer];
+    if (preview.existing_url) return [S.prAlreadyOpen];
+    const lines = [S.prPushes(preview.branch || "?", preview.remote || "?", preview.remote_url || "?", preview.repo || "?", preview.base || "?", preview.commits || 0)];
+    if (preview.uncommitted) lines.push(S.prUncommitted);
+    return [...lines, ...offer];
+  }
+  if (preview.reason) return [String(preview.reason)];
+  const lines = (preview.close || []).map((p) => S.cleanCloses(p.pane, p.agent));
+  for (const pane of preview.keep_panes || []) lines.push(S.cleanKeepsPane(pane));
+  const tree = preview.worktree;
+  if (tree) lines.push(tree.remove ? S.cleanRemovesTree(tree.path, tree.branch || "?") : S.cleanKeepsTree(tree.path, tree.reason || ""));
+  if (preview.nothing) lines.push(S.cleanNothing);
+  return lines;
+}
+
+/// What was done, in words, with the PR's link when one was opened.
+function finishResult(kind, result) {
+  const box = el("div", "finish-result");
+  if (kind === "pr") {
+    box.append(el("span", null, result.created ? S.prOpened : S.prAlreadyOpen));
+    const href = safeHref(result.url);
+    if (href) {
+      const link = el("a", "btn ghost", S.openPr);
+      link.href = href;
+      link.target = "_blank";
+      link.rel = "noopener";
+      box.append(link);
+    }
+    return box;
+  }
+  const parts = [];
+  if (result.closed?.length) parts.push(S.cleanClosed(result.closed.join(", ")));
+  if (result.removed_worktree) parts.push(S.cleanRemoved(result.removed_worktree));
+  if (result.worktree_kept) parts.push(S.cleanKept(result.worktree_kept));
+  for (const [pane, why] of result.skipped || []) parts.push(S.cleanLeft(pane, why));
+  box.append(el("span", null, parts.length ? parts.join(" ") : S.cleanNothing));
+  return box;
+}
+
+function finishActions(unit) {
+  const entry = state.finish.get(unit.id) || {};
+  const box = el("div", "finish");
+  box.append(el("div", "task-done", S.taskDone));
+  const row = el("div", "row");
+  const pr = button(S.createPr, () => finishStep(unit, "pr"), "btn");
+  const clean = button(S.cleanUp, () => finishStep(unit, "cleanup"), "btn ghost");
+  pr.disabled = clean.disabled = !!entry.busy;
+  row.append(pr, clean);
+  box.append(row);
+  if (entry.preview) {
+    const panel = el("div", "finish-preview");
+    panel.append(el("div", null, S.finishOn(unit.host)));
+    for (const line of finishLines(entry.kind, entry.preview)) panel.append(el("div", null, line));
+    const actions = el("div", "row end");
+    actions.append(button(S.cancel, () => {
+      entry.preview = null;
+      render();
+    }, "btn ghost"));
+    const href = entry.kind === "pr" ? safeHref(entry.preview.existing_url) : null;
+    const offer = entry.kind === "pr" && !href ? entry.preview.commit : null;
+    if (offer?.token && offer.files?.length) {
+      const commit = button(S.commitThem, () => commitStep(unit, offer.token), entry.preview.enabled ? "btn" : "btn primary");
+      commit.disabled = !!entry.busy;
+      actions.append(commit);
+    }
+    if (href) {
+      const link = el("a", "btn primary", S.openPr);
+      link.href = href;
+      link.target = "_blank";
+      link.rel = "noopener";
+      actions.append(link);
+    } else if (entry.kind === "pr" ? entry.preview.enabled : !entry.preview.nothing) {
+      const go = button(entry.kind === "pr" ? S.createPrNow : S.cleanUpNow, () => finishStep(unit, entry.kind, entry.preview.token), "btn primary");
+      go.disabled = !!entry.busy;
+      actions.append(go);
+    }
+    panel.append(actions);
+    box.append(panel);
+  }
+  if (entry.committed) {
+    const said = S.committed(entry.committed.files || 0, entry.committed.branch || "?");
+    box.append(el("p", "finish-result", [said, entry.committed.index_warning].filter(Boolean).join(" ")));
+  }
+  if (entry.result) box.append(finishResult(entry.kind, entry.result));
+  if (entry.error) box.append(el("p", "result error", entry.error));
+  return box;
+}
+
+/// What a refused decision's receipt says, in the person's words.
+function receiptText(receipt, fallback) {
+  const said = receipt.answer || receipt.note || receipt.detail || "";
+  const by = receipt.by ? ` (${receipt.by})` : "";
+  if (receipt.state === "changed") return S.changedSince;
+  if (receipt.state === "recorded_earlier") return S.recordedEarlier(said);
+  if (receipt.state === "answered_elsewhere") return S.answeredElsewhere(`${said}${by}`.trim());
+  return fallback;
 }
 
 /// A composer's draft is its own: an answer never becomes a decline's
@@ -270,12 +757,14 @@ function draftKey(key, mode, option) {
   return `${key}#${mode}${option ? `#${option}` : ""}`;
 }
 
-function openComposer(unit, mode, prefill = null, option = null) {
+function openComposer(unit, mode, prefill = null, option = null, surface = "board") {
   const key = cardKey(unit);
-  state.composer = { key, mode, option };
+  // One composer, on the copy of the card it was opened from: a task's
+  // page shows its decisions again beside the board.
+  state.composer = { key, mode, option, surface };
   if (prefill != null) state.drafts.set(draftKey(key, mode, option), prefill);
   render();
-  const area = document.querySelector?.(`textarea[data-key="${CSS.escape(key)}"]`);
+  const area = document.querySelector?.(`textarea[data-key="${CSS.escape(key)}"][data-surface="${surface}"]`);
   area?.focus?.();
 }
 
@@ -286,6 +775,7 @@ function composer(unit) {
   const area = el("textarea", "field");
   area.rows = 2;
   area.dataset.key = key;
+  area.dataset.surface = state.composer.surface || "board";
   area.maxLength = unit.decision === "question" ? 16384 : 1024;
   const sharedApproval = unit.action === "approval" && !unit.remote;
   area.placeholder = mode === "decline" ? S.reasonOptional : mode === "approve" ? S.noteOptional : unit.decision === "question" ? S.yourAnswer : S.noteOptional;
@@ -309,17 +799,18 @@ function composer(unit) {
   } else if (unit.decision === "question") {
     primary = button(S.send, () => decide(unit, questionPath, { answer: area.value }, S.answered), "btn primary");
     row.append(cancel, primary);
-  } else if (option) {
+  } else if (option || mode === "accept") {
     // An option chosen: accept with it (docs: apps/shared/Design/CARDS.md).
-    primary = button(S.accept, () => {
-      const body = { disposition: "accepted", option };
+    if (unit.patchIncomplete) box.append(el("div", "sub", unit.patchIncomplete));
+    primary = button(unit.patchIncomplete ? S.acceptIncomplete : S.accept, () => {
+      const body = { disposition: unit.patchIncomplete ? "accept_without_complete_patch" : "accepted", option };
       if (area.value.trim()) body.note = area.value;
       decide(unit, reviewPath, body, S.accepted);
     }, "btn primary");
     row.append(cancel, primary);
   } else {
     // Return: the note is optional.
-    primary = button(S.returnVerb, () => {
+    primary = button(S.returnForChanges, () => {
       const body = { disposition: "returned" };
       if (area.value.trim()) body.note = area.value;
       decide(unit, reviewPath, body, S.returned);
@@ -407,6 +898,13 @@ function checksBox(checks) {
 function account(unit) {
   const nodes = [];
   if (unit.detail) nodes.push(el("div", "d-detail", unit.detail));
+  // What the asker added since asking: an answer is checked against it.
+  if (unit.updates?.length) {
+    const list = el("div", "d-updates");
+    list.append(el("div", "d-updates-head", S.addedSince));
+    for (const update of unit.updates) list.append(el("div", "d-update", String(update.body || "")));
+    nodes.push(list);
+  }
   if (unit.recommendation) {
     const rec = el("div", "d-rec");
     rec.append(icon("bulb"), el("span", null, unit.recommendation));
@@ -431,8 +929,9 @@ function account(unit) {
 }
 
 /// Options, then Answer… / Other… or Accept / Return…, or the composer.
-function answering(unit) {
+function answering(unit, surface = "board") {
   const key = cardKey(unit);
+  const open = (...args) => openComposer(...args, surface);
   const nodes = [];
   if (unit.remote && unit.action === "approval") {
     const dashboard = unit.approvalDashboard;
@@ -458,6 +957,27 @@ function answering(unit) {
     return nodes;
   }
   if (!canDecide()) return nodes;
+  // An FYI owes no answer: no answer box, only Seen. Opening it marks
+  // nothing; only this button does.
+  if (unit.fyi) {
+    const row = el("div", "row");
+    const seen = button(S.seen, () => markSeen(unit), "btn ghost small");
+    seen.title = S.seenHelp;
+    seen.disabled = state.busy.has(key);
+    row.append(seen);
+    return [row];
+  }
+  if (unit.remote && unit.startRecovery) {
+    if (!canOperate()) return [el("div", "flag", S.needsOperator)];
+    if (state.notices.some((notice) => notice.card === key && (notice.recheck || notice.ok || notice.earlierRecovery))) return nodes;
+    const path = `/api/decisions/requests/${encodeURIComponent(unit.id)}`;
+    const row = el("div", "row");
+    row.append(
+      button(S.retryRecovery, () => decide(unit, path, { answer: "Retry" }, S.recorded), "btn"),
+      button(S.discardRecovery, () => decide(unit, path, { answer: "Discard" }, S.recorded), "btn ghost"),
+    );
+    return [row];
+  }
   const sharedApproval = unit.action === "approval" && !unit.remote;
   if (unit.options.length) {
     const list = el("div", "options");
@@ -467,30 +987,30 @@ function answering(unit) {
       if (!sharedApproval) {
         row.type = "button";
         row.title = S.optionHelp;
-        row.addEventListener("click", () => (unit.decision === "question" ? openComposer(unit, "answer", option) : openComposer(unit, "accept", null, option)));
+        row.addEventListener("click", () => (unit.decision === "question" ? open(unit, "answer", option, null) : open(unit, "accept", null, option)));
       }
       list.append(row);
     });
     nodes.push(list);
   }
-  if (state.composer?.key === key) {
+  if (state.composer?.key === key && (state.composer.surface || "board") === surface) {
     nodes.push(composer(unit));
   } else if (unit.decision === "question") {
     const row = el("div", "row");
     row.append(
       sharedApproval
-        ? button(`${S.approve}…`, () => openComposer(unit, "approve"), "btn")
+        ? button(`${S.approve}…`, () => open(unit, "approve", null, null), "btn")
         : unit.options.length
-        ? button(S.other, () => openComposer(unit, "answer"), "btn ghost")
-        : button(S.answer, () => openComposer(unit, "answer"), "btn"),
-      button(`${S.decline}…`, () => openComposer(unit, "decline"), "btn ghost"),
+        ? button(S.other, () => open(unit, "answer", null, null), "btn ghost")
+        : button(S.answer, () => open(unit, "answer", null, null), "btn"),
+      button(`${S.decline}…`, () => open(unit, "decline", null, null), "btn ghost"),
     );
     nodes.push(row);
   } else {
     const row = el("div", "row");
     row.append(
-      button(S.accept, () => decide(unit, `/api/decisions/reviews/${encodeURIComponent(unit.id)}`, { disposition: "accepted" }, S.accepted), "btn"),
-      button(S.returnEllipsis, () => openComposer(unit, "return"), "btn ghost"),
+      button(S.accept, () => unit.patchIncomplete ? open(unit, "accept", null, null) : decide(unit, `/api/decisions/reviews/${encodeURIComponent(unit.id)}`, { disposition: "accepted" }, S.accepted), "btn"),
+      button(S.returnForChanges, () => open(unit, "return", null, null), "btn ghost"),
     );
     nodes.push(row);
   }
@@ -498,7 +1018,7 @@ function answering(unit) {
 }
 
 function decisionMenu(unit) {
-  if (unit.actionable === false || !canDecide()) return null;
+  if (unit.fyi || unit.actionable === false || !canDecide()) return null;
   // Decline is on the card itself; Withdraw (a review) stays in ⋯.
   return unit.decision === "question"
     ? null
@@ -508,23 +1028,26 @@ function decisionMenu(unit) {
 /// A question or a result to review. `emphasis`: the status-emphasis card
 /// (FleetDecisionCard.emphasisBody); otherwise the plain card the details
 /// panel shows.
-function decisionCard(unit, emphasis = state.layout === "emphasis") {
+function decisionCard(unit, emphasis = state.layout === "emphasis", surface = "board", autoLoadChanges = false) {
   const key = cardKey(unit);
   const busy = state.busy.has(key);
   const card = el("article", `card decision${emphasis ? " emphasis needsYou" : ""}${busy ? " busy" : ""}`);
   card.dataset.id = unit.id;
   card.dataset.host = unit.host;
   const question = unit.decision === "question";
+  const changes = unit.decision === "review" ? resultChanges(unit, autoLoadChanges) : null;
   if (emphasis) {
     const head = el("div", "e-kind");
-    head.append(icon(question ? "question-fill" : "checklist"), el("span", "kind", question ? S.question : S.review));
+    head.append(icon(question ? "question-fill" : "checklist"), el("span", "kind", kindWord(unit)));
     if (busy) head.append(el("span", "when", S.sending));
     const menu = decisionMenu(unit);
     if (menu) head.append(menu);
     card.append(head, el("div", "e-title", tx(unit.title)));
     const inset = el("div", "inset");
     if (unit.checks) inset.append(checksBox(unit.checks));
-    inset.append(...account(unit), ...answering(unit));
+    inset.append(...account(unit));
+    if (changes) inset.append(changes);
+    inset.append(...answering(unit, surface));
     card.append(inset);
     const result = resultLine(key);
     if (result) card.append(result);
@@ -537,7 +1060,7 @@ function decisionCard(unit, emphasis = state.layout === "emphasis") {
     return card;
   }
   const head = el("div", "d-head");
-  head.append(icon(question ? "question" : "checklist", "kind-icon"), el("span", "kind", question ? S.question : S.review));
+  head.append(icon(question ? "question" : "checklist", "kind-icon"), el("span", "kind", kindWord(unit)));
   if (askerOf(unit)) head.append(el("span", "who", askerOf(unit)));
   if (unit.remote) head.append(el("span", "who", unit.host));
   head.append(el("span", "when", busy ? S.sending : when(unit.since)));
@@ -545,10 +1068,17 @@ function decisionCard(unit, emphasis = state.layout === "emphasis") {
   if (menu) head.append(menu);
   card.append(head);
   if (unit.checks) card.append(checksBox(unit.checks));
-  card.append(el("div", "d-title", tx(unit.title)), ...account(unit), ...answering(unit));
+  card.append(el("div", "d-title", tx(unit.title)), ...account(unit));
+  if (changes) card.append(changes);
+  card.append(...answering(unit, surface));
   const result = resultLine(key);
   if (result) card.append(result);
   return card;
+}
+
+/// A card's kind in words: an FYI, a question or a result to review.
+function kindWord(unit) {
+  return unit.fyi ? S.fyi : unit.decision === "question" ? S.question : S.review;
 }
 
 function canDecide() {
@@ -642,9 +1172,16 @@ function decidedCard(unit) {
   card.append(el("div", "e-title", tx(unit.title)));
   const inset = el("div", "inset");
   const outcome = el("div", "outcome");
-  outcome.append(icon(unit.outcome === "accepted" || unit.outcome === "answered" ? "check" : "turn"), el("span", null, outcomeText(unit)));
+  const positive = ["accepted", "answered", "reviewed"].includes(unit.outcome);
+  outcome.append(icon(positive ? "check" : "turn"), el("span", null, outcomeText(unit)));
   inset.append(outcome);
+  if (unit.taskLeftOpen) inset.append(el("div", "task-note", S.taskLeftOpen(unit.taskLeftOpen)));
   card.append(inset);
+  if (unit.task) {
+    card.append(unit.canFinishTask && !state.readOnly
+      ? finishActions(unit)
+      : el("p", "task-note", S.askFinishOperator(unit.host)));
+  }
   card.append(metaLine("finished", [
     icon(unit.decision === "question" ? "question" : "checklist"),
     unit.by ? el("span", "who", S.by(unit.by)) : null,
@@ -654,11 +1191,148 @@ function decidedCard(unit) {
   return card;
 }
 
+function canOperate() {
+  return canDecide() && (canWrite() || state.data.decisions?.can_allow_provider_permissions === true);
+}
+
+function permissionCards(unit) {
+  return (unit.providerApprovals || []).map((permission) => {
+    const key = `provider-permission:${permission.id}`;
+    const card = el("section", "card decision");
+    card.append(el("div", "e-title", `${S.permissionRequest} · ${permission.tool}`));
+    const details = el("details", "inset");
+    details.append(el("summary", null, S.permissionDetails), el("pre", "permission-detail", permission.detail));
+    card.append(details);
+    const actions = el("div", "row");
+    const submit = async (choice) => {
+      if (state.busy.has(key)) return;
+      state.busy.add(key);
+      render();
+      try {
+        await write(`/api/decisions/provider-permissions/${encodeURIComponent(permission.id)}`, {
+          session_id: permission.session_id, choice,
+        });
+        state.results.set(key, { ok: true, text: S.sentToAgent });
+      } catch (error) {
+        if (error.auth && error.status === 401) return lostAccess(error);
+        state.results.set(key, { ok: false, text: error.status === 409 ? S.openAgentToAnswer : error.message });
+      } finally {
+        state.busy.delete(key);
+        void refresh();
+      }
+    };
+    if (!state.results.get(key)?.ok && canDecide()) {
+      if (canOperate()) {
+        actions.append(button(S.allowOnce, () => submit("allow_once"), "btn primary"));
+      }
+      actions.append(button(S.denyPermission, () => submit("deny"), "btn"));
+      for (const control of actions.children) control.disabled = state.busy.has(key);
+      card.append(actions);
+    }
+    const result = resultLine(key);
+    if (result) card.append(result);
+    return card;
+  });
+}
+
+function laterMenu(unit) {
+  if (!unit.laterRevision || !canDecide()) return null;
+  const key = `later:${cardKey(unit)}`;
+  const put = async (choice) => {
+    state.results.delete(key);
+    try {
+      const now = new Date();
+      const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 9);
+      await write("/api/decisions/later", {
+        id: unit.laterID,
+        revision: unit.laterRevision,
+        choice,
+        tomorrow: tomorrow.toISOString(),
+      });
+      await refresh();
+    } catch (error) {
+      if (error.auth) return lostAccess(error);
+      state.results.set(key, { text: error.message });
+      render();
+    }
+  };
+  const menu = el("div", "row");
+  if (unit.deferred) {
+    menu.append(button(S.returnNow, () => put(null), "btn ghost small"));
+  } else {
+    const options = el("details");
+    options.append(el("summary", "btn ghost small", S.later));
+    for (const [choice, label] of [["hour", S.oneHour], ["tomorrow", S.tomorrow], ["until_change", S.untilChange]]) {
+      options.append(button(label, () => put(choice), "btn ghost small"));
+    }
+    menu.append(options);
+  }
+  if (state.results.has(key)) menu.append(el("span", "flag", state.results.get(key).text));
+  return menu;
+}
+
+function outsideMenu(unit) {
+  const recheckLabel = unit.waitingOutside && unit.recheckAt
+    ? el("span", "meta", S.recheck + " · " + new Date(unit.recheckAt).toLocaleString()) : null;
+  if (!unit.canWaitOutside || unit.deferred || !canDecide()) return recheckLabel;
+  const box = el("div", "row");
+  const problem = el("span", "flag");
+  const save = async (control, waiting) => {
+    control.disabled = true;
+    try {
+      await write("/api/decisions/outside", { authority: unit.laterID, generation: unit.generation, waiting });
+      box.querySelector("details")?.removeAttribute("open");
+      await refresh();
+    } catch (error) {
+      if (error.auth) return lostAccess(error);
+      problem.textContent = error.message;
+    } finally { control.disabled = false; }
+  };
+  if (unit.waitingOutside) {
+    if (recheckLabel) box.append(recheckLabel);
+    box.append(button(S.returnNow, (event) => save(event.currentTarget, null), "btn small"));
+  } else {
+    const menu = el("details");
+    const form = el("form", "composer");
+    const date = el("input");
+    date.type = "datetime-local";
+    date.required = true;
+    const note = el("input");
+    note.maxLength = 1024;
+    const dateLabel = el("label", null, S.recheck);
+    dateLabel.append(date);
+    const noteLabel = el("label", null, S.outsideNote);
+    noteLabel.append(note);
+    const submit = el("button", "btn small", S.save);
+    submit.type = "submit";
+    form.append(dateLabel, noteLabel, submit);
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      save(submit, { recheck_at: new Date(date.value).toISOString(), note: note.value.trim() || null });
+    });
+    menu.append(el("summary", "btn ghost small", S.outside), form);
+    box.append(menu);
+  }
+  box.append(problem);
+  return box;
+}
+
 function unitCard(unit) {
-  if (state.layout === "compact") return compactRow(unit);
-  if (unit.type === "decision") return decisionCard(unit);
-  if (unit.type === "decided") return decidedCard(unit);
-  return workCard(unit);
+  const permissions = permissionCards(unit);
+  const card = state.layout === "compact" ? compactRow(unit)
+    : unit.type === "decision" ? decisionCard(unit)
+    : unit.type === "decided" ? decidedCard(unit)
+    : workCard(unit);
+  const later = unit.waitingOutside ? null : laterMenu(unit);
+  const outside = outsideMenu(unit);
+  const wake = S.snoozeWake[unit.snoozeWake];
+  if (!later && !outside && !permissions.length && !wake) return card;
+  const group = el("div", "permission-cards");
+  group.append(card, ...permissions);
+  if (wake) group.append(el("div", "meta", wake));
+  if (outside) group.append(outside);
+  if (later) group.append(later);
+  return group;
 }
 
 // ---- Lanes -------------------------------------------------------------
@@ -677,17 +1351,169 @@ function noteText(note) {
   return String(note.text || "");
 }
 
+function turnFilterControls() {
+  const controls = el("div", "seg turn-filters");
+  controls.setAttribute("role", "group");
+  controls.setAttribute("aria-label", S.yourTurn);
+  for (const [filter, label] of [
+    ["all", S.scopeAll], ["questions", S.questions], ["approvals", S.approvals], ["results", S.results],
+  ]) {
+    const option = button(label, () => {
+      if (state.turnFilter !== filter) clearOlderPreview();
+      state.turnFilter = filter;
+      const selected = findSelected(state.selected);
+      if (selected?.lane === "needsYou" && filter !== "all" && turnCategory(selected) !== filter) state.selected = null;
+      render();
+      document.querySelector(`.turn-filters [data-turn-filter="${filter}"]`)?.focus({ preventScroll: true });
+    });
+    option.dataset.turnFilter = filter;
+    option.setAttribute("aria-pressed", String(state.turnFilter === filter));
+    controls.append(option);
+  }
+  return controls;
+}
+
+function filterTurnLane(data) {
+  const matching = (units) => units?.filter((unit) => turnCategory(unit) === state.turnFilter);
+  return {
+    ...data,
+    groups: data.groups.map((group) => ({ ...group, units: matching(group.units) })).filter((group) => group.units.length),
+    older: matching(data.older),
+    overdue: matching(data.overdue),
+    deferred: matching(data.deferred),
+    account: matching(data.account),
+    waiting: matching(data.waiting),
+    cantAnswer: null,
+    fyi: null,
+  };
+}
+
+function openTurnBatch(units, label, stale = false) {
+  const cards = units.filter(u => u.triage).map(u => ({
+    target: u.triage, title: tx(u.title), waiting: u.canWaitOutside, canClose: u.staleClose,
+  }));
+  state.turnBatch = { cards, label, stale, selected: new Set(cards.map(c => c.target.authority)),
+    recheck: "", busy: false, receipts: new Map() };
+  render();
+}
+
+async function submitTurnBatch(batch, action) {
+  const cards = batch.cards.filter(c => batch.selected.has(c.target.authority) &&
+    (!batch.stale || (action === "snooze_project" ? c.target.project_revision : c.waiting)));
+  batch.busy = true;
+  render();
+  try {
+    for (let i = 0; i < cards.length; i += 8) {
+      const receipts = await write("/api/decisions/triage", { cards: cards.slice(i, i + 8).map(c => c.target), action });
+      if (state.turnBatch !== batch) return;
+      for (const receipt of receipts) batch.receipts.set(receipt.authority, receipt.error || S.triageSaved);
+    }
+  } catch (error) {
+    if (error.auth) return lostAccess(error);
+    batch.error = error.message;
+  } finally {
+    batch.busy = false;
+    if (state.turnBatch === batch) { await refresh(); render(); }
+  }
+}
+
+function turnBatchPanel(batch) {
+  const box = el("section", "composer");
+  box.append(el("strong", null, batch.label));
+  if (batch.receipts.size || batch.error) {
+    for (const card of batch.cards) {
+      const receipt = batch.receipts.get(card.target.authority);
+      if (receipt) box.append(el("div", "meta", card.title + " · " + receipt));
+    }
+    if (batch.error) box.append(el("div", "flag", batch.error));
+  } else {
+    const selectAll = batch.selected.size !== batch.cards.length;
+    box.append(button(selectAll ? S.selectAllCards : S.clearCards, () => {
+      batch.selected = new Set(selectAll ? batch.cards.map(c => c.target.authority) : []);
+      render();
+    }, "btn ghost small"));
+    for (const card of batch.cards) {
+      const label = el("label", "row");
+      const check = el("input");
+      check.type = "checkbox";
+      check.checked = batch.selected.has(card.target.authority);
+      check.onchange = () => {
+        if (check.checked) batch.selected.add(card.target.authority);
+        else batch.selected.delete(card.target.authority);
+        render();
+      };
+      label.append(check, el("span", null, card.title));
+      box.append(label);
+    }
+    const date = el("input");
+    date.type = "datetime-local";
+    date.value = batch.recheck;
+    date.oninput = () => { batch.recheck = date.value; };
+    const label = el("label", null, S.recheck);
+    label.append(date);
+    const picked = batch.cards.filter(c => batch.selected.has(c.target.authority));
+    const wait = button(S.outside, () => submitTurnBatch(batch, { waiting: {
+      recheck_at: (batch.recheck ? new Date(batch.recheck) : new Date(Date.now() + 30 * 86400000)).toISOString(),
+    } }), "btn small");
+    wait.disabled = !picked.some(c => c.waiting);
+    const snooze = button(S.snoozeProject, () => submitTurnBatch(batch, "snooze_project"), "btn small");
+    snooze.disabled = !picked.some(c => c.target.project_revision);
+    box.append(label, wait, snooze, el("small", null, S.projectReturns));
+    if (batch.stale) {
+      const close = button(S.staleClose, () => {
+        state.turnBatch = null;
+        loadOlder({ action: "preview_stale", cards: picked.filter(c => c.canClose).map(c => c.target) }, 0, true);
+      }, "btn small");
+      close.disabled = !picked.some(c => c.canClose) || Boolean(state.olderBatch);
+      box.append(close);
+    }
+  }
+  box.append(button(S.pairClose, () => { state.turnBatch = null; render(); }, "btn ghost small"));
+  if (batch.busy) for (const control of box.querySelectorAll("input,button")) control.disabled = true;
+  return box;
+}
+
+function renderTurnGroup(body, group) {
+  const project = group.project === TEND_PROJECT ? S.fromTend : group.project || S.noProject;
+  const hosts = new Map();
+  for (const unit of group.units) {
+    if (!hosts.has(unit.host)) hosts.set(unit.host, []);
+    hosts.get(unit.host).push(unit);
+  }
+  for (const [host, units] of hosts) {
+    const key = JSON.stringify([group.projectID ?? group.project, host]);
+    const label = [project, host].filter(Boolean).join(" · ");
+    const closed = state.collapsedTurn.has(key);
+    const header = el("div", "project");
+    const toggle = button(label + " (" + units.length + ")", () => {
+      if (closed) state.collapsedTurn.delete(key); else state.collapsedTurn.add(key);
+      render();
+    }, "btn ghost small", closed ? "right" : "down");
+    toggle.setAttribute("aria-expanded", String(!closed));
+    header.append(toggle);
+    if (units.some(u => u.triage) && canDecide()) {
+      const triage = button(S.triage, () => openTurnBatch(units, label), "btn ghost small");
+      triage.disabled = Boolean(state.turnBatch?.busy);
+      header.append(triage);
+    }
+    body.append(header);
+    if (!closed) for (const unit of units) body.append(unitCard(unit));
+  }
+}
+
 function renderLane(lane, data) {
   const [title, sub, empty] = LANE_WORDS[lane];
   // Anything to show, folded or not: Finished's count is its main list
   // only, so a lane of folded units is not empty.
-  const folded = [data.older, data.stale, data.olderDecided, ...Object.values(data.folds || {})].some((list) => list?.length);
-  const any = Boolean(data.count || data.groups.length || folded);
+  const folded = [data.older, data.olderDecided, ...Object.values(data.folds || {})].some((list) => list?.length);
+  const any = Boolean(data.count || data.groups.length || folded || data.deferred?.length || data.account?.length || data.waiting?.length);
   const section = el("section", `lane ${lane}${any ? " has-items" : ""} ${state.layout}`);
   section.setAttribute("aria-label", S[title]);
   const head = el("header", "lane-head");
   const count = laneCountText(lane, data);
   head.append(el("h2", null, S[title]), el("span", "count", count), el("span", "sub", S[sub]));
+  const filtered = lane === "needsYou" && state.turnFilter !== "all";
+  if (filtered) data = filterTurnLane(data);
   const body = el("div", "lane-body");
   const error = state.errors[lane === "needsYou" ? "decisions" : lane === "running" ? "fleet" : "history"];
   if (error) {
@@ -695,13 +1521,48 @@ function renderLane(lane, data) {
     line.append(icon("exclaim"), el("span", null, error));
     body.append(line);
   }
+  if (lane === "needsYou") {
+    if (state.board?.turnTargeting) {
+      const scope = el("div", "turn-filters");
+      const choices = [[S.mine, false], [S.allTurns(state.board.allTurn), true]];
+      for (const [label, all] of choices) {
+        const control = button(label, () => {
+          if (state.allTurns !== all) clearOlderPreview();
+          state.allTurns = all;
+          render();
+        }, "btn ghost small");
+        control.setAttribute("aria-pressed", String(state.allTurns === all));
+        scope.append(control);
+      }
+      body.append(scope);
+    }
+    const kept = keptNotices();
+    if (kept) body.append(kept);
+  }
   for (const note of data.notes) {
     const line = el("div", "lane-note quiet");
     line.append(el("span", null, noteText(note)));
     body.append(line);
   }
+  if (filtered && !data.groups.length && ![data.older, data.overdue, data.deferred, data.account, data.waiting].some((units) => units?.length)) {
+    body.append(el("div", "lane-empty", S.noMatchingDecisions));
+  }
+  if (lane === "needsYou" && state.turnBatch && canDecide()) body.append(turnBatchPanel(state.turnBatch));
   const several = data.groups.length > 1;
+  if (lane === "needsYou" && canDecide() && !state.turnBatch) {
+    const shown = [...data.groups.flatMap(g => g.units), ...(data.older || []).filter(u => !u.fyi)];
+    const stale = [...new Map([...shown, ...(data.overdue || [])]
+      .filter(u => u.stale && u.triage).map(u => [u.triage.authority, u])).values()];
+    if (state.olderBatch?.stale) body.append(olderBatch([]));
+    else if (stale.length) {
+      body.append(button(S.stalePrompt(stale.length), () => openTurnBatch(stale, S.staleTriage, true), "btn ghost small"));
+    }
+    if (shown.filter(u => u.triage).length > 1) {
+      body.append(button(S.selectCards, () => openTurnBatch(shown, S.yourTurn), "btn ghost small"));
+    }
+  }
   for (const group of data.groups) {
+    if (lane === "needsYou") { renderTurnGroup(body, group); continue; }
     if (several) {
       const header = el("div", "project");
       const system = group.project === TEND_PROJECT;
@@ -711,14 +1572,16 @@ function renderLane(lane, data) {
     for (const unit of group.units) body.append(unitCard(unit));
   }
   // "Nothing needs you" only when every queue was read whole.
-  if (!any && !error && !(lane === "needsYou" && state.board?.partial)) body.append(el("div", "lane-empty", S[empty]));
+  if (!filtered && !any && !error && !(lane === "needsYou" && state.board?.partial)) body.append(el("div", "lane-empty", S[empty]));
   // The group, or only what the last Close all did once it emptied the
   // group: that report stays until the person dismisses it.
   if (data.cantAnswer?.count) body.append(cantAnswerSection(data.cantAnswer));
-  else if (state.results.has(CANT_ANSWER_KEY)) body.append(cantAnswerReport());
-  const fold = (list, open, show, hide, toggle) => {
+  else if (lane === "needsYou" && !filtered && state.results.has(CANT_ANSWER_KEY)) body.append(cantAnswerReport());
+  const fyi = lane === "needsYou" ? fyiSection(data.fyi) : null;
+  if (fyi) body.append(fyi);
+  const fold = (list, open, show, hide, toggle, count = list?.length) => {
     if (!list?.length) return;
-    body.append(button(open ? hide : show(list.length), () => {
+    body.append(button(open ? hide : show(count), () => {
       toggle();
       render();
     }, "btn ghost small fold"));
@@ -728,8 +1591,41 @@ function renderLane(lane, data) {
   const open = state.folds[lane];
   fold(data.folds?.helpers, open.helpers, S.foldHelpers, S.hideHelpers, () => (open.helpers = !open.helpers));
   fold(data.folds?.empty, open.empty, S.foldEmpty, S.hideEmpty, () => (open.empty = !open.empty));
-  fold(data.older, open.older, S.olderCount, S.hideOlder, () => (open.older = !open.older));
-  fold(data.folds?.stale || data.stale, open.stale, S.staleCount, S.hideStale, () => (open.stale = !open.stale));
+  // One "Earlier" row: everything idle over a day, folded, never closed.
+  if (lane === "needsYou") {
+    if (state.board?.olderSuggestions && canDecide() && state.route === "home") {
+      const offer = olderSuggestion(data.older || []);
+      if (offer) body.append(offer);
+    }
+    fold(data.older, open.older, S.olderCount, S.hideOlder, () => (open.older = !open.older));
+    if (state.board?.bulkOlder && !state.olderBatch?.stale && ((open.older && data.older?.length && canDecide()) || state.olderBatch)) {
+      body.append(olderBatch(data.older || []));
+    }
+    if (state.board?.dismissSeen && canDecide() && state.route === "home") {
+      const row = dismissSeenRow(data.older || []);
+      if (row) body.append(row);
+    }
+    const deferred = data.deferred || [];
+    const overdue = data.overdue || [];
+    if (deferred.length || overdue.length) {
+      body.append(button(open.deferred ? S.hideDeferred : S.deferredCount(deferred.length + overdue.length), () => {
+        open.deferred = !open.deferred;
+        render();
+      }, "btn ghost small fold"));
+      if (open.deferred) {
+        for (const [word, cards] of [[S.overdue, overdue], [S.later, deferred]]) {
+          if (cards.length) {
+            body.append(el("div", "project", word));
+            for (const card of cards) body.append(unitCard(card));
+          }
+        }
+      }
+    }
+    fold(data.waiting, open.waiting, S.waitingCount, S.hideWaiting, () => (open.waiting = !open.waiting));
+    fold(data.account, open.account, S.accountCount, S.hideAccount, () => (open.account = !open.account));
+  } else {
+    fold(data.older, open.older, S.earlierCount, S.hideEarlier, () => (open.older = !open.older), data.earlier ?? data.older?.length);
+  }
   // Decided history, apart from the work units' rows.
   fold(data.folds?.olderDecided || data.olderDecided, open.olderDecided, S.olderDecidedCount, S.hideOlderDecided, () => (open.olderDecided = !open.olderDecided));
   if (lane === "finished" && data.folds?.reviewed?.length) {
@@ -743,8 +1639,50 @@ function renderLane(lane, data) {
       render();
     }, "btn ghost small fold"));
   }
-  section.append(head, body);
+  section.append(head);
+  if (lane === "needsYou") section.append(turnFilterControls());
+  section.append(body);
   return section;
+}
+
+// ---- FYI (C1-A) ------------------------------------------------------------
+
+/// What the person is told, not asked: below Your turn's decisions, outside
+/// its number. Each row reads like a question but has only Seen.
+function fyiSection(group) {
+  const units = (group?.units || []).filter((unit) => !state.seen.has(cardKey(unit)));
+  const hidden = (group?.units?.length || 0) - units.length;
+  const count = Math.max(units.length, (group?.count || 0) - hidden);
+  if (!count) return null;
+  const box = el("div", "fyi-group");
+  box.setAttribute("aria-label", S.fyi);
+  const head = el("div", "project fyi-head");
+  head.append(el("span", null, S.fyi), el("span", "n", String(count)), el("span", "sub", S.fyiNote));
+  box.append(head);
+  for (const unit of units) box.append(unitCard(unit));
+  if (count > units.length) box.append(el("div", "lane-note quiet", S.fyiMore(count - units.length)));
+  return box;
+}
+
+/// Seen: tendd records who saw it and completes it, on its own host. The
+/// row leaves at once; a refusal is said on the row, in the server's words.
+async function markSeen(unit) {
+  const key = cardKey(unit);
+  state.busy.add(key);
+  state.results.delete(key);
+  render();
+  try {
+    await write("/api/decisions/seen", seenPayload(unit));
+    state.seen.add(key);
+    if (state.selected === selectionKey(unit)) state.selected = null;
+    setTimeout(refresh, 400);
+  } catch (error) {
+    if (error.auth) return lostAccess(error);
+    state.results.set(key, { ok: false, text: error.message });
+  } finally {
+    state.busy.delete(key);
+    render();
+  }
 }
 
 // ---- Can't be answered (docs/proposals/STALE_QUESTIONS.md) ---------------
@@ -817,6 +1755,162 @@ function cantAnswerReport() {
   return box;
 }
 
+/// "Dismiss seen": fold the Older cards shown until they change, with a
+/// receipt per card and Undo. Nothing is answered or closed.
+function dismissSeenRow(older) {
+  const current = state.dismissSeen;
+  const targets = older
+    .filter((unit) => unit.laterID && unit.laterRevision)
+    .map((unit) => ({ kind: "card", id: unit.laterID, revision: unit.laterRevision }));
+  if (!targets.length && !current) return null;
+  const box = el("div", "dismiss-seen");
+  if (current?.outcome) {
+    const outcome = current.outcome;
+    const line = el("p", "result ok");
+    line.setAttribute("role", "status");
+    line.append(icon("check"), el("span", null, outcome.restored
+      ? S.dismissRestored(outcome.restored)
+      : S.dismissedSeen(outcome.dismissed, outcome.kept)));
+    box.append(line);
+    const list = el("ul", "dismiss-receipts");
+    for (const item of outcome.items || []) {
+      const word = { dismissed: S.receiptDismissed, kept: S.receiptKept, restored: S.receiptRestored }[item.status] || item.status;
+      list.append(el("li", null, `${word} · ${item.title || item.id}${item.reason ? ` — ${item.reason}` : ""}`));
+    }
+    box.append(list);
+    if (outcome.batch) box.append(button(S.undo, () => runDismissSeen({ action: "undo", batch: outcome.batch }), "btn small ghost"));
+  }
+  if (current?.error) box.append(el("p", "result error", current.error));
+  if (targets.length) {
+    const action = button(current?.busy ? S.sending : S.dismissSeen(targets.length),
+      () => runDismissSeen({ action: "dismiss", targets }), "btn small ghost");
+    action.disabled = current?.busy === true;
+    box.append(action);
+  }
+  return box;
+}
+
+async function runDismissSeen(request) {
+  if (state.dismissSeen?.busy) return;
+  state.dismissSeen = { busy: true };
+  render();
+  try {
+    state.dismissSeen = { outcome: await write("/api/home/dismiss-seen", request) };
+  } catch (error) {
+    if (error.auth) return lostAccess(error);
+    state.dismissSeen = { error: error.message };
+  }
+  render();
+  refresh();
+}
+
+function clearOlderPreview() {
+  if (!state.turnBatch?.busy) state.turnBatch = null;
+  if (state.olderBatch && state.olderBatch.request.action !== "confirm") state.olderBatch = null;
+}
+
+function olderSuggestion(older) {
+  if (older.length < 5) { state.olderSuggestion = null; return null; }
+  const selection = older.map(({ host, id }) => ({ host, id }));
+  const key = JSON.stringify([new Date().toDateString(), selection, older.map((unit) => unit.generation)]);
+  if (state.olderSuggestion?.key !== key) {
+    const offer = { key, selection };
+    state.olderSuggestion = offer;
+    write("/api/decisions/older", { action: "suggest", selection }).then((outcome) => {
+      if (state.olderSuggestion !== offer || !canDecide()) return;
+      const count = (outcome.hosts || []).flatMap((host) => host.items).filter((item) => item.status === "eligible").length;
+      if (count >= 5) {
+        Object.assign(offer, { count, outcome });
+        if (!composing()) render();
+      }
+    }).catch((error) => { if (error.auth) lostAccess(error); });
+  }
+  const offer = state.olderSuggestion;
+  if (!offer.count || state.olderBatch) return null;
+  return button(S.safeOlder(offer.count), () => {
+    state.olderBatch = { request: { action: "preview", selection }, outcome: offer.outcome, excluded: 0 };
+    offer.count = 0;
+    render();
+  }, "btn ghost small");
+}
+
+function olderBatch(older) {
+  const box = el("div", "older-batch");
+  const selection = older.map(({ host, id }) => ({ host, id }));
+  const batch = state.olderBatch;
+  if (!batch) {
+    box.append(button(S.olderPreview(older.length), () => loadOlder({ action: "preview", selection }), "btn ghost small"));
+    return box;
+  }
+  if (batch.busy) {
+    box.append(el("p", "lane-note", S.loading));
+    return box;
+  }
+  const outcome = batch.outcome;
+  if (batch.stale) box.append(el("strong", null, S.staleReview));
+  const isPreview = batch.request.action !== "confirm";
+  if (batch.error) box.append(el("p", "lane-note", batch.error));
+  const items = [];
+  for (const host of outcome?.hosts || []) {
+    const shown = isPreview && !batch.stale ? host.items.filter((item) => item.status === "eligible") : host.items;
+    if (!shown.length) continue;
+    const counts = Object.keys(S.olderKinds).flatMap((kind) => {
+      const n = shown.filter((item) => item.kind === kind).length;
+      return n ? [`${S.olderKinds[kind]} (${n})`] : [];
+    });
+    box.append(el("strong", "project", `${host.host} · ${counts.join(" · ")}`));
+    const rows = el("ul", "older-receipts");
+    for (const item of shown) {
+      if (isPreview && item.status === "eligible") {
+        items.push({ host: host.host, node_id: host.node_id, item: { id: item.id, kind: item.kind, generation: item.generation } });
+      }
+      const receipt = [item.title || item.id, item.title ? item.id : null,
+        isPreview && !batch.stale ? null : S.olderStatuses[item.status], item.reason].filter(Boolean);
+      rows.append(el("li", null, receipt.join(" · ")));
+    }
+    box.append(rows);
+  }
+  if (outcome) {
+    const summary = isPreview ? S.olderExcluded(outcome.kept) : S.olderReport(outcome.removed, outcome.kept + batch.excluded, outcome.unconfirmed);
+    box.append(el("p", "lane-note", summary));
+  }
+  const actions = el("div", "row");
+  if (isPreview && items.length && outcome?.confirmation && canDecide()) {
+    actions.append(button(S.olderApply(items.length), () => loadOlder({
+      action: "confirm", items, confirmation: outcome.confirmation,
+    }, outcome.kept, batch.stale), "btn small"));
+  }
+  if (!isPreview && (batch.error || outcome?.unconfirmed > 0) && canDecide()) {
+    actions.append(button(S.retry, () => loadOlder(batch.request, batch.excluded, batch.stale), "btn small"));
+  }
+  actions.append(button(isPreview ? S.cancel : S.dismissReport, () => {
+    state.olderBatch = null;
+    render();
+  }, "btn ghost small"));
+  box.append(actions);
+  return box;
+}
+
+async function loadOlder(request, excluded = 0, stale = false) {
+  if (!canDecide()) return;
+  const batch = { request, excluded, stale, busy: true };
+  state.olderBatch = batch;
+  render();
+  try {
+    const outcome = await write("/api/decisions/older", request);
+    if (state.olderBatch !== batch) return;
+    batch.outcome = outcome;
+    if (request.action === "confirm") setTimeout(refresh, 400);
+  } catch (error) {
+    if (state.olderBatch !== batch) return;
+    if (error.auth) return lostAccess(error);
+    batch.error = request.action === "confirm" && !error.status ? S.olderLost : error.message;
+  } finally {
+    batch.busy = false;
+    render();
+  }
+}
+
 function cantAnswerRow(unit) {
   const key = cardKey(unit);
   const busy = state.busy.has(key);
@@ -878,12 +1972,14 @@ function renderBacklog(records) {
   for (const record of records) {
     const card = el("article", "card backlog-card");
     const key = `backlog:${record.workspace}/${record.work}`;
+    card.dataset.id = `backlog:${record.workspace ?? ""}/${record.work}`;
     const top = el("div", "title-row");
     top.append(el("div", "e-title", record.title || record.work));
     if (record.priority != null) top.append(el("span", "pill", `P${record.priority}`));
     card.append(top);
     if (record.line) card.append(el("div", "headline", record.line));
-    card.append(el("div", "meta", [record.workspace, record.pipeline, record.external].filter(Boolean).join(" · ")));
+    const project = record.workspace ? `${S.projectLabel} · ${record.workspace}` : null;
+    card.append(el("div", "meta", [project, record.pipeline, record.external].filter(Boolean).join(" · ")));
     if (canWrite() && state.data.access?.capabilities?.work_start) {
       const row = el("div", "row");
       const start = button(S.start, async () => {
@@ -915,12 +2011,31 @@ function renderBacklog(records) {
   return section;
 }
 
+function renderScheduled(records) {
+  const section = el("section", `lane scheduled ${state.layout}`);
+  section.setAttribute("aria-label", S.scheduled);
+  const head = el("header", "lane-head");
+  head.append(el("h2", null, S.scheduled), el("span", "count", String(records.length)),
+    el("span", "sub", S.scheduledSub));
+  const body = el("div", "lane-body");
+  for (const record of records) {
+    const card = el("article", "card");
+    const detail = record.state === "waiting"
+      ? S.scheduleWait[record.wait] || S.scheduleState.waiting
+      : S.scheduleState[record.state] || S.scheduleState.waiting;
+    card.append(el("div", "e-title", record.title || record.id), el("div", "meta", detail));
+    body.append(card);
+  }
+  section.append(head, body);
+  return section;
+}
+
 // ---- Review (FleetReviewView.swift) -------------------------------------
 
 const SCOPES = [["today", "scopeToday"], ["day", "scopeDay"], ["week", "scopeWeek"], ["all", "scopeAll"]];
 /// Three ways through the same results (FleetReviewMode); the Mac's
 /// default is the digest.
-const REVIEW_MODES = [["digest", "rvModeDigest", "list"], ["cards", "rvModeCards", "stack"], ["inbox", "rvModeInbox", "tray"]];
+const REVIEW_MODES = [["digest", "rvModeDigest", "list"], ["cards", "rvModeCards", "stack"], ["inbox", "rvModeList", "tray"]];
 const REVIEW_MODE_KEY = "tend.home.review.mode";
 
 /// Review counts every finished result, whatever Home's host and project
@@ -1105,7 +2220,7 @@ function reviewBlock(title, ...content) {
   return block;
 }
 
-/// Looks Good, Later, Send Back and Open, with their keys
+/// Mark reviewed, Later, Send Back and Open, with their keys
 /// (FleetReviewButtons), and the reply when Send Back is open.
 function reviewButtons(unit) {
   const key = `reviewed:${unit.id}`;
@@ -1117,7 +2232,7 @@ function reviewButtons(unit) {
   };
   row.append(hint(button(S.rvLater, () => reviewActions.later(unit), "btn", "clock"), "H"));
   if (canWrite()) {
-    const back = hint(button(S.sendBack, () => {
+    const back = hint(button(S.sendFeedback, () => {
       state.review.sendingBack = !state.review.sendingBack;
       renderReviewSheet();
     }, "btn", "uturn"), "R");
@@ -1132,7 +2247,7 @@ function reviewButtons(unit) {
   }
   row.append(el("span", "spacer"));
   if (canMarkReviewed()) {
-    const good = hint(button(S.looksGood, () => reviewActions.looksGood(unit), "btn primary", "check"), "E");
+    const good = hint(button(S.markReviewed, () => reviewActions.looksGood(unit), "btn primary", "check"), "E");
     good.disabled = state.busy.has(key);
     row.append(good);
   }
@@ -1263,7 +2378,7 @@ function reviewDigest(queue) {
         renderReviewSheet();
       }, "btn ghost small"),
       el("span", "spacer"),
-      button(S.rvMarkSelected, () => {
+      button(S.markReviewed, () => {
         state.review.checked = new Set();
         checked.forEach(reviewActions.looksGood);
       }, "btn primary small"),
@@ -1296,8 +2411,8 @@ function digestRow(unit) {
   line.append(text, el("span", "when", when(unit.since)));
   if (canMarkReviewed()) {
     const good = button("", () => reviewActions.looksGood(unit), "btn ghost icon-only", "check");
-    good.title = S.looksGood;
-    good.setAttribute("aria-label", `${S.looksGood}: ${tx(unit.title)}`);
+    good.title = S.markReviewed;
+    good.setAttribute("aria-label", `${S.markReviewed}: ${tx(unit.title)}`);
     good.disabled = state.busy.has(key);
     line.append(good);
   }
@@ -1322,7 +2437,7 @@ function digestRow(unit) {
   return row;
 }
 
-/// The review keys (FleetReviewKey): E or L Looks Good, H Later, J/K next
+/// The review keys (FleetReviewKey): E or L Mark reviewed, H Later, J/K next
 /// and previous, R Send Back, O or Return Open; the arrows and Space do the
 /// same. Typing in a field and modified keys are left alone.
 function reviewKey(event) {
@@ -1458,10 +2573,11 @@ function findWhere(board, match) {
     const data = board.lanes[lane];
     for (const group of data.groups) for (const unit of group.units) if (match(unit)) return unit;
     for (const unit of data.older) if (match(unit)) return unit;
-    for (const unit of data.stale || []) if (match(unit)) return unit;
     for (const unit of data.olderDecided || []) if (match(unit)) return unit;
     for (const list of Object.values(data.folds || {})) for (const unit of list) if (match(unit)) return unit;
     for (const unit of data.cantAnswer?.units || []) if (match(unit)) return unit;
+    for (const unit of data.fyi?.units || []) if (match(unit)) return unit;
+    for (const unit of [...(data.deferred || []), ...(data.account || []), ...(data.waiting || [])]) if (match(unit)) return unit;
   }
   return null;
 }
@@ -1552,7 +2668,7 @@ function replyComposer(unit, key, target) {
     area.maxLength = 16384;
     area.placeholder = target.kind === "answer" ? S.yourAnswer : S.nextInstruction;
     area.value = draft?.text || "";
-    const send = button(target.kind === "answer" ? S.answerVerb : S.sendBack, () => sendToPane(target, area.value, key, unit.id), "btn primary");
+    const send = button(target.kind === "answer" ? S.answerVerb : S.sendFeedback, () => sendToPane(target, area.value, key, unit.id), "btn primary");
     // A draft being sent is frozen (FleetReplyDraft.pending).
     area.disabled = state.busy.has(key);
     const sync = () => (send.disabled = !area.value.trim() || state.busy.has(key));
@@ -1659,7 +2775,237 @@ async function steerWork(identity, text, key) {
   }
 }
 
+// ---- A result's changes (APPROACHABLE P3) ------------------------------
+
+/// The decisions that belong to a task (the Mac's TaskResult.decisions): one
+/// naming a Work belongs to that Work only, on one of its hosts (this host
+/// for a Work with no agents left), in its workspace when it names one and
+/// otherwise only when one of its agents asked; one naming none belongs to
+/// the task whose agent asked it.
+export function taskDecisions(unit, decisions) {
+  const people = [...(unit.agents || []), ...(unit.helpers || [])];
+  const sessions = new Set(people.filter((a) => a.session).map((a) => `${a.host}\n${a.session}`));
+  const hosts = new Set(unit.hosts?.length ? unit.hosts : people.map((a) => a.host).filter(Boolean));
+  const source = unit.source?.kind === "work" ? unit.source : null;
+  return decisions.filter((d) => {
+    if (d.type !== "decision" || d.unanswerable) return false;
+    const mine = Boolean(d.askerSession) && sessions.has(`${d.host}\n${d.askerSession}`);
+    if (!d.work?.work) return mine;
+    if (!source || String(source.work) !== d.work.work) return false;
+    if (!(hosts.size ? hosts.has(d.host) : !d.remote)) return false;
+    return d.work.workspace ? d.work.workspace === String(source.workspace || "") : mine;
+  });
+}
+
+/// Every decision, whatever Home's host and project filters hide: a task
+/// on screen keeps its own. Built once per read.
+let unfiltered = { key: null, decisions: [] };
+function allDecisions() {
+  const key = state.data.server || state.data.decisions;
+  if (unfiltered.key !== key || unfiltered.generation !== state.generation) {
+    const found = [];
+    findWhere(currentBoard({ filtered: false }), (unit) => {
+      if (unit.type === "decision") found.push(unit);
+      return false;
+    });
+    unfiltered = { key, generation: state.generation, decisions: found };
+  }
+  return unfiltered.decisions;
+}
+
+/// Reasons a second read can fix.
+const TRANSIENT = new Set(["busy", "timed_out", "host_unreachable"]);
+
+function evidenceKey(unit) {
+  return `${unit.host}\n${unit.id}`;
+}
+
+/// Another host's diff is read only while this page may control it.
+function evidenceAllowed(unit) {
+  return !unit.remote || unit.control !== false;
+}
+
+/// The boxes on screen showing a review's changes, refilled in place when
+/// its read lands: never a whole render under a composer being typed in.
+const evidenceBoxes = new Map();
+
+function refillEvidence(key) {
+  for (const [box, { unit, autoLoad }] of evidenceBoxes.get(key) || []) fillChanges(box, unit, autoLoad);
+}
+
+async function loadEvidence(unit, openIn = null) {
+  const key = evidenceKey(unit);
+  const entry = state.evidence.get(key);
+  if (entry?.loading || entry?.data) return;
+  const epoch = state.accessEpoch;
+  const token = {};
+  state.evidence.set(key, { loading: true, token, openIn: openIn ?? entry?.openIn ?? null });
+  refillEvidence(key);
+  const host = unit.remote ? `?host=${encodeURIComponent(unit.host)}` : "";
+  let next;
+  try {
+    const data = await read(`/api/decisions/reviews/${encodeURIComponent(unit.id)}/evidence${host}`);
+    next = { data };
+  } catch (error) {
+    // A superseded read is nobody's answer, a refusal included.
+    if (epoch !== state.accessEpoch || state.evidence.get(key)?.token !== token) return;
+    if (error.auth && error.status === 401) return lostAccess(error);
+    next = { error: error.message };
+  }
+  // Access changed, the read was replaced or the host left control while
+  // it was read: what came back is not shown.
+  if (epoch !== state.accessEpoch || state.evidence.get(key)?.token !== token) return;
+  const current = allDecisions().find((d) => evidenceKey(d) === key);
+  if (!current || !evidenceAllowed(current)) {
+    state.evidence.delete(key);
+    return refillEvidence(key);
+  }
+  state.evidence.set(key, { ...next, openIn: state.evidence.get(key)?.openIn ?? null });
+  refillEvidence(key);
+}
+
+/// Keep only the diffs of reviews still listed and still readable here:
+/// another host that left control mode takes its diffs with it, shown or not.
+function pruneEvidence() {
+  if (!state.evidence.size) return;
+  const keep = new Set(allDecisions().filter(evidenceAllowed).map(evidenceKey));
+  for (const key of [...state.evidence.keys()]) {
+    if (keep.has(key)) continue;
+    state.evidence.delete(key);
+    refillEvidence(key);
+  }
+}
+
+function retryEvidence(unit) {
+  state.evidence.delete(evidenceKey(unit));
+  loadEvidence(unit);
+}
+
+/// What a reported result changed, from the host that holds it: a summary
+/// line with where it was read, then on request the files and the patch.
+/// Paths and the patch are text, never markup.
+export function resultChanges(unit, autoLoad = true) {
+  const box = el("div", "result-changes");
+  const key = evidenceKey(unit);
+  if (!evidenceBoxes.has(key)) evidenceBoxes.set(key, new Map());
+  evidenceBoxes.get(key).set(box, { unit, autoLoad });
+  fillChanges(box, unit, autoLoad);
+  if (autoLoad && !state.evidence.has(key) && evidenceAllowed(unit)) queueMicrotask(() => loadEvidence(unit));
+  return box;
+}
+
+function fillChanges(box, unit, autoLoad) {
+  const key = evidenceKey(unit);
+  if (!evidenceAllowed(unit)) {
+    state.evidence.delete(key);
+    box.replaceChildren(el("div", "sub", S.changesObserveOnly));
+    return;
+  }
+  const entry = state.evidence.get(key);
+  const surface = autoLoad ? "detail" : "board";
+  const retry = () => button(S.tryAgain, () => retryEvidence(unit), "btn small ghost");
+  if (!entry && !autoLoad) {
+    box.replaceChildren(button(S.reviewChanges, () => loadEvidence(unit, surface), "btn small", "diff"));
+    return;
+  }
+  if (!entry || entry.loading) {
+    box.replaceChildren(el("div", "sub", S.readingChanges));
+    return;
+  }
+  if (entry.error) {
+    const row = el("div", "row");
+    row.append(el("span", "sub", S.changesFailed(entry.error)), retry());
+    box.replaceChildren(row);
+    return;
+  }
+  const data = entry.data || {};
+  if (data.status !== "available") {
+    const row = el("div", "row");
+    row.append(el("span", "sub", String(data.message || data.reason || "")));
+    if (TRANSIENT.has(data.reason)) row.append(retry());
+    box.replaceChildren(row);
+    return;
+  }
+  const nodes = [];
+  const summary = data.summary || {};
+  const line = el("div", "row");
+  line.append(icon("diff"), el("span", "summary", S.changesSummary(summary.files || 0, summary.added || 0, summary.deleted || 0)));
+  if (summary.binary) line.append(el("span", "sub", S.changesBinary(summary.binary)));
+  const open = entry.openIn === surface;
+  line.append(button(open ? S.hideChanges : S.reviewChanges, () => {
+    entry.openIn = open ? null : surface;
+    refillEvidence(key);
+  }, "btn small"));
+  const host = String(data.host || unit.host);
+  const source = data.patch_digest ? S.filedPatch(host, String(data.patch_digest).slice(0, 12))
+    : `${S.noBoundPatch} · ${S.changesSource(host, String(data.revision || "").slice(0, 12))}`;
+  nodes.push(line, el("div", "sub", source));
+  if (data.checkout_name) nodes.push(el("div", "sub", S.reviewCheckout(String(data.checkout_name))));
+  if (data.private_paths_omitted) nodes.push(el("div", "sub", S.changesPrivateOmitted(data.private_paths_omitted)));
+  if (open) {
+    const files = el("ul", "change-files");
+    for (const file of data.files || []) {
+      const row = el("li");
+      const name = file.old_path ? `${file.old_path} → ${file.path}` : String(file.path || "");
+      row.append(el("span", "st", String(file.status || "")), el("span", "path", name));
+      const counts = el("span", "counts");
+      if (file.added != null || file.deleted != null) counts.textContent = `+${file.added ?? 0} −${file.deleted ?? 0}`;
+      row.append(counts);
+      files.append(row);
+    }
+    nodes.push(files);
+    if (data.files_omitted) nodes.push(el("div", "sub", S.changesFilesOmitted(data.files_omitted)));
+    nodes.push(el("pre", "patch", String(data.diff || "")));
+    if (data.truncated) nodes.push(el("div", "sub", S.changesTruncated));
+  }
+  box.replaceChildren(...nodes);
+}
+
+function blockerAction(unit, agent, { note, permission } = {}) {
+  const action = blockerHandoff(agent, { note, permission });
+  const box = el("div", "blocker-handoff");
+  box.append(el("p", "sub", S[action]));
+  const canOpenPane = agent?.pane && !agent.remote && canWrite();
+  if (canOpenPane) {
+    const open = el("a", "btn primary", S.openPane);
+    open.href = paneLink(agent);
+    box.append(open);
+  }
+  // Explore can show local output and send text. Terminal menus and
+  // provider-owned prompts still need a client that can operate them.
+  if (!canOpenPane || (action !== "answerAgentQuestion" && action !== "inspectBlockedAgent")) {
+    const address = agent
+      ? blockerTarget(agent.host, agent.session, agent.targetSocket, agent.targetPane)
+      : blockerTarget(unit.host, unit.source?.workspace, unit.source?.work);
+    if (address) {
+      box.append(el("p", "sub", S.useTargetHost));
+      const input = el("input", "blocker-target");
+      input.value = address;
+      input.readOnly = true;
+      input.spellcheck = false;
+      input.setAttribute("aria-label", S.copyTarget);
+      const status = el("span", "sub");
+      status.setAttribute("role", "status");
+      const copy = button(S.copyTarget, async () => {
+        try {
+          await navigator.clipboard.writeText(address);
+          status.textContent = S.targetCopied;
+        } catch {
+          input.focus();
+          input.select();
+          status.textContent = S.selectAndCopyTarget;
+        }
+      }, "btn small");
+      const row = el("div", "row");
+      row.append(input, copy, status);
+      box.append(row);
+    }
+  }
+  return box;
+}
+
 function renderInspector() {
+  evidenceBoxes.clear();
   const box = $("inspector");
   const unit = findSelected(state.selected);
   if (!unit) {
@@ -1673,7 +3019,15 @@ function renderInspector() {
   if (unit.type === "decided") return renderDecidedDetail(box, unit);
   const head = el("div", "ins-head");
   const titles = el("div", "titles");
-  titles.append(el("h2", null, tx(unit.title)), el("div", "sub", [unit.project, unit.host].filter(Boolean).join(" · ")));
+  if (unit.source?.kind === "work") {
+    titles.append(el("div", "sub", `${S.projectLabel} · ${unit.source.workspace}`),
+      el("h2", null, tx(unit.title)));
+  } else {
+    titles.append(el("h2", null, tx(unit.title)), el("div", "sub", [unit.project, unit.host].filter(Boolean).join(" · ")));
+  }
+  if (unit.lane === "finished") {
+    titles.append(el("div", "sub", [S.statusFinished, unit.reviewed ? S.reviewed : null].filter(Boolean).join(" · ")));
+  }
   const close = button("", () => select(null), "btn icon-only", "xmark");
   close.setAttribute("aria-label", S.close);
   head.append(titles, close);
@@ -1684,33 +3038,88 @@ function renderInspector() {
   const text = headlineText(unit);
   if (text) now.append(el("div", "text", text));
   const key = `reply:${unit.id}`;
-  const target = canWrite() ? replyTarget(unit) : null;
-  const replyable = Boolean(target);
+  const focus = "focus" in unit ? unit.focus : unit.agents?.[0];
+  const identity = workIdentity(unit);
+  if (state.board?.turnTargeting && identity && !unit.remote && canWrite()) {
+    const assignKey = `assign:${unit.id}`;
+    const assign = button(S.assignMe, async () => {
+      if (state.busy.has(assignKey)) return;
+      state.busy.add(assignKey);
+      render();
+      try {
+        await write("/api/home/assign-self", identity);
+        state.results.set(assignKey, { ok: true, text: S.assignedMe });
+        refresh();
+      } catch (error) {
+        state.results.set(assignKey, { ok: false, text: error.message });
+      } finally {
+        state.busy.delete(assignKey);
+        render();
+      }
+    }, "btn small");
+    assign.disabled = state.busy.has(assignKey);
+    if (!state.results.get(assignKey)?.ok) now.append(assign);
+    const feedback = resultLine(assignKey);
+    if (feedback) now.append(feedback);
+  }
+  const permission = Boolean(unit.providerApprovals?.length);
+  const action = blockerHandoff(focus, { note: text || "", permission });
+  const providerWait = action === "reviewAgentPermission" || action === "respondInAgent";
+  const target = canWrite() && !providerWait ? replyTarget(unit) : null;
+  now.append(...permissionCards(unit));
   const paneLinks = Boolean(state.data.access);
   const reply = replyComposer(unit, key, target);
   if (reply) now.append(reply);
   const result = resultLine(key);
   if (result) now.append(result);
-  if (unit.pane && !unit.remote && paneLinks) {
+  const inlinePermission = permission && canOperate()
+    && unit.providerApprovals.every((item) => state.results.get(`provider-permission:${item.id}`)?.ok !== false);
+  if (unit.lane === "needsYou" && !target && !inlinePermission) {
+    now.append(blockerAction(unit, focus, { note: text || "", permission }));
+  } else if (unit.pane && !unit.remote && paneLinks) {
     const row = el("div", "row");
-    const open = el("a", replyable ? "btn" : "btn primary", unit.lane === "needsYou" && !replyable ? S.answerInPane : S.openPane);
+    const open = el("a", target ? "btn" : "btn primary", S.openPane);
     open.href = paneLink(unit);
     row.append(open);
     now.append(row);
   }
-  // Looks Good: the review mark the Mac records, for a finished unit the
+  // Mark reviewed: the review mark the Mac records, for a finished unit the
   // daemon's board knows.
   if (state.board?.server && unit.lane === "finished" && !unit.reviewed && canMarkReviewed()) {
     const row = el("div", "row end");
     const key = `reviewed:${unit.id}`;
-    row.append(button(S.looksGood, () => markReviewed(unit, key), "btn ghost", "check"));
+    row.append(button(S.markReviewed, () => markReviewed(unit, key), "btn ghost", "check"));
     const line = resultLine(key);
     now.append(row);
     if (line) now.append(line);
   }
   body.append(now);
+  for (const run of unit.runs || []) {
+    const section = el("section");
+    const heading = run.generation == null ? S.runLabel : `${S.runLabel} · ${run.generation}`;
+    section.append(el("div", "section-label", heading));
+    const details = el("dl", "run-details");
+    for (const [label, value] of [[S.hostLabel, run.host], [S.checkoutLabel, run.checkout],
+      [S.branchLabel, run.branch], [S.terminalLabel, run.terminals?.join(", ")]]) {
+      if (value) details.append(el("dt", null, label), el("dd", null, value));
+    }
+    section.append(details);
+    body.append(section);
+  }
   const steer = steerComposer(unit);
   if (steer) body.append(steer);
+
+  // The task's own questions and reported results, each with what it
+  // changed: the result next to the conversation.
+  const mine = taskDecisions(unit, allDecisions());
+  if (mine.length) {
+    const result = el("section");
+    result.append(el("div", "section-label", S.result));
+    for (const decision of mine) {
+      result.append(decisionCard(decision, false, "task", true));
+    }
+    body.append(result);
+  }
 
   const stages = el("section");
   stages.append(el("div", "section-label", S.stages));
@@ -1743,7 +3152,11 @@ function renderInspector() {
       const mark = logo(agent.product);
       if (mark) row.append(mark);
       row.append(el("span", "owner", agent.owner || agent.name || agent.kind || "agent"), el("span", "st", agent.status ? tx(agent.status) : S.stateLabels[agent.state] || agent.state || ""));
-      if (agent.pane && !agent.remote && paneLinks) {
+      if (unit.lane === "needsYou" && agent.needsAttention
+          && (agent.host !== focus?.host || agent.session !== focus?.session)) {
+        agents.append(row, blockerAction(unit, agent));
+        continue;
+      } else if (agent.pane && !agent.remote && paneLinks) {
         const open = el("a", "btn small", S.open);
         open.href = paneLink(agent);
         row.append(open);
@@ -1761,7 +3174,7 @@ function renderDecisionDetail(box, unit) {
   const head = el("div", "ins-head");
   const titles = el("div", "titles");
   const kind = el("div", "e-kind");
-  kind.append(icon(unit.decision === "question" ? "question" : "checklist"), el("span", "kind", unit.decision === "question" ? S.question : S.review));
+  kind.append(icon(unit.decision === "question" ? "question" : "checklist"), el("span", "kind", kindWord(unit)));
   titles.append(kind, el("div", "sub", [askerOf(unit), unit.host, unit.project !== TEND_PROJECT ? unit.project : ""].filter(Boolean).join(" · ")));
   head.append(titles);
   if (unit.pane && !unit.remote && state.data.access) {
@@ -1773,7 +3186,7 @@ function renderDecisionDetail(box, unit) {
   close.setAttribute("aria-label", S.close);
   head.append(close);
   const body = el("div", "ins-body divided");
-  body.append(decisionCard(unit, false));
+  body.append(decisionCard(unit, false, "board", true));
   box.replaceChildren(head, body);
 }
 
@@ -1893,8 +3306,9 @@ function renderStatus(board) {
   const badge = $("rail-badge");
   // The badge and the tab title: Your turn, unfiltered (COUNTS.md).
   const waiting = board?.yourTurn ?? counts?.needsYou.count ?? 0;
-  badge.hidden = !waiting;
-  badge.textContent = waiting > 99 ? "99+" : String(waiting);
+  const badgeCount = `${waiting}${board?.partial ? "+" : ""}`;
+  badge.hidden = !waiting && !board?.partial;
+  badge.textContent = badgeCount;
   for (const lane of LANES) $(`seg-${lane}`).textContent = counts ? laneCountText(lane, counts[lane], board) : "";
   // The four-room mark, rule A: a room lights when anything is in it.
   // The agents on the board (the daemon's or the Fleet snapshot's).
@@ -1913,7 +3327,7 @@ function renderStatus(board) {
   for (const [room, on] of Object.entries(lit)) {
     document.querySelector(`#mark .room-${room}`)?.classList.toggle("lit", on && !disconnected);
   }
-  document.title = waiting ? `(${waiting}) ${S.home} · tend` : `${S.home} · tend`;
+  document.title = waiting || board?.partial ? `(${badgeCount}) ${S.home} · tend` : `${S.home} · tend`;
 }
 
 // ---- Render ------------------------------------------------------------
@@ -1932,29 +3346,53 @@ function render() {
   const readOnly = state.readOnly;
   for (const id of ["segments", "layout-toggle", "filter-menu"]) $(id).hidden = readOnly;
   $("operator-notice").hidden = !readOnly;
-  if (readOnly) return renderReadOnlyHome();
+  if (readOnly) {
+    $("linked-review-notice").hidden = true;
+    return renderReadOnlyHome();
+  }
   $("operator-notice").replaceChildren();
   delete $("operator-notice").dataset.signature;
   const board = currentBoard();
   state.board = board;
+  if (state.pendingTask?.until <= Date.now()) state.pendingTask = null;
+  if (state.pendingTask) {
+    const unit = findIn(board, state.pendingTask.id);
+    if (unit) {
+      state.pendingTask = null;
+      state.selected = selectionKey(unit);
+      state.lane = unit.lane;
+      $("board").dataset.lane = unit.lane;
+      for (const tab of document.querySelectorAll("#segments button")) {
+        tab.setAttribute("aria-selected", String(tab.dataset.lane === unit.lane));
+      }
+    }
+  }
   renderHeader(board);
   renderStatus(board);
   const lanes = $("lanes");
-  // "No work yet" only when every read answered and nothing is noted: an
+  // "No tasks yet" only when every read answered and nothing is noted: an
   // empty board beside a failed Fleet read is not an empty fleet.
   const quiet = !Object.values(state.errors).some(Boolean) && LANES.every((lane) => !board.lanes[lane].notes.length);
   // Never all clear on a partial read: what could not be read may need you.
-  const nothing = board.empty && quiet && !board.partial && Boolean(state.data.decisions || state.data.server) && !board.reviewedCount;
+  // "No tasks yet" also promises a started agent shows up here: only
+  // with an agent inventory read: the board or the Fleet snapshot (a
+  // queue-only read keeps the plain lanes).
+  const nothing = board.empty && !state.olderBatch && quiet && !board.partial && Boolean(state.data.decisions || state.data.server) && Boolean(state.data.server || state.data.fleet) && historyComplete(state.data.history, (state.data.server?.hosts || state.data.fleet?.hosts || []).map((host) => host.alias)) && !board.reviewedCount;
   $("empty-board").hidden = !nothing;
+  $("empty-start-hint").hidden = canWrite() && Boolean(state.data.access?.capabilities?.work_start);
   lanes.hidden = nothing;
   const columns = LANES.map((lane) => renderLane(lane, board.lanes[lane]));
+  if (board.scheduled?.length) columns.unshift(renderScheduled(board.scheduled));
   if (board.backlog?.length) columns.unshift(renderBacklog(board.backlog));
   lanes.replaceChildren(...columns);
-  lanes.classList.toggle("with-backlog", Boolean(board.backlog?.length));
+  lanes.classList.toggle("with-backlog", Boolean(board.backlog?.length || board.scheduled?.length));
   // The phone reaches the backlog through its own segment.
   $("seg-backlog-tab").hidden = !board.backlog?.length;
   $("seg-backlog").textContent = board.backlog?.length ? String(board.backlog.length) : "";
-  if (state.lane === "backlog" && !board.backlog?.length) state.lane = "needsYou";
+  $("seg-scheduled-tab").hidden = !board.scheduled?.length;
+  $("seg-scheduled").textContent = board.scheduled?.length ? String(board.scheduled.length) : "";
+  if ((state.lane === "backlog" && !board.backlog?.length)
+      || (state.lane === "scheduled" && !board.scheduled?.length)) state.lane = "needsYou";
   renderReviewButton(board);
   $("board").dataset.lane = state.lane;
   for (const option of document.querySelectorAll("#layout-toggle button")) {
@@ -1988,6 +3426,7 @@ function renderReadOnlyHome() {
   $("inspector").replaceChildren();
   $("inspector").hidden = true;
   $("seg-backlog-tab").hidden = true;
+  $("seg-scheduled-tab").hidden = true;
   $("rail-explore").hidden = !state.data.access;
   $("rail-settings").hidden = !state.data.access;
   renderOperatorNotice();
@@ -2037,7 +3476,7 @@ function accessActions(access) {
     link.href = signInHref(normalizeLogin(login), shellReturnPath(window.location.pathname, window.location.hash));
     row.append(link);
   }
-  if (login.signed_in) row.append(button(S.signOut, () => signOut(), "btn"));
+  if (login.signed_in) row.append(button(S.signOut, () => { clearPending(storage()); signOut(); }, "btn"));
   // A token this browser keeps (a `#token=` link, Upgrade with token) can be
   // dropped here, as the workbench's "lock edit" did.
   if (storedToken()) row.append(button(S.forgetToken, () => forgetToken(), "btn"));
@@ -2249,14 +3688,36 @@ function renderSettings() {
     admin.append(el("h2", null, S.settingsAccess));
     admin.append(el("p", "set-help", S.settingsAccessHelp));
     const row = el("div", "row");
-    row.append(
-      button(S.settingsManageAccess, () => openAccessManager(adminFetch, { login: Boolean(login.available), devices: Boolean(access?.capabilities?.device_pairing) }), "btn"),
-    );
+    const devices = Boolean(access?.capabilities?.device_pairing);
+    const workStart = Boolean(access?.capabilities?.work_start);
+    row.append(button(S.settingsManageAccess, () => {
+      openAccessManager(adminFetch, { login: Boolean(login.available), devices, workStart });
+    }, "btn"));
+    if (devices) row.append(button(S.pairPhone, () => {
+      openAccessManager(adminFetch, { login: false, devices, workStart, showConnection: true });
+    }, "btn"));
     if (access?.capabilities?.pane_sharing) row.append(button(S.settingsManageShares, () => openShareManager(null, adminFetch), "btn"));
     admin.append(row);
     page.append(admin);
   }
   box.replaceChildren(page);
+}
+
+/// Home's one tip: point an operator to Access when remote MCP is on and no
+/// ChatGPT or Claude is paired yet. Operators only; re-read at most once a
+/// minute, so pairing one hides it.
+const assistantTip = assistantTipController({
+  load: () => adminFetch("/api/devices", { method: "GET" }),
+  show: (shown) => { $("assistant-tip").hidden = !shown; },
+  isDismissed: () => remembered(ASSISTANT_TIP_KEY),
+});
+function checkAssistantTip(access) {
+  assistantTip.update(operatorAccess(access) && Boolean(access?.capabilities?.device_pairing));
+}
+
+function dismissAssistantTip() {
+  try { localStorage.setItem(ASSISTANT_TIP_KEY, "dismissed"); } catch { /* not remembered */ }
+  $("assistant-tip").hidden = true;
 }
 
 /// The admin dialogs' request helper:
@@ -2280,13 +3741,59 @@ function revealLinkedItem() {
   const id = linkedItemOf(window.location.hash);
   const host = linkedHostOf(window.location.hash);
   const link = itemHash(id || "", host);
+  const notice = $("linked-review-notice");
+  notice.hidden = true;
+  if (state.route !== "home") return;
+  const status = $("status");
+  if (id?.startsWith("backlog:")) {
+    const card = [...document.querySelectorAll(".backlog-card[data-id]")].find((node) => node.dataset.id === id);
+    if (!card) {
+      if (Array.isArray(state.data.server?.backlog) && !status.textContent) status.textContent = S.plannedLinkUnavailable;
+      return;
+    }
+    if (status.textContent === S.plannedLinkUnavailable) status.textContent = "";
+    card.classList.add("linked");
+    if (state.revealed !== link) {
+      state.revealed = link;
+      state.lane = "backlog";
+      $("board").dataset.lane = "backlog";
+      for (const tab of document.querySelectorAll("#segments button")) tab.setAttribute("aria-selected", String(tab.dataset.lane === "backlog"));
+      card.scrollIntoView?.({ block: "center" });
+    }
+    return;
+  }
+  if (status.textContent === S.plannedLinkUnavailable) status.textContent = "";
   if (!id || state.revealed === link || !state.board) return;
   const unit = findUnit(id, host);
-  if (!unit || unit.lane !== "needsYou") return;
+  if (!unit || unit.lane !== "needsYou") {
+    const other = findIn(currentBoard({ filtered: false }), id, host);
+    if (other?.lane === "needsYou" && state.board.turnTargeting && !state.allTurns && !other.mine) {
+      clearOlderPreview();
+      state.allTurns = true;
+      render();
+      return;
+    }
+    const review = reviewReturnTarget(homeReturnPath(window.location.hash));
+    if (!review || !(state.data.server || state.data.decisions)) return;
+    if ((state.filter.host || state.filter.project)
+        && findIn(currentBoard({ filtered: false }), id, host)?.lane === "needsYou") {
+      clearOlderPreview();
+      state.filter = { host: "", project: "" };
+      render();
+      return;
+    }
+    notice.hidden = false;
+    $("linked-review-host").hidden = !host || !Array.from($("filter-host").children).some((option) => option.value === host);
+    return;
+  }
   state.revealed = link;
+  const resetFilter = state.turnFilter !== "all";
+  if (resetFilter) clearOlderPreview();
+  state.turnFilter = "all";
   state.lane = "needsYou";
   $("board").dataset.lane = "needsYou";
   for (const tab of document.querySelectorAll("#segments button")) tab.setAttribute("aria-selected", String(tab.dataset.lane === "needsYou"));
+  if (unit.older) state.folds.needsYou.older = true;
   if (unit.unanswerable) {
     // A question nobody can answer, linked from Tend for Mac to keep or
     // close it here: its folded group opens.
@@ -2294,6 +3801,8 @@ function revealLinkedItem() {
     render();
   } else if (state.layout === "compact") {
     state.selected = selectionKey(unit);
+    render();
+  } else if (unit.older || resetFilter) {
     render();
   }
   const node = [...document.querySelectorAll(".lane.needsYou [data-id]")].find((n) => n.dataset.id === id && (!host || n.dataset.host === host));
@@ -2349,6 +3858,7 @@ function showReadOnly(access, fleet) {
   const hadPrivate = !state.readOnly && Boolean(state.data.server || state.data.decisions || state.data.history || operatorAccess(state.data.access));
   if (hadPrivate) dropPrivate();
   state.lost = false;
+  state.turnBatch = null;
   state.readOnly = true;
   state.data = { decisions: null, history: null, fleet: fleet?.status === "fulfilled" ? fleet.value : null, access, server: null };
   state.errors = { decisions: null, history: null, fleet: fleet?.status === "rejected" && !fleet.reason?.auth ? fleet.reason.message : null };
@@ -2379,19 +3889,33 @@ function lostAccess(error) {
 /// bring it back (`state.lost` until a poll says otherwise).
 function dropPrivate() {
   state.generation += 1;
+  state.accessEpoch += 1;
+  state.evidence.clear();
+  evidenceBoxes.clear();
+  unfiltered = { key: null, generation: null, decisions: [] };
+  state.turnBatch = null;
   state.lost = true;
   state.drafts.clear();
   state.replyDrafts.clear();
   state.results.clear();
+  state.olderBatch = null;
+  state.olderSuggestion = null;
+  state.allTurns = false;
+  // Signed out, expired or downgraded: what this browser kept goes too.
+  clearPending(storage());
+  state.kept = { identity: null };
+  state.notices = [];
   $("review-dialog").close?.();
   $("review-list").replaceChildren();
   $("review-total").textContent = "";
   $("review-button").hidden = true;
   state.composer = null;
   state.selected = null;
+  state.revealed = null;
   state.filter = { host: "", project: "" };
   state.data = { decisions: null, history: null, fleet: null, access: null, server: null };
   state.board = null;
+  state.pendingTask = null;
   $("lanes").replaceChildren();
   $("inspector").replaceChildren();
   $("inspector").hidden = true;
@@ -2407,6 +3931,11 @@ function dropPrivate() {
   $("start-work").hidden = true;
   $("start-work-id").value = "";
   $("start-body").value = "";
+  $("start-project").replaceChildren();
+  $("start-agent").replaceChildren();
+  $("start-placement").textContent = "";
+  $("start-first-run").hidden = true;
+  $("start-error").textContent = "";
   $("start-dialog").close?.();
   $("rail-explore").hidden = true;
   $("rail-settings").hidden = true;
@@ -2417,6 +3946,7 @@ function dropPrivate() {
   $("view-explore").hidden = true;
   $("view-settings").hidden = true;
   $("operator-notice").hidden = true;
+  $("linked-review-notice").hidden = true;
 }
 
 /// One poll at a time: a slow host makes the next one wait rather than
@@ -2527,7 +4057,13 @@ async function poll() {
   const accessNow = access.status === "fulfilled" ? access.value : null;
   narrowed ||= Boolean(state.data.access && (!accessNow || (state.data.access.write_authorized !== false && accessNow.write_authorized === false)));
   state.data.access = accessNow;
+  checkAssistantTip(accessNow);
+  if (accessNow && operatorAccess(accessNow)) openKept(accessNow);
+  else if (access.status === "rejected" && access.reason.auth && decisions.status === "fulfilled" && decisions.value) openKept(null, true);
   $("status").textContent = state.connection === "failed" ? S.disconnected : "";
+  // Before anything waits on a composer: a diff this page may no longer
+  // read leaves now.
+  pruneEvidence();
   // While someone types, the board waits, unless what this credential may
   // see or do just narrowed: then what it no longer may goes at once.
   if (composing() && !narrowed) {
@@ -2536,6 +4072,8 @@ async function poll() {
   }
   if (narrowed && !canWrite()) {
     state.composer = null;
+    state.olderBatch = null;
+    state.olderSuggestion = null;
     $("start-dialog").close?.();
   }
   // Explore and Settings need the full dashboard (operator reads): where
@@ -2551,39 +4089,303 @@ function currentBoard({ filtered = true } = {}) {
   const now = Date.now();
   const filter = filtered ? state.filter : {};
   if (state.data.server) {
-    return fromServerBoard(state.data.server, { history: state.data.history, filter, now, showReviewed: filtered ? state.folds.reviewed : true });
+    return fromServerBoard(state.data.server, { history: state.data.history, filter: { ...filter, mine: filtered && !state.allTurns }, now, showReviewed: filtered ? state.folds.reviewed : true });
   }
-  return buildBoard({ ...state.data, now, filter });
+  return buildBoard({ ...state.data, now, filter: { ...filter, mine: filtered && !state.allTurns } });
 }
 
-// ---- Start Work ----------------------------------------------------------
+// ---- Start a task -------------------------------------------------------
 
 function wireStartWork() {
   const dialog = $("start-dialog");
-  $("start-work").addEventListener("click", () => {
+  const project = $("start-project");
+  const agent = $("start-agent");
+  const checkout = $("start-checkout");
+  const team = $("start-team");
+  const shared = $("start-share");
+  const unattended = $("start-unattended");
+  const workId = $("start-work-id");
+  const prompt = $("start-body");
+  const submit = $("start-submit");
+  const placement = $("start-placement");
+  const errorLine = $("start-error");
+  let opened = 0;
+  let options;
+  let pending = false;
+  let retry;
+  let previewTimer;
+  let previewRevision = 0;
+  let previewStarted = false;
+  let checkoutInfo;
+  let restorePreference;
+  let choiceKey;
+  let savedTask;
+
+  function openTask(started) {
+    if (!started?.task?.workspace_id || !started.work || !canWrite()) return;
+    state.pendingTask = {
+      id: `work:${started.task.workspace_id}/${started.work}`,
+      until: Date.now() + 30000,
+    };
+    clearOlderPreview();
+    state.filter = { host: "", project: "" };
+  }
+
+  function storageKey(source) {
+    return `tend.task.checkoutMode.${options?.host}.${source || project.value}`;
+  }
+
+  function readPreference(key) {
+    try { return localStorage.getItem(key) === "worktree" ? "worktree" : "checkout"; }
+    catch { return "checkout"; }
+  }
+
+  function unattendedKey() {
+    return `tend.task.runUnattended.${JSON.stringify([options?.host, project.value])}`;
+  }
+
+  function restoreUnattended() {
+    try { unattended.checked = localStorage.getItem(unattendedKey()) === "true"; }
+    catch { unattended.checked = false; }
+  }
+
+  function quickRequest() {
+    return {
+      project: project.value, agent: agent.value, request: prompt.value.trim(),
+      worktree: checkout.value === "worktree", shared_checkout: shared.checked,
+      bypass_permissions: unattended.checked || undefined,
+      expect_head: checkoutInfo?.head_commit, preview_receipt: checkoutInfo?.preview_receipt,
+    };
+  }
+
+  function update() {
+    $("start-quick").hidden = team.checked;
+    $("start-team-id").hidden = !team.checked;
+    unattended.disabled = !project.value || pending;
+    workId.required = team.checked;
+    prompt.required = !team.checked;
+    const shareRequired = !team.checked && checkout.value === "checkout" && checkoutInfo?.busy;
+    $("start-share-checkout").hidden = !shareRequired;
+    const quickReady = project.value && agent.value && prompt.value.trim() && checkoutInfo && !checkoutInfo.blocked
+      && !(checkout.value === "worktree" && checkoutInfo.worktree_blocked) && (!shareRequired || shared.checked);
+    submit.textContent = !team.checked && retry?.saved && retry.fingerprint === JSON.stringify(quickRequest())
+      ? S.retryTask : S.start;
+    submit.disabled = !canWrite() || !state.data.access?.capabilities?.work_start || pending
+      || (team.checked ? !workId.value.trim() : !quickReady);
+  }
+
+  // "What you'll see next": the provider dialogs a first start may show,
+  // each with its safe answer, in this page's words when the id is known.
+  function showFirstRun(steps) {
+    const box = $("start-first-run");
+    const list = $("start-first-run-steps");
+    const known = Array.isArray(steps) ? steps.filter((step) => step && typeof step.id === "string") : [];
+    list.replaceChildren(...known.map((step) => {
+      const [dialog, answer] = S.firstRunSteps?.[step.id] || [step.dialog, step.answer];
+      return el("li", null, `${dialog}: ${answer}`);
+    }));
+    box.hidden = known.length === 0;
+  }
+
+  function fillSelect(select, entries) {
+    select.replaceChildren(...entries.map(([value, label]) => {
+      const item = el("option", null, label);
+      item.value = value;
+      return item;
+    }));
+  }
+
+  function preview(debounce = false) {
+    const ticket = ++previewRevision;
+    clearTimeout(previewTimer);
+    checkoutInfo = null;
+    shared.checked = false;
+    showFirstRun([]);
+    update();
+    if (!project.value || !agent.value || !prompt.value.trim() || team.checked) return;
+    placement.textContent = "";
+    const load = async () => {
+      try {
+        const info = await write("/api/work-control/task-preview", {
+          project: project.value, agent: agent.value, request: prompt.value.trim(), worktree: checkout.value === "worktree",
+        });
+        if (ticket !== previewRevision || !dialog.open) return;
+        checkoutInfo = info;
+        showFirstRun(info.first_run);
+        choiceKey = storageKey(info.source);
+        if (restorePreference) {
+          restorePreference = false;
+          checkout.value = readPreference(choiceKey);
+        }
+        if (info.blocked) placement.textContent = info.blocked.message || S.startBlocked;
+        else if (checkout.value === "worktree" && info.worktree_blocked) placement.textContent = S.startUnavailableWorktree;
+        else if (checkout.value === "worktree" && info.dirty) placement.textContent = S.startDirtyWorktree;
+        else if (info.recommend_worktree) placement.textContent = S.startBusy(info.base);
+        if (info.busy_titles?.length && info.busy) {
+          placement.textContent = [placement.textContent, S.startBusyTasks(info.busy_titles.join(", "))].filter(Boolean).join(" ");
+        }
+        update();
+      } catch (error) {
+        if (ticket !== previewRevision || !dialog.open) return;
+        if (error.auth) return lostAccess(error);
+        placement.textContent = error.message;
+      }
+    };
+    // Start checking as soon as there's a prompt. Buffer subsequent
+    // keystrokes so a pause while typing does not hold up the first check.
+    if (debounce && previewStarted) previewTimer = setTimeout(load, 150);
+    else void load();
+    previewStarted = true;
+  }
+
+  $("start-work").addEventListener("click", async () => {
+    const generation = ++opened;
     const allowed = Boolean(state.data.access?.capabilities?.work_start);
-    $("start-error").textContent = allowed ? "" : S.startNotAllowed;
-    $("start-submit").disabled = !allowed;
+    savedTask = null;
+    $("start-open-task").hidden = true;
+    options = null;
+    checkoutInfo = null;
+    previewStarted = false;
+    restorePreference = true;
+    shared.checked = false;
+    team.checked = false;
+    unattended.checked = false;
+    $("start-advanced").open = false;
+    fillSelect(project, []);
+    fillSelect(agent, []);
+    checkout.value = "checkout";
+    placement.textContent = allowed ? S.startLoading : "";
+    errorLine.textContent = allowed ? "" : S.startNotAllowed;
+    update();
     dialog.showModal?.();
+    if (!allowed) return;
+    try {
+      const result = await read("/api/work-control/task-options");
+      if (generation !== opened || !dialog.open || !canWrite()) return;
+      options = result;
+      fillSelect(project, options.projects.map((path) => [path, path]));
+      const agents = options.agents.map((item) => [item.id, item.label]);
+      if (!options.default_agent && agents.length > 1) agents.unshift(["", S.startChooseAgent]);
+      fillSelect(agent, agents);
+      if (options.default_agent) agent.value = options.default_agent;
+      checkout.value = readPreference(storageKey());
+      restoreUnattended();
+      placement.textContent = !options.projects.length ? S.startNoProjects : !agents.length ? S.startNoAgents : "";
+      update();
+      preview();
+    } catch (error) {
+      if (generation !== opened || !dialog.open) return;
+      if (error.auth) return lostAccess(error);
+      placement.textContent = error.message;
+    }
+  });
+  dialog.addEventListener("close", () => {
+    opened++;
+    previewRevision++;
+    clearTimeout(previewTimer);
+    if (!canWrite()) {
+      options = null;
+      checkoutInfo = null;
+      retry = null;
+      savedTask = null;
+    }
+  });
+  $("start-open-task").addEventListener("click", () => {
+    openTask(savedTask);
+    dialog.close?.();
+    refresh();
   });
   $("start-cancel").addEventListener("click", () => dialog.close?.());
+  workId.addEventListener("input", update);
+  shared.addEventListener("change", update);
+  unattended.addEventListener("change", () => {
+    if (!project.value) return;
+    try { localStorage.setItem(unattendedKey(), String(unattended.checked)); }
+    catch { /* The current choice is still usable. */ }
+    update();
+  });
+  for (const element of [team, checkout, project, agent, prompt]) {
+    element.addEventListener(element === prompt ? "input" : "change", () => {
+      if (element === project) {
+        restorePreference = true;
+        checkout.value = readPreference(storageKey());
+        restoreUnattended();
+      }
+      if (element === checkout) restorePreference = false;
+      preview(element === prompt);
+    });
+  }
   $("start-form").addEventListener("submit", async (event) => {
     event.preventDefault();
-    const work = $("start-work-id").value.trim();
-    const body = $("start-body").value;
-    if (!work) return;
-    $("start-submit").disabled = true;
+    update();
+    if (submit.disabled) return;
+    pending = true;
+    update();
+    const generation = opened;
+    const body = prompt.value.trim();
+    const useTeam = team.checked;
+    errorLine.textContent = "";
     try {
-      await write("/api/work-control/up", body.trim() ? { work, body } : { work });
-      dialog.close?.();
-      $("start-work-id").value = "";
-      $("start-body").value = "";
+      if (useTeam) {
+        const work = workId.value.trim();
+        await write("/api/work-control/up", body ? { work, body } : { work });
+      } else {
+        const request = quickRequest();
+        const chosenPreference = choiceKey;
+        const fingerprint = JSON.stringify(request);
+        if (retry?.fingerprint !== fingerprint) {
+          // getRandomValues is also available on HTTP dashboards.
+          const bytes = crypto.getRandomValues(new Uint8Array(16));
+          bytes[6] = (bytes[6] & 0x0f) | 0x40;
+          bytes[8] = (bytes[8] & 0x3f) | 0x80;
+          const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+          retry = { fingerprint, key: `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}` };
+        }
+        const started = await write("/api/work-control/task-start", {
+          task: request, idempotency_key: retry.key, retry: retry.saved === true,
+        });
+        if (started.state !== "started") {
+          const refused = started.state === "failed" || started.state === "refused";
+          if (started.state === "launch_failed") retry.saved = true;
+          if (generation === opened) {
+            if (started.state === "launch_failed") {
+              errorLine.textContent = started.detail || S.startFailed;
+            } else if (refused) {
+              errorLine.textContent = started.detail || S.startFailed;
+              preview();
+            } else {
+              errorLine.textContent = started.detail
+                ? `${S.startUncertain} ${started.detail}` : S.startUncertain;
+            }
+            savedTask = started.task ? started : null;
+            $("start-open-task").hidden = !savedTask;
+          }
+          if (refused) retry = null;
+          setTimeout(refresh, 600);
+          return;
+        }
+        if (chosenPreference) {
+          try { localStorage.setItem(chosenPreference, request.worktree ? "worktree" : "checkout"); }
+          catch { /* Preference storage is optional in private browsers. */ }
+        }
+        openTask(started);
+        retry = null;
+      }
+      if (generation === opened) {
+        workId.value = "";
+        prompt.value = "";
+        dialog.close?.();
+      }
       setTimeout(refresh, 600);
     } catch (error) {
       if (error.auth && error.status === 401) return lostAccess(error);
-      $("start-error").textContent = error.status === 501 ? S.startNotAllowed : error.message;
+      if (generation === opened) {
+        errorLine.textContent = error.status === 501 ? S.startNotAllowed : error.message;
+        if (!useTeam && error.status === 412) preview();
+      }
     } finally {
-      $("start-submit").disabled = false;
+      pending = false;
+      update();
     }
   });
 }
@@ -2625,15 +4427,33 @@ export function start() {
   } catch {
     // ignore
   }
+  $("assistant-tip-dismiss").addEventListener("click", dismissAssistantTip);
+  $("assistant-tip-open").addEventListener("click", () => {
+    dismissAssistantTip();
+    const access = state.data.access;
+    openAccessManager(adminFetch, { login: Boolean(access?.login?.available), devices: true, workStart: Boolean(access?.capabilities?.work_start) });
+  });
+  $("linked-review-host").addEventListener("click", () => {
+    const host = linkedHostOf(window.location.hash);
+    if (!host) return;
+    history.replaceState(null, "", window.location.pathname + window.location.search);
+    clearOlderPreview();
+    state.filter = { host, project: "" };
+    state.lane = "needsYou";
+    render();
+  });
   $("filter-host").addEventListener("change", (event) => {
+    if (state.filter.host !== event.target.value) clearOlderPreview();
     state.filter.host = event.target.value;
     render();
   });
   $("filter-project").addEventListener("change", (event) => {
+    if (state.filter.project !== event.target.value) clearOlderPreview();
     state.filter.project = event.target.value;
     render();
   });
   $("filter-clear").addEventListener("click", () => {
+    if (state.filter.host || state.filter.project) clearOlderPreview();
     state.filter = { host: "", project: "" };
     $("filter-menu").open = false;
     render();

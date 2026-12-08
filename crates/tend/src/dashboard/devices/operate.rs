@@ -132,6 +132,73 @@ pub(super) fn cut(snapshot: &Value) -> Value {
     json!({ "generated_at": snapshot.get("generated_at"), "hosts": hosts })
 }
 
+/// A host's fields any device may read (the read-safe summary).
+const SUMMARY_FIELDS: &[&str] = &[
+    "alias",
+    "local",
+    "mode",
+    "state",
+    "tend_version",
+    "last_seen_at",
+];
+
+/// The snapshot cut to what any paired device may read: each host's name,
+/// reachability and version, and how many agents it has in each state. No
+/// agent, pane, session, folder, prompt or output.
+pub(super) fn summary(snapshot: &Value) -> Value {
+    let hosts = snapshot
+        .get("hosts")
+        .and_then(Value::as_array)
+        .map(|hosts| {
+            hosts
+                .iter()
+                .filter_map(Value::as_object)
+                .map(|host| {
+                    let mut out = pick(host, SUMMARY_FIELDS);
+                    let agents = host
+                        .get("remote")
+                        .and_then(|remote| remote.get("agents"))
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let mut states = std::collections::BTreeMap::<String, u64>::new();
+                    for agent in &agents {
+                        let state = agent
+                            .get("state")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown");
+                        *states.entry(state.to_owned()).or_default() += 1;
+                    }
+                    out.insert("agent_count".into(), json!(agents.len()));
+                    out.insert("agents_by_state".into(), json!(states));
+                    Value::Object(out)
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    json!({ "generated_at": snapshot.get("generated_at"), "hosts": hosts })
+}
+
+/// `GET /api/device/hosts`: [`summary`], for every device scope.
+pub(super) async fn hosts(State(state): State<AppState>) -> Response {
+    let Some(fleet) = &state.fleet else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "fleet manager is not enabled" })),
+        )
+            .into_response();
+    };
+    let snapshot = fleet.store.snapshot_selected(None).await;
+    match serde_json::to_value(&snapshot) {
+        Ok(value) => Json(summary(&value)).into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": error.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 pub(super) async fn fleet(State(state): State<AppState>) -> Response {
     let Some(fleet) = &state.fleet else {
         return (
@@ -363,6 +430,8 @@ struct HostOptions {
     pipelines: Vec<OptionPipeline>,
     #[serde(default)]
     routes: Vec<OptionRoute>,
+    #[serde(default)]
+    work_projects: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -407,6 +476,7 @@ impl OptionRoute {
 /// A host a device may start work on: in the snapshot, this one or a
 /// control-mode Fleet host, online.
 struct Target {
+    node: Option<crate::fleet::NodeId>,
     alias: String,
     local: bool,
     projects: Vec<String>,
@@ -448,10 +518,46 @@ fn target(
         }
     }
     Ok(Target {
+        node: host.node_id.clone(),
         alias: host.alias.clone(),
         local: host.local,
         projects,
     })
+}
+
+pub(in crate::dashboard) async fn local_projects(
+    state: &AppState,
+) -> Option<(String, Vec<String>)> {
+    let snapshot = state.fleet.as_ref()?.store.snapshot_selected(None).await;
+    let host = snapshot.hosts.iter().find(|host| host.local)?;
+    let mut resolved = target(&snapshot, &host.alias).ok()?;
+    include_approved_projects(state, &mut resolved, Vec::new());
+    Some((resolved.alias, resolved.projects))
+}
+
+/// Put explicitly registered folders first while preserving discovered
+/// folders for existing installs. Remote registration comes from that host.
+fn include_approved_projects(state: &AppState, target: &mut Target, remote: Vec<String>) {
+    let approved: Vec<_> = if target.local {
+        crate::config::DashboardTomlConfig::approved_work_projects(&state.config.work_projects)
+            .take(MAX_PROJECTS)
+            .collect()
+    } else {
+        remote
+    };
+    let mut projects = Vec::new();
+    for path in approved
+        .into_iter()
+        .chain(std::mem::take(&mut target.projects))
+    {
+        if !projects.contains(&path) {
+            projects.push(path);
+        }
+        if projects.len() == MAX_PROJECTS {
+            break;
+        }
+    }
+    target.projects = projects;
 }
 
 /// `tend work options --json` on that host, exactly: no stdin, no other
@@ -496,20 +602,32 @@ pub(super) async fn work_options(
         );
     };
     let snapshot = fleet.store.snapshot_selected(None).await;
-    let target = match target(&snapshot, &query.host) {
+    let mut target = match target(&snapshot, &query.host) {
         Ok(target) => target,
         Err((status, message)) => return refuse(status, &message),
     };
-    let options = match host_options(fleet, &target.alias).await {
+    let quick = state
+        .task_launcher
+        .as_ref()
+        .filter(|_| target.local && state.config.allow_work_start)
+        .map(|launcher| (launcher.agents)());
+    let mut options = match host_options(fleet, &target.alias).await {
         Ok(options) => options,
+        Err(_) if quick.is_some() => HostOptions::default(),
         Err((status, message)) => return refuse(status, &message),
     };
+    include_approved_projects(
+        &state,
+        &mut target,
+        std::mem::take(&mut options.work_projects),
+    );
     Json(json!({
         "allow_work_start": state.config.allow_work_start,
         "pipelines": options.pipelines.iter().map(|p| json!({
             "name": p.name, "description": p.description, "agents": p.agents.len(),
         })).collect::<Vec<_>>(),
         "projects": target.projects,
+        "task": quick,
     }))
     .into_response()
 }
@@ -554,14 +672,14 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
-fn started_answer(start: &super::Start) -> Response {
+pub(in crate::dashboard) fn start_answer(start: &super::Start) -> Response {
     let status = match start.state.as_str() {
         "reserved" => StatusCode::ACCEPTED,
         _ => StatusCode::OK,
     };
     (
         status,
-        Json(json!({ "state": start.state, "work": start.work, "detail": start.detail })),
+        Json(json!({ "state": start.state, "work": start.work, "detail": start.detail, "task": start.task_receipt })),
     )
         .into_response()
 }
@@ -598,7 +716,7 @@ pub(super) async fn work(
     let print = fingerprint(&body);
     if uuid::Uuid::parse_str(&body.idempotency_key).is_ok() {
         match state.devices.find_start(&device.id, &body.idempotency_key) {
-            Some(start) if start.fingerprint == print => return started_answer(&start),
+            Some(start) if start.fingerprint == print => return start_answer(&start),
             Some(_) => {
                 return refuse(
                     StatusCode::CONFLICT,
@@ -666,14 +784,19 @@ async fn prepare(
         ));
     };
     let snapshot = fleet.store.snapshot_selected(None).await;
-    let target = target(&snapshot, &body.host)?;
+    let mut target = target(&snapshot, &body.host)?;
+    let mut options = host_options(fleet, &target.alias).await?;
+    include_approved_projects(
+        state,
+        &mut target,
+        std::mem::take(&mut options.work_projects),
+    );
     if !target.projects.contains(&body.project) {
         return Err((
             StatusCode::BAD_REQUEST,
             "project must be one of the folders listed for this host".into(),
         ));
     }
-    let options = host_options(fleet, &target.alias).await?;
     if !options.pipelines.iter().any(|p| p.name == body.pipeline) {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -722,7 +845,7 @@ async fn dispatch(
         };
     let start = match reservation {
         super::Reservation::New(start) => start,
-        super::Reservation::Replay(start) => return started_answer(&start),
+        super::Reservation::Replay(start) => return start_answer(&start),
         super::Reservation::Conflict => {
             return refuse(
                 StatusCode::CONFLICT,
@@ -766,14 +889,14 @@ async fn dispatch(
             "the audit could not be written; nothing was started",
         );
     }
-    run_and_record(state, &device.id, who, &body, &target, pipeline, start).await
+    run_and_record(state, device, who, &body, &target, pipeline, start).await
 }
 
 /// Run the reserved start and record how it ended, in the store and the
 /// audit.
 async fn run_and_record(
     state: &AppState,
-    device: &str,
+    device: &DeviceAuth,
     who: Value,
     body: &WorkBody,
     target: &Target,
@@ -796,12 +919,30 @@ async fn run_and_record(
         new_only: true,
         queue_lease: None,
         route_key: None,
+        plan_config_revision: None,
+        plan_directory_revision: None,
+        plan_route: None,
         host: (!target.local).then(|| target.alias.clone()),
     };
     let outcome = match &state.device_work_up {
         Some(run) => run(request).await,
-        None => crate::work_control::execute_work_up(&request, None).await,
+        None => {
+            crate::dashboard::server::dashboard_work_up(state, &request, target.node.as_ref()).await
+        }
     };
+    if let Ok(report) = &outcome {
+        if report["work"] == work {
+            let person = crate::dashboard::turn_people::paired(&device.approved_by);
+            crate::dashboard::turn_people::record_start(
+                state,
+                !target.local,
+                target.node.as_ref(),
+                report,
+                person.as_deref(),
+            )
+            .await;
+        }
+    }
     // Only a request refused before anything ran is "failed". Any other
     // error can come after the Run was registered or an agent launched (a
     // nonzero exit, a lost answer): it may have started.
@@ -812,7 +953,7 @@ async fn run_and_record(
     };
     state
         .devices
-        .finish_start(device, &body.idempotency_key, end, detail.as_deref());
+        .finish_start(&device.id, &body.idempotency_key, end, detail.as_deref());
     let mut result = who;
     result["action"] = json!("device_work_finished");
     result["idempotency_key"] = json!(body.idempotency_key);
@@ -821,7 +962,7 @@ async fn run_and_record(
     result["state"] = json!(end);
     result["detail"] = json!(detail);
     super::routes::audit_entry(state, result).await;
-    started_answer(&super::Start {
+    start_answer(&super::Start {
         state: end.into(),
         detail,
         ..start
@@ -831,8 +972,15 @@ async fn run_and_record(
 /// A unit's fields an `operate` device reads: no pane ids or sockets (a
 /// capture names the agent by host and session).
 const UNIT_FIELDS: &[&str] = &[
+    "snooze_wake",
+    "stale",
+    "triage",
+    "authority",
+    "later_revision",
+    "deferred_until",
     "id",
     "source",
+    "runs",
     "title",
     "repo",
     "lane",
@@ -844,6 +992,7 @@ const UNIT_FIELDS: &[&str] = &[
     "host_aliases",
     "agent_kinds",
     "handled_limit",
+    "has_provider_approval",
     "orphan_helper",
     "probable_helper",
     "empty_session",
@@ -853,6 +1002,7 @@ const UNIT_FIELDS: &[&str] = &[
     // back so a mark never accepts a result that changed since.
     "review_key",
     "requested_by_person",
+    "mine",
 ];
 
 /// An agent reference's fields a device reads.
@@ -940,12 +1090,61 @@ fn device_decision(item: &Map<String, Value>) -> Value {
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    for field in ["host", "actionable", "repo", "system"] {
+    entry.remove("from_socket");
+    entry.remove("source_wait_since");
+    for field in [
+        "host",
+        "actionable",
+        "mine",
+        "attention",
+        "repo",
+        "system",
+        "authority",
+        "triage",
+        "snooze_wake",
+        "later_revision",
+        "older",
+        "stale",
+        "stale_close",
+        "overdue",
+        "deferred_until",
+    ] {
         if let Some(v) = item.get(field) {
             entry.insert(field.to_owned(), bounded_tree(v));
         }
     }
     Value::Object(entry)
+}
+
+const TRIAGE_FIELDS: &[&str] = &[
+    "batch_triage",
+    "scheduled",
+    "turn_targeting",
+    "person_targeting",
+    "bulk_older",
+    "older_suggestions",
+];
+
+fn device_group(group: &Value) -> Value {
+    let items: Vec<_> = group["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .map(|item| match item.get("type").and_then(Value::as_str) {
+            Some("decision") => device_decision(item),
+            _ => device_unit(item),
+        })
+        .collect();
+    let mut projected = json!({
+        "project": group.get("project"),
+        "system": group.get("system"),
+        "items": items,
+    });
+    if let Some(id) = group.get("project_id").and_then(Value::as_str) {
+        projected["project_id"] = json!(id);
+    }
+    projected
 }
 
 /// The board as an `operate` device sees it: units with only the fields
@@ -957,28 +1156,7 @@ pub(super) fn device_board(board: &Value, history: Option<&Value>) -> Value {
         let groups: Vec<Value> = board
             .pointer(&format!("/lanes/{name}/groups"))
             .and_then(Value::as_array)
-            .map(|groups| {
-                groups
-                    .iter()
-                    .map(|group| {
-                        let items: Vec<Value> = group
-                            .get("items")
-                            .and_then(Value::as_array)
-                            .map(|items| {
-                                items
-                                    .iter()
-                                    .filter_map(Value::as_object)
-                                    .map(|item| match item.get("type").and_then(Value::as_str) {
-                                        Some("decision") => device_decision(item),
-                                        _ => device_unit(item),
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        json!({"project": group.get("project"), "system": group.get("system"), "items": items})
-                    })
-                    .collect()
-            })
+            .map(|groups| groups.iter().map(device_group).collect())
             .unwrap_or_default();
         json!({"count": board.pointer(&format!("/lanes/{name}/count")), "groups": groups})
     };
@@ -1032,11 +1210,15 @@ pub(super) fn device_board(board: &Value, history: Option<&Value>) -> Value {
                 .collect()
         })
         .unwrap_or_default();
-    json!({
+    let mut projected = json!({
         "generated_at": board.get("generated_at"),
         "hosts": hosts,
         "backlog": backlog,
-        "lanes": {"needs_you": lane("needs_you"), "running": lane("running"), "finished": lane("finished")},
+        "lanes": {
+            "needs_you": lane("needs_you"), "running": lane("running"), "finished": lane("finished"),
+            // Declared FYIs, outside Your turn (C1-A).
+            "fyi": lane("fyi"),
+        },
         "decided": decided,
         "decision_hosts": board.get("decision_hosts").map(bounded_tree),
         "agent_count": board.get("agent_count"),
@@ -1046,13 +1228,29 @@ pub(super) fn device_board(board: &Value, history: Option<&Value>) -> Value {
         // Whether Looks Good marks were read: without them `finished`
         // counts every finished unit.
         "reviewed_marks": board.get("reviewed_marks"),
-    })
+    });
+    for &field in TRIAGE_FIELDS {
+        if let Some(value) = board.get(field) {
+            projected[field] = bounded_tree(value);
+        }
+    }
+    for name in ["deferred", "needs_account", "waiting_on_you"] {
+        if board["lanes"].get(name).is_some() {
+            projected["lanes"][name] = lane(name);
+        }
+    }
+    projected
 }
 
 /// `GET /api/device/home`: Home's board for an `operate` device.
-pub(super) async fn home(State(state): State<AppState>) -> Response {
+pub(super) async fn home(
+    State(state): State<AppState>,
+    device: axum::Extension<super::DeviceAuth>,
+) -> Response {
+    let person = crate::dashboard::turn_people::paired(&device.approved_by);
+    let actor = crate::dashboard::home::linked_operator(&state, &device.approved_by);
     let (board, history) = tokio::join!(
-        crate::dashboard::home::shared_board(&state, 100),
+        crate::dashboard::home::scoped_board(&state, 100, &actor, false, person.as_deref()),
         crate::dashboard::decisions::history_json(&state, 100, false)
     );
     Json(device_board(&board, Some(&history))).into_response()

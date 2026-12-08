@@ -54,6 +54,7 @@ echo "::add-mask::$TOKEN"
 export TEND_PARITY_CI=1
 created=()
 helper=
+stall=
 
 # Copies RAW and LOGS to what is uploaded: a file carrying the token is
 # withheld (named in withheld.txt), logs are redacted on the way.
@@ -84,6 +85,7 @@ cleanup() {
   local code=$?
   trap - EXIT INT TERM
   [ -n "$helper" ] && kill "$helper" 2>/dev/null
+  [ -n "$stall" ] && kill "$stall" 2>/dev/null
   for udid in "${created[@]}"; do
     xcrun simctl shutdown "$udid" >/dev/null 2>&1 || true
     xcrun simctl delete "$udid" >/dev/null 2>&1 || true
@@ -104,6 +106,8 @@ env -u TMUX -u TMUX_PANE \
   TEND_DEMO_BIN_DIR="$BIN_DIR" \
   TEND_DEMO_DASHBOARD="127.0.0.1:$PORT" \
   TEND_DEMO_DASHBOARD_TOKEN="$TOKEN" \
+  TEND_DEMO_TASK_START=1 \
+  TEND_DEMO_FYI=1 \
   bash "$REPO/docs/demo-setup.sh" > "$LOGS/demo-setup.log" 2>&1 || { log "demo-setup failed"; tail -30 "$LOGS/demo-setup.log"; exit 1; }
 # The sandbox's environment, or nothing (as mac-shots/capture.sh).
 sandbox_env=$(bash "$REPO/scripts/tend-sandbox.sh" env --name tend-demo) || { log "no sandbox environment"; exit 1; }
@@ -121,6 +125,7 @@ tend status >/dev/null 2>&1 || { log "the fixture's tendd is not answering at $S
 tend review request --session s-billing --as agent --label billing \
   --summary "Proration now settles a plan that changes twice in one period" \
   --decision-needed "Merge the proration fix?" \
+  --deadline "2020-01-01T00:00:00Z" \
   --option "merge" --option "wait for finance" \
   --recommend "merge: the two-change case has a test now" \
   --evidence "test-pass:cargo test -p billing proration" >/dev/null || fail "review request (billing)"
@@ -135,6 +140,22 @@ until curl -fsS -o /dev/null -H "Authorization: Bearer $TOKEN" "http://127.0.0.1
   waited=$((waited + 1)); [ "$waited" -lt 100 ] || { log "the dashboard never came up"; exit 1; }
   sleep 0.3
 done
+# Leave one additional result in Later for all three captures. The two
+# active review cards above remain available for the decision screenshots.
+later_summary="Review the cold-start benchmark after the release"
+tend review request --session s-cold-benchmark --as agent --label data --summary "$later_summary" >/dev/null || exit 1
+later_body=
+for _ in $(seq 1 20); do
+  later_body=$(curl -fsS -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:$PORT/api/home" \
+    | jq -c --arg summary "$later_summary" \
+      '.lanes.needs_you.groups[].items[] | select(.entry.summary == $summary) | {id: .authority, revision: .later_revision, choice: "until_change"}')
+  [ -n "$later_body" ] && break
+  sleep 0.3
+done
+[ -n "$later_body" ] || { log "no Later fixture card"; exit 1; }
+curl -fsS -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  --data "$later_body" "http://127.0.0.1:$PORT/api/decisions/later" || exit 1
+
 snapshot() { # <name>: what the fixture's board holds, for comparing counts
   curl -fsS -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:$PORT/api/home" > "$OUT/fixture-$1.json" 2>/dev/null \
     || log "no /api/home snapshot ($1)"
@@ -167,6 +188,7 @@ rm -rf "$MAC_RAW"; mkdir -p "$MAC_RAW"
   cd "$REPO/apps/tend-macos" || exit 1
   for lang in en ko; do
     region=US; [ "$lang" = ko ] && region=KR
+    TEST_RUNNER_TEND_PARITY_CI=1 \
     TEST_RUNNER_TEND_CAPTURE_SOCKET="$SOCKET" \
     TEST_RUNNER_TEND_RENDER_DIR="$MAC_RAW" \
     TEST_RUNNER_TEND_RENDER_TEXT=1 \
@@ -207,6 +229,7 @@ fi
 mac_count=$(find "$OUT" -name 'mac-*.png' | wc -l | tr -d ' ')
 log "mac: $mac_count screens"
 [ "$mac_count" -gt 0 ] || fail "no Mac screens"
+compgen -G "$OUT/mac-home-deferred-*.png" >/dev/null || fail "no Mac Later screen"
 
 # --- 2. The web dashboard ---------------------------------------------------
 log "web"
@@ -214,6 +237,7 @@ TEND_PARITY_URL="http://127.0.0.1:$PORT" TEND_PARITY_TOKEN="$TOKEN" TEND_PARITY_
   node "$HERE/web.mjs" > "$LOGS/web.log" 2>&1 || fail "web.mjs exited non-zero"
 tail -5 "$LOGS/web.log" >&2
 log "web: $(find "$OUT" -name 'web-*.png' | wc -l | tr -d ' ') screens"
+compgen -G "$OUT/web-home-deferred-*.png" >/dev/null || fail "no web Later screen"
 
 # --- 3. iPhone and iPad -----------------------------------------------------
 log "ios"
@@ -244,6 +268,24 @@ shoot_helper() { # <slug> <udid>
   done
 }
 
+# When XCUITest stops hearing that the app is idle, a few stacks of the
+# app's main thread say what it is busy with (kept with the logs).
+stall_sampler() { # <slug> <udid>
+  local slug=$1 udid=$2 log="$LOGS/ios-$1.log" taken=0 seen=0 now pid
+  while [ "$taken" -lt 3 ]; do
+    now=$(grep -c 'idle notification not received' "$log" 2>/dev/null || true)
+    if [ "${now:-0}" -gt "$seen" ]; then
+      seen=$now
+      pid=$(pgrep -f "Devices/$udid/.*/Tend.app/Tend" | head -1)
+      if [ -n "$pid" ]; then
+        sample "$pid" 3 -file "$LOGS/ios-$slug-stall-$taken.txt" >/dev/null 2>&1 || true
+        taken=$((taken + 1))
+      fi
+    fi
+    sleep 5
+  done
+}
+
 ios_run() { # <slug> <device type prefix>
   local slug=$1 type udid bundle="$RUNNER_TEMP/ios-$1.xcresult"
   type=$(pick "$2") || { fail "no $2 device type"; return; }
@@ -255,6 +297,8 @@ ios_run() { # <slug> <device type prefix>
     --cellularMode active --cellularBars 4 --batteryState charged --batteryLevel 100 || true
   shoot_helper "$slug" "$udid" &
   helper=$!
+  stall_sampler "$slug" "$udid" &
+  stall=$!
   rm -rf "$bundle"
   TEST_RUNNER_TEND_PARITY=1 \
   TEST_RUNNER_TEND_PARITY_CI="$TEND_PARITY_CI" \
@@ -267,8 +311,13 @@ ios_run() { # <slug> <device type prefix>
       -derivedDataPath "$DERIVED" -destination "id=$udid" -resultBundlePath "$bundle" \
       -only-testing:TendUITests/ParityShotsUITests \
       CODE_SIGN_IDENTITY=- test-without-building > "$LOGS/ios-$slug.log" 2>&1 \
-    || { log "ios $slug: the UI test reported failures"; grep -E ': error: |failed' "$LOGS/ios-$slug.log" | head -10 >&2; }
+    || { fail "ios $slug: the UI test reported failures"; grep -E ': error: |failed' "$LOGS/ios-$slug.log" | head -10 >&2; }
   kill "$helper" 2>/dev/null; wait "$helper" 2>/dev/null; helper=
+  kill "$stall" 2>/dev/null; wait "$stall" 2>/dev/null; stall=
+  local idle_stalls
+  idle_stalls=$(grep -c 'idle notification not received' "$LOGS/ios-$slug.log" || true)
+  log "ios $slug: $idle_stalls idle stalls"
+  [ "$idle_stalls" = 0 ] || fail "ios $slug: app idle notifications timed out"
   rm -f "$OUT"/request-"$slug" "$OUT"/done-*
   # The attachments, for any screen the helper did not take.
   local exported="$RUNNER_TEMP/ios-$slug-attachments"
@@ -304,6 +353,9 @@ if [ -d "$DERIVED/Build/Products" ]; then
   ios_run ipad "iPad Pro 13"
 fi
 
+for slug in iphone ipad; do
+  [ -f "$OUT/ios-home-deferred-$slug.png" ] || fail "no $slug Later screen"
+done
 snapshot after
 
 # --- What came back ---------------------------------------------------------

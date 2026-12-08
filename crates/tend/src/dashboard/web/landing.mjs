@@ -23,6 +23,8 @@ const COPY = {
     how: "How it works",
     private: "<b>{host}</b> is a private tend dashboard.",
     privateSignIn: "Sign in to open it.",
+    reviewTitle: "Sign in to review this result",
+    reviewLead: "After signing in, Tend will return you to the review you opened in the Mac app.",
     privateLink: "Open it with the dashboard link <code>tend init</code> printed on that machine.",
     signedInNoAccess: "Signed in as <b>{email}</b>, but this account has no access here.",
     tokenRejected: "The saved access token was not accepted. Open the dashboard link from <code>tend init</code> again.",
@@ -87,6 +89,7 @@ const COPY = {
       ["dashboard", "Home, Explore, Settings"],
       ["Tend for Mac", "Native app with notifications"],
       ["iPhone and iPad", "Answer and decide from your phone"],
+      ["ChatGPT, Claude", "Ask from a cloud assistant via remote MCP, approved per app", `${GITHUB}/blob/main/docs/REMOTE_MCP.md`],
       ["Tend for Windows", "Tray app, Home and toasts"],
       ["tend mcp", "Let an agent orchestrate the rest"],
       ["tend automation", "Rules on agent state, with guards"],
@@ -127,6 +130,8 @@ const COPY = {
     how: "어떻게 동작하나",
     private: "<b>{host}</b>는 비공개 tend 대시보드입니다.",
     privateSignIn: "로그인하면 열 수 있습니다.",
+    reviewTitle: "이 결과를 검토하려면 로그인하세요",
+    reviewLead: "로그인하면 Mac 앱에서 열었던 검토 항목으로 돌아갑니다.",
     privateLink: "해당 머신에서 <code>tend init</code>이 출력한 대시보드 링크로 열 수 있습니다.",
     signedInNoAccess: "<b>{email}</b>(으)로 로그인했지만 이 계정에는 접근 권한이 없습니다.",
     tokenRejected: "저장된 접근 토큰이 거부되었습니다. <code>tend init</code>의 대시보드 링크로 다시 여세요.",
@@ -191,6 +196,7 @@ const COPY = {
       ["대시보드", "Home, Explore, Settings"],
       ["Tend for Mac", "알림이 있는 네이티브 앱"],
       ["iPhone, iPad", "휴대폰에서 답하고 결정"],
+      ["ChatGPT, Claude", "원격 MCP로 묻고 답하기, 앱마다 승인", `${GITHUB}/blob/main/docs/REMOTE_MCP.ko.md`],
       ["Tend for Windows", "트레이 앱, Home, 알림"],
       ["tend mcp", "에이전트 하나가 나머지를 지휘"],
       ["tend automation", "안전장치가 있는 상태 규칙"],
@@ -317,6 +323,7 @@ function markup(t, access, { host, email, shot }) {
     `<li class="l-step" data-style="--i:${i}"><b><span>${i + 1}</span>${escapeText(heading)}</b><p>${body}</p></li>`
   ).join("");
   const site = view.mode === "site";
+  const reviewSignIn = !site && view.reviewLink && access.signIn;
   const shots = shotsFor(t);
   const shotTabs = shots.map(([name, label], i) =>
     `<button type="button" role="tab" data-landing-shot="${i}" aria-selected="${i === shot}">${escapeText(label)}</button>`
@@ -325,8 +332,9 @@ function markup(t, access, { host, email, shot }) {
   const principles = t.principles.map(([heading, body]) =>
     `<div class="l-card"><h3>${escapeText(heading)}</h3><p>${escapeText(body)}</p></div>`
   ).join("");
-  const surfaces = t.surfaces.map(([name, body]) =>
-    `<div class="l-surface"><code>${escapeText(name)}</code><span>${escapeText(body)}</span></div>`
+  // A third entry links the name to its guide.
+  const surfaces = t.surfaces.map(([name, body, href]) =>
+    `<div class="l-surface"><code>${href ? `<a href="${escapeText(href)}" rel="noopener">${escapeText(name)}</a>` : escapeText(name)}</code><span>${escapeText(body)}</span></div>`
   ).join("");
   const chips = (items) => items.map((item) => `<span class="l-chip">${escapeText(item)}</span>`).join("");
 
@@ -336,16 +344,16 @@ function markup(t, access, { host, email, shot }) {
     <main>
       <section class="l-hero l-wrap">
         <div class="l-hero-copy">
-          <span class="l-badge">${escapeText(t.badge)}</span>
-          <h1>${t.title}</h1>
-          <p class="l-lead">${escapeText(t.lead)}</p>
+          ${reviewSignIn ? "" : `<span class="l-badge">${escapeText(t.badge)}</span>`}
+          <h1>${reviewSignIn ? escapeText(t.reviewTitle) : t.title}</h1>
+          <p class="l-lead">${escapeText(reviewSignIn ? t.reviewLead : t.lead)}</p>
           <div class="l-actions">
             ${site
               ? `<a class="l-btn primary lg" href="${view.base}learn/">${view.lang === "ko" ? "미리 써보기" : "Try tend"}</a>
                  <a class="l-btn ghost lg" href="#install">${escapeText(t.site.install)}</a>
                  <span class="l-action-note">${view.lang==="ko"?"설치 없이 · tmux 기본부터":"No installation · tmux basics included"}</span>`
               : accessButtons(t, access, "lg")}
-            ${site?"":`<a class="l-btn ${access.signIn?"ghost":"primary"} lg" href="#how">${escapeText(t.how)} ↓</a>`}
+            ${site || reviewSignIn ? "" : `<a class="l-btn ${access.signIn?"ghost":"primary"} lg" href="#how">${escapeText(t.how)} ↓</a>`}
           </div>
           ${site ? "" : `<div class="l-private">
             ${LOCK_ICON}
@@ -523,8 +531,9 @@ function onLandingClick(event) {
  * `mode: "site"` is the public project page (site/index.html): no access
  * prompts, install and GitHub instead; `assetBase` is where its files live.
  */
-export function renderLanding(root, { login, tokenRejected = false, actions, mode = "dashboard", assetBase = "/static/" } = {}) {
+export function renderLanding(root, { login, tokenRejected = false, reviewLink = false, actions, mode = "dashboard", assetBase = "/static/" } = {}) {
   view.mode = mode;
+  view.reviewLink = reviewLink;
   view.base = assetBase;
   let saved = null;
   try { saved = localStorage.getItem(LANG_KEY); } catch (_) { /* storage blocked */ }

@@ -7,10 +7,49 @@
 import SwiftUI
 import UIKit
 
+struct ProviderApprovalCard: View {
+    let approval: TendProviderApproval
+    var autoLoadChanges = false
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Permission requested", systemImage: "hand.raised")
+                .font(TendType.meta.weight(.semibold))
+            DisclosureGroup {
+                Text(verbatim: approval.detail)
+                    .font(TendType.meta.monospaced())
+                    .textSelection(.enabled)
+            } label: {
+                Text(verbatim: approval.tool)
+            }
+            HStack {
+                if model.operates {
+                    Button("Allow once") {
+                        Task { await model.resolvePermission(approval, choice: .allowOnce) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                Button("Deny") {
+                    Task { await model.resolvePermission(approval, choice: .deny) }
+                }
+                .buttonStyle(.bordered)
+            }
+            .disabled(model.busy.contains(approval.id))
+            if let problem = model.failures[approval.id] {
+                Text(problem).font(TendType.meta).foregroundStyle(TendPalette.red)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .tendCard(attention: true)
+    }
+}
+
 struct DecisionCard: View {
     let decision: PendingDecision
     /// The project the board grouped it under, for the meta row.
     var project: String?
+    var autoLoadChanges = false
     @Environment(AppModel.self) private var model
     @Environment(\.openURL) private var openURL
     /// The open composer; nil while the action row shows.
@@ -36,6 +75,15 @@ struct DecisionCard: View {
 
     private var busy: Bool { model.busy.contains(decision.id) }
 
+    private var cardIdentifier: String {
+        if focused { return "focusedCard" }
+        switch decision.kind {
+        case .question: return "questionCard"
+        case .result: return "reviewCard"
+        case .waiting: return "card"
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
             kindRow
@@ -56,6 +104,22 @@ struct DecisionCard: View {
                         .lineLimit(5)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                if case .question(let entry) = decision.kind, let updates = entry.updates, !updates.isEmpty {
+                    // What the asker added since asking: an answer is
+                    // checked against it.
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Added since it was asked")
+                            .font(TendType.meta.weight(.semibold))
+                            .foregroundStyle(TendInk.secondary)
+                        ForEach(updates, id: \.sequence) { update in
+                            Text(verbatim: update.body)
+                                .font(TendType.body)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("questionUpdates")
+                }
                 if let recommendation = decision.recommendation {
                     Label {
                         Text(verbatim: recommendation).foregroundStyle(.primary)
@@ -67,11 +131,44 @@ struct DecisionCard: View {
                 if !decision.evidence.isEmpty {
                     EvidenceList(evidence: decision.evidence, open: { openURL($0) })
                 }
-                if !decision.decidable {
-                    Label(notHere, systemImage: "desktopcomputer")
+                if case .result = decision.kind {
+                    ResultChanges(decision: decision, autoLoad: autoLoadChanges)
+                }
+                if case .waiting(let entry) = decision.kind {
+                    let approvals = entry.providerApprovals ?? []
+                    if decision.hostIsLocal {
+                        ForEach(approvals) { approval in
+                            ProviderApprovalCard(approval: approval)
+                        }
+                    }
+                    if !decision.hostIsLocal || !model.operates || approvals.isEmpty
+                        || approvals.contains(where: { model.failures[$0.id] != nil }) {
+                        BlockerHandoffView(
+                            handoff: BlockerHandoff(state: entry.state, note: entry.message ?? "", permission: !approvals.isEmpty),
+                            address: BlockerHandoff.target(decision.host, entry.sessionID, entry.pane)
+                        )
+                    }
+                } else if decision.decidable && decision.isStartItem && !model.operates {
+                    // Retry, Edit draft and Discard operate the host: this
+                    // device only decides.
+                    Label(String(localized: "Ask an operator"), systemImage: "person.badge.key")
+                        .font(TendType.meta)
+                        .foregroundStyle(TendInk.secondary)
+                        .accessibilityIdentifier("askOperator")
+                } else if !decision.decidable {
+                    Label(String(localized: "Decide this on \(decision.host)."), systemImage: "desktopcomputer")
                         .font(TendType.meta)
                         .foregroundStyle(TendInk.secondary)
                         .accessibilityIdentifier("notDecidable")
+                } else if decision.isRemoteStart {
+                    if !model.recoveryNeedsCheck(decision.id) {
+                        FlowLayout(spacing: 8) {
+                            Button("Retry") { Task { _ = await model.answer(decision, text: "Retry") } }
+                                .buttonStyle(.cardPrimary)
+                            Button("Discard") { Task { _ = await model.answer(decision, text: "Discard") } }
+                                .buttonStyle(.card)
+                        }
+                    }
                 } else if let composer {
                     composerView(composer)
                 } else {
@@ -95,16 +192,20 @@ struct DecisionCard: View {
             }
         }
         .id(decision.id)
+        // A draft kept across a relaunch comes back into its composer
+        // (C3-C): pending under the same key, or changed for a new read.
+        .onChange(of: model.restoredDrafts[decision.id] != nil, initial: true) { _, restored in
+            guard restored, let kept = model.takeRestoredDraft(decision.id) else { return }
+            text = kept.draft ?? ""
+            chosenOption = kept.option
+            composer = switch kept.kind {
+            case .request: kept.declined == true ? .decline : .answer
+            case .review: kept.option != nil ? .accept : .returnNote
+            }
+        }
         .disabled(busy)
         .accessibilityElement(children: .contain)
-        .accessibilityIdentifier(focused ? "focusedCard" : "card")
-    }
-
-    private var notHere: String {
-        switch decision.kind {
-        case .waiting: String(localized: "Waiting in its pane; answer it on a computer.")
-        default: String(localized: "Decide this on \(decision.host).")
-        }
+        .accessibilityIdentifier(cardIdentifier)
     }
 
     /// The kind's icon and word, "Sending…" while a decision is in flight,
@@ -227,7 +328,7 @@ struct DecisionCard: View {
                 .accessibilityLabel(Text(verbatim: option))
                 .accessibilityIdentifier("option")
             }
-            HStack(spacing: 8) {
+            FlowLayout(spacing: 8) {
                 switch decision.kind {
                 case .question:
                     Button(decision.options.isEmpty ? String(localized: "Answer…") : String(localized: "Other…")) {
@@ -238,11 +339,15 @@ struct DecisionCard: View {
                     Button(String(localized: "Decline…")) { open(.decline) }
                         .buttonStyle(.card)
                         .accessibilityIdentifier("declineButton")
-                case .result:
-                    Button("Accept") { Task { await model.review(decision, .accepted) } }
+                case .result(let item):
+                    Button("Accept result") {
+                        if item.patchIncomplete != nil { open(.accept) }
+                        else { Task { await model.review(decision, .accepted) } }
+                    }
                         .buttonStyle(.card)
                         .accessibilityIdentifier("acceptButton")
-                    Button("Return…") { open(.returnNote) }
+                        .launchTiming("card", for: decision.id)
+                    Button("Return for changes") { open(.returnNote) }
                         .buttonStyle(.card)
                         .accessibilityIdentifier("returnButton")
                 case .waiting:
@@ -260,6 +365,9 @@ struct DecisionCard: View {
         case .returnNote, .accept: String(localized: "Note for the asker (optional)")
         }
         return VStack(alignment: .leading, spacing: 8) {
+            if kind == .accept, let issue = decision.patchIncomplete {
+                Text(verbatim: issue).font(TendType.detail)
+            }
             if kind == .accept, let chosenOption {
                 Label(String(localized: "Accept with: \(chosenOption)"), systemImage: "checkmark.circle")
                     .font(TendType.body)
@@ -294,12 +402,13 @@ struct DecisionCard: View {
                         .buttonStyle(.cardPrimary)
                         .accessibilityIdentifier("confirmDecline")
                 case .returnNote:
-                    Button("Return") { submit { await model.review(decision, .returned, note: empty ? nil : text) } }
+                    Button("Return for changes") { submit { await model.review(decision, .returned, note: empty ? nil : text) } }
                         .buttonStyle(.cardPrimary)
                         .accessibilityIdentifier("confirmReturn")
                 case .accept:
-                    Button("Accept") {
-                        submit { await model.review(decision, .accepted, note: empty ? nil : text, option: chosenOption) }
+                    let issue = decision.patchIncomplete
+                    Button(issue == nil ? String(localized: "Accept result") : String(localized: "Accept without a complete patch")) {
+                        submit { await model.review(decision, issue == nil ? .accepted : .acceptIncomplete, note: empty ? nil : text, option: chosenOption) }
                     }
                     .buttonStyle(.cardPrimary)
                     .accessibilityIdentifier("confirmAccept")

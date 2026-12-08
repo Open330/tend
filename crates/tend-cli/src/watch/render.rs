@@ -13,6 +13,18 @@ use super::{
     WatchLayout, WatchRow, WatchScreen, WatchThemeSpec, WatchView,
 };
 
+fn tree_has_active_spinner(app: &App, targets: &[TreeTarget]) -> bool {
+    let active = |state| matches!(state, AgentState::Working | AgentState::Starting);
+    targets.iter().any(|target| {
+        app.paneless_agent(&target.key)
+            .is_some_and(|agent| active(agent.state))
+            || app
+                .topology
+                .find(&target.key)
+                .is_some_and(|node| tree_node_states(node).into_iter().any(active))
+    })
+}
+
 pub(crate) fn render(f: &mut Frame, app: &mut App) {
     // Advance the animation clock once per paint so the swarm view's dot
     // spinners cycle. Harmless for the table views (which ignore it).
@@ -24,13 +36,7 @@ pub(crate) fn render(f: &mut Frame, app: &mut App) {
     let tree_targets = app.uses_tree().then(|| app.tree_targets());
     let tree_targets = tree_targets.as_deref();
     app.visible_spinner_active = if let Some(targets) = tree_targets {
-        targets.iter().any(|target| {
-            app.topology.find(&target.key).is_some_and(|node| {
-                tree_node_states(node)
-                    .into_iter()
-                    .any(|state| matches!(state, AgentState::Working | AgentState::Starting))
-            })
-        })
+        tree_has_active_spinner(app, targets)
     } else {
         rows_have_active_spinner(&app.rows)
     };
@@ -536,7 +542,11 @@ pub(super) fn render_header(
 
     let mut spans = vec![
         Span::styled(theme.title, theme.accent_badge()),
-        Span::raw("  "),
+        Span::raw(match app.watch_cfg.screen {
+            WatchScreen::Topology => "  Explore › Watch  ",
+            WatchScreen::Collab => "  Explore › Messages  ",
+            WatchScreen::Board => "  ",
+        }),
     ];
 
     if !app.legacy_flat_table {
@@ -744,7 +754,8 @@ fn render_body(f: &mut Frame, area: Rect, app: &mut App, tree_targets: Option<&[
                 }
                 TopologyNodeKey::Session(_)
                 | TopologyNodeKey::Window(_)
-                | TopologyNodeKey::Pane(_) => None,
+                | TopologyNodeKey::Pane(_)
+                | TopologyNodeKey::Paneless { .. } => None,
             }
         })
     } else {

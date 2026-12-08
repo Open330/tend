@@ -8,6 +8,8 @@ struct WorkDetailView: View {
     @ObservedObject var model: AppModel
     @Environment(\.colorScheme) private var colorScheme
     @State private var tab: WorkDetailTab = .overview // WS-D
+    @State private var revisionTarget: FleetRevisionTarget?
+    @State private var changesStart: TaskStart?
 
     private let columns = [
         GridItem(.adaptive(minimum: 250, maximum: 390), spacing: 12, alignment: .top),
@@ -23,43 +25,34 @@ struct WorkDetailView: View {
             WorkDetailTabBar(work: work, tab: $tab)
             switch tab {
             case .overview: overview
-            case .changes: ChangesWorkspaceView(work: work, model: model)
+            // The task page's View Changes opens from the task's start;
+            // the tab itself, from where it was last opened.
+            case .changes: ChangesWorkspaceView(work: work, model: model, taskStart: changesStart)
+                .id(changesStart?.snapshot ?? "")
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .tendShowChanges)) { note in
             if ChangesShowRequest.matches(note.object, work: work) { tab = .changes }
         }
+        .sheet(item: $revisionTarget) { target in
+            ChangesRevisionView(repo: target.repo, revision: target.revision)
+        }
     }
 
     private var overview: some View {
-        ScrollView {
+        TaskFinishScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(work.workspaceID.uppercased())
+                    Text("Project · \(work.workspaceID)")
                         .font(TendType.detail.weight(.semibold))
                         .foregroundStyle(.secondary)
                     Text(work.title)
                         .font(TendType.page)
                     HStack(spacing: 8) {
                         Label(work.pipelineLabel, systemImage: "point.3.connected.trianglepath.dotted")
-                        if let generation = work.pipelineRun?.generation {
-                            Text("generation \(generation)")
-                        } else {
-                            Text("observed from tmux metadata")
-                        }
-                        if !work.hostAliases.isEmpty {
-                            Text(verbatim: "·")
-                            Label(work.hostAliases.joined(separator: ", "), systemImage: "network")
-                        }
                     }
                     .font(TendType.meta)
                     .foregroundStyle(.secondary)
-                    if let cwd = work.cwd {
-                        Text(cwd)
-                            .font(TendType.mono)
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-                    }
                 }
 
                 LazyVGrid(columns: metricColumns, alignment: .leading, spacing: 12) {
@@ -88,6 +81,17 @@ struct WorkDetailView: View {
                 }
 
                 WorkPromptComposer(work: work, model: model)
+
+                WorkResultSection(
+                    work: work,
+                    model: model,
+                    feed: model.homeBoard.decisionFeed,
+                    openRevision: { revisionTarget = $0 },
+                    viewChanges: { start in
+                        changesStart = start
+                        tab = .changes
+                    }
+                )
 
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Collaborators")
@@ -132,6 +136,40 @@ struct WorkDetailView: View {
     private func unboundDesiredAgents(run: TendPipelineRun) -> [TendDesiredAgent] {
         let bound = Set(work.participants.compactMap { work.desiredAgent(for: $0)?.alias })
         return run.desired.filter { !bound.contains($0.alias) }
+    }
+}
+
+/// The Work page's Result, observing the decision queue on its own so a
+/// queue change redraws this section, not the whole page.
+private struct WorkResultSection: View {
+    let work: TendWorkGroup
+    let model: AppModel
+    @ObservedObject var feed: FleetDecisionFeed
+    let openRevision: (FleetRevisionTarget) -> Void
+    let viewChanges: (TaskStart?) -> Void
+
+    var body: some View {
+        TaskResultSection(
+            source: ChangesSource(work: work),
+            work: ChangesSource(work: work).isLocal ? work.identity : nil,
+            activity: TaskResult.activity(work.participants),
+            decisions: TaskResult.decisions(
+                in: feed.decisions(model),
+                agentIDs: Set(work.participants.map(\.id)),
+                work: work.identity,
+                hostAliases: Set(work.hostAliases)
+            ),
+            card: { decision in
+                let asker = decision.askerAgentID.flatMap(model.hostedAgent(id:))
+                return feed.card(decision, model: model, openRevision: openRevision, openAsker: asker.map { hosted in { model.select(.agent(hosted.id)) } }, autoLoadChanges: true)
+            },
+            viewChanges: viewChanges,
+            model: model,
+            runGroup: work,
+            finish: (work.participants.isEmpty || work.participants.contains { $0.host.local }) ? { [model, identity = work.identity] refresh in
+                TaskFinishRow(identity: identity, model: model, refresh: refresh)
+            } : nil
+        )
     }
 }
 
@@ -443,11 +481,11 @@ struct FleetAgentDetailView: View {
                             Button {
                                 model.openInLiveWatch(participant)
                             } label: {
-                                Label("Open in Live Watch", systemImage: "rectangle.on.rectangle")
+                                Label("Open in Watch", systemImage: "rectangle.on.rectangle")
                             }
                             .buttonStyle(.tendSecondary)
                             .disabled(participant.pane == nil)
-                            .help("Follow this agent's pane in Live Watch")
+                            .help("Follow this agent's pane in Watch")
                         }
                         // Whatever the enabled modules offer for this agent;
                         // nothing at all when none is switched on.
@@ -1366,10 +1404,7 @@ struct TendEmptyDetail: View {
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
             HStack {
-                Button("Start Work") { model.presentWorkStart() }
-                    .buttonStyle(.tendPrimary)
-                    .disabled(!model.isConnected || model.isStartingWork)
-                Button("Open Live Watch") { model.select(.watch) }
+                Button("Open Watch") { model.select(.watch) }
                     .buttonStyle(.tendSecondary)
                 Button("New Shell") { model.createShell() }
                     .buttonStyle(.tendSecondary)

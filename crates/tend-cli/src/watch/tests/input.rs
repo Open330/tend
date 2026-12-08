@@ -545,7 +545,8 @@ fn help_overlay_lists_every_binding() {
     assert!(body.contains("gg/G · Home/End first / last selectable row"));
     assert!(body.contains("↑/↓ · j/k       move siblings in focus mode; visible nodes otherwise"));
     assert!(body.contains(":              command palette"));
-    assert!(body.contains("Alt-A          attention-only filter"));
+    assert!(body
+        .contains("Alt-A · E · P  attention only · fold/show older agents · show/hide paneless"));
     assert!(body.contains("Alt-S/L/D/T    sibling name / latest / duration / state"));
     assert!(body.contains("Alt-I / Alt-E  inspector / persistent event inbox"));
     assert!(body.contains("m / M / Alt-M  message / mailbox / move pane or window; Space marks"));
@@ -961,9 +962,32 @@ fn command_palette_completes_and_dispatches_safe_actions() {
 #[test]
 fn command_view_rebuilds_cached_rows_and_preserves_a_pane_target() {
     let mut app = three_agent_app(tend::config::DetailConfig::default());
+    let mut agents = app.current_agents();
+    agents.extend([
+        fake_agent(
+            "detached-idle",
+            None,
+            AgentKind::Codex,
+            AgentState::Idle,
+            None,
+            None,
+            None,
+            None,
+        ),
+        fake_agent(
+            "detached-waiting",
+            None,
+            AgentKind::Codex,
+            AgentState::WaitingInput,
+            None,
+            None,
+            None,
+            None,
+        ),
+    ]);
+    app.watch_cfg.hide_paneless = true;
+    app.set_data(agents, app.panes.clone());
     app.table_state.select(Some(1));
-    app.paneless_hidden = 2;
-    app.paneless_attention = 1;
     let selected = app.selected_pane();
 
     app.apply_view(WatchView::Window);

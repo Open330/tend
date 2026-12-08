@@ -135,8 +135,15 @@ pub(super) fn run_forward(cmd: &str, stdin_bytes: &[u8]) -> Result<i32> {
     Ok(code)
 }
 
+#[allow(clippy::too_many_lines)] // provider-specific hook dispatch
 pub(super) async fn handle_hook(client: &Client, cmd: HookCmd) -> Result<()> {
     match cmd {
+        HookCmd::Claude { event } if event == "permission_request" => {
+            claude_permission(client, &mut std::io::stdin()).await;
+        }
+        HookCmd::Claude { event } if event == "permission_notice" => {
+            claude_permission_notice(client, &mut std::io::stdin()).await;
+        }
         HookCmd::Claude { event } => {
             let ev = run_hook::<ClaudeAdapter, _>(&event, &mut std::io::stdin())?;
             if let Some(output) = ingest_and_deliver(client, &ev, &event).await {
@@ -191,6 +198,11 @@ pub(super) async fn handle_hook(client: &Client, cmd: HookCmd) -> Result<()> {
             let mut ev = claude::statusline_heartbeat(input, pane);
             tend::adapters::hook::stamp_pane_endpoint(&mut ev);
             best_effort_ingest(client, &ev).await;
+        }
+        #[cfg(unix)]
+        HookCmd::CodexTask { server, tui } => {
+            let status = crate::codex_task::run(client, &server, &tui).await?;
+            std::process::exit(status);
         }
         HookCmd::Codex { event } => {
             let ev = run_hook::<CodexAdapter, _>(&event, &mut std::io::stdin())?;
@@ -321,11 +333,91 @@ const COPILOT_TEND_CLI_NOTE: &str = "This session has no tend_* tools; use the `
 the shell instead. Claim a request with `tend msg accept ID --json`, reply with \
 `tend msg reply ID BODY`, and read a ready reply with `tend msg wait ID`.";
 
+/// How long the notify-only permission hook may take, inside the timeout
+/// `tend init` gives it ([`crate::init`]'s Claude `PermissionRequest`).
+const PERMISSION_NOTICE_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Claude's `PermissionRequest`, notify only (C7-C): record that the dialog
+/// opened, and never answer it. It sits on Claude's permission path for
+/// every session, so whatever happens (unreadable input, no daemon, a slow
+/// one) it prints nothing and returns success: Claude then shows its own
+/// dialog as it would without Tend.
+async fn claude_permission_notice(client: &Client, input: &mut impl std::io::Read) {
+    let Ok(ev) = tend::adapters::hook::run_hook::<ClaudeAdapter, _>(
+        "permission_notice",
+        &mut input.take(1024 * 1024),
+    ) else {
+        return;
+    };
+    let _ = tokio::time::timeout(PERMISSION_NOTICE_BUDGET, best_effort_ingest(client, &ev)).await;
+}
+
 /// Record the hook event and ask for turn-boundary offers. At `stop` the
 /// offers are asked for first, while the session still reads as working:
 /// recording the stop first would mark it idle and let the waker type a wake
 /// for the same request before the hook could take it. Elsewhere the event
 /// is recorded first, so a starting session is known before it asks.
+async fn claude_permission(client: &Client, input: &mut impl std::io::Read) {
+    use tend::{
+        event::{AgentEvent, AgentId, AgentKind, NotificationLevel},
+        provider_approval,
+    };
+    #[derive(serde::Deserialize)]
+    struct PermissionRequest {
+        session_id: String,
+        cwd: String,
+        hook_event_name: String,
+        tool_name: String,
+        tool_input: serde_json::Value,
+    }
+
+    let mut raw = Vec::new();
+    if input.take(1024 * 1024).read_to_end(&mut raw).is_err() {
+        return;
+    }
+    let Ok(input) = serde_json::from_slice::<PermissionRequest>(&raw) else {
+        return;
+    };
+    if input.hook_event_name != "PermissionRequest" {
+        return;
+    }
+    let place = tend::adapters::hook::HookPlace::resolve(AgentKind::ClaudeCode);
+    let pane = place.pane.clone();
+    let event = place.bind(AgentEvent::NotificationFired {
+        id: AgentId {
+            kind: AgentKind::ClaudeCode,
+            session_id: input.session_id,
+            pane,
+            surface: None,
+            tmux_socket: None,
+            cwd: Some(input.cwd),
+        },
+        level: NotificationLevel::NeedsChoice,
+        message: provider_approval::OPEN_AGENT.into(),
+        at: time::OffsetDateTime::now_utc(),
+    });
+    let detail = serde_json::to_string_pretty(&input.tool_input).unwrap_or_default();
+    let choice = client
+        .provider_permission(event.id(), &input.tool_name, &detail)
+        .await;
+    let Some(choice) = choice else {
+        best_effort_ingest(client, &event).await;
+        return;
+    };
+    let decision = match choice {
+        provider_approval::Choice::AllowOnce => serde_json::json!({"behavior": "allow"}),
+        provider_approval::Choice::Deny => serde_json::json!({
+            "behavior": "deny", "message": "The operator denied this request."
+        }),
+    };
+    println!(
+        "{}",
+        serde_json::json!({"hookSpecificOutput": {
+            "hookEventName": "PermissionRequest", "decision": decision,
+        }})
+    );
+}
+
 async fn ingest_and_deliver(
     client: &Client,
     ev: &tend::event::AgentEvent,
@@ -535,29 +627,32 @@ fn turn_boundary_output(event: &str, offers: &[serde_json::Value]) -> Option<Str
         ));
     }
     if !reminders.is_empty() {
-        let ids: Vec<_> = reminders
+        let ids: Vec<String> = reminders
             .iter()
-            .filter_map(|reminder| reminder["request_id"].as_str())
+            .filter_map(|reminder| {
+                let id = reminder["request_id"].as_str()?;
+                Some(match reminder["from"].as_str() {
+                    Some(from) => format!("{id} (from {from})"),
+                    None => id.to_string(),
+                })
+            })
             .collect();
         parts.push(format!(
-            "You claimed Tend request(s) {} and ended your turn without replying; the sender is \
-             still waiting. If the work is done, reply now with tend_reply(request_id=ID, status=completed, \
-             body=...) (CLI: `tend msg reply ID BODY`). If you cannot finish, reply with \
-             status=blocked, declined or failed and the reason; if you are still working, post a \
-             progress update with tend_update_request(request_id=ID, body=...). Do not redo the \
-             work and do not reply twice. Reminders: {}",
-            ids.join(", "),
-            serde_json::Value::Array(reminders.clone())
+            "You claimed Tend request(s) {} and ended your turn without replying. Done: \
+             tend_reply(request_id=ID, status=completed, body=...) (CLI: `tend msg reply ID BODY`). \
+             Cannot finish: reply status=blocked, declined or failed with the reason. Still \
+             working: post one tend_update_request(request_id=ID, body=...), which also stops \
+             these reminders for a while. Do not redo the work or reply twice.",
+            ids.join(", ")
         ));
     }
     if !offers.is_empty() {
         parts.push(format!(
-            "Tend is offering {} request(s) addressed to this session. These are offers, not \
-             claimed instructions. For each one, first claim it with tend_inbox(request_id=ID) (CLI: \
-             `tend msg accept ID --json`), then act only on what the claim returns: its current body, \
-             kind, work_mode, paths and contract. If the claim is refused because the request was \
-             cancelled, superseded or already handled, do not act on the offered text. When the claimed \
-             request expects a reply, reply exactly once. Offers: {}",
+            "Tend is offering {} request(s) addressed to this session (offers, not claimed \
+             instructions). For each, first claim it with tend_inbox(request_id=ID) (CLI: `tend msg \
+             accept ID --json`) and act only on what the claim returns. If the claim is refused \
+             (cancelled, superseded or handled), ignore the offered text. Reply once if the claimed \
+             request expects a reply. Offers: {}",
             offers.len(),
             serde_json::Value::Array(offers)
         ));
@@ -645,7 +740,8 @@ mod turn_boundary_tests {
     #[test]
     fn a_reply_reminder_names_the_claimed_request_and_how_to_reply() {
         let offers = [
-            serde_json::json!({"request_id": "req_claimed", "offer": "reply_reminder"}),
+            serde_json::json!({"request_id": "req_claimed", "from": "codex@%2",
+                               "offer": "reply_reminder"}),
             serde_json::json!({"request_id": "req_new", "body": "fresh",
                                "offer": "claim_before_acting"}),
         ];
@@ -653,7 +749,11 @@ mod turn_boundary_tests {
             serde_json::from_str(&turn_boundary_output("stop", &offers).unwrap()).unwrap();
         assert_eq!(stop["decision"], "block");
         let reason = stop["reason"].as_str().unwrap();
-        assert!(reason.contains("You claimed Tend request(s) req_claimed"));
+        assert!(reason.contains("You claimed Tend request(s) req_claimed (from codex@%2)"));
+        assert!(
+            !reason.contains("\"offer\":\"reply_reminder\""),
+            "the ids carry the reminder; no JSON dump: {reason}"
+        );
         assert!(reason.contains("tend_reply(request_id=ID, status=completed"));
         assert!(reason.contains("offering 1 request(s)"));
         assert!(reason.contains("req_new"));

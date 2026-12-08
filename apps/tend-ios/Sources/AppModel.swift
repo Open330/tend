@@ -10,6 +10,11 @@ import UIKit
 
 /// One item waiting on the person, as the app draws it.
 struct PendingDecision: Identifiable, Hashable, Sendable {
+    var patchIncomplete: String? {
+        guard case .result(let item) = kind else { return nil }
+        return item.patchIncomplete
+    }
+
     enum Kind: Hashable, Sendable {
         case question(TendHumanRequestEntry)
         case result(TendReviewItem)
@@ -23,6 +28,15 @@ struct PendingDecision: Identifiable, Hashable, Sendable {
     /// shown and decided on its own host (an observe-only Fleet host, an
     /// older tend, or an agent waiting in its pane).
     let decidable: Bool
+    var hostNode: String?
+    /// Its asker said it only tells (`attention: "fyi"`): listed under FYI,
+    /// outside Your turn and every badge, cleared with Seen. Only a
+    /// question can be one; absent from an older tendd, it is a decision.
+    var fyi = false
+    var later: LaterCard?
+    var older = false
+    var mine = false
+    var overdue = false
 
     var id: String {
         switch kind {
@@ -32,7 +46,28 @@ struct PendingDecision: Identifiable, Hashable, Sendable {
         }
     }
 
+    var turnCategory: TurnFilter {
+        switch kind {
+        case .question(let entry): .question(action: entry.action)
+        case .result: .results
+        case .waiting(let entry):
+            .waiting(hasApproval: entry.providerApprovals?.isEmpty == false)
+        }
+    }
+
     var isQuestion: Bool { if case .question = kind { true } else { false } }
+
+    /// tendd's "did not start" items (`start_failed_card_v1`).
+    static let startFailedSession = "tend:start-failed"
+
+    /// A "did not start" item: its answers start an agent or change the
+    /// task, which needs a device allowed to operate.
+    var isStartItem: Bool {
+        if case .question(let entry) = kind { return entry.fromSessionID == Self.startFailedSession }
+        return false
+    }
+
+    var isRemoteStart: Bool { isStartItem && !hostIsLocal }
 
     /// Nobody can answer it: its asker is gone (`subject_check_v1`).
     var unanswerable: TendUnanswerable? {
@@ -109,8 +144,8 @@ struct PendingDecision: Identifiable, Hashable, Sendable {
     }
 
     /// A queue entry; `decidable` as its host's queue says (the board's
-    /// `actionable`).
-    init(_ item: TendPendingItem, host: String, hostIsLocal: Bool, decidable: Bool) {
+    /// `actionable`); `fyi` as its `attention` says (questions only).
+    init(_ item: TendPendingItem, host: String, hostIsLocal: Bool, decidable: Bool, fyi: Bool = false) {
         let kind: Kind = switch item {
         case .humanRequest(let entry): .question(entry)
         case .review(let review): .result(review)
@@ -120,30 +155,51 @@ struct PendingDecision: Identifiable, Hashable, Sendable {
         if case .waiting = kind {
             self.init(kind: kind, host: host, hostIsLocal: hostIsLocal, decidable: false)
         } else {
-            self.init(kind: kind, host: host, hostIsLocal: hostIsLocal, decidable: decidable)
+            self.init(kind: kind, host: host, hostIsLocal: hostIsLocal, decidable: decidable, fyi: fyi)
         }
     }
 
-    init(kind: Kind, host: String, hostIsLocal: Bool, decidable: Bool) {
+    init(kind: Kind, host: String, hostIsLocal: Bool, decidable: Bool, hostNode: String? = nil, fyi: Bool = false) {
         self.kind = kind
         self.host = host
         self.hostIsLocal = hostIsLocal
         self.decidable = decidable
+        self.hostNode = hostNode
+        // Only a question tells; one nobody can answer stays a question
+        // (tendd's rule: Can't be answered wins).
+        if case .question(let entry) = kind {
+            self.fyi = fyi && entry.unanswerable == nil
+        }
+    }
+
+    /// The request a question answers to; nil for a result or a pane.
+    var requestID: String? {
+        if case .question(let entry) = kind { return entry.requestID }
+        return nil
     }
 
     /// A host's part of Your turn: its queue without the questions nobody
-    /// can answer.
+    /// can answer and without what only tells.
     static func waiting(_ section: HostQueue) -> [PendingDecision] {
-        from(section).filter { $0.unanswerable == nil }
+        from(section).filter { $0.unanswerable == nil && !$0.fyi }
+    }
+
+    /// A host's FYIs, in its queue's order.
+    static func fyi(_ section: HostQueue) -> [PendingDecision] {
+        from(section).filter(\.fyi)
     }
 
     static func from(_ section: HostQueue) -> [PendingDecision] {
         section.queue.items.map { item in
             switch item {
             case .humanRequest(let entry):
-                PendingDecision(kind: .question(entry), host: section.alias, hostIsLocal: section.local, decidable: section.local || section.control)
+                PendingDecision(kind: .question(entry), host: section.alias, hostIsLocal: section.local,
+                                decidable: section.local || (section.control && (entry.fromSessionID != Self.startFailedSession || section.recoversStarts)),
+                                hostNode: section.nodeID,
+                                fyi: section.fyiRequests.contains(entry.requestID))
             case .review(let review):
-                PendingDecision(kind: .result(review), host: section.alias, hostIsLocal: section.local, decidable: section.local || section.decidesReviews)
+                PendingDecision(kind: .result(review), host: section.alias, hostIsLocal: section.local, decidable: section.local || section.decidesReviews,
+                                hostNode: section.nodeID)
             case .agentWaiting(let entry):
                 PendingDecision(kind: .waiting(entry), host: section.alias, hostIsLocal: section.local, decidable: false)
             }
@@ -156,6 +212,22 @@ struct PastDecision: Identifiable, Hashable, Sendable {
     let item: TendDecidedItem
     let host: String
     var hostIsLocal = false
+    var hostCanFinish = false
+    /// When it was decided, parsed once here: sorts and the Finished
+    /// window read it per comparison.
+    let at: Date?
+
+    init(item: TendDecidedItem, host: String, hostIsLocal: Bool = false, hostCanFinish: Bool = false) {
+        self.item = item
+        self.host = host
+        self.hostIsLocal = hostIsLocal
+        self.hostCanFinish = hostCanFinish
+        at = switch item {
+        case .review(let review): review.disposition.flatMap { Timestamp.parse($0.at) }
+        case .humanAnswer(let answer): Timestamp.parse(answer.answeredAt)
+        case .closedByTend(let closed): Timestamp.parse(closed.closedAt)
+        }
+    }
 
     var id: String {
         switch item {
@@ -173,14 +245,26 @@ struct PastDecision: Identifiable, Hashable, Sendable {
         }
     }
 
+    /// The task an accepted result closed, with the host that owns it.
+    var finishedTask: FinishedTask? {
+        guard case .review(let review) = item, review.disposition?.kind == "accepted",
+              review.workClose?.isDone == true, review.target.kind == "work",
+              let workspace = review.target.workspace, let work = review.target.work else { return nil }
+        return FinishedTask(workspace: workspace, work: work, title: review.summary,
+                            host: host, remote: !hostIsLocal, hostCanFinish: hostIsLocal || hostCanFinish)
+    }
+
     /// The Mac app's words: Accepted, Returned, Withdrawn, Answered, Declined.
     var outcome: String {
         switch item {
         case .review(let review):
-            switch review.disposition?.kind {
-            case "accepted": String(localized: "Accepted")
-            case "returned": String(localized: "Returned")
-            case "withdrawn": String(localized: "Withdrawn")
+            switch (review.homeAction, review.disposition?.kind) {
+            case (.looksGood?, _): String(localized: "Reviewed")
+            case (.sentBack?, _): String(localized: "Feedback sent")
+            case (.answered?, _): String(localized: "Answered")
+            case (nil, "accepted"): String(localized: "Accepted")
+            case (nil, "returned"): String(localized: "Returned")
+            case (nil, "withdrawn"): String(localized: "Withdrawn")
             default: review.disposition?.kind ?? String(localized: "Decided")
             }
         case .humanAnswer(let answer):
@@ -211,21 +295,30 @@ struct PastDecision: Identifiable, Hashable, Sendable {
         if case .review(let review) = item { return review.disposition?.by.label }
         return nil
     }
-
-    var at: Date? {
-        switch item {
-        case .review(let review): review.disposition.flatMap { Timestamp.parse($0.at) }
-        case .humanAnswer(let answer): Timestamp.parse(answer.answeredAt)
-        case .closedByTend(let closed): Timestamp.parse(closed.closedAt)
-        }
-    }
 }
 
 enum Timestamp {
+    /// Made once: a formatter costs far more to build than to use, and
+    /// parse runs per row on every read. Formatters are not Sendable, and
+    /// decoders call this from any thread, so one lock serialises them.
+    private final class Parsers: @unchecked Sendable {
+        private let lock = NSLock()
+        private let fractional: ISO8601DateFormatter = {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            return formatter
+        }()
+        private let whole = ISO8601DateFormatter()
+
+        func parse(_ text: String) -> Date? {
+            lock.withLock { fractional.date(from: text) ?? whole.date(from: text) }
+        }
+    }
+
+    private static let parsers = Parsers()
+
     static func parse(_ text: String) -> Date? {
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return fractional.date(from: text) ?? ISO8601DateFormatter().date(from: text)
+        parsers.parse(text)
     }
 }
 
@@ -260,8 +353,14 @@ final class AppModel {
     /// do, until a board shows the unit reviewed, with another key, or
     /// not at all. A failed read after a mark never brings its card back.
     private(set) var heldMarks: [String: String] = [:]
+    /// FYIs Seen here that tendd confirmed and the last read still listed:
+    /// kept off screen until a read no longer lists them, so a failed
+    /// refresh never brings a row back.
+    private(set) var seenHeld: Set<String> = []
     /// What this device may do, as the dashboard last said.
-    private(set) var scope: DeviceScope = .decide
+    private(set) var scope: DeviceScope = .decide {
+        didSet { if scope != oldValue { fenceEvidence() } }
+    }
     /// Why the hosts could not be read (the queue may still be fine).
     private(set) var fleetProblem: String?
     /// What this dashboard serves the device beyond the hosts (`capture`,
@@ -269,19 +368,63 @@ final class AppModel {
     private(set) var features: Set<String> = []
     /// Bumped whenever this device's capabilities shrink: a device or
     /// Fleet read that started before then is stale and is dropped.
-    private var capability = UUID()
-    private(set) var history: [HostHistory] = []
+    private var capability = UUID() {
+        didSet { fenceEvidence() }
+    }
+    private(set) var history: [HostHistory] = [] {
+        didSet { if history != oldValue { past = Self.past(history) } }
+    }
+    /// Every decided item, newest first: kept with `history`, since views
+    /// read it several times per render.
+    private(set) var past: [PastDecision] = []
     private(set) var loaded = false
     private(set) var historyLoaded = false
+    /// The last board and history reads both succeeded: a kept board or
+    /// history from before a failed read is not a current reading
+    /// (Home's first-run card needs one).
+    private(set) var boardIsCurrent = false
+    private(set) var historyIsCurrent = false
     private(set) var refreshing = false
     /// Why the last read failed; the last good queue stays on screen.
     private(set) var problem: String?
     private(set) var pairingProblem: String?
+    /// The last pairing attempt failed because the dashboard did not answer
+    /// in time (`DashboardError.timedOut`), so asking again may work.
+    private(set) var pairingTimedOut = false
+    private(set) var checkingPairing = false
+    private(set) var pairingWorkStart: Bool?
+    private(set) var pairingRequestedScope: DeviceScope = .decide
     /// What the last decision did, said once ("Answered.", "Accepted.").
     var outcome: String?
+    /// The task an Accept just closed, while its Create PR / Clean up sheet
+    /// is up.
+    var finishedTask: FinishedTask?
     /// Per card: why its decision failed.
     private(set) var failures: [String: String] = [:]
     private(set) var busy: Set<String> = []
+    /// Whether the dashboard takes a submission key and the item's
+    /// generation with a decision (`decision_submission_v1`), from
+    /// `GET /api/device`.
+    private(set) var submitsDecisions = false
+    /// Per card: the decision sent and its submission key, kept while it
+    /// is not confirmed so every retry of it is the same submission.
+    private var submissions: [String: (sent: String, key: String)] = [:]
+    /// Keyed decisions kept across a relaunch until their receipt is read
+    /// (KeptDecisions.swift), for the pairing in `keptScope`.
+    @ObservationIgnored private var kept: [KeptDecision] = []
+    @ObservationIgnored private var keptScope: String?
+    /// The session whose kept decisions were already checked.
+    @ObservationIgnored private var keptChecked: UUID?
+    /// What the check on reopen said, atop Your turn.
+    private(set) var keptNotices: [KeptNotice] = []
+    /// Drafts given back to their cards by that check, by card.
+    private(set) var restoredDrafts: [String: KeptDecision] = [:]
+    /// Waits between automatic retries of a decision whose answer was lost.
+    static var decisionRetryDelays: [UInt64] = [400_000_000, 1_500_000_000]
+    /// What each reported result changed, one entry per host and review,
+    /// kept across redraws until the device's access changes. Each view
+    /// observes only its own entry.
+    @ObservationIgnored private var evidenceEntries: [String: EvidenceEntry] = [:]
 
     private var pairingTask: Task<Void, Never>?
     /// Which pairing attempt may still change state: a newer attempt, a
@@ -291,7 +434,10 @@ final class AppModel {
     /// sign-out or a new pairing, their late answers (a 401 included) are
     /// dropped instead of landing on the new one.
     private var session = UUID() {
-        didSet { closeAllResult = nil }
+        didSet {
+            closeAllResult = nil
+            fenceEvidence()
+        }
     }
     /// Why Sign out could not unpair this device on the dashboard; the key
     /// is kept so it can be retried.
@@ -323,6 +469,9 @@ final class AppModel {
     var pushFocus: PushPayload?
     /// The decision Your turn should scroll to and mark.
     var focusedDecision: String?
+    var yourTurnShowsAll = false
+
+    var yourTurnShowsMine: Bool { visibleBoard?.turnTargeting == true && !yourTurnShowsAll }
     /// Bumped when a notification asks for Home: the root view selects it
     /// and closes whatever detail covers it.
     private(set) var showHome = 0
@@ -362,8 +511,14 @@ final class AppModel {
     var canStartWork: Bool { operates && features.contains("work") }
     /// Whether Home reads the daemon's board.
     var readsBoard: Bool { operates && features.contains("home") }
+    /// Create PR and Clean up on an accepted task (`/api/device/tasks/…`).
+    var canFinishTasks: Bool { operates && features.contains("task_finish") }
     /// The board, only while this device may read it.
-    var visibleBoard: DeviceHome? { readsBoard ? board?.holding(heldMarks) : nil }
+    var readsDecisionBoard: Bool { !operates && features.contains("home_turn") }
+
+    var visibleBoard: DeviceHome? {
+        readsBoard || readsDecisionBoard ? board?.holding(heldMarks).hidingFYI(seenHeld) : nil
+    }
 
     /// Re-read what the dashboard says this device is and may do. Scope
     /// only ever narrows for one key: an answer can never widen it, and an
@@ -378,6 +533,12 @@ final class AppModel {
             let info = try await client.device()
             guard session == mine, capability == generation else { return }
             pushSupport = info.push
+            submitsDecisions = info.features.contains("decision_submission")
+            let checksKept = info.features.contains("decision_submission_check")
+            // Once per session, and only with something kept: no extra
+            // round trip otherwise.
+            await checkKept(supported: checksKept, session: mine)
+            guard session == mine, capability == generation else { return }
             // A read that started before a write says nothing about now. An
             // older tend does not say at all: then the last write's answer
             // stands for a few minutes (one launch's burst), and a later
@@ -391,11 +552,12 @@ final class AppModel {
             }
             if info.scope == .decide, scope == .operate {
                 narrow()
+                features = info.features.intersection(["home_turn"])
                 await syncPush()
                 await refresh()
                 return
             }
-            let next = scope == .operate ? info.features : []
+            let next = scope == .operate ? info.features : info.features.intersection(["home_turn"])
             let leavesBoard = readsBoard && !next.contains("home")
             features = next
             await syncPush()
@@ -425,6 +587,15 @@ final class AppModel {
     var pending: [PendingDecision] {
         visibleBoard?.decisions ?? hosts.flatMap(PendingDecision.waiting)
     }
+
+    /// FYI: what only tells, below Your turn, outside its number and every
+    /// badge. Seen clears one.
+    var fyi: [PendingDecision] {
+        visibleBoard?.fyi ?? hosts.flatMap(PendingDecision.fyi).filter { !seenHeld.contains($0.id) }
+    }
+
+    /// FYI's number: tendd's on the board, else what is listed.
+    var fyiCount: Int { visibleBoard?.fyiCount ?? fyi.count }
 
     /// Your turn's Can't be answered group: questions whose asker is gone,
     /// not in Your turn and not counted on the badge.
@@ -499,11 +670,14 @@ final class AppModel {
     static func allClear(_ hosts: [HostQueue]) -> Bool {
         // No host in the answer: nothing was read, so nothing is known.
         guard !hosts.isEmpty else { return false }
-        // Questions nobody can answer wait in their own group, not here.
+        // Questions nobody can answer wait in their own group, not here;
+        // what only tells waits under FYI.
         return hosts.allSatisfy { section in
             section.queue.isComplete && section.unavailable.isEmpty
                 && section.queue.items.allSatisfy { item in
-                    if case .humanRequest(let entry) = item { return entry.unanswerable != nil }
+                    if case .humanRequest(let entry) = item {
+                        return entry.unanswerable != nil || section.fyiRequests.contains(entry.requestID)
+                    }
                     return false
                 }
         }
@@ -518,6 +692,14 @@ final class AppModel {
     /// The Home tab's and the iPad sidebar's badge: Your turn's number.
     var badgeCount: Int { count(.yourTurn) }
 
+    /// The device icon matches the full queue total sent by APNs.
+    var iconBadgeCount: Int { visibleBoard?.count(.yourTurn) ?? pending.count }
+
+    var badgeLabel: String? {
+        if yourTurnMayBeMore { return "\(badgeCount)+" }
+        return badgeCount > 0 ? "\(badgeCount)" : nil
+    }
+
     /// Whether more may need the person than Your turn's number says: a
     /// queue that was not read whole.
     var yourTurnMayBeMore: Bool {
@@ -526,9 +708,9 @@ final class AppModel {
         return loaded && (hosts.isEmpty || !hosts.allSatisfy { $0.unavailable.isEmpty && $0.queue.isComplete })
     }
 
-    var past: [PastDecision] {
+    private static func past(_ history: [HostHistory]) -> [PastDecision] {
         history
-            .flatMap { section in section.history.items.map { PastDecision(item: $0, host: section.alias, hostIsLocal: section.local) } }
+            .flatMap { section in section.history.items.map { PastDecision(item: $0, host: section.alias, hostIsLocal: section.local, hostCanFinish: section.canFinishTasks) } }
             .sorted { ($0.at ?? .distantPast) > ($1.at ?? .distantPast) }
     }
 
@@ -536,6 +718,8 @@ final class AppModel {
 
     func startPairing(address: String, name: String, scope wanted: DeviceScope = .decide) {
         pairingProblem = nil
+        pairingTimedOut = false
+        pairingWorkStart = nil
         let origin: ServerOrigin
         do {
             origin = try ServerOrigin(parsing: address)
@@ -546,6 +730,7 @@ final class AppModel {
         let deviceName = name.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty ?? UIDevice.current.name
         let platform = UIDevice.current.userInterfaceIdiom == .pad ? "ipados" : "ios"
         pairingTask?.cancel()
+        checkingPairing = true
         let mine = UUID()
         attempt = mine
         pairingTask = Task { [weak self] in
@@ -559,6 +744,9 @@ final class AppModel {
                 let request = try await client.requestPairing(name: deviceName, platform: platform, scope: wanted)
                 guard let model = current() else { return }
                 let expires = Date().addingTimeInterval(TimeInterval(request.expiresIn))
+                model.checkingPairing = false
+                model.pairingRequestedScope = wanted
+                model.pairingWorkStart = request.workStart
                 model.phase = .waitingForApproval(origin: origin, userCode: request.userCode, expires: expires)
                 let interval = UInt64(max(request.interval, 1))
                 while Date() < expires {
@@ -577,7 +765,15 @@ final class AppModel {
             } catch is CancellationError {
                 return
             } catch {
-                current()?.fail(error.localizedDescription)
+                switch error {
+                case DashboardError.transport(let detail), DashboardError.timedOut(let detail):
+                    current()?.fail(
+                        String(localized: "Could not reach the dashboard at \(origin.display). Check that your phone can reach this HTTPS address. \(detail)"),
+                        timedOut: error as? DashboardError == .timedOut(detail)
+                    )
+                default:
+                    current()?.fail(error.localizedDescription)
+                }
             }
         }
     }
@@ -604,9 +800,11 @@ final class AppModel {
         return true
     }
 
-    private func fail(_ message: String) {
+    private func fail(_ message: String, timedOut: Bool = false) {
         attempt = UUID()
+        checkingPairing = false
         pairingProblem = message
+        pairingTimedOut = timedOut
         phase = .unpaired
     }
 
@@ -614,6 +812,7 @@ final class AppModel {
         attempt = UUID()
         pairingTask?.cancel()
         pairingTask = nil
+        checkingPairing = false
         phase = .unpaired
     }
 
@@ -740,13 +939,24 @@ final class AppModel {
         fleet = nil
         board = nil
         heldMarks = [:]
+        seenHeld = []
         fleetProblem = nil
         features = []
+        submitsDecisions = false
+        submissions = [:]
+        // What this device kept goes with the pairing.
+        KeptDecisionStore.clear()
+        kept = []
+        keptScope = nil
+        keptChecked = nil
+        keptNotices = []
+        restoredDrafts = [:]
         scope = .decide
         loaded = false
         historyLoaded = false
         problem = nil
         failures = [:]
+        fenceEvidence()
         outcome = nil
         closeAllResult = nil
     }
@@ -826,18 +1036,33 @@ final class AppModel {
                 return session == mine && !Task.isCancelled
             }
         }
+        if readsDecisionBoard {
+            await refreshBoard(client, session: mine, decideOnly: true)
+            await fleetRead
+            return session == mine && !Task.isCancelled
+        }
         do {
             let read = try await client.queue()
             guard session == mine else { await fleetRead; return false }
-            hosts = read
-            loaded = true
-            problem = nil
+            // @Observable notifies on every write: an unchanged tick writes
+            // nothing, so Home does not re-render every 10 s.
+            if hosts != read { hosts = read }
+            let listed = Set(read.flatMap(PendingDecision.fyi).map(\.id))
+            let seen = seenHeld.intersection(listed)
+            if seen != seenHeld { seenHeld = seen }
+            pruneEvidence(read.map { ($0.alias, $0.local, $0.control) })
+            if !loaded {
+                loaded = true
+                LaunchTimings.shared.mark("ready")
+            }
+            if problem != nil { problem = nil }
         } catch is CancellationError {
             await fleetRead
             return false
         } catch {
             guard session == mine else { await fleetRead; return false }
-            problem = handle(error, session: mine)
+            let message = handle(error, session: mine)
+            if problem != message { problem = message }
         }
         await fleetRead
         return session == mine && !Task.isCancelled
@@ -853,7 +1078,7 @@ final class AppModel {
             // Narrowed while this was in flight: the answer is no longer ours.
             guard session == mine, capability == generation, scope == .operate else { return }
             if fleet != read { fleet = read }
-            fleetProblem = nil
+            if fleetProblem != nil { fleetProblem = nil }
         } catch DashboardError.notAllowed {
             guard session == mine else { return }
             narrow()
@@ -861,30 +1086,42 @@ final class AppModel {
             return
         } catch {
             guard session == mine else { return }
-            fleetProblem = handle(error, session: mine)
+            let message = handle(error, session: mine)
+            if fleetProblem != message { fleetProblem = message }
         }
     }
 
     /// Read Home's board. Your turn comes from it too, so a failure is
     /// shown like a failed queue read; the last good board stays.
-    private func refreshBoard(_ client: DashboardClient, session mine: UUID) async {
+    private func refreshBoard(_ client: DashboardClient, session mine: UUID, decideOnly: Bool = false) async {
         let generation = capability
         do {
-            let read = try await client.home()
-            guard session == mine, capability == generation, readsBoard else { return }
+            let read = try await (decideOnly ? client.decisionBoard() : client.home())
+            guard session == mine, capability == generation, decideOnly ? readsDecisionBoard : readsBoard else { return }
             let held = heldMarks.filter { read.awaitsMark(id: $0.key, key: $0.value) }
             if held != heldMarks { heldMarks = held }
+            let listed = Set(read.fyi.map(\.id))
+            let seen = seenHeld.intersection(listed)
+            if seen != seenHeld { seenHeld = seen }
             if board != read { board = read }
-            loaded = true
-            problem = nil
+            pruneEvidence(read.decisionHosts.map { ($0.alias, $0.local, $0.control) })
+            if !loaded {
+                loaded = true
+                LaunchTimings.shared.mark("ready")
+            }
+            if !boardIsCurrent { boardIsCurrent = true }
+            if problem != nil { problem = nil }
         } catch DashboardError.notAllowed {
             guard session == mine else { return }
+            if boardIsCurrent { boardIsCurrent = false }
             narrow()
         } catch is CancellationError {
             return
         } catch {
             guard session == mine else { return }
-            problem = handle(error, session: mine)
+            if boardIsCurrent { boardIsCurrent = false }
+            let message = handle(error, session: mine)
+            if problem != message { problem = message }
         }
     }
 
@@ -893,6 +1130,7 @@ final class AppModel {
     private func leaveBoard() {
         board = nil
         heldMarks = [:]
+        seenHeld = []
         hosts = []
         loaded = false
         refreshAgain = refreshing
@@ -908,6 +1146,7 @@ final class AppModel {
         fleet = nil
         board = nil
         heldMarks = [:]
+        seenHeld = []
         fleetProblem = DashboardError.notAllowed.localizedDescription
         if var pairing {
             pairing.scope = .decide
@@ -921,15 +1160,18 @@ final class AppModel {
     var visibleFleet: FleetSnapshot? { operates ? fleet : nil }
     var inProgress: [LaneAgent] { visibleFleet.map(FleetLanes.inProgress) ?? [] }
     var finishedAgents: [LaneAgent] { visibleFleet.map { FleetLanes.finished($0) } ?? [] }
-    /// Finished's folds without tendd's board: idle a day to a week, and
-    /// over a week.
-    var foldedFinishedAgents: (older: [LaneAgent], stale: [LaneAgent]) {
-        visibleFleet.map { FleetLanes.folded($0) } ?? ([], [])
+    /// Finished's one Earlier row without tendd's board: idle agents
+    /// whose last turn is over a day old, newest first.
+    var earlierFinishedAgents: [LaneAgent] {
+        visibleFleet.map { FleetLanes.earlier($0) } ?? []
     }
 
-    /// Home's lanes: the backlog first when there is planned Work.
+    /// Home's optional launch lanes, followed by the live board.
     var lanes: [Lane] {
-        (visibleBoard?.backlog.isEmpty == false ? [.backlog] : []) + Lane.board
+        var result: [Lane] = []
+        if visibleBoard?.backlog.isEmpty == false { result.append(.backlog) }
+        if visibleBoard?.scheduled.isEmpty == false { result.append(.scheduled) }
+        return result + Lane.board
     }
 
     /// Decisions taken within the Finished window.
@@ -942,9 +1184,12 @@ final class AppModel {
     /// given, or the same rules applied to what this app read. Decided
     /// history is never counted: it has its own heading.
     func count(_ lane: Lane) -> Int {
-        if let board = visibleBoard { return board.count(lane) }
+        if let board = visibleBoard {
+            if lane == .yourTurn, yourTurnShowsMine { return board.mineCount }
+            return board.count(lane)
+        }
         switch lane {
-        case .backlog: return 0
+        case .backlog, .scheduled: return 0
         case .yourTurn: return pending.count
         case .inProgress: return inProgress.count
         case .finished: return finishedAgents.count
@@ -983,18 +1228,25 @@ final class AppModel {
         return try await client.workOptions(host: host)
     }
 
+    func taskPreview(_ request: StartWorkRequest) async throws -> TaskPreview {
+        guard let client else { throw DashboardError.signedOut }
+        guard canStartWork else { throw DashboardError.notAllowed }
+        return try await client.taskPreview(request)
+    }
+
     /// Start new work. The caller has already asked for Face ID. The answer
     /// says whether it started, failed, or may have started (unknown).
-    func startWork(_ request: StartWorkRequest) async throws -> StartedWork {
+    func startWork(_ request: StartWorkRequest, retry: Bool = false) async throws -> StartedWork {
         guard let client else { throw DashboardError.signedOut }
         guard canStartWork else { throw DashboardError.notAllowed }
         let mine = session
         do {
-            let started = try await client.startWork(request)
+            let started = try await client.startWork(request, retry: retry)
             guard session == mine else { return started }
             outcome = switch started.state {
-            case "started": String(localized: "Started.")
-            case "unknown": String(localized: "It may have started; check the host.")
+            case "started": started.task?.needsYou == true
+                ? String(localized: "The agent is waiting for you.") : String(localized: "Started.")
+            case "unknown", "reserved": String(localized: "It may have started; check the host.")
             default: String(localized: "Not started.")
             }
             await refresh()
@@ -1014,28 +1266,257 @@ final class AppModel {
         do {
             let read = try await client.history()
             guard session == mine else { return }
-            history = read
-            historyLoaded = true
+            if history != read { history = read }
+            if !historyLoaded { historyLoaded = true }
+            if !historyIsCurrent { historyIsCurrent = true }
         } catch is CancellationError {
             return
         } catch {
             guard session == mine else { return }
-            problem = handle(error, session: mine)
+            if historyIsCurrent { historyIsCurrent = false }
+            let message = handle(error, session: mine)
+            if problem != message { problem = message }
+        }
+    }
+
+    // MARK: A result's changes
+
+    /// Where a result's changes are kept: its host and review id; nil for
+    /// anything but a result.
+    static func evidenceKey(_ decision: PendingDecision) -> String? {
+        if case .result(let item) = decision.kind { return "\(decision.host)\n\(item.id)" }
+        return nil
+    }
+
+    /// The entry a view shows for a result; nil for anything else.
+    func evidenceEntry(_ decision: PendingDecision) -> EvidenceEntry? {
+        guard let key = Self.evidenceKey(decision) else { return nil }
+        if let entry = evidenceEntries[key] { return entry }
+        let entry = EvidenceEntry(host: decision.host, local: decision.hostIsLocal)
+        evidenceEntries[key] = entry
+        return entry
+    }
+
+    /// Whether this host's diffs may be read from here: this host, or
+    /// another one the current board or queue lists in control mode. A
+    /// host in observe mode, or one not listed, is not read.
+    func evidenceAllowed(_ decision: PendingDecision) -> Bool {
+        decision.hostIsLocal || controls(decision.host)
+    }
+
+    /// The current roster lists this host with `control` on.
+    private func controls(_ alias: String) -> Bool {
+        if let board = visibleBoard {
+            return board.decisionHosts.contains { $0.alias == alias && $0.control }
+        }
+        return hosts.contains { $0.alias == alias && $0.control }
+    }
+
+    /// Forget every read, and let none in flight land: the device's access
+    /// changed (sign-out, a new pairing, a narrower scope).
+    private func fenceEvidence() {
+        for entry in evidenceEntries.values { entry.reset() }
+    }
+
+    /// After a successful read of the board or the queue: another host
+    /// that is gone from it or no longer in control mode loses its diffs,
+    /// shown or not, and its reads in flight. A failed read says nothing.
+    private func pruneEvidence(_ roster: [(alias: String, local: Bool, control: Bool)]) {
+        let readable = Set(roster.filter { $0.local || $0.control }.map(\.alias))
+        for entry in evidenceEntries.values where !entry.local && !readable.contains(entry.host) {
+            entry.reset()
+        }
+    }
+
+    /// Read what a result changed, once: a read in flight or done is not
+    /// repeated; a failed one, or one the host could not serve just now
+    /// (busy, timed out, unreachable), only when asked to (`retry`). The
+    /// read belongs to this model, not to the view that asked: leaving the
+    /// screen never cancels it. Returns the read, for tests to await.
+    @discardableResult
+    func loadEvidence(_ decision: PendingDecision, retry: Bool = false) -> Task<Void, Never>? {
+        guard case .result(let item) = decision.kind, let entry = evidenceEntry(decision), let client else { return nil }
+        guard evidenceAllowed(decision) else {
+            entry.reset()
+            return nil
+        }
+        switch entry.phase {
+        case .loading?: return nil
+        case .read?, .failed?: if !(retry && entry.retryable) { return nil }
+        case nil: break
+        }
+        let token = UUID()
+        entry.token = token
+        entry.phase = .loading
+        let mine = session
+        let host = decision.hostIsLocal ? nil : decision.host
+        return Task { @MainActor [weak self] in
+            let next: EvidenceEntry.Phase
+            var failure: Error?
+            do {
+                next = .read(try await client.reviewEvidence(id: item.id, host: host))
+            } catch {
+                failure = error
+                next = .failed(error.localizedDescription)
+            }
+            // Access changed, the read was replaced, or the host left
+            // control while it was read: nothing that came back lands, not
+            // even a 401's sign-out.
+            guard let self, self.session == mine, entry.token == token else { return }
+            entry.token = nil
+            guard self.evidenceAllowed(decision) else {
+                entry.phase = nil
+                return
+            }
+            if let failure, !(failure is CancellationError) {
+                let message = self.handle(failure, session: mine)
+                // A 401 signed this device out: the fence cleared it.
+                guard self.session == mine else { return }
+                entry.phase = .failed(message)
+            } else {
+                entry.phase = next
+            }
         }
     }
 
     // MARK: Deciding
 
-    private func act(_ decision: PendingDecision, done: String, _ call: (DashboardClient) async throws -> Void) async -> Bool {
+    /// The key for this card's decision: the one already used for exactly
+    /// `sent`, else a new one. An edited answer is a new submission.
+    private func submissionKey(_ decision: PendingDecision, _ sent: String) -> String? {
+        guard submitsDecisions else { return nil }
+        if let held = submissions[decision.id], held.sent == sent { return held.key }
+        let key = UUID().uuidString.lowercased()
+        submissions[decision.id] = (sent, key)
+        return key
+    }
+
+    /// Whether a failure leaves the decision unknown: no answer, a 5xx, or
+    /// still being recorded. Retried with the same submission.
+    static func unconfirmed(_ error: Error) -> Bool {
+        switch error {
+        case DashboardError.transport, DashboardError.timedOut: true
+        case DashboardError.server(let status, _): status >= 500
+        default: false
+        }
+    }
+
+    /// Send one decision. With a submission key, an unconfirmed failure is
+    /// retried a few times under the same key; the host reads what is
+    /// recorded before writing, so the asker never gets it twice.
+    private func act(_ decision: PendingDecision, done: String, sent: String?, keeping: ((String) -> KeptDecision)? = nil, _ call: @escaping (DashboardClient, String?) async throws -> Void) async -> Bool {
+        // One decision in flight per card, a recovered Send again included.
+        guard let client, !busy.contains(decision.id) else { return false }
+        let mine = session
+        busy.insert(decision.id)
+        defer { busy.remove(decision.id) }
+        // A decision made on the card supersedes what a relaunch recovered.
+        keptNotices.removeAll { $0.id == decision.id }
+        let key = sent.flatMap { submissionKey(decision, $0) }
+        // Saved before it is sent: a relaunch reads it back by its key.
+        if let key, let keeping { keep(decision.id, keeping(key)) }
+        defer {
+            if session == mine, let key, submissions[decision.id]?.key != key { keep(decision.id, nil, submission: key) }
+        }
+        do {
+            var attempt = 0
+            while true {
+                do {
+                    try await call(client, key)
+                    break
+                } catch where !decision.isRemoteStart && key != nil && Self.unconfirmed(error) && attempt < Self.decisionRetryDelays.count {
+                    try? await Task.sleep(nanoseconds: Self.decisionRetryDelays[attempt])
+                    attempt += 1
+                    guard session == mine else { return false }
+                }
+            }
+            guard session == mine else { return false }
+            failures[decision.id] = nil
+            submissions[decision.id] = nil
+            outcome = key == nil || decision.isRemoteStart ? done : "\(done) \(String(localized: "Recorded."))"
+            await refresh()
+            await refreshHistory()
+            return true
+        } catch DashboardError.decided(let receipt) {
+            guard session == mine else { return false }
+            // Settled without this decision: a new one gets a new key.
+            submissions[decision.id] = nil
+            failures[decision.id] = receipt.text
+            await refresh()
+            return false
+        } catch {
+            guard session == mine else { return false }
+            if key != nil, Self.unconfirmed(error) {
+                if decision.isRemoteStart, let key, let keeping {
+                    settleKept(keeping(key), nil)
+                    return false
+                }
+                // Not known to be recorded: the draft and the key stay.
+                failures[decision.id] = DecisionReceipt.stillPending
+                return false
+            }
+            submissions[decision.id] = nil
+            failures[decision.id] = handle(error, session: mine)
+            return false
+        }
+    }
+
+    func resolvePermission(_ approval: TendProviderApproval, choice: TendProviderApproval.Choice) async {
+        guard let client, choice == .deny || operates, !busy.contains(approval.id) else { return }
+        let mine = session
+        busy.insert(approval.id)
+        defer { busy.remove(approval.id) }
+        do {
+            try await client.resolvePermission(approval, choice: choice)
+            guard session == mine else { return }
+            failures[approval.id] = nil
+            outcome = String(localized: "Sent to the agent.")
+            await refresh()
+        } catch {
+            guard session == mine else { return }
+            failures[approval.id] = handle(error, session: mine)
+        }
+    }
+
+    func answer(_ decision: PendingDecision, text: String, declined: Bool = false) async -> Bool {
+        guard case .question(let entry) = decision.kind else { return false }
+        if decision.isRemoteStart {
+            guard operates, decision.decidable, submitsDecisions, entry.generation != nil,
+                  !recoveryNeedsCheck(decision.id), !declined, text == "Retry" || text == "Discard" else { return false }
+        }
+        let host = decision.hostIsLocal ? nil : decision.host
+        let generation = submitsDecisions ? entry.generation : nil
+        let sent = "answer\u{0}\(declined)\u{0}\(generation.map(String.init) ?? "")\u{0}\(text)"
+        let keeping = { (key: String) in
+            KeptDecision(card: decision.id, kind: .request, item: entry.requestID, host: host, hostNode: decision.hostNode, submission: key, generation: generation, sent: sent, title: decision.title, answer: text, declined: declined, startRecovery: decision.isRemoteStart ? true : nil, at: Date())
+        }
+        let done = if decision.isRemoteStart {
+            String(localized: "Recovery request recorded on \(decision.host).")
+        } else {
+            declined ? String(localized: "Declined.") : String(localized: "Answered.")
+        }
+        return await act(decision, done: done, sent: sent, keeping: keeping) {
+            _ = try await $0.answer(requestID: entry.requestID, answer: text, declined: declined, host: host, submission: $1, generation: generation)
+        }
+    }
+
+    /// Seen on an FYI: tendd records who saw it and completes it, with no
+    /// wake. On success its row goes at once and the board is read again;
+    /// a refusal (a decision now, already answered, a host that cannot
+    /// take it) is said on the row. Opening it never does this.
+    func seen(_ decision: PendingDecision) async -> Bool {
+        guard decision.fyi, let requestID = decision.requestID else { return false }
+        let host = decision.hostIsLocal ? nil : decision.host
         guard let client else { return false }
         let mine = session
         busy.insert(decision.id)
         defer { busy.remove(decision.id) }
         do {
-            try await call(client)
+            try await client.seen(requestID: requestID, host: host)
             guard session == mine else { return false }
             failures[decision.id] = nil
-            outcome = done
+            seenHeld.insert(decision.id)
+            outcome = String(localized: "Seen.")
             await refresh()
             await refreshHistory()
             return true
@@ -1043,14 +1524,6 @@ final class AppModel {
             guard session == mine else { return false }
             failures[decision.id] = handle(error, session: mine)
             return false
-        }
-    }
-
-    func answer(_ decision: PendingDecision, text: String, declined: Bool = false) async -> Bool {
-        guard case .question(let entry) = decision.kind else { return false }
-        let host = decision.hostIsLocal ? nil : decision.host
-        return await act(decision, done: declined ? String(localized: "Declined.") : String(localized: "Answered.")) {
-            try await $0.answer(requestID: entry.requestID, answer: text, declined: declined, host: host)
         }
     }
 
@@ -1109,12 +1582,73 @@ final class AppModel {
         }
     }
 
+    func setOutside(_ card: TendOutsideCard, recheck: Date?, note: String) async throws {
+        guard let client else { throw DashboardError.signedOut }
+        let started = session
+        try await client.setOutside(card, recheck: recheck, note: note)
+        if session == started { await refresh() }
+    }
+
+    func refreshTriage(_ action: TurnTriageAction) async throws -> [TurnTriageTarget] {
+        guard let client else { throw DashboardError.signedOut }
+        let started = session
+        let generation = capability
+        let current = try await (operates ? client.home() : client.decisionBoard())
+        guard started == session, generation == capability else { throw DashboardError.signedOut }
+        return (current.items(.yourTurn) + current.older).compactMap(\.triageRow)
+            .filter { action.allows(canWait: $0.canWait) }.map(\.target)
+    }
+
+    func triage(_ cards: [TurnTriageTarget], action: TurnTriageAction) async throws -> [TurnTriageReceipt] {
+        guard let client else { throw DashboardError.signedOut }
+        let started = session
+        let scope = capability
+        let receipts = try await client.triage(cards, action: action)
+        guard started == session, scope == capability else { throw DashboardError.signedOut }
+        await refresh()
+        guard started == session, scope == capability else { throw DashboardError.signedOut }
+        return receipts
+    }
+
+    func older(_ request: TendOlderRequest) async throws -> TendOlderOutcome {
+        guard let client else { throw DashboardError.signedOut }
+        let started = session
+        let allowed = capability
+        do {
+            let result = try await client.older(request)
+            guard started == session, allowed == capability else { throw DashboardError.signedOut }
+            if case .confirm = request { await refresh() }
+            guard started == session, allowed == capability else { throw DashboardError.signedOut }
+            return result
+        } catch {
+            if started == session, allowed == capability { _ = handle(error, session: started) }
+            throw error
+        }
+    }
+
+    /// Later's presentation owns its progress and error so scrolling Home
+    /// does not subscribe every card to another action's state.
+    func setLater(_ card: LaterCard, choice: String?) async -> String? {
+        guard let client else { return nil }
+        let mine = session
+        do {
+            try await client.setLater(card, choice: choice)
+            if session == mine { await refresh() }
+            return nil
+        } catch {
+            guard session == mine else { return nil }
+            let message = handle(error, session: mine)
+            if session == mine { await refresh() }
+            return message
+        }
+    }
+
     /// Keep: back in Your turn until its asker is seen again and gone again.
     func keep(_ decision: PendingDecision) async -> Bool {
         guard case .question(let entry) = decision.kind, let unanswerable = entry.unanswerable else { return false }
         let host = decision.hostIsLocal ? nil : decision.host
-        return await act(decision, done: String(localized: "Back in Your turn.")) {
-            try await $0.keep(requestID: entry.requestID, episode: unanswerable.episode, host: host)
+        return await act(decision, done: String(localized: "Back in Your turn."), sent: nil) { client, _ in
+            try await client.keep(requestID: entry.requestID, episode: unanswerable.episode, host: host)
         }
     }
 
@@ -1162,14 +1696,236 @@ final class AppModel {
         guard case .result(let item) = decision.kind else { return false }
         let host = decision.hostIsLocal ? nil : decision.host
         let done = switch disposition {
-        case .accepted: String(localized: "Accepted.")
+        case .accepted, .acceptIncomplete: String(localized: "Accepted.")
         case .returned: String(localized: "Returned.")
         case .withdrawn: String(localized: "Withdrawn.")
         }
-        return await act(decision, done: done) {
-            try await $0.review(id: item.id, disposition: disposition, note: note, option: option, host: host)
+        let generation = submitsDecisions ? item.generation : nil
+        let sent = "review\u{0}\(disposition.rawValue)\u{0}\(option ?? "")\u{0}\(generation.map(String.init) ?? "")\u{0}\(note ?? "")"
+        var decided: TendReviewItem?
+        let keeping = { (key: String) in
+            KeptDecision(card: decision.id, kind: .review, item: item.id, host: host, hostNode: decision.hostNode, submission: key, generation: generation, sent: sent, title: decision.title, disposition: disposition.rawValue, note: note, option: option, at: Date())
+        }
+        let ok = await act(decision, done: done, sent: sent, keeping: keeping) {
+            decided = try await $0.reviewDecided(id: item.id, disposition: disposition, note: note, option: option, host: host, submission: $1, generation: generation).item
+        }
+        if ok, let decided, decided.disposition?.kind == "accepted", decided.workClose?.isDone == true,
+           decided.target.kind == "work", let workspace = decided.target.workspace, let work = decided.target.work {
+            finishedTask = FinishedTask(workspace: workspace, work: work, title: decided.summary,
+                                        host: decision.host, remote: host != nil,
+                                        hostCanFinish: host == nil || controls(decision.host))
+        }
+        return ok
+    }
+}
+
+// MARK: - Kept across a relaunch (C3-C)
+
+extension AppModel {
+    /// This pairing's kept decisions, read once.
+    private func loadKept() -> String? {
+        guard let pairing else { return nil }
+        let scope = KeptDecisionStore.scope(pairing)
+        if keptScope != scope {
+            keptScope = scope
+            kept = KeptDecisionStore.load(scope: scope)
+        }
+        return scope
+    }
+
+    /// Keep (or, with nil, forget) a card's decision across a relaunch.
+    /// Forgetting names the submission: a newer decision kept for the card
+    /// is never forgotten for an older one.
+    fileprivate func keep(_ card: String, _ entry: KeptDecision?, submission: String? = nil) {
+        guard let scope = loadKept() else { return }
+        let before = kept
+        if let entry {
+            kept.removeAll { $0.card == card }
+            kept.append(entry)
+        } else {
+            kept.removeAll { $0.card == card && (submission == nil || $0.submission == submission) }
+        }
+        if kept != before { KeptDecisionStore.save(scope: scope, entries: kept) }
+    }
+
+    /// Once per session, after the device read: ask what became of each
+    /// kept decision. Asking never sends one again. A dashboard too old to
+    /// answer leaves each one "Couldn't confirm", with Send again.
+    fileprivate func checkKept(supported: Bool, session mine: UUID) async {
+        guard let client, session == mine, keptChecked != mine, loadKept() != nil else { return }
+        keptChecked = mine
+        for entry in kept where entry.startRecovery == true {
+            settleKept(entry, nil)
+        }
+        for entry in kept {
+            var receipt: DecisionReceipt?
+            if supported {
+                do {
+                    receipt = try await client.checkSubmission(entry)
+                } catch DashboardError.signedOut {
+                    _ = handle(DashboardError.signedOut, session: mine)
+                    return
+                } catch {
+                    receipt = nil
+                }
+            }
+            guard session == mine, !busy.contains(entry.card),
+                  kept.contains(where: { $0.card == entry.card && $0.submission == entry.submission }) else { continue }
+            settleKept(entry, receipt)
         }
     }
+
+    private func settleKept(_ entry: KeptDecision, _ receipt: DecisionReceipt?) {
+        let plan = KeptPlan(receipt)
+        if !plan.keep { keep(entry.card, nil, submission: entry.submission) }
+        if entry.startRecovery != true, plan.draft, entry.draft != nil || entry.option != nil { restoredDrafts[entry.card] = entry }
+        // The card's own button sends this same submission again; after a
+        // change it is a new decision under a new key. A newer key on the
+        // card is left alone.
+        let held = submissions[entry.card]
+        if plan.resend, held == nil || held?.key == entry.submission {
+            submissions[entry.card] = (entry.sent, entry.submission)
+        } else if !plan.resend {
+            dropSubmission(entry.card, entry.submission)
+        }
+        let recheck = entry.startRecovery == true && plan.notice == .unknown
+        let earlierRecovery = entry.startRecovery == true && receipt?.state == "recorded_earlier"
+        let text = if recheck, let host = entry.host {
+            String(localized: "Recovery on \(host) is unconfirmed. Check its status before trying again.")
+        } else if earlierRecovery, let receipt {
+            receipt.text
+        } else if entry.startRecovery == true, plan.notice == .recorded, let host = receipt?.host {
+            String(localized: "Recovery request recorded on \(host).")
+        } else {
+            plan.text(receipt)
+        }
+        let notice = KeptNotice(kept: entry, text: text, ok: plan.notice == .recorded && !earlierRecovery, resend: plan.resend && !recheck, recheck: recheck, earlierRecovery: earlierRecovery)
+        keptNotices.removeAll { $0.id == entry.card }
+        keptNotices.append(notice)
+    }
+
+    func recoveryNeedsCheck(_ card: String) -> Bool {
+        !submitsDecisions || keptNotices.contains {
+            $0.id == card && $0.kept.startRecovery == true && ($0.recheck || $0.ok || $0.earlierRecovery)
+        }
+    }
+
+    func recheckRecovery(_ notice: KeptNotice) async {
+        guard let client, current(notice), notice.recheck, !busy.contains(notice.id) else { return }
+        let mine = session
+        busy.insert(notice.id)
+        defer { busy.remove(notice.id) }
+        do {
+            let receipt = try await client.checkSubmission(notice.kept)
+            guard session == mine, current(notice) else { return }
+            settleKept(notice.kept, receipt)
+            await refresh()
+        } catch {
+            guard session == mine else { return }
+            if case DashboardError.signedOut = error { _ = handle(error, session: mine) }
+        }
+    }
+
+    /// The card takes back its draft once.
+    func takeRestoredDraft(_ card: String) -> KeptDecision? {
+        restoredDrafts.removeValue(forKey: card)
+    }
+
+    private func dropSubmission(_ card: String, _ submission: String) {
+        if submissions[card]?.key == submission { submissions[card] = nil }
+    }
+
+    /// Whether `notice` is still the one shown for its card: a decision
+    /// made on the card meanwhile retires it.
+    private func current(_ notice: KeptNotice) -> Bool {
+        keptNotices.contains { $0.id == notice.id && $0.kept.submission == notice.kept.submission }
+    }
+
+    /// Send again, pressed on a kept decision: the same submission, as it
+    /// was kept. It shares the card's busy state; whatever it finds touches
+    /// only this submission's own record.
+    func sendKept(_ notice: KeptNotice) async {
+        let entry = notice.kept
+        guard let client, current(notice), notice.resend, (entry.startRecovery != true || operates), !busy.contains(entry.card) else { return }
+        let mine = session
+        busy.insert(entry.card)
+        defer { busy.remove(entry.card) }
+        do {
+            var receipt: DecisionReceipt?
+            switch entry.kind {
+            case .request:
+                receipt = try await client.answer(requestID: entry.item, answer: entry.answer ?? "", declined: entry.declined ?? false, host: entry.host, submission: entry.submission, generation: entry.generation)
+            case .review:
+                guard let disposition = entry.disposition.flatMap(TendReviewDisposition.init(rawValue:)) else { return }
+                receipt = try await client.review(id: entry.item, disposition: disposition, note: entry.note, option: entry.option, host: entry.host, submission: entry.submission, generation: entry.generation)
+            }
+            guard session == mine else { return }
+            keep(entry.card, nil, submission: entry.submission)
+            dropSubmission(entry.card, entry.submission)
+            if restoredDrafts[entry.card]?.submission == entry.submission { restoredDrafts[entry.card] = nil }
+            if current(notice), let index = keptNotices.firstIndex(where: { $0.id == notice.id }) {
+                if entry.startRecovery == true, let host = receipt?.host {
+                    keptNotices[index].text = String(localized: "Recovery request recorded on \(host).")
+                } else {
+                    keptNotices[index].text = String(localized: "Recorded.")
+                }
+                keptNotices[index].ok = true
+                keptNotices[index].resend = false
+                failures[entry.card] = nil
+            }
+            await refresh()
+            await refreshHistory()
+        } catch DashboardError.decided(let receipt) {
+            guard session == mine else { return }
+            if current(notice) {
+                settleKept(entry, receipt)
+            } else if !KeptPlan(receipt).keep {
+                keep(entry.card, nil, submission: entry.submission)
+            }
+        } catch {
+            guard session == mine else { return }
+            if entry.startRecovery == true, Self.unconfirmed(error), current(notice) {
+                settleKept(entry, nil)
+                return
+            }
+            let text = Self.unconfirmed(error) ? DecisionReceipt.stillPending : handle(error, session: mine)
+            if current(notice), let index = keptNotices.firstIndex(where: { $0.id == notice.id }) { keptNotices[index].text = text }
+        }
+    }
+
+    /// Dismiss a notice; on one not yet settled, the kept decision is
+    /// discarded unsent.
+    func dismissKept(_ notice: KeptNotice) {
+        guard !busy.contains(notice.id) else { return }
+        keptNotices.removeAll { $0.id == notice.id }
+        guard notice.resend else { return }
+        keep(notice.kept.card, nil, submission: notice.kept.submission)
+        dropSubmission(notice.kept.card, notice.kept.submission)
+        if restoredDrafts[notice.kept.card]?.submission == notice.kept.submission { restoredDrafts[notice.kept.card] = nil }
+    }
+}
+
+extension AppModel {
+    /// Create PR or Clean up on `task`, previewed without a token.
+    func taskFinish<Value: Decodable>(_ command: String, _ task: FinishedTask, token: String?) async throws -> Value {
+        guard let client else { throw DashboardError.signedOut }
+        guard canFinishTasks, task.hostCanFinish else { throw DashboardError.notAllowed }
+        return try await client.taskFinish(command, workspace: task.workspace, work: task.work,
+                                           host: task.remote ? task.host : nil, token: token)
+    }
+}
+
+/// A task whose accepted result closed it, offered Create PR and Clean up.
+struct FinishedTask: Identifiable, Equatable, Sendable {
+    let workspace: String
+    let work: String
+    let title: String
+
+    let host: String
+    let remote: Bool
+    let hostCanFinish: Bool
+
+    var id: String { "\(host):\(workspace)/\(work)" }
 }
 
 // MARK: - Notifications
@@ -1430,19 +2186,52 @@ extension AppModel {
         case .failure(let refusal): return .refused(refusal)
         }
         let host = decision.hostIsLocal ? nil : decision.host
+        // One submission for this button press, sent again once if its
+        // answer is lost: the host reads what it recorded first
+        // (`decision_submission_v1`).
+        let keyed = info.features.contains("decision_submission")
+        let submission = keyed ? UUID().uuidString.lowercased() : nil
+        // Kept across a relaunch like a decision made at Home (C3-C):
+        // saved before it is sent, forgotten once settled either way.
+        func remember(_ kind: KeptDecision.Kind, _ item: String, _ generation: UInt64?, _ sent: String, _ answer: String?, _ disposition: TendReviewDisposition?, _ note: String?) {
+            guard let submission else { return }
+            keep(decision.id, KeptDecision(card: decision.id, kind: kind, item: item, host: host, submission: submission, generation: generation, sent: sent, title: decision.title, answer: answer, declined: answer == nil ? nil : false, disposition: disposition?.rawValue, note: note, at: Date()))
+        }
+        let outcome = await notificationDecide(action: action, text: text, decision: decision, host: host, client: client, submission: submission, keyed: keyed, remember: remember)
+        if case .unknown = outcome {} else if session == mine, let submission { keep(decision.id, nil, submission: submission) }
+        return outcome
+    }
+
+    private func notificationDecide(action: String, text: String?, decision: PendingDecision, host: String?, client: DashboardClient, submission: String?, keyed: Bool, remember: (KeptDecision.Kind, String, UInt64?, String, String?, TendReviewDisposition?, String?) -> Void) async -> PushActOutcome {
+        func twice(_ send: () async throws -> Void) async throws {
+            do {
+                try await send()
+            } catch where keyed && Self.unconfirmed(error) {
+                try await send()
+            }
+        }
         do {
             switch (action, decision.kind) {
             case (PushCategory.accept, .result(let item)):
-                try await client.review(id: item.id, disposition: .accepted, note: nil, option: nil, host: host, via: "notification")
+                let generation = keyed ? item.generation : nil
+                remember(.review, item.id, generation, "review\u{0}accepted\u{0}\u{0}\(generation.map(String.init) ?? "")\u{0}", nil, .accepted, nil)
+                try await twice { _ = try await client.review(id: item.id, disposition: .accepted, note: nil, option: nil, host: host, via: "notification", submission: submission, generation: generation) }
                 return .done(String(localized: "Accepted."))
             case (PushCategory.sendBack, .result(let item)):
                 // The note is optional: an empty one returns it without.
                 let note = text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? text : nil
-                try await client.review(id: item.id, disposition: .returned, note: note, option: nil, host: host, via: "notification")
+                let generation = keyed ? item.generation : nil
+                remember(.review, item.id, generation, "review\u{0}returned\u{0}\u{0}\(generation.map(String.init) ?? "")\u{0}\(note ?? "")", nil, .returned, note)
+                try await twice { _ = try await client.review(id: item.id, disposition: .returned, note: note, option: nil, host: host, via: "notification", submission: submission, generation: generation) }
                 return .done(String(localized: "Returned."))
             case (PushCategory.answer, .question(let entry)):
-                guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .refused(.changed) }
-                try await client.answer(requestID: entry.requestID, answer: text, declined: false, host: host, via: "notification")
+                guard !decision.isRemoteStart, let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .refused(.changed) }
+                // The generation the notification showed: the question as
+                // asked. One the host cannot say is decided at Home.
+                if keyed, entry.generation != 0 { return .refused(.changed) }
+                let generation: UInt64? = keyed ? 0 : nil
+                remember(.request, entry.requestID, generation, "answer\u{0}false\u{0}\(generation.map(String.init) ?? "")\u{0}\(text)", text, nil, nil)
+                try await twice { _ = try await client.answer(requestID: entry.requestID, answer: text, declined: false, host: host, via: "notification", submission: submission, generation: generation) }
                 return .done(String(localized: "Answered."))
             default:
                 return .refused(.otherKind)
@@ -1452,6 +2241,7 @@ extension AppModel {
             // relay to another host, say) or a lost answer may have come
             // after the decision was taken.
             switch error {
+            case .decided: return .refused(.changed)
             case .server(let status, _) where (400..<500).contains(status): return .refused(.changed)
             case .signedOut: return .refused(.otherChannel)
             default: return .unknown
@@ -1488,6 +2278,45 @@ struct CantAnswerNote: Hashable, Identifiable {
         case .observeOnly: String(localized: "\(host) is observe-only: keep or close its questions there.")
         case .upgrade: String(localized: "Keep or close \(host)'s questions on that host, or upgrade tend there.")
         case .closeOff: String(localized: "Close all is turned off on \(host); Keep still works.")
+        }
+    }
+}
+
+/// One result's changes as far as they were read (the Mac's
+/// `ReviewEvidenceEntry`): a view observes only its own.
+@MainActor
+@Observable
+final class EvidenceEntry {
+    enum Phase: Equatable, Sendable {
+        case loading
+        case read(ReviewEvidence)
+        case failed(String)
+    }
+
+    let host: String
+    let local: Bool
+    fileprivate(set) var phase: Phase?
+    /// The read in flight: a reply to an older one never lands.
+    @ObservationIgnored fileprivate var token: UUID?
+
+    init(host: String, local: Bool) {
+        self.host = host
+        self.local = local
+    }
+
+    /// Forget it and fence the read in flight.
+    fileprivate func reset() {
+        token = nil
+        if phase != nil { phase = nil }
+    }
+
+    /// A second read could help: it failed, or the host could not serve it
+    /// just now (busy, timed out, unreachable).
+    var retryable: Bool {
+        switch phase {
+        case .failed?: true
+        case .read(let evidence)?: evidence.transient
+        default: false
         }
     }
 }

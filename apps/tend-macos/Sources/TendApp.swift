@@ -242,6 +242,15 @@ struct TendApp: App {
         .defaultPosition(.center)
         .windowResizability(.contentSize)
 
+        Window("Mac Usage Guide", id: MacUsageGuide.windowID) {
+            MacUsageGuideView()
+                .frame(minWidth: 700, minHeight: 450)
+                .preferredColorScheme(preferredColorScheme)
+        }
+        .defaultSize(width: 860, height: 650)
+        .windowResizability(.contentMinSize)
+        .commandsRemoved()
+
         // After an upgrade: the release's highlights instead of the full
         // guide; also under Help › What's New in Tend.
         Window("What's New in Tend", id: OnboardingPreferences.whatsNewWindowID) {
@@ -279,10 +288,10 @@ struct TendApp: App {
             TendEditorMenuCommands()
             OnboardingMenuCommands()
             CommandGroup(after: .newItem) {
-                Button("Start Tend Work…") { model.presentWorkStart() }
+                Button("Start task") { model.presentStartTask() }
                     .keyboardShortcut("n", modifiers: [.command, .option])
                     .disabled(!commandState.isConnected || commandState.isStartingWork)
-                Button("Open Live Watch") { model.select(.watch) }
+                Button("Open Watch") { model.select(.watch) }
                     .keyboardShortcut("w", modifiers: [.command, .control])
                 // ⌘T opens a terminal tab in every terminal and agent
                 // workbench (Terminal, Ghostty, iTerm, Orca).
@@ -294,7 +303,7 @@ struct TendApp: App {
                 Button("New Default Agent") { Task { await model.quickStartAgent() } }
                     .keyboardShortcut("t", modifiers: [.command, .option])
                     .disabled(!commandState.isConnected || commandState.isStartingAgent)
-                Button("New Agent…") { model.presentNewAgent() }
+                Button("Add agent…") { model.presentNewAgent() }
                     .keyboardShortcut("t", modifiers: [.command, .option, .shift])
                     .disabled(!commandState.isConnected || commandState.isStartingAgent)
             }
@@ -449,7 +458,7 @@ private struct TendEditorMenuCommands: Commands {
             Button("Open Ask") { dispatchActions?.openAsk?() }
                 .keyboardShortcut("2", modifiers: [.command, .shift])
                 .disabled(actions?.openAsk == nil)
-            Button("Open Inbox") { dispatchActions?.openInbox?() }
+            Button("Open Messages") { dispatchActions?.openInbox?() }
                 .keyboardShortcut("3", modifiers: [.command, .shift])
                 .disabled(actions?.openInbox == nil)
             Divider()

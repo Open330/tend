@@ -74,6 +74,10 @@ enum DashboardError: Error, Equatable, LocalizedError {
     /// The server refused with this message (and status).
     case server(Int, String)
     case transport(String)
+    /// The request got no answer in time: a transport failure with its
+    /// own identity, so a screen (and a UI test) can tell it from the
+    /// rest without reading the localized message.
+    case timedOut(String)
     case undecodable(String)
     /// This device's scope does not cover it.
     case notAllowed
@@ -81,6 +85,18 @@ enum DashboardError: Error, Equatable, LocalizedError {
     case workStartOff
     /// Looks Good on a result that changed since it was shown (409).
     case resultChanged
+    /// A decision settled without this one (409 with a receipt): someone
+    /// decided it first, or it changed since it was read. Nothing of it
+    /// was recorded (`decision_submission_v1`).
+    case decided(DecisionReceipt)
+
+    /// A failure to get any answer: unreachable, dropped or timed out.
+    static func isTransport(_ error: Error) -> Bool {
+        switch error {
+        case DashboardError.transport, DashboardError.timedOut: true
+        default: false
+        }
+    }
 
     var errorDescription: String? {
         switch self {
@@ -88,13 +104,49 @@ enum DashboardError: Error, Equatable, LocalizedError {
         case .pairingUnavailable: String(localized: "This dashboard cannot pair devices. It needs a newer tend with an access token set.")
         case .redirected: String(localized: "The dashboard answered with a redirect. Tend only talks to the exact address you paired with.")
         case .server(_, let message): message
-        case .transport(let message): message
+        case .transport(let message), .timedOut(let message): message
         case .undecodable(let message): String(localized: "Unexpected answer from the dashboard: \(message)")
         case .notAllowed: String(localized: "This device may only decide. Pair it again with hosts and new work to see this.")
         case .workStartOff: String(localized: "Starting work is turned off on this dashboard ([dashboard] allow_work_start).")
         case .resultChanged: String(localized: "This result changed since it was shown; look again.")
+        case .decided(let receipt): receipt.text
         }
     }
+}
+
+/// What the host says became of one decision (`decision_submission_v1`,
+/// crates/tend/src/dashboard/decision_submit.rs).
+struct DecisionReceipt: Decodable, Equatable, Sendable {
+    /// `recorded`, `recorded_earlier`, `answered_elsewhere`, `changed`
+    /// or `pending`; a check (`decision_submission_check_v1`) also says
+    /// `gone` or `unknown`.
+    let state: String
+    /// The key this receipt is for.
+    let submission: String?
+    let outcome: String?
+    let answer: String?
+    let note: String?
+    let detail: String?
+    let by: String?
+    var host: String?
+
+    /// The words for the card.
+    var text: String {
+        let said = answer ?? note ?? detail ?? ""
+        let who = by.map { " (\($0))" } ?? ""
+        switch state {
+        case "recorded": return String(localized: "Recorded.")
+        case "changed": return String(localized: "This changed since you opened it. Read it again; your draft is kept.")
+        case "recorded_earlier":
+            return said.isEmpty ? String(localized: "Your earlier answer was recorded.") : String(localized: "Your earlier answer was recorded: \(said)")
+        case "pending": return DecisionReceipt.stillPending
+        default:
+            let text = (said + who).trimmingCharacters(in: .whitespaces)
+            return text.isEmpty ? String(localized: "Answered elsewhere.") : String(localized: "Answered elsewhere: \(text)")
+        }
+    }
+
+    static let stillPending = String(localized: "Still pending — not confirmed yet. Your draft is kept; send it again to retry.")
 }
 
 /// `POST /auth/devices/request`.
@@ -103,8 +155,10 @@ struct PairingRequest: Decodable, Sendable {
     let userCode: String
     let expiresIn: Int
     let interval: Int
+    let workStart: Bool?
 
     enum CodingKeys: String, CodingKey {
+        case workStart = "work_start"
         case deviceCode = "device_code", userCode = "user_code", expiresIn = "expires_in", interval
     }
 }
@@ -210,6 +264,21 @@ enum PushRegistration: Equatable, Sendable {
     case on(PushBinding)
 }
 
+struct TaskLaunchOptions: Decodable, Sendable, Equatable {
+    struct Agent: Decodable, Sendable, Equatable, Identifiable {
+        let id: String
+        let label: String
+    }
+
+    let agents: [Agent]
+    let defaultAgent: String?
+
+    enum CodingKeys: String, CodingKey {
+        case agents
+        case defaultAgent = "default_agent"
+    }
+}
+
 /// What a host offers new work from the phone (`GET
 /// /api/device/work-options`): whether it is allowed, the pipelines (teams)
 /// and the project folders.
@@ -227,7 +296,8 @@ struct WorkOptions: Decodable, Sendable, Equatable {
             name = try values.decode(String.self, forKey: .name)
             description = (try? values.decodeIfPresent(String.self, forKey: .description)) ?? nil
             struct Any_: Decodable, Sendable {}
-            agents = ((try? values.decodeIfPresent([TendLenient<Any_>].self, forKey: .agents)) ?? nil)?.count ?? 0
+            agents = (try? values.decode(Int.self, forKey: .agents))
+                ?? (try? values.decode([TendLenient<Any_>].self, forKey: .agents).count) ?? 0
         }
 
         init(name: String, description: String? = nil, agents: Int = 1) {
@@ -240,17 +310,19 @@ struct WorkOptions: Decodable, Sendable, Equatable {
     let pipelines: [Pipeline]
     /// The folders new work may start in there: folders its agents use.
     let projects: [String]
+    let task: TaskLaunchOptions?
     /// Whether the dashboard allows starting work at all.
     let allowed: Bool
 
     enum CodingKeys: String, CodingKey {
-        case pipelines, projects
+        case pipelines, projects, task
         case allowed = "allow_work_start"
     }
 
-    init(pipelines: [Pipeline], projects: [String], allowed: Bool = true) {
+    init(pipelines: [Pipeline], projects: [String], allowed: Bool = true, task: TaskLaunchOptions? = nil) {
         self.pipelines = pipelines
         self.projects = projects
+        self.task = task
         self.allowed = allowed
     }
 
@@ -259,34 +331,101 @@ struct WorkOptions: Decodable, Sendable, Equatable {
         let listed = ((try? values.decodeIfPresent([TendLenient<Pipeline>].self, forKey: .pipelines)) ?? nil) ?? []
         pipelines = listed.compactMap(\.value)
         projects = ((try? values.decodeIfPresent([String].self, forKey: .projects)) ?? nil) ?? []
+        task = try values.decodeIfPresent(TaskLaunchOptions.self, forKey: .task)
         allowed = ((try? values.decodeIfPresent(Bool.self, forKey: .allowed)) ?? nil) ?? false
     }
 }
 
 /// `POST /api/device/work`, as the phone sends it: what to do, where and
 /// with which team. The dashboard mints the Work id.
-struct StartWorkRequest: Sendable, Equatable {
+struct StartWorkRequest: Sendable, Hashable {
     /// One per Start; a retry sends the same key.
     var idempotencyKey: String
     var host: String
     var project: String
-    var pipeline: String
+    var pipeline: String?
     var request: String
+    var agent: String? = nil
+    var worktree: Bool = false
+    var sharedCheckout: Bool = false
+    var bypassPermissions: Bool = false
+    var expectHead: String? = nil
+    var previewReceipt: String? = nil
 
     var bodyJSON: [String: Any] {
-        ["idempotency_key": idempotencyKey, "host": host, "project": project, "pipeline": pipeline, "request": request]
+        if let taskJSON {
+            return ["idempotency_key": idempotencyKey, "task": taskJSON]
+        }
+        return ["idempotency_key": idempotencyKey, "host": host, "project": project, "pipeline": pipeline ?? "", "request": request]
+    }
+
+    var taskJSON: [String: Any]? {
+        guard let agent else { return nil }
+        var body: [String: Any] = [
+            "host": host, "project": project, "agent": agent, "request": request,
+            "worktree": worktree, "shared_checkout": sharedCheckout,
+        ]
+        if bypassPermissions { body["bypass_permissions"] = true }
+        if let expectHead { body["expect_head"] = expectHead }
+        if let previewReceipt { body["preview_receipt"] = previewReceipt }
+        return body
+    }
+}
+
+struct TaskPreview: Decodable, Sendable, Equatable {
+    struct Blocked: Decodable, Sendable, Equatable {
+        let message: String
+    }
+    let base: String?
+    let source: String?
+    let blocked: Blocked?
+    let recommendWorktree: Bool
+    let headCommit: String?
+    let previewReceipt: String?
+    let dirty: Bool
+    let busy: Bool
+    let busyTitles: [String]
+    let worktreeBlocked: String?
+    /// "What you'll see next"; absent from an older dashboard.
+    var firstRun: [TendFirstRun.Step]? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case base, source, blocked, dirty, busy
+        case firstRun = "first_run"
+        case busyTitles = "busy_titles"
+        case recommendWorktree = "recommend_worktree"
+        case headCommit = "head_commit"
+        case previewReceipt = "preview_receipt"
+        case worktreeBlocked = "worktree_blocked"
     }
 }
 
 struct StartedWork: Decodable, Sendable {
-    /// `started`, `failed`, `unknown` (it may have started; check the host).
+    struct Receipt: Decodable, Sendable {
+        let workspaceID: String
+        let needsYou: Bool
+
+        enum CodingKeys: String, CodingKey {
+            case workspaceID = "workspace_id"
+            case needsYou = "needs_you"
+        }
+    }
+
     let state: String
     let work: String?
+    let detail: String?
+    let task: Receipt?
+
+    var boardID: String? {
+        guard let task, let work else { return nil }
+        return "work:\(task.workspaceID)/\(work)"
+    }
 }
 
 /// One host's part of `GET /api/decisions`.
 struct HostQueue: Decodable, Hashable, Sendable, Identifiable {
     let alias: String
+    let nodeID: String?
     let local: Bool
     let control: Bool
     let decidesReviews: Bool
@@ -295,14 +434,20 @@ struct HostQueue: Decodable, Hashable, Sendable, Identifiable {
     let queue: TendPendingQueue
     /// Questions nobody can answer can be kept here (`subject_check_v1`).
     var subjectCheck = false
+    let recoversStarts: Bool
     /// And closed, while the host's `[review] close_unanswerable` is on.
     var closeUnanswerable = false
+    /// The questions its asker declared FYI (`attention: "fyi"`), read
+    /// from the raw entries: absent (an older tendd) is a decision.
+    var fyiRequests: Set<String> = []
 
     var id: String { alias }
 
     enum CodingKeys: String, CodingKey {
         case alias, local, control, covers, unavailable, queue
+        case nodeID = "node_id"
         case decidesReviews = "decides_reviews"
+        case recoversStarts = "recovers_starts"
         case subjectCheck = "subject_check"
         case closeUnanswerable = "close_unanswerable"
     }
@@ -310,9 +455,11 @@ struct HostQueue: Decodable, Hashable, Sendable, Identifiable {
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         alias = try values.decode(String.self, forKey: .alias)
+        nodeID = try? values.decodeIfPresent(String.self, forKey: .nodeID)
         local = (try? values.decodeIfPresent(Bool.self, forKey: .local)) ?? false
         control = (try? values.decodeIfPresent(Bool.self, forKey: .control)) ?? false
         decidesReviews = (try? values.decodeIfPresent(Bool.self, forKey: .decidesReviews)) ?? local
+        recoversStarts = (try? values.decodeIfPresent(Bool.self, forKey: .recoversStarts)) ?? false
         covers = (try? values.decodeIfPresent([String].self, forKey: .covers)) ?? []
         unavailable = (try? values.decodeIfPresent([String].self, forKey: .unavailable)) ?? []
         // A section whose queue cannot be read is an error, never an empty
@@ -320,6 +467,29 @@ struct HostQueue: Decodable, Hashable, Sendable, Identifiable {
         queue = try values.decode(TendPendingQueue.self, forKey: .queue)
         subjectCheck = (try? values.decodeIfPresent(Bool.self, forKey: .subjectCheck)) ?? nil ?? false
         closeUnanswerable = (try? values.decodeIfPresent(Bool.self, forKey: .closeUnanswerable)) ?? nil ?? false
+        let raw = (try? values.decodeIfPresent(AttentionList.self, forKey: .queue)) ?? nil
+        fyiRequests = Set(raw?.items.compactMap { $0.value?.fyiRequest } ?? [])
+    }
+
+    /// Just each entry's kind, request id and `attention`.
+    private struct AttentionList: Decodable {
+        let items: [TendLenient<Attention>]
+        enum CodingKeys: String, CodingKey { case items }
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            items = (try? values.decodeIfPresent([TendLenient<Attention>].self, forKey: .items)) ?? nil ?? []
+        }
+    }
+
+    private struct Attention: Decodable, Sendable {
+        let kind: String?
+        let requestID: String?
+        let attention: String?
+        enum CodingKeys: String, CodingKey { case kind, attention, requestID = "request_id" }
+
+        var fyiRequest: String? {
+            kind == "human_request" && attention == "fyi" ? requestID : nil
+        }
     }
 }
 
@@ -329,10 +499,14 @@ struct HostHistory: Decodable, Hashable, Sendable, Identifiable {
     let local: Bool
     let unavailable: [String]
     let history: TendDecisionHistory
+    let canFinishTasks: Bool
 
     var id: String { alias }
 
-    enum CodingKeys: String, CodingKey { case alias, local, unavailable, history }
+    enum CodingKeys: String, CodingKey {
+        case alias, local, unavailable, history
+        case canFinishTasks = "can_finish_tasks"
+    }
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -340,6 +514,7 @@ struct HostHistory: Decodable, Hashable, Sendable, Identifiable {
         local = (try? values.decodeIfPresent(Bool.self, forKey: .local)) ?? false
         unavailable = (try? values.decodeIfPresent([String].self, forKey: .unavailable)) ?? []
         history = try values.decode(TendDecisionHistory.self, forKey: .history)
+        canFinishTasks = try values.decodeIfPresent(Bool.self, forKey: .canFinishTasks) ?? local
     }
 }
 
@@ -380,8 +555,8 @@ struct DashboardClient: Sendable {
         return URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
     }()
 
-    private func send(_ method: String, _ path: String, body: [String: Any]? = nil, authorized: Bool, via: String? = nil) async throws -> (Int, Data) {
-        var request = URLRequest(url: origin.endpoint(path))
+    private func send(_ method: String, _ path: String, body: [String: Any]? = nil, authorized: Bool, via: String? = nil, timeout: TimeInterval = 30) async throws -> (Int, Data) {
+        var request = URLRequest(url: origin.endpoint(path), timeoutInterval: timeout)
         request.httpMethod = method
         // Recorded in the decision's audit line on the host.
         if let via { request.setValue(via, forHTTPHeaderField: "X-Tend-Via") }
@@ -400,6 +575,8 @@ struct DashboardClient: Sendable {
             (data, response) = try await Self.session.data(for: request)
         } catch let error as URLError where error.code == .cancelled {
             throw CancellationError()
+        } catch let error as URLError where error.code == .timedOut {
+            throw DashboardError.timedOut(error.localizedDescription)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -438,7 +615,7 @@ struct DashboardClient: Sendable {
     // MARK: Pairing
 
     func requestPairing(name: String, platform: String, scope: DeviceScope) async throws -> PairingRequest {
-        let (status, data) = try await send("POST", "/auth/devices/request", body: ["name": name, "platform": platform, "scope": scope.rawValue], authorized: false)
+        let (status, data) = try await send("POST", "/auth/devices/request", body: ["name": name, "platform": platform, "scope": scope.rawValue], authorized: false, timeout: 8)
         switch status {
         case 201: return try decode(PairingRequest.self, data)
         case 404, 405: throw DashboardError.pairingUnavailable
@@ -480,12 +657,53 @@ struct DashboardClient: Sendable {
         return try decode(Hosts<HostHistory>.self, data).hosts
     }
 
-    /// Answer (or decline) a question addressed to the person.
-    func answer(requestID: String, answer: String, declined: Bool, host: String?, via: String? = nil) async throws {
+    func resolvePermission(_ approval: TendProviderApproval, choice: TendProviderApproval.Choice) async throws {
+        let body = ["session_id": approval.sessionID, "choice": choice.rawValue]
+        let (status, data) = try await send("POST", "/api/decisions/provider-permissions/\(Self.segment(approval.id))", body: body, authorized: true)
+        try check(status, data)
+    }
+
+    /// Answer (or decline) a question addressed to the person. With a
+    /// `submission` key (`decision_submission_v1`) the host answers for that
+    /// key on every retry, and refuses an answer to an older `generation`.
+    @discardableResult
+    func answer(requestID: String, answer: String, declined: Bool, host: String?, via: String? = nil, submission: String? = nil, generation: UInt64? = nil) async throws -> DecisionReceipt? {
         var body: [String: Any] = ["answer": answer, "declined": declined]
         if let host { body["host"] = host }
+        if let submission { body["submission"] = submission }
+        if let generation { body["generation"] = generation }
         let (status, data) = try await send("POST", "/api/decisions/requests/\(Self.segment(requestID))", body: body, authorized: true, via: via)
+        return try decided(status, data, submission: submission)
+    }
+
+    /// A decision's answer: its receipt when the host sends one; a 409
+    /// receipt (decided otherwise, or changed) is thrown as `.decided`. A
+    /// keyed decision is recorded only by a receipt saying so for its key:
+    /// anything else that is not a refusal (a 202, an empty or foreign 2xx)
+    /// is thrown as a 503, not confirmed.
+    private func decided(_ status: Int, _ data: Data, submission: String?) throws -> DecisionReceipt? {
+        struct Answer: Decodable { let receipt: DecisionReceipt? }
+        let receipt = (try? JSONDecoder().decode(Answer.self, from: data))?.receipt
+        if status == 409, let receipt, receipt.state != "pending" { throw DashboardError.decided(receipt) }
         try check(status, data)
+        if let submission, receipt?.state != "recorded" || receipt?.submission != submission {
+            throw DashboardError.server(503, DecisionReceipt.stillPending)
+        }
+        return receipt
+    }
+
+    /// `POST /api/decisions/submissions`: what became of a decision kept
+    /// across a relaunch, read by its key without sending it again
+    /// (`decision_submission_check_v1`).
+    func checkSubmission(_ kept: KeptDecision) async throws -> DecisionReceipt? {
+        var body: [String: Any] = ["kind": kept.kind.rawValue, "id": kept.item, "submission": kept.submission]
+        if let host = kept.host { body["host"] = host }
+        if let hostNode = kept.hostNode { body["host_node"] = hostNode }
+        if let generation = kept.generation { body["generation"] = generation }
+        let (status, data) = try await send("POST", "/api/decisions/submissions", body: body, authorized: true)
+        try check(status, data)
+        struct Answer: Decodable { let receipt: DecisionReceipt? }
+        return (try? JSONDecoder().decode(Answer.self, from: data))?.receipt
     }
 
     /// `POST /api/decisions/keep`: keep a question nobody can answer in
@@ -511,15 +729,68 @@ struct DashboardClient: Sendable {
         return try decode(TendCloseOutcome.self, data)
     }
 
+    /// `POST /api/decisions/seen`: Seen on an FYI (`host` for another
+    /// Fleet host, nil for the dashboard's own). Records who saw it and
+    /// completes it, with no wake. A refusal (409 a decision or already
+    /// answered, 403 a host that cannot take it) comes back with its
+    /// message.
+    func seen(requestID: String, host: String? = nil) async throws {
+        var body: [String: Any] = ["request_id": requestID]
+        if let host { body["host"] = host }
+        let (status, data) = try await send("POST", "/api/decisions/seen", body: body, authorized: true)
+        try check(status, data)
+    }
+
     /// Decide a result: accept (optionally with one of its options), send it
-    /// back with a note, or withdraw it.
-    func review(id: String, disposition: TendReviewDisposition, note: String?, option: String?, host: String?, via: String? = nil) async throws {
+    /// back with a note, or withdraw it. `submission` and `generation` as
+    /// for an answer.
+    @discardableResult
+    func review(id: String, disposition: TendReviewDisposition, note: String?, option: String?, host: String?, via: String? = nil, submission: String? = nil, generation: UInt64? = nil) async throws -> DecisionReceipt? {
+        try await reviewDecided(id: id, disposition: disposition, note: note, option: option, host: host, via: via, submission: submission, generation: generation).receipt
+    }
+
+    /// [`review`], also with the item as decided: what accepting it did to
+    /// its task (`work_close`).
+    func reviewDecided(id: String, disposition: TendReviewDisposition, note: String?, option: String?, host: String?, via: String? = nil, submission: String? = nil, generation: UInt64? = nil) async throws -> (receipt: DecisionReceipt?, item: TendReviewItem?) {
         var body: [String: Any] = ["disposition": disposition.rawValue]
         if let note, !note.isEmpty { body["note"] = note }
         if let option { body["option"] = option }
         if let host { body["host"] = host }
+        if let submission { body["submission"] = submission }
+        if let generation { body["generation"] = generation }
         let (status, data) = try await send("POST", "/api/decisions/reviews/\(Self.segment(id))", body: body, authorized: true, via: via)
+        let receipt = try decided(status, data, submission: submission)
+        struct Answer: Decodable { let review: TendReviewItem? }
+        return (receipt, (try? JSONDecoder().decode(Answer.self, from: data))?.review)
+    }
+
+    /// `POST /api/device/tasks/{workspace}/{work}/pr|cleanup`: Create PR or
+    /// Clean up on an accepted task, previewed without a token and done with
+    /// the preview's. 409 means the task changed since the preview; 403 that
+    /// this device only decides.
+    func taskFinish<Value: Decodable>(_ command: String, workspace: String, work: String, host: String?, token: String?) async throws -> Value {
+        var body: [String: Any] = token.map { ["token": $0] } ?? ["dry_run": true]
+        if let host { body["host"] = host }
+        let path = "/api/device/tasks/\(Self.segment(workspace))/\(Self.segment(work))/\(command)"
+        let (status, data) = try await send("POST", path, body: body, authorized: true, timeout: 145)
+        if status == 403 { throw DashboardError.notAllowed }
+        if (200..<300).contains(status) || [409, 422, 503].contains(status) {
+            if let failure = try? JSONDecoder().decode(TendTaskFinish.Failure.self, from: data) { throw failure }
+        }
         try check(status, data)
+        return try decode(Value.self, data)
+    }
+
+    /// `GET /api/decisions/reviews/{id}/evidence`: what a reported result
+    /// changed, read on the host that holds it (`host` only for a review on
+    /// another Fleet host). 403 is an observe-only host's refusal, said in
+    /// its own words.
+    func reviewEvidence(id: String, host: String?) async throws -> ReviewEvidence {
+        var path = "/api/decisions/reviews/\(Self.segment(id))/evidence"
+        if let host { path += "?host=\(Self.segment(host))" }
+        let (status, data) = try await send("GET", path, authorized: true)
+        try check(status, data)
+        return try decode(ReviewEvidence.self, data)
     }
 
     // MARK: The device
@@ -573,6 +844,43 @@ struct DashboardClient: Sendable {
         return try decode(FleetSnapshot.self, data)
     }
 
+    func decisionBoard() async throws -> DeviceHome {
+        let (status, data) = try await send("GET", "/api/decisions/turn", authorized: true)
+        try check(status, data)
+        return try decode(DeviceHome.self, data)
+    }
+
+    func setOutside(_ card: TendOutsideCard, recheck: Date?, note: String) async throws {
+        let (status, data) = try await send("POST", "/api/decisions/outside", body: card.wire(recheck: recheck, note: note), authorized: true, timeout: 35)
+        try check(status, data)
+    }
+
+    func triage(_ cards: [TurnTriageTarget], action: TurnTriageAction) async throws -> [TurnTriageReceipt] {
+        let (status, data) = try await send("POST", "/api/decisions/triage", body: action.wire(cards: cards), authorized: true, timeout: 35)
+        try check(status, data)
+        return try decode([TurnTriageReceipt].self, data)
+    }
+
+    func older(_ request: TendOlderRequest) async throws -> TendOlderOutcome {
+        let (status, data) = try await send("POST", "/api/decisions/older", body: request.wire, authorized: true, timeout: 35)
+        try check(status, data)
+        return try decode(TendOlderOutcome.self, data)
+    }
+
+    func setLater(_ card: LaterCard, choice: String?) async throws {
+        let calendar = Calendar.current
+        let tomorrow = calendar.date(byAdding: .day, value: 1, to: Date())
+            .flatMap { calendar.date(bySettingHour: 9, minute: 0, second: 0, of: $0) }
+            .map { ISO8601DateFormatter().string(from: $0) }
+        let body: [String: Any] = [
+            "id": card.id, "revision": card.revision,
+            "choice": choice as Any? ?? NSNull(),
+            "tomorrow": tomorrow as Any? ?? NSNull(),
+        ]
+        let (status, data) = try await send("POST", "/api/decisions/later", body: body, authorized: true)
+        try check(status, data)
+    }
+
     /// `GET /api/device/home`: Home's board as tendd computes it (Work
     /// units, decisions, folds, backlog). 403 means this device may only
     /// decide.
@@ -619,8 +927,11 @@ struct DashboardClient: Sendable {
 
     /// `POST /api/device/work`: start new work. 501 means the dashboard
     /// does not allow starting work.
-    func startWork(_ request: StartWorkRequest) async throws -> StartedWork {
-        let (status, data) = try await send("POST", "/api/device/work", body: request.bodyJSON, authorized: true)
+    func startWork(_ request: StartWorkRequest, retry: Bool = false) async throws -> StartedWork {
+        let path = request.agent == nil ? "/api/device/work" : "/api/device/task-start"
+        var body = request.bodyJSON
+        if retry, request.agent != nil { body["retry"] = true }
+        let (status, data) = try await send("POST", path, body: body, authorized: true)
         switch status {
         case 403: throw DashboardError.notAllowed
         case 501: throw DashboardError.workStartOff
@@ -629,7 +940,153 @@ struct DashboardClient: Sendable {
         return try decode(StartedWork.self, data)
     }
 
+    func taskPreview(_ request: StartWorkRequest) async throws -> TaskPreview {
+        guard let body = request.taskJSON else { throw DashboardError.notAllowed }
+        let (status, data) = try await send("POST", "/api/device/task-preview", body: body, authorized: true)
+        if status == 403 { throw DashboardError.notAllowed }
+        try check(status, data)
+        return try decode(TaskPreview.self, data)
+    }
+
     private static func segment(_ id: String) -> String {
         id.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-_.~"))) ?? id
+    }
+}
+
+/// What a reported result changed (`GET …/reviews/{id}/evidence`,
+/// review_evidence.rs): the diff from the task's start to its result, or
+/// why it cannot be read. Read field by field: a field this app cannot
+/// read falls back, and an unknown reason is still shown by its message.
+struct ReviewEvidence: Decodable, Hashable, Sendable {
+    struct Summary: Hashable, Sendable {
+        var files = 0
+        var added = 0
+        var deleted = 0
+        var binary = 0
+    }
+
+    struct File: Decodable, Hashable, Sendable {
+        let path: String
+        let oldPath: String?
+        let status: String
+        let added: Int?
+        let deleted: Int?
+
+        enum CodingKeys: String, CodingKey {
+            case path, status, added, deleted
+            case oldPath = "old_path"
+        }
+
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            path = try values.decode(String.self, forKey: .path)
+            oldPath = ((try? values.decodeIfPresent(String.self, forKey: .oldPath)) ?? nil)?.nonEmpty
+            status = ((try? values.decodeIfPresent(String.self, forKey: .status)) ?? nil) ?? ""
+            added = (try? values.decodeIfPresent(Int.self, forKey: .added)) ?? nil
+            deleted = (try? values.decodeIfPresent(Int.self, forKey: .deleted)) ?? nil
+        }
+
+        /// The path, or "old → new" for a rename or copy.
+        var name: String { oldPath.map { "\($0) → \(path)" } ?? path }
+
+        /// "+A −D", when the host counted lines (not for a binary file).
+        var counts: String? {
+            guard added != nil || deleted != nil else { return nil }
+            return "+\(added ?? 0) −\(deleted ?? 0)"
+        }
+    }
+
+    let reviewID: String
+    let host: String
+    /// `available`, or anything else: then `message` says why not.
+    let status: String
+    let reason: String?
+    let message: String?
+    let baseRevision: String?
+    let patchDigest: String?
+    let revision: String?
+    let checkoutName: String?
+    let summary: Summary
+    let files: [File]
+    let filesOmitted: Int
+    let privatePathsOmitted: Int
+    let diff: String
+    let truncated: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case host, status, reason, message, revision, summary, files, diff, truncated
+        case reviewID = "review_id"
+        case patchDigest = "patch_digest"
+        case baseRevision = "base_revision"
+        case checkoutName = "checkout_name"
+        case filesOmitted = "files_omitted"
+        case privatePathsOmitted = "private_paths_omitted"
+    }
+
+    private enum SummaryKeys: String, CodingKey { case files, added, deleted, binary }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        func text(_ key: CodingKeys) -> String? { ((try? values.decodeIfPresent(String.self, forKey: key)) ?? nil)?.nonEmpty }
+        func number(_ key: CodingKeys) -> Int { max(0, ((try? values.decodeIfPresent(Int.self, forKey: key)) ?? nil) ?? 0) }
+        reviewID = text(.reviewID) ?? ""
+        host = text(.host) ?? ""
+        status = text(.status) ?? "unavailable"
+        reason = text(.reason)
+        message = text(.message)
+        baseRevision = text(.baseRevision)
+        patchDigest = text(.patchDigest)
+        revision = text(.revision)
+        checkoutName = text(.checkoutName)
+        var summary = Summary()
+        if let counts = try? values.nestedContainer(keyedBy: SummaryKeys.self, forKey: .summary) {
+            func count(_ key: SummaryKeys) -> Int { max(0, ((try? counts.decodeIfPresent(Int.self, forKey: key)) ?? nil) ?? 0) }
+            summary = Summary(files: count(.files), added: count(.added), deleted: count(.deleted), binary: count(.binary))
+        }
+        self.summary = summary
+        files = ((try? values.decodeIfPresent([TendLenient<File>].self, forKey: .files)) ?? nil)?.compactMap(\.value) ?? []
+        filesOmitted = number(.filesOmitted)
+        privatePathsOmitted = number(.privatePathsOmitted)
+        diff = ((try? values.decodeIfPresent(String.self, forKey: .diff)) ?? nil) ?? ""
+        truncated = ((try? values.decodeIfPresent(Bool.self, forKey: .truncated)) ?? nil) ?? false
+    }
+
+    var available: Bool { status == "available" }
+
+    /// Reasons a second read can fix: the source host was busy, slow, or
+    /// out of reach.
+    static let transientReasons: Set<String> = ["busy", "timed_out", "host_unreachable"]
+
+    /// Not available, for a reason a second read can fix.
+    var transient: Bool { !available && reason.map(Self.transientReasons.contains) == true }
+
+    /// Why it cannot be shown, in the host's own words.
+    var unavailableText: String { message ?? reason ?? "" }
+
+    /// "N files · +A −D".
+    var summaryText: String {
+        String(localized: "\(summary.files) files · +\(summary.added) −\(summary.deleted)")
+    }
+
+    /// "N binary", when any file is binary.
+    var binaryText: String? {
+        summary.binary > 0 ? String(localized: "\(summary.binary) binary") : nil
+    }
+
+    /// The listed files' remainder, when the host cut the list.
+    var filesOmittedText: String? {
+        filesOmitted > 0 ? String(localized: "\(filesOmitted) more files not listed") : nil
+    }
+
+    /// The paths left out because they changed before the task started.
+    var privatePathsText: String? {
+        privatePathsOmitted > 0 ? String(localized: "\(privatePathsOmitted) paths changed before the task started are left out") : nil
+    }
+
+    /// "On <host> at <revision's first 12>".
+    func sourceText(fallbackHost: String) -> String {
+        let place = host.nonEmpty ?? fallbackHost
+        if let patchDigest { return String(localized: "Filed patch \(String(patchDigest.prefix(12))) on \(place)") }
+        return String(localized: "No bound patch") + " · " + String(localized: "On \(place) at \(String((revision ?? "").prefix(12)))")
     }
 }

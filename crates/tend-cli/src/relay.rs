@@ -100,10 +100,15 @@ pub(crate) async fn run(client: Client) -> Result<()> {
                                     .any(|c| c == "collaboration_update"))
                     })
                     .filter(|c| {
-                        !matches!(**c, "collaboration_dispatch_v1" | "orchestration_v1")
-                            || daemon.capabilities.iter().any(|d| d == *c)
+                        !matches!(
+                            **c,
+                            "collaboration_dispatch_v1"
+                                | "orchestration_v1"
+                                | tend::task_control::FINISH_CAPABILITY
+                                | tend::review_evidence::CAPABILITY
+                        ) || daemon.capabilities.iter().any(|d| d == *c)
                     })
-                    .filter(|c| relays_unanswerable(c, &daemon.capabilities))
+                    .filter(|c| relays_over_daemon(c, &daemon.capabilities))
                     .map(|capability| (*capability).to_string())
                     .collect(),
                 daemon_generation: daemon.generation,
@@ -492,16 +497,25 @@ async fn handle_request(
                 result: Box::new(FleetCommandResult::worktrees(rows)),
             })
         }
-        RelayRequest::DecisionQueue { request_id, limit } => {
+        RelayRequest::DecisionQueue {
+            request_id,
+            limit,
+            if_unchanged,
+        } => {
             // As this host's operator console: the controller asking holds
             // the operator's Fleet control.
             let queue = client
                 .decision_queue(&tend::decision_queue::operator_origin(), limit)
                 .await
                 .context("reading the decision queue")?;
+            // A controller polling an unchanged queue gets its token back,
+            // not the whole queue again.
             Ok(RelayFrame::Result {
                 request_id,
-                result: Box::new(FleetCommandResult::decision_queue(queue)),
+                result: Box::new(FleetCommandResult::decision_queue_since(
+                    queue,
+                    if_unchanged.as_deref(),
+                )),
             })
         }
         RelayRequest::DecisionHistory {
@@ -523,6 +537,54 @@ async fn handle_request(
                 result: Box::new(FleetCommandResult::decision_history(history)),
             })
         }
+        RelayRequest::ReviewEvidenceDiff {
+            request_id,
+            review_id,
+        } => {
+            let evidence = client
+                .review_evidence_diff(&review_id)
+                .await
+                .context("reading the review diff")?;
+            Ok(RelayFrame::Result {
+                request_id,
+                result: Box::new(FleetCommandResult::review_evidence_diff(evidence)),
+            })
+        }
+        RelayRequest::ReviewSubmissionCheck { request_id, check } => {
+            let receipt = client.review_submission_check(&check).await?;
+            Ok(RelayFrame::Result {
+                request_id,
+                result: Box::new(FleetCommandResult::review_submission_check(receipt)),
+            })
+        }
+        RelayRequest::StartRecovery {
+            request_id,
+            recovery,
+            target,
+        } => {
+            let request = client.start_recovery(&recovery, &target).await?;
+            Ok(RelayFrame::Result {
+                request_id,
+                result: Box::new(FleetCommandResult::collaboration_request(request)),
+            })
+        }
+        RelayRequest::TaskFinish {
+            request_id,
+            request,
+            target,
+        } => {
+            let answer = match client.task_finish(&request, Some(&target)).await {
+                Ok(answer) => answer,
+                Err(tend::ipc::RuntimeError::NotConnected(_)) => {
+                    tend::task_control::finish_offline(&request, "The owning daemon")
+                }
+                Err(error) => return Err(error).context("finishing the task on its owning daemon"),
+            };
+            Ok(RelayFrame::Result {
+                request_id,
+                result: Box::new(FleetCommandResult::task_finish(answer)),
+            })
+        }
         RelayRequest::ReviewDispose {
             request_id,
             dispose,
@@ -538,6 +600,38 @@ async fn handle_request(
                 result: Box::new(FleetCommandResult::review_dispose(outcome)),
             })
         }
+        RelayRequest::DecisionAnswer {
+            request_id,
+            collaboration_request_id,
+            status,
+            body,
+            generation,
+            submission,
+        } => {
+            let origin = tend::decision_queue::operator_origin();
+            let stored = client
+                .collaboration_get(&origin, &collaboration_request_id)
+                .await?;
+            if tend::collaboration::start_failed::is_start_item(&stored) {
+                bail!(tend::collaboration::start_failed::NEEDS_OPERATE);
+            }
+            // The store checks the generation and key itself.
+            let request = client
+                .collaboration_reply_as_operator(
+                    &origin,
+                    &collaboration_request_id,
+                    status,
+                    &body,
+                    generation,
+                    &submission,
+                )
+                .await
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            Ok(RelayFrame::Result {
+                request_id,
+                result: Box::new(FleetCommandResult::collaboration_request(request)),
+            })
+        }
         RelayRequest::DecisionKeep { request_id, keep } => {
             // As this host's operator, like a review decision; the daemon
             // records where it came from in its collaboration audit.
@@ -550,6 +644,30 @@ async fn handle_request(
             Ok(RelayFrame::Result {
                 request_id,
                 result: Box::new(FleetCommandResult::decision_keep(kept)),
+            })
+        }
+        RelayRequest::DecisionSeen { request_id, seen } => {
+            let outcome = client
+                .decision_seen_from_fleet(&seen)
+                .await
+                .map_err(|error| anyhow::anyhow!("marking the FYI seen: {error}"))?;
+            Ok(RelayFrame::Result {
+                request_id,
+                result: Box::new(FleetCommandResult::decision_seen(outcome)),
+            })
+        }
+        RelayRequest::DecisionOutside { request_id, action } => {
+            client.decision_outside(&action).await?;
+            Ok(RelayFrame::Result {
+                request_id,
+                result: Box::new(FleetCommandResult::accepted("waiting status recorded")),
+            })
+        }
+        RelayRequest::DecisionOlder { request_id, action } => {
+            let receipts = client.decision_older(&action).await?;
+            Ok(RelayFrame::Result {
+                request_id,
+                result: Box::new(FleetCommandResult::decision_older(receipts)),
             })
         }
         RelayRequest::DecisionCloseUnanswerable { request_id, close } => {
@@ -662,18 +780,25 @@ async fn handle_request(
             request_id,
             pane,
             request,
+            session,
         }
         | RelayRequest::CollaborationSendContract {
             request_id,
             pane,
             request,
+            session,
         } => {
             request
                 .validate_fleet_contract()
                 .map_err(anyhow::Error::msg)?;
             exact_backend(&backends, &pane).await?;
             let origin = collaboration_origin(&pane, true);
-            let target = format!("pane:{}", pane.pane_id);
+            // `fleet_collaboration_session_v1`: a pinned send reaches that
+            // session or nobody, never a successor in the same pane.
+            let target = match session {
+                Some(session) => format!("session:{session}"),
+                None => format!("pane:{}", pane.pane_id),
+            };
             let request = client
                 .collaboration_send(&origin, &target, &request)
                 .await
@@ -711,10 +836,12 @@ async fn handle_request(
             collaboration_request_id,
         } => {
             let origin = collaboration_origin(&pane, true);
+            // The cause stays in the message: a dashboard tells "the host
+            // has no such request" from "no answer" by it.
             let request = client
                 .collaboration_get(&origin, &collaboration_request_id)
                 .await
-                .context("reading collaboration request")?;
+                .map_err(|error| anyhow::anyhow!("reading collaboration request: {error}"))?;
             Ok(RelayFrame::Result {
                 request_id,
                 result: Box::new(FleetCommandResult::collaboration_request(request)),
@@ -776,6 +903,10 @@ async fn handle_request(
                     &collaboration_request_id,
                 )
                 .await?;
+            // Start recovery has its own operate-authorized relay request.
+            if tend::collaboration::start_failed::is_start_item(&stored) {
+                anyhow::bail!(tend::collaboration::start_failed::NEEDS_OPERATE);
+            }
             if !stored.to.console {
                 exact_backend(&backends, &pane).await?;
             }
@@ -867,6 +998,19 @@ async fn collect_snapshot(
         .snapshot()
         .await
         .context("reading local agent snapshot")?;
+    // The Runs this host owns; an older daemon without the read leaves
+    // them out rather than failing the snapshot.
+    let (pipeline_runs, owned_tasks, backlog, scheduled) = tokio::join!(
+        client.pipeline_runs(),
+        client.work_backlog(Some(tend::work::WorkStage::Done)),
+        client.work_backlog(Some(tend::work::WorkStage::Queued)),
+        client.work_queue_list(false),
+    );
+    // Accepted tasks it holds the record of, for tasks that ran without a
+    // Run; likewise left out by an older daemon.
+    let owned_tasks = owned_tasks
+        .map(|records| tend::fleet::accepted_tasks(&records, OffsetDateTime::now_utc()))
+        .unwrap_or_default();
     let mut panes = Vec::new();
     for task in pane_tasks {
         panes.extend(task.await.context("pane scan task panicked")?);
@@ -875,6 +1019,23 @@ async fn collect_snapshot(
     for task in session_tasks {
         sessions.extend(task.await.context("session scan task panicked")?);
     }
+    let paths = agents
+        .iter()
+        .filter_map(|a| a.cwd.clone())
+        .chain(panes.iter().map(|pane| pane.current_path.clone()))
+        .collect::<Vec<_>>();
+    let roots = tokio::task::spawn_blocking(move || tend::home_board::checkout_roots(paths))
+        .await
+        .unwrap_or_default();
+    let projects = tend::home_board::ProjectObservation {
+        roots,
+        backlog: backlog
+            .ok()
+            .map(|records| tend::home_board::backlog_events(&records)),
+        scheduled: scheduled
+            .ok()
+            .and_then(|queue| tend::home_board::scheduled_events(&queue)),
+    };
     Ok(RemoteSnapshot {
         revision: snapshot_revision,
         observed_at: OffsetDateTime::now_utc(),
@@ -882,6 +1043,9 @@ async fn collect_snapshot(
         panes,
         sessions,
         backends: backend_info(backends),
+        pipeline_runs: pipeline_runs.unwrap_or_default(),
+        owned_tasks,
+        projects,
     })
 }
 
@@ -1138,14 +1302,47 @@ pub(crate) fn remote_attach(token: &str, fit: bool) -> Result<()> {
 /// offers them: both need `decision_via_fleet_v1` (it records the person
 /// and the controller), Keep `subject_check_v1`, Close all
 /// `close_unanswerable_v1` (on only while `[review] close_unanswerable`
-/// is). Every other capability passes.
-fn relays_unanswerable(capability: &str, daemon: &[String]) -> bool {
+/// is). Keyed decisions (`fleet_decision_submission_v1`) need the
+/// daemon's `decision_submission_v1`. Every other capability passes.
+fn relays_over_daemon(capability: &str, daemon: &[String]) -> bool {
     use tend::collaboration::subject_check::{
         CLOSE_UNANSWERABLE_CAPABILITY, DECISION_VIA_FLEET_CAPABILITY, SUBJECT_CHECK_CAPABILITY,
     };
+    // A keyed decision is checked by the daemon's store: an older daemon
+    // takes the same requests and ignores the key and generation.
+    if capability == tend::fleet::FLEET_DECISION_SUBMISSION_CAPABILITY {
+        return daemon
+            .iter()
+            .any(|d| d == tend::decision::SUBMISSION_CAPABILITY);
+    }
+    if matches!(
+        capability,
+        tend::decision::SUBMISSION_CHECK_CAPABILITY
+            | tend::collaboration::start_failed::START_RECOVERY_CAPABILITY
+    ) {
+        return daemon.iter().any(|d| d == capability);
+    }
     let needs = match capability {
+        tend::collaboration::outside::CAPABILITY => {
+            return cfg!(unix) && daemon.iter().any(|d| d == capability)
+        }
+        tend::fleet::FLEET_DECISION_OLDER_CAPABILITY => {
+            return cfg!(unix)
+                && daemon
+                    .iter()
+                    .any(|d| d == tend::collaboration::older::CAPABILITY);
+        }
         tend::fleet::FLEET_DECISION_UNANSWERABLE_CAPABILITY => SUBJECT_CHECK_CAPABILITY,
         tend::fleet::FLEET_CLOSE_UNANSWERABLE_CAPABILITY => CLOSE_UNANSWERABLE_CAPABILITY,
+        // Seen needs a daemon that records it and can tell the relay is not
+        // an agent: a named pipe (Windows) gives no caller to check, so
+        // tendd would refuse every Seen; the host does not offer it.
+        tend::fleet::FLEET_DECISION_SEEN_CAPABILITY => {
+            return cfg!(unix)
+                && daemon
+                    .iter()
+                    .any(|d| d == tend::collaboration::fyi::FYI_CAPABILITY);
+        }
         _ => return true,
     };
     let has = |c: &str| daemon.iter().any(|d| d == c);
@@ -1315,6 +1512,19 @@ mod tests {
     }
 
     #[test]
+    fn bulk_older_requires_a_daemon_that_checks_the_fleet_node() {
+        let capability = tend::fleet::FLEET_DECISION_OLDER_CAPABILITY;
+        assert!(!super::relays_over_daemon(
+            capability,
+            &["decision_older_v1".into()]
+        ));
+        assert_eq!(
+            super::relays_over_daemon(capability, &[tend::collaboration::older::CAPABILITY.into()]),
+            cfg!(unix)
+        );
+    }
+
+    #[test]
     fn keep_and_close_all_are_relayed_only_as_the_daemon_offers_them() {
         use tend::collaboration::subject_check::{
             CLOSE_UNANSWERABLE_CAPABILITY, DECISION_VIA_FLEET_CAPABILITY, SUBJECT_CHECK_CAPABILITY,
@@ -1327,11 +1537,11 @@ mod tests {
         // Folding and Close all, but from before Fleet provenance: an
         // updated relay over it offers neither.
         let before_fleet = daemon(&[SUBJECT_CHECK_CAPABILITY, CLOSE_UNANSWERABLE_CAPABILITY]);
-        assert!(!super::relays_unanswerable(
+        assert!(!super::relays_over_daemon(
             FLEET_DECISION_UNANSWERABLE_CAPABILITY,
             &before_fleet
         ));
-        assert!(!super::relays_unanswerable(
+        assert!(!super::relays_over_daemon(
             FLEET_CLOSE_UNANSWERABLE_CAPABILITY,
             &before_fleet
         ));
@@ -1341,31 +1551,39 @@ mod tests {
             CLOSE_UNANSWERABLE_CAPABILITY,
             DECISION_VIA_FLEET_CAPABILITY,
         ]);
-        assert!(!super::relays_unanswerable(
+        assert!(!super::relays_over_daemon(
             FLEET_DECISION_UNANSWERABLE_CAPABILITY,
             &older
         ));
-        assert!(!super::relays_unanswerable(
+        assert!(!super::relays_over_daemon(
             FLEET_CLOSE_UNANSWERABLE_CAPABILITY,
             &older
         ));
-        assert!(super::relays_unanswerable(
+        assert!(super::relays_over_daemon(
             FLEET_DECISION_UNANSWERABLE_CAPABILITY,
             &keep_only
         ));
-        assert!(!super::relays_unanswerable(
+        assert!(!super::relays_over_daemon(
             FLEET_CLOSE_UNANSWERABLE_CAPABILITY,
             &keep_only
         ));
-        assert!(super::relays_unanswerable(
+        assert!(super::relays_over_daemon(
             FLEET_DECISION_UNANSWERABLE_CAPABILITY,
             &both
         ));
-        assert!(super::relays_unanswerable(
+        assert!(super::relays_over_daemon(
             FLEET_CLOSE_UNANSWERABLE_CAPABILITY,
             &both
         ));
-        assert!(super::relays_unanswerable("snapshot_watch", &older));
+        assert!(super::relays_over_daemon("snapshot_watch", &older));
+        // A new relay over an older daemon does not offer keyed decisions.
+        let submission = tend::fleet::FLEET_DECISION_SUBMISSION_CAPABILITY;
+        assert!(!super::relays_over_daemon(submission, &older));
+        assert!(!super::relays_over_daemon(submission, &both));
+        assert!(super::relays_over_daemon(
+            submission,
+            &daemon(&[tend::decision::SUBMISSION_CAPABILITY])
+        ));
     }
 
     /// A relay whose hello still offers Close all, over a host that turned

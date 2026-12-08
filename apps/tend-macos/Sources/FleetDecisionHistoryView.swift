@@ -1,6 +1,6 @@
 // What the person already decided, newest first, from tendd's record
-// (`decision_history`): review dispositions, Home's Looks Good, Send Back
-// and answers, and answered human requests. Read-only.
+// (`decision_history`): review dispositions, Home's Mark reviewed, Send feedback
+// and answers, and answered human requests.
 import SwiftUI
 
 /// One decided item as the history lists it.
@@ -13,6 +13,8 @@ struct FleetDecidedRow: Identifiable, Hashable, Sendable {
         case closedAskerGone
         /// tend closed one of its own items.
         case closedByTend
+        /// The person saw an FYI (`collaboration_fyi_v1`): no answer given.
+        case seen
     }
 
     let id: String
@@ -30,7 +32,7 @@ struct FleetDecidedRow: Identifiable, Hashable, Sendable {
         case .review(let review):
             id = "review:\(review.id)"
             let disposition = review.disposition
-            switch (FleetDecisionRecord.kind(ofKey: review.idempotencyKey), disposition?.kind) {
+            switch (review.homeAction, disposition?.kind) {
             case (.looksGood?, _): verdict = .looksGood
             case (.sentBack?, _): verdict = .sentBack
             case (.answered?, _): verdict = .answered
@@ -40,7 +42,7 @@ struct FleetDecidedRow: Identifiable, Hashable, Sendable {
             }
             title = review.decision?.needed ?? review.summary
             said = disposition?.note
-            context = FleetDecisionRecord.kind(ofKey: review.idempotencyKey) == nil
+            context = review.homeAction == nil
                 ? review.askedBy + " · " + review.target.text
                 : review.target.text
             at = (disposition?.at).flatMap(TendUsageTimestamp.parse)
@@ -52,6 +54,10 @@ struct FleetDecidedRow: Identifiable, Hashable, Sendable {
             if let closure = answer.closure {
                 verdict = .closedAskerGone
                 said = closure.text
+            } else if answer.seen != nil {
+                // Seen answered it with tendd's words, not the person's.
+                verdict = .seen
+                said = nil
             } else {
                 said = answer.answer
             }
@@ -70,8 +76,8 @@ struct FleetDecidedRow: Identifiable, Hashable, Sendable {
 
     var label: String {
         switch verdict {
-        case .looksGood: String(localized: "Looks Good")
-        case .sentBack: String(localized: "Sent back")
+        case .looksGood: String(localized: "Reviewed")
+        case .sentBack: String(localized: "Feedback sent")
         case .answered: String(localized: "Answered")
         case .accepted: String(localized: "Accepted")
         case .returned: String(localized: "Returned")
@@ -79,6 +85,7 @@ struct FleetDecidedRow: Identifiable, Hashable, Sendable {
         case .replied(let status): collaborationStatusLabel(status)
         case .closedAskerGone: String(localized: "Closed")
         case .closedByTend: String(localized: "Closed by tend")
+        case .seen: String(localized: "Seen")
         }
     }
 
@@ -90,6 +97,7 @@ struct FleetDecidedRow: Identifiable, Hashable, Sendable {
         case .withdrawn: "minus.circle.fill"
         case .replied, .closedAskerGone: "xmark.circle.fill"
         case .closedByTend: "gearshape.circle.fill"
+        case .seen: "eye.circle.fill"
         }
     }
 
@@ -98,15 +106,71 @@ struct FleetDecidedRow: Identifiable, Hashable, Sendable {
         case .looksGood, .accepted: .green
         case .sentBack, .returned: .orange
         case .answered: .blue
-        case .withdrawn, .replied, .closedAskerGone, .closedByTend: .secondary
+        case .withdrawn, .replied, .closedAskerGone, .closedByTend, .seen: .secondary
         }
+    }
+}
+
+private struct RemoteFinishedTask: Identifiable, Sendable {
+    let host: TendFleetHostIdentity
+    let identity: TendWorkIdentity
+    let row: FleetDecidedRow
+
+    var id: String { "\(host.alias)/\(identity.id)" }
+
+    init?(host: TendFleetHostIdentity, item: TendDecidedItem) {
+        guard case .review(let review) = item,
+              review.disposition?.kind == "accepted", review.workClose?.isDone == true,
+              review.target.kind == "work",
+              let workspace = review.target.workspace, let work = review.target.work else { return nil }
+        self.host = host
+        identity = TendWorkIdentity(workspaceID: workspace, workID: work)
+        row = FleetDecidedRow(item)
     }
 }
 
 struct FleetDecisionHistoryView: View {
     @ObservedObject var feed: FleetDecisionFeed
+    @ObservedObject var model: AppModel
     let reload: () async -> Void
     @State private var filter = ""
+    @State private var finished: [RemoteFinishedTask] = []
+
+    private var remoteHosts: [TendFleetHostIdentity] {
+        model.executionSnapshot.hosts.filter {
+            !$0.local && $0.capabilities?.contains("task_finish_v1") == true
+                && $0.capabilities?.contains("fleet_decision_history_v1") == true
+        }.map(\.identity)
+    }
+
+    private func loadRemoteTasks() async {
+        let client = model.client
+        let hosts = remoteHosts
+        let fresh = await withTaskGroup(of: [RemoteFinishedTask].self) { group in
+            for host in hosts where ["online", "degraded"].contains(host.state) {
+                group.addTask {
+                    guard let history = try? await client.remoteTaskHistory(host: host) else { return [] }
+                    var seen = Set<String>()
+                    return history.items.compactMap { item in
+                        let task = RemoteFinishedTask(host: host, item: item)
+                        return task.flatMap { seen.insert($0.id).inserted ? $0 : nil }
+                    }
+                }
+            }
+            var result = [RemoteFinishedTask]()
+            for await tasks in group { result.append(contentsOf: tasks) }
+            return result.sorted { ($0.row.at ?? .distantPast) > ($1.row.at ?? .distantPast) }
+        }
+        if !Task.isCancelled { finished = fresh }
+    }
+
+    private var filteredTasks: [RemoteFinishedTask] {
+        let query = filter.trimmingCharacters(in: .whitespaces)
+        guard !query.isEmpty else { return finished }
+        return finished.filter {
+            [$0.host.alias, $0.row.title, $0.row.context ?? ""].contains { $0.localizedCaseInsensitiveContains(query) }
+        }
+    }
 
     private var rows: [FleetDecidedRow] {
         let rows = (feed.history?.items ?? []).map(FleetDecidedRow.init)
@@ -136,7 +200,10 @@ struct FleetDecisionHistoryView: View {
                     ProgressView().controlSize(.small)
                 }
                 Button {
-                    Task { await reload() }
+                    Task {
+                        await reload()
+                        await loadRemoteTasks()
+                    }
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
@@ -162,11 +229,20 @@ struct FleetDecisionHistoryView: View {
                         .padding(.horizontal, 20)
                 }
                 let rows = rows
-                if rows.isEmpty {
+                if rows.isEmpty && filteredTasks.isEmpty {
                     empty(history.items.isEmpty ? String(localized: "Nothing decided yet.") : String(localized: "No matching decisions."))
                 } else {
-                    ScrollView {
+                    TaskFinishScrollView {
                         LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(filteredTasks) { task in
+                                VStack(alignment: .leading, spacing: 0) {
+                                    FleetDecidedRowView(row: task.row)
+                                    TaskFinishRow(identity: task.identity, model: model, refresh: task.row.id, host: task.host)
+                                        .padding(.horizontal, 20)
+                                        .padding(.bottom, 8)
+                                }
+                                Divider().padding(.leading, 46)
+                            }
                             ForEach(rows) { row in
                                 FleetDecidedRowView(row: row)
                                 Divider().padding(.leading, 46)
@@ -185,6 +261,7 @@ struct FleetDecisionHistoryView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .task { await reload() }
+        .task(id: remoteHosts) { await loadRemoteTasks() }
     }
 
     private func empty(_ text: String) -> some View {

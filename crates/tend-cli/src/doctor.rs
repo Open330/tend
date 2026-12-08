@@ -24,6 +24,9 @@ use tokio::time::timeout;
 
 use crate::doctor_report::{tilde, Level, Report};
 
+pub(super) mod observe;
+pub(crate) use observe::run as run_observe;
+
 use crate::init::files::{
     antigravity, claude, codex, copilot, gemini, launchd, systemd as systemd_files,
 };

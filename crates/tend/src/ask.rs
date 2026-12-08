@@ -2,7 +2,7 @@
 //! with the answer captured instead of typed into a pane.
 //!
 //! **Why headless rather than a parked interactive session.** Keeping a
-//! `claude`/`codex` TUI alive and typing into it is the obvious shape, and
+//! `claude`/`codex`/`agy` TUI alive and typing into it is the obvious shape, and
 //! it does not work: a TUI gives no machine-readable "the answer ends
 //! here", so reading a reply back means screen-scraping a moving target.
 //! Print mode (`claude -p --output-format stream-json`, `codex exec --json`)
@@ -30,7 +30,7 @@
 //! engine, with its own title, model, key variable, and binary. Two
 //! instances can share an engine — a work and a personal `OpenAI` account,
 //! two Anthropic keys, a second `claude` binary — and each keeps its own
-//! conversation. The five engine ids are also instances of themselves, so
+//! conversation. The engine ids are also instances of themselves, so
 //! a fresh install works with no `[ask.providers]` at all and an existing
 //! `[ask.providers.anthropic] model = "…"` keeps overriding the built-in.
 //!
@@ -48,6 +48,7 @@ use tokio::sync::{watch, Mutex, RwLock};
 
 use crate::config::{AskPermissionMode, AskProviderConfig, Config, DEFAULT_ASK_TIMEOUT_SECS};
 
+mod agy;
 mod cli_stream;
 
 const FIRST_TURN_GUIDANCE: &str = "Global Ask: keep preparation proportional to the request. Answer simple questions directly. To locate an agent working on a task, first use `tend agent find 'TASK_KEYWORDS' --json` (or MCP tend_agent_find): extract a few keywords/identifiers, inspect the bounded evidence, and report workspace/window/pane plus socket. Exclude your own investigating agent session when known. Try alternate keywords on no match; use `tend agent search` only for historical evidence and verify any current location separately. A keyword match is a candidate, not proof of ownership or completion. Reuse a returned agent_session_id for follow-up lookup instead of repeating discovery. Cached inventory has an explicit age; use --refresh and verify the session identity before acting on a pane. Lookup alone does not authorize messages, navigation, or changes. Avoid full topology/transcript dumps for this lookup; remote Fleet hosts require a separate Fleet query. For work, locate the relevant project and follow its instructions and any explicitly requested skill. Read only the necessary instruction sections, once per conversation; reuse what you have already learned. Discover exact tools when needed instead of printing broad tool catalogs. Keep tool output bounded and summarize progress briefly. Preserve the user's scope, permissions, and explicit instructions.\n\n";
@@ -92,6 +93,12 @@ pub enum AskError {
     EmptyPrompt,
     #[error("this conversation is still answering; wait for the current reply or start a new conversation")]
     ConversationBusy,
+    #[error("The Global Ask daemon changed. Check the provider and permission mode before sending again.")]
+    RuntimeChanged,
+    #[error("The selected Global Ask provider changed. Check it before sending again.")]
+    ProviderChanged,
+    #[error("The active Global Ask conversation changed. Check it before sending again.")]
+    ConversationChanged,
     #[error("ask conversation {0:?} was not found")]
     ConversationNotFound(String),
     #[error("ask provider {0:?} is not configured; `tend ask providers` lists the ones that are")]
@@ -99,7 +106,9 @@ pub enum AskError {
     /// The id names the Gemini CLI engine, which tend no longer drives.
     #[error("ask provider {0:?} ran on the Gemini CLI, which tend no longer supports; pick another with `tend ask providers`")]
     RetiredProvider(String),
-    #[error("ask engine {0:?} is not supported (use claude, codex, anthropic, openai, or apple)")]
+    #[error(
+        "ask engine {0:?} is not supported (use claude, codex, agy, anthropic, openai, or apple)"
+    )]
     UnknownEngine(String),
     #[error("ask provider id {0:?} must be a TOML bare key: letters, digits, `-`, or `_`")]
     InvalidProviderId(String),
@@ -365,6 +374,7 @@ impl AskSnapshot {
 
 /// Durable ask history plus the id of the conversation still in progress.
 pub struct AskStore {
+    runtime_id: uuid::Uuid,
     registry: std::sync::RwLock<Option<crate::state::SharedStore>>,
     opts: AskOptions,
     entries: RwLock<Vec<AskEntry>>,
@@ -430,6 +440,7 @@ impl AskStore {
             threads: RwLock::new(std::collections::HashMap::new()),
             agent: RwLock::new(agent),
             providers: RwLock::new(providers),
+            runtime_id: uuid::Uuid::new_v4(),
             registry: std::sync::RwLock::new(None),
             write_lock: Mutex::new(()),
             changes,
@@ -470,6 +481,7 @@ impl AskStore {
             threads: RwLock::new(snapshot.threads),
             agent: RwLock::new(agent),
             providers: RwLock::new(providers),
+            runtime_id: uuid::Uuid::new_v4(),
             registry: std::sync::RwLock::new(None),
             write_lock: Mutex::new(()),
             changes,
@@ -484,6 +496,16 @@ impl AskStore {
     #[must_use]
     pub fn enabled(&self) -> bool {
         self.opts.enabled
+    }
+
+    #[must_use]
+    pub fn permission_mode(&self) -> AskPermissionMode {
+        self.opts.permission_mode
+    }
+
+    #[must_use]
+    pub fn runtime_id(&self) -> uuid::Uuid {
+        self.runtime_id
     }
 
     pub fn subscribe(&self) -> watch::Receiver<u64> {
@@ -844,7 +866,23 @@ impl AskStore {
         prompt: &str,
         credential: Option<AskCredential>,
     ) -> Result<AskEntry, AskError> {
-        self.ask_with_credential_mode(prompt, credential, false)
+        self.ask_with_credential_mode(prompt, credential, false, None)
+            .await
+    }
+
+    /// Queue against the daemon and provider displayed by the client.
+    pub async fn ask_checked(
+        self: &Arc<Self>,
+        prompt: &str,
+        credential: Option<AskCredential>,
+        runtime_id: uuid::Uuid,
+        provider: &str,
+        conversation_id: Option<&str>,
+    ) -> Result<AskEntry, AskError> {
+        if self.runtime_id != runtime_id {
+            return Err(AskError::RuntimeChanged);
+        }
+        self.ask_with_credential_mode(prompt, credential, false, Some((provider, conversation_id)))
             .await
     }
 
@@ -856,7 +894,7 @@ impl AskStore {
         prompt: &str,
         credential: Option<AskCredential>,
     ) -> Result<AskEntry, AskError> {
-        self.ask_with_credential_mode(prompt, credential, true)
+        self.ask_with_credential_mode(prompt, credential, true, None)
             .await
     }
 
@@ -866,6 +904,7 @@ impl AskStore {
         prompt: &str,
         credential: Option<AskCredential>,
         new_conversation: bool,
+        expected: Option<(&str, Option<&str>)>,
     ) -> Result<AskEntry, AskError> {
         if !self.opts.enabled {
             return Err(AskError::Disabled);
@@ -874,14 +913,23 @@ impl AskStore {
         if prompt.is_empty() {
             return Err(AskError::EmptyPrompt);
         }
+        let write_guard = self.write_lock.lock().await;
         let selected = self.agent.read().await.clone();
+        if let Some((provider, conversation_id)) = expected {
+            if provider != selected {
+                return Err(AskError::ProviderChanged);
+            }
+            let active = self.active_conversation_for(provider).await;
+            if active.as_ref().map(|conversation| conversation.id.as_str()) != conversation_id {
+                return Err(AskError::ConversationChanged);
+            }
+        }
         let instances = self.instances().await;
         let Some(provider) = find_instance(&instances, &selected).cloned() else {
             return Err(unsupported_agent(&selected, &*self.providers.read().await));
         };
         let credential_key = take_credential(&instances, &provider, credential)?;
 
-        let write_guard = self.write_lock.lock().await;
         let conversation = if new_conversation {
             self.create_conversation(&provider.id).await
         } else {
@@ -950,10 +998,17 @@ impl AskStore {
         let store = Arc::clone(self);
         let id = entry.id.clone();
         let mut prompt = prompt.to_string();
-        if resume.is_none() && matches!(engine, AskEngine::Claude | AskEngine::Codex) {
+        if resume.is_none()
+            && matches!(
+                engine,
+                AskEngine::Claude | AskEngine::Codex | AskEngine::Agy
+            )
+        {
             prompt.insert_str(0, FIRST_TURN_GUIDANCE);
         }
+        // The agy integration is for queries in sandboxed plan mode.
         if resume.is_none()
+            && engine != AskEngine::Agy
             && self
                 .opts
                 .config_path
@@ -1444,14 +1499,14 @@ pub struct OneShot<'a> {
 /// `[ask] agent` accepts before the operator adds any of their own.
 ///
 /// Membership is not "tend knows this agent" — the launcher knows more
-/// (agy, opencode) — but "it has a print mode that reports completion as
+/// (for example, opencode) — but "it has a print mode that reports completion as
 /// a fact": an exit code plus a parseable envelope, or an HTTPS API with a
 /// status code. Without that, reading an answer back means screen-scraping
 /// a moving target. Which is why *engines* are closed while the instances
 /// built on them are not: a new instance is config, a new engine is code.
 #[must_use]
 pub fn supported_agents() -> &'static [&'static str] {
-    &["claude", "codex", "anthropic", "openai", "apple"]
+    &["claude", "codex", "agy", "anthropic", "openai", "apple"]
 }
 
 /// The engine a built-in provider id drives, or `None` for an id the
@@ -1530,6 +1585,13 @@ impl AskProviderInstance {
     }
 }
 
+/// `agy` became built in after named providers were available. Keep an
+/// explicit older engine at that id so an upgrade cannot use another
+/// binary, account, or conversation in its place.
+pub(crate) fn configured_engine_conflicts(builtin: Option<AskEngine>, named: AskEngine) -> bool {
+    builtin.is_some_and(|engine| engine != AskEngine::Agy && engine != named)
+}
+
 /// One instance resolved from its id and the `[ask.providers.<id>]` table
 /// (default when there is none). `None` when the pair does not describe a
 /// provider tend can drive: an unknown engine, a composed id with no
@@ -1540,13 +1602,14 @@ pub fn resolve_instance(id: &str, config: &AskProviderConfig) -> Option<AskProvi
     let engine = match config.engine.as_deref() {
         Some(name) => {
             let named = AskEngine::parse(name)?;
-            if builtin.is_some_and(|builtin| builtin != named) {
+            if configured_engine_conflicts(builtin, named) {
                 return None;
             }
             named
         }
         None => builtin?,
     };
+    let builtin = builtin == Some(engine);
     Some(AskProviderInstance {
         id: id.to_string(),
         title: config
@@ -1554,7 +1617,7 @@ pub fn resolve_instance(id: &str, config: &AskProviderConfig) -> Option<AskProvi
             .clone()
             .filter(|title| !title.trim().is_empty())
             .unwrap_or_else(|| {
-                if builtin.is_some() {
+                if builtin {
                     engine.title().to_string()
                 } else {
                     humanize_id(id)
@@ -1564,7 +1627,7 @@ pub fn resolve_instance(id: &str, config: &AskProviderConfig) -> Option<AskProvi
         model: config.model.clone(),
         api_key_env: config.api_key_env.clone(),
         executable: config.executable.clone(),
-        builtin: builtin.is_some(),
+        builtin,
         configured: true,
     })
 }
@@ -1785,7 +1848,7 @@ pub struct AskProviderInfo {
     /// `executable` override; `null` for APIs.
     pub executable: Option<String>,
     /// Environment variable the provider's key is read from. Empty for an
-    /// engine that takes no key at all (`apple`).
+    /// engine that takes no key from Tend (`agy`, `apple`).
     pub credential_env: String,
     /// `false` for CLIs, which may be logged in already.
     pub credential_required: bool,
@@ -1862,6 +1925,7 @@ fn instance_info(
 pub enum AskEngine {
     Claude,
     Codex,
+    Agy,
     Anthropic,
     OpenAi,
     /// Apple's Foundation Models — the on-device model, or Private Cloud
@@ -1872,9 +1936,10 @@ pub enum AskEngine {
 
 impl AskEngine {
     /// Every provider, in the order clients list them.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Claude,
         Self::Codex,
+        Self::Agy,
         Self::Anthropic,
         Self::OpenAi,
         Self::Apple,
@@ -1885,6 +1950,7 @@ impl AskEngine {
         match name.trim().to_ascii_lowercase().as_str() {
             "claude" => Some(Self::Claude),
             "codex" => Some(Self::Codex),
+            "agy" => Some(Self::Agy),
             "anthropic" => Some(Self::Anthropic),
             "openai" => Some(Self::OpenAi),
             "apple" => Some(Self::Apple),
@@ -1898,6 +1964,7 @@ impl AskEngine {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Agy => "agy",
             Self::Anthropic => "anthropic",
             Self::OpenAi => "openai",
             Self::Apple => "apple",
@@ -1909,6 +1976,7 @@ impl AskEngine {
         match self {
             Self::Claude => "Claude Code",
             Self::Codex => "Codex CLI",
+            Self::Agy => "Antigravity CLI (agy)",
             Self::Anthropic => "Anthropic API",
             Self::OpenAi => "OpenAI API",
             Self::Apple => "Apple Intelligence",
@@ -1920,7 +1988,7 @@ impl AskEngine {
         match self {
             // `apple` is a CLI as far as a client can tell: a binary that
             // is either there or not, and no key to ask for.
-            Self::Claude | Self::Codex | Self::Apple => AskProviderKind::Cli,
+            Self::Claude | Self::Codex | Self::Agy | Self::Apple => AskProviderKind::Cli,
             Self::Anthropic | Self::OpenAi => AskProviderKind::Api,
         }
     }
@@ -1934,7 +2002,7 @@ impl AskEngine {
     pub fn runs_on_this_host(self) -> bool {
         match self {
             Self::Apple => cfg!(target_os = "macos"),
-            Self::Claude | Self::Codex | Self::Anthropic | Self::OpenAi => true,
+            Self::Claude | Self::Codex | Self::Agy | Self::Anthropic | Self::OpenAi => true,
         }
     }
 
@@ -1945,7 +2013,7 @@ impl AskEngine {
     pub fn replays_history(self) -> bool {
         match self {
             Self::Anthropic | Self::OpenAi | Self::Apple => true,
-            Self::Claude | Self::Codex => false,
+            Self::Claude | Self::Codex | Self::Agy => false,
         }
     }
 
@@ -1955,6 +2023,7 @@ impl AskEngine {
         match self {
             Self::Claude => Some("claude"),
             Self::Codex => Some("codex"),
+            Self::Agy => Some("agy"),
             Self::Apple => Some(APPLE_HELPER),
             Self::Anthropic | Self::OpenAi => None,
         }
@@ -1962,14 +2031,14 @@ impl AskEngine {
 
     /// The environment variable the provider's key is read from — and, for
     /// a one-turn credential, written to in the child's environment. Empty
-    /// for `apple`, which has no key: the model belongs to the signed-in Mac.
+    /// for the local engines that use an existing sign-in.
     #[must_use]
     pub fn credential_env(self) -> &'static str {
         match self {
             Self::Claude | Self::Anthropic => "ANTHROPIC_API_KEY",
             Self::Codex => "CODEX_API_KEY",
             Self::OpenAi => "OPENAI_API_KEY",
-            Self::Apple => "",
+            Self::Agy | Self::Apple => "",
         }
     }
 
@@ -1988,7 +2057,7 @@ impl AskEngine {
             Self::Anthropic => Some("claude-sonnet-5"),
             Self::OpenAi => Some("gpt-5"),
             Self::Apple => Some("on-device"),
-            Self::Claude | Self::Codex => None,
+            Self::Claude | Self::Codex | Self::Agy => None,
         }
     }
 
@@ -1996,7 +2065,7 @@ impl AskEngine {
         match self {
             Self::Anthropic => ANTHROPIC_MESSAGES_URL,
             Self::OpenAi => OPENAI_CHAT_URL,
-            Self::Claude | Self::Codex | Self::Apple => "",
+            Self::Claude | Self::Codex | Self::Agy | Self::Apple => "",
         }
     }
 
@@ -2072,6 +2141,7 @@ impl AskEngine {
                 args.push(prompt.to_string());
                 ("codex", args)
             }
+            Self::Agy => ("agy", agy::argv(prompt, resume, additional_dirs, model)),
             // `apple` takes its turn as JSON on stdin; see `run_apple`.
             Self::Anthropic | Self::OpenAi | Self::Apple => ("", Vec::new()),
         }
@@ -2088,7 +2158,7 @@ impl AskEngine {
         observer: Option<&ExecutionObserver>,
     ) -> Result<AskAnswer, String> {
         match self {
-            Self::Claude | Self::Codex => self.run_cli(&turn, progress, observer).await,
+            Self::Claude | Self::Codex | Self::Agy => self.run_cli(&turn, progress, observer).await,
             Self::Anthropic | Self::OpenAi => self.call_api(self.api_url(), &turn).await,
             Self::Apple => run_apple(&turn).await,
         }
@@ -2149,12 +2219,18 @@ impl AskEngine {
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            let detail = non_zero_detail(&stdout, &stderr);
+            let detail = if self == Self::Agy {
+                agy::failure_detail(&stdout)
+            } else {
+                None
+            }
+            .unwrap_or_else(|| non_zero_detail(&stdout, &stderr));
             return Err(format!("{bin} exited non-zero: {detail}"));
         }
         let answer = match self {
             Self::Claude => parse_claude_json(&stdout),
             Self::Codex => parse_codex_jsonl(&stdout),
+            Self::Agy => agy::parse_answer(&stdout, turn.resume),
             Self::Anthropic | Self::OpenAi => unreachable!("API providers do not spawn"),
             Self::Apple => unreachable!("the apple engine runs through run_apple"),
         }?;
@@ -2216,7 +2292,7 @@ impl AskEngine {
                 .post(url)
                 .bearer_auth(api_key)
                 .json(&openai_body(model, &messages)),
-            Self::Claude | Self::Codex | Self::Apple => {
+            Self::Claude | Self::Codex | Self::Agy | Self::Apple => {
                 unreachable!("CLI providers spawn")
             }
         };
@@ -2238,7 +2314,7 @@ impl AskEngine {
         match self {
             Self::Anthropic => parse_anthropic_response(status, &body),
             Self::OpenAi => parse_openai_response(status, &body),
-            Self::Claude | Self::Codex | Self::Apple => {
+            Self::Claude | Self::Codex | Self::Agy | Self::Apple => {
                 unreachable!("CLI providers spawn")
             }
         }
@@ -2443,7 +2519,7 @@ fn resolve_api_key(
     env: impl Fn(&str) -> Option<String>,
 ) -> Option<String> {
     // An engine with no key variable takes no key from anywhere, so a stray
-    // `api_key_env` on an `apple` instance never reads as "key present".
+    // `api_key_env` on an `apple` or `agy` instance never reads as "key present".
     if instance.credential_env().is_empty() {
         return None;
     }
@@ -3034,6 +3110,21 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    #[tokio::test]
+    async fn checked_send_refuses_a_different_active_conversation_before_queuing() {
+        let store = AskStore::in_memory(AskOptions {
+            enabled: true,
+            ..AskOptions::default()
+        });
+        store.reset_thread().await;
+        let error = store
+            .ask_checked("Check the status", None, store.runtime_id(), "claude", None)
+            .await
+            .expect_err("the unchecked active thread must not receive the prompt");
+        assert!(matches!(error, AskError::ConversationChanged));
+        assert!(store.list().await.is_empty());
+    }
+
     /// `ids`, then the `apple` built-in, which closes every built-in list.
     fn with_host_builtins(ids: &[&'static str]) -> Vec<&'static str> {
         let mut ids = ids.to_vec();
@@ -3207,7 +3298,7 @@ mod tests {
     fn every_provider_id_round_trips_in_the_documented_order() {
         assert_eq!(
             supported_agents(),
-            &["claude", "codex", "anthropic", "openai", "apple"]
+            &["claude", "codex", "agy", "anthropic", "openai", "apple"]
         );
         for (provider, id) in AskEngine::ALL.iter().zip(supported_agents()) {
             assert_eq!(provider.id(), *id);
@@ -3260,7 +3351,7 @@ mod tests {
         let ids: Vec<&str> = infos.iter().map(|info| info.id.as_str()).collect();
         assert_eq!(
             ids,
-            with_host_builtins(&["codex", "openai", "claude", "anthropic"])
+            with_host_builtins(&["codex", "openai", "claude", "agy", "anthropic"])
         );
         assert!(
             infos.iter().all(|info| info.builtin),
@@ -4287,11 +4378,11 @@ mod tests {
         let ids: Vec<&str> = instances.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(
             ids,
-            with_host_builtins(&["anthropic", "claude", "codex", "openai"])
+            with_host_builtins(&["anthropic", "claude", "codex", "agy", "openai"])
         );
         assert!(instances.iter().all(|i| i.builtin));
-        // A tuned built-in is both built in and configured; the three with
-        // no table are built in only.
+        // A tuned built-in is both built in and configured. The defaults
+        // with no table are built in only.
         assert_eq!(
             instances
                 .iter()
@@ -4322,6 +4413,58 @@ mod tests {
             let config: Config = toml::from_str(broken).unwrap();
             assert!(config.validate().is_err(), "{broken}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_existing_custom_agy_id_keeps_its_engine_after_upgrade() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"[ask]
+agent = "agy"
+
+[ask.providers.agy]
+engine = "codex"
+title = "My existing provider"
+model = "my-model"
+"#,
+        )
+        .unwrap();
+        let config = Config::load_or_default(Some(&path)).unwrap();
+        let store = AskStore::in_memory(AskOptions {
+            agent: config.ask.agent,
+            providers: config.ask.providers,
+            config_path: Some(path.clone()),
+            ..AskOptions::default()
+        });
+        let providers = store.providers().await;
+        let rows: Vec<_> = providers.iter().filter(|info| info.id == "agy").collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].engine, "codex");
+        assert_eq!(rows[0].title, "My existing provider");
+        assert_eq!(rows[0].model.as_deref(), Some("my-model"));
+        assert!(!rows[0].builtin);
+        assert!(rows[0].configured && rows[0].selected);
+
+        let providers = store
+            .add_provider(AskProviderAdd {
+                id: "antigravity-work".into(),
+                engine: "agy".into(),
+                ..AskProviderAdd::default()
+            })
+            .await
+            .unwrap();
+        let added = providers
+            .iter()
+            .find(|info| info.id == "antigravity-work")
+            .unwrap();
+        assert_eq!(added.engine, "agy");
+        assert!(!added.builtin);
+        assert_eq!(added.executable.as_deref(), Some("agy"));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains(r#"engine = "codex""#));
     }
 
     #[test]
@@ -4396,6 +4539,7 @@ mod tests {
                 "anthropic_personal",
                 "claude",
                 "codex",
+                "agy",
                 "anthropic",
                 "openai",
             ])

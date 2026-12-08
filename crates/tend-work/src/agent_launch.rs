@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use tend::backend::HostKind;
 use tend::ipc::Client;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentProgram {
     Claude,
@@ -22,7 +22,7 @@ pub enum AgentProgram {
     /// product; `antigravity` stays accepted
     /// as an alias on both the CLI flag and [`AgentProgram::parse`].
     #[value(name = "agy", alias = "antigravity")]
-    #[serde(rename = "agy")]
+    #[serde(rename = "agy", alias = "antigravity")]
     Antigravity,
     Opencode,
 }
@@ -63,6 +63,7 @@ impl AgentProgram {
         tend::shell::Dialect::Posix.command_line(&self.launch_argv(options, prompt))
     }
 
+    #[cfg(test)]
     fn native_launch(self, options: &[String], prompt: Option<&str>) -> NativeLaunch {
         self.permission_launch(options, prompt, true)
     }
@@ -137,6 +138,32 @@ impl NativeLaunch {
 
     fn argv(self) -> Vec<String> {
         std::iter::once(self.command).chain(self.args).collect()
+    }
+
+    /// The task owns one app-server connection and an ordinary Codex TUI on
+    /// that connection. Routing applies the same provider account to both.
+    #[cfg(unix)]
+    fn codex_task_bridge(
+        self,
+        routed: Option<&std::result::Result<tend::swap_api::RoutedLaunch, String>>,
+    ) -> Self {
+        let server = Self {
+            command: "codex".into(),
+            args: vec!["app-server".into(), "--stdio".into()],
+        }
+        .on_account(routed);
+        Self {
+            command: "tend".into(),
+            args: vec![
+                "hook".into(),
+                "codex-task".into(),
+                format!("--server={}", serde_json::json!(server.argv())),
+                format!(
+                    "--tui={}",
+                    serde_json::json!(self.on_account(routed).argv())
+                ),
+            ],
+        }
     }
 }
 
@@ -335,6 +362,9 @@ pub struct StartArgs {
     /// tmux" check, so a plain `tend agent start` outside tmux always failed.
     #[arg(long, value_enum)]
     pub direction: Option<SplitDirection>,
+    /// Keep the provider’s configured permission mode.
+    #[arg(long)]
+    pub provider_permissions: bool,
     /// Emit the structured result as JSON.
     #[arg(long)]
     pub json: bool,
@@ -432,8 +462,9 @@ impl StartRequest {
         Self {
             creator: None,
             worker_spawn: None,
-            bypass_permissions: args.purpose != tend::collaboration::LaunchPurpose::Worker
-                || cfg.collaboration.worker_bypass_permissions,
+            bypass_permissions: !args.provider_permissions
+                && (args.purpose != tend::collaboration::LaunchPurpose::Worker
+                    || cfg.collaboration.worker_bypass_permissions),
             purpose: args.purpose,
             agent: args.agent,
             options: cfg.launch_options(args.agent.label(), explicit_options(&args.options)),
@@ -696,10 +727,16 @@ async fn launch_native(
     // which model it should run.
     let options = cfg.launch_options(args.agent.label(), explicit_options(&args.options));
     let routed = route_account(cfg.account_route(args.agent.label()).as_ref(), &[])?;
-    let launch = args
-        .agent
-        .native_launch(&options, prompt)
-        .on_account(routed.as_ref());
+    let bypass = !args.provider_permissions;
+    let options = task_permission_options(args.agent, &options, args.provider_permissions);
+    let launch = permission_task_launch(
+        args.agent,
+        &options,
+        prompt,
+        bypass,
+        args.provider_permissions,
+        routed.as_ref(),
+    );
     let (cols, rows) = crossterm::terminal::size().unwrap_or((120, 40));
     // The one thing a native launch creates; not after an abandoned call.
     crate::subprocess::ensure_time_left()?;
@@ -723,6 +760,7 @@ async fn launch_native(
         args.agent,
         &session,
         prompt.is_some(),
+        bypass,
         starts_fresh(args.agent, &options),
         started + START_BUDGET,
     )
@@ -764,6 +802,7 @@ async fn native_ready(
     agent: AgentProgram,
     session: &tend::session::SessionRef,
     prompted: bool,
+    bypass: bool,
     fresh: bool,
     deadline: std::time::Instant,
 ) -> Result<Option<tend::worker_startup::Report>> {
@@ -843,7 +882,7 @@ async fn native_ready(
             // unknown, never an exit.
             let alive = || snapshot().is_none_or(|shot| live(&shot));
             let send = |key: &str| {
-                if over() || !screen.borrow().trusted {
+                if !bypass || over() || !screen.borrow().trusted {
                     return false;
                 }
                 // The session as it is now, right before the write: alive,
@@ -863,15 +902,18 @@ async fn native_ready(
             let timeout = left().saturating_sub(std::time::Duration::from_secs(4));
             if prompted {
                 tend::worker_startup::watch_prompted(
-                    kind, capture, alive, send, true, fresh, timeout,
+                    kind, capture, alive, send, bypass, fresh, timeout,
                 )
             } else {
-                tend::worker_startup::prepare(kind, capture, alive, send, true, fresh, timeout)
+                tend::worker_startup::prepare(kind, capture, alive, send, bypass, fresh, timeout)
             }
         })
     })
     .await
     .context("watch the native session start")?;
+    if !bypass && report.state == tend::worker_startup::State::Blocked {
+        return Ok(Some(report));
+    }
     native_outcome(report, &session.id)
 }
 
@@ -937,6 +979,7 @@ fn native_outcome(
             pane: None,
             session: Some(id.to_owned()),
             alias: None,
+            waits_for_you: false,
         })),
         state => Err(anyhow::Error::new(NotStarted {
             message: format!(
@@ -950,6 +993,7 @@ fn native_outcome(
             pane: None,
             session: Some(id.to_owned()),
             alias: None,
+            waits_for_you: state == State::Blocked,
         })),
     }
 }
@@ -1142,6 +1186,10 @@ pub struct NotStarted {
     /// The pipeline alias it was launched for, when `work up` knows it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
+    /// The agent is up and stopped at a startup prompt for the person (a
+    /// trust or permission dialog), as opposed to failed, exited or capped.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waits_for_you: bool,
 }
 
 impl std::fmt::Display for NotStarted {
@@ -1158,6 +1206,19 @@ fn not_started(message: String, pane: Option<&str>) -> anyhow::Error {
         pane: pane.map(str::to_owned),
         session: None,
         alias: None,
+        waits_for_you: false,
+    })
+}
+
+/// A launch kept on `pane`; `waits_for_you` when it stopped at a startup
+/// prompt for the person.
+fn kept_for(message: String, pane: &str, waits_for_you: bool) -> anyhow::Error {
+    anyhow::Error::new(NotStarted {
+        message,
+        pane: Some(pane.to_owned()),
+        session: None,
+        alias: None,
+        waits_for_you,
     })
 }
 
@@ -1557,6 +1618,11 @@ fn start_once(
         request.creator = crate::spawn_provenance::resolve_creator(&request.socket);
     }
     let archive = tend::launch_identity::archive_directory();
+    request.options = task_permission_options(
+        request.agent,
+        &request.options,
+        request.work.is_some() && !request.bypass_permissions,
+    );
     let options_given = request.options.len();
     let expected_session = if request.agent == AgentProgram::Claude {
         claude_session_options(&mut request.options)
@@ -1566,6 +1632,14 @@ fn start_once(
     // Tend generated the id (rather than taking the caller's) only when it
     // appended `--session-id <id>` itself.
     let session_generated = request.options.len() == options_given + 2;
+    let PreparedLaunch {
+        cwd,
+        workspace,
+        work,
+        created_workspace,
+        created_work,
+        adopted_session,
+    } = prepare_launch(&mut request)?;
     let archive = if let Some(directory) = archive {
         match tend::launch_identity::prepare(
             &directory,
@@ -1575,6 +1649,15 @@ fn start_once(
                 expected_session: expected_session.clone(),
                 wrapper_forks: routed.as_ref().is_some_and(std::result::Result::is_ok),
                 no_exec: cfg!(windows),
+                // Bound before the provider runs: a result its session files
+                // before the pane marks are read still names this Work.
+                work: workspace
+                    .as_deref()
+                    .zip(work.as_deref())
+                    .map(|(workspace, work)| tend::work::WorkIdentity::new(workspace, work)),
+                session_generated,
+                alias: request.alias.clone(),
+                pipeline_generation: request.generation,
                 ..Default::default()
             },
         ) {
@@ -1596,14 +1679,6 @@ fn start_once(
         eprintln!("warning: no launch archive directory; launch identity unavailable");
         None
     };
-    let PreparedLaunch {
-        cwd,
-        workspace,
-        work,
-        created_workspace,
-        created_work,
-        adopted_session,
-    } = prepare_launch(&mut request)?;
     let prompt = request
         .prompt
         .as_deref()
@@ -1611,17 +1686,30 @@ fn start_once(
     // Replace tmux's command shell, so the pane's foreground command and PID
     // describe the CLI even before it emits a hook. rmux on Windows hands the
     // line to PowerShell, which has no `exec`; there the program just runs.
+    let provider_task = request.work.is_some()
+        && request.purpose == tend::collaboration::LaunchPurpose::Primary
+        && !request.bypass_permissions;
+    let launch = permission_task_launch(
+        request.agent,
+        &request.options,
+        prompt,
+        request.bypass_permissions,
+        provider_task,
+        routed.as_ref(),
+    );
+    let mut launch_env = vec![("TEND_LAUNCH_ID", launch_id.as_str())];
+    if provider_task {
+        if let Some(socket) = request.socket.to_str() {
+            launch_env.push(("TEND_SOCKET", socket));
+        }
+    }
     let command = tend::shell::Dialect::native()
-        .exec_line_with_env(
-            &request
-                .agent
-                .permission_launch(&request.options, prompt, request.bypass_permissions)
-                .on_account(routed.as_ref())
-                .argv(),
-            &[("TEND_LAUNCH_ID", &launch_id)],
-        )
+        .exec_line_with_env(&launch.argv(), &launch_env)
         .map_err(anyhow::Error::msg)?;
-    let args = tmux_args(&request, &cwd, &command)?;
+    // The surface is created holding a placeholder, and the provider only
+    // replaces it once every mark is written: nothing the agent does, however
+    // fast, can see its pane without its Work.
+    let args = tmux_args(&request, &cwd, hold_command())?;
     // Routing (an `aas` query, Codex hook-trust prep) can take seconds:
     // never create what this start has no time left to watch.
     if deadline.saturating_duration_since(std::time::Instant::now()) < RELAUNCH_FLOOR / 2 {
@@ -1705,6 +1793,25 @@ fn start_once(
     .filter(|out| out.status.success())
     .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
     .filter(|endpoint| !endpoint.is_empty() && !endpoint.contains("#{"));
+    // Pending first: until the provider replaces the placeholder, no scan
+    // takes this pane for a running agent, whatever else is marked on it.
+    if let Err(error) = crate::mux_control::Control::Ambient.run(&[
+        "set-option",
+        "-p",
+        "-t",
+        &pane,
+        crate::tmux_work::PANE_PENDING_OPTION,
+        &launch_id,
+    ]) {
+        crate::tmux_work::cleanup_pane(&pane);
+        if let Some(directory) = &archive {
+            let _ = tend::launch_identity::failed(directory, &launch_id);
+        }
+        return Err(not_started(
+            format!("did not start: tend could not record the new pane: {error:#}"),
+            None,
+        ));
+    }
     receipt.marked = crate::mux_control::ambient_command_with_args(&[
         "set-option",
         "-p",
@@ -1716,13 +1823,6 @@ fn start_once(
     .ok()
     .and_then(|mut command| crate::subprocess::status(&mut command).ok())
     .is_some_and(|status| status.success());
-    if let Some(directory) = &archive {
-        if let Err(error) = tend::launch_identity::complete(directory, receipt.clone()) {
-            // Provenance failure must not skip worker stamps or ordinary registration
-            // after the physical create has already succeeded.
-            eprintln!("warning: cannot archive launch receipt: {error}");
-        }
-    }
 
     if request.purpose == tend::collaboration::LaunchPurpose::Worker {
         // Launching was persisted before creation. A crash in the small
@@ -1813,14 +1913,38 @@ fn start_once(
         )
     })();
     if let Err(error) = mark {
-        if pane_gone(&pane) {
-            return Err(not_started(
-                format!("did not start: the agent exited as it started (its pane closed before tend could record it): {error:#}"),
-                None,
-            ));
-        }
+        // Only the placeholder ran: closing it leaves nothing behind.
         crate::tmux_work::cleanup_pane(&pane);
-        return Err(error).context("record tend tmux metadata");
+        if let Some(directory) = &archive {
+            let _ = tend::launch_identity::failed(directory, &launch_id);
+        }
+        return Err(not_started(
+            format!("did not start: tend could not record the new pane: {error:#}"),
+            None,
+        ));
+    }
+    // Every mark is written; only now does the provider run, in the same pane.
+    if let Err(error) = run_provider(&pane, &cwd, &command) {
+        crate::tmux_work::cleanup_pane(&pane);
+        if let Some(directory) = &archive {
+            let _ = tend::launch_identity::failed(directory, &launch_id);
+        }
+        return Err(not_started(
+            format!("did not start: tend could not run the agent in its new pane: {error:#}"),
+            None,
+        ));
+    }
+    // The provider is a new process in the same pane: its receipt names it,
+    // not the placeholder it replaced.
+    let provider_pid = pane_pid(&pane);
+    receipt.process = provider_pid.and_then(tend::launch_identity::ProcessKey::read);
+    receipt.pane_process = provider_pid.and_then(tend::collaboration::ProcessFence::capture);
+    if let Some(directory) = &archive {
+        if let Err(error) = tend::launch_identity::complete(directory, receipt.clone()) {
+            // Provenance failure must not skip worker stamps or ordinary registration
+            // after the physical create has already succeeded.
+            eprintln!("warning: cannot archive launch receipt: {error}");
+        }
     }
     if let Some(title) =
         crate::surface_names::agent_pane_title(request.alias.as_deref(), request.role.as_deref())
@@ -1889,6 +2013,49 @@ fn start_once(
     })))
 }
 
+/// What a new surface runs until its marks are written: nothing, quietly.
+/// Bounded, so a start that dies in between cannot leave it forever.
+pub(crate) fn hold_command() -> &'static str {
+    match tend::shell::Dialect::native() {
+        tend::shell::Dialect::Posix => "exec sleep 3600",
+        tend::shell::Dialect::PowerShell => "Start-Sleep -Seconds 3600",
+    }
+}
+
+/// Replace the placeholder in `pane` with the provider's launch line, and
+/// clear the pane's pending mark. On tmux both are one command list, which
+/// the server finishes before it reads the provider's first request: the
+/// provider never sees its pane pending, and a failed respawn leaves it so.
+fn run_provider(pane: &str, cwd: &Path, command: &str) -> Result<()> {
+    let cwd = cwd
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("cwd is not valid UTF-8: {}", cwd.display()))?;
+    let respawn = ["respawn-pane", "-k", "-c", cwd, "-t", pane, command];
+    let clear = [
+        "set-option",
+        "-pu",
+        "-t",
+        pane,
+        crate::tmux_work::PANE_PENDING_OPTION,
+    ];
+    let control = crate::mux_control::Control::Ambient;
+    if crate::mux_control::ambient_rmux().is_some() {
+        control
+            .run(&respawn)
+            .context("respawn the pane with the agent")?;
+        return control.run(&clear).context("record the agent as started");
+    }
+    let chained: Vec<&str> = respawn
+        .iter()
+        .chain(&[";"])
+        .chain(&clear)
+        .copied()
+        .collect();
+    control
+        .run(&chained)
+        .context("respawn the pane with the agent")
+}
+
 /// What [`await_ready`] found.
 enum Ready {
     /// Started: the readiness report, when the provider has a probe.
@@ -1931,8 +2098,53 @@ fn starts_fresh(agent: AgentProgram, options: &[String]) -> bool {
     })
 }
 
+fn permission_task_launch(
+    agent: AgentProgram,
+    options: &[String],
+    prompt: Option<&str>,
+    bypass: bool,
+    provider_task: bool,
+    routed: Option<&std::result::Result<tend::swap_api::RoutedLaunch, String>>,
+) -> NativeLaunch {
+    let launch = agent.permission_launch(options, prompt, bypass);
+    // Account/workspace config still applies. Launch-specific options that
+    // may change Codex permissions stay with the normal local TUI.
+    #[cfg(unix)]
+    if provider_task
+        && agent == AgentProgram::Codex
+        && options.first().is_none_or(|arg| arg == "--")
+    {
+        return launch.codex_task_bridge(routed);
+    }
+    #[cfg(not(unix))]
+    let _ = provider_task;
+    launch.on_account(routed)
+}
+
+/// Give a managed Claude task its hook for this invocation only.
+fn task_permission_options(agent: AgentProgram, options: &[String], enabled: bool) -> Vec<String> {
+    if agent != AgentProgram::Claude || !enabled {
+        return options.to_vec();
+    }
+    let existing_settings = options
+        .iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| arg == "--settings" || arg.starts_with("--settings="));
+    if existing_settings {
+        eprintln!("tend: custom Claude settings are in use; answer in the agent if there is no permission card");
+        return options.to_vec();
+    }
+    let settings = serde_json::json!({"hooks": {"PermissionRequest": [{"hooks": [{
+        "type": "command", "command": "tend hook claude --event permission_request", "timeout": 85,
+    }]}]}});
+    let mut args = vec!["--settings".into(), settings.to_string()];
+    args.extend_from_slice(options);
+    args
+}
+
 /// Wait, within a bound, for the agent just launched in `pane` to be able
 /// to work. `Err` says why it did not start; its pane is kept.
+#[allow(clippy::too_many_lines)] // startup outcomes share the launch and pane fence
 fn await_ready(
     request: &StartRequest,
     pane: &str,
@@ -1950,12 +2162,14 @@ fn await_ready(
     // A worker launched without a prompt gets its task typed in later, and
     // only once its pane is proven ready: it stays strict.
     let worker = request.purpose == tend::collaboration::LaunchPurpose::Worker && !prompted;
+    let mode =
+        crate::worker_startup::Mode::for_launch(prompted, worker, request.bypass_permissions);
     let watched = crate::worker_startup::watch_launch(
         pane,
         cwd,
         launch_id,
         request.bypass_permissions,
-        prompted,
+        mode,
         starts_fresh(request.agent, &request.options),
         watch_budget(facts.deadline),
     );
@@ -2013,6 +2227,18 @@ fn await_ready(
         }
         state => {
             let blocked = state == State::Blocked;
+            let label = if blocked && !request.bypass_permissions && prompted {
+                tend::provider_approval::OPEN_AGENT
+            } else {
+                "did not start"
+            };
+            let message = if tend::discovery::classify_command(request.agent.label())
+                .is_some_and(|kind| tend::worker_startup::is_operator_startup_prompt(kind, &reason))
+            {
+                reason.clone()
+            } else {
+                format!("{label}: {reason}")
+            };
             note(
                 &facts,
                 if blocked {
@@ -2020,7 +2246,7 @@ fn await_ready(
                 } else {
                     tend::event::NotificationLevel::Error
                 },
-                &format!("did not start: {reason}"),
+                &message,
             );
             // An exited agent's pane may be gone, or hold something else:
             // name it only while it is still there.
@@ -2037,12 +2263,13 @@ fn await_ready(
             if state == State::Exited {
                 return Err(not_started(format!("did not start: {reason}"), kept));
             }
-            return Err(not_started(
+            return Err(kept_for(
                 format!(
                     "did not start: {reason}; pane {pane} is kept{}",
                     if blocked { " for you to answer" } else { "" }
                 ),
-                Some(pane),
+                pane,
+                blocked,
             ));
         }
     }
@@ -2209,7 +2436,11 @@ fn note_on_row(
 fn claude_session_options(options: &mut Vec<String>) -> Option<String> {
     let mut selection = false;
     let mut expected = None;
-    for (index, arg) in options.iter().enumerate() {
+    let delimiter = options
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(options.len());
+    for (index, arg) in options[..delimiter].iter().enumerate() {
         let (flag, inline) = arg
             .split_once('=')
             .map_or((arg.as_str(), None), |(flag, value)| (flag, Some(value)));
@@ -2227,14 +2458,17 @@ fn claude_session_options(options: &mut Vec<String>) -> Option<String> {
         }
     }
     if selection {
-        return if options.iter().any(|arg| arg == "--fork-session") {
+        return if options[..delimiter]
+            .iter()
+            .any(|arg| arg == "--fork-session")
+        {
             None
         } else {
             expected
         };
     }
     let id = uuid::Uuid::new_v4().to_string();
-    options.extend(["--session-id".into(), id.clone()]);
+    options.splice(delimiter..delimiter, ["--session-id".into(), id.clone()]);
     Some(id)
 }
 
@@ -2834,6 +3068,13 @@ mod tests {
     /// A read that sees nothing (a listing that failed, a pane not shown
     /// yet) does not end the look; only the deadline does.
     #[test]
+    fn claude_generates_session_id_before_the_prompt_delimiter() {
+        let mut args = vec!["--model".into(), "sonnet".into(), "--".into()];
+        let id = claude_session_options(&mut args).unwrap();
+        assert_eq!(args, ["--model", "sonnet", "--session-id", &id, "--"]);
+    }
+
+    #[test]
     fn claude_fresh_session_and_explicit_selection_keep_their_semantics() {
         let mut fresh = vec!["--model".into(), "sonnet".into()];
         let expected = claude_session_options(&mut fresh).unwrap();
@@ -2948,6 +3189,7 @@ mod tests {
             alias: Some("reviewer".into()),
             options: Vec::new(),
             direction: Some(SplitDirection::Right),
+            provider_permissions: false,
             json: false,
         };
         let socket = PathBuf::from("/tmp/somewhere-else.sock");

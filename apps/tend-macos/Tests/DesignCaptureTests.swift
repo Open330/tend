@@ -70,6 +70,9 @@ struct DesignCaptureTests {
             try await capture(WorkTemplatesSheet(model: model).environmentObject(model),
                               name: "work-templates", scheme: scheme, size: CGSize(width: 960, height: 720))
             try await automation(model, scheme: scheme)
+            // The fixture board has active tasks, so capture its empty content directly.
+            try await capture(FleetEmptyBoard(model: model, showSessions: true).environmentObject(model),
+                              name: "home-empty", scheme: scheme, size: CGSize(width: 1280, height: 800))
             try await capture(WhatsNewView(), name: "whats-new", scheme: scheme, size: CGSize(width: 560, height: 520), fit: true)
         }
 
@@ -94,6 +97,25 @@ struct DesignCaptureTests {
         }
         UserDefaults.standard.set(FleetCardLayout.emphasis.rawValue, forKey: TendPreferences.homeCardLayoutKey)
         try await window.settle(seconds: 1)
+
+        if environment["TEND_PARITY_CI"] != nil {
+            let feed = model.homeBoard.decisionFeed
+            await feed.loadTurn(model.client)
+            let turn = try #require(feed.turn)
+            let deferred = feed.decisions(model).filter { turn.cards[$0.id]?.lane == "deferred" }
+            #expect(deferred.contains { $0.summary == "Review the cold-start benchmark after the release" })
+            try await capture(
+                FleetLaneColumn(
+                    lane: .needsYou, works: [], number: FleetLaneNumber(
+                        shown: turn.counts.yourTurn, partial: turn.counts.coverage == "partial"
+                    ),
+                    deferred: deferred.map(FleetTurnItem.decision),
+                    later: { _ in FleetLaterMenu(deferred: true) { _ in } },
+                    selectedID: nil, select: { _ in }, open: { _ in }, showsReviewed: .constant(false)
+                ),
+                name: "home-deferred", scheme: scheme, size: CGSize(width: 420, height: 380)
+            )
+        }
 
         // Home at the window's minimum size, both layouts.
         let narrow = OffscreenWindow(ContentView(model: model).environmentObject(model), scheme: scheme, size: Self.minimumWindow)
@@ -123,7 +145,18 @@ struct DesignCaptureTests {
         try await review.settle(seconds: 3)
         try write(review.sheetImage(), text: review.sheetText(), name: "home-review", scheme: scheme)
 
-        model.isPresentingWorkStart = true
+        // A task's inspector: its conversation, then its Result (the
+        // review filed for it, its changes) beside the board.
+        if let unit = model.homeBoard.works.first(where: { $0.agents.contains { $0.agent.agentSessionID == "s-billing" } })
+            ?? model.homeBoard.works.first {
+            let inspector = OffscreenWindow(FleetHomeView(model: model, homeBoard: model.homeBoard, selecting: unit.id).environmentObject(model),
+                                            scheme: scheme, size: CGSize(width: 1440, height: 900))
+            defer { inspector.close() }
+            try await inspector.settle(seconds: 3)
+            try write(inspector.image(), text: inspector.text(), name: "home-inspector", scheme: scheme)
+        }
+
+        model.presentStartTask()
         try await window.settle(seconds: 2)
         if let sheet = window.sheetImage() { try write(sheet, text: window.sheetText(), name: "home-start-work", scheme: scheme) }
         model.isPresentingWorkStart = false
@@ -462,5 +495,41 @@ private final class OffscreenWindow {
         guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return nil }
         view.cacheDisplay(in: view.bounds, to: rep)
         return rep
+    }
+}
+
+@MainActor
+@Suite(.serialized)
+struct MacUsageGuideRenderTests {
+    @Test func guideCanLayOutAtMinimumWidthInBothLanguages() async throws {
+        for language in ["en", "ko"] {
+            let guide = try MacUsageGuide.load(language: language)
+            let first = try #require(guide.lessons.first)
+            let practice = try #require(guide.lessons.first { $0.id == "practice" })
+            let output = environment["TEND_MAC_GUIDE_RENDER_DIR"]
+            let topics = output == nil ? [first.id, practice.id] : guide.lessons.map(\.id)
+            var pages = [Data]()
+            for topic in topics {
+                let scheme: ColorScheme = language == "ko" ? .dark : .light
+                let window = OffscreenWindow(
+                    MacUsageGuideView(language: language, initialTopic: topic)
+                        .environment(\.locale, Locale(identifier: language)),
+                    scheme: scheme, size: CGSize(width: 700, height: 530)
+                )
+                defer { window.close() }
+                try await window.settle(seconds: 0.3)
+                let image = try #require(window.image())
+                #expect(image.pixelsWide >= 700)
+                #expect(image.pixelsHigh >= 530)
+                let png = try #require(image.representation(using: .png, properties: [:]))
+                pages.append(png)
+                if let output {
+                    let directory = URL(fileURLWithPath: output)
+                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                    try png.write(to: directory.appendingPathComponent("\(language)-\(topic).png"))
+                }
+            }
+            #expect(pages[0] != pages[1])
+        }
     }
 }

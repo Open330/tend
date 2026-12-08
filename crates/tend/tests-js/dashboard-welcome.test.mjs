@@ -8,6 +8,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { reviewReturnTarget } from "../src/dashboard/web/needs-model.mjs";
 import { consumeToken, safeReturnTo, signInHref, TOKEN_KEY } from "../src/dashboard/web/sign-in.mjs";
 
 globalThis.__TEND_WELCOME_NO_START__ = true;
@@ -42,6 +43,17 @@ test("return_to never carries a credential", () => {
   assert.equal(address, `/welcome?return_to=${encodeURIComponent("/home#item=a")}`);
   assert.deepEqual(welcomeAddress("?return_to=%2F%2Fevil"), { back: "/home", address: "/welcome" });
   assert.deepEqual(welcomeAddress(""), { back: "/home", address: "/welcome" });
+});
+
+test("welcome recognizes a review and sign-in keeps its exact host and item", () => {
+  const link = "/home#item=rv_result&host=dev%20mac";
+  const { back } = welcomeAddress(`?return_to=${encodeURIComponent(link + "&token=old")}`);
+  assert.deepEqual(reviewReturnTarget(back), { id: "rv_result", host: "dev mac" });
+  assert.deepEqual(reviewReturnTarget("/needs#item=rv_result"), { id: "rv_result", host: null });
+  assert.equal(reviewReturnTarget("/home#item=req_question&host=dev"), null);
+  assert.equal(reviewReturnTarget("/explore#item=rv_result"), null);
+  const signIn = new URL(signInHref({ loginUrl: null }, back, "https://tend.example"), "https://tend.example");
+  assert.deepEqual(reviewReturnTarget(signIn.searchParams.get("return_to")), { id: "rv_result", host: "dev mac" });
 });
 
 test("a token in the address is stored and scrubbed, from the fragment or the legacy query", () => {

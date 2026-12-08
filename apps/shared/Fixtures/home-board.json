@@ -19,7 +19,8 @@
         "in_progress": 2,
         "finished": 2,
         "reviewed": 0,
-        "coverage": "complete"
+        "coverage": "complete",
+        "fyi": 1
     },
     "decision_hosts": [
         {
@@ -268,7 +269,8 @@
                             "repo": null,
                             "since": "2026-11-16T09:59:14.674652Z",
                             "system": false,
-                            "type": "decision"
+                            "type": "decision",
+                            "attention": "decide"
                         },
                         {
                             "actionable": true,
@@ -297,7 +299,8 @@
                                 "from_pane": "%1",
                                 "from_session_id": "ios-asker-1794823154",
                                 "kind": "human_request",
-                                "request_id": "req_18e87e265b79fd28_1"
+                                "request_id": "req_18e87e265b79fd28_1",
+                                "attention": "decide"
                             },
                             "host": "local",
                             "id": "human:local:req_18e87e265b79fd28_1",
@@ -305,7 +308,8 @@
                             "repo": null,
                             "since": "2026-11-16T09:59:14.715721Z",
                             "system": false,
-                            "type": "decision"
+                            "type": "decision",
+                            "attention": "decide"
                         }
                     ],
                     "project": null,
@@ -483,6 +487,56 @@
                     ],
                     "project": null,
                     "system": false
+                }
+            ]
+        },
+        "fyi": {
+            "count": 1,
+            "groups": [
+                {
+                    "project": null,
+                    "system": false,
+                    "items": [
+                        {
+                            "actionable": true,
+                            "asker": {
+                                "host": "local",
+                                "id": "local:ios-asker-1794823154",
+                                "kind": "claude_code",
+                                "local": true,
+                                "name": "claude",
+                                "needs_attention": false,
+                                "owner": "claude \u00b7 local",
+                                "pane": "%1",
+                                "session_id": "ios-asker-1794823154",
+                                "socket": "tmux.sock",
+                                "state": "working",
+                                "state_entered_at": "2026-11-16T09:59:14.65389Z",
+                                "status": {
+                                    "key": "status",
+                                    "status": "working"
+                                }
+                            },
+                            "entry": {
+                                "action": "information",
+                                "body": "Deployed 0.10.43 to staging; nothing to decide.",
+                                "created_at": "2026-11-16T09:59:14.715721Z",
+                                "from_pane": "%1",
+                                "from_session_id": "ios-asker-1794823154",
+                                "kind": "human_request",
+                                "request_id": "req_18e87e265b79fd28_2",
+                                "attention": "fyi"
+                            },
+                            "host": "local",
+                            "id": "human:local:req_18e87e265b79fd28_2",
+                            "local": true,
+                            "repo": null,
+                            "since": "2026-11-16T09:59:14.715721Z",
+                            "system": false,
+                            "type": "decision",
+                            "attention": "fyi"
+                        }
+                    ]
                 }
             ]
         }

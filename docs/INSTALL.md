@@ -175,8 +175,8 @@ remove tend hook entries without deleting user hooks. Files are backed up
 to `<file>.tend-backup-<unix_ts>` before writes.
 
 The `standard` and `full` presets also install global entry points, a shared
-symlinked collaboration skill, and MCP registrations for detected Codex and
-Claude Code installations. Existing installs can add them with
+symlinked collaboration skill, and MCP registrations for detected Codex,
+Claude Code, and Antigravity CLI (`agy`) installations. Existing installs can add them with
 `tend init --component agent-instructions,agent-skills,agent-mcp`.
 See [Global agent integration](AGENT_INTEGRATION.md) for paths, ownership,
 updates, and component-specific uninstall. Restart agents after installing.
@@ -258,10 +258,31 @@ hook commands without overwriting existing user hooks.
 ## Verify
 
 ```bash
+tend doctor --observe   # every pane: observed or not, and why
 tend status
 tend status-line --pane "$TMUX_PANE"
 tend watch
 ```
+
+`tend watch` names any coverage gap on one footer line when it opens:
+panes Tend does not observe, and Working rows it no longer vouches for.
+A hookless or wrapper pane that has been Working for three hours with no
+event and no output reads **Unknown — `tend doctor --observe`** in
+`tend status`, `tend watch`, Home and the apps, and is not counted as
+Working. It reads Working again on the agent's next event, or within a
+minute of new output. A process Tend tracks by its pid (`tend proc run`,
+`tend proc register`) reads Unknown the same way only when, on top of the
+silence, nothing of that exact launch is still running: not the process
+itself (an exited, unreaped one does not count), not a child it started.
+Tend can tell that only for a launch that leads its own process group (a
+`tend proc run` session, or a registered process whose group is its own);
+for any other it changes nothing.
+A live child, an event or new output makes it Working again; when the
+process list cannot be read, or the pid now belongs to a later process,
+Tend changes nothing. A daemon started with `tend daemon start` logs beside its
+socket (`/tmp/tend-501.sock` → `/tmp/tend-501.log`); `tend daemon logs`
+reads that log as well as the service's `/tmp/tendd.log` and
+`/tmp/tendd.err`.
 
 ## Upgrading
 

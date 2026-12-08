@@ -219,6 +219,15 @@ impl WorktreeReceipt {
         Some(mark.trim() == self.id && same_repo)
     }
 
+    /// Records that tend removed this worktree with `git worktree remove`
+    /// (a task's Clean up). Its branch and commits stay.
+    pub fn removed(mut self) -> std::io::Result<()> {
+        self.state = ReceiptState::Deleted;
+        self.deleted_at = Some(OffsetDateTime::now_utc());
+        self.generation += 1;
+        self.save()
+    }
+
     /// Marks the attempt failed; nothing was created.
     pub fn fail(mut self) -> std::io::Result<()> {
         self.state = ReceiptState::Failed;

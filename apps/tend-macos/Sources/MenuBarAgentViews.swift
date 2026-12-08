@@ -115,9 +115,9 @@ struct TendMenuBarContent: View {
                     TendSettingsShortcut(tab: .menuBar, title: "Menu Bar Settings…")
                         .labelStyle(.iconOnly).buttonStyle(.plain)
                     Menu {
-                        Button("Start Work…") { model.presentWorkStart(); present() }
+                        Button("Start task") { model.presentStartTask(); present() }
                             .disabled(!model.isConnected || model.isStartingWork)
-                        Button("Open Live Watch") { model.select(.watch); present() }
+                        Button("Open Watch") { model.select(.watch); present() }
                         Button("New Shell") { model.createShell(); dismiss() }
                             .disabled(!model.isConnected || model.isCreatingSession)
                         if #available(macOS 14.0, *) {

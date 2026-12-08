@@ -99,13 +99,32 @@ struct GitRunner: Sendable {
         return environment
     }
 
-    func run(_ args: [String], in directory: String, limit: Int, timeout: TimeInterval) async -> GitOutput {
-        await BoundedProcess.run(
+    /// `scratch` points git at its own index and object store, so a read
+    /// can stage the whole tree without touching what the person staged or
+    /// adding objects to the repository.
+    /// `input` is fed to git's standard input from a file.
+    func run(_ args: [String], in directory: String, limit: Int, timeout: TimeInterval, scratch: GitScratch? = nil, input: String? = nil) async -> GitOutput {
+        var environment = Self.environment
+        if let scratch {
+            environment["GIT_INDEX_FILE"] = scratch.index
+            // A split index would write its shared part into the real git
+            // directory; and a path is a path, never a pathspec pattern.
+            environment["GIT_CONFIG_COUNT"] = "1"
+            environment["GIT_CONFIG_KEY_0"] = "core.splitIndex"
+            environment["GIT_CONFIG_VALUE_0"] = "false"
+            environment["GIT_LITERAL_PATHSPECS"] = "1"
+            if let objects = scratch.objects, let alternate = scratch.alternate {
+                environment["GIT_OBJECT_DIRECTORY"] = objects
+                environment["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = alternate
+            }
+        }
+        return await BoundedProcess.run(
             executable: executable,
             arguments: Self.arguments(args, in: directory),
-            environment: Self.environment,
+            environment: environment,
             limit: limit,
-            timeout: timeout
+            timeout: timeout,
+            input: input
         )
     }
 }
@@ -119,7 +138,8 @@ enum BoundedProcess {
         arguments: [String],
         environment: [String: String]? = nil,
         limit: Int,
-        timeout: TimeInterval
+        timeout: TimeInterval,
+        input: String? = nil
     ) async -> GitOutput {
         let box = BoundedProcessBox(limit: limit)
         return await withTaskCancellationHandler {
@@ -128,7 +148,8 @@ enum BoundedProcess {
                     executable: executable,
                     arguments: arguments,
                     environment: environment,
-                    timeout: timeout
+                    timeout: timeout,
+                    input: input
                 ) { continuation.resume(returning: $0) }
             }
         } onCancel: {
@@ -160,6 +181,7 @@ private final class BoundedProcessBox: @unchecked Sendable {
         arguments: [String],
         environment: [String: String]?,
         timeout: TimeInterval,
+        input: String? = nil,
         completion: @escaping @Sendable (GitOutput) -> Void
     ) {
         process.executableURL = executable
@@ -169,7 +191,7 @@ private final class BoundedProcessBox: @unchecked Sendable {
         let err = Pipe()
         process.standardOutput = out
         process.standardError = err
-        process.standardInput = FileHandle.nullDevice
+        process.standardInput = input.flatMap { FileHandle(forReadingAtPath: $0) } ?? FileHandle.nullDevice
 
         out.fileHandleForReading.readabilityHandler = { [self] handle in
             let data = handle.availableData
@@ -346,6 +368,14 @@ struct ChangedFile: Identifiable, Hashable, Sendable {
         let directory = (path as NSString).deletingLastPathComponent
         return directory.isEmpty ? "" : directory + "/"
     }
+}
+
+/// A scratch index, and optionally a scratch object store that reads the
+/// repository's own through `alternate`.
+struct GitScratch: Sendable {
+    var index: String
+    var objects: String? = nil
+    var alternate: String? = nil
 }
 
 struct GitBranchInfo: Equatable, Sendable {

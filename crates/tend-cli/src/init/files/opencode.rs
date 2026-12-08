@@ -555,6 +555,13 @@ pub fn misplaced_path() -> Option<PathBuf> {
     (Some(&old) != default_path().as_ref()).then_some(old)
 }
 
+/// Whether a plugin file carries tend's managed block (1.x or 2.x).
+pub fn plugin_configured(text: &str) -> bool {
+    [ID, TUI_ID]
+        .iter()
+        .any(|id| text.contains(&format!(">>> tend managed ({id}) >>>")))
+}
+
 pub fn upsert(original: &str) -> (String, Outcome) {
     // `tend.ts` is a TS/ESM module, so the managed block must be fenced
     // with `//` line comments — `#`-prefixed fences are a syntax error.
@@ -576,6 +583,13 @@ pub fn remove_tui(original: &str) -> (String, Outcome) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_generated_plugins_read_as_configured() {
+        assert!(plugin_configured(&upsert("").0));
+        assert!(plugin_configured(&upsert_tui("").0));
+        assert!(!plugin_configured("export const Other = 1"));
+    }
 
     #[test]
     fn generated_plugin_is_valid_ts_comment_fenced() {

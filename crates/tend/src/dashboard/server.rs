@@ -20,7 +20,7 @@
 use axum::{
     body::Body,
     extract::{DefaultBodyLimit, Path, Query, State},
-    http::{header, HeaderMap, HeaderValue, Request, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode},
     middleware::{self, Next},
     response::{
         sse::{Event as SseEvent, KeepAlive, Sse},
@@ -42,7 +42,7 @@ use time::{OffsetDateTime, UtcOffset};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::{errors::BroadcastStreamRecvError, BroadcastStream};
-use tower_http::trace::TraceLayer;
+use tower_http::{compression::CompressionLayer, trace::TraceLayer};
 
 use crate::backend::{HostKind, SharedBackend};
 use crate::collaboration::{
@@ -89,7 +89,7 @@ const AGENTS_BY_STATE_CACHE_TTL: Duration = Duration::from_secs(1);
 
 const TIMELINE_SUMMARY_CACHE_TTL: Duration = Duration::from_secs(15);
 const TIMELINE_SUMMARY_CACHE_CAPACITY: usize = 16;
-const CONTROL_BODY_LIMIT_BYTES: usize = 64 * 1024;
+pub(super) const CONTROL_BODY_LIMIT_BYTES: usize = 64 * 1024;
 
 /// Cached `agents_by_state` histogram with the wall-clock instant it
 /// was computed. Lives inside [`AppState`] behind a `tokio::sync::Mutex`
@@ -149,7 +149,7 @@ pub struct AppState {
     pub fleet: Option<FleetRuntime>,
     /// Durable operator-authored work metadata. Execution topology remains in
     /// the backend; only workflow annotations are stored here.
-    work_store: Arc<tokio::sync::Mutex<WorkStore>>,
+    pub(super) work_store: Arc<tokio::sync::Mutex<WorkStore>>,
     /// 1-second cache for the `agents_by_state` histogram. See the
     /// [`AGENTS_BY_STATE_CACHE_TTL`] doc-comment for the perf rationale
     /// and the eventual plan to replace this with per-state atomics.
@@ -171,15 +171,23 @@ pub struct AppState {
     pub(in crate::dashboard) reviews: crate::review::ReviewStore,
     /// Where decisions made from the web are audited, one JSON line each.
     pub(in crate::dashboard) decision_audit: Option<PathBuf>,
+    pub(super) older_receipts: Arc<super::older::ConfirmationReceipts>,
     /// The node id `/api/proof` binds its answer to. `None` reads this
     /// host's `host-id` file (tests set one so they never touch it).
     pub(in crate::dashboard) proof_node: Option<String>,
     /// Paired devices, whose tokens may only decide.
     pub(in crate::dashboard) devices: Arc<super::devices::Devices>,
+    /// The remote MCP OAuth flow's short-lived state (`remote_mcp`).
+    pub(in crate::dashboard) remote_mcp: Arc<super::remote_mcp::RemoteMcp>,
     /// The daemon stores Home's board reads besides agents and decisions.
     pub(in crate::dashboard) home_sources: crate::home_board::HomeSources,
+    pub(super) task_launcher: Option<super::TaskLauncher>,
     /// Tests stand in for `work up` here; `None` runs the real one.
     pub(in crate::dashboard) device_work_up: Option<super::devices::WorkUpRunner>,
+    /// Tests stand in for `tend work pr|cleanup` here; `None` runs it.
+    pub(in crate::dashboard) task_finish: Option<super::task_finish::FinishRunner>,
+    /// tendd's own socket, pinned on the `tend` children it runs.
+    pub(in crate::dashboard) tend_socket: Option<PathBuf>,
     /// Push notifications to paired iOS devices (`[dashboard.push]`); off
     /// unless configured.
     pub(in crate::dashboard) push: Arc<super::push::Push>,
@@ -197,12 +205,16 @@ pub struct DashboardRuntimeConfig {
     /// The daemon's shared Work store; when set, `work_store_path` is not
     /// loaded a second time.
     pub work_store: Option<crate::dashboard::work_store::SharedWorkStore>,
+    /// tendd's IPC socket, pinned on the `tend` children the dashboard runs
+    /// (Create PR, Clean up) so they talk to this daemon.
+    pub socket_path: Option<PathBuf>,
     /// The daemon's review store, shared with IPC.
     pub reviews: Option<crate::review::ReviewStore>,
     /// Audit file for decisions made from the web; `None` logs them only.
     pub decision_audit_path: Option<PathBuf>,
     pub stats_config: StatsConfig,
     pub fleet: Option<FleetRuntime>,
+    pub task_launcher: Option<super::TaskLauncher>,
     /// Pipeline runs, automation rules, swap health and the backlog for
     /// Home's board (`GET /api/home`); absent ones leave their part empty.
     pub home: Option<crate::home_board::HomeSources>,
@@ -237,10 +249,15 @@ impl AppState {
             stats_config: StatsConfig::default(),
             fleet: None,
             decision_audit: None,
+            older_receipts: Arc::default(),
             proof_node: None,
             devices: super::devices::Devices::memory(),
+            remote_mcp: Arc::default(),
             home_sources: crate::home_board::HomeSources::default(),
+            task_launcher: None,
             device_work_up: None,
+            task_finish: None,
+            tend_socket: None,
             push: super::push::Push::off(None),
             reviews: crate::review::ReviewStore::unavailable("review items are served by tendd"),
             work_store: Arc::new(tokio::sync::Mutex::new(WorkStore::memory())),
@@ -277,6 +294,16 @@ impl AppState {
 
     #[cfg(test)]
     #[must_use]
+    pub(in crate::dashboard) fn with_task_finish(
+        mut self,
+        run: super::task_finish::FinishRunner,
+    ) -> Self {
+        self.task_finish = Some(run);
+        self
+    }
+
+    #[cfg(test)]
+    #[must_use]
     pub(in crate::dashboard) fn with_work_up(mut self, run: super::devices::WorkUpRunner) -> Self {
         self.device_work_up = Some(run);
         self
@@ -303,6 +330,12 @@ impl AppState {
     #[must_use]
     pub(in crate::dashboard) fn with_proof_node(mut self, node: &str) -> Self {
         self.proof_node = Some(node.to_owned());
+        self
+    }
+
+    #[must_use]
+    pub fn with_home_sources(mut self, sources: crate::home_board::HomeSources) -> Self {
+        self.home_sources = sources;
         self
     }
 
@@ -425,6 +458,14 @@ pub fn router(state: AppState) -> Router {
         .route("/api/work-metadata", put(work_metadata_put_handler))
         .route("/api/work-control/prompt", post(work_prompt_handler))
         .route("/api/work-control/up", post(work_up_handler))
+        .route(
+            "/api/work-control/task-start",
+            post(super::task_start::operator_start),
+        )
+        .route(
+            "/api/work-control/task-preview",
+            post(super::task_start::preview),
+        )
         .route("/api/work-control/abort", post(work_abort_handler))
         .route(
             "/api/terminal-sessions/{id}/input",
@@ -435,6 +476,18 @@ pub fn router(state: AppState) -> Router {
             post(terminal_terminate_handler),
         )
         .merge(super::home::write_routes())
+        .route(
+            "/api/tasks/{workspace}/{work}/pr",
+            post(super::task_finish::pr),
+        )
+        .route(
+            "/api/tasks/{workspace}/{work}/commit",
+            post(super::task_finish::commit),
+        )
+        .route(
+            "/api/tasks/{workspace}/{work}/cleanup",
+            post(super::task_finish::cleanup),
+        )
         .layer(DefaultBodyLimit::max(CONTROL_BODY_LIMIT_BYTES))
         .layer(write_auth_layer);
     // Operator-only reads. Pane output can hold secrets the redacted read
@@ -442,6 +495,10 @@ pub fn router(state: AppState) -> Router {
     // is a GET: a viewer session gets 403, and in `public_read` an anonymous
     // visitor needs the token (401). Being a GET it needs no CSRF proof.
     let operator_read_api = Router::new()
+        .route(
+            "/api/work-control/task-options",
+            get(super::task_start::options),
+        )
         .route("/api/panes/{pane}/output", get(pane_output_handler))
         // Home's board: what every agent is on and what it asked.
         .route("/api/home", get(super::home::board_handler))
@@ -464,6 +521,10 @@ pub fn router(state: AppState) -> Router {
             get(super::decisions::history_handler),
         )
         .route(
+            "/api/decisions/reviews/{id}/evidence",
+            get(super::decisions::review_evidence_handler),
+        )
+        .route(
             "/api/decisions/reviews/{id}",
             post(super::decisions::review_handler),
         )
@@ -471,7 +532,22 @@ pub fn router(state: AppState) -> Router {
             "/api/decisions/requests/{id}",
             post(super::decisions::answer_handler),
         )
+        .route(
+            "/api/decisions/provider-permissions/{id}",
+            post(super::decisions::provider_permission_handler),
+        )
+        .route(
+            "/api/decisions/submissions",
+            post(super::decisions::check_handler),
+        )
         .route("/api/decisions/keep", post(super::decisions::keep_handler))
+        .route("/api/decisions/seen", post(super::decisions::seen_handler))
+        .route("/api/decisions/later", post(super::home::later_handler))
+        .route("/api/decisions/triage", post(super::outside::batch_handler))
+        .route("/api/home/dismiss-seen", post(super::dismiss_seen::handler))
+        .route("/api/decisions/outside", post(super::outside::handler))
+        .route("/api/decisions/older", post(super::older::handler))
+        .route("/api/decisions/turn", get(super::home::turn_handler))
         .route(
             "/api/decisions/close-unanswerable",
             post(super::decisions::close_unanswerable_handler),
@@ -491,7 +567,14 @@ pub fn router(state: AppState) -> Router {
         .merge(super::devices::operate_routes(state.clone()))
         .merge(super::sharing::recipient_routes(state.clone()))
         .merge(super::operator::routes())
-        .with_state(state.clone());
+        // Remote MCP and its OAuth endpoints: none unless `remote_mcp`.
+        .merge(super::remote_mcp::routes(&state))
+        .with_state(state.clone())
+        // JSON compresses 4–13× (`/api/home` 584 KB → 141 KB gzipped), and
+        // only a CDN in front of tendd would otherwise do it: LAN and
+        // loopback clients got raw bytes. The default predicate leaves the
+        // event streams (`text/event-stream`) and tiny bodies alone.
+        .layer(CompressionLayer::new());
     // Static assets sit OUTSIDE the auth layer — see assets.rs for the
     // rationale (token bootstrap in the browser). The DNS-rebinding host
     // guard, by contrast, wraps *everything* (API + assets). The
@@ -537,11 +620,13 @@ fn scrub_token_from_uri(uri: &axum::http::Uri) -> String {
                 .split('&')
                 .map(|pair| match pair.split_once('=') {
                     Some((k, _))
-                        if ["token", "code", "state"].iter().any(|sensitive| {
-                            url::form_urlencoded::parse(pair.as_bytes())
-                                .next()
-                                .is_some_and(|(key, _)| key.eq_ignore_ascii_case(sensitive))
-                        }) =>
+                        if ["token", "code", "state", "request"]
+                            .iter()
+                            .any(|sensitive| {
+                                url::form_urlencoded::parse(pair.as_bytes())
+                                    .next()
+                                    .is_some_and(|(key, _)| key.eq_ignore_ascii_case(sensitive))
+                            }) =>
                     {
                         format!("{k}=REDACTED")
                     }
@@ -592,7 +677,9 @@ pub async fn serve(
         .with_stats_config(runtime.stats_config)
         .with_message_skills(runtime.message_skills)
         .with_fleet(runtime.fleet);
+    state.task_launcher = runtime.task_launcher;
     state.home_sources = runtime.home.unwrap_or_default();
+    state.tend_socket = runtime.socket_path;
     state.sharing = sharing;
     state.operator = operator;
     state.devices = devices;
@@ -603,6 +690,8 @@ pub async fn serve(
     let listener = TcpListener::bind(config.bind).await?;
     let local = listener.local_addr()?;
     let pusher = super::push::spawn(state.clone());
+    // Queued follow-ups (`allow_session_followup`) move on their own.
+    let followups = super::devices::spawn_followups(state.clone());
     let app = router(state);
     tracing::info!(addr = %local, "dashboard listening");
     log_access_url(&config, local);
@@ -615,6 +704,7 @@ pub async fn serve(
         })
         .await;
     drop(pusher);
+    drop(followups);
     if let Some(link) = &bound_link {
         link.set(None);
     }
@@ -806,6 +896,21 @@ async fn decision_auth_middleware(
         Ok(()) => {}
         Err(StatusCode::UNAUTHORIZED) => {
             if let Some(device) = super::devices::device_auth(&state, req.headers()) {
+                // A `read` device (a remote MCP client granted `read`)
+                // reads the queue and evidence; it never answers.
+                if device.scope == super::devices::Scope::Read && req.method() != Method::GET {
+                    super::devices::audit_entry(
+                        &state,
+                        json!({
+                            "by": super::devices::Device::label(&device.name, &device.id),
+                            "account": { "credential": "device", "device": device.id },
+                            "scope": device.scope, "action": "device_read_refused",
+                            "path": req.uri().path(), "status": 403,
+                        }),
+                    )
+                    .await;
+                    return Err(StatusCode::FORBIDDEN);
+                }
                 req.extensions_mut().insert(device);
             } else if state.operator.viewer(req.headers()) {
                 return Err(StatusCode::FORBIDDEN);
@@ -1347,12 +1452,41 @@ async fn fleet_command_handler(
         )
             .into_response();
     };
-    // A review decision carries the person who took it: only the audited
-    // `/api/decisions/reviews/{id}` route, which names them itself, sends one.
-    if matches!(request.operation, FleetOperation::ReviewDispose { .. }) {
+    if matches!(request.operation, FleetOperation::TaskFinish { .. }) {
         return (
             StatusCode::FORBIDDEN,
-            Json(json!({ "error": "decide review items through /api/decisions/reviews/{id}" })),
+            Json(json!({ "error": "finish tasks through /api/tasks/{workspace}/{work}/pr or /cleanup" })),
+        )
+            .into_response();
+    }
+    if matches!(request.operation, FleetOperation::ReviewEvidenceDiff { .. }) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "open evidence through /api/decisions/reviews/{id}/evidence" })),
+        )
+            .into_response();
+    }
+    // A review decision carries the person who took it: only the audited
+    // `/api/decisions/reviews/{id}` route, which names them itself, sends one.
+    if matches!(
+        request.operation,
+        FleetOperation::ReviewDispose { .. }
+            | FleetOperation::ReviewSubmissionCheck { .. }
+            | FleetOperation::StartRecovery { .. }
+            | FleetOperation::DecisionAnswer { .. }
+    ) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "use the dedicated dashboard decision or submission routes" })),
+        )
+            .into_response();
+    }
+    if matches!(request.operation, FleetOperation::DecisionOlder { .. }) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(
+                json!({ "error": "preview and confirm Older items through /api/decisions/older" }),
+            ),
         )
             .into_response();
     }
@@ -1361,7 +1495,10 @@ async fn fleet_command_handler(
     // send them.
     if matches!(
         request.operation,
-        FleetOperation::DecisionKeep { .. } | FleetOperation::DecisionCloseUnanswerable { .. }
+        FleetOperation::DecisionOutside { .. }
+            | FleetOperation::DecisionKeep { .. }
+            | FleetOperation::DecisionCloseUnanswerable { .. }
+            | FleetOperation::DecisionSeen { .. }
     ) {
         return (
             StatusCode::FORBIDDEN,
@@ -1571,6 +1708,7 @@ struct WorkControlResult {
 /// while this one starts new ones with permissions bypassed.
 async fn work_up_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(input): Json<WorkUpRequest>,
 ) -> Response {
     if !state.config.allow_work_start {
@@ -1583,11 +1721,34 @@ async fn work_up_handler(
             "starting work is disabled; set [dashboard] allow_work_start = true to enable it",
         );
     }
-    let result = match work_control::execute_work_up(&input, None).await {
+    let node = if let (Some(host), Some(fleet)) = (input.remote_host(), &state.fleet) {
+        fleet
+            .store
+            .snapshot_selected(None)
+            .await
+            .hosts
+            .into_iter()
+            .find(|h| h.alias == host)
+            .and_then(|h| h.node_id)
+    } else {
+        None
+    };
+    let person = super::turn_people::viewer(&state, &headers, None);
+    let result = match dashboard_work_up(&state, &input, node.as_ref()).await {
         Ok(result) => result,
         Err(error) => return control_error(work_up_error_status(&error), error.to_string()),
     };
-    let linked_external_item = if input.dry_run {
+    if !input.dry_run && result["started_work"] == true {
+        super::turn_people::record_start(
+            &state,
+            input.remote_host().is_some(),
+            node.as_ref(),
+            &result,
+            person.as_deref(),
+        )
+        .await;
+    }
+    let linked_external_item = if input.dry_run || input.remote_host().is_some() {
         false
     } else {
         persist_started_external_item(&state, &result).await
@@ -1602,6 +1763,49 @@ async fn work_up_handler(
         "result": result
     }))
     .into_response()
+}
+
+/// Route dashboard starts to the same owning relay that supplies the options and queue.
+pub(super) async fn dashboard_work_up(
+    state: &AppState,
+    request: &WorkUpRequest,
+    node: Option<&crate::fleet::NodeId>,
+) -> Result<serde_json::Value, WorkUpError> {
+    let Some(host) = request.remote_host() else {
+        return work_control::execute_work_up(request, None).await;
+    };
+    request.validate()?;
+    let fleet = state
+        .fleet
+        .as_ref()
+        .ok_or_else(|| WorkUpError::Invalid("Fleet is unavailable".into()))?;
+    let host_state = fleet
+        .store
+        .snapshot_selected(None)
+        .await
+        .hosts
+        .into_iter()
+        .find(|h| h.alias == host)
+        .ok_or_else(|| WorkUpError::Invalid("unknown Fleet host".into()))?;
+    work_control::authorize_work_up(host, host_state.mode)?;
+    let operation = crate::fleet::FleetOperation::WorkCommand {
+        args: request.arguments(),
+        stdin: None,
+    };
+    let timeout = work_control::WORK_UP_TIMEOUT;
+    let result = match node {
+        Some(node) => {
+            fleet
+                .execute_on_node(host, node.clone(), operation, timeout)
+                .await
+        }
+        None => fleet.execute(host, operation, timeout).await,
+    }
+    .map_err(WorkUpError::Failed)?;
+    let output = result
+        .command_output()
+        .ok_or_else(|| WorkUpError::Failed("missing Fleet start result".into()))?;
+    work_control::work_up_result(&output)
 }
 
 fn work_up_error_status(error: &WorkUpError) -> StatusCode {
@@ -3401,6 +3605,7 @@ mod tests {
                         from.clone(),
                         to.clone(),
                         NewRequest {
+                            fyi: false,
                             allow_path_overlap: false,
                             decision: None,
                             user_authorized: false,
@@ -3438,6 +3643,7 @@ mod tests {
                     from,
                     to,
                     NewRequest {
+                        fyi: false,
                         allow_path_overlap: false,
                         decision: None,
                         user_authorized: false,
@@ -3706,9 +3912,303 @@ mod tests {
         assert_eq!(approval.credential, ApprovalCredential::OperatorToken);
     }
 
-    /// Fleet hosts in the decision queue: what each covers, a control host's
-    /// console question answered over Fleet, and every way a remote answer
-    /// is refused before anything is sent.
+    #[tokio::test]
+    async fn outside_route_moves_the_question_for_every_surface_and_why_returns_only_counts() {
+        use crate::collaboration::{HumanAction, NewRequest};
+        use crate::review::ReviewStore;
+        let state = state_with_token("older-test").with_reviews(ReviewStore::in_memory());
+        let sender = collaboration_participant("%1", "private-session", "@1");
+        let q = state
+            .collaboration
+            .create(
+                sender.clone(),
+                Participant::console(sender.room.clone()),
+                NewRequest {
+                    body: "private words".into(),
+                    human_action: Some(HumanAction::Information),
+                    ..NewRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        let board = crate::dashboard::home::scoped_board(&state, 100, "owner", false, None).await;
+        let card = crate::home_board::cards(&board, "needs_you")
+            .find(|v| v["entry"]["request_id"] == q.id)
+            .unwrap();
+        let app = router(state.clone());
+        let before = crate::dashboard::older::why(&state, None).await.unwrap();
+        assert_eq!(before["decide_now"], 1);
+        let change = json!({"authority":card["authority"], "generation":0, "waiting":{"note":"private note",
+            "recheck_at": (time::OffsetDateTime::now_utc() + time::Duration::days(1)).format(&time::format_description::well_known::Rfc3339).unwrap()}});
+        let path = "/api/decisions/outside";
+        assert_eq!(
+            app.clone()
+                .oneshot(older_request(path, &change, false))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(older_request(path, &change, true))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(older_request(path, &change, true))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        let report = crate::dashboard::older::why(&state, None).await.unwrap();
+        assert_eq!(report["decide_now"], 0);
+        assert_eq!(report["waiting_on_you"], 1);
+        assert_eq!(report["by_action"]["information"], 1);
+        assert!(!report.to_string().contains("private"));
+        assert!(!report.to_string().contains(&q.id));
+        let scoped = crate::dashboard::home::scoped_board(&state, 100, "owner", true, None).await;
+        let device = crate::dashboard::devices::turn_board(&scoped);
+        let waiting = crate::home_board::cards(&device, "waiting_on_you")
+            .next()
+            .unwrap();
+        assert_eq!(waiting["request_id"], q.id);
+        assert!(waiting.get("from_socket").is_none());
+        let clear = json!({"authority":waiting["authority"],"generation":waiting["generation"],"waiting":null});
+        assert_eq!(
+            app.oneshot(older_request(path, &clear, true))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            crate::dashboard::older::why(&state, None).await.unwrap()["decide_now"],
+            1
+        );
+    }
+
+    fn older_request(path: &str, body: &Value, authenticated: bool) -> Request<Body> {
+        let mut builder = Request::post(path).header(header::CONTENT_TYPE, "application/json");
+        if authenticated {
+            builder = builder.header(header::AUTHORIZATION, "Bearer older-test");
+        }
+        builder.body(Body::from(body.to_string())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn bulk_older_requires_the_dedicated_web_route() {
+        let (fleet, mut commands) = FleetRuntime::new(Arc::new(crate::fleet::FleetStore::new()));
+        let app = router(state_with_token("older-test").with_fleet(Some(fleet)));
+        for confirm in [false, true] {
+            let body = json!({"operation": {"kind": "decision_older", "action": {
+                "node_id": crate::NodeId::generate(), "confirm": confirm,
+                "items": [], "actor": "someone else", "surface": "web"
+            }}});
+            let response = app
+                .clone()
+                .oneshot(older_request("/api/fleet/owner/command", &body, true))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert!(body_json(response).await["error"]
+                .as_str()
+                .unwrap()
+                .contains("/api/decisions/older"));
+        }
+        drop(app);
+        assert!(commands.recv().await.is_none());
+    }
+
+    async fn older_fixture_relay(
+        mut commands: crate::fleet::FleetCommandReceiver,
+        expected: BTreeMap<&str, crate::NodeId>,
+    ) -> BTreeMap<String, usize> {
+        use crate::collaboration::older::{Receipt, Status};
+        use crate::fleet::FleetCommandResult;
+
+        let mut attempts = BTreeMap::<String, usize>::new();
+        while let Some(command) = commands.recv().await {
+            let result = match command.operation {
+                FleetOperation::DecisionQueue { .. } => {
+                    let question = |id| {
+                        json!({
+                            "kind": "human_request", "request_id": id, "generation": 8, "body": "Old question",
+                            "from_session_id": "agent", "from_pane": "%1", "created_at": "2020-01-01T00:00:00Z"
+                        })
+                    };
+                    let mut items = vec![question("same-id")];
+                    if command.host == "owner" {
+                        items.push(question("now-kept"));
+                    }
+                    FleetCommandResult::decision_queue(
+                        serde_json::from_value(json!({"items": items})).unwrap(),
+                    )
+                }
+                FleetOperation::DecisionOlder { action } => {
+                    assert_eq!(
+                        action.node_id.as_ref().unwrap(),
+                        &expected[command.host.as_str()]
+                    );
+                    if action.confirm {
+                        let count = attempts.entry(command.host.clone()).or_default();
+                        *count += 1;
+                        if command.host == "intermittent" && *count == 1 {
+                            // Simulate a committed closure whose reply was lost.
+                            drop(command.reply);
+                            continue;
+                        }
+                    }
+                    let receipts = action
+                        .items
+                        .into_iter()
+                        .map(|item| {
+                            if action.confirm && item.id == "now-kept" {
+                                return Receipt::kept(item, "asker is still live");
+                            }
+                            Receipt {
+                                item,
+                                title: Some(command.host.clone()),
+                                reason: None,
+                                status: if action.confirm {
+                                    Status::Removed
+                                } else {
+                                    Status::Eligible
+                                },
+                            }
+                        })
+                        .collect();
+                    FleetCommandResult::decision_older(receipts)
+                }
+                other => panic!("unexpected Older command {other:?}"),
+            };
+            command.reply.send(Ok(result)).unwrap();
+        }
+        attempts
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // Follow one signed preview through a lost reply, a replacement, and owner recovery.
+    async fn bulk_older_retries_only_unconfirmed_items_on_the_previewed_nodes() {
+        use crate::collaboration::older::{Outcome, Status};
+        use crate::fleet::{
+            FleetHostState, HostAccessMode, FLEET_DECISION_OLDER_CAPABILITY,
+            FLEET_DECISION_QUEUE_CAPABILITY,
+        };
+
+        let store = Arc::new(crate::fleet::FleetStore::new());
+        let owner = crate::NodeId::generate();
+        let intermittent = crate::NodeId::generate();
+        for (alias, node_id) in [
+            ("owner", Some(owner.clone())),
+            ("intermittent", Some(intermittent.clone())),
+            ("unknown", None),
+            ("observe", Some(crate::NodeId::generate())),
+        ] {
+            let mut host = fleet_host(alias, "test");
+            host.node_id = node_id;
+            host.mode = if alias == "observe" {
+                HostAccessMode::Observe
+            } else {
+                HostAccessMode::Control
+            };
+            host.capabilities = vec![
+                FLEET_DECISION_QUEUE_CAPABILITY.into(),
+                FLEET_DECISION_OLDER_CAPABILITY.into(),
+            ];
+            store.upsert_host(host).await;
+        }
+        let (fleet, commands) = FleetRuntime::new(store.clone());
+        let app = router(state_with_token("older-test").with_fleet(Some(fleet)));
+        let post = |body: &Value| {
+            app.clone()
+                .oneshot(older_request("/api/decisions/older", body, true))
+        };
+        let preview = json!({"action": "preview"});
+        assert_eq!(
+            app.clone()
+                .oneshot(older_request("/api/decisions/older", &preview, false))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let expected = BTreeMap::from([("owner", owner), ("intermittent", intermittent.clone())]);
+        let listener = tokio::spawn(older_fixture_relay(commands, expected));
+
+        let response = post(&preview).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let preview: Outcome = serde_json::from_value(body_json(response).await).unwrap();
+        assert_eq!((preview.eligible().len(), preview.kept), (3, 2));
+        let confirm = json!({"action": "confirm", "items": preview.eligible(), "confirmation": preview.confirmation});
+        let mut tampered = confirm.clone();
+        tampered["items"][0]["node_id"] = json!(crate::NodeId::generate());
+        assert_eq!(
+            post(&tampered).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        let retry = || async {
+            let response = post(&confirm).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            serde_json::from_value::<Outcome>(body_json(response).await).unwrap()
+        };
+        let first = retry().await;
+        assert_eq!((first.removed, first.kept, first.unconfirmed), (1, 1, 1));
+        for alias in ["owner", "intermittent"] {
+            store
+                .mutate_host(alias, |h| h.state = FleetHostState::Offline)
+                .await;
+        }
+        let offline = retry().await;
+        assert_eq!(
+            (offline.removed, offline.kept, offline.unconfirmed),
+            (1, 1, 1)
+        );
+        let known = offline.hosts.iter().find(|h| h.host == "owner").unwrap();
+        assert_eq!(
+            known.items,
+            first
+                .hosts
+                .iter()
+                .find(|h| h.host == "owner")
+                .unwrap()
+                .items
+        );
+        assert!(known.items.iter().any(|r| r.status == Status::Kept));
+
+        store
+            .mutate_host("intermittent", |h| {
+                h.state = FleetHostState::Online;
+                h.node_id = Some(crate::NodeId::generate());
+            })
+            .await;
+        let rebound = retry().await;
+        assert_eq!(
+            (rebound.removed, rebound.kept, rebound.unconfirmed),
+            (1, 1, 1)
+        );
+
+        store
+            .mutate_host("intermittent", |h| h.node_id = Some(intermittent))
+            .await;
+        let recovered = retry().await;
+        assert_eq!(
+            (recovered.removed, recovered.kept, recovered.unconfirmed),
+            (2, 1, 0)
+        );
+        drop(app);
+        assert_eq!(
+            listener.await.unwrap(),
+            BTreeMap::from([("intermittent".into(), 2), ("owner".into(), 1)])
+        );
+    }
+
     #[tokio::test]
     #[allow(clippy::too_many_lines)] // one fake Fleet, every host kind
     async fn the_decision_queue_covers_fleet_hosts_and_answers_only_their_console() {
@@ -4281,6 +4781,121 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)] // shared Fleet fixture covers refusal and both source replies
+    async fn review_evidence_routes_the_exact_id_to_its_control_host() {
+        use crate::fleet::{FleetCommandResult, HostAccessMode};
+        use crate::review_evidence::{
+            DiffFile, DiffStatus, DiffSummary, ReviewEvidenceDiff, CAPABILITY,
+        };
+
+        let store = Arc::new(crate::fleet::FleetStore::new());
+        let mut control = fleet_host("rtzr", "dev");
+        control.mode = HostAccessMode::Control;
+        control.capabilities.push(CAPABILITY.to_owned());
+        let mut observe = fleet_host("observe", "dev");
+        observe.capabilities.push(CAPABILITY.to_owned());
+        let mut old = fleet_host("old", "dev");
+        old.mode = HostAccessMode::Control;
+        for host in [control, observe, old] {
+            store.upsert_host(host).await;
+        }
+        let (runtime, mut commands) = FleetRuntime::new(store);
+        let app = router(state_with_token("s3cret").with_fleet(Some(runtime)));
+        let path = "/api/decisions/reviews/rv_fixture/evidence";
+        let request = |host, token| {
+            let app = app.clone();
+            let uri = format!("{path}?host={host}");
+            async move {
+                let mut request = Request::builder().uri(uri);
+                if let Some(token) = token {
+                    request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+                }
+                app.oneshot(request.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(
+            request("rtzr", None).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            request("observe", Some("s3cret")).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            body_json(request("old", Some("s3cret")).await).await["reason"],
+            "unsupported"
+        );
+        assert_eq!(
+            body_json(request("missing", Some("s3cret")).await).await["reason"],
+            "host_unreachable"
+        );
+        let source = tokio::spawn(async move {
+            let command = commands.recv().await.unwrap();
+            assert_eq!(command.host, "rtzr");
+            let FleetOperation::ReviewEvidenceDiff { review_id } = command.operation else {
+                panic!("unexpected operation");
+            };
+            assert_eq!(review_id, "rv_fixture");
+            let evidence = ReviewEvidenceDiff {
+                review_id,
+                host: "local".into(),
+                evidence: DiffStatus::Available {
+                    patch_digest: None,
+                    base_revision: "a".repeat(40),
+                    revision: "b".repeat(40),
+                    checkout_name: Some("result-checkout".into()),
+                    summary: DiffSummary {
+                        files: 1,
+                        added: 1,
+                        ..DiffSummary::default()
+                    },
+                    files: vec![DiffFile {
+                        path: "result".into(),
+                        old_path: None,
+                        status: 'A',
+                        added: Some(1),
+                        deleted: Some(0),
+                    }],
+                    files_omitted: 0,
+                    private_paths_omitted: 0,
+                    diff: "+source content".into(),
+                    truncated: false,
+                },
+            };
+            command
+                .reply
+                .send(Ok(FleetCommandResult::review_evidence_diff(
+                    evidence.clone(),
+                )))
+                .unwrap();
+            let command = commands.recv().await.unwrap();
+            let mismatched = ReviewEvidenceDiff {
+                review_id: "rv_someone_else".into(),
+                ..evidence
+            };
+            command
+                .reply
+                .send(Ok(FleetCommandResult::review_evidence_diff(mismatched)))
+                .unwrap();
+        });
+        let response = request("rtzr", Some("s3cret")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers()[header::CACHE_CONTROL]
+            .to_str()
+            .unwrap()
+            .contains("no-store"));
+        let result = body_json(response).await;
+        assert_eq!(result["review_id"], "rv_fixture");
+        assert_eq!(result["host"], "rtzr");
+        assert_eq!(result["diff"], "+source content");
+        let result = body_json(request("rtzr", Some("s3cret")).await).await;
+        assert_eq!(result["reason"], "source_mismatch");
+        source.await.unwrap();
+    }
+
+    #[tokio::test]
     #[allow(clippy::too_many_lines)] // one fake Fleet covers every outcome and the audit
     async fn remote_review_items_are_decided_on_their_host_through_the_audited_path() {
         use crate::fleet::{
@@ -4389,6 +5004,7 @@ mod tests {
                                     replay: false,
                                 },
                                 "rv_done" => FleetReviewOutcome::Conflict {
+                                    item: None,
                                     message: "review rv_done is already returned".into(),
                                 },
                                 "rv_bad" => FleetReviewOutcome::Invalid {
@@ -4494,8 +5110,10 @@ mod tests {
             (
                 "ctl".to_owned(),
                 FleetReviewDispose {
+                    generation: None,
+                    submission: None,
                     id: "rv_ok".into(),
-                    disposition: crate::review::DispositionKind::Accepted,
+                    disposition: crate::review::ReviewAction::Accepted,
                     by: "web:token".into(),
                     option: Some("ship".into()),
                     note: Some(" looks fine ".into()),
@@ -4563,8 +5181,30 @@ mod tests {
         )
         .await;
         assert_eq!(raw.status(), StatusCode::FORBIDDEN);
-        // Nor a Keep or a Close all, which name the person too.
+        // The generic route must also refuse other audited decision operations.
+        let submission = crate::decision::Submission {
+            key: uuid::Uuid::new_v4().to_string(),
+            actor: "web:token".into(),
+            by: None,
+        };
         for operation in [
+            json!(FleetOperation::ReviewSubmissionCheck {
+                check: crate::decision::ReviewSubmissionCheck {
+                    id: "rv_ok".into(),
+                    submission: submission.clone(),
+                    generation: None,
+                },
+            }),
+            json!(FleetOperation::StartRecovery {
+                recovery: crate::collaboration::start_failed::StartRecovery {
+                    id: "rq_1".into(),
+                    generation: 0,
+                    attempt: 1,
+                    choice: crate::collaboration::start_failed::StartChoice::Retry,
+                    submission,
+                },
+                target: crate::fleet::NodeId::generate(),
+            }),
             json!({ "kind": "decision_keep", "keep": { "id": "rq_1", "episode": "ep_1",
                 "actor": "web:someone-else", "surface": "web", "controller": "here" } }),
             json!({ "kind": "decision_close_unanswerable", "close": { "items": [],
@@ -5184,7 +5824,8 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let response = body_json(response).await;
-        assert_eq!(response["pagination"]["total"], 3);
+        // The two held reviews in this room each create a handoff.
+        assert_eq!(response["pagination"]["total"], 5);
     }
 
     #[tokio::test]
@@ -5598,6 +6239,69 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn provider_permission_requires_operate_to_allow_and_refuses_replay() {
+        use crate::provider_approval::{register, Choice};
+        let matrix = home_matrix(DashboardAuthMode::Token).await;
+        let agent = crate::AgentId {
+            kind: crate::AgentKind::ClaudeCode,
+            session_id: "scope-test".into(),
+            surface: None,
+            pane: Some("%2".into()),
+            tmux_socket: None,
+            cwd: None,
+        };
+        let (lease, result) = register(agent.clone(), "Bash".into(), "{}".into()).unwrap();
+        let path = format!("/api/decisions/provider-permissions/{}", lease.id());
+        let post = |principal, session: &str, choice| {
+            let headers = matrix
+                .credentials
+                .iter()
+                .find(|(who, _)| *who == principal)
+                .unwrap();
+            matrix_call(
+                &matrix.app,
+                "POST",
+                &path,
+                &headers.1,
+                Some(json!({
+                    "session_id": session, "choice": choice,
+                })),
+            )
+        };
+        assert_eq!(
+            post(DecideDevice, &agent.session_id, Choice::AllowOnce)
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            post(ViewerSession, &agent.session_id, Choice::Deny)
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            post(OperateDevice, "wrong-session", Choice::AllowOnce)
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            post(DecideDevice, &agent.session_id, Choice::Deny)
+                .await
+                .status(),
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(result.await.unwrap(), Choice::Deny);
+        assert_eq!(
+            post(OperateDevice, &agent.session_id, Choice::AllowOnce)
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+    }
+
     /// Who asks, in the Home route matrix below.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Principal {
@@ -5642,6 +6346,7 @@ mod tests {
             public_url: MATRIX_PUBLIC.into(),
             issuer_url: "https://issuer.example.com".into(),
             client_id: "tend".into(),
+            owner_subject: None,
             client_secret_env: None,
             required_group: Some("operator".into()),
             groups_claim: None,
@@ -5679,6 +6384,15 @@ mod tests {
     /// Pair a device through the real routes; `scope` is asked and granted
     /// (absent: neither is sent, which grants `decide`).
     async fn matrix_device(app: &Router, scope: Option<&str>) -> String {
+        let operator = [(header::AUTHORIZATION, format!("Bearer {MATRIX_TOKEN}"))];
+        matrix_device_approved_by(app, scope, &operator).await
+    }
+
+    async fn matrix_device_approved_by(
+        app: &Router,
+        scope: Option<&str>,
+        operator: &[(header::HeaderName, String)],
+    ) -> String {
         let mut ask = json!({"name": "route-matrix", "platform": "ios"});
         if let Some(scope) = scope {
             ask["scope"] = json!(scope);
@@ -5690,12 +6404,11 @@ mod tests {
         if let Some(scope) = scope {
             approval["scope"] = json!(scope);
         }
-        let operator = [(header::AUTHORIZATION, format!("Bearer {MATRIX_TOKEN}"))];
         let approved = matrix_call(
             app,
             "POST",
             "/api/devices/approve",
-            &operator,
+            operator,
             Some(approval),
         )
         .await;
@@ -5723,6 +6436,70 @@ mod tests {
             .any(|s| s == "operate");
         assert_eq!(operate, scope == Some("operate"), "{me}");
         token
+    }
+
+    /// A "did not start" item's answers start an agent or change the task:
+    /// a decide-only device sees the card but cannot answer it; a device
+    /// allowed to operate, or the operator, can.
+    #[tokio::test]
+    async fn only_operate_scope_answers_a_start_that_did_not_start() {
+        let mut cfg = DashboardConfig::loopback_default();
+        cfg.token = Some(MATRIX_TOKEN.into());
+        let state = state_from(cfg);
+        let app = router(state.clone());
+        let decide = matrix_device(&app, None).await;
+        let operate = matrix_device(&app, Some("operate")).await;
+        let item = |work: &str| crate::collaboration::start_failed::StartFailureReport {
+            identity: crate::work::WorkIdentity::new("web", work),
+            title: None,
+            message: "no pane".into(),
+            request: json!({"prompt": "x", "selected": "/tmp", "work_id": work}),
+            attempt: None,
+        };
+        let answer = |id: String, token: String| {
+            let app = app.clone();
+            async move {
+                matrix_call(
+                    &app,
+                    "POST",
+                    &format!("/api/decisions/requests/{id}"),
+                    &[(header::AUTHORIZATION, format!("Bearer {token}"))],
+                    Some(json!({"answer": "Retry"})),
+                )
+                .await
+            }
+        };
+        let first = state
+            .collaboration
+            .report_start_failure(item("TASK-A-1"))
+            .await
+            .unwrap();
+        let refused = answer(first.id.clone(), decide).await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        let body = body_json(refused).await;
+        assert!(
+            body["error"].as_str().unwrap().contains("operate"),
+            "{body}"
+        );
+        let still = state
+            .collaboration
+            .peek_for(&super::super::decisions::console_for_test(), &first.id)
+            .await
+            .unwrap();
+        assert!(
+            still.needs_human_response(),
+            "the card stays for the person"
+        );
+
+        let answered = answer(first.id.clone(), operate).await;
+        assert_eq!(answered.status(), StatusCode::OK);
+        let second = state
+            .collaboration
+            .report_start_failure(item("TASK-B-1"))
+            .await
+            .unwrap();
+        let by_operator = answer(second.id.clone(), MATRIX_TOKEN.into()).await;
+        assert_eq!(by_operator.status(), StatusCode::OK);
     }
 
     async fn home_matrix(auth: DashboardAuthMode) -> HomeMatrix {
@@ -5792,6 +6569,255 @@ mod tests {
             state,
             credentials,
         }
+    }
+
+    async fn person_fixture_queue(
+        mut owner_cfg: DashboardConfig,
+    ) -> crate::decision_queue::PendingQueue {
+        owner_cfg.login.as_mut().unwrap().owner_subject = Some("another-person".into());
+        let owner = state_from(owner_cfg);
+        let mut queue: crate::decision_queue::PendingQueue = serde_json::from_value(json!({
+            "items": (["started", "other"].map(|work| json!({
+                "kind": "human_request", "request_id": work, "workspace_id": "project",
+                "work_id": work, "body": "Decide?", "from_session_id": "agent", "from_pane": "%1",
+                "created_at": "2026-01-01T00:00:00Z"
+            }))),
+            "truncated": false
+        }))
+        .unwrap();
+        super::super::turn_people::enrich(&owner, &mut queue, None).await;
+        queue
+    }
+
+    #[tokio::test]
+    async fn fleet_work_start_and_owner_recipient_share_a_remote_question() {
+        use crate::fleet::{FleetCommandResult, HostAccessMode, FLEET_DECISION_QUEUE_CAPABILITY};
+        let mut controller_cfg = DashboardConfig::loopback_default();
+        controller_cfg.token = Some(MATRIX_TOKEN.into());
+        controller_cfg.login = Some(matrix_login());
+        controller_cfg.allow_work_start = true;
+        let queue = person_fixture_queue(controller_cfg.clone()).await;
+        let recipient = queue.turn_people["human_request:other"][0].clone();
+        let store = Arc::new(crate::fleet::FleetStore::new());
+        let node = crate::NodeId::generate();
+        let mut host = fleet_host("owner", "test");
+        host.node_id = Some(node.clone());
+        host.mode = HostAccessMode::Control;
+        host.capabilities
+            .push(FLEET_DECISION_QUEUE_CAPABILITY.into());
+        store.upsert_host(host).await;
+        let (runtime, mut commands) = FleetRuntime::new(store);
+        let relay = tokio::spawn(async move {
+            let start = commands.recv().await.unwrap();
+            assert_eq!(start.host, "owner");
+            assert_eq!(start.expected_node, Some(node));
+            assert!(
+                matches!(start.operation, FleetOperation::WorkCommand { args, stdin: None }
+                if args.starts_with(&["work".into(), "up".into(), "started".into()]))
+            );
+            start
+                .reply
+                .send(Ok(FleetCommandResult::command(
+                    crate::work_control::WorkCommandOutput {
+                        exit_code: 0,
+                        stdout: json!({"workspace":"project","work":"started","started_work":true})
+                            .to_string(),
+                        stderr: String::new(),
+                    },
+                )))
+                .unwrap();
+            let read = commands.recv().await.unwrap();
+            assert!(matches!(
+                read.operation,
+                FleetOperation::DecisionQueue { .. }
+            ));
+            read.reply
+                .send(Ok(FleetCommandResult::decision_queue(queue)))
+                .unwrap();
+        });
+        let state = state_from(controller_cfg).with_fleet(Some(runtime));
+        let session = [
+            (
+                header::COOKIE,
+                state
+                    .operator
+                    .test_session_cookie(super::super::operator::Via::Group),
+            ),
+            (header::ORIGIN, MATRIX_PUBLIC.to_owned()),
+            (
+                header::HeaderName::from_static("x-tend-operator"),
+                "1".into(),
+            ),
+        ];
+        let app = router(state.clone());
+        let result = matrix_call(
+            &app,
+            "POST",
+            "/api/work-control/up",
+            &session,
+            Some(json!({"work":"started","workspace":"project","host":"owner"})),
+        )
+        .await;
+        assert_eq!(result.status(), StatusCode::OK);
+        let sections = super::super::decisions::queue_sections(&state, 10).await;
+        relay.await.unwrap();
+        let combined = &sections[1]["queue"]["turn_people"];
+        let started = combined["human_request:started"].as_array().unwrap();
+        assert_eq!(started.len(), 2);
+        assert!(started.contains(&json!(recipient)));
+        let board = super::super::home::board_from_queue(&state, &sections).await;
+        for person in started {
+            let scoped = state
+                .home_sources
+                .operator_board(board.clone(), "test", true, person.as_str())
+                .await;
+            let mine: Vec<_> = crate::home_board::cards(&scoped, "needs_you")
+                .filter(|card| card["mine"] == true)
+                .map(|card| card["entry"]["work_id"].as_str().unwrap())
+                .collect();
+            assert!(mine.contains(&"started"));
+            assert_eq!(mine.contains(&"other"), person == &recipient);
+            assert!(!scoped.to_string().contains("turn_people"));
+        }
+    }
+
+    async fn check_person_assignment(
+        state: &AppState,
+        app: &Router,
+        session: &[(header::HeaderName, String)],
+        phone: &[(header::HeaderName, String)],
+    ) {
+        let identity = crate::work::WorkIdentity::new("fixture", "assignment");
+        state
+            .work_store
+            .lock()
+            .await
+            .edit(
+                identity.clone(),
+                crate::work::WorkEdit {
+                    title: Some("Assigned Work".into()),
+                    ..crate::work::WorkEdit::default()
+                },
+            )
+            .await
+            .unwrap();
+        let assigned = matrix_call(
+            app,
+            "POST",
+            "/api/home/assign-self",
+            session,
+            Some(serde_json::to_value(&identity).unwrap()),
+        )
+        .await;
+        assert_eq!(assigned.status(), StatusCode::NO_CONTENT);
+        for path in ["/api/home", "/api/decisions/turn"] {
+            let headers = if path == "/api/home" { session } else { phone };
+            let scoped = body_json(matrix_call(app, "GET", path, headers, None).await).await;
+            assert_eq!(
+                scoped["lanes"]["needs_you"]["groups"][0]["items"][0]["mine"],
+                true
+            );
+            assert!(!scoped.to_string().contains("turn_people"));
+        }
+        let queue = body_json(matrix_call(app, "GET", "/api/decisions", phone, None).await).await;
+        assert_eq!(queue["person_targeting"], true);
+        assert_eq!(queue["hosts"][0]["queue"]["items"][0]["mine"], true);
+        assert!(!queue.to_string().contains("turn_people"));
+        let bearer = [(header::AUTHORIZATION, format!("Bearer {MATRIX_TOKEN}"))];
+        let unidentified =
+            body_json(matrix_call(app, "GET", "/api/home", &bearer, None).await).await;
+        assert_eq!(unidentified["person_targeting"], false);
+        assert_eq!(
+            matrix_call(
+                app,
+                "POST",
+                "/api/home/assign-self",
+                &bearer,
+                Some(serde_json::to_value(identity).unwrap())
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn the_oidc_owner_and_their_paired_device_share_local_later() {
+        let mut cfg = DashboardConfig::loopback_default();
+        cfg.token = Some(MATRIX_TOKEN.into());
+        let mut login = matrix_login();
+        login.owner_subject = Some("route-matrix".into());
+        cfg.login = Some(login.clone());
+        let reviews = crate::review::ReviewStore::in_memory();
+        reviews
+            .create(crate::review::NewReview {
+                target: crate::review::ReviewTarget::Work {
+                    workspace: "fixture".into(),
+                    work: "assignment".into(),
+                    alias: None,
+                    pipeline_generation: None,
+                },
+                summary: "Review this result".into(),
+                anchor: None,
+                idempotency_key: None,
+                requested_by: crate::review::ReviewActor {
+                    kind: crate::review::ActorKind::Agent,
+                    label: None,
+                },
+                decision: None,
+            })
+            .await
+            .unwrap();
+        let state = state_from(cfg).with_reviews(reviews);
+        let app = router(state.clone());
+        let session = [
+            (
+                header::COOKIE,
+                state
+                    .operator
+                    .test_session_cookie(super::super::operator::Via::Group),
+            ),
+            (header::ORIGIN, MATRIX_PUBLIC.to_owned()),
+            (
+                header::HeaderName::from_static("x-tend-operator"),
+                "1".into(),
+            ),
+        ];
+        let token = matrix_device_approved_by(&app, None, &session).await;
+        let phone = [(header::AUTHORIZATION, format!("Bearer {token}"))];
+        let result = matrix_call(&app, "GET", "/api/decisions/turn", &phone, None).await;
+        assert_eq!(result.status(), StatusCode::OK);
+        let board = body_json(result).await;
+        assert_eq!(board["counts"]["your_turn"], 1);
+        let card = &board["lanes"]["needs_you"]["groups"][0]["items"][0];
+        assert_eq!(board["person_targeting"], true);
+        assert_eq!(card["mine"], false);
+        check_person_assignment(&state, &app, &session, &phone).await;
+        let request = serde_json::from_value(json!({
+            "id": card["authority"], "revision": card["later_revision"], "choice": "until_change",
+        }))
+        .unwrap();
+        // The local Mac and CLI dispatch the write as this actor.
+        super::super::home::set_later(&state, "owner", request, false)
+            .await
+            .unwrap();
+        for (path, headers) in [
+            ("/api/home", session.as_slice()),
+            ("/api/decisions/turn", phone.as_slice()),
+        ] {
+            let result = matrix_call(&app, "GET", path, headers, None).await;
+            assert_eq!(result.status(), StatusCode::OK);
+            let board = body_json(result).await;
+            assert_eq!(board["counts"]["your_turn"], 0);
+            assert_eq!(board["lanes"]["deferred"]["count"], 1);
+        }
+        let other = super::super::devices::ApprovedBy {
+            credential: "session".into(),
+            issuer: Some(login.issuer_url),
+            subject: Some("different-operator".into()),
+            email: Some("someone@example.com".into()),
+        };
+        assert_ne!(super::super::home::linked_operator(&state, &other), "owner");
     }
 
     fn cache_control(response: &Response) -> Option<&str> {
@@ -7361,6 +8387,7 @@ mod tests {
             last_event_at: None,
             last_response_at: None,
             awaiting_reply: None,
+            working_unverified_since: None,
         };
         tx.send(Transition {
             from: AgentState::Starting,
@@ -7479,6 +8506,7 @@ mod tests {
             last_event_at: None,
             last_response_at: None,
             awaiting_reply: None,
+            working_unverified_since: None,
         };
         for _ in 0..5 {
             tx.send(Transition {
@@ -8056,6 +9084,74 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         check()
+    }
+
+    #[tokio::test]
+    async fn api_json_is_compressed_on_request_and_event_streams_are_not() {
+        let state = state_with_token("op");
+        for n in 0..8 {
+            let id = AgentId {
+                tmux_socket: None,
+                kind: AgentKind::Codex,
+                session_id: format!("compress-{n}"),
+                surface: None,
+                pane: Some(format!("%{n}")),
+                cwd: None,
+            };
+            state
+                .store
+                .apply(&AgentEvent::Started {
+                    id,
+                    at: OffsetDateTime::now_utc(),
+                })
+                .await;
+        }
+        let app = router(state);
+        let get = |uri: &'static str, encoding: Option<&'static str>| {
+            let app = app.clone();
+            async move {
+                let mut request = Request::builder()
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, "Bearer op");
+                if let Some(encoding) = encoding {
+                    request = request.header(header::ACCEPT_ENCODING, encoding);
+                }
+                app.oneshot(request.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap()
+            }
+        };
+        let plain = get("/api/agents", None).await;
+        assert_eq!(plain.status(), StatusCode::OK);
+        assert!(plain.headers().get(header::CONTENT_ENCODING).is_none());
+        let agents = body_json(plain).await;
+        assert_eq!(
+            agents["agents"].as_array().map(Vec::len),
+            Some(8),
+            "{agents}"
+        );
+        for (accept, encoding) in [("gzip", "gzip"), ("br", "br"), ("br, gzip", "br")] {
+            let response = get("/api/agents", Some(accept)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CONTENT_ENCODING], encoding);
+            assert_eq!(response.headers()[header::VARY], "accept-encoding");
+        }
+        // Home under the apps' name revalidates like the shell itself.
+        let page = get("/home", None).await;
+        let etag = page.headers()[header::ETAG].clone();
+        let request = Request::builder()
+            .uri("/home")
+            .header(header::IF_NONE_MATCH, etag)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(request).await.unwrap().status(),
+            StatusCode::NOT_MODIFIED
+        );
+        let events = get("/api/events", Some("gzip, br")).await;
+        assert_eq!(events.status(), StatusCode::OK);
+        assert_eq!(events.headers()[header::CONTENT_TYPE], "text/event-stream");
+        assert!(events.headers().get(header::CONTENT_ENCODING).is_none());
     }
 
     #[tokio::test]

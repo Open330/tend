@@ -152,6 +152,9 @@ struct TendWorkStartRequest: Hashable, Sendable {
     let body: String?
     let context: String?
     let dryRun: Bool
+    let planConfigRevision: String?
+    let planDirectoryRevision: String?
+    let planRoute: String?
     /// Fleet host alias to run `tend work up` on; nil is the local host.
     let host: String?
 
@@ -165,6 +168,9 @@ struct TendWorkStartRequest: Hashable, Sendable {
         body: String?,
         context: String?,
         dryRun: Bool,
+        planConfigRevision: String? = nil,
+        planDirectoryRevision: String? = nil,
+        planRoute: String? = nil,
         host: String? = nil
     ) {
         self.work = work
@@ -176,6 +182,9 @@ struct TendWorkStartRequest: Hashable, Sendable {
         self.body = body
         self.context = context
         self.dryRun = dryRun
+        self.planConfigRevision = planConfigRevision
+        self.planDirectoryRevision = planDirectoryRevision
+        self.planRoute = planRoute
         self.host = host
     }
 }
@@ -238,12 +247,16 @@ struct TendWorkStartResult: Decodable, Equatable, Sendable {
     let pipeline: String?
     let cwd: String?
     let dryRun: Bool?
+    let prepareCommand: String?
+    let planDirectoryRevision: String?
     let layout: String?
     let plan: TendWorkPlan?
 
     enum CodingKeys: String, CodingKey {
         case work, workspace, pipeline, cwd, layout, plan
         case dryRun = "dry_run"
+        case prepareCommand = "prepare_command"
+        case planDirectoryRevision = "plan_directory_revision"
     }
 }
 
@@ -344,8 +357,24 @@ struct TendAgent: Decodable, Hashable, Identifiable, Sendable {
     /// inferred by tendd from its last response; nil from an older daemon
     /// and on rows that are not idle.
     let awaitingReply: TendAwaitingReply?
+    /// When tendd stopped vouching for this row's Working
+    /// (`working_unverified_v1`): hours with no event on a hookless pane
+    /// that printed nothing. Read through `isWorkingUnverified`.
+    var workingUnverifiedSince: String? = nil
+    /// The latest adapter event tendd ingested for the row.
+    var lastEventAt: String? = nil
 
     var id: String { agentSessionID }
+
+    /// Working by its row, but tendd no longer vouches for it: shown as
+    /// Unknown (`tend doctor --observe`) and never counted as working. The
+    /// same reading as tendd's `Agent::working_unverified`.
+    var isWorkingUnverified: Bool {
+        guard state == "working", let since = TendUsageTimestamp.parse(workingUnverifiedSince) else { return false }
+        if let entered = TendUsageTimestamp.parse(stateEnteredAt), since < entered { return false }
+        if let event = TendUsageTimestamp.parse(lastEventAt), event > since { return false }
+        return true
+    }
 
     enum CodingKeys: String, CodingKey {
         case kind, pane, cwd, state, recap, model
@@ -375,6 +404,8 @@ struct TendAgent: Decodable, Hashable, Identifiable, Sendable {
         case stateEnteredAt = "state_entered_at"
         case workload, subagents
         case awaitingReply = "awaiting_reply"
+        case workingUnverifiedSince = "working_unverified_since"
+        case lastEventAt = "last_event_at"
     }
 }
 
@@ -702,6 +733,7 @@ struct TendFleetHostIdentity: Hashable, Sendable {
     let local: Bool
     let state: String
     let mode: String
+    var recoversStarts = false
 }
 
 struct TendHostedAgent: Identifiable, Equatable, Sendable {
@@ -722,10 +754,13 @@ struct TendFleetUpdate: Decodable, Sendable {
     let revision: UInt64?
     let resync: Bool?
     let mailboxRevision: UInt64?
+    /// The host's content stamp after this change (`fleet_host_revisions_v1`).
+    var contentRevision: UInt64? = nil
 
     enum CodingKeys: String, CodingKey {
         case host, state, revision, resync
         case mailboxRevision = "mailbox_revision"
+        case contentRevision = "content_revision"
     }
 }
 
@@ -749,7 +784,10 @@ struct TendFleetHost: Decodable, Hashable, Identifiable, Sendable {
 
     var id: String { alias }
     var identity: TendFleetHostIdentity {
-        TendFleetHostIdentity(alias: alias, local: local, state: state, mode: mode)
+        TendFleetHostIdentity(
+            alias: alias, local: local, state: state, mode: mode,
+            recoversStarts: nodeID != nil && mode == "control" && capabilities?.contains("fleet_start_recovery_v1") == true
+        )
     }
 
     enum CodingKeys: String, CodingKey {
@@ -765,6 +803,19 @@ struct TendFleetHost: Decodable, Hashable, Identifiable, Sendable {
 struct TendRemoteSnapshot: Decodable, Hashable, Sendable {
     let agents: [TendAgent]
     let panes: [TendPaneInfo]
+    /// The host's own durable Runs: each names a Work whose record that
+    /// host's tendd holds. nil from an older relay.
+    var pipelineRuns: [TendPipelineRun]? = nil
+    /// Tasks whose record that host holds and whose result was accepted
+    /// lately: the owner of a task started without a Run. nil from an
+    /// older relay.
+    var ownedTasks: [TendWorkIdentity]? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case agents, panes
+        case pipelineRuns = "pipeline_runs"
+        case ownedTasks = "owned_tasks"
+    }
 }
 
 struct TendPaneCapture: Sendable {
@@ -934,10 +985,23 @@ struct TendCollaborationRequest: Decodable, Identifiable, Hashable, Sendable {
     let runID: String?
     let claimedAt: String?
     let replyReadAt: String?
+    /// The asker declared it FYI (`collaboration_fyi_v1`): information for
+    /// the person, no answer owed. Never counted as their turn.
+    var fyi: Bool? = nil
+    /// When the person saw this FYI (Seen completes it).
+    var seen: TendSeenMark? = nil
+
+    /// A human request its asker declared FYI.
+    var isFYI: Bool { fyi == true }
+    /// An open question only the person can answer; an FYI is not one
+    /// (C1-A, apps/shared/Design/COUNTS.md).
+    var asksPersonToDecide: Bool { needsHumanResponse && !isFYI }
+    /// An open FYI: listed, labelled FYI, never counted as needing you.
+    var isOpenFYI: Bool { needsHumanResponse && isFYI }
 
     enum CodingKeys: String, CodingKey {
         case id, from, to, kind, body, status, reply
-        case interruption, decision
+        case interruption, decision, fyi, seen
         case humanAction = "human_action"
         case expectsReply = "expects_reply"
         case workMode = "work_mode"
@@ -983,10 +1047,12 @@ struct TendFleetCommandResult: Decodable, Sendable {
     let servers: TendServerInventory?
     /// A Fleet host's decision queue (`fleet_decision_queue_v1`).
     var decisionQueue: TendLenient<TendPendingQueue>? = nil
+    var decisionHistory: TendLenient<TendDecisionHistory>? = nil
 
     enum CodingKeys: String, CodingKey {
         case accepted, message, capture, worktrees, servers
         case decisionQueue = "decision_queue"
+        case decisionHistory = "decision_history"
         case worktreesTotal = "worktrees_total"
         case worktreesNode = "worktrees_node"
         case worktreeChanges = "worktree_changes"
@@ -999,8 +1065,73 @@ struct TendFleetCommandResult: Decodable, Sendable {
     }
 }
 
+struct FleetTurnSummary: Decodable, Equatable, Sendable {
+    struct Counts: Decodable, Equatable, Sendable {
+        let yourTurn: Int
+        let coverage: String
+        let cantAnswer: Int
+
+        enum CodingKeys: String, CodingKey {
+            case coverage
+            case yourTurn = "your_turn"
+            case cantAnswer = "cant_answer"
+        }
+    }
+
+    struct Card: Decodable, Equatable, Sendable {
+        let lane: String
+        let revision: String
+        let older: Bool?
+        var stale: Bool?
+        var staleClose: Bool?
+        let overdue: Bool?
+        var project: String?
+        var projectID: String?
+        var snoozeWake: TurnSnoozeWake?
+        var triage: TurnTriageTarget?
+        var canWaitOutside: Bool?
+        var authority: String?
+        var generation: UInt64?
+        var recheckAt: String?
+        enum CodingKeys: String, CodingKey {
+            case lane, revision, older, stale, overdue, authority, generation, triage, project
+            case staleClose = "stale_close"
+            case projectID = "project_id"
+            case snoozeWake = "snooze_wake"
+            case canWaitOutside = "can_wait_outside"
+            case recheckAt = "recheck_at"
+        }
+        var outside: TendOutsideCard? {
+            guard let authority, let generation,
+                  lane == "waiting_on_you" || (lane == "needs_you" && canWaitOutside == true) else { return nil }
+            return TendOutsideCard(authority: authority, generation: generation, waiting: lane == "waiting_on_you", canChange: canWaitOutside == true, recheckAt: recheckAt)
+        }
+    }
+
+    let counts: Counts
+    let cards: [String: Card]
+    var bulkOlder: Bool? = nil
+    var olderSuggestions: Bool? = nil
+    var dismissSeen: Bool? = nil
+    var workProjectIDs: [String: String]? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case cards, counts
+        case bulkOlder = "bulk_older"
+        case olderSuggestions = "older_suggestions"
+        case dismissSeen = "dismiss_seen"
+        case workProjectIDs = "work_project_ids"
+    }
+}
+
 /// One reply line. Internal, not private, so `TendIPCFixtureTests` can decode
 /// the daemon's golden replies with exactly this type.
+struct TendAskRuntimeStatus: Sendable {
+    let enabled: Bool
+    let permissionMode: String?
+    let runtimeID: UUID?
+}
+
 struct TendIPCResponse: Decodable, Sendable {
     let ok: Bool
     let error: String?
@@ -1020,6 +1151,8 @@ struct TendIPCResponse: Decodable, Sendable {
     let output: TendSessionOutput?
     let capture: String?
     let fleet: TendFleetSnapshot?
+    /// Content stamp of each host in `fleet` (`fleet_host_revisions_v1`).
+    var fleetRevisions: [String: UInt64]? = nil
     let fleetResult: TendFleetCommandResult?
     let pipelineRuns: [TendPipelineRun]?
     let workOperation: TendWorkOperation?
@@ -1029,6 +1162,8 @@ struct TendIPCResponse: Decodable, Sendable {
     let askConversation: TendAskConversation?
     let askAgent: String?
     let askEnabled: Bool?
+    let askPermissionMode: String?
+    let askRuntimeID: UUID?
     let askProviders: [TendAskProvider]?
     let workCommand: TendWorkCommandOutput?
     let turnEvidence: TendTurnEvidence?
@@ -1036,9 +1171,19 @@ struct TendIPCResponse: Decodable, Sendable {
     let reviewHasMore: Bool?
     let reviewItem: TendReviewItem?
     let decisionQueue: TendLenient<TendPendingQueue>?
+    var homeTurn: TendLenient<FleetTurnSummary>? = nil
+    var homeTriage: [TurnTriageReceipt]? = nil
+    var homeOlder: TendLenient<TendOlderOutcome>? = nil
+    var homeDismissSeen: TendLenient<TendDismissOutcome>? = nil
     let decisionHistory: TendLenient<TendDecisionHistory>?
+    /// `review_evidence_diff`'s answer (`review_evidence_diff_v1`).
+    var reviewEvidenceDiff: TendLenient<TendReviewEvidence>? = nil
+    /// `work_record_show`'s Work record (`work_backlog_v1`).
+    var workRecord: TendLenient<TendWorkRecord>? = nil
     /// `decision_close_unanswerable`'s answer: what was closed and skipped.
     let decisionCloseUnanswerable: TendLenient<TendCloseOutcome>?
+    /// `decision_seen`'s answer (`collaboration_fyi_v1`).
+    let decisionSeen: TendLenient<TendSeenOutcome>?
     let workRecords: [TendLenient<TendWorkRecord>]?
     /// `swap_health`'s answer. Swap job requests also answer in `swap`,
     /// with another shape: that reads as nil rather than failing the reply.
@@ -1052,6 +1197,7 @@ struct TendIPCResponse: Decodable, Sendable {
         case bootID = "boot_id"
         case dashboardURL = "dashboard_url"
         case fleetResult = "fleet_result"
+        case fleetRevisions = "fleet_revisions"
         case pipelineRuns = "pipeline_runs"
         case workCommand = "work_command"
         case turnEvidence = "turn_evidence"
@@ -1059,8 +1205,15 @@ struct TendIPCResponse: Decodable, Sendable {
         case reviewHasMore = "review_has_more"
         case reviewItem = "review_item"
         case decisionQueue = "decision_queue"
+        case homeTurn = "home_turn"
+        case homeTriage = "home_triage"
+        case homeOlder = "home_older"
+        case homeDismissSeen = "home_dismiss_seen"
         case decisionHistory = "decision_history"
+        case reviewEvidenceDiff = "review_evidence_diff"
+        case workRecord = "work_record"
         case decisionCloseUnanswerable = "decision_close_unanswerable"
+        case decisionSeen = "decision_seen"
         case workRecords = "work_records"
         case workOperation = "work_operation"
         case askEntries = "ask_entries"
@@ -1069,6 +1222,8 @@ struct TendIPCResponse: Decodable, Sendable {
         case askConversation = "ask_conversation"
         case askAgent = "ask_agent"
         case askEnabled = "ask_enabled"
+        case askPermissionMode = "ask_permission_mode"
+        case askRuntimeID = "ask_runtime_id"
         case askProviders = "ask_providers"
         case swapAccounts = "swap_accounts"
     }
@@ -1222,11 +1377,15 @@ actor TendIPCClient {
     static let byteSafeCapability = "session_bytes_v1"
     static let attachmentIdentityCapability = "session_attachment_identity_v1"
     static let workControlCapability = "work_control_v1"
+    static let workPlanConfigRevisionCapability = "work_plan_config_revision_v1"
     static let workCommandCapability = "work_command_v1"
     static let askCredentialCapability = "ask_one_turn_credential_v1"
+    static let askCheckedSendCapability = "ask_checked_send_v1"
     static let askConversationCapability = "ask_conversations_v1"
     static let askProvidersCapability = "ask_providers_v1"
+    static let askAGYCapability = "ask_agy_v1"
     static let fleetSubscribeCapability = "fleet_subscribe"
+    static let fleetHostRevisionsCapability = "fleet_host_revisions_v1"
     static let sessionWaitCapability = "session_wait_v1"
     static let askSubscribeCapability = "ask_subscribe"
     static let pipelineSubscribeCapability = "pipeline_subscribe"
@@ -1365,6 +1524,9 @@ actor TendIPCClient {
         Self.put(request.body, key: "body", in: &workRequest)
         Self.put(request.context, key: "context", in: &workRequest)
         Self.put(request.host, key: "host", in: &workRequest)
+        Self.put(request.planConfigRevision, key: "plan_config_revision", in: &workRequest)
+        Self.put(request.planDirectoryRevision, key: "plan_directory_revision", in: &workRequest)
+        if let route = request.planRoute { workRequest["plan_route"] = route }
         let response = try await call([
             "protocol": Self.protocolVersion,
             "kind": "work_up",
@@ -1437,6 +1599,12 @@ actor TendIPCClient {
     }
 
     func executionSnapshot() async throws -> TendExecutionSnapshot {
+        try await fleetState().snapshot
+    }
+
+    /// The whole Fleet as an execution snapshot, with each host's content
+    /// stamp when the daemon has `fleet_host_revisions_v1` (else empty).
+    func fleetState() async throws -> (snapshot: TendExecutionSnapshot, revisions: [String: UInt64]) {
         if capabilities.contains("fleet_v1") {
             let request: [String: Any] = [
                 "protocol": Self.protocolVersion,
@@ -1444,16 +1612,35 @@ actor TendIPCClient {
             ]
             let data = try await rawCall(request)
             // Only the hosts whose JSON changed are decoded again.
-            if let hosts = try fleetHostCache.hosts(fromResponse: data) {
-                return TendExecutionSnapshot(hosts: hosts)
+            if let decoded = try fleetHostCache.decode(data, partial: false) {
+                return (TendExecutionSnapshot(hosts: decoded.hosts), decoded.revisions)
             }
             fleetHostCache.reset()
             let response = try Self.decodeResponse(data)
             if let fleet = response.fleet {
-                return TendExecutionSnapshot(hosts: fleet.hosts)
+                return (TendExecutionSnapshot(hosts: fleet.hosts), response.fleetRevisions ?? [:])
             }
         }
+        return (try await legacyExecutionSnapshot(), [:])
+    }
 
+    /// Only `aliases` (`fleet_host_revisions_v1`): the hosts the daemon still
+    /// has, in its order, and their content stamps. Nil from a daemon
+    /// without the capability.
+    func fleetHosts(_ aliases: [String]) async throws -> (hosts: [TendFleetHost], revisions: [String: UInt64])? {
+        guard capabilities.contains(Self.fleetHostRevisionsCapability) else { return nil }
+        let data = try await rawCall([
+            "protocol": Self.protocolVersion,
+            "kind": "fleet_snapshot",
+            "hosts": aliases,
+        ])
+        if let decoded = try fleetHostCache.decode(data, partial: true) { return decoded }
+        let response = try Self.decodeResponse(data)
+        guard let fleet = response.fleet else { throw TendIPCError.missingField("fleet") }
+        return (fleet.hosts, response.fleetRevisions ?? [:])
+    }
+
+    private func legacyExecutionSnapshot() async throws -> TendExecutionSnapshot {
         let response = try await call([
             "protocol": Self.protocolVersion,
             "kind": "snapshot",
@@ -1577,6 +1764,72 @@ actor TendIPCClient {
         return (response.reviewItems ?? [], response.reviewHasMore ?? false)
     }
 
+    func resolvePermission(_ approval: TendProviderApproval, choice: TendProviderApproval.Choice) async throws {
+        _ = try await call([
+            "protocol": Self.protocolVersion,
+            "kind": "provider_permission_decide",
+            "id": approval.id,
+            "session_id": approval.sessionID,
+            "choice": choice.rawValue,
+        ])
+    }
+
+    func homeTurn() async throws -> FleetTurnSummary? {
+        guard capabilities.contains("home_turn_v1") else { return nil }
+        return try await call([
+            "protocol": Self.protocolVersion, "kind": "home_turn",
+        ], using: stateTransport, timeout: 9).homeTurn?.value
+    }
+
+    func setOutside(_ card: TendOutsideCard, recheck: Date?, note: String) async throws {
+        _ = try await call(["protocol": Self.protocolVersion, "kind": "home_outside",
+                            "request": card.wire(recheck: recheck, note: note)], timeout: 35)
+    }
+
+    func homeTriage(_ cards: [TurnTriageTarget], action: TurnTriageAction) async throws -> [TurnTriageReceipt] {
+        let response = try await call(["protocol": Self.protocolVersion, "kind": "home_triage",
+                                       "request": action.wire(cards: cards)], timeout: 35)
+        guard let receipts = response.homeTriage else {
+            throw TendIPCError.server(String(localized: "Missing triage receipts"))
+        }
+        return receipts
+    }
+
+    func homeDismissSeen(_ request: TendDismissRequest) async throws -> TendDismissOutcome {
+        let response = try await call([
+            "protocol": Self.protocolVersion, "kind": "home_dismiss_seen", "request": request.wire,
+        ], timeout: 35)
+        guard let outcome = response.homeDismissSeen?.value else {
+            throw TendIPCError.server(String(localized: "Tend could not read the Dismiss seen receipt."))
+        }
+        return outcome
+    }
+
+    func homeOlder(_ request: TendOlderRequest) async throws -> TendOlderOutcome {
+        let response = try await call([
+            "protocol": Self.protocolVersion, "kind": "home_older",
+            "surface": "mac", "request": request.wire,
+        ], timeout: 35)
+        guard let outcome = response.homeOlder?.value else {
+            throw TendIPCError.server(String(localized: "Tend could not read the Older receipt."))
+        }
+        return outcome
+    }
+
+    func setLater(id: String, revision: String, choice: String?) async throws {
+        let calendar = Calendar.current
+        let tomorrow = calendar.date(byAdding: .day, value: 1, to: Date())
+            .flatMap { calendar.date(bySettingHour: 9, minute: 0, second: 0, of: $0) }
+            .map { ISO8601DateFormatter().string(from: $0) }
+        let request: [String: Any] = [
+            "id": id, "revision": revision, "choice": choice as Any? ?? NSNull(),
+            "tomorrow": tomorrow as Any? ?? NSNull(),
+        ]
+        _ = try await call([
+            "protocol": Self.protocolVersion, "kind": "home_later", "request": request,
+        ], using: stateTransport, timeout: 9)
+    }
+
     /// Everything pending on the person on this Mac's daemon, in its order
     /// (`decision_queue_v1`), read as the operator console so human
     /// requests are included. nil from a daemon without the queue: the
@@ -1593,6 +1846,43 @@ actor TendIPCClient {
             throw TendIPCError.server(String(localized: "tendd sent a decision queue this app cannot read"))
         }
         return queue
+    }
+
+    /// What one review item changed, read on the host that holds it
+    /// (`review_evidence_diff_v1`): that host resolves the task's checkout
+    /// and the recorded revision; this app names only the item. nil from a
+    /// daemon without it.
+    func reviewEvidenceDiff(reviewID: String, host: String?) async throws -> TendReviewEvidence? {
+        guard capabilities.contains(tendReviewEvidenceCapability) else { return nil }
+        var request: [String: Any] = [
+            "protocol": Self.protocolVersion,
+            "kind": "review_evidence_diff",
+            "review_id": reviewID,
+        ]
+        if let host { request["host"] = host }
+        // Git and the network can take seconds: never ahead of the person's
+        // own input on the default transport.
+        let response = try await call(request, using: workTransport(for: "evidence-\(host ?? "local")"), timeout: 20)
+        guard let evidence = response.reviewEvidenceDiff?.value else {
+            throw TendIPCError.server(String(localized: "tendd sent changes this app cannot read"))
+        }
+        return evidence
+    }
+
+    /// One Work's record and every review filed for it, decided or not
+    /// (`work_record_show`, `work_backlog_v1`): where a task started and
+    /// the results its agents reported. nil from a daemon without it.
+    /// `reviews` is nil when the reply has no review list (tendd could not
+    /// read its review store): not the same as none.
+    func workRecordShow(_ identity: TendWorkIdentity) async throws -> (record: TendWorkRecord?, reviews: [TendReviewItem]?)? {
+        guard capabilities.contains(tendWorkBacklogCapability) else { return nil }
+        let response = try await call([
+            "protocol": Self.protocolVersion,
+            "kind": "work_record_show",
+            "identity": ["workspace_id": identity.workspaceID, "work_id": identity.workID],
+            "newest": 50,
+        ], using: workTransport(for: "record-local"), timeout: 10)
+        return (response.workRecord?.value, response.reviewItems)
     }
 
     /// `work_backlog` at `stage`; callers check `work_backlog_v1` first.
@@ -1624,7 +1914,10 @@ actor TendIPCClient {
         ).decisionQueue?.value
     }
 
-    func decideReview(id: String, disposition: TendReviewDisposition, note: String?) async throws {
+    /// Decides a review item; the answer carries what accepting it did to
+    /// its task (`work_close`, `work_accept_done_v1`).
+    @discardableResult
+    func decideReview(id: String, disposition: TendReviewDisposition, note: String?) async throws -> TendReviewItem? {
         var request: [String: Any] = [
             "protocol": Self.protocolVersion,
             "kind": "review_dispose",
@@ -1633,7 +1926,46 @@ actor TendIPCClient {
             "by": ["kind": "user", "label": "Tend.app"],
         ]
         if let note, !note.isEmpty { request["note"] = note }
-        _ = try await call(request)
+        return try await call(request).reviewItem
+    }
+
+    /// Finish actions are served by the owning daemon. Keep its potentially
+    /// long confirm outside the read and decision transports.
+    func taskFinish<Value: Decodable>(
+        _ action: String, identity: TendWorkIdentity, host: String?, token: String? = nil
+    ) async throws -> Value {
+        var request: [String: Any] = [
+            "action": action,
+            "identity": ["workspace_id": identity.workspaceID, "work_id": identity.workID],
+        ]
+        if let token { request["token"] = token }
+        var envelope: [String: Any] = ["protocol": Self.protocolVersion, "kind": "task_finish", "request": request]
+        if let host { envelope["host"] = host }
+        let transport = action == "status"
+            ? fleetReadTransport(for: host ?? "local")
+            : workTransport(for: host ?? "local")
+        let data = try await rawCall(envelope, using: transport, timeout: action == "status" ? 8 : 145)
+        let response = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        guard response?["ok"] as? Bool == true else {
+            throw TendIPCError.server(response?["error"] as? String ?? "Tend could not finish this task.")
+        }
+        guard let answer = response?["task_finish"] as? [String: Any] else {
+            throw TendIPCError.missingField("task_finish")
+        }
+        return try TendTaskFinish.decode(Value.self, from: JSONSerialization.data(withJSONObject: answer))
+    }
+
+    /// The newest result filed on a task (`work_record_show`, newest one),
+    /// or nil when it has none or the daemon cannot say.
+    func newestTaskResult(_ identity: TendWorkIdentity) async throws -> TendReviewItem? {
+        guard capabilities.contains("work_recent_results_v1") else { return nil }
+        let response = try await call([
+            "protocol": Self.protocolVersion,
+            "kind": "work_record_show",
+            "identity": ["workspace_id": identity.workspaceID, "work_id": identity.workID],
+            "newest": 1,
+        ])
+        return response.reviewItems?.last
     }
 
     /// Records that the person reviewed a result, asked and accepted in one
@@ -1675,6 +2007,16 @@ actor TendIPCClient {
         }
         _ = try await call(request)
         return true
+    }
+
+    /// Recent results decided on this Fleet host, after the Work's agents exit.
+    func remoteTaskHistory(host: TendFleetHostIdentity) async throws -> TendDecisionHistory? {
+        try await fleetCommand(
+            host: host,
+            operation: ["kind": "decision_history", "limit": 100],
+            requestTransport: fleetReadTransport(for: host.alias),
+            timeout: 8
+        ).decisionHistory?.value
     }
 
     /// Past decisions on this Mac's daemon, newest first
@@ -1727,6 +2069,42 @@ actor TendIPCClient {
             "by_label": "mac",
         ], timeout: 20)
         return response.decisionCloseUnanswerable?.value ?? TendCloseOutcome()
+    }
+
+    /// Seen: the person saw one of this Mac's FYIs (`collaboration_fyi_v1`).
+    /// tendd records it and completes the request with no wake; a decision
+    /// is refused, with tendd's words.
+    func decisionSeen(requestID: String) async throws -> TendSeenOutcome? {
+        guard capabilities.contains(tendFYICapability) else {
+            throw TendIPCError.server(String(localized: "Marking an FYI seen needs an updated tendd; update tend and restart tendd"))
+        }
+        let response = try await call(Self.decisionSeenRequest(requestID: requestID, host: nil), timeout: 10)
+        return response.decisionSeen?.value
+    }
+
+    /// Seen for one of another Fleet host's FYIs, sent through this Mac's
+    /// tendd over Fleet. That host's refusal comes back as the error.
+    func decisionSeenOnHost(host: String, requestID: String) async throws -> TendSeenOutcome? {
+        guard capabilities.contains(tendFYICapability) else {
+            throw TendIPCError.server(String(localized: "Marking an FYI seen needs an updated tendd; update tend and restart tendd"))
+        }
+        let response = try await call(Self.decisionSeenRequest(requestID: requestID, host: host), timeout: 20)
+        return response.decisionSeen?.value
+    }
+
+    /// The request body for Seen: `decision_seen` on this Mac's tendd, or
+    /// `decision_seen_on_host` for `host`; as the operator console, from
+    /// the Mac.
+    static func decisionSeenRequest(requestID: String, host: String?) -> [String: Any] {
+        var request: [String: Any] = [
+            "protocol": protocolVersion,
+            "kind": host == nil ? "decision_seen" : "decision_seen_on_host",
+            "request_id": requestID,
+            "origin": ["pane": "", "console": true],
+            "by_label": "mac",
+        ]
+        if let host { request["host"] = host }
+        return request
     }
 
     /// The calls a local agent session made since `since` and their
@@ -1883,7 +2261,7 @@ actor TendIPCClient {
         return conversation
     }
 
-    func askStatus() async throws -> Bool {
+    func askStatus() async throws -> TendAskRuntimeStatus {
         let response = try await call([
             "protocol": Self.protocolVersion,
             "kind": "ask_status",
@@ -1891,7 +2269,9 @@ actor TendIPCClient {
         guard let enabled = response.askEnabled else {
             throw TendIPCError.missingField("ask_enabled")
         }
-        return enabled
+        return TendAskRuntimeStatus(
+            enabled: enabled, permissionMode: response.askPermissionMode, runtimeID: response.askRuntimeID
+        )
     }
 
     func selectedAskAgent() async throws -> String {
@@ -2025,13 +2405,22 @@ actor TendIPCClient {
     func sendAsk(
         _ prompt: String,
         agent: String? = nil,
-        apiKey: String? = nil
+        apiKey: String? = nil,
+        runtimeID: UUID? = nil,
+        conversationID: String? = nil
     ) async throws -> TendAskEntry {
         var request: [String: Any] = [
             "protocol": Self.protocolVersion,
             "kind": "ask_send",
             "prompt": prompt,
         ]
+        if let runtimeID {
+            guard let agent else { throw TendIPCError.missingField("provider") }
+            request["kind"] = "ask_send_checked"
+            request["runtime_id"] = runtimeID.uuidString
+            request["provider"] = agent
+            request["conversation_id"] = conversationID as Any? ?? NSNull()
+        }
         if let agent, let apiKey, !apiKey.isEmpty {
             guard capabilities.contains(Self.askCredentialCapability) else {
                 throw TendIPCError.server(
@@ -2278,18 +2667,20 @@ actor TendIPCClient {
         }
     }
 
-    func askUpdates() throws -> AsyncThrowingStream<UInt64, Error> {
-        try revisionUpdates(kind: "ask_subscribe", capability: Self.askSubscribeCapability)
+    /// `onReady` fires once each subscription is acknowledged.
+    func askUpdates(onReady: (@Sendable (TendDaemonHello) -> Void)? = nil) throws -> AsyncThrowingStream<UInt64, Error> {
+        try revisionUpdates(kind: "ask_subscribe", capability: Self.askSubscribeCapability, onReady: onReady)
     }
 
     func supports(_ capability: String) -> Bool {
         capabilities.contains(capability)
     }
 
-    func pipelineUpdates() throws -> AsyncThrowingStream<UInt64, Error> {
+    func pipelineUpdates(onReady: (@Sendable (TendDaemonHello) -> Void)? = nil) throws -> AsyncThrowingStream<UInt64, Error> {
         try revisionUpdates(
             kind: "pipeline_subscribe",
-            capability: Self.pipelineSubscribeCapability
+            capability: Self.pipelineSubscribeCapability,
+            onReady: onReady
         )
     }
 
@@ -2350,7 +2741,8 @@ actor TendIPCClient {
 
     private func revisionUpdates(
         kind: String,
-        capability: String
+        capability: String,
+        onReady: (@Sendable (TendDaemonHello) -> Void)? = nil
     ) throws -> AsyncThrowingStream<UInt64, Error> {
         guard capabilities.contains(capability) else {
             throw TendIPCError.server("tendd does not support \(kind); update tend and restart tendd")
@@ -2370,6 +2762,7 @@ actor TendIPCClient {
                 path: path,
                 hello: hello,
                 request: subscribe,
+                onReady: onReady,
                 onLine: { data in
                     let update = try JSONDecoder().decode(TendRevisionUpdate.self, from: data)
                     continuation.yield(update.revision)

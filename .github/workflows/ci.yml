@@ -72,6 +72,19 @@ jobs:
       # workspace packages and cargo test won't build them otherwise.
       - run: cargo build --workspace --bins --locked
       - run: cargo test --workspace --locked
+      - run: python3 scripts/task-finish-fleet-check.py target/debug/tend target/debug/tendd
+      - run: python3 scripts/triage-fleet-check.py target/debug/tend target/debug/tendd
+      - run: python3 scripts/stale-triage-check.py target/debug/tend target/debug/tendd
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Time a phone browser decision across a lost reply and restart
+        run: |
+          npm install --prefix "$RUNNER_TEMP/pw" --no-audit --no-fund playwright@1.49.1
+          "$RUNNER_TEMP/pw/node_modules/.bin/playwright" install --with-deps chromium
+          export TEND_PLAYWRIGHT_PACKAGE="$RUNNER_TEMP/pw/node_modules/playwright"
+          python3 scripts/mobile-decision/fixture.py target/debug/tend target/debug/tendd node scripts/mobile-decision/web.mjs
 
   js-test:
     name: dashboard JS tests
@@ -111,7 +124,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: sudo apt-get update && sudo apt-get install -y tmux
       - run: cargo build --workspace --bins
-      - run: shellcheck scripts/tend-sandbox.sh scripts/sandbox-smoke.sh
+      - run: shellcheck scripts/tend-sandbox.sh scripts/sandbox-smoke.sh scripts/go-proof/run.sh scripts/go-proof/fixture
       # A sandbox that leaks a daemon or a tmux server is worse than no
       # sandbox, so the suite asserts teardown is total from every state.
       - run: scripts/sandbox-smoke.sh
@@ -119,6 +132,20 @@ jobs:
       # hooks run inside it, and tend's own `tmux-auto-view` detaches the
       # learner the moment they attach.
       - run: python3 scripts/config-isolation-check.py
+      # Blocker → `tend go` → the exact pane: two private tmux servers whose
+      # pane ids collide, two self-launched provider-shaped stand-ins sending
+      # pinned hook payloads, one attached client per server. `go` must move
+      # only the work server's client, to the exact pane, and leave every
+      # pane's name, process and tend options as they were.
+      - name: go proof
+        run: scripts/go-proof/run.sh target/debug/tend target/debug/tendd "$RUNNER_TEMP/go-proof"
+      - name: Upload the go proof
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-proof
+          path: ${{ runner.temp }}/go-proof
+          if-no-files-found: ignore
 
   live-tour:
     name: live tour

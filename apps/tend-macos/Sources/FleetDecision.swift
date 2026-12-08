@@ -21,11 +21,14 @@ struct FleetDecision: Identifiable, Hashable, Sendable {
     /// The question or the result to look at, as the asker wrote it.
     let summary: String
     let decision: TendDecision?
+    let turnCategory: TurnFilter
     /// Who asked, as they declared it.
     let asker: String?
     /// The asking agent's session, to find its checkout and its pane.
     let askerSessionID: String?
     let workID: String?
+    /// The workspace of `workID`, when the asker recorded it.
+    var workspaceID: String? = nil
     let since: Date?
     let evidence: [TendEvidence]
     /// tendd opened it itself (peer recovery, a reply for a gone sender),
@@ -34,6 +37,7 @@ struct FleetDecision: Identifiable, Hashable, Sendable {
     /// The asking agent as Home sees it, when it is on the board.
     var askerAgentID: String?
     var askerCwd: String?
+    var askerProject: String?
     /// The asking agent's session is not on its host's board as Home last
     /// read it. Not proof that it exited (a new asker can be missing from a
     /// board read before it started), so see `asksUnlisted(at:)`.
@@ -47,6 +51,11 @@ struct FleetDecision: Identifiable, Hashable, Sendable {
     /// host Home does not decide reviews for. Listed and counted, as tendd
     /// counts it, but decided only on that host.
     var observeOnly = false
+    /// The asker declared it FYI (`collaboration_fyi_v1`): information, no
+    /// answer owed. Listed in Your turn's FYI group with Seen, never in Your
+    /// turn's number or any badge. A question nobody can answer is folded
+    /// as that instead, as tendd's board does.
+    var isFYI = false
 
     /// Whether `host` only lets this Mac look: an observe-mode Fleet host.
     static func observes(_ host: TendFleetHostIdentity) -> Bool {
@@ -58,6 +67,10 @@ struct FleetDecision: Identifiable, Hashable, Sendable {
     var decidedElsewhere: Bool { decidedOnDashboard || observeOnly }
 
     var isUnanswerable: Bool { unanswerable != nil }
+
+    /// Counted as the person's turn: a live decision, not an FYI and not a
+    /// question nobody can answer.
+    var isYourTurn: Bool { !isUnanswerable && !isFYI }
 
     /// How long a question must have waited before an unlisted asker is
     /// shown: longer than any board refresh, so a fresh asker is not
@@ -71,9 +84,10 @@ struct FleetDecision: Identifiable, Hashable, Sendable {
         return now.timeIntervalSince(since) >= Self.unlistedGrace
     }
 
-    /// The asking agent's project, for Home's project filter.
-    var repo: String? {
-        askerCwd.map { ($0 as NSString).lastPathComponent }
+    /// A decision on a task follows its Project. For a standalone agent,
+    /// fall back to the folder where its conversation is running.
+    var project: String? {
+        workspaceID?.nilIfEmpty ?? askerProject ?? askerCwd.map { ($0 as NSString).lastPathComponent }
     }
 
     var id: String {
@@ -132,14 +146,30 @@ struct FleetDecision: Identifiable, Hashable, Sendable {
         self.host = host
         summary = entry.body
         decision = entry.decision
+        turnCategory = .question(action: entry.action)
         asker = entry.fromAlias.map { "@\($0)" } ?? (entry.fromPane.isEmpty ? nil : entry.fromPane)
         askerSessionID = entry.fromSessionID.nilIfEmpty
         workID = entry.workID
+        workspaceID = entry.workspaceID
         since = TendUsageTimestamp.parse(entry.createdAt)
         evidence = entry.decision?.evidence ?? []
         isSystemAsk = entry.system == true || Self.tendServices.contains(entry.fromSessionID)
         unanswerable = entry.unanswerable
-        observeOnly = Self.observes(host)
+        observeOnly = Self.observes(host) || Self.operatesOnlyOnItsHost(entry.fromSessionID, host)
+        isFYI = entry.isFYI && entry.unanswerable == nil
+    }
+
+    /// tendd's "did not start" items (`start_failed_card_v1`): Retry, Edit
+    /// draft and Discard operate the task's host, so another host's item is
+    /// decided there ("Decide this on …").
+    static let startFailedSession = "tend:start-failed"
+
+    var recoversStartOnDashboard: Bool {
+        !host.local && host.recoversStarts && askerSessionID == Self.startFailedSession
+    }
+
+    static func operatesOnlyOnItsHost(_ session: String, _ host: TendFleetHostIdentity) -> Bool {
+        !host.local && session == startFailedSession
     }
 
     /// The services an older tendd's own items come from.
@@ -151,13 +181,17 @@ struct FleetDecision: Identifiable, Hashable, Sendable {
         host = message.host
         summary = request.body
         decision = request.decision
+        turnCategory = .question(action: request.humanAction)
         asker = request.from.label
         askerSessionID = request.from.agentSessionID.nilIfEmpty
         workID = request.workID
+        workspaceID = request.workspaceID
         since = TendUsageTimestamp.parse(request.createdAt)
         evidence = request.decision?.evidence ?? []
         isSystemAsk = Self.tendServices.contains(request.from.agentSessionID)
         observeOnly = Self.observes(message.host)
+            || Self.operatesOnlyOnItsHost(request.from.agentSessionID, message.host)
+        isFYI = request.isFYI
     }
 
     init(review item: TendReviewItem, host: TendFleetHostIdentity) {
@@ -165,9 +199,11 @@ struct FleetDecision: Identifiable, Hashable, Sendable {
         self.host = host
         summary = item.summary
         decision = item.decision
+        turnCategory = .results
         asker = item.requestedBy.label ?? (item.requestedBy.kind == "agent" ? String(localized: "an agent") : String(localized: "a person"))
         askerSessionID = item.target.sessionID
         workID = item.target.work
+        workspaceID = item.target.workspace
         since = item.requestedAt.flatMap(TendUsageTimestamp.parse)
         evidence = item.allEvidence
     }

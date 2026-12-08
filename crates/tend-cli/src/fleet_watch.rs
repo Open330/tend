@@ -1378,6 +1378,7 @@ fn handle_key(
                             )
                         };
                         let request = NewRequest {
+                            fyi: false,
                             allow_path_overlap: false,
                             decision: None,
                             user_authorized: false,
@@ -1708,6 +1709,10 @@ fn handle_key(
         KeyCode::Char('/') => app.mode = InputMode::Search,
         KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::ALT) => {
             app.attention_only = !app.attention_only;
+            app.rebuild_rows(None);
+        }
+        KeyCode::Char('P') => {
+            app.show_paneless = !app.show_paneless;
             app.rebuild_rows(None);
         }
         KeyCode::Char('a') => open_ask_composer(client, app, background),
@@ -2178,6 +2183,7 @@ fn spawn_collaboration_broadcast(
                             &FleetOperation::CollaborationSend {
                                 pane: target.recipient.pane,
                                 request: Box::new(request),
+                                session: None,
                             },
                         )
                         .await
@@ -2217,6 +2223,7 @@ fn spawn_collaboration_send(
                 &FleetOperation::CollaborationSend {
                     pane,
                     request: Box::new(request),
+                    session: None,
                 },
             )
             .await
@@ -3205,7 +3212,7 @@ fn render(frame: &mut Frame, app: &App) {
             frame,
             area,
             " fleet keys ",
-            "↑/↓ · j/k siblings in focus; visible nodes otherwise\nJ/K previous/next agent pane across Fleet\nh/l collapse/expand    Space mark pane / toggle parent\nEnter attach pane      p capture pane\na ask · A history      m message selected or marked · M mailbox\nTab kind · Ctrl-E mode i claim · e reply in mailbox\nr refresh host         c connect/disconnect\nAlt-a attention only   / search · ? help · q quit",
+            "↑/↓ · j/k siblings in focus; visible nodes otherwise\nJ/K previous/next agent pane across Fleet\nh/l collapse/expand    Space mark pane / toggle parent\nEnter attach pane      p capture pane\na ask · A history      m message selected or marked · M mailbox\nTab kind · Ctrl-E mode i claim · e reply in mailbox\nr refresh host         c connect/disconnect\nAlt-a attention only   P show/hide paneless · / search · ? help · q quit",
             app.theme,
         );
     }
@@ -3287,7 +3294,7 @@ fn render_tree(frame: &mut Frame, area: Rect, app: &App) {
             _ if !app.query.is_empty() => format!(" filter: {} · Esc/q clear/quit ", app.query),
             _ if app.attention_only => " attention only · Alt-a/Esc clear ".into(),
             _ if app.collaboration_marks.is_empty() => {
-                " j/k move · J/K agents · Enter attach · a/A ask · m/M collaborate · ? help ".into()
+                format!(" {} · j/k move · J/K agents · Enter attach · a/A ask · m/M collaborate · ? help ", paneless_key_hint(app))
             }
             _ => format!(
                 " {} marked · Space unmark · m broadcast · failed marks stay ",
@@ -3311,6 +3318,14 @@ fn render_tree(frame: &mut Frame, area: Rect, app: &App) {
         .highlight_spacing(HighlightSpacing::Always);
     let mut state = TableState::default().with_selected(Some(app.selected));
     frame.render_stateful_widget(table, area, &mut state);
+}
+
+fn paneless_key_hint(app: &App) -> &'static str {
+    if app.show_paneless {
+        "P hide paneless"
+    } else {
+        "P show paneless"
+    }
 }
 
 fn tree_row_is_marked(app: &App, row: &TreeRow) -> bool {
@@ -3338,6 +3353,7 @@ fn render_swarm(frame: &mut Frame, area: Rect, app: &App) {
             Paragraph::new("No agents or panes match the current Fleet filter.").block(
                 Block::default()
                     .title(" tend fleet · swarm ")
+                    .title_bottom(paneless_key_hint(app))
                     .borders(Borders::ALL)
                     .border_type(theme.border_type)
                     .border_style(theme.border_style()),
@@ -3356,7 +3372,10 @@ fn render_swarm(frame: &mut Frame, area: Rect, app: &App) {
         nodes.len()
     );
     let footer = if app.query.is_empty() && app.collaboration_marks.is_empty() {
-        " j/k move · Enter attach · Space mark · m/M collaborate · / search · ? help ".to_string()
+        format!(
+            " {} · j/k move · Enter attach · Space mark · m/M collaborate · / search · ? help ",
+            paneless_key_hint(app)
+        )
     } else if app.query.is_empty() {
         format!(
             " {} marked · Space unmark · m broadcast · failed marks stay ",
@@ -4813,6 +4832,9 @@ mod tests {
                     focus_pane: true,
                     send_text: true,
                 }],
+                pipeline_runs: Vec::new(),
+                owned_tasks: Vec::new(),
+                projects: tend::home_board::ProjectObservation::default(),
             }),
         }
     }
@@ -4880,6 +4902,7 @@ mod tests {
 
     fn broadcast_request() -> NewRequest {
         NewRequest {
+            fyi: false,
             allow_path_overlap: false,
             decision: None,
             user_authorized: false,

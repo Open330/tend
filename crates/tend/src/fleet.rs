@@ -116,6 +116,10 @@ pub const FLEET_DECISION_QUEUE_CAPABILITY: &str = "fleet_decision_queue_v1";
 /// Relay capability: the relay applies [`RelayRequest::ReviewDispose`] to
 /// one of its host's review items, exactly or not at all.
 pub const FLEET_REVIEW_DISPOSE_CAPABILITY: &str = "fleet_review_dispose_v1";
+/// Relay capability (`decision_submission_v1` over Fleet): the relay
+/// applies [`RelayRequest::DecisionAnswer`], and a [`FleetReviewDispose`]'s
+/// `generation` and `submission`, in its host's own store transaction.
+pub const FLEET_DECISION_SUBMISSION_CAPABILITY: &str = "fleet_decision_submission_v1";
 /// Relay capability: the relay answers [`RelayRequest::DecisionHistory`]
 /// with its host's past decisions, read as the operator console.
 pub const FLEET_DECISION_HISTORY_CAPABILITY: &str = "fleet_decision_history_v1";
@@ -129,11 +133,21 @@ pub const FLEET_DECISION_UNANSWERABLE_CAPABILITY: &str = "fleet_decision_unanswe
 /// [`RelayRequest::DecisionCloseUnanswerable`], advertised only while its
 /// host's `[review] close_unanswerable` is on (`close_unanswerable_v1`).
 pub const FLEET_CLOSE_UNANSWERABLE_CAPABILITY: &str = "fleet_close_unanswerable_v1";
+/// The relay carries Older requests bound to the owning daemon's node ID.
+pub const FLEET_DECISION_OLDER_CAPABILITY: &str = "fleet_decision_older_v2";
+/// Relay capability: the relay applies [`RelayRequest::DecisionSeen`] on
+/// its host, whose daemon records Seen on an FYI
+/// ([`crate::collaboration::fyi::FYI_CAPABILITY`]).
+pub const FLEET_DECISION_SEEN_CAPABILITY: &str = "fleet_decision_seen_v1";
 /// The relay (and, in a daemon's own hello, the controller) carries
 /// `SendPrompt.force` end to end and enforces it through the destination
 /// daemon's guarded `send_prompt`. Distinct from the local
 /// `send_prompt_state_gate_v1`, which older controllers already had.
 pub const FLEET_SEND_PROMPT_GATE_CAPABILITY: &str = "fleet_send_prompt_gate_v1";
+/// The relay (and a daemon's own hello) honours `CollaborationSend.session`:
+/// the request is addressed to that exact agent session, so a pane whose
+/// session was replaced refuses it instead of handing it to the successor.
+pub const FLEET_COLLABORATION_SESSION_CAPABILITY: &str = "fleet_collaboration_session_v1";
 pub const FLEET_CAPABILITIES: &[&str] = &[
     "snapshot_watch",
     "capture",
@@ -141,6 +155,7 @@ pub const FLEET_CAPABILITIES: &[&str] = &[
     "send_prompt",
     FLEET_SEND_PROMPT_GATE_CAPABILITY,
     "collaboration",
+    FLEET_COLLABORATION_SESSION_CAPABILITY,
     "collaboration_get",
     "collaboration_dispatch_v1",
     crate::collaboration::TASK_CONTRACT_CAPABILITY,
@@ -159,10 +174,18 @@ pub const FLEET_CAPABILITIES: &[&str] = &[
     FLEET_SERVER_INVENTORY_CAPABILITY,
     FLEET_DECISION_QUEUE_CAPABILITY,
     FLEET_REVIEW_DISPOSE_CAPABILITY,
+    crate::task_control::FINISH_CAPABILITY,
+    FLEET_DECISION_SUBMISSION_CAPABILITY,
+    crate::decision::SUBMISSION_CHECK_CAPABILITY,
+    crate::collaboration::start_failed::START_RECOVERY_CAPABILITY,
+    crate::review_evidence::CAPABILITY,
     FLEET_DECISION_HISTORY_CAPABILITY,
     FLEET_DECISION_HISTORY_CLOSURES_CAPABILITY,
     FLEET_DECISION_UNANSWERABLE_CAPABILITY,
     FLEET_CLOSE_UNANSWERABLE_CAPABILITY,
+    FLEET_DECISION_SEEN_CAPABILITY,
+    FLEET_DECISION_OLDER_CAPABILITY,
+    crate::collaboration::outside::CAPABILITY,
 ];
 
 /// Read one UTF-8 line without allowing a peer that withholds `\n` to grow
@@ -443,6 +466,50 @@ pub struct RemoteSnapshot {
     pub panes: Vec<PaneInfo>,
     pub sessions: Vec<SessionInfo>,
     pub backends: Vec<FleetBackendInfo>,
+    /// The host's own durable Runs: each names a
+    /// Work whose record that host's tendd holds, so a client knows the
+    /// owning host after every pane of the task is gone. Empty from an
+    /// older relay.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pipeline_runs: Vec<crate::pipeline_run::PipelineRun>,
+    /// Tasks whose Work record this host holds and whose result was
+    /// accepted lately ([`accepted_tasks`]): the owner of a task started
+    /// without a Run (`tend new`, Start a task) after its panes are gone.
+    /// Empty from an older relay.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owned_tasks: Vec<crate::work::WorkIdentity>,
+    /// Local-only observations used by Home project triage.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::home_board::ProjectObservation::is_empty"
+    )]
+    pub projects: crate::home_board::ProjectObservation,
+}
+
+/// How long an accepted task stays in [`RemoteSnapshot::owned_tasks`]:
+/// Home's "Earlier" cut for finished units.
+pub const OWNED_TASK_WINDOW: time::Duration = time::Duration::days(7);
+
+/// The tasks among `records` a client may still finish here: started as a
+/// task (a recorded checkout), accepted (stage Done), and changed within
+/// [`OWNED_TASK_WINDOW`] of `now`.
+#[must_use]
+pub fn accepted_tasks(
+    records: &[crate::work::WorkRecord],
+    now: OffsetDateTime,
+) -> Vec<crate::work::WorkIdentity> {
+    records
+        .iter()
+        .filter(|record| {
+            record.metadata.stage == crate::work::WorkStage::Done
+                && record
+                    .plan
+                    .as_ref()
+                    .is_some_and(|plan| plan.checkout.is_some())
+                && now - record.metadata.updated_at <= OWNED_TASK_WINDOW
+        })
+        .map(|record| record.identity.clone())
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -628,6 +695,30 @@ pub enum RelayRequest {
     DecisionQueue {
         request_id: String,
         limit: usize,
+        /// The token of the queue the controller already holds: a relay
+        /// that still reads the same queue answers `decision_queue_unchanged`
+        /// without it. An older relay ignores this and sends the queue.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        if_unchanged: Option<String>,
+    },
+    /// Read the diff bound to one of the relay host's review items.
+    ReviewEvidenceDiff {
+        request_id: String,
+        review_id: String,
+    },
+    ReviewSubmissionCheck {
+        request_id: String,
+        check: crate::decision::ReviewSubmissionCheck,
+    },
+    StartRecovery {
+        request_id: String,
+        recovery: crate::collaboration::start_failed::StartRecovery,
+        target: NodeId,
+    },
+    TaskFinish {
+        request_id: String,
+        request: crate::task_control::FinishRequest,
+        target: NodeId,
     },
     /// Decide one of the relay host's review items as the operator.
     ReviewDispose {
@@ -641,9 +732,22 @@ pub enum RelayRequest {
     },
     /// Close the relay host's unanswerable questions on this list, as its
     /// operator.
+    DecisionOutside {
+        request_id: String,
+        action: crate::collaboration::outside::OnHost,
+    },
+    DecisionOlder {
+        request_id: String,
+        action: crate::collaboration::older::OnHost,
+    },
     DecisionCloseUnanswerable {
         request_id: String,
         close: FleetCloseUnanswerable,
+    },
+    /// Record that the person saw one of the relay host's FYIs.
+    DecisionSeen {
+        request_id: String,
+        seen: FleetDecisionSeen,
     },
     /// The relay host's past decisions as its operator sees them; read-only.
     DecisionHistory {
@@ -658,11 +762,18 @@ pub enum RelayRequest {
         request_id: String,
         pane: PaneKey,
         request: Box<NewRequest>,
+        /// [`FLEET_COLLABORATION_SESSION_CAPABILITY`]: address exactly this
+        /// agent session (`session:<id>`) instead of whoever holds `pane`,
+        /// so a session replaced in that pane is refused, never reached.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
     },
     CollaborationSendContract {
         request_id: String,
         pane: PaneKey,
         request: Box<NewRequest>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
     },
     CollaborationMailbox {
         request_id: String,
@@ -708,6 +819,19 @@ pub enum RelayRequest {
         #[serde(deserialize_with = "crate::collaboration::deserialize_report_input")]
         report: Option<crate::collaboration::TaskReport>,
     },
+    /// A person's answer to a question addressed to this host's operator
+    /// console, checked against `generation` and recorded under
+    /// `submission` in the reply's own transaction
+    /// ([`FLEET_DECISION_SUBMISSION_CAPABILITY`]).
+    DecisionAnswer {
+        request_id: String,
+        collaboration_request_id: String,
+        status: RequestStatus,
+        body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        generation: Option<u64>,
+        submission: crate::decision::Submission,
+    },
     /// Run an allowlisted `tend work …` argv on the remote node with its own
     /// binary. Advertised by [`FLEET_WORK_COMMAND_CAPABILITY`].
     WorkCommand {
@@ -732,9 +856,16 @@ impl RelayRequest {
             | Self::WorktreeChange { request_id, .. }
             | Self::ServerInventory { request_id }
             | Self::DecisionQueue { request_id, .. }
+            | Self::ReviewEvidenceDiff { request_id, .. }
+            | Self::ReviewSubmissionCheck { request_id, .. }
+            | Self::StartRecovery { request_id, .. }
+            | Self::TaskFinish { request_id, .. }
             | Self::ReviewDispose { request_id, .. }
             | Self::DecisionKeep { request_id, .. }
+            | Self::DecisionOutside { request_id, .. }
+            | Self::DecisionOlder { request_id, .. }
             | Self::DecisionCloseUnanswerable { request_id, .. }
+            | Self::DecisionSeen { request_id, .. }
             | Self::DecisionHistory { request_id, .. }
             | Self::CollaborationSend { request_id, .. }
             | Self::CollaborationMailbox { request_id, .. }
@@ -744,6 +875,7 @@ impl RelayRequest {
             | Self::CollaborationReply { request_id, .. }
             | Self::CollaborationSendContract { request_id, .. }
             | Self::CollaborationReplyContract { request_id, .. }
+            | Self::DecisionAnswer { request_id, .. }
             | Self::WorkCommand { request_id, .. } => request_id,
         }
     }
@@ -885,6 +1017,21 @@ pub enum FleetOperation {
     DecisionQueue {
         limit: usize,
     },
+    /// Read one review’s stored result from its source host. Requires control scope.
+    ReviewEvidenceDiff {
+        review_id: String,
+    },
+    ReviewSubmissionCheck {
+        check: crate::decision::ReviewSubmissionCheck,
+    },
+    StartRecovery {
+        recovery: crate::collaboration::start_failed::StartRecovery,
+        target: NodeId,
+    },
+    TaskFinish {
+        request: crate::task_control::FinishRequest,
+        target: NodeId,
+    },
     /// `fleet_review_dispose_v1`: accept, return or withdraw one of the
     /// host's review items as the operator. A control action; the outcome
     /// is in `review_dispose`.
@@ -900,8 +1047,19 @@ pub enum FleetOperation {
     /// `fleet_close_unanswerable_v1`: close exactly these of the host's
     /// unanswerable questions, revalidated there. A control action; the
     /// outcome is in `decision_close_unanswerable`.
+    DecisionOutside {
+        action: crate::collaboration::outside::OnHost,
+    },
+    DecisionOlder {
+        action: crate::collaboration::older::OnHost,
+    },
     DecisionCloseUnanswerable {
         close: FleetCloseUnanswerable,
+    },
+    /// `fleet_decision_seen_v1`: record that the person saw one of the
+    /// host's FYIs. A control action; the outcome is in `decision_seen`.
+    DecisionSeen {
+        seen: FleetDecisionSeen,
     },
     /// `fleet_decision_history_v1`: the host's decided review items and
     /// answered questions to its operator, newest first. Read-only.
@@ -914,6 +1072,11 @@ pub enum FleetOperation {
     CollaborationSend {
         pane: PaneKey,
         request: Box<NewRequest>,
+        /// Only this agent session may receive it
+        /// ([`FLEET_COLLABORATION_SESSION_CAPABILITY`]); `None` addresses
+        /// whoever holds `pane`. Sent only to a host that advertises it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
     },
     CollaborationMailbox {
         pane: PaneKey,
@@ -943,6 +1106,17 @@ pub enum FleetOperation {
         #[serde(deserialize_with = "crate::collaboration::deserialize_report_input")]
         report: Option<crate::collaboration::TaskReport>,
     },
+    /// `fleet_decision_submission_v1`: answer a question addressed to the
+    /// host's operator console as the person, checked and recorded in the
+    /// host's own transaction. Only the dashboard sends it.
+    DecisionAnswer {
+        request_id: String,
+        status: RequestStatus,
+        body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        generation: Option<u64>,
+        submission: crate::decision::Submission,
+    },
     /// Run an allowlisted `tend work …` argv on the host and return its exit
     /// code and streams in the `command_*` result fields. See
     /// [`crate::work_control::validate_work_command`] for the allowlist.
@@ -961,13 +1135,21 @@ pub enum FleetOperation {
 #[serde(deny_unknown_fields)]
 pub struct FleetReviewDispose {
     pub id: String,
-    pub disposition: crate::review::DispositionKind,
+    pub disposition: crate::review::ReviewAction,
     /// Who decided, as the controller authenticated them (`web:<email>`).
     pub by: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub option: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Sent only to a relay with [`FLEET_DECISION_SUBMISSION_CAPABILITY`]
+    /// (an older one refuses the unknown field): the item's generation the
+    /// person saw, checked in the host's own transaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    /// Likewise: the person's client key, recorded with the disposition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission: Option<crate::decision::Submission>,
 }
 
 /// Keep sent to the host that holds the question. The host's daemon keeps
@@ -985,6 +1167,20 @@ pub struct FleetDecisionKeep {
     pub surface: String,
     /// The controller's machine name (its Fleet alias, always `local`,
     /// only when the machine has none).
+    pub controller: String,
+}
+
+/// Seen sent to the host that holds the FYI. The host's daemon records it
+/// exactly as its own Seen does, refusing a decision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FleetDecisionSeen {
+    pub id: String,
+    /// Who saw it, as the controller authenticated them.
+    pub actor: String,
+    /// `mac`, `web`, `ios` or `cli`.
+    pub surface: String,
+    /// The controller's machine name.
     pub controller: String,
 }
 
@@ -1011,30 +1207,46 @@ pub enum FleetReviewOutcome {
     },
     /// The host holds no item with that id.
     NotFound { message: String },
-    /// The item was already decided another way.
-    Conflict { message: String },
+    /// The item was already decided another way; `item` as it is now,
+    /// from a relay with [`FLEET_DECISION_SUBMISSION_CAPABILITY`].
+    Conflict {
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item: Option<Box<crate::review::ReviewItem>>,
+    },
+    /// A decision for another `generation` of the item; nothing recorded.
+    Changed { message: String, generation: u64 },
     /// Refused as asked: an option the item does not offer, a note too long.
     Invalid { message: String },
 }
 
 impl FleetOperation {
-    /// Whether the operation acts on the host rather than reading it: only
-    /// a control-mode host takes it.
+    /// Whether the operation requires a control-mode host, including reads
+    /// that expose the contents of a reviewed checkout.
     #[must_use]
     pub fn is_control(&self) -> bool {
+        if let Self::TaskFinish { request, .. } = self {
+            return request.action != crate::task_control::FinishAction::Status;
+        }
         matches!(
             self,
             Self::SendPrompt { .. }
                 | Self::SendKeys { .. }
                 | Self::WorktreeChange { .. }
+                | Self::ReviewEvidenceDiff { .. }
                 | Self::ReviewDispose { .. }
+                | Self::StartRecovery { .. }
                 | Self::DecisionKeep { .. }
+                | Self::DecisionOutside { .. }
+                | Self::DecisionOlder { .. }
                 | Self::DecisionCloseUnanswerable { .. }
+                | Self::DecisionSeen { .. }
                 | Self::CollaborationSend { .. }
                 | Self::CollaborationGet { .. }
                 | Self::CollaborationClaim { .. }
                 | Self::CollaborationReply { .. }
                 | Self::CollaborationUpdate { .. }
+                | Self::DecisionAnswer { .. }
         )
     }
 
@@ -1100,9 +1312,23 @@ pub struct FleetCommandResult {
     /// The host's decision queue, for `decision_queue`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_queue: Option<Box<crate::decision_queue::PendingQueue>>,
+    /// The validator of the queue read (`decision_queue`), sent back as
+    /// `if_unchanged` on the next read of the same page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_queue_token: Option<String>,
+    /// The queue matched `if_unchanged`, so `decision_queue` was left out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub decision_queue_unchanged: bool,
+    /// The owning daemon's preview, status or confirmation receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_finish: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_submission_check: Option<Box<serde_json::Value>>,
     /// How a `review_dispose` ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_dispose: Option<FleetReviewOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_evidence_diff: Option<Box<crate::review_evidence::ReviewEvidenceDiff>>,
     /// The host's past decisions, for `decision_history`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_history: Option<Box<crate::decision_queue::DecisionHistory>>,
@@ -1112,17 +1338,45 @@ pub struct FleetCommandResult {
     /// What `decision_close_unanswerable` closed and skipped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_close_unanswerable: Option<Box<crate::collaboration::subject_check::CloseOutcome>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_older: Option<Box<[crate::collaboration::older::Receipt]>>,
+    /// What `decision_seen` recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_seen: Option<Box<crate::collaboration::fyi::SeenOutcome>>,
 }
 
 impl FleetCommandResult {
     #[must_use]
+    pub fn review_submission_check(receipt: serde_json::Value) -> Self {
+        Self {
+            review_submission_check: Some(Box::new(receipt)),
+            ..Self::accepted("review submission check")
+        }
+    }
+
+    #[must_use]
+    pub fn task_finish(answer: serde_json::Value) -> Self {
+        Self {
+            task_finish: Some(answer),
+            ..Self::accepted("task finish")
+        }
+    }
+
+    #[must_use]
     pub fn accepted(message: impl Into<String>) -> Self {
         Self {
             decision_queue: None,
+            decision_queue_token: None,
+            decision_queue_unchanged: false,
+            task_finish: None,
+            review_submission_check: None,
             review_dispose: None,
+            review_evidence_diff: None,
             decision_history: None,
             decision_keep: None,
+            decision_seen: None,
             decision_close_unanswerable: None,
+            decision_older: None,
             accepted: true,
             message: Some(message.into()),
             capture: None,
@@ -1163,6 +1417,27 @@ impl FleetCommandResult {
         }
     }
 
+    /// A conditional queue read (`if_unchanged`): the queue and its token,
+    /// or only the token when it still matches what the controller holds.
+    #[must_use]
+    pub fn decision_queue_since(
+        queue: crate::decision_queue::PendingQueue,
+        if_unchanged: Option<&str>,
+    ) -> Self {
+        let token = crate::decision_queue::queue_token(&queue);
+        if token.is_some() && token.as_deref() == if_unchanged {
+            return Self {
+                decision_queue_token: token,
+                decision_queue_unchanged: true,
+                ..Self::accepted("decision queue unchanged")
+            };
+        }
+        Self {
+            decision_queue_token: token,
+            ..Self::decision_queue(queue)
+        }
+    }
+
     #[must_use]
     pub fn decision_history(history: crate::decision_queue::DecisionHistory) -> Self {
         Self {
@@ -1172,10 +1447,26 @@ impl FleetCommandResult {
     }
 
     #[must_use]
+    pub fn decision_seen(seen: crate::collaboration::fyi::SeenOutcome) -> Self {
+        Self {
+            decision_seen: Some(Box::new(seen)),
+            ..Self::accepted("decision seen")
+        }
+    }
+
+    #[must_use]
     pub fn decision_keep(kept: crate::collaboration::subject_check::KeepOutcome) -> Self {
         Self {
             decision_keep: Some(Box::new(kept)),
             ..Self::accepted("decision keep")
+        }
+    }
+
+    #[must_use]
+    pub fn decision_older(receipts: Vec<crate::collaboration::older::Receipt>) -> Self {
+        Self {
+            decision_older: Some(receipts.into_boxed_slice()),
+            ..Self::accepted("Older batch")
         }
     }
 
@@ -1190,8 +1481,18 @@ impl FleetCommandResult {
     }
 
     #[must_use]
+    pub fn review_evidence_diff(evidence: crate::review_evidence::ReviewEvidenceDiff) -> Self {
+        Self {
+            review_evidence_diff: Some(Box::new(evidence)),
+            ..Self::accepted("review evidence diff")
+        }
+    }
+
+    #[must_use]
     pub fn review_dispose(outcome: FleetReviewOutcome) -> Self {
         Self {
+            task_finish: None,
+            review_submission_check: None,
             review_dispose: Some(outcome),
             ..Self::accepted("review dispose")
         }
@@ -1218,10 +1519,17 @@ impl FleetCommandResult {
     pub fn capture(capture: Option<String>) -> Self {
         Self {
             decision_queue: None,
+            decision_queue_token: None,
+            decision_queue_unchanged: false,
+            task_finish: None,
+            review_submission_check: None,
             review_dispose: None,
+            review_evidence_diff: None,
             decision_history: None,
             decision_keep: None,
+            decision_seen: None,
             decision_close_unanswerable: None,
+            decision_older: None,
             accepted: true,
             message: None,
             capture,
@@ -1250,10 +1558,17 @@ impl FleetCommandResult {
         let capture = raw_capture.map(sanitize_capture_text);
         Self {
             decision_queue: None,
+            decision_queue_token: None,
+            decision_queue_unchanged: false,
+            task_finish: None,
+            review_submission_check: None,
             review_dispose: None,
+            review_evidence_diff: None,
             decision_history: None,
             decision_keep: None,
+            decision_seen: None,
             decision_close_unanswerable: None,
+            decision_older: None,
             accepted: true,
             message: None,
             capture,
@@ -1280,10 +1595,17 @@ impl FleetCommandResult {
     pub fn sent(outcome: SendPromptOutcome) -> Self {
         Self {
             decision_queue: None,
+            decision_queue_token: None,
+            decision_queue_unchanged: false,
+            task_finish: None,
+            review_submission_check: None,
             review_dispose: None,
+            review_evidence_diff: None,
             decision_history: None,
             decision_keep: None,
+            decision_seen: None,
             decision_close_unanswerable: None,
+            decision_older: None,
             accepted: true,
             message: None,
             capture: None,
@@ -1310,10 +1632,17 @@ impl FleetCommandResult {
     pub fn window_capture(capture: FleetWindowCapture) -> Self {
         Self {
             decision_queue: None,
+            decision_queue_token: None,
+            decision_queue_unchanged: false,
+            task_finish: None,
+            review_submission_check: None,
             review_dispose: None,
+            review_evidence_diff: None,
             decision_history: None,
             decision_keep: None,
+            decision_seen: None,
             decision_close_unanswerable: None,
+            decision_older: None,
             accepted: true,
             message: None,
             capture: None,
@@ -1340,10 +1669,17 @@ impl FleetCommandResult {
     pub fn collaboration_request(request: CollaborationRequest) -> Self {
         Self {
             decision_queue: None,
+            decision_queue_token: None,
+            decision_queue_unchanged: false,
+            task_finish: None,
+            review_submission_check: None,
             review_dispose: None,
+            review_evidence_diff: None,
             decision_history: None,
             decision_keep: None,
+            decision_seen: None,
             decision_close_unanswerable: None,
+            decision_older: None,
             accepted: true,
             message: None,
             capture: None,
@@ -1390,10 +1726,17 @@ impl FleetCommandResult {
         sent.truncate(FLEET_MAILBOX_REQUEST_LIMIT);
         Self {
             decision_queue: None,
+            decision_queue_token: None,
+            decision_queue_unchanged: false,
+            task_finish: None,
+            review_submission_check: None,
             review_dispose: None,
+            review_evidence_diff: None,
             decision_history: None,
             decision_keep: None,
+            decision_seen: None,
             decision_close_unanswerable: None,
+            decision_older: None,
             accepted: true,
             message: None,
             capture: None,
@@ -1421,10 +1764,17 @@ impl FleetCommandResult {
     pub fn command(output: WorkCommandOutput) -> Self {
         Self {
             decision_queue: None,
+            decision_queue_token: None,
+            decision_queue_unchanged: false,
+            task_finish: None,
+            review_submission_check: None,
             review_dispose: None,
+            review_evidence_diff: None,
             decision_history: None,
             decision_keep: None,
+            decision_seen: None,
             decision_close_unanswerable: None,
+            decision_older: None,
             accepted: true,
             message: None,
             capture: None,
@@ -1484,14 +1834,45 @@ pub struct FleetUpdate {
     pub resync: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mailbox_revision: Option<u64>,
+    /// Stamp of the host's content after this change (see
+    /// [`FleetStore::host_revisions`]). A client that already holds this host
+    /// at an equal or newer stamp can skip the update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_revision: Option<u64>,
 }
+
+/// Advertised when `fleet_snapshot` accepts a `hosts` filter, returns
+/// `fleet_revisions`, and Fleet updates carry `content_revision`.
+pub const FLEET_HOST_REVISIONS_CAPABILITY: &str = "fleet_host_revisions_v1";
 
 /// Central cache. Remote snapshots remain isolated per node and are never
 /// inserted into the local agent Store, preventing pane-id collisions and
 /// local reconciler/GC activity from mutating remote truth.
 pub struct FleetStore {
     hosts: RwLock<BTreeMap<String, FleetHostSnapshot>>,
+    /// Per-host content stamp, written only while `hosts` is write-locked and
+    /// read while it is read-locked, so a snapshot and its stamps agree.
+    /// Stamps come from one store-wide counter seeded with the start time,
+    /// so they keep increasing across a daemon restart.
+    stamps: std::sync::Mutex<ContentStamps>,
     updates: broadcast::Sender<FleetUpdate>,
+}
+
+struct ContentStamps {
+    next: u64,
+    hosts: BTreeMap<String, u64>,
+}
+
+impl ContentStamps {
+    fn bump(&mut self, alias: &str) -> u64 {
+        self.next += 1;
+        self.hosts.insert(alias.to_string(), self.next);
+        self.next
+    }
+
+    fn get(&self, alias: &str) -> Option<u64> {
+        self.hosts.get(alias).copied()
+    }
 }
 
 impl Default for FleetStore {
@@ -1504,8 +1885,14 @@ impl FleetStore {
     #[must_use]
     pub fn new() -> Self {
         let (updates, _) = broadcast::channel(512);
+        let seed = u64::try_from(OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000)
+            .unwrap_or_default();
         Self {
             hosts: RwLock::new(BTreeMap::new()),
+            stamps: std::sync::Mutex::new(ContentStamps {
+                next: seed,
+                hosts: BTreeMap::new(),
+            }),
             updates,
         }
     }
@@ -1520,14 +1907,35 @@ impl FleetStore {
     }
 
     pub async fn snapshot_selected(&self, selector: Option<&LabelSelector>) -> FleetSnapshot {
-        let mut hosts = self
-            .hosts
-            .read()
-            .await
+        self.snapshot_with_revisions(selector, None).await.0
+    }
+
+    /// The selected snapshot, optionally narrowed to `aliases`, with each
+    /// returned host's content stamp read under the same lock.
+    pub async fn snapshot_with_revisions(
+        &self,
+        selector: Option<&LabelSelector>,
+        aliases: Option<&[String]>,
+    ) -> (FleetSnapshot, BTreeMap<String, u64>) {
+        let guard = self.hosts.read().await;
+        let mut hosts = guard
             .values()
             .filter(|host| selector.is_none_or(|selector| selector.matches(&host.labels)))
+            .filter(|host| aliases.is_none_or(|aliases| aliases.contains(&host.alias)))
             .cloned()
             .collect::<Vec<_>>();
+        let revisions = {
+            let stamps = self.stamps();
+            hosts
+                .iter()
+                .filter_map(|host| {
+                    stamps
+                        .get(&host.alias)
+                        .map(|stamp| (host.alias.clone(), stamp))
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        drop(guard);
         // The controller is the operator's anchor and should not disappear
         // below alphabetically-earlier SSH aliases.
         hosts.sort_by(|left, right| {
@@ -1536,10 +1944,19 @@ impl FleetStore {
                 .cmp(&left.local)
                 .then(left.alias.cmp(&right.alias))
         });
-        FleetSnapshot {
-            generated_at: OffsetDateTime::now_utc(),
-            hosts,
-        }
+        (
+            FleetSnapshot {
+                generated_at: OffsetDateTime::now_utc(),
+                hosts,
+            },
+            revisions,
+        )
+    }
+
+    fn stamps(&self) -> std::sync::MutexGuard<'_, ContentStamps> {
+        self.stamps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<FleetUpdate> {
@@ -1586,13 +2003,17 @@ impl FleetStore {
         let alias = host.alias.clone();
         let state = host.state;
         let revision = host.remote.as_ref().map(|remote| remote.revision);
-        self.hosts.write().await.insert(alias.clone(), host);
+        let mut hosts = self.hosts.write().await;
+        hosts.insert(alias.clone(), host);
+        let content_revision = self.stamps().bump(&alias);
+        drop(hosts);
         let _ = self.updates.send(FleetUpdate {
             host: alias,
             state,
             revision,
             resync: false,
             mailbox_revision: None,
+            content_revision: Some(content_revision),
         });
     }
 
@@ -1608,6 +2029,7 @@ impl FleetStore {
             revision: host.remote.as_ref().map(|remote| remote.revision),
             resync: false,
             mailbox_revision: None,
+            content_revision: Some(self.stamps().bump(alias)),
         };
         drop(hosts);
         let _ = self.updates.send(update);
@@ -1621,9 +2043,26 @@ impl FleetStore {
         mutate: impl FnOnce(&mut FleetHostSnapshot),
     ) {
         let mut hosts = self.hosts.write().await;
-        if let Some(host) = hosts.get_mut(alias) {
-            mutate(host);
+        let Some(host) = hosts.get_mut(alias) else {
+            return;
+        };
+        let before = (host.state, host.mode, host.error.clone());
+        mutate(host);
+        // Bookkeeping only: a state or error flip (a same-payload snapshot
+        // bringing a degraded host back online) is visible and published.
+        if before == (host.state, host.mode, host.error.clone()) {
+            return;
         }
+        let update = FleetUpdate {
+            host: alias.to_string(),
+            state: host.state,
+            revision: host.remote.as_ref().map(|remote| remote.revision),
+            resync: false,
+            mailbox_revision: None,
+            content_revision: Some(self.stamps().bump(alias)),
+        };
+        drop(hosts);
+        let _ = self.updates.send(update);
     }
 
     /// Publish a content-free mailbox invalidation without rebuilding or
@@ -1637,6 +2076,7 @@ impl FleetStore {
             revision: host.remote.as_ref().map(|remote| remote.revision),
             resync: false,
             mailbox_revision: Some(mailbox_revision),
+            content_revision: self.stamps().get(alias),
         };
         drop(hosts);
         let _ = self.updates.send(update);
@@ -1678,6 +2118,7 @@ impl FleetStore {
 
 struct FleetDispatch {
     host: String,
+    expected_node: Option<NodeId>,
     operation: FleetOperation,
     reply: oneshot::Sender<Result<FleetCommandResult, String>>,
 }
@@ -1709,10 +2150,33 @@ impl FleetRuntime {
         operation: FleetOperation,
         timeout: Duration,
     ) -> Result<FleetCommandResult, String> {
+        self.dispatch(host.into(), None, operation, timeout).await
+    }
+
+    /// Send only if the host's active relay belongs to the observed node.
+    pub async fn execute_on_node(
+        &self,
+        host: impl Into<String>,
+        expected_node: NodeId,
+        operation: FleetOperation,
+        timeout: Duration,
+    ) -> Result<FleetCommandResult, String> {
+        self.dispatch(host.into(), Some(expected_node), operation, timeout)
+            .await
+    }
+
+    async fn dispatch(
+        &self,
+        host: String,
+        expected_node: Option<NodeId>,
+        operation: FleetOperation,
+        timeout: Duration,
+    ) -> Result<FleetCommandResult, String> {
         let (reply, response) = oneshot::channel();
         self.commands
             .send(FleetDispatch {
-                host: host.into(),
+                host,
+                expected_node,
                 operation,
                 reply,
             })
@@ -1727,6 +2191,7 @@ impl FleetRuntime {
 
 pub struct FleetCommandEnvelope {
     pub host: String,
+    pub expected_node: Option<NodeId>,
     pub operation: FleetOperation,
     pub reply: oneshot::Sender<Result<FleetCommandResult, String>>,
 }
@@ -1737,6 +2202,7 @@ impl FleetCommandReceiver {
     pub async fn recv(&mut self) -> Option<FleetCommandEnvelope> {
         self.0.recv().await.map(|dispatch| FleetCommandEnvelope {
             host: dispatch.host,
+            expected_node: dispatch.expected_node,
             operation: dispatch.operation,
             reply: dispatch.reply,
         })
@@ -1946,6 +2412,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn owned_tasks_are_accepted_tasks_from_the_last_week() {
+        let now = OffsetDateTime::parse(
+            "2026-12-02T00:00:00Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap();
+        let record =
+            |work: &str, stage: &str, updated: &str, task: bool| -> crate::work::WorkRecord {
+                let mut value = serde_json::json!({
+                    "identity": {"workspace_id": "app", "work_id": work},
+                    "metadata": {"stage": stage, "updated_at": updated},
+                    "created_at": "2026-11-01T00:00:00Z",
+                });
+                if task {
+                    value["plan"] = serde_json::json!({"checkout": {
+                        "mode": "worktree", "selected": "/w", "path": "/w/.tend/t",
+                    }});
+                }
+                serde_json::from_value(value).unwrap()
+            };
+        let records = [
+            record("accepted", "done", "2026-12-01T00:00:00Z", true),
+            record("old", "done", "2026-11-20T00:00:00Z", true),
+            record("running", "in_progress", "2026-12-01T00:00:00Z", true),
+            record("not-a-task", "done", "2026-12-01T00:00:00Z", false),
+        ];
+        let tasks = accepted_tasks(&records, now);
+        assert_eq!(tasks, [crate::work::WorkIdentity::new("app", "accepted")]);
+    }
+
+    #[test]
     fn this_machine_has_a_name_without_hostname_variables() {
         // tendd under launchd sees no `$HOSTNAME`, and macOS has no
         // `/etc/hostname`: the operating system still names the machine.
@@ -2018,6 +2515,70 @@ mod tests {
             }
         ));
         assert!(FLEET_CAPABILITIES.contains(&FLEET_DECISION_HISTORY_CLOSURES_CAPABILITY));
+    }
+
+    #[tokio::test]
+    async fn content_revisions_stamp_visible_changes_only() {
+        let store = FleetStore::new();
+        let mut updates = store.subscribe();
+        store
+            .upsert_host(host("local", true, BTreeMap::new()))
+            .await;
+        store
+            .upsert_host(host("remote", false, BTreeMap::new()))
+            .await;
+        let first = updates.recv().await.unwrap().content_revision.unwrap();
+        let second = updates.recv().await.unwrap().content_revision.unwrap();
+        assert!(second > first);
+
+        // The snapshot and its stamps agree, and the host filter narrows both.
+        let (all, revisions) = store.snapshot_with_revisions(None, None).await;
+        assert_eq!(all.hosts.len(), 2);
+        assert_eq!(revisions["local"], first);
+        assert_eq!(revisions["remote"], second);
+        let only = ["remote".to_string()];
+        let (one, revisions) = store.snapshot_with_revisions(None, Some(&only)).await;
+        assert_eq!(one.hosts.len(), 1);
+        assert_eq!(one.hosts[0].alias, "remote");
+        assert_eq!(revisions.len(), 1);
+
+        // Bookkeeping neither publishes nor moves the stamp.
+        store
+            .mutate_host_silent("remote", |host| host.latency_ms = Some(3))
+            .await;
+        assert!(updates.try_recv().is_err());
+        assert_eq!(
+            store.snapshot_with_revisions(None, None).await.1["remote"],
+            second
+        );
+
+        // A silent state flip is visible, so it is published and stamped.
+        store
+            .mutate_host_silent("remote", |host| host.state = FleetHostState::Degraded)
+            .await;
+        let flip = updates.recv().await.unwrap();
+        assert_eq!(flip.host, "remote");
+        let third = flip.content_revision.unwrap();
+        assert!(third > second);
+
+        store.mutate_host("local", |_| {}).await;
+        let fourth = updates.recv().await.unwrap().content_revision.unwrap();
+        assert!(fourth > third);
+
+        // A mailbox notice reports the current stamp without moving it.
+        store.notify_mailbox("local", 9).await;
+        let mailbox = updates.recv().await.unwrap();
+        assert_eq!(mailbox.mailbox_revision, Some(9));
+        assert_eq!(mailbox.content_revision, Some(fourth));
+
+        // A restarted daemon's stamps continue above the old ones (they are
+        // seeded with the start time in microseconds).
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        let restarted = FleetStore::new();
+        restarted
+            .upsert_host(host("local", true, BTreeMap::new()))
+            .await;
+        assert!(restarted.snapshot_with_revisions(None, None).await.1["local"] > fourth);
     }
 
     #[tokio::test]
@@ -2229,6 +2790,7 @@ mod tests {
             request_id: "relay-1".into(),
             pane: pane.clone(),
             request: Box::new(NewRequest {
+                fyi: false,
                 allow_path_overlap: false,
                 decision: None,
                 user_authorized: false,
@@ -2255,8 +2817,13 @@ mod tests {
                 withdraw_reply_wakes: Vec::new(),
                 recipient_slot: None,
             }),
+            session: None,
         };
         let encoded = serde_json::to_string(&request).unwrap();
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&encoded).unwrap()["session"].is_null(),
+            "an unpinned send is the frame an older relay knows"
+        );
         let decoded: RelayRequest = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded.request_id(), "relay-1");
         match decoded {
@@ -2462,5 +3029,68 @@ mod fleet_key_tests {
         assert_eq!(back.request_id(), "r3");
         assert_eq!(FleetKey::Up.bytes(), "\u{1b}[A");
         assert_eq!(FleetKey::Enter.bytes(), "\r");
+    }
+}
+
+#[cfg(test)]
+mod decision_queue_validator_tests {
+    use super::*;
+    use crate::decision_queue::{assemble_queue, queue_token};
+
+    #[test]
+    fn an_unchanged_queue_is_answered_with_its_token_only() {
+        let queue = assemble_queue(&[], &[], Vec::new(), 100);
+        let full = FleetCommandResult::decision_queue_since(queue.clone(), None);
+        let token = full.decision_queue_token.clone().expect("a token");
+        assert!(full.decision_queue.is_some() && !full.decision_queue_unchanged);
+
+        let again = FleetCommandResult::decision_queue_since(queue.clone(), Some(&token));
+        assert!(again.accepted && again.decision_queue_unchanged);
+        assert!(
+            again.decision_queue.is_none(),
+            "an unchanged queue is not resent"
+        );
+        assert_eq!(again.decision_queue_token.as_deref(), Some(token.as_str()));
+        let wire = serde_json::to_string(&again).unwrap();
+        assert!(wire.len() < 200, "an unchanged reply stays tiny: {wire}");
+
+        let mut changed = queue;
+        changed.unavailable.push("reviews".into());
+        let fresh = FleetCommandResult::decision_queue_since(changed.clone(), Some(&token));
+        assert!(!fresh.decision_queue_unchanged && fresh.decision_queue.is_some());
+        assert_ne!(fresh.decision_queue_token, Some(token));
+        assert_eq!(fresh.decision_queue_token, queue_token(&changed));
+    }
+
+    #[test]
+    fn decision_queue_requests_stay_readable_both_ways() {
+        // An older controller sends no token; an older relay reads a new
+        // request and ignores the token (and sends the whole queue).
+        let old: RelayRequest = serde_json::from_value(serde_json::json!({
+            "kind": "decision_queue", "request_id": "r1", "limit": 100,
+        }))
+        .unwrap();
+        assert!(matches!(
+            old,
+            RelayRequest::DecisionQueue {
+                if_unchanged: None,
+                limit: 100,
+                ..
+            }
+        ));
+        let new = RelayRequest::DecisionQueue {
+            request_id: "r2".into(),
+            limit: 100,
+            if_unchanged: Some("dq1:abc".into()),
+        };
+        let value = serde_json::to_value(&new).unwrap();
+        assert_eq!(value["if_unchanged"], "dq1:abc");
+        let plain = serde_json::to_value(RelayRequest::DecisionQueue {
+            request_id: "r3".into(),
+            limit: 100,
+            if_unchanged: None,
+        })
+        .unwrap();
+        assert!(plain.get("if_unchanged").is_none());
     }
 }

@@ -2,8 +2,8 @@ use super::{
     ask_composer_starts_new_conversation, is_session_target, preview_position,
     selected_tree_target_from, watch_theme, App, CollaborationComposeTarget,
     CollaborationMailboxTab, Color, Frame, HintLevel, Line, MailboxHistoryScope, Modifier,
-    Paragraph, PreviewContent, PreviewMode, PreviewState, Rect, Span, Style, TopologyNodeRef,
-    TreeTarget, WatchScreen, WatchThemeSpec, WindowNode,
+    Paragraph, PreviewContent, PreviewMode, PreviewState, Rect, Span, Style, TopologyNodeKey,
+    TopologyNodeRef, TreeTarget, WatchScreen, WatchThemeSpec, WindowNode,
 };
 
 pub(super) fn render_footer(
@@ -49,16 +49,34 @@ pub(super) fn render_footer(
         ));
         spans.push(Span::raw("    "));
     }
-    if app.paneless_hidden > 0 {
+    if let Some(gap) = app.coverage_gap() {
         spans.push(Span::styled(
-            format!(
-                "+{} paneless (use --include-paneless to show)",
-                app.paneless_hidden
-            ),
+            gap,
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::DIM | Modifier::ITALIC),
+        ));
+        spans.push(Span::raw("    "));
+    }
+    let earlier = app.earlier_hidden();
+    if earlier > 0 {
+        spans.push(Span::styled(
+            format!("Earlier ({earlier}) · E shows"),
             theme
                 .dim_style()
                 .add_modifier(Modifier::DIM | Modifier::ITALIC),
         ));
+        spans.push(Span::raw("    "));
+    }
+    if app.watch_cfg.screen == WatchScreen::Topology {
+        let label = if app.paneless_hidden > 0 {
+            format!("P show {} paneless", app.paneless_hidden)
+        } else if app.watch_cfg.hide_paneless {
+            "P show paneless".into()
+        } else {
+            "P hide paneless".into()
+        };
+        spans.push(Span::styled(label, theme.dim_style()));
         spans.push(Span::raw("    "));
     }
     spans.extend([
@@ -472,9 +490,14 @@ fn render_preview_footer(
 
 fn selected_has_no_pane(app: &App, tree_targets: Option<&[TreeTarget]>) -> bool {
     if app.uses_tree() {
-        let node = tree_targets
-            .and_then(|targets| selected_tree_target_from(app, targets))
-            .and_then(|target| app.topology.find(&target.key));
+        let Some(target) = tree_targets.and_then(|targets| selected_tree_target_from(app, targets))
+        else {
+            return false;
+        };
+        if matches!(&target.key, TopologyNodeKey::Paneless { .. }) {
+            return true;
+        }
+        let node = app.topology.find(&target.key);
         let has_pane = match node {
             Some(TopologyNodeRef::Session(session)) => session
                 .active_window()

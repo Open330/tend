@@ -108,10 +108,8 @@ struct TendAttentionTracking: ViewModifier {
     private func openHumanPending() {
         guard let id = attention.pendingHumanMessageID else { return }
         attention.pendingHumanMessageID = nil
-        model.pendingOperatorMessageID = id
-        // Open the Inbox editor, not just its side bar: the message is
-        // shown there.
-        model.select(.inbox)
+        model.pendingYourTurnMessageID = id
+        model.showHome()
     }
 
     private func openPendingSwitch() {
@@ -195,6 +193,9 @@ struct TendAppNotificationsSection: View {
             }
         }
         .task { authorization = await TendUserNotifications.shared.authorization() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            Task { authorization = await TendUserNotifications.shared.authorization() }
+        }
     }
 
     @ViewBuilder

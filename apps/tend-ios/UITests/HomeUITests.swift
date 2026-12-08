@@ -111,7 +111,7 @@ final class HomeUITests: XCTestCase {
             }
         } else {
             app.navigationBars.buttons.firstMatch.tap()
-            app.tabBars.buttons["Hosts"].tap()
+            app.tabBars.buttons["Explore"].tap()
             XCTAssertTrue(app.buttons["hostRow"].firstMatch.waitForExistence(timeout: 10) || app.otherElements["hostRow"].firstMatch.waitForExistence(timeout: 1))
             attach(app, "hosts")
             app.buttons["hostRow"].firstMatch.tap()

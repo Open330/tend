@@ -260,6 +260,9 @@ already enforces env-beats-flag for the fields it covers).
 | `token`              | string  | unset (required with `token`/`public_read`) | `--dashboard-token` / `TEND_DASHBOARD_TOKEN` |
 | `allow_public`       | bool    | `false`            | `--allow-public` / `TEND_DASHBOARD_ALLOW_PUBLIC`                |
 | `pane_cache_ttl_ms`  | u64     | `2000`             | (TOML only)                                                     |
+| `work_projects`     | array of strings | `[]` | (TOML only, see [Approved project folders](#approved-project-folders)) |
+| `remote_mcp`         | bool    | `false`            | (TOML only, see [REMOTE_MCP.md](REMOTE_MCP.md)) |
+| `allow_session_followup` | bool | `false`         | (TOML only) lets an `operate` device send a follow-up to one existing session (`POST /api/device/followup`, see [REMOTE_MCP.md § Follow-ups](REMOTE_MCP.md#follow-ups)) |
 
 ## How "global" works
 
@@ -422,6 +425,15 @@ its waiting agents (from the Fleet snapshot); that mailbox read carries only
 the newest messages, so when it is full the section says older questions
 may be missing. A host that is not online is listed with its state.
 
+Polling readers (every Home, `/api/decisions`, the push sender and the Mac
+app) all read a remote queue through the host's one relay connection.
+That connection keeps the last queue it read for each page size with the
+token the relay sent (`decision_queue_token`, a hash of the queue's JSON)
+and sends it back as `if_unchanged`; a relay that still reads the same
+queue answers `decision_queue_unchanged` without it, and the controller
+hands its callers the queue it kept. An older relay ignores the token and
+sends the queue, which is then not kept.
+
 A question on a **control-mode** Fleet host can be answered from the page:
 tend reads the request back from that host and answers only if it is
 addressed to the operator console (otherwise a Fleet reply would be sent as
@@ -454,8 +466,8 @@ the Mac app:
   with `{"answer": "…", "declined": false, "host": "…"}` (`host` only for a
   question on another Fleet host). Only requests addressed to the operator
   console can be answered, once.
-- a result to review: **Accept**, or an option or **Return…** to open the
-  note, then **Accept** or **Return** (needs a note); **Withdraw** is in the
+- a result to review: **Accept result**, or an option or **Return…** to open the
+  note, then **Accept result** or **Return** (needs a note); **Withdraw** is in the
   card's `…` menu — `POST /api/decisions/reviews/{id}` with
   `{"disposition": "accepted" | "returned" | "withdrawn", "note": "…",
   "option": "…", "host": "…"}` (`host` only for an item on another Fleet
@@ -465,7 +477,53 @@ the Mac app:
 Both are control routes: the token, or an operator session with the CSRF
 proof (`Origin` = the public URL and `X-Tend-Operator: 1`); a viewer gets
 403. A repeated identical request changes nothing; a different decision on
-something already decided (another disposition, option or note) is a 409. The review disposition records
+something already decided (another disposition, option or note) is a 409.
+
+Both also take `"submission"` (a UUID) and `"generation"` (the item's
+`generation` from the queue), `decision_submission_v1`, which Home and the
+iOS app send so a decision survives a bad connection. The client makes one
+key per decision and sends it unchanged with every retry of that decision;
+an edited answer gets a new key. The key and the authenticated sender (a
+device id, an OIDC issuer and subject, or the token) are recorded with the
+decision itself, in the same store transaction that checks the generation,
+on the host that holds the item: a retry is the same key, sender and
+content, and is answered `recorded` without a second reply to the asker;
+anything else already recorded is someone's decision. Every keyed answer
+carries a `receipt`: `recorded`; `answered_elsewhere` (409: someone decided
+first, with what they recorded and who, nothing of this one kept, even when
+the words are the same); `recorded_earlier` (409: the same sender's earlier
+submission under another key); `changed` (409: the asker added to the
+question since, listed in the queue entry's `updates`, or the review
+generation differs; nothing recorded). With no receipt for its key (no
+answer, a 5xx, an empty 2xx) the client keeps the draft and the key and
+offers to send again. The same key and sender with another decision is a
+422. Over Fleet the host checks the key itself when its relay advertises
+`fleet_decision_submission_v1` (only over a daemon with
+`decision_submission_v1`); a keyed decision for an older host is refused
+(409, nothing sent), and an unkeyed one is decided as before. A
+notification's Answer button decides only a question nobody added to
+since it was asked; otherwise it opens the app. A paired device sees
+`decision_submission` in `GET /api/device`'s `features`.
+
+A keyed decision also survives a relaunch, `decision_submission_check_v1`.
+Before sending, Home (in `localStorage`) and the iOS app (in a file in
+Application Support) keep `{key, decision id, generation, draft}`, scoped to
+the signed-in identity (an account, a token by a hash, or a paired device)
+and the dashboard; a receipt removes it. Reopened with one still kept, the
+client asks `POST /api/decisions/submissions` with
+`{"kind": "request"|"review", "id", "host"?, "submission", "generation"?}`,
+which reads the item's own record and writes nothing: `recorded` (shown as
+"Recorded earlier"), `recorded_earlier` / `answered_elsewhere` as above,
+`pending` (nothing recorded at that generation: "Still pending — send
+again", the draft back in its card), `changed` (the item changed: the draft
+comes back, and sending it is a new decision under a new key), `gone`, or
+`unknown` (a Fleet host's lists did not say). It answers even after the item
+left Your turn; a review item on a Fleet host is found in its queue, then
+its history. Nothing is ever sent again on its own: only the person's Send
+again sends the same submission. Sign-out, lost access or another identity
+on that browser or device clears what was kept. A paired device sees
+`decision_submission_check` in `features`.
+The review disposition records
 `web:<email>` (or `web:token`) as its actor, and every web decision is
 written as one JSON line, with the signed-in account's issuer and subject,
 to `$XDG_DATA_HOME/tend/dashboard-decisions.jsonl`
@@ -549,15 +607,23 @@ Home's lanes are computed in tendd, once for every client
   prompt (600 characters, Markdown marks dropped, as the Mac's review shows
   it), and `result`, the agent's last response or else its recap, cut to
   4,000 characters with `result_truncated` set when it was cut.
+- **FYI.** A question its asker declared FYI (`attention: "fyi"`) is not
+  in Your turn: it is in `lanes.fyi`, outside `your_turn` and every badge.
+  `POST /api/decisions/seen {request_id, host?}` marks one seen (on a Fleet
+  host through `fleet_decision_seen_v1`): it leaves every client's list and
+  history shows it seen. A decision is refused with 409. See
+  [REVIEW.md](REVIEW.md#decide-or-fyi).
 - **Backlog.** Queued Work that is not running is listed in `backlog`.
 - **Counts.** `counts` holds the numbers every client shows, one meaning
   each (`apps/shared/Design/COUNTS.md`): `your_turn` (Your turn's header
-  and the badge, without questions nobody can answer), `actionable`,
+  and the badge: decisions only, without questions nobody can answer and
+  without FYIs), `fyi` (the FYIs in `lanes.fyi`, never a badge), `actionable`,
   `cant_answer` (at least as many as listed, a host's exact count when it
   has one), `in_progress`, `finished` (not set aside with Looks Good),
   `finished_shown` (Finished's header: its main list only),
-  `finished_older` and `finished_stale` (its "N older" and "N idle over a
-  week" rows, by each unit's `age_group` from its last turn), `reviewed`, and `coverage` (of the decision queues: `complete` only when
+  `finished_older` and `finished_stale` (by each unit's `age_group` from
+  its last turn), `finished_earlier` (their sum: the one "Earlier" row for
+  everything idle over a day), `reviewed`, and `coverage` (of the decision queues: `complete` only when
   every host has a queue read whole for every kind). All are totals before
   a client's own filter. `/api/device/home` carries the same `counts`,
   uncut, and `reviewed_marks`. A lane's own `count` stays as before for older clients.
@@ -595,7 +661,52 @@ set to work is still found; one that left the board (its agent gone, or
 regrouped into another unit) answers 404, and the words stay sent without a
 record. A page never sends again because a record failed.
 
+### A task after Accept result
+
+Accepting a task's **newest** result closes the task (`work_accept_done_v1`):
+the acceptance and the closure are recorded in one transaction, tendd marks
+the Work `done`, and the decided item carries `work_close` (`done`, or
+`left_open` with the reason: a newer result was filed, a newer pipeline run
+started, or this host has no record of the task). An older result is
+accepted without closing anything; a request from an agent's pane never
+closes a task. Finished shows the decided card with **Create PR…** and
+**Clean up…** for this host's task:
+
+- `POST /api/tasks/{workspace}/{work}/pr` with `{"dry_run": true}` answers
+  what `tend work pr --dry-run --json` prints: the task's branch, the base,
+  the remote and its URL, the commit count, whether changes are uncommitted,
+  an already open PR, or why Create PR is not available (no branch of its
+  own: in "Use this checkout" mode on the branch it started from, that branch
+  can be the person's main), and a `token`. `{"token": "…"}` pushes that
+  branch to that remote (never forced) and runs `gh pr create`, then links the
+  PR on the task. A plan that changed since the preview answers 409.
+- When the task's changes are uncommitted, the PR preview carries `commit`:
+  the task's title as the message, the `files` it would commit (only paths
+  that changed since the task's `start_snapshot` and had no changes when the
+  task started), what it leaves out and why (`left_out`), and its own
+  `token`. `POST /api/tasks/{workspace}/{work}/commit` with `{"token": "…"}`
+  commits exactly the tree that preview showed on the task's branch, only
+  while the branch is still where it was, and leaves the working tree alone.
+  Git hooks do not run for it. Preview Create PR again afterwards.
+- `POST /api/tasks/{workspace}/{work}/cleanup`: the same two steps for
+  closing the agent panes tend launched for the task (each pane's ownership is
+  checked again right before it closes; panes a person opened are kept) and
+  removing the task's worktree with `git worktree remove`, only when tend's
+  receipt still marks it, it has no changes, tracked or untracked, and no other
+  pane is in it. The branch and its commits stay.
+
+Both are control writes (the token, or an operator session with the CSRF
+proof), audited when they act. A phone with `operate` reaches the same
+under `/api/device/tasks/{workspace}/{work}/…` (`task_finish` in
+`features`); a deciding phone gets 403.
+
 ## Paired devices
+
+A remote MCP client (a ChatGPT or Claude.ai custom connector) pairs the
+same way and appears here with platform `mcp`; it may also be granted
+**`read`** (decisions only, no answers). Every device scope may also read
+`GET /api/device/hosts`: each host's name, reachability, version and agent
+counts by state, nothing about any agent. See [REMOTE_MCP.md](REMOTE_MCP.md).
 
 A phone (the Tend app for iPhone and iPad) does not use the dashboard
 token or an operator sign-in. It gets **its own credential**, with one of
@@ -624,15 +735,14 @@ two scopes:
   `POST /api/device/home/reviewed` `{"id", "review_key"}` marks one Looks
   Good exactly as Home's `/api/home/reviewed` does: the unit must be on
   the board tendd builds now with that key (else 404, or 409 when it
-  changed since), the record names the device, and the audit says so. A device only shows the
-  backlog: starting a planned Work names an existing Work, which only the
-  operator routes do. `GET /api/device` lists what the dashboard serves the
-  device in `features` (`home` always, `capture` and `work` when Fleet
-  runs). It also serves
+  changed since), the record names the device, and the audit says so. **Open
+  task on dashboard** links to the exact planned task card on the operator
+  dashboard. Starting an existing task still requires operator access. `GET /api/device` lists what the dashboard serves the
+  device in `features` (`home` and `task_finish` always, `capture` and
+  `work` when Fleet runs). It also serves
   starting new work, which runs agents with permissions bypassed:
   `GET /api/device/work-options?host=…` (whether `allow_work_start` is on,
-  the host's pipelines by name, and the project folders its agents already
-  work in) and `POST /api/device/work` `{"idempotency_key": "<uuid>",
+  the host's pipelines by name, and its [approved project folders](#approved-project-folders)) and `POST /api/device/work` `{"idempotency_key": "<uuid>",
   "host", "project", "pipeline", "request"}`:
   - **New work only.** The dashboard mints the Work id (`phone-MMDD-…`) and
     launches with `new_only`, which tendd refuses for an id that exists.
@@ -655,6 +765,18 @@ two scopes:
     nothing starts (503). A result line follows.
   `started` means the Run was registered; its agents launch shortly after,
   as for any `tend work up`.
+- With `[dashboard] allow_session_followup = true` (else 501), `POST
+  /api/device/followup` `{"host", "session_id", "text", "idempotency_key":
+  "<uuid>"}` sends more work to one existing session, and `GET
+  /api/device/followup/{id}` reads it back (`features` lists `followup`).
+  It is queued for that exact session and handed to its host's
+  collaboration mailbox (an operator message pinned to `session:<id>`) only
+  when the session is idle; the host delivers it like any operator message.
+  Answers: `delivered` (200), `accepted` with a `phase` (202), `unknown`
+  (202; it may have reached the host, which cannot confirm), or `failed`
+  with a `reason` (409; `session_ended` and `session_replaced` carry
+  `handoff` guidance and are never re-routed). States, limits and audit
+  lines are in [REMOTE_MCP.md § Follow-ups](REMOTE_MCP.md#follow-ups).
 
 Every operator route refuses a device token of either scope as it would
 refuse no credential at all: no `/api/fleet`, pane output or input, Fleet
@@ -665,14 +787,26 @@ Pairing is shaped like the OAuth device authorization grant (RFC 8628),
 with tend's own endpoints: no secret passes through a link, the clipboard
 or another app.
 
-1. The app sends `POST /auth/devices/request` `{"name": "…", "platform":
+1. On a dashboard you operate, open **Settings → Pair a phone**. On the
+   phone, open Tend and select **Scan connection QR code** to scan it in
+   the app. The QR code contains just the dashboard address. You can also
+   enter it manually.
+   Use the dashboard's HTTPS address on a network your phone can reach.
+   The default local address is reachable only on the host. See
+   [Public bind with token-protected reads](#public-bind-with-fully-token-protected-reads-lan--vpn)
+   for the bind and access settings. Serve the phone-facing address over
+   trusted HTTPS.
+   The phone then sends `POST /auth/devices/request` `{"name": "…", "platform":
    "ios"}` and gets `{device_code, user_code, expires_in, interval}`. It
-   keeps the device code and shows the user code (`BCDF-GHJK`).
+   reports address and connection errors before it shows a code. It keeps
+   the device code and shows the user code (`BCDF-GHJK`). New dashboards
+   also return `work_start` so the phone can preview whether task starts
+   are enabled.
    It may add `"scope": "operate"` to ask for hosts and new work; anything
    else asks for `decide`.
-2. An operator opens **Manage access…** in Settings and types the code
-   under **Devices**. The dashboard first looks it up without granting
-   anything (`POST /api/devices/lookup` `{"user_code": "…"}`: the name,
+2. Enter the code in the dashboard's pairing dialog. The dashboard first
+   looks it up and shows the requested scope and whether an operating
+   device can start tasks. The lookup grants nothing (`POST /api/devices/lookup` `{"user_code": "…"}`: the name,
    platform, requested scope and when it asked), then the operator approves
    that request (`POST /api/devices/approve` `{"user_code": "…", "scope":
    "decide" | "operate"}`). For a device that asked for `operate`, the
@@ -724,6 +858,26 @@ Paired devices are stored in SQLite at
 the device id, name, platform, who approved it, the times, and the SHA-256
 of its token, never the token. The file is created when the first device
 pairs. `/api/access` reports `capabilities.device_pairing`.
+
+### Approved project folders
+
+On the host that should run tasks, add existing absolute folder paths to
+the operator's Tend config. A running agent is optional.
+
+```toml
+[dashboard]
+allow_work_start = true
+work_projects = ["/home/you/projects/example"]
+```
+
+Restart tendd after changing the dashboard host's config. On an online
+control-mode Fleet host, set `work_projects` in the config used by the
+host's `tend work options --json`. The dashboard host's
+`allow_work_start` setting controls whether phones can launch. Phone team
+launches also need a configured pipeline on the selected host.
+Registered folders appear first in the project picker, followed by
+folders discovered from existing agents. If the list is empty, use
+**Refresh projects** in the phone's task composer after registering a folder.
 
 ### Push notifications (iOS)
 

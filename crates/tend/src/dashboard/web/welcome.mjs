@@ -9,6 +9,7 @@
 // into a return address.
 
 import { renderLanding } from "./landing.mjs";
+import { reviewReturnTarget } from "./needs-model.mjs";
 import { consumeToken, DEFAULT_RETURN, normalizeLogin, safeReturnTo, signInHref, signOut, TOKEN_KEY } from "./sign-in.mjs";
 
 function storedToken() {
@@ -45,6 +46,7 @@ export async function start() {
   renderLanding(document.getElementById("landing"), {
     login,
     tokenRejected: Boolean(storedToken()),
+    reviewLink: Boolean(reviewReturnTarget(back)),
     actions: {
       signIn: () => window.location.assign(signInHref(login, back)),
       signOut,

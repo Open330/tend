@@ -4,20 +4,24 @@
 //! | --- | --- | --- |
 //! | `POST /auth/devices/request` | a device | a device code (secret) and a user code (shown) |
 //! | `POST /auth/devices/token` | the device holding the device code | pending, or its token once approved |
+//! | `POST /api/devices/pairing-qr` | operator | the QR matrix for a dashboard HTTPS origin |
 //! | `POST /api/devices/lookup` | operator | the request with this user code, granting nothing |
 //! | `POST /api/devices/approve` | operator | approve the request with this user code, granting a scope up to what it asked |
 //! | `GET /api/devices` | operator | paired devices |
 //! | `POST /api/devices/{id}/remove` | operator | unpair one |
 //! | `POST /api/devices/remove-all` | operator | unpair every device |
-//! | `POST /api/devices/{id}/limit` | operator | limit a device to deciding, keeping it paired |
+//! | `POST /api/devices/{id}/limit` | operator | limit a device to deciding (never widening a `read` one), keeping it paired |
 //! | `GET /api/device` | that device | who it is |
 //! | `POST /api/device/forget` | that device | unpair itself (sign out) |
+//! | `GET /api/device/hosts` | that device, any scope | hosts' names, reachability, versions and agent counts by state |
 //! | `POST /api/device/push` | that device | register its APNs token for notifications |
 //! | `POST /api/device/push/remove` | that device | drop that registration |
 //! | `GET /api/device/fleet` | that device, `operate` | the Fleet snapshot, cut down |
 //! | `POST /api/device/capture` | that device, `operate` | one agent's recent output |
 //! | `GET /api/device/work-options` | that device, `operate` | a host's pipelines and projects |
 //! | `POST /api/device/work` | that device, `operate` | start new work (create-only) |
+//! | `POST /api/device/followup` | that device, `operate` | a follow-up to one existing session (`allow_session_followup`) |
+//! | `GET /api/device/followup/{id}` | that device, `operate` | one of its follow-ups: `accepted`, `delivered` or `failed` |
 //! | `POST /api/device/home/reviewed` | that device, `operate` | Looks Good on a finished unit, checked against the board |
 //!
 //! The decision routes accept a device token through the dashboard's
@@ -81,6 +85,10 @@ pub(in crate::dashboard) fn admin_routes() -> Router<AppState> {
     Router::new()
         .route("/api/devices", get(list))
         .route(
+            "/api/devices/pairing-qr",
+            post(pairing_qr).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
             "/api/devices/lookup",
             post(lookup).layer(DefaultBodyLimit::max(1024)),
         )
@@ -99,6 +107,9 @@ pub(in crate::dashboard) fn device_routes(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/api/device", get(whoami))
         .route("/api/device/forget", post(forget))
+        // The read-safe hosts summary: any scope (`operate` also has the
+        // full cut-down snapshot at `/api/device/fleet`).
+        .route("/api/device/hosts", get(super::operate::hosts))
         .route(
             "/api/device/push",
             post(push_register).layer(DefaultBodyLimit::max(1024)),
@@ -136,6 +147,12 @@ pub(in crate::dashboard) fn operate_routes(state: AppState) -> Router<AppState> 
             "/api/device/capture",
             post(super::operate::capture).layer(DefaultBodyLimit::max(1024)),
         )
+        // A follow-up to one existing session (`allow_session_followup`).
+        .route(
+            "/api/device/followup",
+            post(super::followup::send).layer(DefaultBodyLimit::max(32 * 1024)),
+        )
+        .route("/api/device/followup/{id}", get(super::followup::get))
         .route(
             "/api/device/work-options",
             get(super::operate::work_options),
@@ -144,10 +161,31 @@ pub(in crate::dashboard) fn operate_routes(state: AppState) -> Router<AppState> 
             "/api/device/work",
             post(super::operate::work).layer(DefaultBodyLimit::max(16 * 1024)),
         )
+        .route(
+            "/api/device/task-preview",
+            post(super::super::task_start::preview).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/device/task-start",
+            post(super::super::task_start::device_start).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         // Looks Good on a finished unit, as Home's operator route does it.
         .route(
             "/api/device/home/reviewed",
             post(super::super::home::reviewed_handler).layer(DefaultBodyLimit::max(1024)),
+        )
+        // Create PR and Clean up on an accepted task (C2-C).
+        .route(
+            "/api/device/tasks/{workspace}/{work}/pr",
+            post(super::super::task_finish::pr).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/api/device/tasks/{workspace}/{work}/commit",
+            post(super::super::task_finish::commit).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/api/device/tasks/{workspace}/{work}/cleanup",
+            post(super::super::task_finish::cleanup).layer(DefaultBodyLimit::max(1024)),
         )
         .layer(middleware::from_fn_with_state(state.clone(), operate_only))
         .layer(middleware::from_fn_with_state(state, device_only))
@@ -194,6 +232,56 @@ struct RequestBody {
     scope: String,
 }
 
+#[derive(Deserialize)]
+struct PairingQr {
+    origin: String,
+}
+
+async fn pairing_qr(State(state): State<AppState>, Json(body): Json<PairingQr>) -> Response {
+    if state.config.token.is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Ok(origin) = url::Url::parse(&body.origin) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let reachable_address = match origin.host() {
+        Some(url::Host::Domain(host)) => {
+            let host = host.trim_end_matches('.');
+            host != "localhost" && !host.ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(ip)) => !ip.is_loopback() && !ip.is_unspecified(),
+        Some(url::Host::Ipv6(ip)) => {
+            !ip.is_loopback()
+                && !ip.is_unspecified()
+                && !ip
+                    .to_ipv4_mapped()
+                    .is_some_and(|ip| ip.is_loopback() || ip.is_unspecified())
+        }
+        None => false,
+    };
+    if origin.scheme() != "https"
+        || !reachable_address
+        || !origin.username().is_empty()
+        || origin.password().is_some()
+        || origin.path() != "/"
+        || origin.query().is_some()
+        || origin.fragment().is_some()
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let address = origin.origin().ascii_serialization();
+    let Ok(code) = qrcode::QrCode::new(address.as_bytes()) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let width = code.width();
+    let modules: Vec<_> = code
+        .into_colors()
+        .into_iter()
+        .map(|color| color == qrcode::Color::Dark)
+        .collect();
+    Json(json!({ "address": address, "width": width, "modules": modules })).into_response()
+}
+
 async fn request(State(state): State<AppState>, body: Bytes) -> Response {
     if state.config.token.is_none() {
         return error(StatusCode::NOT_FOUND, "device pairing is unavailable");
@@ -218,6 +306,7 @@ async fn request(State(state): State<AppState>, body: Bytes) -> Response {
             "user_code": format!("{}-{}", &user_code[..4], &user_code[4..]),
             "expires_in": expires_in,
             "interval": interval,
+            "work_start": state.config.allow_work_start,
         })),
     )
         .into_response()
@@ -370,8 +459,28 @@ async fn approve(State(state): State<AppState>, headers: HeaderMap, body: Bytes)
 }
 
 async fn list(State(state): State<AppState>) -> Response {
-    Json(json!({ "devices": state.devices.list(), "push": state.push.operator_view() }))
-        .into_response()
+    Json(json!({
+        "devices": state.devices.list(),
+        "push": state.push.operator_view(),
+        "remote_mcp": remote_mcp_view(&state),
+    }))
+    .into_response()
+}
+
+/// For the Access page's card that connects a cloud assistant: whether remote
+/// MCP is on and its `/mcp` URL, or whether this dashboard could turn it
+/// on (`eligible`). Operator-only, like the rest of this list.
+fn remote_mcp_view(state: &AppState) -> serde_json::Value {
+    match &state.config.remote_mcp_origin {
+        Some(origin) => {
+            json!({ "enabled": true, "url": format!("{origin}/mcp"), "eligible": true })
+        }
+        None => json!({
+            "enabled": false,
+            "url": null,
+            "eligible": state.config.remote_mcp_candidate_origin().is_some(),
+        }),
+    }
 }
 
 async fn unpair(state: &AppState, id: &str, by: serde_json::Value) -> Response {
@@ -433,13 +542,29 @@ async fn whoami(
     Extension(device): Extension<DeviceAuth>,
 ) -> Response {
     // What an `operate` device can use here beyond the hosts.
-    let mut features: Vec<&str> = Vec::new();
+    // Answers and review decisions take a submission key and the item's
+    // generation, with a receipt back (`decision_submission_v1`).
+    // A kept submission is checked without resending it
+    // (`decision_submission_check_v1`, POST /api/decisions/submissions).
+    let mut features: Vec<&str> = if device.scope == Scope::Read {
+        Vec::new()
+    } else {
+        vec!["decision_submission", "decision_submission_check"]
+    };
     if device.scope == Scope::Operate {
         // Home's board (GET /api/device/home), the Mac's lanes for the app.
         features.push("home");
+        // Create PR and Clean up on this host's accepted tasks (C2-C).
+        features.push("task_finish");
         if state.fleet.is_some() {
             features.extend(["capture", "work"]);
+            // A follow-up to an existing session (POST /api/device/followup).
+            if state.config.allow_session_followup {
+                features.push("followup");
+            }
         }
+    } else {
+        features.push("home_turn");
     }
     Json(json!({
         "device": { "id": device.id, "name": device.name },
@@ -593,15 +718,22 @@ async fn limit(
 ) -> Response {
     match state.devices.limit(&id) {
         Ok(true) => {
+            // `decide`, or `read` for a device that could already do less.
+            let scope = state
+                .devices
+                .list()
+                .into_iter()
+                .find(|device| device.id == id)
+                .map_or(Scope::Decide, |device| device.scope);
             audit(
                 &state,
                 json!({
                     "by": approved_by(&state, &headers), "action": "device_limited",
-                    "id": id, "scope": Scope::Decide, "status": 200,
+                    "id": id, "scope": scope, "status": 200,
                 }),
             )
             .await;
-            Json(json!({ "limited": id, "scope": Scope::Decide })).into_response()
+            Json(json!({ "limited": id, "scope": scope })).into_response()
         }
         Ok(false) => error(StatusCode::NOT_FOUND, "no such device"),
         Err(e) => {

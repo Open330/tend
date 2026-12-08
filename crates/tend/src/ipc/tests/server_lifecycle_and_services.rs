@@ -411,6 +411,8 @@ async fn client_disconnect_before_response_is_clean_handler_exit() {
     let store = Store::shared();
     let (_stopping_tx, stopping_rx) = watch::channel(false);
     let ctx = crate::ipc::dispatch::ServerCtx {
+        #[cfg(feature = "dashboard")]
+        home_state: None,
         store,
         backend: default_backend(),
         backends: vec![default_backend()],
@@ -1183,6 +1185,7 @@ async fn hello_returns_capabilities_and_negotiated_protocol() {
     assert!(caps.contains(&"ask_conversations_v1"));
     assert!(caps.contains(&"ask_send_new_v1"));
     assert!(caps.contains(&"ask_providers_v1"));
+    assert!(caps.contains(&"ask_agy_v1"));
     assert!(caps.contains(&"ask_provider_default_v1"));
     assert!(caps.contains(&"work_compose_v1"));
     assert!(caps.contains(&"ask_one_shot_v1"));
@@ -1440,10 +1443,35 @@ async fn ask_status_reports_the_explicit_runtime_grant() {
     let dir = tempdir().unwrap();
     let sock = dir.path().join("tend-ask-status.sock");
     let store = Store::shared();
-    let server = Server::new(sock.clone(), store);
+    let ask = crate::ask::AskStore::in_memory(crate::ask::AskOptions {
+        permission_mode: crate::config::AskPermissionMode::Plan,
+        ..crate::ask::AskOptions::default()
+    });
+    let server = Server::new(sock.clone(), store).with_ask(ask);
     let (tx, rx) = broadcast::channel(1);
     let handle = tokio::spawn(async move { server.run(rx).await.unwrap() });
     wait_for_socket(&sock).await;
+
+    let status = raw_call(
+        &sock,
+        &serde_json::json!({"protocol": crate::ipc::PROTOCOL_VERSION, "kind": "ask_status"}),
+    )
+    .await;
+    assert_eq!(status["ask_permission_mode"], "plan");
+    assert!(status["ask_runtime_id"].as_str().is_some());
+    let rejected = raw_call(
+        &sock,
+        &serde_json::json!({
+            "protocol": crate::ipc::PROTOCOL_VERSION, "kind": "ask_send_checked",
+            "runtime_id": uuid::Uuid::nil(), "provider": "claude", "prompt": "Check the status"
+        }),
+    )
+    .await;
+    assert_eq!(rejected["ok"], false);
+    assert!(rejected["error"]
+        .as_str()
+        .unwrap()
+        .contains("daemon changed"));
 
     let client = Client::new(sock);
     assert!(!client.ask_status().await.unwrap());
@@ -2160,9 +2188,19 @@ async fn ask_providers_lists_every_provider_and_follows_the_selection() {
     let providers = client.ask_providers().await.unwrap();
     let ids: Vec<&str> = providers.iter().map(|info| info.id.as_str()).collect();
     assert_eq!(ids, crate::ask::supported_agents());
-    assert!(providers[0].selected);
-    assert_eq!(providers[2].model.as_deref(), Some("claude-sonnet-5"));
-    assert_eq!(providers[3].model.as_deref(), Some("gpt-5"));
+    let provider = |id| providers.iter().find(|info| info.id == id).unwrap();
+    assert!(provider("claude").selected);
+    assert_eq!(
+        provider("anthropic").model.as_deref(),
+        Some("claude-sonnet-5")
+    );
+    assert_eq!(provider("openai").model.as_deref(), Some("gpt-5"));
+    let agy = provider("agy");
+    assert_eq!(agy.engine, "agy");
+    assert_eq!(agy.executable.as_deref(), Some("agy"));
+    assert!(agy.credential_env.is_empty());
+    assert!(!agy.credential_required);
+    assert_eq!(client.ask_agent(Some("agy")).await.unwrap(), "agy");
 
     assert_eq!(client.ask_agent(Some("openai")).await.unwrap(), "openai");
     let providers = client.ask_providers().await.unwrap();
@@ -2322,15 +2360,11 @@ async fn ask_provider_add_and_remove_compose_the_list_over_the_wire() {
     }
     let providers = client.ask_providers().await.unwrap();
     let ids: Vec<&str> = providers.iter().map(|info| info.id.as_str()).collect();
-    let mut expected = vec![
-        "anthropic-personal",
-        "anthropic-work",
-        "claude",
-        "codex",
-        "anthropic",
-        "openai",
-    ];
-    expected.push("apple");
+    let expected = [
+        &["anthropic-personal", "anthropic-work"][..],
+        crate::ask::supported_agents(),
+    ]
+    .concat();
     assert_eq!(
         ids, expected,
         "composed instances lead, then the built-ins they do not cover"
@@ -2581,6 +2615,7 @@ async fn decision_history_lists_tends_closures_only_when_asked() {
     closed.system_ask = Some(SystemAskState {
         subject_session: "a".into(),
         covers: Vec::new(),
+        start: None,
         closed: Some(SystemAskClosure {
             reason: SystemAskCloseReason::Stale,
             at: time::OffsetDateTime::now_utc(),
@@ -2690,6 +2725,7 @@ async fn review_items_round_trip_over_ipc() {
             label: Some("impl".into()),
         },
         decision: Some(crate::decision::Decision {
+            deadline: None,
             needed: Some("merge or hold?".into()),
             options: vec!["merge".into(), "hold".into()],
             recommendation: Some("merge".into()),
@@ -2817,6 +2853,71 @@ async fn swap_accounts_returns_configured_metadata_even_when_jobs_are_halted() {
     assert!(!serde_json::to_string(&accounts)
         .unwrap()
         .contains("private"));
+    tx.send(()).unwrap();
+    handle.await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn work_edit_checkout_requires_the_operator_over_ipc() {
+    use crate::work::{WorkCheckout, WorkEdit, WorkIdentity};
+
+    let dir = tempdir().unwrap();
+    let sock = dir.path().join("tend-checkout-declarer.sock");
+    let store = Store::shared();
+    let backend =
+        CountingPaneBackend::new(HostKind::Tmux, vec![pid_pane("%77", std::process::id())]);
+    let server = Server::new(sock.clone(), store.clone()).with_backends(vec![backend]);
+    let (tx, rx) = broadcast::channel(1);
+    let handle = tokio::spawn(async move { server.run(rx).await.unwrap() });
+    wait_for_socket(&sock).await;
+    let client = Client::new(sock);
+    let path = dir.path().display().to_string();
+    let checkout = WorkCheckout {
+        selected: path.clone(),
+        path,
+        ..WorkCheckout::default()
+    };
+    let edit = WorkEdit {
+        checkout: Some(checkout.clone()),
+        create_only: true,
+        ..WorkEdit::default()
+    };
+    let operator = WorkIdentity::new("web", "TASK-OPERATOR");
+    assert!(!client.task_start_needs_daemon().await.unwrap());
+    let record = client.work_edit(&operator, &edit).await.unwrap();
+    assert_eq!(record.plan.unwrap().checkout, Some(checkout));
+
+    store
+        .apply(&AgentEvent::Started {
+            id: AgentId {
+                tmux_socket: None,
+                kind: AgentKind::ClaudeCode,
+                session_id: "checkout-declarer-worker".into(),
+                surface: None,
+                pane: Some("%77".into()),
+                cwd: None,
+            },
+            at: OffsetDateTime::now_utc(),
+        })
+        .await;
+    let agent = WorkIdentity::new("web", "TASK-AGENT");
+    assert!(client.task_start_needs_daemon().await.unwrap());
+    let error = client.work_edit(&agent, &edit).await.unwrap_err();
+    assert!(error.to_string().contains("only the person"), "{error}");
+    assert!(client.work_record_show(&agent).await.is_err());
+    let planned = client
+        .work_edit(
+            &agent,
+            &WorkEdit {
+                prompt: Some("A regular agent-authored Work plan".into()),
+                ..WorkEdit::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(planned.plan.unwrap().checkout.is_none());
+
     tx.send(()).unwrap();
     handle.await.unwrap();
 }
@@ -3077,12 +3178,16 @@ async fn a_fleet_review_decision_is_applied_exactly_or_reported_as_it_stands() {
         }),
     };
     let item = client.review_create(&new("one")).await.unwrap();
-    let dispose = |disposition, option: Option<&str>, note: Option<&str>| FleetReviewDispose {
-        id: item.id.clone(),
-        disposition,
-        by: "web:op@example.com".into(),
-        option: option.map(str::to_owned),
-        note: note.map(str::to_owned),
+    let dispose = |disposition: DispositionKind, option: Option<&str>, note: Option<&str>| {
+        FleetReviewDispose {
+            generation: None,
+            submission: None,
+            id: item.id.clone(),
+            disposition: disposition.into(),
+            by: "web:op@example.com".into(),
+            option: option.map(str::to_owned),
+            note: note.map(str::to_owned),
+        }
     };
 
     // An option the item does not offer changes nothing.
@@ -3122,6 +3227,8 @@ async fn a_fleet_review_decision_is_applied_exactly_or_reported_as_it_stands() {
         assert!(matches!(outcome, Outcome::Conflict { .. }), "{outcome:?}");
     }
     let missing = FleetReviewDispose {
+        generation: None,
+        submission: None,
         id: "rv_nope".into(),
         ..accept
     };
@@ -3679,5 +3786,417 @@ async fn fleet_keep_and_close_record_the_person_and_their_controller() {
         })
     );
     tx.send(()).unwrap();
+    handle.await.unwrap();
+}
+
+/// A keyed decision (`decision_submission_v1`) has IPC kinds of its own: a
+/// daemon that predates them refuses the request before dispatch, never
+/// replying or disposing without the generation and key checks.
+#[tokio::test]
+async fn keyed_decisions_use_kinds_an_older_daemon_refuses() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("old-daemon.sock");
+    let listener = crate::transport::Listener::bind(&socket).unwrap();
+    // An older daemon: hello, then `unknown variant` for any kind it lacks.
+    let old = tokio::spawn(async move {
+        let mut kinds = Vec::new();
+        for _ in 0..2 {
+            let stream = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            reader
+                .get_mut()
+                .write_all(b"{\"ok\":true,\"protocol\":6,\"capabilities\":[]}\n")
+                .await
+                .unwrap();
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            let kind = serde_json::from_str::<serde_json::Value>(&line).unwrap()["kind"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let known = ["collaboration_reply", "review_dispose"].contains(&kind.as_str());
+            let answer = if known {
+                b"{\"ok\":true}\n".to_vec()
+            } else {
+                format!("{{\"ok\":false,\"error\":\"bad request: unknown variant `{kind}`\"}}\n")
+                    .into_bytes()
+            };
+            reader.get_mut().write_all(&answer).await.unwrap();
+            kinds.push(kind);
+        }
+        kinds
+    });
+    let client = Client::new(socket);
+    let submission = crate::decision::Submission {
+        key: "6f1c2b3a-0000-4000-8000-000000000001".into(),
+        actor: "web:token".into(),
+        by: None,
+    };
+    let answer = client
+        .collaboration_reply_as_operator(
+            &crate::decision_queue::operator_origin(),
+            "rq_1",
+            crate::collaboration::RequestStatus::Completed,
+            "yes",
+            Some(0),
+            &submission,
+        )
+        .await;
+    assert!(answer.is_err(), "{answer:?}");
+    let review = client
+        .review_dispose_submitted(
+            "rv_1",
+            crate::review::DispositionKind::Accepted,
+            &crate::review::ReviewActor {
+                kind: crate::review::ActorKind::User,
+                label: Some("web:token".into()),
+            },
+            None,
+            Some(1),
+            &submission,
+        )
+        .await;
+    assert!(review.is_err(), "{review:?}");
+    assert_eq!(
+        old.await.unwrap(),
+        ["collaboration_reply_submitted", "review_dispose_submitted"],
+        "never a kind an older daemon would apply without the checks"
+    );
+}
+
+/// The relay's side of a keyed review decision over a current daemon: the
+/// store checks the generation and the key; a replay needs the same key.
+#[tokio::test]
+async fn a_keyed_fleet_review_decision_is_checked_by_the_store() {
+    const K1: &str = "6f1c2b3a-0000-4000-8000-000000000001";
+    const K2: &str = "6f1c2b3a-0000-4000-8000-000000000002";
+    use crate::fleet::{FleetReviewDispose, FleetReviewOutcome as Outcome};
+    use crate::review::{ActorKind, NewReview, ReviewActor, ReviewTarget};
+    let dir = tempdir().unwrap();
+    let sock = dir.path().join("tend-fleet-review-keyed.sock");
+    let reviews = crate::review::ReviewStore::open(&dir.path().join("reviews.sqlite3")).unwrap();
+    let server = Server::new(sock.clone(), Store::shared()).with_reviews(reviews);
+    let (tx, rx) = broadcast::channel(1);
+    let handle = tokio::spawn(async move { server.run(rx).await.unwrap() });
+    wait_for_socket(&sock).await;
+    let client = Client::new(sock);
+    let item = client
+        .review_create(&NewReview {
+            target: ReviewTarget::Session {
+                provider: None,
+                session_id: "s".into(),
+            },
+            summary: "check it".into(),
+            anchor: None,
+            idempotency_key: Some("k".into()),
+            requested_by: ReviewActor {
+                kind: ActorKind::Agent,
+                label: None,
+            },
+            decision: None,
+        })
+        .await
+        .unwrap();
+    let keyed = |key: &str, generation| FleetReviewDispose {
+        id: item.id.clone(),
+        disposition: crate::review::ReviewAction::Accepted,
+        by: "web:token".into(),
+        option: None,
+        note: None,
+        generation: Some(generation),
+        submission: Some(crate::decision::Submission {
+            key: key.into(),
+            actor: "web:token".into(),
+            by: None,
+        }),
+    };
+    let stale = client.review_dispose_exactly(&keyed(K1, 2)).await.unwrap();
+    assert!(
+        matches!(stale, Outcome::Changed { generation: 1, .. }),
+        "{stale:?}"
+    );
+    assert!(client.review_get(&item.id).await.unwrap().is_open());
+    let Outcome::Recorded { item: decided, .. } =
+        client.review_dispose_exactly(&keyed(K1, 1)).await.unwrap()
+    else {
+        panic!("not recorded");
+    };
+    assert_eq!(decided.disposition.unwrap().submission.unwrap().key, K1);
+    assert!(matches!(
+        client.review_dispose_exactly(&keyed(K1, 1)).await.unwrap(),
+        Outcome::Recorded { replay: true, .. }
+    ));
+    let other = client.review_dispose_exactly(&keyed(K2, 1)).await.unwrap();
+    let Outcome::Conflict {
+        item: Some(now), ..
+    } = other
+    else {
+        panic!("not a conflict with the item: {other:?}");
+    };
+    assert_eq!(now.disposition.unwrap().submission.unwrap().key, K1);
+    tx.send(()).unwrap();
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn seen_is_the_persons_alone_and_clears_only_an_fyi() {
+    use crate::collaboration::fyi::FYI_CAPABILITY;
+    use crate::collaboration::{
+        CollaborationOptions, CollaborationStore, HumanAction, NewRequest, Participant,
+    };
+    let dir = tempdir().unwrap();
+    let sock = dir.path().join("tend-seen.sock");
+    let (_, _, registry) = unanswerable_fixture().await;
+    let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+    let asker: Participant = serde_json::from_value(serde_json::json!({
+        "launch_purpose": "worker", "agent_kind": "claude_code", "agent_session_id": "a",
+        "pane": "%42", "socket": "default",
+        "room": {"host": "tmux", "socket": "default", "window_id": "@1"}, "state": "idle"
+    }))
+    .unwrap();
+    let mut ids = Vec::new();
+    for fyi in [true, false] {
+        ids.push(
+            mailbox
+                .create(
+                    asker.clone(),
+                    Participant::console(asker.room.clone()),
+                    NewRequest {
+                        human_action: Some(HumanAction::Information),
+                        body: if fyi { "Deployed." } else { "Which key?" }.into(),
+                        fyi,
+                        ..NewRequest::default()
+                    },
+                )
+                .await
+                .unwrap()
+                .id,
+        );
+    }
+    let server = Server::new(sock.clone(), registry).with_collaboration(mailbox.clone());
+    let (tx, rx) = broadcast::channel(1);
+    let handle = tokio::spawn(async move { server.run(rx).await.unwrap() });
+    wait_for_socket(&sock).await;
+    let client = Client::new(sock.clone());
+    let hello = client
+        .hello(std::time::Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert!(hello.capabilities.iter().any(|c| c == FYI_CAPABILITY));
+    // An agent's origin is refused.
+    let refused = raw_call(
+        &sock,
+        &serde_json::json!({"protocol": crate::ipc::PROTOCOL_VERSION, "kind": "decision_seen",
+            "request_id": ids[0], "origin": {"pane": "%1", "socket": "default", "console": false}}),
+    )
+    .await;
+    assert_eq!(refused["ok"], false, "{refused}");
+    // The console origin: applied, or refused as an agent's call when this
+    // test runs under one. A decision is never cleared either way.
+    match client.decision_seen(&ids[0], "cli").await {
+        Ok(seen) => {
+            assert!(!seen.replay);
+            let decision = client.decision_seen(&ids[1], "cli").await.unwrap_err();
+            assert!(decision.to_string().contains("not an FYI"), "{decision}");
+        }
+        Err(error) => assert!(error.to_string().contains("only the person"), "{error}"),
+    }
+    let decision = mailbox.row_for_test(&ids[1]).await.unwrap();
+    assert!(decision.needs_human_response());
+    tx.send(()).unwrap();
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one scenario, end to end
+async fn accepting_a_turn_result_the_agent_moved_past_leaves_the_task_open() {
+    use crate::review::{ActorKind, DispositionKind, NewReview, ReviewActor, ReviewTarget};
+    use crate::work::{WorkEdit, WorkIdentity, WorkStage};
+    let dir = tempdir().unwrap();
+    let sock = dir.path().join("tend-stale-turn.sock");
+    let work_store = Arc::new(tokio::sync::Mutex::new(
+        crate::dashboard::work_store::WorkStore::load(Some(dir.path().join("work.json"))),
+    ));
+    let store = Store::shared();
+    let server = Server::new(sock.clone(), store.clone()).with_work_store(work_store.clone());
+    let (tx, rx) = broadcast::channel(1);
+    let handle = tokio::spawn(async move { server.run(rx).await.unwrap() });
+    wait_for_socket(&sock).await;
+    let client = Client::new(sock);
+    let id = WorkIdentity::new("app", "TASK-8");
+    client
+        .work_edit(
+            &id,
+            &WorkEdit {
+                title: Some("Write a greeting".into()),
+                stage: Some(WorkStage::InProgress),
+                ..WorkEdit::default()
+            },
+        )
+        .await
+        .unwrap();
+    let agent = AgentId {
+        kind: AgentKind::ClaudeCode,
+        session_id: "c2d8ad39-2210-40c0-b748-37d23103c115".into(),
+        surface: None,
+        pane: Some("%4".into()),
+        tmux_socket: Some("/nonexistent/stale-turn/default".into()),
+        cwd: None,
+    };
+    let now = time::OffsetDateTime::now_utc();
+    store
+        .apply(&AgentEvent::PromptSubmitted {
+            id: agent.clone(),
+            prompt: "Write a greeting in greeting.txt".into(),
+            at: now,
+        })
+        .await;
+    store
+        .apply(&AgentEvent::TurnStopped {
+            id: agent.clone(),
+            response: Some("I created greeting.txt.".into()),
+            recap: None,
+            ai_title: None,
+            idle_confirmed: false,
+            at: now,
+        })
+        .await;
+    let ended = store
+        .snapshot()
+        .await
+        .into_iter()
+        .find(|row| row.session_id == agent.session_id)
+        .unwrap()
+        .state_entered_at;
+    let item = client
+        .review_create(&NewReview {
+            target: ReviewTarget::Work {
+                workspace: "app".into(),
+                work: "TASK-8".into(),
+                alias: None,
+                pipeline_generation: None,
+            },
+            summary: "I created greeting.txt.".into(),
+            anchor: None,
+            idempotency_key: Some(format!(
+                "{}{}:{}",
+                crate::turn_result::KEY_PREFIX,
+                agent.session_id,
+                ended.unix_timestamp_nanos()
+            )),
+            requested_by: ReviewActor {
+                kind: ActorKind::Agent,
+                label: Some("task agent (turn ended)".into()),
+            },
+            decision: None,
+        })
+        .await
+        .unwrap();
+    // The person prompts again; the withdrawal is paused (no tendd task
+    // runs here), so the old card is still open and still the newest.
+    store
+        .apply(&AgentEvent::PromptSubmitted {
+            id: agent.clone(),
+            prompt: "now commit it".into(),
+            at: time::OffsetDateTime::now_utc(),
+        })
+        .await;
+    let user = ReviewActor {
+        kind: ActorKind::User,
+        label: Some("mac".into()),
+    };
+    let refused = client
+        .review_dispose(&item.id, DispositionKind::Accepted, &user, None)
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("out of date"), "{refused}");
+    assert_eq!(
+        work_store.lock().await.get(&id).unwrap().metadata.stage,
+        WorkStage::InProgress
+    );
+    let _ = tx.send(());
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn accepting_a_tasks_newest_result_over_ipc_closes_the_task() {
+    use crate::review::WorkCloseState;
+    use crate::review::{ActorKind, DispositionKind, NewReview, ReviewActor, ReviewTarget};
+    use crate::work::{WorkEdit, WorkIdentity, WorkStage};
+    let dir = tempdir().unwrap();
+    let sock = dir.path().join("tend-accept-done.sock");
+    let work_store = Arc::new(tokio::sync::Mutex::new(
+        crate::dashboard::work_store::WorkStore::load(Some(dir.path().join("work.json"))),
+    ));
+    let server = Server::new(sock.clone(), Store::shared()).with_work_store(work_store.clone());
+    let (tx, rx) = broadcast::channel(1);
+    let handle = tokio::spawn(async move { server.run(rx).await.unwrap() });
+    wait_for_socket(&sock).await;
+    let client = Client::new(sock);
+    assert!(client
+        .hello(Duration::from_secs(3))
+        .await
+        .unwrap()
+        .capabilities
+        .iter()
+        .any(|c| c == crate::work_accept::CAPABILITY));
+    let id = WorkIdentity::new("app", "TASK-7");
+    client
+        .work_edit(
+            &id,
+            &WorkEdit {
+                title: Some("Fix the login".into()),
+                stage: Some(WorkStage::Review),
+                ..WorkEdit::default()
+            },
+        )
+        .await
+        .unwrap();
+    let result = |summary: &str| NewReview {
+        target: ReviewTarget::Work {
+            workspace: "app".into(),
+            work: "TASK-7".into(),
+            alias: None,
+            pipeline_generation: None,
+        },
+        summary: summary.into(),
+        anchor: None,
+        idempotency_key: None,
+        requested_by: ReviewActor {
+            kind: ActorKind::Agent,
+            label: Some("claude".into()),
+        },
+        decision: None,
+    };
+    let user = ReviewActor {
+        kind: ActorKind::User,
+        label: Some("mac".into()),
+    };
+    let first = client.review_create(&result("first try")).await.unwrap();
+    let second = client.review_create(&result("second try")).await.unwrap();
+    // The older result: accepted, the task stays open.
+    let old = client
+        .review_dispose(&first.id, DispositionKind::Accepted, &user, None)
+        .await
+        .unwrap();
+    assert_eq!(old.work_close.unwrap().state, WorkCloseState::LeftOpen);
+    assert_eq!(
+        work_store.lock().await.get(&id).unwrap().metadata.stage,
+        WorkStage::Review
+    );
+    // The newest: the answer says the task is done, and it is.
+    let accepted = client
+        .review_dispose(&second.id, DispositionKind::Accepted, &user, None)
+        .await
+        .unwrap();
+    assert_eq!(accepted.work_close.unwrap().state, WorkCloseState::Done);
+    assert_eq!(
+        work_store.lock().await.get(&id).unwrap().metadata.stage,
+        WorkStage::Done
+    );
+    let _ = tx.send(());
     handle.await.unwrap();
 }

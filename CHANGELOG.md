@@ -7,6 +7,339 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.65] - 2026-12-08
+
+### Security
+- serde_json 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650). A crafted `RawValue` payload bypassed serde_json's nesting limit and could overflow the stack; the public remote MCP endpoint and the dashboard parse untrusted JSON.
+
+## [0.10.64] - 2026-12-08
+
+### Added
+- `tend init --component agent-mcp,agent-instructions,agent-skills` now covers the Antigravity CLI (`agy`): the `tend mcp` server in `~/.gemini/config/mcp_config.json` (an empty file counts as no servers), the collaboration entry point in `~/.gemini/GEMINI.md`, and the skill in `~/.gemini/config/skills/tend-collaboration`, with the same ownership, backup, uninstall, and `tend doctor` checks as Codex and Claude Code.
+
+## [0.10.63] - 2026-12-07
+
+### Fixed
+- Remote MCP follow-ups reach the session. The host's mailbox refused them ("an execute request needs a reply"), so every live `send_followup` ended `unknown` and nothing was delivered. A follow-up now takes no execute path reservation, because it continues the session that already owns the folder. A test sends the follow-up request through a real in-memory mailbox, which the mocked Fleet tests never did.
+
+## [0.10.62] - 2026-12-07
+
+## [0.10.61] - 2026-12-07
+
+### Added
+- Access ▸ Devices suggests connecting ChatGPT or Claude. With `remote_mcp` on it shows the exact `/mcp` URL with a copy button, the three pairing steps and the guide; when this dashboard could serve it (token auth and an https public URL) it suggests adding `remote_mcp = true` under `[dashboard]`, dismissible. Home shows one dismissible tip pointing to Access while remote MCP is on and no ChatGPT or Claude is paired. `GET /api/devices` (operator only) gains `remote_mcp: {enabled, url, eligible}`. The public landing lists ChatGPT and Claude with a link to the guide.
+- Follow-ups to an existing session from remote MCP and paired devices: `send_followup` / `get_followup` (`POST /api/device/followup`, `GET /api/device/followup/{id}`), behind `operate` and a new `[dashboard] allow_session_followup` (default off). A follow-up goes only to the named live session, through its host's collaboration mailbox as an operator message pinned to that session (`fleet_collaboration_session_v1`), when it is idle (also idle without a question); it is `delivered`, `accepted` (queued while the session works or its host is offline, expiring after 6 hours, or being dispatched), `failed` (`session_ended`, `session_replaced` with handoff guidance, never re-routed) or `unknown` (the host cannot confirm what became of it; never reported as failed on a lost answer). Access is checked again under the device-removal lock after the hand-off is audited, and a follow-up is handed to the host once and never re-sent: a send the host did not confirm is `unknown` and read back by its dispatch id on the Fleet node it was authorized for, counting only a request for the same session. A waiting agent with no formal question (one that asked in prose) now points to `send_followup`: `answer_with` on its `list_decisions` / `get_home` / `get_decision` item, an `answer_decision` refusal that names the exact `send_followup` arguments, and a `followup` hint on `list_hosts` agent rows and `capture_agent`. Idempotent per device key, stored durably, text cleaned and capped at 8 KB, rate-limited per device, and every state change is an audit line without the text.
+
+### Fixed
+- Remote MCP: a model can now find what `start_work` accepts. The new `list_work_options {host}` tool (operate) lists a host's project folders and its pipelines (exact name, one-line description; in pages), the same lists the phone's start form uses; `start_work` and `list_hosts` point to it, and a `start_work` refused for its pipeline or project now returns `valid_pipelines` and `valid_projects` to retry with. Names and folders are never shortened to fit. The device routes are unchanged.
+
+### Documentation
+- README (English and Korean): a "Tend from ChatGPT or Claude" section, a row in What You Get, and links in More Docs. New Korean step-by-step guide `docs/REMOTE_MCP.ko.md`. `docs/REMOTE_MCP.md` covers ChatGPT's current Plugins form (10 KB PNG icon limit), example prompts, and a troubleshooting table. The `/mcp` browser page names ChatGPT Plugins.
+
+## [0.10.60] - 2026-12-07
+
+### Added
+- Remote MCP supports Client ID Metadata Documents (CIMD), the registration ChatGPT prefers: the authorization server metadata advertises `client_id_metadata_document_supported`, `private_key_jwt` and `RS256`/`ES256`, and `/oauth/authorize` and `/oauth/token` accept an `https` client ID on `chatgpt.com` or `claude.ai` (fetched over https to public addresses only, 5 s timeout, 5 KiB cap, no redirect off its origin), checked to name itself and list the redirect URI. Such a client authenticates with `none` (PKCE) or a signed `private_key_jwt` assertion (`iss`/`sub`/`aud`/`exp` checked, each `jti` once). The approval page shows the client's verified host prominently. Dynamic registration keeps working.
+- Remote MCP speaks MCP 2026-07-28 statelessly next to 2025-06-18: `server/discover`, and tool calls without `initialize`, when the request carries the modern `_meta` version or header; `UnsupportedProtocolVersionError` (`-32022`) and `HeaderMismatch` (`-32020`) answers.
+
+### Changed
+- An unauthenticated `GET /mcp` that does not ask for HTML gets the same `401` OAuth challenge as `POST` (browsers still get the connection page).
+
+## [0.10.59] - 2026-12-07
+
+### Fixed
+- Remote MCP: `/.well-known/openid-configuration` now answers 404. Tend is not an OpenID provider, and ChatGPT refused the connector ("Some app settings were rejected") while that path served the OAuth metadata under an OpenID name (#812).
+
+## [0.10.58] - 2026-12-07
+
+### Added
+
+- Remote MCP works with ChatGPT's connector flow: the authorization server metadata advertises `refresh_token` and the client secret methods, `/.well-known/openid-configuration` serves the same document, dynamic registration issues a client secret to clients that ask for `client_secret_basic` or `client_secret_post` (verified at the token endpoint, on top of PKCE), clients registered for it get rotating refresh tokens (hourly access tokens, same device and scope, revoked with the device in Access), and `initialize` names the app icon, which `/favicon.ico` also serves. ([#811](https://github.com/Open330/tend/pull/811))
+- Opening the remote MCP address in a browser shows how to connect instead of a 405. ([#809](https://github.com/Open330/tend/pull/809))
+- On Mac, **Answer in Agent** opens a local provider dialog with terminal input focused and returns to the task once the dialog clears; the finish row shows the patch bound to Accept. ([#805](https://github.com/Open330/tend/pull/805))
+
+## [0.10.57] - 2026-12-07
+
+### Changed
+
+- Remote MCP returns compact, paginated results sized for cloud agents. `get_home` gives counts and one-line items grouped by project and host. `list_hosts` gives per-host counts, and agents only with `host=`. `list_decisions` gives one line per item with its generation; `get_decision` has the detail. Every tool result is capped at 24 KB, with a cursor when more is available. ([#808](https://github.com/Open330/tend/pull/808))
+
+### Note
+
+- v0.10.56 was not published; its changes ship in this release.
+
+## [0.10.56] - 2026-12-07
+
+### Added
+
+- **Stale** in Your turn offers Waiting on me, Snooze project, or Close on the CLI, Mac, web, and iOS after seven days without asker activity by default. Closing requires a preview and confirmation. ([#804](https://github.com/Open330/tend/pull/804))
+- **Dismiss seen** hides Older cards on Mac and web and Older or Unknown rows in the CLI, with receipts and undo. Dismissed rows return on new activity. ([#807](https://github.com/Open330/tend/pull/807))
+
+### Fixed
+
+- Task patches include separate edits in files that were already dirty when the task started. Overlapping edits still require explicit confirmation, and Create PR verifies the accepted patch after a rebase. Home keeps unrelated checkouts with the same folder name separate. ([#803](https://github.com/Open330/tend/pull/803))
+
+## [0.10.55] - 2026-12-06
+
+### Added
+
+- Remote MCP for cloud agents (ChatGPT and Claude.ai custom connectors) at the dashboard's `/mcp`, off by default (`[dashboard] remote_mcp`). Clients connect with OAuth 2.1 (PKCE, discovery, dynamic client registration). The owner approves each one in Access > Pair a device and picks its scope: `read`, `decide`, or `operate`. Remove in Access revokes it. The tools call the existing device routes: get_home, list_decisions, get_decision, answer_decision (revision-checked, returns before, after and a receipt), mark_reviewed, list_hosts, capture_agent, start_work. Every call is audited. See docs/REMOTE_MCP.md.
+
+### Fixed
+
+- The iPhone and web clients record exactly one receipt when replies are lost three times in a row and the app is relaunched. A weekly hosted job tracks app launch time against the test clock.
+
+## [0.10.54] - 2026-12-05
+
+### Fixed
+
+- A project snooze now wakes on backlog or scheduled-work changes from other hosts, and projects are matched by a stable ID instead of the folder name.
+- Batch triage on Mac, web and iOS keeps cards visible when only part of a batch fails, and `tend` CLI batch selections reject stale revisions instead of overwriting newer decisions.
+- In a narrow Mac window, the finish controls in the floating task panel (Create PR, Commit Them, Clean up, Mark reviewed) are reachable by accessibility clicks.
+- Reviewer panes that opt in are woken for held review requests, and `tend swap` dismisses Claude's startup announcement dialog.
+- The iPhone lost-reply check is timed by the app's own clock, so simulator launch overhead no longer fails it.
+
+## [0.10.53] - 2026-12-05
+
+### Added
+
+- Your turn groups decisions by project and host on CLI, Mac, web and iOS. Select cards or a whole group to mark them Waiting on me (outside Tend) or snooze a project until it changes. A snoozed project returns on a new or changed decision, a new result, or backlog or scheduled work, with the reason shown.
+- Hand-started Claude and Codex in an existing tmux session reach Your turn without setup. `tend status` and `tend watch` start tendd on first use.
+- `tend init claude-hooks` also installs Claude's PermissionRequest as a notify-only hook, so permission prompts reach Your turn in about 1.5 s.
+
+### Changed
+
+- Accept binds a Git task’s filed patch and review generation. Create PR checks the committed changes against that patch. An incomplete capture requires explicit confirmation. For tasks accepted before upgrading, file and accept a fresh result to use Create PR.
+
+## [0.10.52] - 2026-12-03
+
+### Added
+
+- `tend fleet status --why` counts the decision queue by kind, action, age, host, outside waits and safe Older eligibility, without showing item contents.
+- Mark a question as **Waiting on me (outside Tend)** with an optional note and re-check date. It leaves the Your turn count for a visible Waiting on you line and returns on the earliest of the chosen date, 30 days or its deadline, or when the asker updates it.
+- Home suggests reviewing Older items that can be closed safely, at most once a day, using the same signed preview and receipts. Nothing closes automatically.
+- A measured Mac first run (release app, clean HOME) runs nightly and on release, and uploads phase timings.
+
+### Changed
+
+- After Accept on a Home Your turn card, the Mac opens that task's panel, so Create PR and Clean up are in view.
+- On web and iOS, Mine shows Fleet decisions addressed to your signed-in account or attached to Work you started or assigned to yourself. Unassigned urgent decisions stay visible. Token-only sessions and devices paired by a token open in All.
+- Fleet send and wait distinguish a claimed request from one observed running, and show a linked pending approval on the original request.
+
+### Fixed
+
+- Task rows whose launch has ended with no live process or output show as Unknown instead of Working. A waiting-pane notice folds into its question only when the source and episode match exactly.
+- The Mac finish row now shows Create PR, and its preview scrolls into view.
+
+## [0.10.51] - 2026-12-02
+
+### Added
+
+- Open the Mac Usage Guide from Help for searchable English and Korean walkthroughs and three offline decision exercises.
+- Preview older decisions by host and category before closing a batch. The owning host rechecks each item at confirmation and reports which items it closed, kept, or could not confirm.
+- Create PR lists a task's uncommitted changes and offers **Commit them as "<task title>"** (Mac, web API, iOS, `tend work pr --commit`). It commits only the paths the task changed since it started, never edits that were already there, and exactly the tree the preview showed. This replaces the shell command.
+- The Start box (Mac, web, iOS) and `tend new --dry-run` show **What you'll see next**: the provider's first-run dialogs (Claude theme, security notes, folder trust; Codex folder trust, hooks review) with the safe answer for each. Tend still never answers them.
+
+### Changed
+
+- Web and iOS can start Your turn in Mine when the viewer's scope is known. All remains available with the full count.
+- Home shows which host owns a task’s finish action and identifies agent activity the host cannot verify.
+- `tend new` on a clean checkout of the default branch starts the task in a separate worktree, on a branch of its own. Pass `--here` to run in the checkout. `--json` callers, retries and a dirty checkout keep running in place.
+
+### Fixed
+
+- Web and iOS recover remote decision receipts and failed task starts through the host that owns the request. When a reply is lost, Tend checks the original attempt before offering another retry.
+
+## [0.10.50] - 2026-12-02
+
+### Added
+
+- Home and task details show Project, Task and Run, with host, checkout, branch and terminal under Run. Planned tasks and Scheduled to start items are listed separately, with scheduler wait reasons on web and iOS.
+- `Message agent` and `Delegate to worker` show a read-only preview of the recipient before sending.
+
+### Changed
+
+- Home and Explore are the main destinations, with Watch inside Explore. Existing routes, CLI spellings, IDs and JSON fields are unchanged.
+
+### Fixed
+
+- Real Codex results bind to their task, and first-run provider prompts surface in Tend instead of stalling the start.
+
+## [0.10.49] - 2026-12-02
+
+### Added
+
+- Global Ask and `tend ask --agent agy` support Antigravity CLI and continue an existing conversation across turns.
+- One Start task composer on Mac, web and iOS, plus a consistent Your turn view across those clients and the CLI.
+- Phone pairing and approved project folders for iOS.
+- Clearer review actions, recent activity, and next actions for blocked agents.
+
+### Changed
+
+- The dashboard caches versioned assets, compresses API responses, and builds Home once per request.
+- The Mac app reconciles changed fleet hosts without refreshing every host, and iOS avoids redundant polling updates.
+
+### Fixed
+
+- Dashboard sign-in preserves the original review target. The Mac Inbox shows canceled requests as closed.
+- Global Ask explains how to enable it. Shell tabs explain when a shell stays attached or detached.
+- Files makes long folder names easier to inspect, and Explore shows where similarly named agents are running.
+
+## [0.10.48] - 2026-12-01
+
+### Changed
+
+- `tend watch` shows every session by default, including agents idle for
+  over a day. Shift+E folds them (`--fold-earlier` starts folded), and the
+  new Shift+P shows or hides agents without a pane. `tend status` keeps its
+  compact summary.
+- `tend status` leads with this host's Your turn count (the fleet total
+  moves to the footer), says when panes are unobserved, and the default
+  `--help` lists the everyday commands (`--all` for the rest).
+- `tend mcp` runs on a two-worker runtime: 13 → 5 threads per agent on
+  macOS, 34 → 4 on Linux.
+
+### Added
+
+- A task's agent is bound to its task before the provider starts, so even an
+  instant result lands on the task and Accept closes it. A start that fails
+  before a pane exists becomes a Your turn card with Retry, Edit draft and
+  Discard (Retry is fenced so it never launches twice); on another host the
+  card says where to decide.
+- Create PR and Clean up work for tasks on other hosts: Mac, web and iOS
+  send them to the owning host with a host- and run-bound preview, and show
+  pending, partial or done receipts.
+- A review request to an idle agent that Tend started wakes it with a
+  one-line notice; other protected panes get a Your turn card and a held
+  receipt instead of waiting silently.
+
+- `scripts/first-run-real/`: a timed first task with real Claude Code and
+  Codex from a fresh, isolated profile (your own aas accounts, a bare
+  remote, a stand-in gh), from install to Accept, Create PR and Clean up.
+
+### Fixed
+
+- A real first task reaches Accept. `tend new` and Start a task with Claude
+  Code: when the agent's turn ends, its response is filed as the task's
+  result in Your turn (from the hook and the launch record, never the
+  screen), so Accept closes the task. Before, a provider started without
+  Tend's MCP never reported one and the task stayed In progress.
+- `tend`'s "start here" starts the agent with its own permission prompts,
+  as the README and Start a task do; it used to pass
+  `--dangerously-skip-permissions`.
+- From a plain terminal, `tend` and `tend new` open the agent's pane when a
+  first-run or trust dialog is waiting, instead of printing a pane id with
+  no way to reach it (a script gets the command that reaches it).
+- `tend new` sets up the agent's hooks first (the same preview and
+  confirmation as `tend`) when they are missing; without them Tend could
+  not see a Codex task at all. Scripts get a warning with the command.
+- Create PR on a task whose changes are not committed says where they are
+  and how to commit just the task's files. `tend init` no longer marks a missing
+  `cargo` red for a release install. `tend new` prints the task as
+  `workspace/TASK-…`, the name `tend work pr` and `tend work cleanup` take.
+
+## [0.10.47] - 2026-12-01
+
+### Added
+
+- Start a task shows what would block it before you press Start: no tmux
+  (one-press `brew install tmux` when Homebrew exists, otherwise the exact
+  command), no agent CLI, not signed in, or the folder not trusted yet. Each
+  has its fix, keeps the draft, and returns to the same task; "couldn't
+  tell" never blocks. The plain-agent fallback moved to Explore, and the
+  README quick start matches the default start. A first-run gate (clean
+  macOS runner, tmux absent, the built app, a stub agent; Start to Accept
+  timed, fails past 10 minutes; Create PR checked separately) runs in CI
+  and before each release.
+- Your turn shows only the few: every card has Later (1 hour, tomorrow
+  09:00, or until it changes), kept per operator across their devices and
+  capped at a decision's deadline. Asks idle for 72 hours fold into Older,
+  still counted; decisions past their deadline show under Overdue. One
+  deduplicated Your turn count for the whole fleet appears the same on the
+  CLI, Mac, web and iOS, with "N+" when a host can't be reached; account
+  limit errors move to a separate "Needs account" line.
+- A decision survives a relaunch: Home on the web and the iOS app keep a
+  keyed answer or review decision (key, item, generation, draft) before
+  sending it, scoped to the signed-in identity and dashboard. Reopened with
+  one unconfirmed, they ask the new read-only
+  `POST /api/decisions/submissions` what became of that key and say
+  "Recorded earlier", or "Still pending — send again" with the draft back
+  in its card; a changed item returns the draft for a new decision. Nothing
+  is resent on its own. Sign-out or lost access clears what was kept.
+
+### Fixed
+
+- The iOS Home no longer stalls on a long Your turn list on iPad.
+
+## [0.10.46] - 2026-11-30
+
+### Added
+
+- Accept closes the task: accepting the task's latest result records Accept
+  and Done together (an older review never closes newer work). The card
+  offers Create PR, which previews the destination and is enabled only when
+  the task has its own branch, and Clean up, which closes the task's own
+  agents and removes a clean task worktree, rechecking both at execution;
+  panes Tend did not start and dirty worktrees are never touched. On Mac,
+  web and iOS (operate scope).
+
+## [0.10.45] - 2026-11-30
+
+### Added
+
+- Start a task from Home on Mac, the web and iPhone/iPad: one task, one
+  agent, this checkout or its own worktree, with the checkout previewed.
+- Tasks start with the provider's own permissions. A permission ask becomes
+  an Allow once / Deny card on the task, bound to that exact request;
+  Allow once needs operate scope. Running unattended is an opt-in per project.
+- A decision is never lost on a bad connection: each submission carries a
+  key reused on retry, and the card shows Recorded, Still pending or
+  Answered elsewhere.
+- `tend doctor --observe` shows which panes each provider's hooks observe;
+  `tend status` and `watch` show decisions and working agents first and
+  fold the rest into one Earlier line.
+
+### Fixed
+
+- `tend swap` and automatic resume no longer add a stray `--intent` flag
+  to the relaunch command, which made the relaunched agent exit.
+- The Mac Inbox labels an FYI "not your turn".
+
+## [0.10.44] - 2026-11-30
+
+### Added
+
+- `tend new "prompt"` starts one task with one agent, in this checkout or
+  its own worktree; tendd records the task's checkout once, and only Tend
+  or the person can set it.
+- A task's page shows its result next to the conversation on Mac, web and
+  iOS, with what it changed read on the host that made it (the source
+  host serves a bounded diff at the recorded revision, authorized per
+  review item).
+- Accept result on the review card, on Mac, iOS and the web.
+
+### Changed
+
+- Your turn means decisions: FYIs (declared by the asker) sit apart and
+  clear when the person marks them Seen on any device. Every badge and
+  `tend fleet` ATTN count decisions only, with "N+" for partial hosts and
+  "?" when unknown. Idle agents fold into one Earlier row.
+
+## [0.10.43] - 2026-11-30
+
+### Changed
+
+- Tend is easier to approach: the README leads with "start a task, see
+  when it needs you, review the changes", with the Mac app first and tmux
+  lessons under Advanced. The Welcome Guide is optional, and an empty Home
+  on Mac, web and iOS offers one "Start a task" box and lists the sessions
+  you already run (shown, never adopted).
+- `tend --help` shows the everyday commands; Labs and Work authoring move
+  under `--all`. Every old command name still works.
+- The task contract (one task id, this checkout or its own worktree) that
+  the new task loop builds on.
+- CI measures time to first prompt and to a visible result on a fixture.
+
 ## [0.10.42] - 2026-11-29
 
 ### Changed

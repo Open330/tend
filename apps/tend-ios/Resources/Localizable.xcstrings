@@ -1,6 +1,1096 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "Stale": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "오래된 항목"
+          }
+        }
+      }
+    },
+    "Stale (%lld)…": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "오래된 항목 (%lld)…"
+          }
+        }
+      }
+    },
+    "Close (dismiss)…": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "닫기(기각)…"
+          }
+        }
+      }
+    },
+    "Review Stale items": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "오래된 항목 검토"
+          }
+        }
+      }
+    },
+    "Returned because Your turn changed in this project.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이 프로젝트의 내 차례 항목이 변경되어 다시 표시되었습니다."
+          }
+        }
+      }
+    },
+    "Returned because a project FYI changed.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "프로젝트의 참고 항목이 변경되어 다시 표시되었습니다."
+          }
+        }
+      }
+    },
+    "Returned because the project backlog changed.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "프로젝트 대기 작업이 변경되어 다시 표시되었습니다."
+          }
+        }
+      }
+    },
+    "Returned because scheduled project work changed.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "프로젝트 예약 작업이 변경되어 다시 표시되었습니다."
+          }
+        }
+      }
+    },
+    "Returned at the deadline or 30-day limit.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "마감 시각 또는 30일 한도에 도달하여 다시 표시되었습니다."
+          }
+        }
+      }
+    },
+    "Project snooze ended.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "프로젝트 미루기가 종료되었습니다."
+          }
+        }
+      }
+    },
+    "Triage group…": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "그룹 정리…"
+          }
+        }
+      }
+    },
+    "Select cards…": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "카드 선택…"
+          }
+        }
+      }
+    },
+    "Snooze this project until I’m back": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "돌아올 때까지 이 프로젝트 미루기"
+          }
+        }
+      }
+    },
+    "Returns on project activity, the deadline, or after 30 days.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "프로젝트 활동이 있거나 마감 시각 또는 30일이 지나면 다시 표시됩니다."
+          }
+        }
+      }
+    },
+    "Select all": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "모두 선택"
+          }
+        }
+      }
+    },
+    "Clear selection": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "선택 해제"
+          }
+        }
+      }
+    },
+    "Saved": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "저장됨"
+          }
+        }
+      }
+    },
+    "Missing triage receipts": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "정리 결과를 받지 못했습니다"
+          }
+        }
+      }
+    },
+    "Waiting on me (outside Tend)": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "내가 Tend 밖에서 처리 중"
+          }
+        }
+      }
+    },
+    "Waiting on you (%lld)": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "내가 처리 중 (%lld)"
+          }
+        }
+      }
+    },
+    "%lld Older can be closed safely — Review": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "오래된 항목 %lld개를 안전하게 닫을 수 있습니다 — 검토"
+          }
+        }
+      }
+    },
+    "Optional note": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "메모 (선택 사항)"
+          }
+        }
+      }
+    },
+    "Re-check": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "다시 확인할 날짜"
+          }
+        }
+      }
+    },
+    "Re-check: %@": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "다시 확인할 날짜: %@"
+          }
+        }
+      }
+    },
+    "Save": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "저장"
+          }
+        }
+      }
+    },
+    "Accept without a complete patch": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "불완전한 패치로 수락"
+          }
+        }
+      }
+    },
+    "A notification shows the question or result and who asked. The text passes through Apple and shows on the lock screen as far as iOS's Show Previews allows; turning this off stops later ones only. Accept result, Return for changes and Answer work from the notification once the phone is unlocked.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "알림에 질문이나 결과와 요청자가 표시됩니다. 텍스트는 Apple을 거쳐 iOS의 미리보기 표시 설정에 따라 잠금 화면에 나타납니다. 이 옵션을 끄면 이후 알림에만 적용됩니다. 휴대전화의 잠금을 해제하면 알림에서 결과 수락, 수정 요청, 답하기를 할 수 있습니다."
+          }
+        }
+      }
+    },
+    "A pull request from this branch is already open.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이 브랜치의 풀 리퀘스트가 이미 열려 있습니다."
+          }
+        }
+      }
+    },
+    "Accepted. This task is done.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "수락했습니다. 이 작업은 완료되었습니다."
+          }
+        }
+      }
+    },
+    "Added %@": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 추가"
+          }
+        }
+      }
+    },
+    "Agent results and decisions": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "에이전트 결과 및 결정"
+          }
+        }
+      }
+    },
+    "All": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "전체"
+          }
+        }
+      }
+    },
+    "Answer what needs you and see hosts, agents, and recent output. Starting tasks requires dashboard permission and Face ID or the passcode." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "내 결정이 필요한 항목에 응답하고 호스트, 에이전트 및 최근 출력을 볼 수 있습니다. 작업을 시작하려면 대시보드 권한과 Face ID 또는 암호가 필요합니다."
+          }
+        }
+      }
+    },
+    "Approvals": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "승인"
+          }
+        }
+      }
+    },
+    "Camera access is unavailable. Enter the dashboard address manually." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "카메라에 접근할 수 없습니다. 대시보드 주소를 직접 입력하세요."
+          }
+        }
+      }
+    },
+    "Changed %@" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 변경"
+          }
+        }
+      }
+    },
+    "Checking dashboard connection" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "대시보드 연결 확인 중"
+          }
+        }
+      }
+    },
+    "Checkout · %@": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "체크아웃 · %@"
+          }
+        }
+      }
+    },
+    "Choose an option in the agent.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "에이전트에서 옵션을 선택하세요."
+          }
+        }
+      }
+    },
+    "Branch": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "브랜치"
+          }
+        }
+      }
+    },
+    "Checkout": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "체크아웃"
+          }
+        }
+      }
+    },
+    "Choose the text style (theme): any theme works; press Enter.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "텍스트 스타일(테마) 선택: 어떤 테마든 괜찮습니다. Enter를 누르세요."
+          }
+        }
+      }
+    },
+    "Clean up": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "정리"
+          }
+        }
+      }
+    },
+    "Clean up…": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "정리…"
+          }
+        }
+      }
+    },
+    "Closed %@.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@을(를) 닫았습니다."
+          }
+        }
+      }
+    },
+    "Closes %@ (%@), which tend started.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "tend가 시작한 %1$@(%2$@)을(를) 닫습니다."
+          }
+        }
+      }
+    },
+    "Commit Them" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "커밋하기"
+          }
+        }
+      }
+    },
+    "Commit them as “%@”:" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "“%@”(으)로 커밋:"
+          }
+        }
+      }
+    },
+    "Committed %lld files on %@." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%2$@에 파일 %1$lld개를 커밋했습니다."
+          }
+        }
+      }
+    },
+    "Could not reach the dashboard at %@. Check that your phone can reach this HTTPS address. %@" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@의 대시보드에 연결할 수 없습니다. 휴대폰에서 이 HTTPS 주소에 접속할 수 있는지 확인하세요. %2$@"
+          }
+        }
+      }
+    },
+    "Could not read a dashboard address. Scan again or enter the address manually." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "대시보드 주소를 읽을 수 없습니다. 다시 스캔하거나 주소를 직접 입력하세요."
+          }
+        }
+      }
+    },
+    "Create PR": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PR 만들기"
+          }
+        }
+      }
+    },
+    "Create PR or Clean up…": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PR 만들기 또는 정리…"
+          }
+        }
+      }
+    },
+    "Create PR…": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PR 만들기…"
+          }
+        }
+      }
+    },
+    "Decide and see hosts" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "결정 및 호스트 보기"
+          }
+        }
+      }
+    },
+    "Deleted %@": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 삭제"
+          }
+        }
+      }
+    },
+    "Do you trust the files in this folder? Yes, I trust this folder: it is the project you picked.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이 폴더의 파일을 신뢰하나요? Yes, I trust this folder를 선택하세요. 직접 고른 프로젝트입니다."
+          }
+        }
+      }
+    },
+    "Do you trust this folder? Yes, continue (or Trust and continue): it is the project you picked.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이 폴더를 신뢰하나요? Yes, continue(또는 Trust and continue)를 선택하세요. 직접 고른 프로젝트입니다."
+          }
+        }
+      }
+    },
+    "Filed patch %@ on %@": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%2$@에 제출된 패치 %1$@"
+          }
+        }
+      }
+    },
+    "Feedback sent": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "피드백 전송됨"
+          }
+        }
+      }
+    },
+    "Explore": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "탐색"
+          }
+        }
+      }
+    },
+    "Hooks need review: choose Review hooks. When each one runs `tend hook`, Trust all and continue: Tend needs them to see the agent's questions and result.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hooks need review: Review hooks를 선택하세요. 모든 훅이 `tend hook`을 실행한다면 Trust all and continue를 고르세요. Tend가 에이전트의 질문과 결과를 보려면 필요합니다."
+          }
+        }
+      }
+    },
+    "Keeps %@: tend did not start it.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@은(는) 그대로 둡니다. tend가 시작하지 않았습니다."
+          }
+        }
+      }
+    },
+    "Keeps the worktree %@: %@": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "worktree %1$@은(는) 그대로 둡니다: %2$@"
+          }
+        }
+      }
+    },
+    "Kept the worktree: %@": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "worktree를 그대로 두었습니다: %@"
+          }
+        }
+      }
+    },
+    "Later" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "나중에"
+          }
+        }
+      }
+    },
+    "Left %@: %@": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@을(를) 그대로 두었습니다: %2$@"
+          }
+        }
+      }
+    },
+    "Mark reviewed": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "검토 완료로 표시"
+          }
+        }
+      }
+    },
+    "Messages": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "메시지"
+          }
+        }
+      }
+    },
+    "May already have been sent — check the agent": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이미 전송되었을 수 있습니다. 에이전트를 확인하세요"
+          }
+        }
+      }
+    },
+    "No bound patch": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "연결된 패치 없음"
+          }
+        }
+      }
+    },
+    "Needs account (%lld)" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "계정 확인 필요 (%lld)"
+          }
+        }
+      }
+    },
+    "No matching decisions": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "일치하는 결정 없음"
+          }
+        }
+      }
+    },
+    "No recent activity.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "최근 활동이 없습니다."
+          }
+        }
+      }
+    },
+    "No registered project folders on %@." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@에 등록된 프로젝트 폴더가 없습니다."
+          }
+        }
+      }
+    },
+    "Not committed: %@. %@": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "커밋하지 않음: %1$@. %2$@"
+          }
+        }
+      }
+    },
+    "Nothing scheduled.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "예약된 항목이 없습니다."
+          }
+        }
+      }
+    },
+    "Nothing to clean up.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "정리할 것이 없습니다."
+          }
+        }
+      }
+    },
+    "Older (%lld)" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "오래된 항목 (%lld)"
+          }
+        }
+      }
+    },
+    "In your browser, sign in to %@, open **Settings ▸ Pair a phone**, and enter this code." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "브라우저에서 %@에 로그인한 후 **설정 ▸ 휴대폰 페어링**을 열고 이 코드를 입력하세요."
+          }
+        }
+      }
+    },
+    "On the host, add an absolute folder path to `work_projects` under `[dashboard]` in the Tend config. Restart tendd on the dashboard host if you changed its config." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "호스트의 Tend 설정에서 `[dashboard]` 아래 `work_projects`에 폴더의 절대 경로를 추가하세요. 대시보드 호스트의 설정을 변경했다면 tendd를 다시 시작하세요."
+          }
+        }
+      }
+    },
+    "In the dashboard in your browser, open **Settings ▸ Pair a phone**. You can also enter the dashboard address manually." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "브라우저에서 대시보드를 열고 **설정 ▸ 휴대폰 페어링**을 선택하세요. 대시보드 주소를 직접 입력할 수도 있습니다."
+          }
+        }
+      }
+    },
+    "One hour" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "한 시간"
+          }
+        }
+      }
+    },
+    "Open Pull Request": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "풀 리퀘스트 열기"
+          }
+        }
+      }
+    },
+    "Open task on dashboard" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "대시보드에서 작업 열기"
+          }
+        }
+      }
+    },
+    "Opened a pull request.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "풀 리퀘스트를 열었습니다."
+          }
+        }
+      }
+    },
+    "Overdue" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "기한 경과"
+          }
+        }
+      }
+    },
+    "Overdue/Deferred (%lld)" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "기한 경과/미룬 항목 (%lld)"
+          }
+        }
+      }
+    },
+    "Paused: tendd could not save the queue": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "일시 정지: tendd가 대기열을 저장하지 못했습니다"
+          }
+        }
+      }
+    },
+    "Project · %@": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "프로젝트 · %@"
+          }
+        }
+      }
+    },
+    "Pushes %@ to %@ (%@) and opens a pull request on %@ into %@: %lld commits.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ 브랜치를 %2$@(%3$@)에 푸시하고 %4$@에서 %5$@ 브랜치로 풀 리퀘스트를 엽니다. 커밋 %6$lld개."
+          }
+        }
+      }
+    },
+    "Questions": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "질문"
+          }
+        }
+      }
+    },
+    "Recent activity": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "최근 활동"
+          }
+        }
+      }
+    },
+    "Refresh projects" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "프로젝트 새로고침"
+          }
+        }
+      }
+    },
+    "Removed %@.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@을(를) 지웠습니다."
+          }
+        }
+      }
+    },
+    "Removes the worktree %@. Branch %@ and its commits stay.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "worktree %1$@을(를) 지웁니다. 브랜치 %2$@와 커밋은 남습니다."
+          }
+        }
+      }
+    },
+    "Results": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "결과"
+          }
+        }
+      }
+    },
+    "Return for changes": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "수정 요청"
+          }
+        }
+      }
+    },
+    "Return now" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "지금 다시 표시"
+          }
+        }
+      }
+    },
+    "Review changes": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "변경 사항 검토"
+          }
+        }
+      }
+    },
+    "Review the permission request in the agent.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "에이전트에서 권한 요청을 검토하세요."
+          }
+        }
+      }
+    },
+    "Reviewed": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "검토 완료"
+          }
+        }
+      }
+    },
+    "Scan connection QR code" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "연결 QR 코드 스캔"
+          }
+        }
+      }
+    },
+    "Run": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "실행"
+          }
+        }
+      }
+    },
+    "Run · %llu": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "실행 · %llu"
+          }
+        }
+      }
+    },
+    "Scheduled to start": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "시작 예약됨"
+          }
+        }
+      }
+    },
+    "Security notes: read them and press Enter to continue.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "보안 안내(Security notes): 읽은 뒤 Enter를 눌러 계속하세요."
+          }
+        }
+      }
+    },
+    "Sending": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "보내는 중"
+          }
+        }
+      }
+    },
+    "Sent to the agent.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "에이전트에 보냈습니다."
+          }
+        }
+      }
+    },
     "%@ (dashboard host)": {
       "localizations": {
         "ko": {
@@ -121,12 +1211,60 @@
         }
       }
     },
+    "%lld binary": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "바이너리 %lld개"
+          }
+        }
+      }
+    },
     "%lld empty sessions": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
             "value": "빈 세션 %lld개"
+          }
+        }
+      }
+    },
+    "%lld files · +%lld −%lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%#@files@ · +%2$lld −%3$lld"
+          },
+          "substitutions": {
+            "files": {
+              "argNum": 1,
+              "formatSpecifier": "lld",
+              "variations": {
+                "plural": {
+                  "one": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%arg file"
+                    }
+                  },
+                  "other": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%arg files"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "파일 %lld개 · +%lld −%lld"
           }
         }
       }
@@ -141,12 +1279,30 @@
         }
       }
     },
-    "%lld idle over a week": {
+    "%lld more files not listed": {
       "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld more file not listed"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld more files not listed"
+                }
+              }
+            }
+          }
+        },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "일주일 넘게 쉬는 항목 %lld개"
+            "value": "파일 %lld개는 목록에 없습니다"
           }
         }
       }
@@ -201,22 +1357,40 @@
         }
       }
     },
-    "%lld older": {
-      "localizations": {
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "이전 항목 %lld개"
-          }
-        }
-      }
-    },
     "%lld older decided": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
             "value": "이전에 결정한 것 %lld개"
+          }
+        }
+      }
+    },
+    "%lld paths changed before the task started are left out": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld path changed before the task started is left out"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld paths changed before the task started are left out"
+                }
+              }
+            }
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "작업 시작 전에 바뀐 경로 %lld개는 빠졌습니다"
           }
         }
       }
@@ -281,12 +1455,22 @@
         }
       }
     },
-    "Accept": {
+    "A separate worktree is unavailable for this project. Choose Use this checkout.": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "수락"
+            "value": "이 프로젝트에서는 별도 워크트리를 사용할 수 없습니다. 현재 체크아웃을 선택하세요."
+          }
+        }
+      }
+    },
+    "Accept result": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "결과 수락"
           }
         }
       }
@@ -327,6 +1511,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "접근 권한"
+          }
+        }
+      }
+    },
+    "Added since it was asked": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "물어본 뒤 덧붙인 내용"
           }
         }
       }
@@ -381,6 +1575,16 @@
         }
       }
     },
+    "Allow once": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이번만 허용"
+          }
+        }
+      }
+    },
     "An operator limited this device to deciding. Your turn works as before. To see hosts and agents again, ask again; an operator approves it on the dashboard.": {
       "localizations": {
         "ko": {
@@ -391,12 +1595,42 @@
         }
       }
     },
+    "Another task is using this checkout. A separate worktree starts from %@.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "다른 작업이 이 체크아웃을 사용하고 있습니다. 별도 워크트리는 %@에서 시작합니다."
+          }
+        }
+      }
+    },
+    "Another task is using this checkout. Consider using a separate worktree.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "다른 작업이 이 체크아웃을 사용하고 있습니다. 별도 워크트리를 사용할 수 있습니다."
+          }
+        }
+      }
+    },
     "Answer": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
             "value": "답하기"
+          }
+        }
+      }
+    },
+    "Answer the agent’s question.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "에이전트의 질문에 답하세요."
           }
         }
       }
@@ -417,6 +1651,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "답변 완료"
+          }
+        }
+      }
+    },
+    "Answered elsewhere.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "다른 곳에서 이미 답했습니다."
+          }
+        }
+      }
+    },
+    "Answered elsewhere: %@": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "다른 곳에서 이미 답했습니다: %@"
           }
         }
       }
@@ -447,6 +1701,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "이 휴대폰 승인하기"
+          }
+        }
+      }
+    },
+    "Ask an operator": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "운영 권한이 있는 사람에게 요청하세요"
           }
         }
       }
@@ -587,6 +1851,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "승인하기 전에 대시보드에 이 휴대폰의 이름이 보이는지 확인하세요."
+          }
+        }
+      }
+    },
+    "Choose an agent": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "에이전트 선택"
+          }
+        }
+      }
+    },
+    "Clear it everywhere; nobody is woken": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "모든 곳에서 지웁니다. 아무도 깨우지 않습니다"
           }
         }
       }
@@ -811,6 +2095,16 @@
         }
       }
     },
+    "Copy Target": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "대상 복사"
+          }
+        }
+      }
+    },
     "Could not be read in full": {
       "localizations": {
         "ko": {
@@ -857,6 +2151,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "알림 키를 이 기기의 키체인에 저장하지 못했습니다. 알림은 꺼진 상태로 둡니다. 다시 시도하세요."
+          }
+        }
+      }
+    },
+    "Couldn't read the changes: %@": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "변경 사항을 읽지 못했습니다: %@"
           }
         }
       }
@@ -1011,6 +2315,16 @@
         }
       }
     },
+    "Deny": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "거부"
+          }
+        }
+      }
+    },
     "Disabled": {
       "localizations": {
         "ko": {
@@ -1047,6 +2361,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "질문한 에이전트는 각각 사용자가 질문을 닫았다는 회신을 받습니다. 되돌릴 수 없습니다."
+          }
+        }
+      }
+    },
+    "Earlier (%lld)": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이전 (%lld)"
           }
         }
       }
@@ -1097,6 +2421,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "펼쳐짐"
+          }
+        }
+      }
+    },
+    "FYI": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "참고"
+          }
+        }
+      }
+    },
+    "Face ID or the passcode is needed to start a task.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "작업을 시작하려면 Face ID 또는 암호가 필요합니다."
           }
         }
       }
@@ -1171,22 +2515,32 @@
         }
       }
     },
+    "Hide changes": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "변경 사항 숨기기"
+          }
+        }
+      }
+    },
+    "Hide earlier": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이전 숨기기"
+          }
+        }
+      }
+    },
     "Hide empty sessions": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
             "value": "빈 세션 숨기기"
-          }
-        }
-      }
-    },
-    "Hide idle over a week": {
-      "localizations": {
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "일주일 넘게 쉬는 항목 숨기기"
           }
         }
       }
@@ -1287,6 +2641,36 @@
           "stringUnit": {
             "state": "translated",
             "value": "진행 중"
+          }
+        }
+      }
+    },
+    "Inspect the agent to see what blocked it.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "에이전트에서 무엇이 진행을 막고 있는지 확인하세요."
+          }
+        }
+      }
+    },
+    "Inspect the blocked run.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "진행이 막힌 실행을 확인하세요."
+          }
+        }
+      }
+    },
+    "Install a supported agent on the dashboard host to start a task.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "작업을 시작하려면 대시보드 호스트에 지원되는 에이전트를 설치하세요."
           }
         }
       }
@@ -1461,6 +2845,26 @@
         }
       }
     },
+    "No tasks yet" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "아직 작업이 없습니다"
+          }
+        }
+      }
+    },
+    "No teams are configured on %@.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@에 구성된 팀이 없습니다."
+          }
+        }
+      }
+    },
     "Not every host's queue could be read, so more may need you.": {
       "localizations": {
         "ko": {
@@ -1517,6 +2921,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "시작하지 않았습니다. 이 기기의 권한이 바뀌었습니다. 확인한 뒤 다시 시도하세요."
+          }
+        }
+      }
+    },
+    "Not your turn": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "응답할 필요 없음"
           }
         }
       }
@@ -1621,6 +3035,16 @@
         }
       }
     },
+    "On %@ at %@": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@의 %2$@"
+          }
+        }
+      }
+    },
     "On a computer signed in to %@, open **access ▸ Devices**, enter this code, and tick **Also let this device see every host and agent…**:": {
       "localizations": {
         "ko": {
@@ -1661,6 +3085,26 @@
         }
       }
     },
+    "Open task": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "작업 열기"
+          }
+        }
+      }
+    },
+    "Open the agent to answer": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "에이전트를 열어 응답하세요"
+          }
+        }
+      }
+    },
     "Other": {
       "localizations": {
         "ko": {
@@ -1677,6 +3121,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "직접 입력…"
+          }
+        }
+      }
+    },
+    "Permission requested": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "권한 요청"
           }
         }
       }
@@ -1867,6 +3321,16 @@
         }
       }
     },
+    "Reading the changes…": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "변경 사항을 읽는 중…"
+          }
+        }
+      }
+    },
     "Ready for the next instruction": {
       "localizations": {
         "ko": {
@@ -1897,6 +3361,16 @@
         }
       }
     },
+    "Recorded.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "기록됐습니다."
+          }
+        }
+      }
+    },
     "Replaced by another agent": {
       "localizations": {
         "ko": {
@@ -1913,6 +3387,76 @@
           "stringUnit": {
             "state": "translated",
             "value": "%@의 회신 도착"
+          }
+        }
+      }
+    },
+    "Respond to the prompt in the agent.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "에이전트에 표시된 요청에 응답하세요."
+          }
+        }
+      }
+    },
+    "Result": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "결과"
+          }
+        }
+      }
+    },
+    "Check status": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "상태 확인"
+          }
+        }
+      }
+    },
+    "Recovery on %@ is unconfirmed. Check its status before trying again.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@에서 복구를 확인하지 못했습니다. 다시 시도하기 전에 상태를 확인하세요."
+          }
+        }
+      }
+    },
+    "Recovery request recorded on %@.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@에서 복구 요청을 기록했습니다."
+          }
+        }
+      }
+    },
+    "Retry": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "다시 시도"
+          }
+        }
+      }
+    },
+    "Retry task": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "작업 다시 시도"
           }
         }
       }
@@ -1967,12 +3511,42 @@
         }
       }
     },
+    "Run unattended": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "확인 없이 실행"
+          }
+        }
+      }
+    },
     "Say what needs to get done. The agents work out the rest.": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
             "value": "해야 할 일만 적으세요. 나머지는 에이전트가 판단합니다."
+          }
+        }
+      }
+    },
+    "Seen": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "확인함"
+          }
+        }
+      }
+    },
+    "Seen.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "확인했습니다."
           }
         }
       }
@@ -2097,6 +3671,16 @@
         }
       }
     },
+    "Skips permission prompts for this project. The agent can edit files and run commands with your access.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이 프로젝트의 권한 확인을 건너뜁니다. 에이전트가 사용자 권한으로 파일을 수정하고 명령을 실행할 수 있습니다."
+          }
+        }
+      }
+    },
     "Stage %@ is Blocked": {
       "localizations": {
         "ko": {
@@ -2137,6 +3721,36 @@
         }
       }
     },
+    "Start a task in Tend for Mac, or with the tend command in a terminal. It shows up here, and in Your turn when the agent needs you." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mac용 Tend나 터미널의 tend 명령으로 작업을 시작하세요. 작업이 여기에 나타나고, 에이전트가 나를 필요로 하면 내 차례에 표시됩니다."
+          }
+        }
+      }
+    },
+    "Start task" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "작업 시작"
+          }
+        }
+      }
+    },
+    "Start manually": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "수동으로 시작"
+          }
+        }
+      }
+    },
     "Start Work": {
       "localizations": {
         "ko": {
@@ -2147,12 +3761,32 @@
         }
       }
     },
+    "Start a task": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "작업 시작"
+          }
+        }
+      }
+    },
     "Start agents on %@": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
             "value": "%@에서 에이전트 시작"
+          }
+        }
+      }
+    },
+    "Start an agent in a project on %@ to make that folder available here.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@에서 프로젝트의 에이전트를 시작하면 이곳에 해당 폴더가 표시됩니다."
           }
         }
       }
@@ -2177,6 +3811,26 @@
         }
       }
     },
+    "Starting tasks is enabled on this dashboard." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 대시보드에서 작업 시작이 활성화되어 있습니다."
+          }
+        }
+      }
+    },
+    "Starting tasks is turned off on this dashboard." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 대시보드에서 작업 시작이 꺼져 있습니다."
+          }
+        }
+      }
+    },
     "Starting work is turned off": {
       "localizations": {
         "ko": {
@@ -2197,12 +3851,92 @@
         }
       }
     },
+    "Starts automatically": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "자동으로 시작"
+          }
+        }
+      }
+    },
+    "Still pending — not confirmed yet. Your draft is kept; send it again to retry.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "아직 확인되지 않았습니다. 작성한 내용은 그대로 있으니 다시 보내 주세요."
+          }
+        }
+      }
+    },
     "Stopped": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
             "value": "중지됨"
+          }
+        }
+      }
+    },
+    "Switch accounts or wait for the limit to reset.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "계정을 바꾸거나 사용 한도가 초기화될 때까지 기다리세요."
+          }
+        }
+      }
+    },
+    "Target Copied": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "대상을 복사했습니다"
+          }
+        }
+      }
+    },
+    "Task": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "작업"
+          }
+        }
+      }
+    },
+    "Task done": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "작업 완료"
+          }
+        }
+      }
+    },
+    "Task options": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "작업 옵션"
+          }
+        }
+      }
+    },
+    "Task options changed. Check them and try again.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "작업 옵션이 변경되었습니다. 확인 후 다시 시도하세요."
           }
         }
       }
@@ -2237,6 +3971,16 @@
         }
       }
     },
+    "Terminal": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "터미널"
+          }
+        }
+      }
+    },
     "That is not a web address.": {
       "localizations": {
         "ko": {
@@ -2253,6 +3997,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "그 항목은 이미 결정되었거나 더 이상 기다리지 않습니다."
+          }
+        }
+      }
+    },
+    "The agent is waiting for you.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "에이전트가 응답을 기다리고 있습니다."
           }
         }
       }
@@ -2327,6 +4081,26 @@
         }
       }
     },
+    "The diff is cut here; the totals above count every file.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "diff는 여기서 잘렸습니다. 위 합계는 모든 파일을 셉니다."
+          }
+        }
+      }
+    },
+    "The first time the agent starts in a folder, its provider may ask these. Tend never answers them for you.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "에이전트가 폴더에서 처음 시작할 때 제공자가 아래 내용을 물을 수 있습니다. Tend는 대신 답하지 않습니다."
+          }
+        }
+      }
+    },
     "The operator who approves this device on the dashboard chooses too, and may allow deciding only.": {
       "localizations": {
         "ko": {
@@ -2347,12 +4121,52 @@
         }
       }
     },
+    "The separate worktree starts from the last commit. It will leave out uncommitted edits.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "별도 워크트리는 마지막 커밋에서 시작합니다. 커밋하지 않은 변경 사항은 포함되지 않습니다."
+          }
+        }
+      }
+    },
+    "The task could not start.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "작업을 시작하지 못했습니다."
+          }
+        }
+      }
+    },
+    "The task may have started. Check %@ before starting another task.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "작업이 이미 시작되었을 수 있습니다. 새 작업을 시작하기 전에 %@을 확인하세요."
+          }
+        }
+      }
+    },
     "Then remove it under access ▸ Devices on the dashboard; until then, its key keeps working there.": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
             "value": "그다음 대시보드의 access ▸ Devices에서 지우세요. 그때까지는 이 기기의 키가 대시보드에서 계속 유효합니다."
+          }
+        }
+      }
+    },
+    "This changed since you opened it. Read it again; your draft is kept.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "연 뒤에 내용이 바뀌었습니다. 다시 읽어 보세요. 작성한 내용은 그대로 있습니다."
           }
         }
       }
@@ -2497,6 +4311,16 @@
         }
       }
     },
+    "This host is registered in observe mode; its changes are read only under control.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이 호스트는 관찰 모드로 등록되어 있습니다. 변경 사항은 제어 모드에서만 읽습니다."
+          }
+        }
+      }
+    },
     "This result changed since it was shown; look again.": {
       "localizations": {
         "ko": {
@@ -2507,12 +4331,32 @@
         }
       }
     },
+    "This task is no longer on the board.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이 작업이 보드에서 사라졌습니다."
+          }
+        }
+      }
+    },
     "This work is not on the board any more.": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
             "value": "이 작업은 더 이상 보드에 없습니다."
+          }
+        }
+      }
+    },
+    "Tomorrow" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "내일"
           }
         }
       }
@@ -2537,6 +4381,16 @@
         }
       }
     },
+    "Uncommitted changes are not in the pull request.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "커밋하지 않은 변경 사항은 풀 리퀘스트에 들어가지 않습니다."
+          }
+        }
+      }
+    },
     "Unexpected answer from the dashboard: %@": {
       "localizations": {
         "ko": {
@@ -2557,6 +4411,16 @@
         }
       }
     },
+    "Unknown — tend doctor --observe": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "알 수 없음 — tend doctor --observe"
+          }
+        }
+      }
+    },
     "Unpair this device?": {
       "localizations": {
         "ko": {
@@ -2567,12 +4431,52 @@
         }
       }
     },
+    "Until it changes" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "변경될 때까지"
+          }
+        }
+      }
+    },
     "Until then this device keeps deciding with its current key.": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
             "value": "그때까지 이 기기는 지금 키로 계속 결정할 수 있습니다."
+          }
+        }
+      }
+    },
+    "Use a separate worktree": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "별도 워크트리 사용"
+          }
+        }
+      }
+    },
+    "Use a team": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "팀 사용"
+          }
+        }
+      }
+    },
+    "Use a team or route" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "팀 또는 라우트 사용"
           }
         }
       }
@@ -2597,6 +4501,46 @@
         }
       }
     },
+    "Use Tend for Mac or a terminal on the target host.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mac용 Tend 또는 대상 호스트의 터미널을 사용하세요."
+          }
+        }
+      }
+    },
+    "Use this checkout": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "현재 체크아웃 사용"
+          }
+        }
+      }
+    },
+    "Use this checkout for both tasks": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "두 작업에 현재 체크아웃 사용"
+          }
+        }
+      }
+    },
+    "Using this checkout: %@.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이 체크아웃을 사용 중인 작업: %@."
+          }
+        }
+      }
+    },
     "Version skew": {
       "localizations": {
         "ko": {
@@ -2607,12 +4551,42 @@
         }
       }
     },
+    "View changes": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "변경 사항 보기"
+          }
+        }
+      }
+    },
     "Waiting": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
             "value": "대기 중"
+          }
+        }
+      }
+    },
+    "Waiting behind an earlier item for the same agent": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "같은 에이전트에 예약된 앞선 항목을 기다리는 중"
+          }
+        }
+      }
+    },
+    "Waiting for a free slot: too many agents are busy": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "빈 자리 대기 중: 너무 많은 에이전트가 실행 중입니다"
           }
         }
       }
@@ -2667,6 +4641,26 @@
         }
       }
     },
+    "Waiting for the agent to finish its turn": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "에이전트가 차례를 마치기를 기다리는 중"
+          }
+        }
+      }
+    },
+    "Waiting for the scheduler": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "스케줄러를 기다리는 중"
+          }
+        }
+      }
+    },
     "Waiting in its pane": {
       "localizations": {
         "ko": {
@@ -2697,6 +4691,96 @@
         }
       }
     },
+    "Waiting: an earlier queued prompt to this agent has not been picked up": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "대기 중: 이 에이전트가 앞서 예약된 프롬프트를 아직 받지 않았습니다"
+          }
+        }
+      }
+    },
+    "Waiting: another scheduled task is starting": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "대기 중: 예약된 다른 작업이 시작 중입니다"
+          }
+        }
+      }
+    },
+    "Waiting: the agent is at its usage limit": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "대기 중: 에이전트가 사용량 한도에 도달했습니다"
+          }
+        }
+      }
+    },
+    "Waiting: the agent is not running": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "대기 중: 에이전트가 실행 중이 아닙니다"
+          }
+        }
+      }
+    },
+    "Waiting: the agent needs you first": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "대기 중: 에이전트가 응답을 기다리고 있습니다"
+          }
+        }
+      }
+    },
+    "Waiting: the agent shows an error": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "대기 중: 에이전트에 오류가 발생했습니다"
+          }
+        }
+      }
+    },
+    "Waiting: the agent shows in more than one pane": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "대기 중: 에이전트가 여러 페인에 표시됩니다"
+          }
+        }
+      }
+    },
+    "Waiting: the agent's input is paused": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "대기 중: 에이전트 입력이 일시 정지되었습니다"
+          }
+        }
+      }
+    },
+    "Waiting: the task has several agents; name one": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "대기 중: 작업에 에이전트가 여러 개 있습니다. 하나를 지정하세요"
+          }
+        }
+      }
+    },
     "Waits for your answer in its pane.": {
       "localizations": {
         "ko": {
@@ -2713,6 +4797,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "답을 기다립니다. 열어서 질문을 확인하세요."
+          }
+        }
+      }
+    },
+    "Watch": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "모니터링"
           }
         }
       }
@@ -2747,12 +4841,42 @@
         }
       }
     },
+    "What you'll see next": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "다음에 보게 될 화면"
+          }
+        }
+      }
+    },
     "Where": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
             "value": "위치"
+          }
+        }
+      }
+    },
+    "Where to edit": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "수정할 위치"
+          }
+        }
+      }
+    },
+    "Will try again shortly": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "곧 다시 시도합니다"
           }
         }
       }
@@ -2823,6 +4947,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "답변"
+          }
+        }
+      }
+    },
+    "Your earlier answer was recorded.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "앞서 보낸 답이 기록됐습니다."
+          }
+        }
+      }
+    },
+    "Your earlier answer was recorded: %@": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "앞서 보낸 답이 기록됐습니다: %@"
           }
         }
       }
@@ -3013,6 +5157,76 @@
           "stringUnit": {
             "state": "translated",
             "value": "⟳ 백그라운드 작업"
+          }
+        }
+      }
+    },
+    "Recorded earlier" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "앞서 기록됨"
+          }
+        }
+      }
+    },
+    "Still pending — send again" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "아직 안 갔습니다 — 다시 보내기"
+          }
+        }
+      }
+    },
+    "Changed since you wrote this — read it, then send again" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "작성한 뒤 내용이 바뀌었습니다 — 읽어 보고 다시 보내 주세요"
+          }
+        }
+      }
+    },
+    "No longer waiting" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이제 기다리지 않습니다"
+          }
+        }
+      }
+    },
+    "Couldn't confirm — send again if it's still needed" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "확인하지 못했습니다 — 아직 필요하면 다시 보내 주세요"
+          }
+        }
+      }
+    },
+    "Send again" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "다시 보내기"
+          }
+        }
+      }
+    },
+    "Discard" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "버리기"
           }
         }
       }

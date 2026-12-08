@@ -44,7 +44,7 @@ pub(super) fn render_table(f: &mut Frame, area: Rect, app: &mut App) {
 
     let header_cells = columns.iter().map(|c| {
         let header = if app.watch_cfg.view == WatchView::Window && matches!(c, WatchColumn::Pane) {
-            "WORKSPACE › WORK"
+            "PROJECT › TASK"
         } else if matches!(c, WatchColumn::Prompt) && app.watch_cfg.summary != WatchSummary::Prompt
         {
             // The column still falls back to the last prompt, but its
@@ -248,7 +248,25 @@ pub(super) fn onboarding_empty(app: &App) -> bool {
         && !app.attention_only
         && app.paneless_hidden == 0
         && app.paneless_attention == 0
+        && app.earlier_hidden() == 0
         && app.last_error.is_none()
+}
+
+/// The empty tree when everything left is Earlier.
+fn earlier_folded_lines(earlier: usize, theme: WatchThemeSpec) -> [Line<'static>; 2] {
+    [
+        Line::from(Span::styled(
+            format!(
+                "Nothing is working or waiting on you — {earlier} agent{} idle over a day folded.",
+                plural(earlier)
+            ),
+            Style::default().add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            "E: show them · n: start an agent",
+            theme.dim_style(),
+        )),
+    ]
 }
 
 pub(super) fn render_empty_table(f: &mut Frame, area: Rect, app: &App, theme: WatchThemeSpec) {
@@ -289,6 +307,8 @@ pub(super) fn render_empty_table(f: &mut Frame, area: Rect, app: &App, theme: Wa
             "Backspace edits the filter; Esc clears it.",
             theme.dim_style(),
         )));
+    } else if app.earlier_hidden() > 0 {
+        lines.extend(earlier_folded_lines(app.earlier_hidden(), theme));
     } else if app.paneless_attention > 0 {
         lines.push(Line::from(Span::styled(
             format!(
@@ -301,7 +321,7 @@ pub(super) fn render_empty_table(f: &mut Frame, area: Rect, app: &App, theme: Wa
                 .add_modifier(Modifier::BOLD),
         )));
         lines.push(Line::from(Span::styled(
-            "Run `tend watch --include-paneless` to list them.",
+            "Press P to list them.",
             theme.dim_style(),
         )));
     } else if app.paneless_hidden > 0 {
@@ -314,7 +334,7 @@ pub(super) fn render_empty_table(f: &mut Frame, area: Rect, app: &App, theme: Wa
             Style::default().add_modifier(Modifier::BOLD),
         )));
         lines.push(Line::from(Span::styled(
-            "Run `tend watch --include-paneless` to list them.",
+            "Press P to list them.",
             theme.dim_style(),
         )));
     } else {
@@ -336,7 +356,7 @@ pub(super) fn render_empty_table(f: &mut Frame, area: Rect, app: &App, theme: Wa
             )));
         }
         lines.push(Line::from(Span::styled(
-            "Already running one? r: refresh · tend doctor: check detection",
+            "Already running one? r: refresh · tend doctor --observe: check detection",
             theme.dim_style(),
         )));
     }

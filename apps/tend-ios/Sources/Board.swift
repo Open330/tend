@@ -71,6 +71,7 @@ indirect enum BoardText: Decodable, Hashable, Sendable {
         case "waiting_input": String(localized: "Waiting for input")
         case "waiting_choice": String(localized: "Waiting for choice")
         case "stopped": String(localized: "Stopped")
+        case "unknown": String(localized: "Unknown — tend doctor --observe")
         default: status
         }
     }
@@ -122,7 +123,15 @@ struct BoardAgent: Decodable, Hashable, Sendable, Identifiable {
         since = text(.since).flatMap(Timestamp.parse)
     }
 
-    var agentStatus: AgentStatus { AgentStatus(state: status?.statusName == "asked" ? "waiting_choice" : (state ?? "")) }
+    /// The board's word wins over the raw state: "asked" is a turn that
+    /// asked, "unknown" a Working tendd no longer vouches for.
+    var agentStatus: AgentStatus {
+        switch status?.statusName {
+        case "asked": AgentStatus(state: "waiting_choice")
+        case "unknown": .other
+        default: AgentStatus(state: state ?? "")
+        }
+    }
     var label: String { owner ?? name ?? kind ?? String(localized: "Agent") }
 }
 
@@ -146,9 +155,54 @@ struct BoardStage: Decodable, Hashable, Sendable {
     }
 }
 
+/// What a unit is a unit of (`source`): a Work names its workspace and
+/// id; anything else (one agent on its own) has a kind and nothing more.
+struct BoardSource: Decodable, Hashable, Sendable {
+    let kind: String
+    let workspace: String?
+    let work: String?
+
+    enum CodingKeys: String, CodingKey { case kind, workspace, work }
+
+    init(kind: String, workspace: String?, work: String?) {
+        self.kind = kind
+        self.workspace = workspace
+        self.work = work
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        func text(_ key: CodingKeys) -> String? {
+            if let text = (try? values.decodeIfPresent(String.self, forKey: key)) ?? nil { return text }
+            return ((try? values.decodeIfPresent(Int.self, forKey: key)) ?? nil).map(String.init)
+        }
+        kind = text(.kind) ?? ""
+        workspace = text(.workspace)
+        work = text(.work)
+    }
+}
+
 /// A unit of work: one Work with its stages, or one agent on its own.
+struct LaterCard: Identifiable, Hashable, Sendable {
+    let id: String
+    let revision: String
+    var triage: TurnTriageTarget? = nil
+    var snoozeWake: TurnSnoozeWake? = nil
+    var stale = false
+    var staleClose = false
+}
+
+struct BoardRun: Decodable, Hashable, Sendable {
+    let host: String
+    let generation: UInt64?
+    let checkout: String?
+    let branch: String?
+    let terminals: [String]
+}
+
 struct BoardUnit: Decodable, Hashable, Sendable, Identifiable {
     let id: String
+    let later: LaterCard?
     let lane: Lane
     let title: BoardText
     let headline: BoardText?
@@ -158,6 +212,8 @@ struct BoardUnit: Decodable, Hashable, Sendable, Identifiable {
     let agentKinds: [String]
     let agents: [BoardAgent]
     let helpers: [BoardAgent]
+    let providerApprovals: [TendProviderApproval]
+    let hasProviderApproval: Bool
     /// Whom the person would talk to; nil when nobody is on the stage.
     let focus: BoardAgent?
     let since: Date?
@@ -177,9 +233,19 @@ struct BoardUnit: Decodable, Hashable, Sendable, Identifiable {
     /// The result on screen, for Looks Good (finished units only): tendd
     /// refuses a mark whose key no longer names the unit's result.
     let reviewKey: String?
+    /// The Work it is (`source`); nil from an older tendd, or one this app
+    /// cannot read: then only its agents' own decisions are its own.
+    let source: BoardSource?
+    let runs: [BoardRun]
+    let mine: Bool
 
     enum CodingKeys: String, CodingKey {
-        case id, lane, title, headline, stages, repo, agents, helpers, focus, since, recent, reviewed
+        case id, lane, title, headline, stages, repo, agents, helpers, focus, since, recent, reviewed, source, authority, runs, mine, triage
+        case stale
+        case snoozeWake = "snooze_wake"
+        case laterRevision = "later_revision"
+        case providerApprovals = "provider_approvals"
+        case hasProviderApproval = "has_provider_approval"
         case reviewKey = "review_key"
         case hostAliases = "host_aliases"
         case agentKinds = "agent_kinds"
@@ -203,17 +269,28 @@ struct BoardUnit: Decodable, Hashable, Sendable, Identifiable {
         func refs(_ key: CodingKeys) -> [BoardAgent] {
             ((try? values.decodeIfPresent([TendLenient<BoardAgent>].self, forKey: key)) ?? nil)?.compactMap(\.value) ?? []
         }
-        id = try values.decode(String.self, forKey: .id)
+        let decodedID = try values.decode(String.self, forKey: .id)
+        id = decodedID
+        let authority = (try? values.decodeIfPresent(String.self, forKey: .authority)) ?? nil
+        let laterRevision = (try? values.decodeIfPresent(String.self, forKey: .laterRevision)) ?? nil
+        let wake = try? values.decode(TurnSnoozeWake.self, forKey: .snoozeWake)
+        let triage = try? values.decode(TurnTriageTarget.self, forKey: .triage)
+        later = laterRevision.map {
+            LaterCard(id: authority ?? decodedID, revision: $0, triage: triage, snoozeWake: wake, stale: flag(.stale))
+        }
         lane = switch (try? values.decodeIfPresent(String.self, forKey: .lane)) ?? nil {
         case "needs_you": .yourTurn
         case "finished": .finished
         default: .inProgress
         }
+        mine = flag(.mine)
         title = (try? values.decodeIfPresent(BoardText.self, forKey: .title)) ?? nil ?? .plain("")
         headline = (try? values.decodeIfPresent(BoardText.self, forKey: .headline)) ?? nil
         stages = ((try? values.decodeIfPresent([TendLenient<BoardStage>].self, forKey: .stages)) ?? nil)?.compactMap(\.value) ?? []
         repo = ((try? values.decodeIfPresent(String.self, forKey: .repo)) ?? nil).flatMap { $0.isEmpty ? nil : $0 }
         hostAliases = (try? values.decodeIfPresent([String].self, forKey: .hostAliases)) ?? nil ?? []
+        providerApprovals = (try? values.decodeIfPresent([TendProviderApproval].self, forKey: .providerApprovals)) ?? []
+        hasProviderApproval = flag(.hasProviderApproval) || !providerApprovals.isEmpty
         agentKinds = (try? values.decodeIfPresent([String].self, forKey: .agentKinds)) ?? nil ?? []
         agents = refs(.agents)
         helpers = refs(.helpers)
@@ -229,12 +306,14 @@ struct BoardUnit: Decodable, Hashable, Sendable, Identifiable {
         reviewed = flag(.reviewed)
         requestedByPerson = flag(.requestedByPerson)
         reviewKey = ((try? values.decodeIfPresent(String.self, forKey: .reviewKey)) ?? nil).flatMap { $0.isEmpty ? nil : $0 }
+        source = (try? values.decodeIfPresent(BoardSource.self, forKey: .source)) ?? nil
+        runs = (try? values.decode([TendLenient<BoardRun>].self, forKey: .runs))?.compactMap(\.value) ?? []
     }
 
     /// The title in words; a key this app does not know falls back to the
     /// focus agent's name.
     var titleText: String {
-        title.words.nonEmpty ?? focus?.label ?? String(localized: "Work")
+        title.words.nonEmpty ?? focus?.label ?? String(localized: "Task")
     }
 
     var headlineText: String? { headline?.words.nonEmpty }
@@ -256,6 +335,59 @@ struct BoardUnit: Decodable, Hashable, Sendable, Identifiable {
     }
 
     var doneStages: Int { stages.filter { $0.state == .done }.count }
+
+    /// The questions and results that belong to this unit, in the order
+    /// given (the Mac's `TaskResult.decisions`, the web's `taskDecisions`):
+    /// one naming a Work belongs to that Work only, on one of its hosts
+    /// (its agents' and helpers' when the board names none; this host for
+    /// a unit with none at all), in its workspace when it names
+    /// one and otherwise only when one of its agents asked; one naming no
+    /// Work belongs to the unit whose agent or helper asked it. Questions
+    /// nobody can answer are never in it.
+    func ownDecisions(_ decisions: [PendingDecision]) -> [PendingDecision] {
+        let sessions = Set((agents + helpers).compactMap { ref in ref.sessionID.map { "\(ref.host)\n\($0)" } })
+        // Its hosts as the board names them; without them, where its
+        // agents and helpers are (the web's `taskDecisions`).
+        let onHosts = Set((hostAliases.isEmpty ? (agents + helpers).map(\.host) : hostAliases).filter { !$0.isEmpty })
+        let work = source?.kind == "work" ? source : nil
+        return decisions.filter { decision in
+            guard decision.unanswerable == nil else { return false }
+            switch decision.kind {
+            case .question, .result: break
+            case .waiting: return false
+            }
+            let mine = decision.askerSession.map { sessions.contains("\(decision.host)\n\($0)") } ?? false
+            guard let named = decision.workRef else { return mine }
+            guard let work, work.work == named.work else { return false }
+            guard onHosts.isEmpty ? decision.hostIsLocal : onHosts.contains(decision.host) else { return false }
+            if let workspace = named.workspace { return workspace == (work.workspace ?? "") }
+            return mine
+        }
+    }
+}
+
+extension PendingDecision {
+    /// The session that asked: a question's sender, a result's target.
+    var askerSession: String? {
+        switch kind {
+        case .question(let entry): entry.fromSessionID.nonEmpty
+        case .result(let item): item.target.sessionID?.nonEmpty
+        case .waiting: nil
+        }
+    }
+
+    /// The Work it names, with its workspace when it names one.
+    var workRef: (workspace: String?, work: String)? {
+        switch kind {
+        case .question(let entry):
+            guard let work = entry.workID?.nonEmpty else { return nil }
+            return (entry.workspaceID?.nonEmpty, work)
+        case .result(let item):
+            guard let work = item.target.work?.nonEmpty else { return nil }
+            return (item.target.workspace?.nonEmpty, work)
+        case .waiting: return nil
+        }
+    }
 }
 
 /// A host the board covers.
@@ -278,6 +410,7 @@ struct BoardHost: Decodable, Hashable, Sendable {
 /// Your turn is all clear only when every host's queue was read in full.
 struct BoardDecisionHost: Decodable, Hashable, Sendable {
     let alias: String
+    let nodeID: String?
     let local: Bool
     let control: Bool
     let truncated: Bool
@@ -291,6 +424,7 @@ struct BoardDecisionHost: Decodable, Hashable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case alias, local, control, truncated, unavailable
+        case nodeID = "node_id"
         case subjectCheck = "subject_check"
         case closeUnanswerable = "close_unanswerable"
         case unanswerableCount = "unanswerable_count"
@@ -299,6 +433,7 @@ struct BoardDecisionHost: Decodable, Hashable, Sendable {
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         alias = try values.decode(String.self, forKey: .alias)
+        nodeID = try? values.decodeIfPresent(String.self, forKey: .nodeID)
         local = (try? values.decodeIfPresent(Bool.self, forKey: .local)) ?? nil ?? false
         control = (try? values.decodeIfPresent(Bool.self, forKey: .control)) ?? nil ?? local
         truncated = (try? values.decodeIfPresent(Bool.self, forKey: .truncated)) ?? nil ?? false
@@ -322,12 +457,59 @@ struct BacklogRecord: Decodable, Hashable, Sendable, Identifiable {
 
     var id: String { "\(workspace ?? "")/\(work)" }
     var titleText: String { title?.nonEmpty ?? work }
+
+    func operatorURL(at origin: ServerOrigin) -> URL? {
+        var url = URLComponents(url: origin.endpoint("/home"), resolvingAgainstBaseURL: false)
+        var link = URLComponents()
+        link.queryItems = [URLQueryItem(name: "item", value: "backlog:" + id)]
+        // Web uses URLSearchParams, which decodes a bare plus as a space.
+        url?.percentEncodedFragment = link.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        return url?.url
+    }
 }
 
 /// One item in a lane.
 enum BoardItem: Hashable, Sendable, Identifiable {
     case unit(BoardUnit)
     case decision(PendingDecision)
+
+    var mine: Bool {
+        switch self {
+        case .unit(let unit): unit.mine
+        case .decision(let decision): decision.mine
+        }
+    }
+
+    var turnCategory: TurnFilter {
+        switch self {
+        case .unit(let unit): .waiting(hasApproval: unit.hasProviderApproval)
+        case .decision(let decision): decision.turnCategory
+        }
+    }
+
+    var triageHost: String {
+        switch self {
+        case .unit(let unit): unit.hosts.first ?? "local"
+        case .decision(let decision): decision.host
+        }
+    }
+
+    var triageRow: TurnTriageRow? {
+        guard let target = later?.triage else { return nil }
+        switch self {
+        case .unit(let unit): return TurnTriageRow(target: target, title: unit.titleText, canWait: false, stale: later?.stale == true)
+        case .decision(let decision):
+            let canWait = if case .question(let q) = decision.kind { q.canWaitOutside == true } else { false }
+            return TurnTriageRow(target: target, title: decision.title, canWait: canWait, canClose: later?.staleClose == true, stale: later?.stale == true)
+        }
+    }
+
+    var later: LaterCard? {
+        switch self {
+        case .unit(let unit): unit.later
+        case .decision(let decision): decision.later
+        }
+    }
 
     var id: String {
         switch self {
@@ -342,7 +524,9 @@ struct BoardGroup: Hashable, Sendable, Identifiable {
     let system: Bool
     let items: [BoardItem]
 
-    var id: String { system ? "\u{0}system" : project ?? "" }
+    var host: String? = nil
+    var projectID: String? = nil
+    var id: String { (system ? "\u{0}system" : projectID ?? project ?? "") + (host.map { "\u{0}" + $0 } ?? "") }
 }
 
 /// Home's numbers as tendd counts them (`counts`, apps/shared/Design/
@@ -354,17 +538,23 @@ struct BoardCounts: Decodable, Hashable, Sendable {
     let cantAnswer: Int?
     let inProgress: Int?
     var finished: Int?
-    /// Of `finished`, the main list: Finished's header. Its "N older" and
-    /// "N idle over a week" rows count their own.
+    /// Of `finished`, the main list: Finished's header. Its "Earlier" row
+    /// counts its own.
     var finishedShown: Int?
     var finishedOlder: Int?
     var finishedStale: Int?
+    /// Older and stale together: Finished's one "Earlier" row (idle over
+    /// a day). Absent from an older tendd: counted here.
+    var finishedEarlier: Int?
+    /// What only tells (`lanes.fyi`): never in Your turn's number.
+    var fyi: Int?
     var reviewed: Int?
     /// `complete` or `partial`, about the decision queues only.
     let coverage: String?
 
     enum CodingKeys: String, CodingKey {
-        case actionable, finished, reviewed, coverage
+        case actionable, finished, reviewed, coverage, fyi
+        case finishedEarlier = "finished_earlier"
         case yourTurn = "your_turn"
         case cantAnswer = "cant_answer"
         case inProgress = "in_progress"
@@ -386,8 +576,26 @@ struct BoardCounts: Decodable, Hashable, Sendable {
         finishedShown = number(.finishedShown)
         finishedOlder = number(.finishedOlder)
         finishedStale = number(.finishedStale)
+        finishedEarlier = number(.finishedEarlier)
+        fyi = number(.fyi)
         reviewed = number(.reviewed)
         coverage = (try? values.decodeIfPresent(String.self, forKey: .coverage)) ?? nil
+    }
+}
+
+struct ScheduledStart: Decodable, Hashable, Identifiable, Sendable {
+    let id: String
+    let title: String
+    let state: String
+    let wait: String?
+
+    var detail: String {
+        switch state {
+        case "starting": String(localized: "Starting")
+        case "sending": String(localized: "Sending")
+        case "uncertain": String(localized: "May already have been sent — check the agent")
+        default: wait.map { ScheduledStartWait(rawValue: $0).text } ?? String(localized: "Waiting for the scheduler")
+        }
     }
 }
 
@@ -398,6 +606,7 @@ struct DeviceHome: Decodable, Hashable, Sendable {
     /// Each lane's groups, in the daemon's order.
     private(set) var lanes: [Lane: [BoardGroup]]
     let backlog: [BacklogRecord]
+    let scheduled: [ScheduledStart]
     /// Board entries this app could not read, per lane.
     let undecoded: [Lane: Int]
     /// Whether every host's queue coverage was read: false when the board
@@ -408,11 +617,21 @@ struct DeviceHome: Decodable, Hashable, Sendable {
     private(set) var counts: BoardCounts?
     /// Whether Looks Good marks were read: only then is `reviewed` told.
     let reviewedMarks: Bool
+    let turnTargeting: Bool
+    let bulkOlder: Bool
+    let olderSuggestions: Bool
+    let waitingOnYou: [BoardItem]
+    let older: [BoardItem]
+    let deferred: [BoardItem]
+    let needsAccount: [BoardItem]
 
     enum CodingKeys: String, CodingKey {
-        case hosts, lanes, backlog, counts
+        case hosts, lanes, backlog, scheduled, counts
         case decisionHosts = "decision_hosts"
         case reviewedMarks = "reviewed_marks"
+        case turnTargeting = "person_targeting"
+        case bulkOlder = "bulk_older"
+        case olderSuggestions = "older_suggestions"
     }
 
     private struct RawLane: Decodable { let groups: [RawGroup]? }
@@ -420,6 +639,12 @@ struct DeviceHome: Decodable, Hashable, Sendable {
         let project: String?
         let system: Bool?
         let items: [RawItem]?
+        let projectID: String?
+
+        enum CodingKeys: String, CodingKey {
+            case project, system, items
+            case projectID = "project_id"
+        }
     }
 
     /// A unit, or a decision exactly as the queue lists it plus its host
@@ -429,20 +654,55 @@ struct DeviceHome: Decodable, Hashable, Sendable {
 
         enum Parsed {
             case unit(BoardUnit)
-            case decision(TendPendingItem, host: String, actionable: Bool)
+            case decision(TendPendingItem, host: String, actionable: Bool, fyi: Bool)
         }
 
-        private enum Keys: String, CodingKey { case kind, host, actionable }
+        let later: LaterCard?
+        let older: Bool
+        let overdue: Bool
+        let mine: Bool
+
+        func decision(local: [String: Bool], nodes: [String: String], fyi: Bool? = nil) -> PendingDecision? {
+            guard case .decision(let entry, let host, let actionable, let tells) = item else { return nil }
+            var decision = PendingDecision(entry, host: host, hostIsLocal: local[host] ?? false, decidable: actionable, fyi: fyi ?? tells)
+            decision.hostNode = nodes[host]
+            decision.later = later
+            decision.older = older
+            decision.mine = mine
+            decision.overdue = overdue
+            return decision
+        }
+
+        private enum Keys: String, CodingKey {
+            case kind, host, actionable, attention, authority, older, stale, overdue, mine, triage
+            case staleClose = "stale_close"
+            case snoozeWake = "snooze_wake"
+            case laterRevision = "later_revision"
+        }
 
         init(from decoder: Decoder) throws {
             let values = try decoder.container(keyedBy: Keys.self)
+            let authority = (try? values.decodeIfPresent(String.self, forKey: .authority)) ?? nil
+            let revision = (try? values.decodeIfPresent(String.self, forKey: .laterRevision)) ?? nil
+            let wake = try? values.decode(TurnSnoozeWake.self, forKey: .snoozeWake)
+            let triage = try? values.decode(TurnTriageTarget.self, forKey: .triage)
+            let stale = (try? values.decodeIfPresent(Bool.self, forKey: .stale)) ?? false
+            let staleClose = (try? values.decodeIfPresent(Bool.self, forKey: .staleClose)) ?? false
+            later = authority.flatMap { id in
+                revision.map { LaterCard(id: id, revision: $0, triage: triage, snoozeWake: wake, stale: stale, staleClose: staleClose) }
+            }
+            older = (try? values.decodeIfPresent(Bool.self, forKey: .older)) ?? false
+            mine = (try? values.decodeIfPresent(Bool.self, forKey: .mine)) ?? false
+            overdue = (try? values.decodeIfPresent(Bool.self, forKey: .overdue)) ?? false
             let kind = (try? values.decodeIfPresent(String.self, forKey: .kind)) ?? nil
             if kind == "unit" {
                 item = (try? BoardUnit(from: decoder)).map(Parsed.unit)
             } else if let entry = try? TendPendingItem(from: decoder),
                       let host = (try? values.decodeIfPresent(String.self, forKey: .host)) ?? nil {
                 let actionable = (try? values.decodeIfPresent(Bool.self, forKey: .actionable)) ?? nil ?? false
-                item = .decision(entry, host: host, actionable: actionable)
+                // Absent (an older tendd) or anything else: a decision.
+                let fyi = ((try? values.decodeIfPresent(String.self, forKey: .attention)) ?? nil) == "fyi"
+                item = .decision(entry, host: host, actionable: actionable, fyi: fyi)
             } else {
                 item = nil
             }
@@ -455,7 +715,17 @@ struct DeviceHome: Decodable, Hashable, Sendable {
         let needsYou: RawLane
         let running: RawLane?
         let finished: RawLane?
-        enum CodingKeys: String, CodingKey { case running, finished, needsYou = "needs_you" }
+        /// What only tells; absent from an older tendd.
+        let fyi: RawLane?
+        let deferred: RawLane?
+        let needsAccount: RawLane?
+        let waitingOnYou: RawLane?
+        enum CodingKeys: String, CodingKey {
+            case running, finished, fyi, deferred
+            case needsYou = "needs_you"
+            case needsAccount = "needs_account"
+            case waitingOnYou = "waiting_on_you"
+        }
     }
 
     init(from decoder: Decoder) throws {
@@ -467,15 +737,46 @@ struct DeviceHome: Decodable, Hashable, Sendable {
         // No host's queue at all says nothing about what is waiting.
         coverageKnown = coverage.map { !$0.isEmpty && $0.count == readHosts.count } ?? false
         backlog = ((try? values.decodeIfPresent([TendLenient<BacklogRecord>].self, forKey: .backlog)) ?? nil)?.compactMap(\.value) ?? []
+        scheduled = (try? values.decode([TendLenient<ScheduledStart>].self, forKey: .scheduled))?.compactMap(\.value) ?? []
         counts = (try? values.decodeIfPresent(BoardCounts.self, forKey: .counts)) ?? nil
+        turnTargeting = (try? values.decode(Bool.self, forKey: .turnTargeting)) ?? false
+        olderSuggestions = (try? values.decode(Bool.self, forKey: .olderSuggestions)) ?? false
+        bulkOlder = (try? values.decode(Bool.self, forKey: .bulkOlder)) ?? false
         reviewedMarks = (try? values.decodeIfPresent(Bool.self, forKey: .reviewedMarks)) ?? nil ?? false
         // The lanes are the board: without them this is not a board.
         let raw = try values.decode(RawLanes.self, forKey: .lanes)
         let local = Dictionary(decisionHosts.map { ($0.alias, $0.local) }, uniquingKeysWith: { first, _ in first })
             .merging(hosts.map { ($0.alias, $0.local) }, uniquingKeysWith: { first, _ in first })
+        let nodes = Dictionary(decisionHosts.compactMap { host in host.nodeID.map { (host.alias, $0) } }, uniquingKeysWith: { first, _ in first })
         var lanes: [Lane: [BoardGroup]] = [:]
         var undecoded: [Lane: Int] = [:]
         var cantAnswer: [PendingDecision] = []
+        var fyi: [PendingDecision] = []
+        var fyiUndecoded = 0
+        var older: [BoardItem] = []
+        func items(_ lane: RawLane?) -> [BoardItem] {
+            (lane?.groups ?? []).flatMap { group in
+                (group.items ?? []).compactMap { entry in
+                    if case .unit(let unit) = entry.item { return .unit(unit) }
+                    return entry.decision(local: local, nodes: nodes).map(BoardItem.decision)
+                }
+            }
+        }
+        deferred = items(raw.deferred)
+        waitingOnYou = items(raw.waitingOnYou)
+        needsAccount = items(raw.needsAccount)
+        // FYI first: a question in Your turn that says it only tells (an
+        // in-between tendd) joins these, after them.
+        for group in raw.fyi?.groups ?? [] {
+            for entry in group.items ?? [] {
+                guard let decision = entry.decision(local: local, nodes: nodes, fyi: true) else {
+                    fyiUndecoded += 1
+                    continue
+                }
+                // Listed under FYI: it only tells, whatever it says.
+                if decision.fyi { fyi.append(decision) } else { fyiUndecoded += 1 }
+            }
+        }
         for (lane, rawLane) in [(Lane.yourTurn, raw.needsYou), (.inProgress, raw.running), (.finished, raw.finished)] {
             var groups: [BoardGroup] = []
             for group in rawLane?.groups ?? [] {
@@ -484,12 +785,16 @@ struct DeviceHome: Decodable, Hashable, Sendable {
                     switch entry.item {
                     case .unit(let unit):
                         items.append(.unit(unit))
-                    case .decision(let pending, let host, let actionable):
-                        let decision = PendingDecision(pending, host: host, hostIsLocal: local[host] ?? false, decidable: actionable)
+                    case .decision:
+                        guard let decision = entry.decision(local: local, nodes: nodes, fyi: lane == .yourTurn ? nil : false) else { continue }
                         // Questions nobody can answer leave Your turn for
-                        // their own group.
+                        // their own group; so does what only tells.
                         if lane == .yourTurn, decision.unanswerable != nil {
                             cantAnswer.append(decision)
+                        } else if decision.fyi {
+                            fyi.append(decision)
+                        } else if lane == .yourTurn, decision.older {
+                            older.append(.decision(decision))
                         } else {
                             items.append(.decision(decision))
                         }
@@ -498,14 +803,46 @@ struct DeviceHome: Decodable, Hashable, Sendable {
                     }
                 }
                 if !items.isEmpty || group.items?.isEmpty != false {
-                    groups.append(BoardGroup(project: group.project, system: group.system ?? false, items: items))
+                    groups.append(BoardGroup(project: group.project, system: group.system ?? false, items: items, projectID: group.projectID))
                 }
             }
             lanes[lane] = groups
         }
+        self.older = older
         self.lanes = lanes
         self.undecoded = undecoded
         self.cantAnswer = cantAnswer
+        self.fyi = fyi
+        self.fyiUndecoded = fyiUndecoded
+    }
+
+    /// FYI: what only tells, below Your turn and outside its number, in
+    /// the board's order. Seen clears one.
+    private(set) var fyi: [PendingDecision]
+    /// FYI entries this app could not read.
+    let fyiUndecoded: Int
+
+    /// FYI's number: tendd's, else what is listed.
+    var fyiCount: Int { counts?.fyi ?? (fyi.count + fyiUndecoded) }
+
+    /// The same board without these FYIs (a Seen tendd confirmed, not yet
+    /// off the board): their rows go and the count drops with them.
+    func hidingFYI(_ ids: Set<String>) -> DeviceHome {
+        let hidden = fyi.filter { ids.contains($0.id) }.count
+        guard hidden > 0 else { return self }
+        var copy = self
+        copy.fyi = fyi.filter { !ids.contains($0.id) }
+        if var counts = copy.counts {
+            counts.fyi = counts.fyi.map { max(0, $0 - hidden) }
+            copy.counts = counts
+        }
+        return copy
+    }
+
+    /// Finished's one "Earlier" row: tendd's `finished_earlier`, else the
+    /// units this app folded there.
+    func earlierCount(_ folded: FoldedLane) -> Int {
+        counts?.finishedEarlier ?? folded.earlier.count
     }
 
     /// Your turn's Can't be answered group, in the queue's order.
@@ -532,13 +869,16 @@ struct DeviceHome: Decodable, Hashable, Sendable {
         }
     }
 
+    var mineCount: Int { (items(.yourTurn) + older).count(where: \.mine) }
+
     /// A lane's number (COUNTS.md): tendd's `counts` as given; without
     /// them, what the lane lists, folded units included and reviewed ones
     /// left out. Decided history is never counted.
     func count(_ lane: Lane) -> Int {
         switch lane {
         case .backlog: backlog.count
-        case .yourTurn: counts?.yourTurn ?? listedCount(.yourTurn)
+        case .scheduled: scheduled.count
+        case .yourTurn: counts?.yourTurn ?? (listedCount(.yourTurn) + older.count)
         case .inProgress: counts?.inProgress ?? listedCount(.inProgress)
         // Finished's header counts only its main list (COUNTS.md).
         case .finished: counts?.finishedShown ?? mainCount(.finished)
@@ -615,13 +955,14 @@ struct DeviceHome: Decodable, Hashable, Sendable {
                     if unit.ageGroup == "stale" { stale += 1 } else if !unit.recent { older += 1 } else { shown += 1 }
                 }
                 return .unit(unit)
-            })
+            }, projectID: group.projectID)
         }
         if moved > 0, var counts = copy.counts {
             counts.finished = counts.finished.map { max(0, $0 - moved) }
             counts.finishedShown = counts.finishedShown.map { max(0, $0 - shown) }
             counts.finishedOlder = counts.finishedOlder.map { max(0, $0 - older) }
             counts.finishedStale = counts.finishedStale.map { max(0, $0 - stale) }
+            counts.finishedEarlier = counts.finishedEarlier.map { max(0, $0 - older - stale) }
             counts.reviewed = counts.reviewed.map { $0 + moved }
             copy.counts = counts
         }
@@ -631,8 +972,20 @@ struct DeviceHome: Decodable, Hashable, Sendable {
     /// Every item in a lane, in order.
     func items(_ lane: Lane) -> [BoardItem] { (lanes[lane] ?? []).flatMap(\.items) }
 
+    var overdue: [BoardItem] {
+        items(.yourTurn).filter { item in
+            if case .decision(let decision) = item { return decision.overdue }
+            return false
+        }
+    }
+
     var decisions: [PendingDecision] {
-        items(.yourTurn).compactMap { if case .decision(let d) = $0 { d } else { nil } }
+        (items(.yourTurn) + older).compactMap { if case .decision(let d) = $0 { d } else { nil } }
+    }
+
+    /// Every decision the board lists, in any lane.
+    var allDecisions: [PendingDecision] {
+        (Lane.board.flatMap(items) + older + deferred + waitingOnYou).compactMap { if case .decision(let d) = $0 { d } else { nil } }
     }
 
     /// "Nothing needs you" only when nothing is listed, Your turn's
@@ -640,20 +993,21 @@ struct DeviceHome: Decodable, Hashable, Sendable {
     /// app's own reading: every host's queue read in full, every entry
     /// decoded.
     var allClear: Bool {
-        items(.yourTurn).isEmpty && count(.yourTurn) == 0 && !yourTurnMayBeMore
+        items(.yourTurn).isEmpty && older.isEmpty && deferred.isEmpty && needsAccount.isEmpty && waitingOnYou.isEmpty
+            && count(.yourTurn) == 0 && !yourTurnMayBeMore
     }
 }
 
 /// A lane after the Mac's folds (outside Your turn): possible helpers,
-/// empty sessions and older units each behind their own button, reviewed
-/// results behind "Show N reviewed".
+/// empty sessions and units idle over a day ("Earlier") each behind their
+/// own button, reviewed results behind "Show N reviewed".
 struct FoldedLane: Sendable {
     var groups: [BoardGroup] = []
     var helpers: [BoardUnit] = []
     var empty: [BoardUnit] = []
-    var older: [BoardUnit] = []
-    /// Idle over a week, after `older`.
-    var stale: [BoardUnit] = []
+    /// Idle over a day: tendd's `older` and `stale` in one row, folded,
+    /// never closed.
+    var earlier: [BoardUnit] = []
     var reviewed: [BoardUnit] = []
     /// What the lane lists: everything but the reviewed, folded units
     /// included (`DeviceHome.listedCount`).
@@ -670,11 +1024,10 @@ struct FoldedLane: Sendable {
                 if unit.reviewed { reviewed.append(unit) }
                 else if unit.probableHelper { helpers.append(unit) }
                 else if unit.emptySession { empty.append(unit) }
-                else if unit.ageGroup == "stale" { stale.append(unit) }
-                else if !unit.recent { older.append(unit) }
+                else if unit.ageGroup == "stale" || !unit.recent { earlier.append(unit) }
                 else { shown.append(item) }
             }
-            if !shown.isEmpty { groups.append(BoardGroup(project: group.project, system: group.system, items: shown)) }
+            if !shown.isEmpty { groups.append(BoardGroup(project: group.project, system: group.system, items: shown, projectID: group.projectID)) }
         }
         count = board.listedCount(lane)
     }

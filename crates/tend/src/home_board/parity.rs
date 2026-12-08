@@ -117,6 +117,7 @@ fn build_case(case: &Value, now: OffsetDateTime) -> Value {
             "finished_shown": counts["finished_shown"],
             "finished_older": counts["finished_older"],
             "finished_stale": counts["finished_stale"],
+            "finished_earlier": counts["finished_earlier"],
             "reviewed": counts["reviewed"],
         },
     })
@@ -179,7 +180,13 @@ fn assert_named_facts(recorded: &Value) {
             .collect()
     };
     let solo = case("solo agents");
-    assert_eq!(ids(&solo, "running"), ["agent:mba:w"]);
+    assert_eq!(ids(&solo, "running"), ["agent:mba:w", "agent:mba:u"]);
+    // A Working row tendd no longer vouches for is Unknown: in progress,
+    // but its stage is not running.
+    assert_eq!(
+        solo["lanes"]["running"][1]["stages"][0]["state"], "waiting",
+        "{solo}"
+    );
     assert_eq!(ids(&solo, "needs_you"), ["agent:mba:q"]);
     assert_eq!(ids(&solo, "finished"), ["agent:mba:d"]);
     let pipeline = case("a pipeline run");

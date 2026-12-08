@@ -84,7 +84,7 @@ final class CantAnswerTests: XCTestCase {
         XCTAssertEqual(DeviceHome.cantAnswerFloor(listed: ["a", "a", "b", "c"], exact: [("a", 1), ("b", 4), ("c", 0)]), 7)
     }
 
-    func testAMixedHostQueueCountsEachHostsFloor() async {
+    func testAMixedHostQueueCountsEachHostsFloor() async throws {
         let gone = #""unanswerable":{"cause":"ended","episode":"e","since":"2026-11-16T00:00:00Z"}"#
         let q = { (id: String) in
             #"{"kind":"human_request","request_id":"\#(id)","body":"\#(id)?","from_session_id":"s_\#(id)","from_pane":"%1","created_at":"2026-11-10T10:00:00Z",\#(gone)}"#
@@ -131,7 +131,7 @@ final class CantAnswerTests: XCTestCase {
 
         // The board now says the switch is on.
         XCTAssertEqual(model.closable.first?.decisions.count, 2)
-        await model.closeAll(model.closable[0])
+        try await model.closeAll(XCTUnwrap(model.closable.element(at: 0), "model.closable has no item 0"))
         let closeBody = try XCTUnwrap(StubProtocol.bodies["/api/decisions/close-unanswerable"])
         let sent = try XCTUnwrap(JSONSerialization.jsonObject(with: closeBody) as? [String: Any])
         XCTAssertEqual(sent["by_label"] as? String, "ios")
@@ -141,7 +141,7 @@ final class CantAnswerTests: XCTestCase {
         XCTAssertTrue(StubProtocol.queries.contains { $0.hasPrefix("/api/decisions/history?") && $0.contains("closures=true") })
     }
 
-    func testTheQueueFoldsTooForADeviceThatOnlyDecides() async {
+    func testTheQueueFoldsTooForADeviceThatOnlyDecides() async throws {
         let queue = #"{"hosts":[{"alias":"here","local":true,"control":true,"subject_check":true,"close_unanswerable":false,"queue":{"items":[\#(Self.question("live")),\#(Self.question("g", unanswerable: #"{"cause":"agent_exited","episode":"e","since":"2026-11-16T00:00:00Z"}"#))],"truncated":true,"unanswerable_count":3}}]}"#
         StubProtocol.on("/api/decisions", .init(status: 200, body: queue))
         let model = decideModel()
@@ -154,7 +154,7 @@ final class CantAnswerTests: XCTestCase {
         XCTAssertTrue(model.yourTurnMayBeMore)
         XCTAssertEqual(model.cantAnswer.map(\.title), ["g?"])
         XCTAssertEqual(model.cantAnswerCount, 3)
-        XCTAssertTrue(model.canKeep(model.cantAnswer[0]))
+        XCTAssertTrue(model.canKeep(try XCTUnwrap(model.cantAnswer.element(at: 0), "model.cantAnswer has no item 0")))
         XCTAssertTrue(model.closable.isEmpty)
     }
 
@@ -188,7 +188,7 @@ final class CantAnswerTests: XCTestCase {
     /// Close all's report outlives the refresh that empties the group; it
     /// belongs to its pairing (forgetting clears it, a new pairing starts
     /// without it); a 401 during a close unpairs and leaves nothing behind.
-    func testTheCloseAllReportOutlivesAnEmptiedFoldButNotItsPairing() async {
+    func testTheCloseAllReportOutlivesAnEmptiedFoldButNotItsPairing() async throws {
         StubProtocol.on("/api/decisions",
                         .init(status: 200, body: Self.foldedQueue),
                         .init(status: 200, body: Self.emptyQueue),
@@ -200,7 +200,7 @@ final class CantAnswerTests: XCTestCase {
         let model = decideModel()
         await model.refresh()
         XCTAssertEqual(model.closable.first?.decisions.count, 2)
-        await model.closeAll(model.closable[0])
+        try await model.closeAll(XCTUnwrap(model.closable.element(at: 0), "model.closable has no item 0"))
         // One closed, one skipped; the refresh left nothing folded.
         XCTAssertEqual(model.cantAnswerCount, 0)
         XCTAssertEqual(model.closeAllResult?.text, "Closed 1 question. Skipped 1: gone_b (no longer unanswerable)")
@@ -220,12 +220,12 @@ final class CantAnswerTests: XCTestCase {
         XCTAssertNil(model.closeAllResult, "the old pairing's report is gone")
 
         // The dashboard forgot this device mid-close: unpaired, no report.
-        await model.closeAll(model.closable[0])
+        try await model.closeAll(XCTUnwrap(model.closable.element(at: 0), "model.closable has no item 0"))
         XCTAssertNil(model.pairing)
         XCTAssertNil(model.closeAllResult)
     }
 
-    func testARefreshAskedForDuringAnotherReturnsAfterAFreshRead() async {
+    func testARefreshAskedForDuringAnotherReturnsAfterAFreshRead() async throws {
         // The first read is slow and still shows nothing folded; the one
         // asked for meanwhile must not return before its own round.
         StubProtocol.on("/api/decisions",
@@ -240,7 +240,7 @@ final class CantAnswerTests: XCTestCase {
         await first.value
     }
 
-    func testARefreshThatStopsHandsItsRoundToACallerStillWaiting() async {
+    func testARefreshThatStopsHandsItsRoundToACallerStillWaiting() async throws {
         // The old pairing's read is slow; meanwhile the device is paired
         // again and asks for a read. The old one stops on the new session,
         // and the new pairing's caller must read for itself, not return
@@ -267,13 +267,13 @@ final class CantAnswerTests: XCTestCase {
         await old.value
     }
 
-    func testDismissClearsTheReport() async {
+    func testDismissClearsTheReport() async throws {
         StubProtocol.on("/api/decisions", .init(status: 200, body: Self.foldedQueue))
         StubProtocol.on("/api/decisions/history", .init(status: 200, body: #"{"hosts":[]}"#))
         StubProtocol.on("/api/decisions/close-unanswerable", .init(status: 200, body: #"{"closed":[],"skipped":[{"request_id":"gone_a","reason":"kept"}]}"#))
         let model = decideModel()
         await model.refresh()
-        await model.closeAll(model.closable[0])
+        try await model.closeAll(XCTUnwrap(model.closable.element(at: 0), "model.closable has no item 0"))
         XCTAssertEqual(model.closeAllResult?.text, "Closed 0 questions. Skipped 1: gone_a (kept)")
         XCTAssertEqual(model.cantAnswerCount, 2)
         model.dismissCloseAllResult()
@@ -301,7 +301,7 @@ final class CantAnswerTests: XCTestCase {
         XCTAssertEqual(model.closable.map { $0.decisions.map(\.title) }, [["gone_a?"], ["m1?"]])
         XCTAssertEqual(model.cantAnswerNotes.map(\.host), ["mbp", "old"])
         XCTAssertEqual(model.cantAnswerNotes.map(\.reason), [.closeOff, .upgrade])
-        XCTAssertEqual(CantAnswerGroup.confirmTitle(model.closable[1]), "Close 1 question on mini?")
+        XCTAssertEqual(CantAnswerGroup.confirmTitle(try XCTUnwrap(model.closable.element(at: 1), "model.closable has no item 1")), "Close 1 question on mini?")
 
         let theirs = try XCTUnwrap(model.cantAnswer.first { $0.title == "b1?" })
         XCTAssertTrue(model.canKeep(theirs), "Close all off there; Keep still works")
@@ -311,7 +311,7 @@ final class CantAnswerTests: XCTestCase {
         let keepBody = try XCTUnwrap(StubProtocol.bodies["/api/decisions/keep"])
         XCTAssertEqual(try JSONSerialization.jsonObject(with: keepBody) as? [String: String], ["request_id": "b1", "episode": "ep_b1", "host": "mbp"])
 
-        await model.closeAll(model.closable[1])
+        try await model.closeAll(XCTUnwrap(model.closable.element(at: 1), "model.closable has no item 1"))
         let closeBody = try XCTUnwrap(StubProtocol.bodies["/api/decisions/close-unanswerable"])
         let sent = try XCTUnwrap(JSONSerialization.jsonObject(with: closeBody) as? [String: Any])
         XCTAssertEqual(sent["host"] as? String, "mini")

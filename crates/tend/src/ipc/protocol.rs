@@ -86,6 +86,11 @@ pub(super) enum RequestBody {
     ReviewCreate {
         review: Box<crate::review::NewReview>,
     },
+    ReviewEvidenceDiff {
+        review_id: String,
+        #[serde(default)]
+        host: Option<String>,
+    },
     ReviewGet {
         id: String,
     },
@@ -104,10 +109,23 @@ pub(super) enum RequestBody {
     ReviewSummary,
     ReviewDispose {
         id: String,
-        disposition: crate::review::DispositionKind,
+        disposition: crate::review::ReviewAction,
         by: crate::review::ReviewActor,
         #[serde(default)]
         note: Option<String>,
+    },
+    /// `decision_submission_v1`: a disposition checked and recorded in the
+    /// store's transaction ([`crate::review::ReviewStore::dispose_submitted`]);
+    /// its own kind, so an older daemon refuses it outright.
+    ReviewDisposeSubmitted {
+        id: String,
+        disposition: crate::review::ReviewAction,
+        by: crate::review::ReviewActor,
+        #[serde(default)]
+        note: Option<String>,
+        #[serde(default)]
+        generation: Option<u64>,
+        submission: crate::decision::Submission,
     },
     /// Record a claim and its disposition together (`review_record_v1`):
     /// `review.requested_by` both asks and decides. Needs an idempotency key.
@@ -123,6 +141,53 @@ pub(super) enum RequestBody {
     /// Human requests come only to an operator-console origin, as with any
     /// listing past the caller's own mailbox; other callers get reviews and
     /// waiting agents, with the human source named as unavailable.
+    ProviderPermissionWait {
+        agent: crate::AgentId,
+        tool: String,
+        detail: String,
+    },
+    ProviderPermissionDecide {
+        id: uuid::Uuid,
+        session_id: String,
+        choice: crate::provider_approval::Choice,
+    },
+    #[cfg(feature = "dashboard")]
+    HomeWhy {
+        hosts: Option<Vec<String>>,
+    },
+    #[cfg(feature = "dashboard")]
+    HomeTurn {
+        #[serde(default)]
+        details: bool,
+    },
+    #[cfg(feature = "dashboard")]
+    HomeLater {
+        request: crate::home_board::LaterRequest,
+    },
+    #[cfg(feature = "dashboard")]
+    HomeOlder {
+        request: collaboration::older::Request,
+        surface: String,
+    },
+    #[cfg(feature = "dashboard")]
+    HomeTriage {
+        request: crate::home_board::triage::Batch,
+    },
+    /// Dismiss seen: fold the Older and Unknown rows, or undo one dismissal.
+    #[cfg(feature = "dashboard")]
+    HomeDismissSeen {
+        request: crate::home_board::dismiss::Request,
+    },
+    #[cfg(feature = "dashboard")]
+    HomeOutside {
+        request: collaboration::outside::Change,
+    },
+    DecisionOutside {
+        action: collaboration::outside::OnHost,
+    },
+    DecisionOlder {
+        action: collaboration::older::OnHost,
+    },
     DecisionQueue {
         #[serde(default = "default_review_list_limit")]
         limit: usize,
@@ -140,6 +205,26 @@ pub(super) enum RequestBody {
         /// (`decision_history_closures_v1`).
         #[serde(default)]
         include_closures: bool,
+    },
+    ReviewSubmissionCheck {
+        check: crate::decision::ReviewSubmissionCheck,
+    },
+    StartRecovery {
+        recovery: crate::collaboration::start_failed::StartRecovery,
+        target: crate::NodeId,
+    },
+    /// A task that did not start before its agent had a pane
+    /// (`start_failed_card_v1`): open, or refresh, its Your turn item
+    /// (Retry, Edit draft, Discard). Refused from an agent's pane.
+    StartFailed {
+        report: Box<collaboration::start_failed::StartFailureReport>,
+    },
+    /// The task's agent started: close its open "did not start" item.
+    StartSettled {
+        identity: crate::work::WorkIdentity,
+        /// From a Retry: the generation it was for.
+        #[serde(default)]
+        attempt: Option<u64>,
     },
     /// Close the human items tendd opened itself that can no longer matter
     /// (`system_ask_cleanup_v1`): merged duplicates, ones whose original
@@ -194,6 +279,37 @@ pub(super) enum RequestBody {
         /// As for `decision_keep`.
         #[serde(default)]
         via_fleet: Option<crate::collaboration_audit::FleetVia>,
+    },
+    /// Record that the person saw one open FYI (`collaboration_fyi_v1`):
+    /// it leaves the queue on every client. Refused on a decision. The
+    /// console origin is required, as for `decision_keep`.
+    /// Also `fleet_decision_seen` (`fleet_decision_seen_v1`), sent by a
+    /// Fleet relay.
+    #[serde(alias = "fleet_decision_seen")]
+    DecisionSeen {
+        request_id: String,
+        #[serde(default)]
+        origin: Option<collaboration::CollaborationOrigin>,
+        /// `cli` (the default), `mac`, `web` or `ios`.
+        #[serde(default)]
+        by_label: Option<String>,
+        /// Who saw it, as the surface authenticated them.
+        #[serde(default)]
+        actor: Option<String>,
+        /// As for `decision_keep`.
+        #[serde(default)]
+        via_fleet: Option<crate::collaboration_audit::FleetVia>,
+    },
+    /// Seen for one of another Fleet host's FYIs, sent from here over Fleet
+    /// (`collaboration_fyi_v1`). As for `decision_keep_on_host`.
+    DecisionSeenOnHost {
+        host: String,
+        request_id: String,
+        #[serde(default)]
+        origin: Option<collaboration::CollaborationOrigin>,
+        /// `cli` (the default) or `mac`.
+        #[serde(default)]
+        by_label: Option<String>,
     },
     /// Keep one of another Fleet host's unanswerable questions, sent from
     /// here over Fleet (`decision_on_host_v1`): what the dashboard's
@@ -310,6 +426,27 @@ pub(super) enum RequestBody {
         identity: crate::work::WorkIdentity,
         item: crate::work::ExternalItemRef,
     },
+    /// Hold a task for Clean up (`work_hold_v1`): granted only while
+    /// `accepted` is its newest result, accepted and closing it, of its
+    /// current run, and the task is done; while held, tendd refuses a stage
+    /// change and a new Run for it. Lapses after `ttl_secs` (at most 120).
+    WorkHold {
+        identity: crate::work::WorkIdentity,
+        accepted: String,
+        ttl_secs: u64,
+    },
+    /// Whether `hold_id` still holds the task (not released, not lapsed),
+    /// renewing it for another full window: sent right before each
+    /// destructive step.
+    WorkHoldCheck {
+        identity: crate::work::WorkIdentity,
+        hold_id: String,
+    },
+    /// Release a hold `work_hold` granted.
+    WorkRelease {
+        identity: crate::work::WorkIdentity,
+        hold_id: String,
+    },
     /// Durable desired graph and per-alias execution state for every Work Run.
     PipelineRuns,
     PipelineSubscribe,
@@ -317,7 +454,8 @@ pub(super) enum RequestBody {
     /// operation. The initial call returns immediately; native clients poll
     /// `work_up_status` so a ticket lookup never freezes their state stream.
     WorkUp {
-        request: WorkUpRequest,
+        // Keep Work launch options out of the request enum’s inline size.
+        request: Box<WorkUpRequest>,
     },
     WorkUpStatus {
         operation_id: String,
@@ -368,6 +506,30 @@ pub(super) enum RequestBody {
     /// this host or a control-mode Fleet host. Synchronous, bounded to 30 s.
     AgentStart {
         request: crate::agent_control::AgentStartRequest,
+    },
+    /// What `tend new` would do (`task_start_v1`, Task contract). Reads
+    /// only. This host only.
+    TaskPreview {
+        request: crate::task_control::TaskStartRequest,
+        #[serde(default)]
+        host: Option<String>,
+    },
+    /// Whether this caller must let the daemon mint the checkout before starting.
+    TaskStartNeedsDaemon,
+    /// Preview or complete a finished task on its owning host.
+    TaskFinish {
+        request: crate::task_control::FinishRequest,
+        #[serde(default)]
+        host: Option<String>,
+        #[serde(default)]
+        target: Option<crate::NodeId>,
+    },
+    /// Start a task with one agent through `tend new --json`
+    /// (`task_start_v1`). This host only; bounded to 90 s.
+    TaskStart {
+        request: crate::task_control::TaskStartRequest,
+        #[serde(default)]
+        host: Option<String>,
     },
     // WS-F: snapshot
     /// Workspace snapshots, run through `tend snapshot` / `tend restore
@@ -493,6 +655,10 @@ pub(super) enum RequestBody {
     FleetSnapshot {
         #[serde(default)]
         selector: Option<String>,
+        /// Only these host aliases (`fleet_host_revisions_v1`); absent means
+        /// every selected host.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hosts: Option<Vec<String>>,
     },
     /// Long-lived notification stream for changes to the central Fleet cache.
     /// Payloads are deliberately tiny; clients fetch one coherent filtered
@@ -632,6 +798,9 @@ pub(super) enum RequestBody {
 
     CollaborationContext {
         origin: CollaborationOrigin,
+        /// Preview the same mailbox target resolution as a send.
+        #[serde(default)]
+        preview_target: Option<String>,
     },
     CollaborationSetIdentity {
         origin: CollaborationOrigin,
@@ -657,6 +826,17 @@ pub(super) enum RequestBody {
         /// Ask store never persists it.
         #[serde(default)]
         credential: Option<AskCredential>,
+    },
+    /// Queue a turn only on the daemon, provider, and conversation confirmed by the client.
+    /// A separate kind prevents older servers from ignoring the check.
+    AskSendChecked {
+        prompt: String,
+        #[serde(default)]
+        credential: Option<AskCredential>,
+        runtime_id: uuid::Uuid,
+        provider: String,
+        #[serde(default)]
+        conversation_id: Option<String>,
     },
     /// Queue the first turn of a fresh conversation atomically. This is a
     /// distinct request kind so an older daemon rejects it instead of
@@ -967,6 +1147,19 @@ pub(super) enum RequestBody {
         #[serde(default)]
         view: collaboration::CollaborationReadView,
     },
+    /// `decision_submission_v1`, operator console only: a person's answer,
+    /// checked against `generation` and recorded under `submission` in the
+    /// reply's transaction. Its own kind, so a daemon without it refuses the
+    /// request outright instead of replying without the checks.
+    CollaborationReplySubmitted {
+        origin: CollaborationOrigin,
+        request_id: String,
+        status: RequestStatus,
+        body: String,
+        #[serde(default)]
+        generation: Option<u64>,
+        submission: crate::decision::Submission,
+    },
     CollaborationGet {
         origin: CollaborationOrigin,
         request_id: String,
@@ -1211,6 +1404,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     "fleet_v1",
     "fleet_raw_capture_v1",
     "fleet_subscribe",
+    crate::fleet::FLEET_HOST_REVISIONS_CAPABILITY,
     "fleet_wait_reply",
     "collaboration_update",
     "collaboration_peer_recovery",
@@ -1223,19 +1417,39 @@ pub(super) const CAPABILITIES: &[&str] = &[
     collaboration::USER_AUTHORIZED_DELIVERY_CAPABILITY,
     "pipeline_runs_v1",
     crate::review::REVIEW_CAPABILITY,
+    crate::review_evidence::CAPABILITY,
     "turn_evidence_v1",
     crate::review::REVIEW_RECORD_CAPABILITY,
+    crate::decision::SUBMISSION_CAPABILITY,
     crate::decision::REVIEW_DECISION_CAPABILITY,
     crate::decision::HUMAN_DECISION_CAPABILITY,
     crate::decision_queue::DECISION_QUEUE_CAPABILITY,
+    #[cfg(feature = "dashboard")]
+    "home_turn_v1",
+    #[cfg(feature = "dashboard")]
+    "home_older_v1",
+    #[cfg(feature = "dashboard")]
+    "home_why_v1",
+    #[cfg(feature = "dashboard")]
+    crate::home_board::dismiss::CAPABILITY,
+    collaboration::older::CAPABILITY,
+    #[cfg(unix)]
+    collaboration::outside::CAPABILITY,
     crate::decision_queue::DECISION_HISTORY_CLOSURES_CAPABILITY,
     collaboration::system_asks::SYSTEM_ASK_CLEANUP_CAPABILITY,
+    collaboration::start_failed::START_FAILED_CAPABILITY,
+    crate::decision::SUBMISSION_CHECK_CAPABILITY,
+    #[cfg(unix)]
+    collaboration::start_failed::START_RECOVERY_CAPABILITY,
     collaboration::subject_check::SUBJECT_CHECK_CAPABILITY,
     collaboration::subject_check::DECISION_VIA_FLEET_CAPABILITY,
     collaboration::subject_check::DECISION_ON_HOST_CAPABILITY,
+    collaboration::fyi::FYI_CAPABILITY,
     crate::work::WORK_BACKLOG_CAPABILITY,
     crate::work::WORK_VERIFY_CAPABILITY,
     crate::work_complete::CAPABILITY,
+    crate::work_accept::CAPABILITY,
+    crate::work_hold::CAPABILITY,
     crate::work::WORK_RECENT_RESULTS_CAPABILITY,
     crate::work::WORK_EXTERNAL_CAPABILITY,
     crate::work_queue::WORK_QUEUE_CAPABILITY,
@@ -1243,8 +1457,13 @@ pub(super) const CAPABILITIES: &[&str] = &[
     crate::pipeline_run::PIPELINE_QUEUE_LEASE_CAPABILITY,
     "pipeline_subscribe",
     "work_control_v1",
+    "work_plan_config_revision_v1",
     "work_command_v1",
-    "agent_start_v1",  // WS-B: new agent
+    "agent_start_v1", // WS-B: new agent
+    "agent_start_provider_permissions_v1",
+    crate::task_control::CAPABILITY,
+    crate::task_control::FINISH_CAPABILITY,
+    crate::task_control::CHECKOUT_DECLARER_CAPABILITY,
     "mux_snapshot_v1", // WS-F: snapshot
     "mux_snapshot_plan_v1",
     "mux_snapshot_continue_v1",
@@ -1256,8 +1475,10 @@ pub(super) const CAPABILITIES: &[&str] = &[
     "ask_status_v1",
     "ask_conversations_v1",
     "ask_send_new_v1",
+    "ask_checked_send_v1",
     "ask_subscribe",
     "ask_providers_v1",
+    "ask_agy_v1",
     crate::agent_directory::CAPABILITY,
     "ask_provider_default_v1",
     "work_compose_v1",
@@ -1267,6 +1488,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     "fleet_worktrees_v1",
     "prompt_origin_v1",
     crate::state::AWAITING_REPLY_CAPABILITY,
+    crate::state::WORKING_UNVERIFIED_CAPABILITY,
     "fleet_worktree_change_v1",
     "fleet_servers_v1",
     "automation_v1",
@@ -1414,6 +1636,8 @@ pub struct Response {
     pub submission_confirmed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub room: Option<RoomContext>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_recipient: Option<collaboration::Participant>,
     /// Handle issued by the room's namespace arbiter. Absent when the room
     /// had no free name, or when the pane could not be placed in one.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1467,11 +1691,18 @@ pub struct Response {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask_enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask_permission_mode: Option<crate::config::AskPermissionMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask_runtime_id: Option<uuid::Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ask_providers: Option<Vec<AskProviderInfo>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config: Option<crate::config_file::ConfigDocument>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fleet: Option<FleetSnapshot>,
+    /// Content stamp of each host in `fleet` (`fleet_host_revisions_v1`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fleet_revisions: Option<std::collections::BTreeMap<String, u64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fleet_result: Option<FleetCommandResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1480,6 +1711,8 @@ pub struct Response {
     pub pipeline_run: Option<PipelineRun>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review_item: Option<Box<crate::review::ReviewItem>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_evidence_diff: Option<Box<crate::review_evidence::ReviewEvidenceDiff>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review_items: Option<Vec<crate::review::ReviewItem>>,
     /// With `review_items`: another page follows.
@@ -1505,6 +1738,17 @@ pub struct Response {
     /// `decision_queue_v1`: everything pending on the person.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_queue: Option<Box<crate::decision_queue::PendingQueue>>,
+    #[cfg(feature = "dashboard")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub home_turn: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_triage: Option<Box<[crate::home_board::triage::Receipt]>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_dismiss_seen: Option<Box<crate::home_board::dismiss::Outcome>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_older: Option<Box<collaboration::older::Outcome>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_older: Option<Box<[collaboration::older::Receipt]>>,
     /// `decision_queue_v1`: past decisions, newest first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_history: Option<Box<crate::decision_queue::DecisionHistory>>,
@@ -1518,6 +1762,9 @@ pub struct Response {
     /// and skipped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_close_unanswerable: Option<Box<collaboration::subject_check::CloseOutcome>>,
+    /// `collaboration_fyi_v1`: what `decision_seen` recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_seen: Option<Box<collaboration::fyi::SeenOutcome>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pipeline_claims: Option<Vec<PipelineClaim>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1530,6 +1777,25 @@ pub struct Response {
     /// `agent_start_v1`: the started agent's surface. WS-B: new agent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_start: Option<crate::agent_control::AgentStartResult>,
+    /// `task_start_v1`: the `tend new --dry-run --json` preview, as printed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_preview: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_start_needs_daemon: Option<bool>,
+    /// `task_start_v1`: the started task, as `tend new --json` printed it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_start: Option<serde_json::Value>,
+    /// `task_start_v1`: why a start failed, with the saved task when there
+    /// is one. Set together with `ok: false` and `error`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_start_error: Option<crate::task_control::TaskStartFailure>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_finish: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_submission_check: Option<Box<serde_json::Value>>,
+    /// `work_hold_v1`: the granted hold's id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work_hold: Option<String>,
     // WS-F: snapshot
     /// `mux_snapshot_v1`: the CLI's own JSON — the listing, a saved
     /// snapshot, or a restore plan — passed through untouched.
@@ -1567,6 +1833,7 @@ pub struct HealthInfo {
 }
 
 impl Response {
+    #[allow(clippy::too_many_lines)] // one line per response field
     pub(super) fn ok() -> Self {
         Self {
             ok: true,
@@ -1602,6 +1869,7 @@ impl Response {
             submitted: None,
             submission_confirmed: None,
             room: None,
+            resolved_recipient: None,
             handle: None,
             collaboration_requests: None,
             turn_boundary_offers: None,
@@ -1626,21 +1894,32 @@ impl Response {
             ask_conversation: None,
             ask_agent: None,
             ask_enabled: None,
+            ask_permission_mode: None,
+            ask_runtime_id: None,
             ask_providers: None,
             config: None,
             fleet: None,
+            fleet_revisions: None,
             fleet_result: None,
             pipeline_runs: None,
             pipeline_run: None,
             review_item: None,
+            review_evidence_diff: None,
             review_items: None,
             review_has_more: None,
             review_summary: None,
             decision_queue: None,
+            #[cfg(feature = "dashboard")]
+            home_turn: None,
+            home_older: None,
+            home_triage: None,
+            home_dismiss_seen: None,
+            decision_older: None,
             decision_history: None,
             system_ask_cleanup: None,
             decision_keep: None,
             decision_close_unanswerable: None,
+            decision_seen: None,
             work_records: None,
             work_record: None,
             work_queue: None,
@@ -1651,6 +1930,13 @@ impl Response {
             work_command: None,
             swap: None,
             agent_start: None,
+            task_preview: None,
+            task_start_needs_daemon: None,
+            task_start: None,
+            task_finish: None,
+            review_submission_check: None,
+            task_start_error: None,
+            work_hold: None,
             mux_snapshot: None,
             mux_snapshot_operation: None,
             work_compose: None,
@@ -1733,6 +2019,20 @@ impl Response {
     pub(super) fn with_agent_start(result: crate::agent_control::AgentStartResult) -> Self {
         let mut response = Self::ok();
         response.agent_start = Some(result);
+        response
+    }
+    pub(super) fn with_task(preview: bool, value: serde_json::Value) -> Self {
+        let mut response = Self::ok();
+        if preview {
+            response.task_preview = Some(value);
+        } else {
+            response.task_start = Some(value);
+        }
+        response
+    }
+    pub(super) fn task_failed(failure: crate::task_control::TaskStartFailure) -> Self {
+        let mut response = Self::err(failure.message.clone());
+        response.task_start_error = Some(failure);
         response
     }
     // WS-F: snapshot
@@ -1857,9 +2157,15 @@ impl Response {
         r.ask_entries = Some(entries);
         r
     }
-    pub(super) fn with_ask_status(enabled: bool) -> Self {
+    pub(super) fn with_ask_status(
+        enabled: bool,
+        permission_mode: crate::config::AskPermissionMode,
+        runtime_id: uuid::Uuid,
+    ) -> Self {
         let mut response = Self::ok();
         response.ask_enabled = Some(enabled);
+        response.ask_permission_mode = Some(permission_mode);
+        response.ask_runtime_id = Some(runtime_id);
         response
     }
     pub(super) fn with_ask_agent(agent: String) -> Self {

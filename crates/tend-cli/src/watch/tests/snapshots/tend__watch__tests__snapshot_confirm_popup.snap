@@ -2,7 +2,7 @@
 source: crates/tend-cli/src/watch.rs
 expression: "snapshot_helpers::buffer_string(&terminal)"
 ---
- tend watch   1 agent  + 0 panes   sort PANE ID   <clock>
+ tend watch   Explore › Watch  1 agent  + 0 panes   sort PANE ID   <clock>
 j/k move  ·  / filter  ·  : commands  ·  ? help
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 ┌ Agents ──────────────────────────────────────────────────┐┌ Inspector · main:2.0 · WORK <rel> ──────────────────────────┐
@@ -25,4 +25,4 @@ j/k move  ·  / filter  ·  : commands  ·  ? help
 │                                                          ││                                                          │
 │                                                          ││                                                          │
 └──────────────────────────────────────────────────────────┘└──────────────────────────────────────────────────────────┘
- j/k  move   h/l  tree   /  filter   :  commands   ⏎  jump   o  preview   m  message   Alt-M  move   M  mailbox   ?  hel
+P hide paneless     j/k  move   h/l  tree   /  filter   :  commands   ⏎  jump   o  preview   m  message   Alt-M  move

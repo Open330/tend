@@ -136,6 +136,15 @@ enabled = true
 bind = "$TEND_DEMO_DASHBOARD"
 token = "${TEND_DEMO_DASHBOARD_TOKEN:?TEND_DEMO_DASHBOARD needs TEND_DEMO_DASHBOARD_TOKEN}"
 TOML
+  if [ "${TEND_DEMO_TASK_START:-0}" = 1 ]; then
+    # Parity captures open the task form with the demo agent selected.
+    cat >> "$CONFIG_SRC" <<'TOML'
+allow_work_start = true
+
+[mcp.guide]
+agent = "claude"
+TOML
+  fi
 fi
 
 # `--allow-inside-tmux` because regenerating the GIFs from inside your own
@@ -580,6 +589,13 @@ msg "$P_DOCS" "$PCTL" question \
   'COLLABORATION.md still leads with the wake mechanism. Should I document `wake = never` as the default posture and treat idle_only as the opt-in, or keep the current framing?'
 msg "$P_INFRA" "$PCTL" review \
   'Provider pins are in. One question before I apply: the network module split moves the NAT gateway into its own state file, which is a destroy/recreate. Confirm before I run apply?'
+# An FYI for the person (`tend msg attention --fyi`): listed apart from Your
+# turn with a Seen button, never counted. Only where asked for
+# (scripts/parity-shots/run.sh), so other recordings keep their counts.
+if [ -n "${TEND_DEMO_FYI:-}" ]; then
+  TMUX="$DEMO_TMUX_ENV" TMUX_PANE="$P_DOCS" tend msg attention \
+    'Staging now runs the mailbox-contract docs build; nothing to decide.' --fyi >/dev/null
+fi
 # One outgoing, so the Sent tab is not empty either. With the demo video's
 # answering panes it goes to a working agent instead: one sent to `sdk`,
 # stopped on its error, leaves tendd a recovery question for the person.

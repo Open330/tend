@@ -192,10 +192,15 @@ pub(super) fn gone_sender_action(
     action.to = Participant::console(parent.from.room.clone());
     action.initiator = None;
     action.provenance = None;
+    action.protected_review = None;
     action.parent_request_id = Some(parent.id.clone());
     action.kind = RequestKind::Question;
     action.work_mode = WorkMode::ReadOnly;
     action.human_action = Some(HumanAction::Information);
+    // Not an FYI: tendd folds and closes it by its gone sender
+    // (`subject_check.rs`), which an FYI is exempt from.
+    action.fyi = false;
+    action.seen = None;
     action.body = gone_sender_body(parent);
     action.subject_check = None;
     action.subject_bindings.clear();

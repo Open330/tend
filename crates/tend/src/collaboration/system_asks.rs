@@ -73,6 +73,8 @@ pub enum SystemAskKind {
     Recovery,
     /// A reply arrived for a sender that is gone.
     ReplyWake,
+    /// A review needs explicit acceptance in the recipient pane.
+    ReviewHandoff,
 }
 
 /// Lifecycle tendd keeps on a system ask it manages.
@@ -87,6 +89,10 @@ pub struct SystemAskState {
     /// Set when tendd closed the item without an answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed: Option<SystemAskClosure>,
+    /// The start attempt a "did not start" item is about
+    /// (`start_failed.rs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<Box<super::start_failed::StartAttempt>>,
 }
 
 /// The audit record of a system ask closed without an answer.
@@ -225,6 +231,13 @@ pub fn system_ask_kind(request: &CollaborationRequest) -> Option<SystemAskKind> 
         Some(SystemAskKind::Recovery)
     } else if REPLY_WAKE_SESSIONS.contains(&service) {
         Some(SystemAskKind::ReplyWake)
+    } else if service
+        == (
+            super::protected_review::SERVICE_SESSION,
+            super::protected_review::SERVICE_PANE,
+        )
+    {
+        Some(SystemAskKind::ReviewHandoff)
     } else {
         None
     }
@@ -271,6 +284,7 @@ pub(super) fn abandoned(
                 && super::recovery::exact_agent(&parent.to, agents).is_none()
                 && !session_live(&parent.to.agent_session_id, agents)
         }
+        SystemAskKind::ReviewHandoff => !session_live(&parent.to.agent_session_id, agents),
         SystemAskKind::ReplyWake => {
             !parent.from.console && !session_live(&parent.from.agent_session_id, agents)
         }
@@ -290,6 +304,9 @@ pub(super) fn still_waiting(
                     info.active && info.action_request_id.as_deref() == Some(ask_id)
                 })
         }
+        SystemAskKind::ReviewHandoff => {
+            parent.status == RequestStatus::Queued && parent.review_held()
+        }
         SystemAskKind::ReplyWake => {
             parent.reply_wake_owed()
                 && parent
@@ -308,6 +325,7 @@ fn waiting_since(kind: SystemAskKind, parent: &CollaborationRequest) -> Option<O
     match kind {
         SystemAskKind::Recovery => parent.interruption.as_ref().map(|info| info.observed_at),
         SystemAskKind::ReplyWake => parent.reply.as_ref().map(|reply| reply.at),
+        SystemAskKind::ReviewHandoff => Some(parent.created_at),
     }
 }
 
@@ -334,7 +352,9 @@ fn stale(kind: SystemAskKind, parent: &CollaborationRequest, now: OffsetDateTime
 /// The session an unmarked (backlog) ask is about.
 fn legacy_subject(kind: SystemAskKind, parent: &CollaborationRequest) -> String {
     match kind {
-        SystemAskKind::Recovery => parent.to.agent_session_id.clone(),
+        SystemAskKind::Recovery | SystemAskKind::ReviewHandoff => {
+            parent.to.agent_session_id.clone()
+        }
         SystemAskKind::ReplyWake => parent.from.agent_session_id.clone(),
     }
 }
@@ -347,6 +367,7 @@ pub(super) fn covers_note(kind: SystemAskKind, covers: &[String]) -> String {
     let what = match kind {
         SystemAskKind::Recovery => "to the same recipient",
         SystemAskKind::ReplyWake => "whose replies went to the same gone sender",
+        SystemAskKind::ReviewHandoff => "waiting for acceptance",
     };
     let mut listed = covers
         .iter()
@@ -574,6 +595,10 @@ fn collapse(
     // into it and their original requests point at it.
     let mut groups: BTreeMap<(SystemAskKind, String, String), Vec<OpenAsk>> = BTreeMap::new();
     for ask in survivors {
+        // Each review has its own by-id acceptance command.
+        if ask.kind == SystemAskKind::ReviewHandoff {
+            continue;
+        }
         let room = serde_json::to_string(&ask.room).unwrap_or_default();
         groups
             .entry((ask.kind, room, ask.subject.clone()))
@@ -620,6 +645,7 @@ fn point_at(parent: &mut CollaborationRequest, kind: SystemAskKind, ask_id: &str
                 info.action_request_id = Some(ask_id.to_owned());
             }
         }
+        SystemAskKind::ReviewHandoff => {}
         SystemAskKind::ReplyWake => {
             if let Some(follow) = parent.sender_follow.as_mut() {
                 follow.gone_action_request_id = Some(ask_id.to_owned());
@@ -711,8 +737,11 @@ fn refresh(view: &mut View<'_>, ask: &OpenAsk, mut waiting: Vec<String>) {
                 row.interruption = Some(info);
             }
         }
-    } else if let Some(parent) = own.as_deref().and_then(|id| view.get(id)) {
-        row.body = super::sender_follow::gone_sender_body(parent) + &covers_note(ask.kind, &covers);
+    } else if ask.kind == SystemAskKind::ReplyWake {
+        if let Some(parent) = own.as_deref().and_then(|id| view.get(id)) {
+            row.body =
+                super::sender_follow::gone_sender_body(parent) + &covers_note(ask.kind, &covers);
+        }
     }
     if view.get(&ask.id) != Some(&row) {
         view.put(row);

@@ -4,6 +4,13 @@ struct TendWorkGroup: Identifiable, Equatable, Sendable {
     let identity: TendWorkIdentity
     let pipelineRun: TendPipelineRun?
     let participants: [TendHostedAgent]
+    /// The host whose tendd holds this Work's record and Run, when that is
+    /// known for certain: this Mac's, for a Run its own daemon lists. nil
+    /// when only pane stamps tie agents to the Work.
+    var ownerHost: TendFleetHostIdentity? = nil
+    /// Every host with a Run of this name, this Mac's included. More than
+    /// one: none is the owner, and each is asked.
+    var runHosts: [TendFleetHostIdentity] = []
 
     var id: TendWorkIdentity { identity }
     var workspaceID: String { identity.workspaceID }
@@ -14,7 +21,7 @@ struct TendWorkGroup: Identifiable, Equatable, Sendable {
     }
 
     var pipelineLabel: String {
-        pipelineRun?.pipeline ?? String(localized: "Observed Work")
+        pipelineRun?.pipeline ?? String(localized: "Observed task")
     }
 
     var cwd: String? {
@@ -39,7 +46,7 @@ struct TendWorkGroup: Identifiable, Equatable, Sendable {
 
     var workingCount: Int {
         participants.lazy.filter {
-            $0.agent.state == "working" || $0.agent.state == "starting"
+            ($0.agent.state == "working" && !$0.agent.isWorkingUnverified) || $0.agent.state == "starting"
         }.count
     }
 
@@ -161,12 +168,15 @@ struct TendOperatorMessage: Identifiable, Hashable, Sendable {
     var isHumanRequest: Bool { request.to.console == true && request.from.console != true }
     var counterpart: TendCollaborationParticipant { isHumanRequest ? request.from : request.to }
     var needsReply: Bool {
-        if isHumanRequest { return request.needsHumanResponse }
+        if isHumanRequest { return isAwaitingHumanResponse }
         return request.expectsReply && request.reply == nil && !["completed", "cancelled", "expired"].contains(request.status)
     }
     var hasUnreadReply: Bool { !isHumanRequest && request.reply != nil && request.replyReadAt == nil }
+    var isCancelled: Bool { request.status == "cancelled" || request.reply?.status == "cancelled" }
+    var isAwaitingHumanResponse: Bool { isHumanRequest && !isCancelled && request.asksPersonToDecide }
     var needsHumanDecision: Bool {
-        if isHumanRequest { return request.needsHumanResponse }
+        if isHumanRequest { return isAwaitingHumanResponse }
+        if isCancelled { return false }
         let terminalStatus = request.reply?.status ?? request.status
         return ["blocked", "declined", "failed"].contains(terminalStatus)
     }
@@ -222,6 +232,8 @@ extension TendExecutionSnapshot {
         }
         var assigned = Set<String>()
         var groups: [TendWorkGroup] = []
+        // `pipelineRuns` are this Mac's tendd's own: its host owns them.
+        let localHost = hosts.first(where: \.local)?.identity
 
         for run in pipelineRuns {
             let participants = visible.filter { participant in
@@ -243,7 +255,47 @@ extension TendExecutionSnapshot {
                 TendWorkGroup(
                     identity: run.identity,
                     pipelineRun: run,
-                    participants: participants.sorted(by: Self.participantComesBefore)
+                    participants: participants.sorted(by: Self.participantComesBefore),
+                    ownerHost: localHost
+                )
+            )
+        }
+        // Another host's own Runs and accepted tasks: that host holds the
+        // Work's record, so it is the owner even after every pane of the
+        // task is gone. The
+        // task's agents on any host (helpers included) join it. A Run of
+        // the same name on two hosts names no owner; each is asked.
+        var runHosts: [TendWorkIdentity: [TendFleetHostIdentity]] = [:]
+        if let localHost {
+            for run in pipelineRuns { runHosts[run.identity, default: []].append(localHost) }
+        }
+        var remoteRuns: [TendWorkIdentity] = []
+        for host in hosts where !host.local {
+            // Its Runs, and its accepted tasks that ran without one.
+            let owned = (host.remote?.pipelineRuns ?? []).map(\.identity) + (host.remote?.ownedTasks ?? [])
+            for identity in owned where !(runHosts[identity] ?? []).contains(host.identity) {
+                if runHosts[identity] == nil { remoteRuns.append(identity) }
+                runHosts[identity, default: []].append(host.identity)
+            }
+        }
+        for index in groups.indices {
+            let hosts = runHosts[groups[index].identity] ?? []
+            groups[index].runHosts = hosts
+            if hosts.count > 1 { groups[index].ownerHost = nil }
+        }
+        for identity in remoteRuns.sorted(by: { $0.id < $1.id }) {
+            let hosts = runHosts[identity] ?? []
+            let participants = visible.filter { participant in
+                !assigned.contains(participant.id) && participant.pane?.workIdentity == identity
+            }
+            assigned.formUnion(participants.map(\.id))
+            groups.append(
+                TendWorkGroup(
+                    identity: identity,
+                    pipelineRun: nil,
+                    participants: participants.sorted(by: Self.participantComesBefore),
+                    ownerHost: hosts.count == 1 ? hosts.first : nil,
+                    runHosts: hosts
                 )
             )
         }

@@ -1308,6 +1308,7 @@ async fn recipient_and_operator_sessions_never_cross() {
         public_url: "https://share.example.com".into(),
         issuer_url: "https://issuer.example.com".into(),
         client_id: "tend".into(),
+        owner_subject: None,
         client_secret_env: None,
         required_group: Some("operator".into()),
         groups_claim: None,

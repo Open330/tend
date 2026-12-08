@@ -4,6 +4,8 @@
 // and, if granted, sees hosts and starts work; see docs/DASHBOARD.md
 // "Paired devices"). Removing an operator, a
 // rule or a device ends what it allowed immediately.
+import { languageOf, stringsFor } from "./home-strings.mjs";
+
 const VIA = {
   group: "operator group",
   enrollment: "registered account",
@@ -66,21 +68,89 @@ export function devicePairing(request) {
   };
 }
 
-export function openAccessManager(request, { login = true, devices: pairing = false } = {}) {
+/// Remembers "Not now" on the suggestion to turn remote MCP on.
+export const ASSISTANT_DISMISS_KEY = "tend.access.remoteMcpSuggestion";
+const GUIDE = "https://github.com/Open330/tend/blob/main/docs/";
+
+/// What the "Connect ChatGPT or Claude" card shows, from the operator-only
+/// `remote_mcp` field of `GET /api/devices`: how to connect when remote MCP
+/// is on, a dismissible suggestion when this dashboard could turn it on,
+/// and nothing otherwise (loopback only, no token, no https address).
+export function assistantCard(remoteMcp, { lang = "en", dismissed = false } = {}) {
+  const guide = `${GUIDE}${lang === "ko" ? "REMOTE_MCP.ko.md" : "REMOTE_MCP.md"}`;
+  if (remoteMcp?.enabled && remoteMcp.url) return { kind: "on", url: remoteMcp.url, guide };
+  if (remoteMcp?.eligible && !dismissed) {
+    return { kind: "suggest", snippet: "remote_mcp = true", guide };
+  }
+  return null;
+}
+
+/// Remembers dismissing Home's tip that points to Access.
+export const ASSISTANT_TIP_KEY = "tend.home.remoteMcpTip";
+
+/// Home's one tip: remote MCP is on and no ChatGPT or Claude (platform
+/// `mcp`) is paired yet, and it was not dismissed.
+export function assistantTipShown(devicesData, { dismissed = false } = {}) {
+  if (dismissed || !devicesData?.remote_mcp?.enabled) return false;
+  return !(devicesData.devices || []).some((device) => device.platform === "mcp");
+}
+
+/// Keeps Home's tip current: while the page may show it, re-reads pairing at
+/// most once per `every` ms (so pairing a client hides it), and an answer
+/// that arrives after access was lost, or after a newer read, is dropped.
+export function assistantTipController({ load, show, isDismissed, now = () => Date.now(), every = 60_000 }) {
+  let generation = 0;
+  let checkedAt = -Infinity;
+  return {
+    update(allowed) {
+      if (!allowed || isDismissed()) {
+        generation += 1;
+        checkedAt = -Infinity;
+        show(false);
+        return Promise.resolve();
+      }
+      if (now() - checkedAt < every) return Promise.resolve();
+      checkedAt = now();
+      const mine = ++generation;
+      return load().then(
+        (data) => { if (mine === generation) show(assistantTipShown(data, { dismissed: isDismissed() })); },
+        () => { if (mine === generation) show(false); },
+      );
+    },
+  };
+}
+
+export function remembered(key) {
+  try { return globalThis.localStorage?.getItem(key) === "dismissed"; } catch { return false; }
+}
+
+export function openAccessManager(request, { login = true, devices: pairing = false, workStart = false, showConnection = false } = {}) {
+  const lang = languageOf(navigator.languages || [navigator.language]);
+  const words = stringsFor(lang);
   const dialog = document.createElement("dialog");
   dialog.className = "share-dialog";
-  dialog.innerHTML = `<h2>Access</h2>
+  dialog.innerHTML = `<h2>${showConnection ? words.pairPhone : words.pairAccess}</h2>
     <p class="access-current"></p>
     <p class="share-message" role="status"></p>
     <section class="access-devices-section" hidden>
-    <h3>Devices</h3>
-    <p>A paired device (the Tend app on a phone) can read and answer what needs you, on every host this dashboard covers. If you allow it, it can also see every host and agent, read their recent output, and start new work. It never types into panes or changes settings. To pair one, open the app, enter this dashboard's address, and type the code it shows here. Only enter a code shown on a device you are holding yourself, right now; never a code someone sent you. Removing the operator who approved a device, or changing the access token, does not unpair it.</p>
-    <form class="access-pair-device"><label>Code shown on the device<input name="code" autocomplete="off" autocapitalize="characters" maxlength="16" placeholder="BCDF-GHJK" required></label><button type="submit">Look up</button></form>
+    <h3>${words.pairDevices}</h3>
+    <button type="button" class="access-show-qr">${words.pairQr}</button>
+    <div class="access-connect" hidden>
+      <p class="access-connect-message" role="status"></p>
+      <canvas class="access-qr" role="img" aria-label="${words.pairQr}" hidden></canvas>
+      <p class="access-address"></p>
+    </div>
+    <p>${words.pairSafety}</p>
+    <form class="access-pair-device"><label>${words.pairCode}<input name="code" autocomplete="off" autocapitalize="characters" maxlength="16" placeholder="BCDF-GHJK" required></label><button type="submit">${words.pairLookUp}</button></form>
     <form class="access-approve-device" hidden>
       <p class="access-approve-what"></p>
-      <label class="access-approve-operate" hidden><input type="checkbox" name="operate"> Also let this device see every host and agent, read their recent output, and start agents that run with permissions bypassed on every covered control-mode host. Only tick this for a code on a device you are holding right now.</label>
-      <div class="access-approve-buttons"><button type="submit">Approve</button> <button type="button" class="access-approve-cancel">Cancel</button></div>
+      <p>${words.pairCheckName}</p>
+      <label class="access-approve-operate" hidden><input type="checkbox" name="operate"> ${words.pairOperateGrant}</label>
+      <p class="access-approve-launch" hidden>${workStart ? `${words.pairStartGrant} ${words.pairStartWarning}` : words.pairStartOff}</p>
+      <div class="access-approve-buttons"><button type="submit">${words.pairApprove}</button> <button type="button" class="access-approve-cancel">${words.pairCancel}</button></div>
     </form>
+    <div class="access-assistant" hidden></div>
+    <p>${words.pairDeviceLifetime}</p>
     <div class="access-devices"></div>
     </section>
     <section class="access-login-section">
@@ -92,7 +162,7 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
     <form class="access-add-viewer"><label>Add viewer<input name="rule" autocomplete="off" maxlength="300" placeholder="ann@example.com or *@example.com" required></label><button type="submit">Add viewer</button></form>
     <div class="access-viewers"></div>
     </section>
-    <button type="button" class="share-close">Close</button>`;
+    <button type="button" class="share-close">${words.pairClose}</button>`;
   const current = dialog.querySelector(".access-current");
   const message = dialog.querySelector(".share-message");
   const operators = dialog.querySelector(".access-operators");
@@ -100,11 +170,48 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
   const form = dialog.querySelector(".access-add-viewer");
   const deviceSection = dialog.querySelector(".access-devices-section");
   const deviceList = dialog.querySelector(".access-devices");
+  const assistant = dialog.querySelector(".access-assistant");
   const pairForm = dialog.querySelector(".access-pair-device");
   const approveForm = dialog.querySelector(".access-approve-device");
   const approveWhat = approveForm.querySelector(".access-approve-what");
   const approveOperate = approveForm.querySelector(".access-approve-operate");
   const pairingFlow = devicePairing(request);
+  // `read`: a remote MCP client that may only read decisions.
+  const scopeLabel = (scope) => (scope === "operate" ? words.pairOperate : scope === "read" ? words.pairRead : words.pairDecide);
+  const showQr = dialog.querySelector(".access-show-qr");
+  showQr.addEventListener("click", async () => {
+    const connect = dialog.querySelector(".access-connect");
+    const status = dialog.querySelector(".access-connect-message");
+    const canvas = dialog.querySelector(".access-qr");
+    connect.hidden = false;
+    if (window.location.protocol !== "https:") {
+      status.textContent = words.pairQrUnavailable;
+      return;
+    }
+    showQr.disabled = true;
+    try {
+      const { address, width, modules } = await request("/api/devices/pairing-qr", {
+        method: "POST",
+        body: JSON.stringify({ origin: window.location.origin }),
+      });
+      const size = 4, quiet = 4;
+      canvas.width = canvas.height = (width + 2 * quiet) * size;
+      const context = canvas.getContext("2d");
+      context.fillStyle = "#fff";
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      context.fillStyle = "#000";
+      modules.forEach((dark, index) => {
+        if (dark) context.fillRect((index % width + quiet) * size, (Math.floor(index / width) + quiet) * size, size, size);
+      });
+      canvas.hidden = false;
+      showQr.hidden = true;
+      dialog.querySelector(".access-address").textContent = address;
+      status.textContent = words.pairQrHelp;
+    } catch (error) {
+      status.textContent = error.status === 400 ? words.pairQrUnavailable : words.pairQrFailed;
+      showQr.disabled = false;
+    }
+  });
   deviceSection.hidden = !pairing;
   dialog.querySelector(".access-login-section").hidden = !login;
   const when = (seconds) => new Date(seconds * 1000).toLocaleString();
@@ -124,7 +231,7 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
     if (onRemove) {
       const remove = document.createElement("button");
       remove.type = "button";
-      remove.textContent = "Remove";
+      remove.textContent = words.pairRemove;
       remove.addEventListener("click", async () => {
         remove.disabled = true;
         try {
@@ -142,7 +249,7 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
   function renderOperators(data) {
     const account = data.account || { role: "operator", via: "token" };
     current.textContent = account.via === "token"
-      ? "You are using the access token (no account) · operator"
+      ? words.pairTokenOperator
       : `Signed in as ${account.email || `subject ${account.subject}`} · ${account.role} · ${VIA[account.via] || account.via}`;
     operators.replaceChildren();
     if (!data.enrollment) {
@@ -195,41 +302,103 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
     }
   }
 
+  function renderAssistant(remoteMcp) {
+    // The phone dialog stays about the phone.
+    const card = showConnection ? null : assistantCard(remoteMcp, { lang, dismissed: remembered(ASSISTANT_DISMISS_KEY) });
+    assistant.hidden = !card;
+    if (!card) {
+      assistant.replaceChildren();
+      return;
+    }
+    const heading = document.createElement("h3");
+    const guide = document.createElement("a");
+    guide.href = card.guide;
+    guide.target = "_blank";
+    guide.rel = "noopener";
+    guide.textContent = words.assistantGuide;
+    if (card.kind === "on") {
+      heading.textContent = words.assistantTitle;
+      const url = document.createElement("p");
+      url.className = "access-assistant-url";
+      const code = document.createElement("code");
+      code.textContent = card.url;
+      const copy = document.createElement("button");
+      copy.type = "button";
+      copy.textContent = words.assistantCopy;
+      copy.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(card.url);
+          copy.textContent = words.assistantCopied;
+        } catch {
+          message.textContent = words.clipboardUnavailable;
+        }
+      });
+      url.append(`${words.assistantUrl} `, code, " ", copy);
+      const steps = document.createElement("ol");
+      for (const step of words.assistantSteps) {
+        const item = document.createElement("li");
+        item.textContent = step;
+        steps.append(item);
+      }
+      const notes = note(`${words.assistantNoToken} `);
+      notes.append(guide);
+      assistant.replaceChildren(heading, note(words.assistantOnLead), url, steps, notes);
+      return;
+    }
+    heading.textContent = words.assistantSuggestTitle;
+    const snippet = document.createElement("pre");
+    snippet.textContent = card.snippet;
+    const actions = document.createElement("p");
+    const dismiss = document.createElement("button");
+    dismiss.type = "button";
+    dismiss.textContent = words.assistantDismiss;
+    dismiss.addEventListener("click", () => {
+      try { globalThis.localStorage?.setItem(ASSISTANT_DISMISS_KEY, "dismissed"); } catch { /* not remembered */ }
+      assistant.hidden = true;
+    });
+    actions.append(guide, " ", dismiss);
+    assistant.replaceChildren(heading, note(words.assistantSuggestLead), snippet, actions);
+  }
+
   function renderDevices(data) {
+    renderAssistant(data.remote_mcp);
     deviceList.replaceChildren();
     const push = data.push;
     if (push?.enabled) {
-      const refused = push.refused_environments?.length ? ` · Apple refused the key for ${push.refused_environments.join(", ")} until tendd restarts` : "";
-      deviceList.append(note(`Notifications: on (${push.environments.join(", ")})${push.content_allowed ? ", with the item's text when the phone asks" : ""}${refused}.`));
+      deviceList.append(note(words.pairNotificationsOn(push.environments.join(", "))));
+      if (push.content_allowed) deviceList.append(note(words.pairNotificationsContent));
+      if (push.refused_environments?.length) {
+        deviceList.append(note(words.pairNotificationsRefused(push.refused_environments.join(", "))));
+      }
     } else if (push?.reason) {
-      deviceList.append(note(`Notifications are off: ${push.reason}`));
+      deviceList.append(note(`${words.pairNotificationsOff} · ${push.reason}`));
     }
     if (!data.devices.length) {
-      deviceList.append(note("No paired devices."));
+      deviceList.append(note(words.pairNoDevices));
       return;
     }
     for (const device of data.devices) {
-      const by = device.approved_by?.email || (device.approved_by?.credential === "token" ? "the access token" : "an operator");
+      const by = device.approved_by?.email || (device.approved_by?.credential === "token" ? words.pairAccessToken : words.pairOperator);
       const operates = device.scope === "operate";
       const item = row(
-        `${device.name} (${device.platform}) · ${operates ? "decides, sees hosts, starts work" : "decides only"} · approved by ${by} · paired ${when(device.created_at)} · last used ${when(device.last_seen_at)}`,
+        `${device.name} (${device.platform}) · ${scopeLabel(device.scope)} · ${words.pairDeviceDetails(by, when(device.created_at), when(device.last_seen_at))}`,
         device.id,
         async () => {
           await request(`/api/devices/${encodeURIComponent(device.id)}/remove`, { method: "POST" });
           await refresh();
-          message.textContent = "Device removed; it can no longer decide.";
+          message.textContent = words.pairRemoved;
         },
       );
       if (operates) {
         const limit = document.createElement("button");
         limit.type = "button";
-        limit.textContent = "Limit to deciding";
+        limit.textContent = words.pairLimit;
         limit.addEventListener("click", async () => {
           limit.disabled = true;
           try {
             await request(`/api/devices/${encodeURIComponent(device.id)}/limit`, { method: "POST" });
             await refresh();
-            message.textContent = "Device limited to deciding; it can no longer see hosts or start work.";
+            message.textContent = words.pairLimited;
           } catch (error) {
             message.textContent = error.message;
             limit.disabled = false;
@@ -241,13 +410,13 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
     }
     const all = document.createElement("button");
     all.type = "button";
-    all.textContent = "Remove all devices";
+    all.textContent = words.pairRemoveAll;
     all.addEventListener("click", async () => {
       all.disabled = true;
       try {
         await request("/api/devices/remove-all", { method: "POST" });
         await refresh();
-        message.textContent = "Every device removed.";
+        message.textContent = words.pairRemovedAll;
       } catch (error) {
         message.textContent = error.message;
         all.disabled = false;
@@ -263,7 +432,7 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
       pairing ? request("/api/devices", { method: "GET" }) : null,
     ]);
     if (operatorData) renderOperators(operatorData);
-    else current.textContent = "You are using the access token (no account) · operator";
+    else current.textContent = words.pairTokenOperator;
     if (viewerData) renderViewers(viewerData);
     if (deviceData) renderDevices(deviceData);
   }
@@ -282,11 +451,9 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
     try {
       const asked = await pairingFlow.lookup(code);
       if (!asked) return;
-      const minutes = Math.max(0, Math.round((asked.age_secs || 0) / 60));
-      approveWhat.textContent = `"${asked.name}" (${asked.platform}) asked ${minutes ? `${minutes} min ago` : "just now"} to ${
-        asked.scope === "operate" ? "decide, see hosts and start work" : "decide only"
-      }. Check that this is the name on the device you are holding.`;
+      approveWhat.textContent = `${asked.name} (${asked.platform}) · ${scopeLabel(asked.scope)}`;
       approveOperate.hidden = asked.scope !== "operate";
+      approveForm.querySelector(".access-approve-launch").hidden = asked.scope !== "operate";
       approveForm.elements.operate.checked = false;
       approveForm.hidden = false;
       pairForm.hidden = true;
@@ -314,12 +481,10 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
     button.disabled = true;
     try {
       const scope = !approveOperate.hidden && approveForm.elements.operate.checked ? "operate" : "decide";
-      const data = await pairingFlow.approve(scope);
+      await pairingFlow.approve(scope);
       closeApproval();
       await refresh();
-      message.textContent = `Paired "${data.approved.name}" to ${
-        data.approved.scope === "operate" ? "decide, see hosts and start work" : "decide only"
-      }. It appears below once the app has picked up its key.`;
+      message.textContent = words.pairPaired;
     } catch (error) {
       message.textContent = error.message;
     } finally {
@@ -350,5 +515,6 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
   dialog.addEventListener("close", () => dialog.remove());
   document.body.append(dialog);
   dialog.showModal();
+  if (showConnection) showQr.click();
   refresh().catch((error) => { message.textContent = error.message; });
 }

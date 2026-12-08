@@ -17,6 +17,94 @@ pub const HUMAN_DECISION_CAPABILITY: &str = "collaboration_human_decision_v1";
 
 /// Upper bound on [`Decision::options`].
 pub const MAX_OPTIONS: usize = 8;
+/// Daemon capability: an operator answer and a review disposition take a
+/// [`Submission`] and the item's generation over IPC and check both in the
+/// store's own transaction. A Fleet relay advertises
+/// `fleet_decision_submission_v1` only over a daemon with this.
+pub const SUBMISSION_CAPABILITY: &str = "decision_submission_v1";
+/// The owning daemon can read a review receipt by exact item id.
+pub const SUBMISSION_CHECK_CAPABILITY: &str = "decision_submission_check_v1";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewSubmissionCheck {
+    pub id: String,
+    pub submission: Submission,
+    pub generation: Option<u64>,
+}
+
+impl ReviewSubmissionCheck {
+    /// Read the disposition directly, including reviews that left Home.
+    pub async fn read(
+        &self,
+        reviews: &crate::review::ReviewStore,
+    ) -> Result<serde_json::Value, String> {
+        use serde_json::json;
+        if !self.submission.valid() {
+            return Err("invalid submission".into());
+        }
+        let item = match reviews.get(self.id.clone()).await {
+            Ok(item) => item,
+            Err(crate::review::ReviewError::NotFound(_)) => return Ok(json!({"state": "gone"})),
+            Err(error) => return Err(error.to_string()),
+        };
+        if self.generation.is_some_and(|seen| seen != item.generation) {
+            return Ok(json!({"state": "changed", "generation": item.generation}));
+        }
+        let Some(disposition) = item.disposition else {
+            return Ok(json!({"state": "pending", "generation": item.generation}));
+        };
+        let state = match disposition.submission.as_ref() {
+            Some(recorded) if recorded.actor == self.submission.actor => {
+                if recorded.key == self.submission.key {
+                    return Ok(json!({"state": "recorded", "submission": recorded.key}));
+                }
+                "recorded_earlier"
+            }
+            _ => "answered_elsewhere",
+        };
+        Ok(json!({
+            "state": state,
+            "outcome": disposition.kind,
+            "note": disposition.note.as_deref().map(receipt_excerpt),
+            "at": disposition.at.format(&time::format_description::well_known::Rfc3339).ok(),
+            "by": disposition.by.label,
+        }))
+    }
+}
+
+pub(crate) fn receipt_excerpt(text: &str) -> String {
+    match text.char_indices().nth(280) {
+        None => text.to_owned(),
+        Some((end, _)) => format!("{}…", text[..end].trim_end()),
+    }
+}
+
+/// `decision_submission_v1`: the client key a person's decision was sent
+/// under, and who sent it, recorded with the decision itself (a question's
+/// reply, a review item's disposition). A retry under the same key is the
+/// same decision; any other key finds it already decided. Set only by the
+/// operator decision routes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Submission {
+    /// The client's UUID for this decision.
+    pub key: String,
+    /// The authenticated sender: `device:<id>`, `oidc:<issuer>#<subject>`
+    /// or `web:token`. Compared, never shown.
+    pub actor: String,
+    /// The sender as shown (`app:phone#ab12cd34`, `web:<email>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+}
+
+impl Submission {
+    /// Bounded: a key and labels a client cannot grow without limit.
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        uuid::Uuid::parse_str(&self.key).is_ok()
+            && (1..=512).contains(&self.actor.len())
+            && self.by.as_ref().is_none_or(|by| by.len() <= 256)
+    }
+}
 /// Upper bound on [`Decision::evidence`].
 pub const MAX_EVIDENCE: usize = 16;
 const MAX_NEEDED_BYTES: usize = 1024;
@@ -30,6 +118,13 @@ pub const MAX_TAIL_BYTES: usize = 2048;
 /// wire, so a record without a decision looks exactly as it did before.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Decision {
+    /// The last time the asker can use this decision.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub deadline: Option<time::OffsetDateTime>,
     /// The question, in one or two sentences ("Merge #12 or hold for the
     /// perf run?").
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -84,7 +179,8 @@ pub enum Evidence {
 impl Decision {
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.needed.is_none()
+        self.deadline.is_none()
+            && self.needed.is_none()
             && self.options.is_empty()
             && self.recommendation.is_none()
             && self.evidence.is_empty()

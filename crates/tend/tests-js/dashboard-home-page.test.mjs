@@ -36,6 +36,8 @@ class Node {
   getAttribute(name) { return this.attributes[name]; }
   contains() { return false; }
   closest() { return null; }
+  showModal() { this.open = true; }
+  close() { if (this.open) { this.open = false; this.fire("close"); } }
   focus() {}
   scrollIntoView() {}
   click() { for (const fn of this.listeners.click || []) fn({ stopPropagation() {}, preventDefault() {} }); }
@@ -83,7 +85,10 @@ let replaced = null;
 globalThis.window = { location: { hash: "#token=t0ken&item=req_9", pathname: "/home", search: "" } };
 globalThis.history = { replaceState: (_s, _t, url) => { replaced = url; window.location.hash = url.includes("#") ? url.slice(url.indexOf("#")) : ""; } };
 const stored = new Map();
-globalThis.localStorage = { getItem: (k) => stored.get(k) ?? null, setItem: (k, v) => stored.set(k, v) };
+globalThis.localStorage = {
+  getItem: (k) => stored.get(k) ?? null, setItem: (k, v) => stored.set(k, v), removeItem: (k) => stored.delete(k),
+  key: (i) => [...stored.keys()][i] ?? null, get length() { return stored.size; },
+};
 globalThis.setInterval = () => 0;
 globalThis.CSS = { escape: (s) => s };
 Object.defineProperty(globalThis, "navigator", { value: { languages: ["en-US"] }, configurable: true });
@@ -104,20 +109,63 @@ let serverBoard = null;
 let historyBody = { hosts: [] };
 const posts = [];
 let postGate = null;
+let evidenceBody = null;
+const evidenceReads = [];
+// Fault injection for decisions: each POST takes the next step, if any.
+// "drop" is a connection that died with no answer; an object is the
+// answer to send instead.
+const postPlan = [];
+const ECHO = "<the submission sent>";
+/// What POST /api/decisions/seen answers: {status, body}.
+let seenReply = null;
+let workStartAvailable = false;
+let taskStarts = 0;
 globalThis.fetch = async (path, init = {}) => {
   if (init.method === "POST") {
     posts.push({ path, init });
     if (postGate) await postGate;
+    if (path.includes("/seen") && seenReply) return { ok: seenReply.status === 200, status: seenReply.status, json: async () => seenReply.body };
+    if (path === "/api/work-control/task-preview") {
+      return { ok: true, json: async () => ({
+        base: "main", busy: true, recommend_worktree: true, head_commit: "head",
+        first_run: [
+          { id: "claude_trust", dialog: "server words", answer: "server answer", blocker: "b" },
+          { id: "a_new_dialog", dialog: "A new dialog", answer: "Pick the safe one.", blocker: "b" },
+        ],
+      }) };
+    }
+    if (path === "/api/work-control/task-start") {
+      taskStarts++;
+      const reply = taskStarts === 1
+        ? { state: "launch_failed", work: "TASK-TEST-12345678", detail: "Agent failed to start" }
+        : { state: "started", work: "TASK-TEST-12345678", task: { workspace_id: "project" } };
+      return { ok: true, json: async () => reply };
+    }
+    const step = postPlan.shift();
+    if (step === "drop") throw new TypeError("Failed to fetch");
+    // A server's receipt names the submission it was sent.
+    const submission = JSON.parse(init.body || "{}").submission;
+    const echo = (body) => (body?.receipt?.submission === ECHO ? { ...body, receipt: { ...body.receipt, submission } } : body);
+    if (step) return { ok: step.status < 300, status: step.status, json: async () => echo(step.body) };
     const reply = path.includes("close-unanswerable")
       ? { closed: ["rq_a"], skipped: [{ request_id: "rq_b", reason: "no longer unanswerable" }] }
       : path.includes("/keep")
         ? { request_id: "rq_a", episode: "ep_a" }
-        : { request_id: "req_9", status: "completed" };
+        : { request_id: "req_9", status: "completed", ...(submission ? { receipt: { state: "recorded", submission } } : {}) };
     return { ok: true, status: 200, json: async () => reply };
+  }
+  if (path.includes("/evidence")) {
+    evidenceReads.push(path);
+    return { ok: true, status: 200, json: async () => evidenceBody };
+  }
+  if (path === "/api/work-control/task-options") {
+    return { ok: true, json: async () => ({
+      host: "mba", projects: ["/w/project"], default_agent: "claude", agents: [{ id: "claude", label: "Claude" }],
+    }) };
   }
   const name = path.includes("/api/home") ? "home" : path.includes("history") ? "history" : path.includes("decisions") ? "decisions" : path.includes("fleet") ? "fleet" : "access";
   const code = status[name];
-  const body = { home: serverBoard, decisions: queue, fleet, history: historyBody, access: { mode: "token", write_authorized: true, capabilities: { work_start: false }, login: { role: "operator" } } }[name];
+  const body = { home: serverBoard, decisions: queue, fleet, history: historyBody, access: { mode: "token", write_authorized: true, capabilities: { work_start: workStartAvailable }, login: { role: "operator" } } }[name];
   return { ok: code === 200, status: code, json: async () => body };
 };
 
@@ -138,7 +186,7 @@ test("the three lanes render with the Mac's words and counts", () => {
   assert.match(sections[0].text, /Ship it\?/);
   assert.match(sections[1].text, /In progress 1/);
   assert.match(sections[1].text, /port the board/);
-  assert.match(sections[2].text, /Nothing finished yet\./);
+  assert.match(sections[2].text, /No recent activity\./);
   assert.equal(document.getElementById("conn-label").textContent, "tendd");
   assert.equal(document.getElementById("rail-badge").textContent, "1");
 });
@@ -185,7 +233,9 @@ test("answering sends the audited route with the operator header", async () => {
   assert.equal(posts[0].path, "/api/decisions/requests/req_9");
   assert.equal(posts[0].init.headers["X-Tend-Operator"], "1");
   assert.equal(posts[0].init.headers.Authorization, "Bearer t0ken");
-  assert.deepEqual(JSON.parse(posts[0].init.body), { answer: "yes, behind a flag" });
+  const sent = JSON.parse(posts[0].init.body);
+  assert.match(sent.submission, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/, "a v4 submission key");
+  assert.deepEqual({ ...sent, submission: undefined }, { answer: "yes, behind a flag", submission: undefined }, "no generation: the queue gave none");
 });
 
 test("a refused optional read (a proxy or a paired device) keeps the page", async () => {
@@ -250,6 +300,7 @@ test("the daemon's board, when it has one, is what the page draws", async () => 
     projects: ["tend"],
     decision_hosts: [{ alias: "mba", local: true, control: true, decides_reviews: true }],
     backlog: [{ workspace: "tend", work: "next-up", title: "next-up", line: "Plan the release", priority: 1 }],
+    scheduled: [{ id: "q1", title: "Prepare the release", state: "waiting", wait: "no_slot" }],
     lanes: {
       needs_you: { count: 1, groups: [{ project: null, system: false, items: [
         { type: "decision", id: "human:mba:req_9", host: "mba", local: true, actionable: true, since: recent,
@@ -275,7 +326,9 @@ test("the daemon's board, when it has one, is what the page draws", async () => 
   status.home = 200;
   await home.refresh();
   const text = lanes().text;
-  assert.match(text, /Backlog 1 Planned, not started/);
+  assert.match(text, /Planned 1 Start manually/);
+  assert.match(text, /Scheduled to start 1 Starts automatically/);
+  assert.match(text, /Prepare the release Waiting for a free slot: too many agents are busy/);
   assert.match(text, /fix-login/);
   assert.match(text, /Waiting on codex · mba: Reading the diff/, "a key the daemon sent, worded here");
   assert.match(text, /Implement|Review/);
@@ -307,8 +360,9 @@ test("a Finished lane of only folded units is not empty; its header counts the m
   status.home = 200;
   await home.refresh();
   const text = lanes().text;
-  assert.match(text, /2 idle over a week/);
-  assert.doesNotMatch(text, /Nothing finished yet/, "folded units are still there");
+  assert.match(text, /Earlier \(2\)/, "one Earlier row for everything idle over a day");
+  assert.doesNotMatch(text, /idle over a week/, "no separate week row");
+  assert.doesNotMatch(text, /No recent activity/, "folded units are still there");
   assert.doesNotMatch(text, /old a/, "folded until opened");
   status.home = 404;
   serverBoard = null;
@@ -324,12 +378,12 @@ test("without the daemon's board, older decided history alone is not an empty Fi
   await home.refresh();
   const text = lanes().text;
   assert.match(text, /1 older decided/);
-  assert.doesNotMatch(text, /Nothing finished yet/);
+  assert.doesNotMatch(text, /No recent activity/);
   historyBody = { hosts: [] };
   await home.refresh();
 });
 
-test("without /api/access (the Windows app), the board alone offers Looks Good and nothing more", async () => {
+test("without /api/access (the Windows app), the board alone offers Mark reviewed and nothing more", async () => {
   serverBoard = {
     hosts: [{ alias: "mba", local: true, state: "online" }],
     agent_count: 1,
@@ -351,14 +405,14 @@ test("without /api/access (the Windows app), the board alone offers Looks Good a
   dialog.open = true;
   // The digest's mark is an icon button named by its title.
   const looksGood = () => find(document.getElementById("review-list"),
-    (n) => n.tag === "button" && (/Looks Good/.test(n.text) || n.title === "Looks Good"));
+    (n) => n.tag === "button" && (/Mark reviewed/.test(n.text) || n.title === "Mark reviewed"));
   try {
     status.home = 200;
     status.access = 403;
     await home.refresh();
     document.getElementById("review-button").click();
     const good = looksGood();
-    assert.ok(good, "Looks Good is offered from the board read alone");
+    assert.ok(good, "Mark reviewed is offered from the board read alone");
     assert.equal(document.getElementById("start-work").hidden, true, "Start Work stays hidden");
     assert.equal(document.getElementById("rail-explore").hidden, true, "Explore stays hidden");
     posts.length = 0;
@@ -371,7 +425,7 @@ test("without /api/access (the Windows app), the board alone offers Looks Good a
     status.home = 404;
     serverBoard = null;
     await home.refresh();
-    assert.equal(looksGood(), null, "no board, no Looks Good");
+    assert.equal(looksGood(), null, "no board, no Mark reviewed");
   } finally {
     dialog.open = false;
     status.access = 200;
@@ -494,7 +548,7 @@ test("one review id on two hosts: a link and a click open the named host's, and 
   const inspector = () => document.getElementById("inspector");
   assert.match(inspector().text, /result on mini/);
   assert.doesNotMatch(inspector().text, /result on mba/);
-  find(inspector(), (n) => n.tag === "button" && n.text.includes("Accept")).click();
+  find(inspector(), (n) => n.tag === "button" && n.text.includes("Accept result")).click();
   await settle();
   assert.equal(posts.at(-1).path, "/api/decisions/reviews/rv_same");
   assert.equal(JSON.parse(posts.at(-1).init.body).host, "mini", "decided on the host the link named");
@@ -510,7 +564,34 @@ test("one review id on two hosts: a link and a click open the named host's, and 
   await home.refresh();
 });
 
-test("Review goes through results three ways, with Later and Send Back", async () => {
+test("Your turn filters questions, approvals and results, and a deep link reveals a filtered item", async () => {
+  const items = queue.hosts[0].queue.items;
+  items.push(
+    { kind: "human_request", action: "approval", request_id: "req_permission", body: "Allow this action?", created_at: recent },
+    { kind: "review", id: "rv_result", summary: "Ready to ship", requested_at: recent, target: { kind: "session", session_id: "s" } },
+  );
+  try {
+    await home.refresh();
+    const pick = (filter) => find(lanes(), (node) => node.dataset?.turnFilter === filter).click();
+    const card = (id) => find(lanes(), (node) => node.dataset?.id === id);
+    for (const [filter, id] of Object.entries({ questions: "req_9", approvals: "req_permission", results: "rv_result" })) {
+      pick(filter);
+      for (const candidate of ["req_9", "req_permission", "rv_result"]) {
+        assert.equal(Boolean(card(candidate)), candidate === id, `${filter}: ${candidate}`);
+      }
+    }
+    window.location.hash = "#item=req_permission";
+    await home.refresh();
+    assert.ok(card("req_permission"), "a deep link reveals the approval");
+    assert.equal(find(lanes(), (node) => node.dataset?.turnFilter === "all").getAttribute("aria-pressed"), "true");
+  } finally {
+    items.splice(-2);
+    window.location.hash = "";
+    await home.refresh();
+  }
+});
+
+test("Review goes through results three ways, with Later and Send feedback", async () => {
   const older = new Date(Date.now() - 120_000).toISOString();
   const result = (id, title, at, extra = {}) => ({
     type: "unit", id, lane: "finished", title, repo: "tend", headline: `${title} done.`,
@@ -535,7 +616,7 @@ test("Review goes through results three ways, with Later and Send Back", async (
   // The digest, the Mac's default: by project, each result in a line.
   assert.match(list.text, /tend 2/);
   assert.match(list.text, /fix toast Report fix toast is done\. All tests pass\./, "the result's digest, Markdown marks dropped");
-  assert.match(list.text, /Mark Project Reviewed/);
+  assert.match(list.text, /Mark project reviewed/);
   // Cards: one at a time, what was asked and what came back.
   modeButtons[1].click();
   assert.equal(stored.get("tend.home.review.mode"), "cards");
@@ -548,16 +629,16 @@ test("Review goes through results three ways, with Later and Send Back", async (
   dialog.fire("keydown", { key: "h" });
   assert.match(list.text, /write docs/);
   assert.doesNotMatch(list.text, /fix toast/);
-  // R opens Send Back: the reply goes to that agent's pane, then is
+  // R opens Send feedback: the reply goes to that agent's pane, then is
   // recorded as sent back. Home's filters do not narrow Review, nor whom
   // its replies reach.
   document.getElementById("filter-project").fire("change", { target: { value: "elsewhere" } });
   dialog.fire("keydown", { key: "r" });
   const area = find(list, (n) => n.tag === "textarea");
-  assert.ok(area, "Send Back's reply field");
+  assert.ok(area, "Send feedback's reply field");
   area.value = "also the README";
   area.fire("input");
-  find(list, (n) => n.tag === "button" && n.text.includes("Send Back") && n.className.includes("primary")).click();
+  find(list, (n) => n.tag === "button" && n.text.includes("Send feedback") && n.className.includes("primary")).click();
   await settle();
   const sent = posts.findLast((p) => p.path.startsWith("/api/panes/"));
   assert.equal(sent.path, "/api/panes/%258/prompt");
@@ -567,7 +648,7 @@ test("Review goes through results three ways, with Later and Send Back", async (
   assert.equal(record.text, "also the README");
   // Inbox: the list and the selected result; J moves, E marks it.
   modeButtons[2].click();
-  assert.match(list.text, /Mark All Reviewed…/);
+  assert.match(list.text, /Mark all reviewed…/);
   assert.match(list.text, /J\/K Move/);
   dialog.fire("keydown", { key: "j" });
   dialog.fire("keydown", { key: "e" });
@@ -598,6 +679,59 @@ test("the workbench's old links open Explore; Home's own stay (legacy-link.mjs h
   assert.deepEqual(home.legacyLink("/", "", "#item=req_9"), { token: null, href: "/#item=req_9" });
   assert.deepEqual(home.legacyLink("/home", "", "#pane=%251"), { token: null, href: "/home#pane=%251" });
   assert.equal(home.paneLink({ pane: "%1", socket: "s" }), "/explore#pane=%251&socket=s");
+});
+
+test("pane blockers hand off the exact target and keep usable local pane links", async () => {
+  const focus = (host, local, state) => ({
+    host, local, state, pane: "%4", socket: local ? "local-socket" : "remote-socket",
+    session_id: `${host}-session`, kind: "codex",
+  });
+  const unit = (id, ref) => ({
+    type: "unit", id, lane: "needs_you", title: id, headline: "Agent is blocked", shown_time: recent,
+    stages: [{ name: "Implement", state: "needs_you" }], focus: ref, agents: [ref],
+  });
+  const clipboard = [];
+  navigator.clipboard = { writeText: async (text) => clipboard.push(text) };
+  status.home = 200;
+  serverBoard = {
+    hosts: [{ alias: "mba", local: true }, { alias: "mini", local: false }],
+    lanes: {
+      needs_you: { groups: [{ items: [
+        unit("remote-choice", focus("mini", false, "waiting_choice")),
+        unit("local-choice", focus("mba", true, "waiting_choice")),
+        unit("local-error", focus("mba", true, "error")),
+        unit("local-question", focus("mba", true, "waiting_input")),
+      ] }] },
+    },
+  };
+  try {
+    await home.refresh();
+    const select = (id) => find(lanes(), (node) => node.dataset?.id === id).click();
+    const inspector = document.getElementById("inspector");
+    const action = () => find(inspector, (node) => node.className === "blocker-handoff");
+    select("remote-choice");
+    assert.match(action().text, /Choose an option in the agent/);
+    assert.equal(find(action(), (node) => node.tag === "input").value, "mini · mini-session · remote-socket · %4");
+    assert.equal(find(action(), (node) => node.tag === "a"), null);
+    find(action(), (node) => node.tag === "button" && node.text.includes("Copy Target")).click();
+    await settle();
+    assert.deepEqual(clipboard, ["mini · mini-session · remote-socket · %4"]);
+    select("local-choice");
+    assert.match(action().text, /Choose an option in the agent/);
+    assert.equal(find(action(), (node) => node.tag === "a").href, "/explore#pane=%254&socket=local-socket");
+    assert.ok(find(action(), (node) => node.tag === "button"), "the live preview still needs the terminal-choice handoff");
+    select("local-error");
+    assert.match(action().text, /Inspect the agent/);
+    assert.equal(find(action(), (node) => node.tag === "a").href, "/explore#pane=%254&socket=local-socket");
+    select("local-question");
+    assert.equal(action(), null);
+    assert.ok(find(inspector, (node) => node.tag === "textarea" && node.dataset?.key === "reply:local-question"));
+  } finally {
+    delete navigator.clipboard;
+    status.home = 404;
+    serverBoard = null;
+    await home.refresh();
+  }
 });
 
 test("Steer this Work sends the next instruction to every agent of the Work, operator-only", async () => {
@@ -713,6 +847,40 @@ test("sign-in returns to Home, and to the linked card", () => {
   assert.equal(home.homeReturnPath("#message=req_1&host=mba&token=t", "/explore/messages"), "/explore/messages#message=req_1&host=mba");
 });
 
+test("a planned-task link reveals that exact workspace and task", async () => {
+  const query = document.querySelectorAll;
+  const hash = window.location.hash;
+  const path = "#item=backlog%3Asecond%2Ftask%2B1";
+  window.location.hash = path;
+  document.querySelectorAll = (selector) => selector === ".backlog-card[data-id]"
+    ? lanes().children.find((lane) => lane.classList.contains("backlog"))?.children[1].children || []
+    : query(selector);
+  serverBoard = {
+    ...questionBoard(),
+    backlog: [
+      { workspace: "first", work: "task+1", title: "Unrelated workspace" },
+      { workspace: "second", work: "task+1", title: "The phone's planned task" },
+    ],
+  };
+  status.home = 200;
+  try {
+    await home.refresh();
+    assert.equal(home.homeReturnPath(path), "/home" + path);
+    assert.equal(document.getElementById("board").dataset.lane, "backlog");
+    const linked = find(lanes(), (node) => node.classList?.contains("linked"));
+    assert.equal(linked?.dataset.id, "backlog:second/task+1");
+    serverBoard.backlog.pop();
+    await home.refresh();
+    assert.match(document.getElementById("status").textContent, /planned task is no longer listed/);
+  } finally {
+    document.querySelectorAll = query;
+    window.location.hash = hash;
+    status.home = 404;
+    serverBoard = null;
+    await home.refresh();
+  }
+});
+
 test("the report's Markdown becomes nodes, never markup", () => {
   const blocks = home.markdown("# Done\n\nRan **all** tests with `cargo test`.\n- one\n- two <b>x</b>\n```\nlet a = 1;\n```");
   assert.deepEqual(blocks.map((b) => b.tag), ["h2", "p", "ul", "pre"]);
@@ -773,7 +941,7 @@ test("questions nobody can answer fold out of Your turn; Keep and Close all send
   await home.refresh();
   let section = yourTurn();
   assert.match(section.text, /Your turn 1\+ Decide or review/, "the count leaves them out, and says the cut queue may hold more");
-  assert.equal(document.getElementById("rail-badge").textContent, "1");
+  assert.equal(document.getElementById("rail-badge").textContent, "1+");
   assert.match(section.text, /Can't be answered \(3\)/, "the exact count, not just the listed two");
   assert.doesNotMatch(section.text, /Deploy rq_a/, "collapsed by default");
   find(section, (n) => n.tag === "button" && n.text.includes("Can't be answered")).click();
@@ -823,6 +991,67 @@ test("questions nobody can answer fold out of Your turn; Keep and Close all send
   await home.refresh();
 });
 
+test("FYI sits below Your turn, outside its number; Seen posts and removes the row (C1-A)", async () => {
+  const fyiItem = (id, host, local) => ({
+    type: "decision", id: `human:${host}:${id}`, host, local, actionable: true, since: recent, attention: "fyi",
+    entry: { kind: "human_request", request_id: id, body: `Deployed ${id} to staging.`, created_at: recent, from_alias: "impl", attention: "fyi" },
+  });
+  serverBoard = {
+    hosts: [{ alias: "mba", local: true, state: "online" }, { alias: "mini", local: false, state: "online" }],
+    agent_count: 0, projects: [], backlog: [],
+    decision_hosts: [{ alias: "mba", local: true, control: true, decides_reviews: true }, { alias: "mini", local: false, control: true }],
+    lanes: {
+      needs_you: { count: 1, groups: [{ project: null, system: false, items: [
+        { type: "decision", id: "human:mba:req_9", host: "mba", local: true, actionable: true, since: recent, attention: "decide",
+          entry: { kind: "human_request", request_id: "req_9", body: "Ship it?", created_at: recent, attention: "decide" } },
+      ] }] },
+      fyi: { count: 2, groups: [{ project: null, system: false, items: [fyiItem("fy_1", "mba", true), fyiItem("fy_2", "mini", false)] }] },
+      running: { count: 0, groups: [] },
+      finished: { count: 0, groups: [] },
+    },
+    counts: { your_turn: 1, fyi: 2, in_progress: 0, finished: 0, coverage: "complete" },
+  };
+  status.home = 200;
+  await home.refresh();
+  const yourTurn = () => lanes().children.find((n) => n.className.includes("needsYou"));
+  let section = yourTurn();
+  assert.match(section.text, /Your turn 1 Decide or review/, "FYIs are not counted");
+  assert.equal(document.getElementById("rail-badge").textContent, "1");
+  assert.match(document.title, /^\(1\) /, "the tab title counts decisions only");
+  assert.match(section.text, /FYI 2 Not your turn/);
+  assert.match(section.text, /Deployed fy_1 to staging\./, "the body is readable");
+  const row = find(section, (n) => n.dataset?.id === "fy_1");
+  assert.equal(find(row, (n) => n.tag === "button" && n.text.includes("Answer")), null, "no answer box");
+  assert.equal(find(row, (n) => n.tag === "textarea"), null);
+  const before = posts.length;
+  row.click();
+  await settle();
+  assert.equal(posts.length, before, "opening the row marks nothing seen");
+
+  find(row, (n) => n.tag === "button" && n.text.includes("Seen")).click();
+  await settle();
+  assert.equal(posts.at(-1).path, "/api/decisions/seen");
+  assert.equal(posts.at(-1).init.headers["X-Tend-Operator"], "1");
+  assert.deepEqual(JSON.parse(posts.at(-1).init.body), { request_id: "fy_1" }, "this host: no host field");
+  section = yourTurn();
+  assert.equal(find(section, (n) => n.dataset?.id === "fy_1"), null, "the row leaves at once");
+  assert.match(section.text, /FYI 1/);
+
+  // Another host's: the host goes along; a refusal is said on the row.
+  seenReply = { status: 409, body: { error: "mini cannot take Seen: upgrade tend there" } };
+  const remote = find(section, (n) => n.dataset?.id === "fy_2");
+  find(remote, (n) => n.tag === "button" && n.text.includes("Seen")).click();
+  await settle();
+  assert.deepEqual(JSON.parse(posts.at(-1).init.body), { request_id: "fy_2", host: "mini" });
+  section = yourTurn();
+  assert.ok(find(section, (n) => n.dataset?.id === "fy_2"), "kept on an error");
+  assert.match(section.text, /mini cannot take Seen: upgrade tend there/);
+  seenReply = null;
+  status.home = 404;
+  serverBoard = null;
+  await home.refresh();
+});
+
 test("a partial read with nothing listed is never shown as all clear (COUNTS.md coverage)", async () => {
   serverBoard = {
     hosts: [{ alias: "mba", local: true, state: "online" }],
@@ -837,4 +1066,949 @@ test("a partial read with nothing listed is never shown as all clear (COUNTS.md 
   const yourTurn = lanes().children.find((n) => n.className.includes("needsYou"));
   assert.match(yourTurn.text, /Your turn 0\+/);
   assert.doesNotMatch(yourTurn.text, /Nothing needs you right now/);
+});
+
+// ---- A decision is never lost on a bad connection (decision_submission_v1)
+
+const longSettle = () => new Promise((resolve) => setTimeout(resolve, 2200));
+
+function questionBoard(generation) {
+  return {
+    hosts: [{ alias: "mba", local: true, state: "online" }],
+    agent_count: 0, projects: [], backlog: [],
+    decision_hosts: [{ alias: "mba", local: true, control: true, decides_reviews: true }],
+    lanes: {
+      needs_you: { count: 1, groups: [{ project: null, system: false, items: [
+        { type: "decision", id: "human:mba:req_7", host: "mba", local: true, actionable: true, since: recent,
+          entry: { kind: "human_request", request_id: "req_7", body: "Which region?", created_at: recent, generation } },
+      ] }] },
+      running: { count: 0, groups: [] },
+      finished: { count: 0, groups: [] },
+    },
+  };
+}
+
+async function answerReq7(text) {
+  const card = () => find(lanes(), (n) => n.dataset?.id === "req_7");
+  const open = find(card(), (n) => n.tag === "button" && n.text.includes("Answer…"));
+  if (open) open.click();
+  const area = find(card(), (n) => n.tag === "textarea");
+  area.value = text;
+  area.fire("input");
+  find(card(), (n) => n.tag === "button" && n.text.trim() === "Send").click();
+}
+
+const bodies = () => posts.map((p) => JSON.parse(p.init.body));
+
+test("a lost answer after it was applied: the retry reuses the key and reads back Recorded", async () => {
+  serverBoard = questionBoard(2);
+  status.home = 200;
+  await home.refresh();
+  posts.length = 0;
+  // The server applied it, then the connection died before the answer.
+  postPlan.push("drop", { status: 200, body: { request_id: "req_7", status: "completed", receipt: { state: "recorded", submission: ECHO } } });
+  await answerReq7("eu-west");
+  await longSettle();
+  assert.equal(posts.length, 2, "one retry, then the receipt ends it");
+  const [first, second] = bodies();
+  assert.equal(first.submission, second.submission, "the same submission both times");
+  assert.equal(first.generation, 2, "the generation the person read");
+  assert.deepEqual(first, second, "the retry is byte-for-byte the same decision");
+  assert.match(find(lanes(), (n) => n.dataset?.id === "req_7").text, /Answered · Recorded/);
+  postPlan.length = 0;
+});
+
+test("a lost answer before it was applied: Still pending, the draft stays, and Send retries the same key", async () => {
+  serverBoard = questionBoard(0);
+  await home.refresh();
+  posts.length = 0;
+  postPlan.push("drop", "drop", "drop");
+  await answerReq7("us-east");
+  await longSettle();
+  assert.equal(posts.length, 3, "retried, then given up");
+  const card = () => find(lanes(), (n) => n.dataset?.id === "req_7");
+  assert.match(card().text, /Still pending — not confirmed yet/);
+  assert.equal(find(card(), (n) => n.tag === "textarea").value, "us-east", "the draft is kept");
+  const key = bodies()[0].submission;
+  postPlan.push({ status: 200, body: { request_id: "req_7", status: "completed", receipt: { state: "recorded", submission: ECHO } } });
+  find(card(), (n) => n.tag === "button" && n.text.trim() === "Send").click();
+  await settle();
+  assert.equal(bodies().at(-1).submission, key, "the person's retry is the same submission");
+  assert.match(card().text, /Recorded/);
+  // Answered: a new answer later would be a new submission.
+  postPlan.length = 0;
+});
+
+test("an edited draft is a new submission", async () => {
+  serverBoard = questionBoard(0);
+  await home.refresh();
+  posts.length = 0;
+  postPlan.push("drop", "drop", "drop");
+  await answerReq7("first words");
+  await longSettle();
+  postPlan.push({ status: 200, body: { receipt: { state: "recorded", submission: ECHO } } });
+  await answerReq7("better words");
+  await settle();
+  const keys = new Set(bodies().map((b) => b.submission));
+  assert.equal(keys.size, 2, "the edit has its own key");
+  postPlan.length = 0;
+});
+
+test("answered elsewhere and changed since: an accurate receipt, the draft kept, nothing retried", async () => {
+  serverBoard = questionBoard(1);
+  await home.refresh();
+  posts.length = 0;
+  postPlan.push({ status: 409, body: { error: "request req_7 is already terminal", receipt: { state: "answered_elsewhere", outcome: "completed", answer: "ap-south", by: "app:Phone#1234" } } });
+  await answerReq7("eu-west");
+  await settle();
+  assert.equal(posts.length, 1, "a receipt is final: no retry");
+  const card = () => find(lanes(), (n) => n.dataset?.id === "req_7");
+  assert.match(card().text, /Answered elsewhere: ap-south \(app:Phone#1234\)/);
+
+  posts.length = 0;
+  postPlan.push({ status: 409, body: { error: "changed", receipt: { state: "changed", generation: 2 } } });
+  await answerReq7("eu-west, again");
+  await settle();
+  assert.equal(posts.length, 1);
+  assert.match(card().text, /This changed since you opened it/);
+  assert.equal(find(card(), (n) => n.tag === "textarea").value, "eu-west, again", "the draft is kept");
+  postPlan.length = 0;
+  status.home = 404;
+  serverBoard = null;
+  await home.refresh();
+});
+
+test("a keyed 2xx without this submission's receipt is not taken as recorded", async () => {
+  serverBoard = questionBoard(0);
+  status.home = 200;
+  await home.refresh();
+  posts.length = 0;
+  // A proxy's empty 200, then a receipt for some other key, then pending.
+  postPlan.push({ status: 200, body: null }, { status: 200, body: { receipt: { state: "recorded", submission: "other" } } },
+    { status: 202, body: { receipt: { state: "pending" } } });
+  await answerReq7("eu-west");
+  await longSettle();
+  const card = () => find(lanes(), (n) => n.dataset?.id === "req_7");
+  assert.match(card().text, /Still pending/);
+  assert.equal(find(card(), (n) => n.tag === "textarea").value, "eu-west", "the draft is kept");
+  const key = bodies()[0].submission;
+  postPlan.push({ status: 200, body: { receipt: { state: "recorded", submission: ECHO } } });
+  find(card(), (n) => n.tag === "button" && n.text.trim() === "Send").click();
+  await settle();
+  assert.equal(bodies().at(-1).submission, key, "the key was kept through it all");
+  assert.match(card().text, /Recorded/);
+  postPlan.length = 0;
+  status.home = 404;
+  serverBoard = null;
+  await home.refresh();
+});
+
+test("what the asker added since asking is on the card, so a retry at the new generation has read it", async () => {
+  serverBoard = questionBoard(1);
+  serverBoard.lanes.needs_you.groups[0].items[0].entry.updates = [{ sequence: 1, body: "Also: EU only.", at: recent }];
+  status.home = 200;
+  await home.refresh();
+  const card = find(lanes(), (n) => n.dataset?.id === "req_7");
+  assert.match(card.text, /Added since it was asked/);
+  assert.match(card.text, /Also: EU only\./);
+  status.home = 404;
+  serverBoard = null;
+  await home.refresh();
+});
+
+test("a task's page shows its result with what it changed, read from the host that holds it", async () => {
+  const agent = { host: "mba", local: true, kind: "codex", pane: "%4", socket: "s", state: "idle", session_id: "s-task", owner: "codex · mba" };
+  const work = {
+    type: "unit", id: "work:tend/TASK-FIX-1", source: { kind: "work", workspace: "tend", work: "TASK-FIX-1" },
+    lane: "finished", title: "fix the login", repo: "tend-fix-checkout", headline: "Done",
+    runs: [{host: "mba", generation: 2, checkout: "/w/tend-fix-checkout", branch: "fix-login", terminals: ["tend:1.0"]}],
+    stages: [{ name: "codex", state: "done", kind: "codex" }], shown_time: recent, host_aliases: ["mba"], agent_kinds: ["codex"],
+    agents: [agent], helpers: [], recent: true, focus: agent,
+  };
+  const review = (id, target, summary) => ({
+    type: "decision", id: `review:${id}`, host: "mba", local: true, actionable: true, since: recent,
+    entry: { kind: "review", id, summary, requested_at: recent, target, anchor: "pr:https://github.com/Open330/tend/pull/37" },
+  });
+  serverBoard = {
+    hosts: [{ alias: "mba", local: true, state: "online" }],
+    decision_hosts: [{ alias: "mba", local: true, control: true, decides_reviews: true }], backlog: [],
+    lanes: {
+      needs_you: { count: 3, groups: [{ project: null, system: false, items: [
+        review("rv_task", { kind: "work", workspace: "tend", work: "TASK-FIX-1" }, "login fixed"),
+        review("rv_other_ws", { kind: "work", workspace: "other", work: "TASK-FIX-1" }, "another workspace"),
+        review("rv_unrelated", { kind: "session", session_id: "s-elsewhere" }, "someone else"),
+      ] }] },
+      running: { groups: [] },
+      finished: { count: 1, groups: [{ project: "tend", items: [work] }] },
+    },
+  };
+  evidenceBody = {
+    review_id: "rv_task", host: "mba", status: "available", checkout_name: "tend-task",
+    base_revision: "a".repeat(40), revision: "b".repeat(40),
+    summary: { files: 5, added: 9, deleted: 1, binary: 0 },
+    files: [{ path: "src/login.rs", status: "M", added: 5, deleted: 1 }, { path: "<b>evil</b>.md", status: "A", added: 2, deleted: 0 }],
+    files_omitted: 3, private_paths_omitted: 1, diff: "diff --git a/src/login.rs b/src/login.rs\n+<script>x</script>", truncated: true,
+  };
+  status.home = 200;
+  evidenceReads.length = 0;
+  await home.refresh();
+  const inspector = () => document.getElementById("inspector");
+  const pending = find(lanes(), (n) => n.dataset?.id === "rv_task");
+  assert.ok(find(pending, (n) => n.tag === "button" && n.text.trim() === "Review changes"));
+  assert.ok(find(pending, (n) => n.tag === "button" && n.text.trim() === "Accept result"));
+  assert.ok(find(pending, (n) => n.tag === "button" && n.text.trim() === "Return for changes"));
+  assert.deepEqual(evidenceReads, [], "the board reads diffs on demand");
+  find(lanes(), (n) => n.dataset?.id === "work:tend/TASK-FIX-1").click();
+  await settle();
+  assert.match(inspector().text, /Project · tend/);
+  assert.match(inspector().text, /Run · 2/);
+  assert.match(inspector().text, /Checkout \/w\/tend-fix-checkout Branch fix-login Terminal tend:1\.0/);
+  assert.match(inspector().text, /Result/);
+  assert.match(inspector().text, /login fixed/, "the task's own result");
+  assert.doesNotMatch(inspector().text, /another workspace/, "same id, other workspace");
+  assert.doesNotMatch(inspector().text, /someone else/);
+  assert.deepEqual(evidenceReads, ["/api/decisions/reviews/rv_task/evidence"]);
+  assert.match(inspector().text, /5 files · \+9 −1/, "the totals count every file, listed or not");
+  assert.match(inspector().text, /On mba at bbbbbbbbbbbb/);
+  assert.match(inspector().text, /Checkout · tend-task/);
+  assert.match(inspector().text, /Open330\/tend#37/, "legacy PR evidence is beside the decision");
+  assert.match(inspector().text, /1 path changed before the task started/);
+  assert.doesNotMatch(inspector().text, /src\/login\.rs/, "files wait for Review changes");
+  find(inspector(), (n) => n.tag === "button" && n.text.includes("Review changes")).click();
+  assert.match(inspector().text, /src\/login\.rs/);
+  assert.match(inspector().text, /3 more files not listed/);
+  assert.match(inspector().text, /The diff is cut here/);
+  const patch = find(inspector(), (n) => n.tag === "pre");
+  assert.equal(patch.textContent, evidenceBody.diff, "the patch is text, never markup");
+  assert.equal(patch.children.length, 0);
+  const hostile = find(inspector(), (n) => n.className === "path" && n.textContent.includes("evil"));
+  assert.equal(hostile.textContent, "<b>evil</b>.md", "a path is text, never markup");
+  assert.equal(hostile.children.length, 0);
+  // Read once: drawing the page again reads nothing more.
+  await home.refresh();
+  await settle();
+  assert.deepEqual(evidenceReads, ["/api/decisions/reviews/rv_task/evidence"]);
+
+  // A review stays with its task's project even in a differently named checkout.
+  document.getElementById("filter-project").fire("change", { target: { value: "tend" } });
+  assert.match(lanes().text, /login fixed/);
+  assert.doesNotMatch(lanes().text, /another workspace|someone else/);
+  assert.match(inspector().text, /login fixed/, "the task's own result");
+  document.getElementById("filter-project").fire("change", { target: { value: "" } });
+
+  // A lost sign-in forgets every diff; the next look reads again.
+  status.home = 401;
+  status.decisions = 401;
+  await home.refresh();
+  assert.equal(document.getElementById("inspector").hidden, true, "nothing private left");
+  status.home = 200;
+  status.decisions = 200;
+  await home.refresh();
+  find(lanes(), (n) => n.dataset?.id === "work:tend/TASK-FIX-1").click();
+  await settle();
+  assert.equal(evidenceReads.length, 2, "read again after access came back");
+
+  // A busy source host: its words, and a second read on request.
+  evidenceBody = { review_id: "rv_other_ws", host: "mba", status: "unavailable", reason: "busy", message: "The source host is already reading diffs. Try again." };
+  layoutButtons[1].click();
+  find(lanes(), (n) => n.dataset?.id === "rv_other_ws").click();
+  await settle();
+  assert.match(inspector().text, /already reading diffs/);
+  evidenceBody = { ...evidenceBody, status: "available", summary: { files: 1, added: 1, deleted: 0, binary: 0 }, files: [], diff: "", revision: "c".repeat(40) };
+  find(inspector(), (n) => n.tag === "button" && n.text.includes("Try again")).click();
+  await settle();
+  assert.match(inspector().text, /1 file · \+1 −0/);
+  layoutButtons[0].click();
+
+  // Unavailable: the source host's own words, on the review's own panel.
+  evidenceBody = { review_id: "rv_unrelated", host: "mba", status: "unavailable", reason: "no_checkout_record", message: "This review has no recorded task checkout." };
+  layoutButtons[1].click();
+  find(lanes(), (n) => n.dataset?.id === "rv_unrelated").click();
+  await settle();
+  assert.match(inspector().text, /This review has no recorded task checkout\./);
+  layoutButtons[0].click();
+  status.home = 404;
+  serverBoard = null;
+  evidenceBody = null;
+  await home.refresh();
+});
+
+test("taskDecisions: a Work id needs its workspace, or the task's own asker", () => {
+  const unit = { source: { kind: "work", workspace: "A", work: "build" }, hosts: ["mba"], agents: [{ host: "mba", session: "s1" }], helpers: [] };
+  const d = (id, extra) => ({ type: "decision", id, host: "mba", remote: false, ...extra });
+  const found = home.taskDecisions(unit, [
+    d("exact", { work: { workspace: "A", work: "build" } }),
+    d("otherWs", { work: { workspace: "B", work: "build" }, askerSession: "s1" }),
+    d("legacyMine", { work: { workspace: null, work: "build" }, askerSession: "s1" }),
+    d("legacyOther", { work: { workspace: null, work: "build" }, askerSession: "s2" }),
+    d("otherHost", { host: "mini", remote: true, work: { workspace: "A", work: "build" } }),
+    d("bySession", { askerSession: "s1" }),
+    d("folded", { askerSession: "s1", unanswerable: { episode: "e" } }),
+  ]).map((x) => x.id);
+  assert.deepEqual(found, ["exact", "legacyMine", "bySession"]);
+});
+
+test("another host's diff is read only under control mode, and leaves when control does", async () => {
+  const review = { type: "decision", id: "review:mini:rv_far", host: "mini", local: false, actionable: true, since: recent,
+    entry: { kind: "review", id: "rv_far", summary: "far result", requested_at: recent, target: { kind: "session", session_id: "s-far" } } };
+  const board = (control) => ({
+    hosts: [{ alias: "mba", local: true, state: "online" }, { alias: "mini", local: false, state: "online" }],
+    decision_hosts: [{ alias: "mba", local: true, control: true, decides_reviews: true }, { alias: "mini", local: false, control, decides_reviews: true }],
+    backlog: [],
+    lanes: { needs_you: { count: 1, groups: [{ project: null, system: false, items: [review] }] }, running: { groups: [] }, finished: { groups: [] } },
+  });
+  serverBoard = board(true);
+  evidenceBody = { review_id: "rv_far", host: "mini", status: "available", base_revision: "a".repeat(40), revision: "d".repeat(40),
+    summary: { files: 1, added: 2, deleted: 0, binary: 0 }, files: [{ path: "far.rs", status: "M", added: 2, deleted: 0 }],
+    files_omitted: 0, private_paths_omitted: 0, diff: "far patch", truncated: false };
+  status.home = 200;
+  evidenceReads.length = 0;
+  await home.refresh();
+  layoutButtons[1].click();
+  const inspector = () => document.getElementById("inspector");
+  find(lanes(), (n) => n.dataset?.id === "rv_far" && n.dataset?.host === "mini").click();
+  await settle();
+  assert.deepEqual(evidenceReads, ["/api/decisions/reviews/rv_far/evidence?host=mini"]);
+  assert.match(inspector().text, /On mini at dddddddddddd/);
+  serverBoard = board(false);
+  await home.refresh();
+  assert.doesNotMatch(inspector().text, /On mini at/, "observe mode takes the diff off the page");
+  assert.match(inspector().text, /observe mode/);
+  serverBoard = board(true);
+  await home.refresh();
+  await settle();
+  assert.equal(evidenceReads.length, 2, "control back: read again, nothing kept from before");
+  layoutButtons[0].click();
+  status.home = 404;
+  serverBoard = null;
+  evidenceBody = null;
+  await home.refresh();
+});
+
+test("the task form confirms a busy checkout and retries a saved task with its original key", async () => {
+  workStartAvailable = true;
+  await home.refresh();
+  const get = (id) => document.getElementById(id);
+  get("start-work").click();
+  await settle();
+  assert.equal(get("start-advanced").open, false);
+  assert.equal(get("start-agent").value, "claude");
+  assert.equal(get("start-checkout").value, "checkout");
+  get("start-project").value = "/w/project";
+  get("start-body").value = "Check the greeting";
+  get("start-body").fire("input");
+  await settle();
+  assert.equal(get("start-share-checkout").hidden, false);
+  assert.equal(get("start-submit").disabled, true);
+  assert.match(get("start-placement").textContent, /main/);
+  // What you'll see next: this page's words for a known dialog, the
+  // daemon's for one it does not know yet.
+  assert.equal(get("start-first-run").hidden, false);
+  const steps = get("start-first-run-steps").children.map((step) => step.textContent);
+  assert.deepEqual(steps, [
+    "Do you trust the files in this folder?: Yes, I trust this folder: it is the project you picked.",
+    "A new dialog: Pick the safe one.",
+  ]);
+  get("start-share").checked = true;
+  get("start-share").fire("change");
+  assert.equal(get("start-submit").disabled, false);
+  get("start-form").fire("submit");
+  await settle();
+  const first = JSON.parse(posts.at(-1).init.body);
+  assert.equal(first.task.shared_checkout, true);
+  assert.equal(first.task.bypass_permissions, undefined);
+  assert.equal(first.task.expect_head, "head");
+  assert.equal(first.retry, false);
+  assert.equal(get("start-submit").textContent, "Retry task");
+  get("start-form").fire("submit");
+  await settle();
+  const second = JSON.parse(posts.at(-1).init.body);
+  assert.deepEqual(second, { ...first, retry: true });
+  assert.equal(get("start-dialog").open, false);
+  workStartAvailable = false;
+});
+
+
+test("provider decisions keep the request and session together, and decide-only can deny", async () => {
+  const waiting = {
+    kind: "agent_waiting", agent_kind: "claude_code", session_id: "s-approval", pane: "%33",
+    state: "waiting_choice", since: recent, message: "Provider permission requested",
+    provider_approvals: [{ id: "exact-request", session_id: "s-approval", tool: "Bash", detail: "echo fixture" }],
+  };
+  status.home = 404;
+  queue.hosts[0].queue.items.push(waiting);
+  const action = (text) => find(lanes(), (node) => node.tag === "button" && node.text.includes(text));
+  try {
+    await home.refresh();
+    assert.ok(action("Allow once"));
+    assert.ok(action("Deny"));
+    status.access = 401;
+    status.fleet = 401;
+    await home.refresh();
+    assert.equal(action("Allow once"), null);
+    action("Deny").click();
+    await settle();
+    assert.equal(posts.at(-1).path, "/api/decisions/provider-permissions/exact-request");
+    assert.deepEqual(JSON.parse(posts.at(-1).init.body), { session_id: "s-approval", choice: "deny" });
+  } finally {
+    status.access = 200;
+    status.fleet = 200;
+    queue.hosts[0].queue.items.pop();
+    await home.refresh();
+  }
+});
+
+// ---- Receipt across relaunch (C3-C) ------------------------------------
+
+const { PENDING_PREFIX, putPending } = await import("../src/dashboard/web/pending-decisions.mjs");
+let keptIdentity = null;
+/// What is kept, each submission under its own key.
+const keptRaw = () => [...stored.keys()].filter((k) => k.startsWith(PENDING_PREFIX)).map((k) => JSON.parse(stored.get(k)));
+const keptEntries = () => keptRaw().map((r) => r.entry);
+const noneKept = () => keptEntries().length === 0;
+const clearKept = () => { for (const k of [...stored.keys()]) if (k.startsWith(PENDING_PREFIX)) stored.delete(k); };
+const yourTurnNow = () => lanes().children.find((n) => n.className.includes("needsYou"));
+
+test("killed mid-submit: the kept decision is checked by its key on reopen, never resent on its own (C3-C)", async () => {
+  serverBoard = questionBoard(0);
+  status.home = 200;
+  await home.refresh();
+  posts.length = 0;
+  postPlan.length = 0;
+  postPlan.push("drop", "drop", "drop");
+  await answerReq7("eu-west");
+  await longSettle();
+  const key = bodies()[0].submission;
+  const kept = { entries: keptEntries() };
+  keptIdentity = keptRaw()[0].identity;
+  assert.equal(kept.entries.length, 1, "saved before it was sent, kept while unconfirmed");
+  const [entry] = kept.entries;
+  assert.equal(entry.submission, key);
+  assert.equal(entry.id, "req_7");
+  assert.equal(entry.generation, 0);
+  assert.equal(entry.draft.text, "eu-west");
+  assert.ok(![...stored.keys()].filter((k) => k.startsWith(PENDING_PREFIX)).some((k) => k.includes("t0ken") || stored.get(k).includes("t0ken")), "the token is not copied into the record");
+
+  // The tab is killed and the page opens again.
+  posts.length = 0;
+  postPlan.push({ status: 200, body: { receipt: { state: "pending", generation: 0 } } });
+  await import("../src/dashboard/web/home.mjs?reopen=pending");
+  await settle();
+  assert.deepEqual(posts.map((p) => p.path), ["/api/decisions/submissions"], "checked, not resent");
+  assert.deepEqual(bodies()[0], { kind: "request", id: "req_7", submission: key, generation: 0 });
+  assert.match(yourTurnNow().text, /Still pending — send again/);
+  const card = () => find(lanes(), (n) => n.dataset?.id === "req_7");
+  assert.equal(find(card(), (n) => n.tag === "textarea").value, "eu-west", "the draft is back");
+
+  // Only the person's press sends it, as the same submission.
+  postPlan.push({ status: 200, body: { request_id: "req_7", status: "completed", receipt: { state: "recorded", submission: ECHO } } });
+  find(yourTurnNow(), (n) => n.tag === "button" && n.text.includes("Send again")).click();
+  await settle();
+  assert.equal(posts.at(-1).path, "/api/decisions/requests/req_7");
+  assert.equal(bodies().at(-1).submission, key, "the same submission");
+  assert.match(yourTurnNow().text, /Recorded/);
+  assert.ok(noneKept(), "settled: nothing kept");
+  postPlan.length = 0;
+});
+
+function keepRecord(entries) {
+  clearKept();
+  for (const entry of entries) putPending(localStorage, keptIdentity, entry);
+}
+
+function keptAnswer(key, generation, text, at = Date.now()) {
+  return {
+    card: JSON.stringify(["mba", "decision", "question", "req_7"]),
+    path: "/api/decisions/requests/req_7",
+    sent: { answer: text, generation, submission: key },
+    submission: key, kind: "request", id: "req_7", host: null, generation,
+    title: "Which region?", draft: { key: `${JSON.stringify(["mba", "decision", "question", "req_7"])}#answer`, mode: "answer", option: null, text }, at,
+  };
+}
+
+test("reopened after the answer landed: Recorded earlier, even off Your turn; a changed item returns the draft (C3-C)", async () => {
+  assert.ok(keptIdentity);
+  const recordedKey = "7a1c2b3a-0000-4000-8000-0000000000a1";
+  keepRecord([keptAnswer(recordedKey, 0, "eu-west")]);
+  // The question already left Your turn.
+  serverBoard = { ...questionBoard(0), lanes: { ...questionBoard(0).lanes, needs_you: { count: 0, groups: [] } } };
+  posts.length = 0;
+  postPlan.push({ status: 200, body: { receipt: { state: "recorded", submission: recordedKey } } });
+  await import("../src/dashboard/web/home.mjs?reopen=recorded");
+  await settle();
+  assert.deepEqual(posts.map((p) => p.path), ["/api/decisions/submissions"]);
+  assert.match(yourTurnNow().text, /Recorded earlier Which region\?/);
+  assert.equal(find(yourTurnNow(), (n) => n.tag === "button" && n.text.includes("Send again")), null);
+  assert.ok(noneKept());
+
+  // Generation conflict: the draft comes back to be read and sent anew,
+  // with no Send again of the old submission.
+  const changedKey = "7a1c2b3a-0000-4000-8000-0000000000a2";
+  keepRecord([keptAnswer(changedKey, 0, "us-east")]);
+  serverBoard = questionBoard(1);
+  posts.length = 0;
+  postPlan.push({ status: 200, body: { receipt: { state: "changed", generation: 1 } } });
+  await import("../src/dashboard/web/home.mjs?reopen=changed");
+  await settle();
+  assert.deepEqual(posts.map((p) => p.path), ["/api/decisions/submissions"]);
+  assert.match(yourTurnNow().text, /Changed since you wrote this/);
+  assert.equal(find(yourTurnNow(), (n) => n.tag === "button" && n.text.includes("Send again")), null);
+  const card = () => find(lanes(), (n) => n.dataset?.id === "req_7");
+  assert.equal(find(card(), (n) => n.tag === "textarea").value, "us-east");
+  assert.ok(noneKept());
+  postPlan.push({ status: 200, body: { request_id: "req_7", status: "completed", receipt: { state: "recorded", submission: ECHO } } });
+  find(card(), (n) => n.tag === "button" && n.text.trim() === "Send").click();
+  await settle();
+  assert.equal(bodies().at(-1).generation, 1, "sent at the generation now read");
+  assert.notEqual(bodies().at(-1).submission, changedKey, "a new submission");
+  postPlan.length = 0;
+});
+
+test("another identity never sees what was kept; lost access clears it (C3-C)", async () => {
+  // Kept by someone else on this browser: dropped unread, nothing checked.
+  clearKept();
+  putPending(localStorage, "https://elsewhere\naccount:other@example.com", keptAnswer("7a1c2b3a-0000-4000-8000-0000000000b1", 0, "theirs"));
+  serverBoard = questionBoard(0);
+  posts.length = 0;
+  const reopened = await import("../src/dashboard/web/home.mjs?reopen=other");
+  await settle();
+  assert.equal(posts.filter((p) => p.path === "/api/decisions/submissions").length, 0);
+  assert.ok(noneKept());
+  assert.doesNotMatch(yourTurnNow().text, /theirs/);
+
+  // Signed out or downgraded: what was kept goes with the page's private state.
+  keepRecord([keptAnswer("7a1c2b3a-0000-4000-8000-0000000000b2", 0, "mine")]);
+  status.home = 401;
+  status.decisions = 401;
+  try {
+    await reopened.refresh();
+    assert.ok(noneKept(), "cleared on lost access");
+  } finally {
+    status.home = 404;
+    status.decisions = 200;
+    serverBoard = null;
+    await reopened.refresh();
+  }
+});
+
+function twoQuestionBoard() {
+  const item = (id, body) => ({ type: "decision", id: `human:mba:${id}`, host: "mba", local: true, actionable: true, since: recent,
+    entry: { kind: "human_request", request_id: id, body, created_at: recent, generation: 0 } });
+  const board = questionBoard(0);
+  board.lanes.needs_you = { count: 2, groups: [{ project: null, system: false, items: [item("req_7", "Which region?"), item("req_8", "Which size?")] }] };
+  return board;
+}
+
+async function answerCard(id, text) {
+  const card = () => find(lanes(), (n) => n.dataset?.id === id);
+  const open = find(card(), (n) => n.tag === "button" && n.text.includes("Answer…"));
+  if (open) open.click();
+  const area = find(card(), (n) => n.tag === "textarea");
+  area.value = text;
+  area.fire("input");
+  find(card(), (n) => n.tag === "button" && n.text.trim() === "Send").click();
+}
+
+test("two tabs keep their own decisions: neither overwrites the other's record (C3-C)", async () => {
+  clearKept();
+  serverBoard = twoQuestionBoard();
+  status.home = 200;
+  postPlan.length = 0;
+  // Both tabs open before either decides: each read an empty record.
+  const tabA = await import("../src/dashboard/web/home.mjs?tab=a");
+  const tabB = await import("../src/dashboard/web/home.mjs?tab=b");
+  await settle();
+  await tabA.refresh();
+  postPlan.push("drop", "drop", "drop");
+  await answerCard("req_7", "eu-west");
+  await longSettle();
+  await tabB.refresh();
+  postPlan.push("drop", "drop", "drop");
+  await answerCard("req_8", "large");
+  await longSettle();
+  const kept = keptEntries().map((e) => e.id).sort();
+  assert.deepEqual(kept, ["req_7", "req_8"], "both tabs' decisions are kept");
+  // Reopened, both are recovered.
+  posts.length = 0;
+  postPlan.push({ status: 200, body: { receipt: { state: "pending", generation: 0 } } }, { status: 200, body: { receipt: { state: "pending", generation: 0 } } });
+  await import("../src/dashboard/web/home.mjs?tab=c");
+  await settle();
+  assert.equal(posts.filter((p) => p.path === "/api/decisions/submissions").length, 2);
+  assert.equal((yourTurnNow().text.match(/Still pending — send again/g) || []).length, 2);
+  postPlan.length = 0;
+});
+
+test("a recovered notice and its card never act apart: an edit retires the notice, busy is shared (C3-C)", async () => {
+  clearKept();
+  serverBoard = questionBoard(0);
+  status.home = 200;
+  postPlan.length = 0;
+  const tab = await import("../src/dashboard/web/home.mjs?edit=1");
+  await settle();
+  await tab.refresh();
+  postPlan.push("drop", "drop", "drop");
+  await answerReq7("eu-west");
+  await longSettle();
+  const oldKey = keptEntries()[0].submission;
+  posts.length = 0;
+  postPlan.push({ status: 200, body: { receipt: { state: "pending", generation: 0 } } });
+  await import("../src/dashboard/web/home.mjs?edit=2");
+  await settle();
+  const card = () => find(lanes(), (n) => n.dataset?.id === "req_7");
+  const sendAgain = () => find(yourTurnNow(), (n) => n.tag === "button" && n.text.includes("Send again"));
+  assert.ok(sendAgain());
+
+  // While Send again is in flight the card cannot send too.
+  let release;
+  postGate = new Promise((resolve) => { release = resolve; });
+  postPlan.push({ status: 200, body: { request_id: "req_7", status: "completed", receipt: { state: "pending" } } });
+  sendAgain().click();
+  await settle();
+  const inFlight = posts.length;
+  find(card(), (n) => n.tag === "button" && n.text.trim() === "Send").click();
+  await settle();
+  assert.equal(posts.length, inFlight, "the card shares the notice's busy state");
+  postGate = null;
+  release();
+  await longSettle();
+  postPlan.length = 0;
+
+  // Edited on the card and lost: a new submission is kept, the old
+  // notice is retired, and nothing of the old one can clear it.
+  posts.length = 0;
+  postPlan.push("drop", "drop", "drop");
+  const area = find(card(), (n) => n.tag === "textarea");
+  area.value = "eu-west, edited";
+  area.fire("input");
+  find(card(), (n) => n.tag === "button" && n.text.trim() === "Send").click();
+  await longSettle();
+  const newKey = bodies().at(-1).submission;
+  assert.notEqual(newKey, oldKey, "an edit is a new submission");
+  assert.equal(sendAgain(), null, "the superseded notice is retired");
+  const kept = keptEntries();
+  assert.deepEqual(kept.map((e) => e.submission), [newKey], "the newer draft stays kept");
+  assert.equal(kept[0].draft.text, "eu-west, edited");
+  postPlan.length = 0;
+  clearKept();
+});
+
+test("Send again re-reads what is kept: another tab's newer decision on the card is never overridden (C3-C)", async () => {
+  clearKept();
+  serverBoard = questionBoard(0);
+  status.home = 200;
+  postPlan.length = 0;
+  putPending(localStorage, keptIdentity, keptAnswer("7a1c2b3a-0000-4000-8000-0000000000c1", 0, "eu-west", Date.now() - 1000));
+  posts.length = 0;
+  postPlan.push({ status: 200, body: { receipt: { state: "pending", generation: 0 } } });
+  await import("../src/dashboard/web/home.mjs?revalidate=1");
+  await settle();
+  const sendAgain = () => find(yourTurnNow(), (n) => n.tag === "button" && n.text.includes("Send again"));
+  assert.ok(sendAgain());
+  // Meanwhile another tab decides the card again, under a new key.
+  const newer = keptAnswer("7a1c2b3a-0000-4000-8000-0000000000c2", 0, "eu-west, from the other tab");
+  putPending(localStorage, keptIdentity, newer);
+  posts.length = 0;
+  sendAgain().click();
+  await settle();
+  assert.equal(posts.filter((p) => p.path === "/api/decisions/requests/req_7").length, 0, "the superseded submission is not sent");
+  assert.equal(sendAgain(), null, "its notice is retired");
+  assert.deepEqual(keptEntries().map((e) => e.submission), [newer.submission], "the other tab's decision stays kept");
+  postPlan.length = 0;
+  clearKept();
+});
+
+test("remote finish sends the preview and confirm to the owner and keeps an offline confirmation pending", async () => {
+  const result = (id) => ({
+    kind: "review", id, summary: "Fixed",
+    target: { kind: "work", workspace: "app", work: "TASK-7" },
+    disposition: { kind: "accepted", at: recent }, work_close: { state: "done" },
+  });
+  historyBody = { hosts: [
+    { alias: "builder", local: false, can_finish_tasks: true, history: { items: [result("rv_builder")] } },
+    { alias: "observer", local: false, can_finish_tasks: false, history: { items: [result("rv_observer")] } },
+  ] };
+  const card = (id) => find(lanes(), (node) => node.dataset?.id?.endsWith(id));
+  const action = (label) => find(card("rv_builder"), (node) => node.tag === "button" && node.text.trim() === label);
+  const lastBody = () => JSON.parse(posts.at(-1).init.body);
+  try {
+    await home.refresh();
+    assert.match(card("rv_observer").text, /Ask an operator on observer/);
+    assert.doesNotMatch(card("rv_observer").text, /Create PR/);
+    postPlan.push({ status: 200, body: { enabled: true, token: "preview", branch: "task/7", remote: "origin" } });
+    action("Create PR…").click();
+    await settle();
+    assert.equal(posts.at(-1).path, "/api/tasks/app/TASK-7/pr");
+    assert.deepEqual(lastBody(), { dry_run: true, host: "builder" });
+    assert.match(card("rv_builder").text, /Runs on builder/);
+    postPlan.push({ status: 503, body: { error: "builder is offline.", receipt: { state: "pending" } } });
+    action("Create PR").click();
+    await settle();
+    assert.deepEqual(lastBody(), { token: "preview", host: "builder" });
+    assert.match(card("rv_builder").text, /builder is offline/);
+    postPlan.push({ status: 200, body: { created: true, url: "https://github.com/example/app/pull/2", receipt: { state: "done" } } });
+    action("Create PR").click();
+    await settle();
+    assert.match(card("rv_builder").text, /Opened a pull request/);
+    // Uncommitted task changes: the preview lists them, Commit Them sends
+    // the commit's own token to the owner, and Create PR is previewed again.
+    postPlan.push({ status: 200, body: {
+      enabled: false, reason: "The task's changes are not committed on task/7 yet. Commit them first, then Create PR.",
+      token: "pr-token", commits: 0, uncommitted: true,
+      commit: { message: "Fix it", token: "commit-token",
+        files: [{ path: "src/a.rs", change: "modified" }, { path: "src/b.rs", change: "added" }],
+        left_out: [{ path: "notes.txt", reason: "It already had changes when the task started." }] },
+    } });
+    action("Create PR…").click();
+    await settle();
+    assert.match(card("rv_builder").text, /Commit them as “Fix it”/);
+    assert.match(card("rv_builder").text, /Changed src\/a\.rs/);
+    assert.match(card("rv_builder").text, /Added src\/b\.rs/);
+    assert.match(card("rv_builder").text, /Not committed: notes\.txt/);
+    assert.ok(!action("Create PR"), "nothing to push yet");
+    postPlan.push({ status: 200, body: { commit: "abc", branch: "task/7", files: 2, receipt: { state: "done" } } });
+    postPlan.push({ status: 200, body: { enabled: true, token: "pr-2", branch: "task/7", remote: "origin", commits: 1 } });
+    action("Commit Them").click();
+    await settle();
+    assert.equal(posts.at(-2).path, "/api/tasks/app/TASK-7/commit");
+    assert.deepEqual(JSON.parse(posts.at(-2).init.body), { token: "commit-token", host: "builder" });
+    assert.deepEqual(lastBody(), { dry_run: true, host: "builder" });
+    assert.match(card("rv_builder").text, /Committed 2 files on task\/7/);
+    assert.ok(action("Create PR"), "Create PR is offered once committed");
+  } finally {
+    historyBody = { hosts: [] };
+    await home.refresh();
+  }
+});
+
+test("remote Retry reconciles its lost response before offering another action", async () => {
+  clearKept();
+  serverBoard = questionBoard(0);
+  const item = serverBoard.lanes.needs_you.groups[0].items[0];
+  item.host = "owner";
+  item.local = false;
+  item.entry.from_session_id = "tend:start-failed";
+  status.home = 200;
+  status.access = 200;
+  posts.length = 0;
+  postPlan.length = 0;
+  const action = (label) => find(yourTurnNow(), (node) => node.tag === "button" && node.text.trim() === label);
+  try {
+    await home.refresh();
+    postPlan.push("drop");
+    action("Retry").click();
+    await settle();
+    assert.equal(posts.length, 1, "the browser does not automatically retry a recovery");
+    const key = bodies()[0].submission;
+    assert.ok(keptEntries().some((entry) => entry.submission === key && entry.startRecovery));
+    assert.equal(action("Retry"), null);
+    assert.equal(action("Send again"), null);
+    assert.match(yourTurnNow().text, /Recovery on owner is unconfirmed/);
+
+    postPlan.push({ status: 200, body: { receipt: { state: "unknown" } } });
+    action("Check status").click();
+    await settle();
+    assert.equal(action("Retry"), null, "the owner still cannot say");
+    postPlan.push({ status: 200, body: { receipt: { state: "recorded", submission: ECHO, host: "owner" } } });
+    action("Check status").click();
+    await settle();
+    assert.deepEqual(posts.map((post) => post.path), [
+      "/api/decisions/requests/req_7", "/api/decisions/submissions", "/api/decisions/submissions",
+    ]);
+    assert.equal(bodies()[2].submission, key);
+    assert.match(yourTurnNow().text, /Recovery request recorded on owner/);
+    assert.ok(!keptEntries().some((entry) => entry.submission === key));
+    assert.equal(action("Retry"), null);
+  } finally {
+    postPlan.length = 0;
+    clearKept();
+    status.home = 404;
+    await home.refresh();
+  }
+});
+
+test("a paired device keeps its remote Retry and shows an earlier Discard", async () => {
+  clearKept();
+  const oldAccess = status.access;
+  const oldHome = status.home;
+  const item = questionBoard(0).lanes.needs_you.groups[0].items[0].entry;
+  item.from_session_id = "tend:start-failed";
+  item.request_id = "req_device_recovery";
+  item.body = "Start on the paired device";
+  const owner = { alias: "owner", node_id: "bc152e0e-1be4-45b4-b931-2c28a96ea333", local: false, control: true, recovers_starts: true, queue: { items: [item] } };
+  queue.hosts.push(owner);
+  queue.can_allow_provider_permissions = true;
+  status.home = 401;
+  status.access = 401;
+  posts.length = 0;
+  postPlan.length = 0;
+  const action = (label) => find(yourTurnNow(), (node) => node.tag === "button" && node.text.trim() === label);
+  try {
+    await home.refresh();
+    postPlan.push("drop");
+    action("Retry").click();
+    await settle();
+    const key = bodies()[0].submission;
+    assert.ok(keptEntries().some((entry) => entry.submission === key));
+
+    postPlan.push({ status: 200, body: { receipt: { state: "recorded_earlier", answer: "Discard", host: "owner" } } });
+    action("Check status").click();
+    await settle();
+    assert.equal(bodies()[1].submission, key);
+    assert.equal(bodies()[1].host_node, owner.node_id);
+    const notice = find(yourTurnNow(), (node) => node.classList.contains("kept-notice") && node.text.includes(item.body));
+    assert.match(notice.text, /Your earlier answer was recorded: Discard/);
+    assert.equal(notice.classList.contains("ok"), false);
+    assert.ok(!keptEntries().some((entry) => entry.submission === key));
+  } finally {
+    queue.hosts.pop();
+    delete queue.can_allow_provider_permissions;
+    postPlan.length = 0;
+    clearKept();
+    status.access = oldAccess;
+    status.home = oldHome;
+    await home.refresh();
+  }
+});
+
+test("Bulk Older confirms only eligible generations and reports kept items separately", async () => {
+  const question = (id, body, mine) => ({
+    type: "decision", host: "mba", local: true, older: true, mine,
+    entry: { kind: "human_request", request_id: id, body, generation: 7 },
+  });
+  status.home = 200;
+  serverBoard = {
+    person_targeting: true,
+    bulk_older: true,
+    counts: { your_turn: 2 },
+    lanes: { needs_you: { groups: [{ items: [
+      question("older-gone", "Old eligible question", true),
+      question("older-live", "Old live question", false),
+    ] }] } },
+  };
+  await home.refresh();
+  const lanes = document.getElementById("lanes");
+  const press = (text) => {
+    const control = find(lanes, (n) => n.tag === "button" && n.text.trim() === text);
+    assert.ok(control, text);
+    control.click();
+  };
+  press("All (2)");
+  press("Older (2)");
+  const eligible = { id: "older-gone", generation: 7, kind: "question", title: "Old eligible question" };
+  const nodeID = "adcf0b68-a8e4-4e1a-8766-0cc1305b08e6";
+  postPlan.push({ status: 200, body: { kept: 1, confirmation: "fixture-preview", hosts: [{ host: "mba", node_id: nodeID, items: [
+    { ...eligible, status: "eligible" },
+    { id: "older-live", generation: 7, kind: "question", status: "kept", reason: "asker is still live" },
+  ] }] } });
+  press("Close up to 2…");
+  await settle();
+  assert.deepEqual(JSON.parse(posts.at(-1).init.body), {
+    action: "preview", selection: [{ host: "mba", id: "older-gone" }, { host: "mba", id: "older-live" }],
+  });
+  assert.match(lanes.text, /1 will be kept/);
+  postPlan.push({ status: 200, body: { kept: 0, removed: 1, unconfirmed: 0, hosts: [
+    { host: "mba", items: [{ ...eligible, status: "removed" }] },
+  ] } });
+  press("Close or mark reviewed (1)");
+  await settle();
+  assert.deepEqual(JSON.parse(posts.at(-1).init.body), {
+    action: "confirm", confirmation: "fixture-preview", items: [{ host: "mba", node_id: nodeID, item: { id: "older-gone", kind: "question", generation: 7 } }],
+  });
+  assert.match(lanes.text, /1 removed · 1 kept/);
+  status.home = 404;
+  serverBoard = null;
+});
+
+test("A pending All preview is invalidated when the viewer selects Mine", async () => {
+  status.home = 200;
+  serverBoard = {
+    person_targeting: true, bulk_older: true, counts: { your_turn: 2 },
+    lanes: { needs_you: { groups: [{ items: [true, false].map((mine, index) => ({
+      type: "decision", host: mine ? "mba" : "remote", local: mine, older: true, mine,
+      entry: { kind: "human_request", request_id: "scope-switch-" + index, body: "Older question", generation: 7 },
+    })) }] } },
+  };
+  const lanes = document.getElementById("lanes");
+  const control = (text) => find(lanes, (node) => node.tag === "button" && node.text.trim() === text);
+  const press = (text) => {
+    const button = control(text);
+    assert.ok(button, text);
+    button.click();
+  };
+  await home.refresh();
+  press("All (2)");
+  const priorBatch = find(lanes, (node) => node.classList.contains("older-batch") && node.text.includes("1 removed"));
+  if (priorBatch) find(priorBatch, (node) => node.tag === "button" && node.text.trim() === "Dismiss")?.click();
+  if (!control("Close up to 2…")) press("Older (2)");
+  const gate = Promise.withResolvers();
+  postGate = gate.promise;
+  postPlan.push({ status: 200, body: { kept: 0, confirmation: "fixture-scope-switch", hosts: [
+    { host: "remote", items: [{ id: "scope-switch-1", generation: 7, kind: "question", title: "Remote Older question", status: "eligible" }] },
+  ] } });
+  try {
+    press("Close up to 2…");
+    press("Mine");
+    gate.resolve();
+    await settle();
+    assert.equal(control("Mine").getAttribute("aria-pressed"), "true");
+    assert.equal(Boolean(control("Close or mark reviewed (1)")), false, "a preview of the remote question must not survive the scope switch");
+  } finally {
+    gate.resolve();
+    postGate = null;
+    status.home = 404;
+    serverBoard = null;
+  }
+});
+
+test("Stale offers three choices and Close opens a signed preview before applying", async () => {
+  const target = { authority: "stale-authority", revision: "shown-revision", project_revision: "shown-project" };
+  const lanes = document.getElementById("lanes");
+  const control = (label) => find(lanes, (node) => node.tag === "button" && node.text.trim() === label);
+  const press = (label) => {
+    const button = control(label);
+    assert.ok(button, label);
+    button.click();
+  };
+  status.home = 200;
+  serverBoard = {
+    bulk_older: true, counts: { your_turn: 2, coverage: "partial" },
+    lanes: { needs_you: { groups: [{ items: [
+      { type: "decision", host: "mba", local: true, older: true, stale: true, stale_close: true, triage: target,
+        entry: { kind: "human_request", request_id: "stale-ask", body: "Old question", generation: 7, can_wait_outside: true } },
+      { type: "decision", host: "mba", local: true,
+        entry: { kind: "human_request", request_id: "fresh-ask", body: "Fresh question", generation: 1 } },
+    ] }] } },
+  };
+  await home.refresh();
+  try {
+    const incoming = posts.length;
+    press("Stale (1)…");
+    assert.ok(control("Waiting on me (outside Tend)"));
+    assert.ok(control("Snooze this project until I’m back"));
+    assert.equal(posts.length, incoming);
+
+    const item = { id: "stale-ask", kind: "question", generation: 7 };
+    postPlan.push({ status: 200, body: { kept: 0, confirmation: "signed-stale",
+      hosts: [{ host: "mba", items: [{ ...item, title: "Old question", status: "eligible" }] }],
+    } });
+    press("Close (dismiss)…");
+    await settle();
+    assert.deepEqual(JSON.parse(posts.at(-1).init.body), { action: "preview_stale", cards: [target] });
+    assert.equal(posts.length, incoming + 1);
+    assert.match(lanes.text, /Review Stale items/);
+
+    postPlan.push({ status: 200, body: { kept: 0, removed: 1, unconfirmed: 0,
+      hosts: [{ host: "mba", items: [{ ...item, status: "removed" }] }],
+    } });
+    press("Close or mark reviewed (1)");
+    await settle();
+    assert.deepEqual(JSON.parse(posts.at(-1).init.body), {
+      action: "confirm", confirmation: "signed-stale", items: [{ host: "mba", item }],
+    });
+    assert.match(lanes.text, /1 removed/);
+    press("Dismiss");
+  } finally {
+    status.home = 404;
+    serverBoard = null;
+  }
 });

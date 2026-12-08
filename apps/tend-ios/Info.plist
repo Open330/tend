@@ -6,6 +6,8 @@
 	     compliance question on each TestFlight build. -->
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
+	<key>NSCameraUsageDescription</key>
+	<string>Tend uses the camera to scan the dashboard connection QR code.</string>
 	<!-- HTTPS everywhere; plain HTTP only to a loopback address (a scratch
 	     or local daemon in the simulator). The app enforces the same rule
 	     before it sends anything. -->

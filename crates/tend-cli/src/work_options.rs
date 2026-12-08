@@ -62,6 +62,8 @@ enum PresetCommand {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WorkOptions {
     pub config_path: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_config_revision: Option<String>,
     /// `true` once at least one `[pipeline.*]` exists.
     pub configured: bool,
     /// `[[route]]` entries in config order.
@@ -74,6 +76,8 @@ pub struct WorkOptions {
     pub presets: Vec<PipelineOption>,
     /// `[ticket].agent` — the CLI the resolver and `work init` default to.
     pub ticket_agent: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub work_projects: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -133,9 +137,23 @@ pub struct PresetApplied {
     pub config_path: PathBuf,
 }
 
-pub fn run_options(args: OptionsArgs, config: &Config, config_path: Option<PathBuf>) -> Result<()> {
+pub async fn run_options(
+    args: OptionsArgs,
+    config: &Config,
+    config_path: Option<PathBuf>,
+    client: &tend::ipc::Client,
+) -> Result<()> {
     let path = resolve_path(config_path)?;
-    let options = options(config, &path);
+    let boot_id = if args.json {
+        client
+            .hello(std::time::Duration::from_secs(2))
+            .await
+            .ok()
+            .and_then(|hello| hello.boot_id)
+    } else {
+        None
+    };
+    let options = options(config, &path, boot_id.as_deref());
     if args.json {
         println!("{}", serde_json::to_string_pretty(&options)?);
     } else {
@@ -181,9 +199,11 @@ pub(crate) fn resolve_path(config_path: Option<PathBuf>) -> Result<PathBuf> {
 
 /// Project a loaded config onto the launcher contract.
 #[must_use]
-pub fn options(config: &Config, config_path: &Path) -> WorkOptions {
+pub fn options(config: &Config, config_path: &Path, host_boot_id: Option<&str>) -> WorkOptions {
     WorkOptions {
         config_path: config_path.to_path_buf(),
+        plan_config_revision: host_boot_id
+            .and_then(|id| tend::work_control::work_plan_config_revision(config, Some(id)).ok()),
         configured: !config.pipeline.is_empty(),
         routes: config.route.iter().map(route_option).collect(),
         pipelines: config
@@ -202,6 +222,11 @@ pub fn options(config: &Config, config_path: &Path) -> WorkOptions {
             .collect(),
         presets: preset_options(),
         ticket_agent: config.ticket.agent.clone(),
+        work_projects: tend::config::DashboardTomlConfig::approved_work_projects(
+            &config.dashboard.work_projects,
+        )
+        .take(12)
+        .collect(),
     }
 }
 
@@ -728,9 +753,21 @@ after = ['plan']
 "#;
 
     #[test]
+    fn options_expose_registered_folders_when_configured() {
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().canonicalize().unwrap();
+        let mut config = Config::default();
+        config.dashboard.work_projects = vec![project.clone()];
+
+        let options = options(&config, &directory.path().join("config.toml"), None);
+        let json = serde_json::to_value(options).unwrap();
+        assert_eq!(json["work_projects"], serde_json::json!([project]));
+    }
+
+    #[test]
     fn options_on_an_empty_config_offer_only_presets() {
         let path = Path::new("/tmp/tend-test/config.toml");
-        let options = options(&Config::default(), path);
+        let options = options(&Config::default(), path, Some("test-daemon"));
         let json = serde_json::to_value(&options).unwrap();
         assert_eq!(
             keys(&json),
@@ -740,9 +777,15 @@ after = ['plan']
                 "routes",
                 "pipelines",
                 "skills",
+                "plan_config_revision",
                 "presets",
                 "ticket_agent",
             ])
+        );
+        assert_eq!(
+            json["plan_config_revision"],
+            tend::work_control::work_plan_config_revision(&Config::default(), Some("test-daemon"))
+                .unwrap()
         );
         assert_eq!(json["config_path"], "/tmp/tend-test/config.toml");
         assert_eq!(json["configured"], false);
@@ -798,7 +841,7 @@ after = ['plan']
         let path = dir.path().join("config.toml");
         std::fs::write(&path, CONFIGURED).unwrap();
         let config = Config::load(&path).unwrap();
-        let options = options(&config, &path);
+        let options = options(&config, &path, None);
         let json = serde_json::to_value(&options).unwrap();
 
         assert_eq!(json["configured"], true);
@@ -1007,7 +1050,7 @@ after = ['plan']
     fn preset_list_matches_the_options_presets() {
         assert_eq!(
             preset_options(),
-            options(&Config::default(), Path::new("x")).presets
+            options(&Config::default(), Path::new("x"), None).presets
         );
         let human = render_presets(&preset_options());
         assert!(human.contains("triad"), "{human}");

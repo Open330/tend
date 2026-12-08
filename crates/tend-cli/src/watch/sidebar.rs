@@ -372,6 +372,9 @@ pub(crate) async fn run(
         tree_expansion: WatchTreeExpansion::Always,
         spinner: false,
         hide_paneless: true,
+        // The sidebar is the whole tree of where agents are, with no
+        // footer to name a fold.
+        show_earlier: true,
         theme: config.watch.theme.or(Some(config.ui.theme)),
         ..config.watch.clone()
     });

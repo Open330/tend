@@ -43,6 +43,22 @@ const fleet = {
   ],
 };
 
+test("Explore identifies idle terminal sessions without hiding them", () => {
+  const sample = structuredClone(fleet);
+  sample.hosts[0].remote.agents[0].state = "idle";
+  sample.hosts[0].remote.agents[0].last_activity_at = "2026-11-18T10:00:00Z";
+  sample.hosts[0].remote.agents[2].state = "stopped";
+  sample.hosts[0].remote.agents[2].last_activity_at = "2026-11-18T10:00:00Z";
+  const now = Date.parse("2026-11-20T10:00:00Z");
+  const model = exploreSections(sample, { now });
+  assert.equal(model.earlierSessions, 1, "the stopped session counts; the other socket's question prevents a fold");
+  assert.equal(model.total, 6, "the graphical list still shows every pane");
+  assert.equal(exploreSections(sample, { now, show: "attention" }).earlierSessions, 0);
+  sample.hosts[0].remote.agents[1].state = "stopped";
+  sample.hosts[0].remote.agents[1].last_activity_at = "2026-11-18T10:00:00Z";
+  assert.equal(exploreSections(sample, { now }).earlierSessions, 2, "a mix of old idle and stopped agents qualifies");
+});
+
 test("a session's detail: its host, window and pane counts, and the panes by window", () => {
   const detail = exploreDetail(fleet, { kind: "session", session: "tend", socket: "/tmp/tmux-501/main", host: null });
   assert.equal(detail.kind, "session");

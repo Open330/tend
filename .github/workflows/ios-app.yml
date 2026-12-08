@@ -2,22 +2,40 @@ name: iOS app
 
 # Tend for iPhone and iPad (apps/tend-ios) compiles the decision models it
 # shares with Tend for Mac (apps/shared), so a change on either side is
-# built and unit-tested for iOS here. The UI tests need a scratch tendd and
-# run locally (apps/tend-ios/README.md).
+# built and unit-tested for iOS here. The timed decision test pairs an iPhone
+# with two scratch daemons and the real Fleet relay on the hosted runner.
+# Every run on main (and a weekly scheduled one, so a quiet week still has a
+# point) keeps its timings as an artifact; the trend step lines them up, app
+# clock against test clock, so a real launch regression can't hide.
 on:
+  schedule:
+    - cron: "17 3 * * 1"
   push:
     branches: [main]
     paths:
       - "apps/tend-ios/**"
       - "apps/shared/**"
       - ".github/workflows/ios-app.yml"
+      - "scripts/mobile-decision/**"
+      - "scripts/fleet_fixture.py"
+      - "crates/tend/src/dashboard/**"
+      - "crates/tend/src/home_board/**"
   pull_request:
     branches: [main]
     paths:
       - "apps/tend-ios/**"
       - "apps/shared/**"
       - ".github/workflows/ios-app.yml"
+      - "scripts/mobile-decision/**"
+      - "scripts/fleet_fixture.py"
+      - "crates/tend/src/dashboard/**"
+      - "crates/tend/src/home_board/**"
   workflow_dispatch:
+
+permissions:
+  contents: read
+  # The trend step reads earlier runs' timing artifacts.
+  actions: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -57,6 +75,63 @@ jobs:
             -only-testing:TendTests \
             CODE_SIGN_IDENTITY=- \
             test > "$RUNNER_TEMP/xcodebuild.log" 2>&1 && status=0 || status=$?
-          grep -E ': (error|warning): |Test Case .* failed|Executed [0-9]+ test|\*\* (TEST|BUILD) ' \
-            "$RUNNER_TEMP/xcodebuild.log" | sort -u | head -200 || true
+          grep -E ': error: |Test Case .* failed|Executed [0-9]+ test|\*\* (TEST|BUILD) ' \
+            "$RUNNER_TEMP/xcodebuild.log" | sort -u || true
+          grep ': warning: ' "$RUNNER_TEMP/xcodebuild.log" | sort -u | head -100 || true
           exit "$status"
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: tend-macos-app
+          save-if: false
+      - name: Build the scratch Fleet
+        env:
+          CARGO_INCREMENTAL: 0
+        run: |
+          brew install tmux
+          cargo build --locked -p tend-cli -p tendd --bins
+      - name: Time an iPhone decision across lost replies and a relaunch
+        env:
+          TEND_MOBILE_REPORT: ${{ runner.temp }}/ios-launch-report.json
+        run: |
+          udid=$(xcrun simctl list devices available -j | jq -er '[.devices[][] | select(.name | startswith("iPhone"))][0].udid')
+          python3 scripts/mobile-decision/fixture.py target/debug/tend target/debug/tendd \
+            xcodebuild -project apps/tend-ios/TendiOS.xcodeproj -scheme Tend \
+            -derivedDataPath apps/tend-ios/.build/DerivedData -destination "id=$udid" \
+            -parallel-testing-enabled NO \
+            -only-testing:TendUITests/DecideFlowUITests/testTimedRemoteDecisionAfterLostReply \
+            CODE_SIGN_IDENTITY=- test
+
+      - name: Trend app clock vs test clock
+        id: trend
+        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # No report: the timed test never got that far.
+          [ -f "$RUNNER_TEMP/ios-launch-report.json" ] || exit 0
+          previous="$RUNNER_TEMP/ios-launch-previous"
+          mkdir -p "$previous"
+          # Earlier runs on main that kept their timings; a run whose
+          # artifact expired or never ran the timed test is skipped.
+          gh run list --repo "$GITHUB_REPOSITORY" --workflow ios-app.yml --branch main \
+            --limit 40 --json databaseId -q '.[].databaseId' | while read -r id; do
+            [ "$id" = "$GITHUB_RUN_ID" ] && continue
+            [ "$(find "$previous" -name report.json | wc -l)" -ge 24 ] && break
+            gh run download "$id" --repo "$GITHUB_REPOSITORY" -n ios-launch-timing \
+              -D "$previous/$id" >/dev/null 2>&1 || rm -rf "$previous/$id"
+          done
+          python3 scripts/mobile-decision/trend.py "$RUNNER_TEMP/ios-launch-report.json" \
+            "$previous" "$RUNNER_TEMP/ios-launch-timing" \
+            --sha "$GITHUB_SHA" --run "$GITHUB_RUN_ID" --at "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+      - name: Keep the timings
+        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-launch-timing
+          path: ${{ runner.temp }}/ios-launch-timing
+          retention-days: 90
+          if-no-files-found: ignore

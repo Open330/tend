@@ -197,7 +197,11 @@ reminded; so is a primary for user-authorized work it took through an offer,
 but not a human who accepted a request by id in their own session. A recipient
 waiting on an open request of its own, sent after the claim, is not reminded:
 ending a turn to wait for that reply's wake (until the wake is delivered) is
-the intended pattern. Every `Stop` without a reply is recorded
+the intended pattern. Neither is a recipient that posted a progress update
+(`tend_update_request`) within the last 30 minutes: the reminder asks a
+recipient still working to post one, so reminding it again right after costs a
+full-context turn for nothing; that update also keeps it from `reply_overdue`
+until the 30 minutes pass. Every `Stop` without a reply is recorded
 (`turn_offer.unanswered_stop_at`); seeing the recipient work or take a new
 prompt clears it, so an Idle inferred by a timeout never counts. If, after at
 least one reminder, the recipient is still Idle five minutes after its latest
@@ -325,10 +329,22 @@ or paired-device record identifies that credential. Free-form replies and
 relayed chat text carry no recorded approval. Reuse the original record for
 the same operation. Changes in scope require a decision on the new scope.
 
+For an exact Fleet wait, `delivery_state: claimed` records acceptance of the
+request. `delivery_diagnostics.execution_state` reports whether execution is
+unverified, the same recipient session was observed working, or a pending
+operator approval is linked to this task. Session activity has
+`recipient_state_scope: session_only`. It may belong to other work.
+Use the linked `approval_request_id` in **Your turn** on the destination
+host. Keep the original host, pane key and request ID when looking up
+progress. If you already opened an unlinked approval, record its ID on the
+original task with `tend_update_request` and reuse that approval.
+The update gives participants a reference. The automatic waiting indicator
+requires an approval created with `parent_request_id`.
+
 ## Enable
 
 The standard init preset also installs global entry points, a shared
-`tend-collaboration` skill, and user MCP registrations for Codex and Claude Code.
+`tend-collaboration` skill, and user MCP registrations for Codex, Claude Code, and Antigravity CLI (`agy`).
 Existing installations can add them with
 `tend init --component agent-instructions,agent-skills,agent-mcp`.
 See [Global agent integration](AGENT_INTEGRATION.md). The manual wiring below is
@@ -409,6 +425,17 @@ stays unbound and collaboration tools report that rather than borrow another
 pane's identity. Start such a Codex with `codex --no-daemon` to keep its pane.
 Running `tend mcp` processes keep their old code until the app-server restarts.
 
+## Message agent and Delegate to worker
+
+Use `tend msg send @alias --preview` to see the current mailbox recipient.
+Then use `tend msg send @alias "Your message"` to reach that agent.
+
+Use `tend delegate codex --preview` to see the selected agent or proposed new
+worker. Then use `tend delegate codex "Review the change"` to delegate the
+request. `tend peer` remains available. Use exact pane IDs, role selectors and
+project/task/role paths for advanced targeting. The send resolves the target
+again against the live room.
+
 ## Quiet progress and actionable notifications
 
 A one-way `notice` (`expects_reply=false`) is stored in the mailbox without
@@ -477,6 +504,22 @@ room, and pane IDs repeated on different servers are rejected as ambiguous.
 Keep the backend prefix returned by Tend. Requests are also pinned to the
 target's current agent session, so a new process reusing that pane cannot
 inherit old work.
+
+An explicit pane review, such as `tend peer %12 --intent review "Review PR #42"`,
+stays with that pane. Tend can wake a protected reviewer with a one-line
+`tend msg accept` command when the pane was launched by Tend on behalf of
+an agent, still belongs to that launch, is idle, and has no attached client
+viewing its window. The configured wake policy applies. Otherwise a held
+receipt points the sender to a Your turn card on the recipient host. The
+recipient can accept the original review by ID from its pane.
+
+In a hand-started tmux or rmux agent, run `tend peer accept-reviews on` to
+allow new read-only reviews to wake that pane. Tend queues reviews while the
+agent is busy and sends one mailbox prompt when the agent is idle with a clear
+composer. The agent claims the review by ID from that prompt. The setting
+survives a Tend daemon restart and is tied to the current pane and agent
+session. Run `tend peer accept-reviews off` from the same agent to revoke it.
+The configured wake policy still applies.
 
 `session:<agent session id>` addresses one exact agent session wherever it
 runs (in this room, or any room with `scope = "host"`). If that session is gone

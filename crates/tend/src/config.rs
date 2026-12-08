@@ -607,7 +607,7 @@ impl Default for AskConfig {
 ///
 /// The table id is the instance's name on the wire, in `[ask] agent`, and
 /// in `tend ask --agent`. `engine` names the closed set of code that
-/// drives it (`claude`, `codex`, `anthropic`, `openai`, `apple`), so the
+/// drives it (`claude`, `codex`, `agy`, `anthropic`, `openai`, `apple`), so the
 /// operator can keep several instances of one engine side by side — a
 /// work and a personal `OpenAI` account, two Anthropic keys, a second
 /// `claude` binary — each with its own key.
@@ -677,12 +677,15 @@ pub struct ReviewConfig {
     /// `false` hides Close all. Folding the questions into their own group
     /// and Keep work either way.
     pub close_unanswerable: bool,
+    /// Days without asker activity before Your turn offers stale triage.
+    pub stale_after_days: std::num::NonZeroU32,
 }
 
 impl Default for ReviewConfig {
     fn default() -> Self {
         Self {
             close_unanswerable: true,
+            stale_after_days: std::num::NonZeroU32::new(7).expect("positive default"),
         }
     }
 }
@@ -1262,11 +1265,44 @@ pub struct DashboardTomlConfig {
     /// bypassed. That is a different kind of authority and deserves a
     /// different grant, the same way `[ask]` and `[collaboration]` do.
     pub allow_work_start: Option<bool>,
+    /// Let an `operate` device (a phone, a remote MCP client) send a
+    /// follow-up to one existing agent session through
+    /// `POST /api/device/followup`: queued until that exact session is
+    /// idle, delivered through the collaboration mailbox as an operator
+    /// message, never to another session. Off by default; like
+    /// `allow_work_start`, its own grant (`docs/REMOTE_MCP.md`).
+    pub allow_session_followup: Option<bool>,
+    /// Absolute folders approved on this host for dashboard and phone starts.
+    pub work_projects: Vec<PathBuf>,
     /// `[dashboard.push]`: notifications to paired iOS devices through
     /// APNs. Kept as raw TOML here and parsed when the dashboard starts, so
     /// a bad push section never fails the config load: push stays off and
     /// says why (`dashboard::push`).
     pub push: Option<toml::Value>,
+    /// Serve a remote MCP endpoint (`/mcp`, Streamable HTTP) with OAuth 2.1
+    /// so a cloud agent host (a `ChatGPT` or `Claude.ai` custom connector) can
+    /// read and answer decisions. Off by default. Each client is approved
+    /// in the dashboard like a paired device and gets a device credential;
+    /// see `docs/REMOTE_MCP.md`. Requires `auth = "token"` and a public
+    /// origin (`[dashboard.login]` or `[dashboard.sharing]` `public_url`).
+    pub remote_mcp: Option<bool>,
+}
+
+impl DashboardTomlConfig {
+    /// Only existing, absolute directories become launch choices. Resolve them
+    /// on the host whose operator registered them.
+    pub fn approved_work_projects(paths: &[PathBuf]) -> impl Iterator<Item = String> + '_ {
+        paths.iter().filter_map(|path| {
+            if !path.is_absolute() {
+                return None;
+            }
+            let path = path.canonicalize().ok()?;
+            if !path.is_dir() {
+                return None;
+            }
+            path.into_os_string().into_string().ok()
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2071,13 +2107,11 @@ fn validate_ask(cfg: &AskConfig) -> std::result::Result<(), ConfigError> {
                         crate::ask::supported_agents().join(", ")
                     ))
                 })?;
-                if let Some(builtin) = builtin {
-                    if builtin != parsed {
-                        return Err(invalid(format!(
-                            "`{id}` is a built-in provider and always uses the `{id}` engine; \
-                             name a different id to run engine = {engine:?}"
-                        )));
-                    }
+                if crate::ask::configured_engine_conflicts(builtin, parsed) {
+                    return Err(invalid(format!(
+                        "`{id}` is a built-in provider and always uses the `{id}` engine; \
+                         name a different id to run engine = {engine:?}"
+                    )));
                 }
             }
             None if builtin.is_some() => {}
@@ -2459,7 +2493,7 @@ pub struct WatchConfig {
     /// to from the picker — Enter is a no-op — so they default to hidden
     /// to keep the row list focused on actionable targets. The footer
     /// surfaces a `+N paneless` count so they remain discoverable, and
-    /// `tend watch --include-paneless` reveals them for one invocation.
+    /// Shift+P toggles them, and `--include-paneless` starts with them shown.
     /// Set `false` here to flip the default the other way.
     #[serde(default = "default_true")]
     pub hide_paneless: bool,
@@ -2472,6 +2506,11 @@ pub struct WatchConfig {
     pub spinner: bool,
     /// Behaviour of the `p` preview overlay. See [`PreviewConfig`].
     pub preview: PreviewConfig,
+    /// Show agents idle for over a day in the local watch topology.
+    /// Use `--fold-earlier` or `--all` to override this for one invocation.
+    /// Shift+E toggles the fold at runtime.
+    #[serde(default = "default_true")]
+    pub show_earlier: bool,
 }
 
 /// `[watch.preview]` — controls the preview overlay opened with `p`.
@@ -2721,6 +2760,7 @@ impl Default for WatchConfig {
             hide_paneless: true,
             spinner: true,
             preview: PreviewConfig::default(),
+            show_earlier: true,
         }
     }
 }
@@ -3675,6 +3715,24 @@ sort = ["activity", "act", "latest", "st", "dur", "duration"]
         assert_eq!(WatchView::default(), WatchView::Window);
         let cfg: Config = toml::from_str("[watch]\n").unwrap();
         assert_eq!(cfg.watch.view, WatchView::Window);
+    }
+
+    #[test]
+    fn watch_shows_earlier_by_default_and_preserves_explicit_values() {
+        assert!(Config::default().watch.show_earlier);
+        assert!(
+            toml::from_str::<Config>("[watch]")
+                .unwrap()
+                .watch
+                .show_earlier
+        );
+        for show_earlier in [false, true] {
+            let source = format!("[watch]\nshow_earlier = {show_earlier}");
+            let config: Config = toml::from_str(&source).unwrap();
+            assert_eq!(config.watch.show_earlier, show_earlier);
+            let saved = toml::to_string(&config.watch).unwrap();
+            assert!(saved.contains(&format!("show_earlier = {show_earlier}")));
+        }
     }
 
     #[test]

@@ -31,6 +31,7 @@ private func guide(program: String? = nil, placement: String? = nil, direction: 
     #expect(TendAgentProgram(configValue: "claude-code") == .claude)
     #expect(TendAgentProgram(configValue: " CX ") == .codex)
     #expect(TendAgentProgram(configValue: "antigravity") == .agy)
+    #expect(TendAgentProgram.agy.pickerTitle == "Antigravity CLI (agy)")
     #expect(TendAgentProgram(configValue: "bash") == nil)
     #expect(TendAgentProgram(configValue: nil) == nil)
 }
@@ -149,16 +150,19 @@ private func guide(program: String? = nil, placement: String? = nil, direction: 
     #expect(fallback.tmuxSocket == "default")
 }
 
-@Test func nativeRequestCarriesOnlyTheAllowlistedEnvironment() {
+@Test func nativeRequestCarriesOnlyTheAllowlistedEnvironmentAndProviderApprovals() {
     let request = TendAgentStartRequest.make(
         program: .claude, hostAlias: nil, placement: .native, focus: .empty,
         windowSession: nil, cwd: "/tmp", role: "reviewer",
-        environment: ["PATH": "/opt/homebrew/bin", "TERM": "xterm-256color", "HOME": "/Users/june", "SHELL": "/bin/zsh"]
+        environment: ["PATH": "/opt/homebrew/bin", "TERM": "xterm-256color", "HOME": "/Users/june", "SHELL": "/bin/zsh"],
+        providerPermissions: true
     )
     #expect(request.role == nil)
     #expect(request.target == nil)
     #expect(request.environment == ["PATH": "/opt/homebrew/bin", "TERM": "xterm-256color"])
     #expect(request.ipcPayload()["env"] as? [String: String] == request.environment)
+    #expect(request.ipcPayload()["provider_permissions"] as? Bool == true)
+    #expect(request.cliArguments().contains("--provider-permissions"))
 }
 
 @Test func bundledCLIArgumentsMatchTheDaemonsOneWordShape() {

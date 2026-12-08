@@ -132,6 +132,7 @@ pub(crate) trait Effects {
     fn send_ctrl_c(&mut self, pane_id: &str) -> std::result::Result<(), String>;
     fn terminate_node(&mut self, key: &TopologyNodeKey) -> std::result::Result<(), String> {
         match key {
+            TopologyNodeKey::Paneless { .. } => Err("close needs a multiplexer row".into()),
             TopologyNodeKey::Pane(pane) => self.kill_pane(&pane.pane_id),
             TopologyNodeKey::Session(_) | TopologyNodeKey::Window(_) => {
                 Err("hierarchy close is not implemented by this effect sink".into())
@@ -399,11 +400,7 @@ impl Effects for RealEffects {
         agent_label: &str,
         launch: &str,
     ) -> std::result::Result<String, String> {
-        let endpoint = match target {
-            TopologyNodeKey::Session(session) => &session.endpoint,
-            TopologyNodeKey::Window(window) => &window.session.endpoint,
-            TopologyNodeKey::Pane(pane) => &pane.window.session.endpoint,
-        };
+        let endpoint = target.endpoint().ok_or("spawn needs a multiplexer row")?;
         if !crate::mux_control::supported(endpoint.host) {
             return Err(format!("{} topology spawn is not supported", endpoint.host));
         }
@@ -411,6 +408,7 @@ impl Effects for RealEffects {
             tend::paths::canonicalize(dir).map_err(|error| format!("resolve {dir}: {error}"))?;
         let cwd = cwd.display().to_string();
         let args = match target {
+            TopologyNodeKey::Paneless { .. } => return Err("spawn needs a multiplexer row".into()),
             TopologyNodeKey::Session(session) => {
                 if name.trim().is_empty() {
                     return Err("a new window needs a name".into());
@@ -489,6 +487,7 @@ impl Effects for RealEffects {
 
     fn terminate_node(&mut self, key: &TopologyNodeKey) -> std::result::Result<(), String> {
         let (endpoint, command, target) = match key {
+            TopologyNodeKey::Paneless { .. } => return Err("close needs a multiplexer row".into()),
             TopologyNodeKey::Session(session) => (
                 &session.endpoint,
                 "kill-session",
@@ -986,7 +985,7 @@ pub(crate) fn help_overlay_text() -> Vec<&'static str> {
         "  o / Alt-P      open preview overlay",
         "  Alt-I / Alt-E  inspector / persistent event inbox",
         "  |              cycle list/inspector split (50/50 → 70/30 → 30/70)",
-        "  Alt-A          attention-only filter",
+        "  Alt-A · E · P  attention only · fold/show older agents · show/hide paneless",
         "  [/] · f/c      (in preview) agent / geometry / content",
         "  Enter          (in preview) jump to pinned pane",
         "  m / M / Alt-M  message / mailbox / move pane or window; Space marks",

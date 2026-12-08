@@ -239,7 +239,10 @@ pub(super) struct Tracker {
     backoff: Backoff,
     /// Home's Your turn per host, each from that host's latest readable
     /// read; `None` until the first board read.
+    #[cfg(test)]
     home_turn: Option<BTreeMap<String, usize>>,
+    /// Canonical counts keyed by the paired registration's device and scope.
+    badges: BTreeMap<String, (bool, usize)>,
     /// The hosts the latest queue read listed: a host removed from the
     /// fleet no longer counts toward a badge.
     roster: std::collections::BTreeSet<String>,
@@ -352,6 +355,7 @@ impl Tracker {
     /// read is `readable` takes its number now (0 when nothing of it is in
     /// Your turn); a host with no decision section takes it too; a host
     /// whose decisions could not be read keeps its last number.
+    #[cfg(test)]
     pub(super) fn observe_home(&mut self, by_host: &BTreeMap<String, usize>, reads: &[HostRead]) {
         let turn = self.home_turn.get_or_insert_with(BTreeMap::new);
         // A host gone from both the queue and the board no longer counts.
@@ -380,15 +384,25 @@ impl Tracker {
     /// may operate (the queue's until the board was read), the queue's
     /// rows for one that may only decide.
     pub(super) fn badge_for(&self, operate: bool) -> usize {
-        match (&self.home_turn, operate) {
-            (Some(turn), true) => turn.values().sum(),
-            _ => self
-                .hosts
-                .iter()
-                .filter(|(host, _)| self.roster.contains(*host))
-                .map(|(_, state)| state.page)
-                .sum(),
+        #[cfg(test)]
+        if let (Some(turn), true) = (&self.home_turn, operate) {
+            return turn.values().sum();
         }
+        let _ = operate;
+        self.hosts
+            .iter()
+            .filter(|(host, _)| self.roster.contains(*host))
+            .map(|(_, state)| state.page)
+            .sum()
+    }
+
+    pub(super) fn observe_badges(&mut self, badges: BTreeMap<String, (bool, usize)>) {
+        self.badges = badges;
+    }
+
+    pub(super) fn scoped_badge(&self, device: &str, operate: bool) -> Option<usize> {
+        let &(scope, badge) = self.badges.get(device)?;
+        (scope == operate).then_some(badge)
     }
 
     /// What is waiting across hosts: each host's latest readable read.
@@ -446,11 +460,13 @@ impl Tracker {
         let mut sends = Vec::new();
         let (operate_badge, decide_badge) = (self.badge_for(true), self.badge_for(false));
         for target in targets {
-            let total = if target.operate {
-                operate_badge
-            } else {
-                decide_badge
-            };
+            let total =
+                self.scoped_badge(&target.device, target.operate)
+                    .unwrap_or(if target.operate {
+                        operate_badge
+                    } else {
+                        decide_badge
+                    });
             let Some(state) = self.devices.get_mut(&target.device) else {
                 continue;
             };

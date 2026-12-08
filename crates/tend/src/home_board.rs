@@ -71,6 +71,7 @@ pub const HOME_BOARD_CAPABILITY: &str = "home_board_v1";
 #[derive(Debug, Clone)]
 pub struct BoardHost {
     pub alias: String,
+    pub node_id: Option<String>,
     pub local: bool,
     pub state: String,
     pub error: Option<String>,
@@ -78,6 +79,7 @@ pub struct BoardHost {
     pub tend_version: Option<String>,
     pub agents: Vec<Value>,
     pub panes: Vec<Value>,
+    pub projects: ProjectObservation,
 }
 
 /// What the board is built from.
@@ -96,8 +98,10 @@ pub struct BoardInput {
     /// Idempotency keys of Home's accepted review records (`home:` keys).
     /// `None` when the review store could not be read.
     pub reviewed: Option<HashSet<String>>,
-    /// Work records queued in the backlog (`work_backlog`, this host).
+    /// Saved task records on this host, in planned-task order.
     pub backlog: Vec<Value>,
+    /// Pending items from this host’s scheduler, with a title and status only.
+    pub scheduled: Vec<Value>,
     pub now: Option<OffsetDateTime>,
 }
 
@@ -248,6 +252,9 @@ impl Status {
                 ],
             ),
             Status::Asked(_) => Text::with("status", vec![("status", Text::plain("asked"))]),
+            Status::Other(other) if other == "unknown" => {
+                Text::with("status", vec![("status", Text::plain("unknown"))])
+            }
             _ => Text::with("status", vec![("status", Text::plain(state))]),
         }
     }
@@ -381,6 +388,20 @@ fn current_cap(agent: &Value, now: OffsetDateTime) -> bool {
     }
 }
 
+/// `working_unverified_since` as [`crate::state::Agent::working_unverified`]
+/// reads it: set in the row's current Working stretch, after its last event.
+fn working_unverified(agent: &Value) -> bool {
+    let at = |field: &str| {
+        str_of(agent, field).and_then(|value| {
+            OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339).ok()
+        })
+    };
+    at("working_unverified_since").is_some_and(|since| {
+        at("state_entered_at").is_none_or(|entered| since >= entered)
+            && at("last_event_at").is_none_or(|event| event <= since)
+    })
+}
+
 fn status_of(agent: &Value, coverage: &Coverage, now: OffsetDateTime) -> Status {
     let state = str_of(agent, "state").unwrap_or("");
     if matches!(state, "error" | "failed" | "idle") && current_cap(agent, now) {
@@ -395,6 +416,11 @@ fn status_of(agent: &Value, coverage: &Coverage, now: OffsetDateTime) -> Status 
         {
             return Status::Asked(question.to_owned());
         }
+    }
+    if state == "working" && working_unverified(agent) {
+        // tend no longer vouches for this Working (hours silent on a
+        // hookless pane): Unknown, never counted as working.
+        return Status::Other("unknown".to_owned());
     }
     match state {
         "error" | "failed" => Status::Error,
@@ -482,6 +508,13 @@ struct Hosted<'a> {
     status: Status,
 }
 
+fn checkout_project<'a>(host: &'a BoardHost, path: &'a str) -> (&'a str, String) {
+    let root = host.projects.roots.get(path).map_or(path, String::as_str);
+    let node = host.node_id.as_deref().unwrap_or(&host.alias);
+    let key = json!([node, root.trim_end_matches('/')]).to_string();
+    (root, format!("checkout:{:x}", Sha256::digest(key)))
+}
+
 impl Hosted<'_> {
     fn session(&self) -> &str {
         str_of(self.agent, "agent_session_id").unwrap_or("")
@@ -502,6 +535,12 @@ impl Hosted<'_> {
     fn owner(&self) -> String {
         format!("{} · {}", kind_name(self.kind()), self.host.alias)
     }
+    fn checkout(&self) -> Option<(&str, String)> {
+        let path = non_empty(self.agent, "cwd")
+            .or_else(|| self.pane.and_then(|pane| non_empty(pane, "current_path")))?;
+        Some(checkout_project(self.host, path))
+    }
+
     fn work_identity(&self) -> Option<(String, String)> {
         let pane = self.pane?;
         Some((
@@ -550,7 +589,16 @@ fn hosted_agents<'a>(
     now: OffsetDateTime,
 ) -> Vec<Hosted<'a>> {
     let mut out = Vec::new();
-    for host in &input.hosts {
+    let mut hosts: Vec<_> = input.hosts.iter().collect();
+    hosts.sort_by_key(|h| {
+        (
+            !h.local,
+            h.state != "online",
+            h.mode.as_deref() != Some("control"),
+        )
+    });
+    let mut seen = HashSet::new();
+    for host in hosts {
         // Panes by id, once per host, not one scan per agent.
         let mut by_id: HashMap<&str, Vec<&Value>> = HashMap::new();
         for pane in &host.panes {
@@ -565,6 +613,9 @@ fn hosted_agents<'a>(
             let Some(session) = str_of(agent, "agent_session_id") else {
                 continue;
             };
+            if !seen.insert((host.node_id.as_deref().unwrap_or(&host.alias), session)) {
+                continue;
+            }
             let pane = str_of(agent, "pane").and_then(|pane_id| {
                 let socket = str_of(agent, "tmux_socket");
                 let same: &[&Value] = by_id.get(pane_id).map_or(&[], Vec::as_slice);
@@ -794,8 +845,10 @@ pub struct Stage {
 struct Unit {
     id: String,
     source: Value,
+    runs: Vec<RunContext>,
     title: Text,
     repo: Option<String>,
+    checkout_project: Option<String>,
     lane: Lane,
     stages: Vec<Stage>,
     headline: Text,
@@ -811,6 +864,18 @@ struct Unit {
     orphan_helper: bool,
     probable_helper: bool,
     empty_session: bool,
+}
+
+impl Unit {
+    fn project(&self) -> Option<&str> {
+        non_empty(&self.source, "workspace").or(self.repo.as_deref())
+    }
+
+    fn project_id(&self) -> Option<&str> {
+        non_empty(&self.source, "workspace")
+            .or(self.checkout_project.as_deref())
+            .or_else(|| (self.source["kind"] == "work").then_some(self.id.as_str()))
+    }
 }
 
 fn revision(agents: &[&Hosted], run: Option<&Value>) -> String {
@@ -885,8 +950,105 @@ fn desired_alias_of(group: &Group, hosted: &Hosted) -> Option<String> {
         })
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct RunContext {
+    host: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    generation: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checkout: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    branch: Option<String>,
+    terminals: Vec<String>,
+}
+
+fn run_contexts(group: &Group, participants: &[&Hosted], input: &BoardInput) -> Vec<RunContext> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let mut live: BTreeMap<_, Vec<&Hosted>> = BTreeMap::new();
+    for agent in participants {
+        let pane = agent.pane;
+        live.entry((
+            agent.host.alias.as_str(),
+            agent.host.local,
+            agent.socket(),
+            pane.and_then(|p| non_empty(p, "session_id")),
+            pane.and_then(|p| non_empty(p, "window_id")),
+        ))
+        .or_default()
+        .push(agent);
+    }
+
+    // The durable pipeline Run belongs to this daemon. Stamped panes on
+    // other hosts or in other windows can run the same task independently.
+    let durable_window = group.run.and_then(|run| non_empty(run, "window_id"));
+    let durable_key = live
+        .keys()
+        .copied()
+        .filter(|(_, local, _, _, window)| {
+            *local && durable_window.is_some() && *window == durable_window
+        })
+        .collect::<Vec<_>>();
+    let durable_key = match durable_key.as_slice() {
+        [key] => Some(*key),
+        _ => input.hosts.iter().find(|host| host.local).and_then(|host| {
+            group
+                .run
+                .map(|_| (host.alias.as_str(), true, None, None, durable_window))
+        }),
+    };
+    if let Some(key) = durable_key {
+        live.entry(key).or_default();
+    }
+    let recorded = input.backlog.iter().find_map(|record| {
+        let id = record.get("identity")?;
+        (str_of(id, "workspace_id") == Some(group.workspace.as_str())
+            && str_of(id, "work_id") == Some(group.work.as_str()))
+        .then(|| record.pointer("/plan/checkout"))
+        .flatten()
+    });
+    live.into_iter()
+        .map(|(key, agents)| {
+            let (host, local, _, _, _) = key;
+            let run = group.run.filter(|_| Some(key) == durable_key);
+            let observed = agents.iter().find_map(|agent| {
+                agent
+                    .pane
+                    .and_then(|p| non_empty(p, "current_path"))
+                    .or_else(|| non_empty(agent.agent, "cwd"))
+            });
+            let checkout = run.and_then(|r| non_empty(r, "cwd")).or(observed);
+            let start = recorded.filter(|start| {
+                local && non_empty(start, "path").is_some_and(|path| Some(path) == checkout)
+            });
+            RunContext {
+                host: host.to_owned(),
+                generation: run
+                    .and_then(|r| r.get("generation"))
+                    .and_then(Value::as_u64),
+                checkout: checkout.map(str::to_owned),
+                branch: start
+                    .and_then(|s| non_empty(s, "branch"))
+                    .map(str::to_owned),
+                terminals: agents
+                    .iter()
+                    .filter_map(|agent| {
+                        let pane = agent.pane?;
+                        let session = non_empty(pane, "session")?;
+                        let window = non_empty(pane, "window_index")?;
+                        let index = non_empty(pane, "pane_index")?;
+                        Some(format!("{session}:{window}.{index}"))
+                    })
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
+            }
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_lines)] // FleetBoard.work(for: group), rule for rule in its order
-fn managed_unit(group: &Group, agents: &[Hosted]) -> Unit {
+fn managed_unit(group: &Group, agents: &[Hosted], input: &BoardInput) -> Unit {
     let participants: Vec<&Hosted> = group.participants.iter().map(|i| &agents[*i]).collect();
     let run_aliases = group
         .run
@@ -1003,27 +1165,26 @@ fn managed_unit(group: &Group, agents: &[Hosted]) -> Unit {
     } else {
         Text::key("waiting_for_agents")
     };
-    let cwd = group
-        .run
-        .and_then(|r| non_empty(r, "cwd"))
-        .map(str::to_owned)
+    let run_cwd = group.run.and_then(|run| non_empty(run, "cwd"));
+    let checkout = run_cwd
+        .zip(input.hosts.iter().find(|host| host.local))
+        .map(|(path, host)| checkout_project(host, path))
         .or_else(|| {
-            participants
-                .iter()
-                .find_map(|p| p.pane.and_then(|pane| non_empty(pane, "current_path")))
-                .map(str::to_owned)
+            participants.iter().find_map(|p| {
+                let path = p.pane.and_then(|pane| non_empty(pane, "current_path"))?;
+                Some(checkout_project(p.host, path))
+            })
         })
-        .or_else(|| {
-            participants
-                .iter()
-                .find_map(|p| non_empty(p.agent, "cwd"))
-                .map(str::to_owned)
-        });
+        .or_else(|| participants.iter().find_map(|p| p.checkout()));
     Unit {
         id: format!("work:{}/{}", group.workspace, group.work),
         source: json!({"kind": "work", "workspace": group.workspace, "work": group.work}),
+        runs: run_contexts(group, &participants, input),
         title: Text::plain(group.work.clone()),
-        repo: cwd.as_deref().and_then(repo_name),
+        repo: run_cwd
+            .or_else(|| checkout.as_ref().map(|(path, _)| *path))
+            .and_then(repo_name),
+        checkout_project: checkout.map(|(_, key)| key),
         lane,
         stages,
         headline,
@@ -1064,16 +1225,14 @@ fn solo_unit(index: usize, agents: &[Hosted]) -> Unit {
                 ],
             )
         });
-    let repo = hosted
-        .pane
-        .and_then(|p| non_empty(p, "current_path"))
-        .and_then(repo_name)
-        .or_else(|| non_empty(hosted.agent, "cwd").and_then(repo_name));
+    let checkout = hosted.checkout();
     Unit {
         id: format!("agent:{}:{}", hosted.host.alias, hosted.session()),
         source: json!({"kind": "agent", "host": hosted.host.alias, "session_id": hosted.session()}),
+        runs: Vec::new(),
         title,
-        repo,
+        repo: checkout.as_ref().and_then(|(path, _)| repo_name(path)),
+        checkout_project: checkout.map(|(_, key)| key),
         lane,
         stages: vec![stage],
         headline: if hosted.status.needs_attention() {
@@ -1414,51 +1573,67 @@ const TEND_SERVICES: [&str; 4] = [
     "muxa:reply-wake",
 ];
 
+#[allow(clippy::struct_excessive_bools)] // facts read from the queue, each its own
 struct Decision {
     id: String,
+    authority: String,
     host: String,
     local: bool,
     system: bool,
     since: Option<OffsetDateTime>,
     repo: Option<String>,
+    project: Option<String>,
+    project_id: Option<String>,
     entry: Value,
     actionable: bool,
+    /// Declared FYI (`collaboration/fyi.rs`): information, not a decision.
+    /// Never counted as Your turn; listed in its own lane until seen.
+    fyi: bool,
     /// The asking agent as the board lists it (its pane and socket), when
     /// it is listed.
     asker: Option<Value>,
 }
 
+fn queue_actionable(entry: &Value, section: &Value) -> bool {
+    if section["local"] == true {
+        return true;
+    }
+    section["control"] == true
+        && match str_of(entry, "kind") {
+            Some("review") => section["decides_reviews"] == true,
+            Some("human_request") => {
+                str_of(entry, "from_session_id")
+                    != Some(crate::collaboration::start_failed::START_FAILED_SESSION)
+                    || section["recovers_starts"] == true
+            }
+            _ => false,
+        }
+}
+
+#[allow(clippy::too_many_lines)] // Two queue entry types share the same relay reconciliation.
 fn decisions(input: &BoardInput, agents: &[Hosted]) -> Vec<Decision> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
+    let mut positions: HashMap<String, usize> = HashMap::new();
+    let mut out: Vec<Decision> = Vec::new();
     for section in &input.decisions {
         let host = str_of(section, "alias").unwrap_or("").to_owned();
         let local = section
             .get("local")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let control = section
-            .get("control")
-            .and_then(Value::as_bool)
-            .unwrap_or(local);
-        let decides = section
-            .get("decides_reviews")
-            .and_then(Value::as_bool)
-            .unwrap_or(local);
         let items = section
             .pointer("/queue/items")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        for item in items {
-            let (id, since, system, actionable) = match str_of(&item, "kind") {
+        for mut item in items {
+            let actionable = queue_actionable(&item, section);
+            let (id, since, system) = match str_of(&item, "kind") {
                 Some("human_request") => (
                     format!("human:{host}:{}", str_of(&item, "request_id").unwrap_or("")),
                     parse_time(str_of(&item, "created_at")),
                     item.get("system").and_then(Value::as_bool) == Some(true)
                         || str_of(&item, "from_session_id")
                             .is_some_and(|s| TEND_SERVICES.contains(&s)),
-                    local || control,
                 ),
                 // Review ids are per host: another host's item is keyed by
                 // that host too, so one id on two hosts is two items.
@@ -1466,21 +1641,33 @@ fn decisions(input: &BoardInput, agents: &[Hosted]) -> Vec<Decision> {
                     format!("review:{}", str_of(&item, "id").unwrap_or("")),
                     parse_time(str_of(&item, "requested_at")),
                     false,
-                    true,
                 ),
                 Some("review") => (
                     format!("review:{host}:{}", str_of(&item, "id").unwrap_or("")),
                     parse_time(str_of(&item, "requested_at")),
                     false,
-                    control && decides,
                 ),
                 // Waiting agents are units already.
                 _ => continue,
             };
-            if !seen.insert(id.clone()) {
-                continue;
+            let node = input
+                .hosts
+                .iter()
+                .find(|h| h.alias == host)
+                .and_then(|h| h.node_id.as_deref())
+                .unwrap_or(&host);
+            let kind = str_of(&item, "kind").unwrap_or_default();
+            let item_id = str_of(&item, if kind == "review" { "id" } else { "request_id" })
+                .unwrap_or_default();
+            let authority = format!("{kind}:{node}:{item_id}");
+            if let Some(position) = positions.get(&authority) {
+                let prior = &out[*position];
+                if (item["generation"].as_u64(), actionable)
+                    <= (prior.entry["generation"].as_u64(), prior.actionable)
+                {
+                    continue;
+                }
             }
-            // The asker's checkout names the project (attachAskers).
             // The asker: who filed the question, or the session a result
             // is about (FleetDecision.askerSessionID).
             let asker = match str_of(&item, "kind") {
@@ -1495,21 +1682,60 @@ fn decisions(input: &BoardInput, agents: &[Hosted]) -> Vec<Decision> {
                     .iter()
                     .find(|h| h.host.alias == host && h.session() == session)
             });
-            let repo = asking
-                .and_then(|h| non_empty(h.agent, "cwd"))
-                .and_then(repo_name);
+            let checkout = asking.and_then(Hosted::checkout);
+            let repo = checkout.as_ref().and_then(|(path, _)| repo_name(path));
+            let project = match kind {
+                "review" => item
+                    .get("target")
+                    .filter(|target| str_of(target, "kind") == Some("work"))
+                    .and_then(|target| non_empty(target, "workspace")),
+                _ => non_empty(&item, "work_id").and_then(|_| non_empty(&item, "workspace_id")),
+            };
+            let project = project.map(str::to_owned).or_else(|| {
+                asking
+                    .and_then(Hosted::work_identity)
+                    .map(|(workspace, _)| workspace)
+            });
+            let project_id = project.clone().or_else(|| checkout.map(|(_, key)| key));
+            let project = project.or_else(|| repo.clone());
             let asker = asking.map(Hosted::reference);
-            out.push(Decision {
+            // Only what the asker declared; an older tendd sends no
+            // `attention`, and has no FYI.
+            let fyi = str_of(&item, "kind") == Some("human_request")
+                && str_of(&item, "attention") == Some("fyi")
+                && item.get("unanswerable").is_none();
+            if (local || section["node_id"].as_str() == Some(node))
+                && section["outside"] == true
+                && actionable
+                && !system
+                && !fyi
+                && item["kind"] == "human_request"
+                && !item["unanswerable"].is_object()
+                && item["generation"].is_u64()
+            {
+                item["can_wait_outside"] = json!(true);
+            }
+            let decision = Decision {
                 id,
+                authority: authority.clone(),
                 host: host.clone(),
                 local,
                 system,
                 since,
                 repo,
+                project,
+                project_id,
                 entry: item,
                 actionable,
+                fyi,
                 asker,
-            });
+            };
+            if let Some(position) = positions.get(&authority) {
+                out[*position] = decision;
+            } else {
+                positions.insert(authority, out.len());
+                out.push(decision);
+            }
         }
     }
     // Agents' questions and results first, tend's own after.
@@ -1519,12 +1745,115 @@ fn decisions(input: &BoardInput, agents: &[Hosted]) -> Vec<Decision> {
 
 // ---------------------------------------------------------------- board --
 
+fn waiting_entries(input: &BoardInput) -> HashMap<(&str, &str), &Value> {
+    input
+        .decisions
+        .iter()
+        .filter_map(|section| {
+            Some((
+                str_of(section, "alias")?,
+                section.pointer("/queue/items")?.as_array()?,
+            ))
+        })
+        .flat_map(|(host, items)| {
+            items.iter().filter_map(move |item| {
+                let session = str_of(item, "session_id")?;
+                (str_of(item, "kind") == Some("agent_waiting")).then_some(((host, session), item))
+            })
+        })
+        .collect()
+}
+
+fn turn_unit(
+    unit: &Unit,
+    agents: &[Hosted],
+    reviewed: Option<&HashSet<String>>,
+    now: OffsetDateTime,
+    approvals: &HashMap<&str, &Vec<Value>>,
+    waiting: &HashMap<(&str, &str), &Value>,
+) -> Option<Value> {
+    let live = |agent: &Hosted| {
+        agent.host.local || matches!(agent.host.state.as_str(), "online" | "degraded")
+    };
+    let focus = unit.focus.map(|i| &agents[i]);
+    if focus.is_some_and(|agent| !live(agent)) && !unit.agents.iter().any(|&i| live(&agents[i])) {
+        return None;
+    }
+    let mut item = unit_json(unit, agents, reviewed, now, approvals);
+    // A remote approval still categorizes the unit. Actionable card
+    // details stay in the existing local-only provider_approvals field.
+    let has_approval = unit.agents.iter().chain(&unit.helpers).any(|&i| {
+        let agent = &agents[i];
+        waiting
+            .get(&(agent.host.alias.as_str(), agent.session()))
+            .and_then(|entry| entry["provider_approvals"].as_array())
+            .is_some_and(|cards| !cards.is_empty())
+    });
+    if has_approval {
+        item["has_provider_approval"] = json!(true);
+    }
+    if let Some(entry) =
+        focus.and_then(|agent| waiting.get(&(agent.host.alias.as_str(), agent.session())))
+    {
+        item["scoped_waiting"] = (*entry).clone();
+    }
+    Some(item)
+}
+
+/// Only a standalone pane whose exact question episode was recorded when
+/// the ask was filed. Work, additional stages and permissions have their
+/// own actions. Ambiguous or legacy evidence leaves both cards visible.
+fn matching_question<'a>(unit: &Value, questions: &'a [Decision]) -> Option<&'a Decision> {
+    let wait = unit.get("scoped_waiting")?;
+    let pane = non_empty(wait, "pane")?;
+    let socket = non_empty(wait, "tmux_socket")?;
+    let session = non_empty(wait, "session_id")?;
+    let since = parse_time(str_of(wait, "since"))?;
+    let focus = &unit["focus"];
+    if unit["source"]["kind"] != "agent"
+        || unit["has_provider_approval"] == true
+        || unit["needs_account"] == true
+        || wait["state"] != "idle"
+        || focus["state"] != "idle"
+        || focus["session_id"] != session
+        || focus["pane"] != pane
+        || focus["socket"] != socket
+        || unit["agents"].as_array()?.len() != 1
+        || !unit["helpers"].as_array()?.is_empty()
+    {
+        return None;
+    }
+    let mut matches = questions.iter().filter(|q| {
+        !q.fyi
+            && !q.system
+            && focus["host"] == q.host
+            && q.entry["kind"] == "human_request"
+            && !q.entry["unanswerable"].is_object()
+            && q.entry["from_session_id"] == session
+            && q.entry["from_pane"] == pane
+            && q.entry["from_socket"] == socket
+            && parse_time(str_of(&q.entry, "source_wait_since")) == Some(since)
+    });
+    let question = matches.next()?;
+    matches.next().is_none().then_some(question)
+}
+
 fn unit_json(
     unit: &Unit,
     agents: &[Hosted],
     reviewed: Option<&HashSet<String>>,
     now: OffsetDateTime,
+    approvals: &HashMap<&str, &Vec<Value>>,
 ) -> Value {
+    let provider_approvals: Vec<&Value> = unit
+        .agents
+        .iter()
+        .chain(&unit.helpers)
+        .map(|i| &agents[*i])
+        .filter(|agent| agent.host.local)
+        .filter_map(|agent| approvals.get(agent.session()))
+        .flat_map(|cards| cards.iter())
+        .collect();
     let shown = if unit.lane == Lane::NeedsYou {
         unit.since
     } else {
@@ -1555,12 +1884,31 @@ fn unit_json(
     } else {
         Value::Null
     };
+    let needs_account = unit.lane == Lane::NeedsYou
+        && unit
+            .focus
+            .is_some_and(|i| matches!(agents[i].status, Status::Limited { covered: false }));
+    let authority = unit.focus.map(|i| {
+        let agent = &agents[i];
+        let node = agent.host.node_id.as_deref().unwrap_or(&agent.host.alias);
+        if unit.id.starts_with("work:") {
+            unit.id.clone()
+        } else {
+            format!("agent:{node}:{}", agent.session())
+        }
+    });
     json!({
         "type": "unit",
+        "needs_account": needs_account,
+        "authority": authority,
+        "provider_approvals": provider_approvals,
         "id": unit.id,
         "source": unit.source,
+        "runs": unit.runs,
         "title": unit.title,
         "repo": unit.repo,
+        "project": unit.project(),
+        "project_id": unit.project_id(),
         "lane": unit.lane,
         "stages": unit.stages,
         "headline": unit.headline,
@@ -1667,12 +2015,16 @@ fn decision_json(decision: &Decision) -> Value {
     json!({
         "type": "decision",
         "id": decision.id,
+        "authority": decision.authority,
         "host": decision.host,
         "local": decision.local,
         "system": decision.system,
         "repo": decision.repo,
+        "project": decision.project,
+        "project_id": decision.project_id,
         "since": format_time(decision.since),
         "actionable": decision.actionable,
+        "attention": if decision.fyi { "fyi" } else { "decide" },
         "asker": decision.asker,
         "entry": decision.entry,
     })
@@ -1803,6 +2155,8 @@ fn counts_json(
         "finished_shown": shown,
         "finished_older": older,
         "finished_stale": stale,
+        // One "Earlier" row: every unit whose last turn was over a day ago.
+        "finished_earlier": older + stale,
         "reviewed": set_aside,
         "coverage": if partial { "partial" } else { "complete" },
     })
@@ -1812,21 +2166,28 @@ fn counts_json(
 /// is, tend's own asks last in their own group.
 fn grouped(items: Vec<(Option<String>, bool, Value)>) -> Vec<Value> {
     let mut order: Vec<Option<String>> = Vec::new();
-    let mut groups: HashMap<Option<String>, Vec<Value>> = HashMap::new();
+    let mut groups: HashMap<Option<String>, (Option<String>, Vec<Value>)> = HashMap::new();
     let mut system = Vec::new();
     for (repo, is_system, item) in items {
         if is_system {
             system.push(item);
             continue;
         }
-        if !groups.contains_key(&repo) {
-            order.push(repo.clone());
-        }
-        groups.entry(repo).or_default().push(item);
+        let key = str_of(&item, "project_id")
+            .map(str::to_owned)
+            .or_else(|| repo.clone());
+        let (_, items) = groups.entry(key.clone()).or_insert_with(|| {
+            order.push(key);
+            (repo, Vec::new())
+        });
+        items.push(item);
     }
     let mut out: Vec<Value> = order
         .into_iter()
-        .map(|repo| json!({"project": repo, "system": false, "items": groups.remove(&repo).unwrap_or_default()}))
+        .filter_map(|key| {
+            let (label, items) = groups.remove(&key)?;
+            Some(json!({"project": label, "project_id": key, "system": false, "items": items}))
+        })
         .collect();
     if !system.is_empty() {
         out.push(json!({"project": null, "system": true, "items": system}));
@@ -1876,10 +2237,36 @@ fn backlog_json(input: &BoardInput, units: &[Unit]) -> Vec<Value> {
                 "priority": plan.get("priority"),
                 "pipeline": str_of(&plan, "pipeline"),
                 "external": str_of(&plan, "external"),
-                "project": non_empty(&plan, "cwd").and_then(repo_name),
+                "project": str_of(&identity, "workspace_id"),
             })
         })
         .collect()
+}
+
+fn project_activity(host: &BoardHost, agents: &[Hosted]) -> Value {
+    if !host.local && host.state != "online" {
+        return json!({"host": host.alias});
+    }
+    let scheduled = host.projects.scheduled.as_ref().map(|scheduled| {
+        let mut projects = scheduled.workspaces.clone();
+        for agent in agents.iter().filter(|agent| agent.host.alias == host.alias) {
+            let Some(events) = scheduled.agents.get(agent.session()) else {
+                continue;
+            };
+            let project = agent
+                .work_identity()
+                .map(|(workspace, _)| workspace)
+                .or_else(|| agent.checkout().map(|(_, project)| project));
+            if let Some(project) = project {
+                projects
+                    .entry(project)
+                    .or_default()
+                    .extend(events.iter().cloned());
+            }
+        }
+        projects
+    });
+    json!({"host": host.alias, "backlog": host.projects.backlog, "scheduled": scheduled})
 }
 
 /// One Your turn entry: system ask, wait start, original position,
@@ -1888,8 +2275,25 @@ type TurnEntry = (bool, Option<OffsetDateTime>, usize, Option<String>, Value);
 
 /// The whole board: lanes of units and decisions in the Mac's order,
 /// grouped by project, with each unit's fold flags and reviewed mark.
-#[allow(clippy::too_many_lines)] // FleetBoard.works + yourTurn + lanes, in that order
 pub fn build(input: &BoardInput) -> Value {
+    draft(input).finish(input.reviewed.as_ref())
+}
+
+/// The board's units, sorted into lanes, before the reviewed marks are
+/// known: a caller that looks the marks up by the finished units' keys
+/// ([`BoardDraft::finished_keys`]) finishes the same draft with them
+/// instead of building the board twice.
+pub struct BoardDraft<'a> {
+    input: &'a BoardInput,
+    now: OffsetDateTime,
+    agents: Vec<Hosted<'a>>,
+    units: Vec<Unit>,
+}
+
+/// Group and sort `input`'s agents into units: everything [`build`] does
+/// that does not depend on the reviewed marks.
+#[must_use]
+pub fn draft(input: &BoardInput) -> BoardDraft<'_> {
     let now = input.now.unwrap_or_else(OffsetDateTime::now_utc);
     let coverage = Coverage::new(input);
     let agents = hosted_agents(input, &coverage, now);
@@ -1913,7 +2317,7 @@ pub fn build(input: &BoardInput) -> Value {
     }
     let mut units = Vec::new();
     for group in &groups {
-        let mut unit = managed_unit(group, &agents);
+        let mut unit = managed_unit(group, &agents, input);
         let helpers: Vec<usize> = group
             .participants
             .iter()
@@ -1954,104 +2358,189 @@ pub fn build(input: &BoardInput) -> Value {
             by_time.then(a.id.cmp(&b.id))
         })
     });
-    let reviewed = input.reviewed.as_ref();
-    let decisions = decisions(input, &agents);
-    // Your turn: decisions and units, the longest wait first; tend's own
-    // asks after everything an agent asked; a decision first on a tie.
-    let mut turn: Vec<TurnEntry> = Vec::new();
-    for (position, decision) in decisions.iter().enumerate() {
-        turn.push((
-            decision.system,
-            decision.since,
-            position,
-            decision.repo.clone(),
-            decision_json(decision),
-        ));
+    BoardDraft {
+        input,
+        now,
+        agents,
+        units,
     }
-    let offset = decisions.len();
-    for (position, unit) in units
-        .iter()
-        .filter(|u| u.lane == Lane::NeedsYou)
-        .enumerate()
-    {
-        turn.push((
-            false,
-            unit.since,
-            offset + position,
-            unit.repo.clone(),
-            unit_json(unit, &agents, reviewed, now),
-        ));
-    }
-    turn.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-    // Questions nobody can answer (`subject_check_v1`) stay in the lane for
-    // older clients, which list them as before, but are not the person's
-    // turn: a client that knows them folds them into their own group.
-    let needs_count = turn
-        .iter()
-        .filter(|entry| entry.4.pointer("/entry/unanswerable").is_none())
-        .count();
-    let counts = counts_json(&turn, &units, reviewed, input, now);
-    let needs_you = grouped(
-        turn.into_iter()
-            .map(|(system, _, _, repo, item)| (repo, system, item))
-            .collect(),
-    );
-    let lane_of = |lane: Lane| {
-        let items: Vec<(Option<String>, bool, Value)> = units
+}
+
+impl BoardDraft<'_> {
+    /// The review keys of the finished units, to look their marks up: the
+    /// keys [`finished_keys`] reads from the built board.
+    #[must_use]
+    pub fn finished_keys(&self) -> Vec<String> {
+        self.units
             .iter()
-            .filter(|u| u.lane == lane)
-            .map(|u| (u.repo.clone(), false, unit_json(u, &agents, reviewed, now)))
+            .filter(|unit| unit.lane == Lane::Finished)
+            .map(|unit| review_key(&unit.id, &unit.revision))
+            .collect()
+    }
+
+    /// The whole board, with `reviewed` as the accepted review marks
+    /// (`None` when the review store could not be read).
+    #[must_use]
+    #[allow(clippy::too_many_lines)] // FleetBoard.works + yourTurn + lanes, in that order
+    pub fn finish(self, reviewed: Option<&HashSet<String>>) -> Value {
+        let BoardDraft {
+            input,
+            now,
+            agents,
+            units,
+        } = self;
+        let approvals: HashMap<&str, &Vec<Value>> = input
+            .decisions
+            .iter()
+            .filter(|section| section.get("local").and_then(Value::as_bool) == Some(true))
+            .filter_map(|section| section.pointer("/queue/items").and_then(Value::as_array))
+            .flatten()
+            .filter(|item| str_of(item, "kind") == Some("agent_waiting"))
+            .filter_map(|item| {
+                Some((
+                    str_of(item, "session_id")?,
+                    item.get("provider_approvals")?.as_array()?,
+                ))
+            })
             .collect();
-        let count = items.len();
-        json!({"count": count, "groups": grouped(items)})
-    };
-    let mut projects: Vec<String> = units
-        .iter()
-        .filter_map(|u| u.repo.clone())
-        .chain(decisions.iter().filter_map(|d| d.repo.clone()))
-        .collect();
-    projects.sort();
-    projects.dedup();
-    json!({
-        "generated_at": format_time(Some(now)),
-        "hosts": input.hosts.iter().map(|h| json!({
-            "alias": h.alias, "local": h.local, "state": h.state, "error": h.error,
-            "mode": h.mode, "tend_version": h.tend_version,
-        })).collect::<Vec<_>>(),
-        "lanes": {
-            "needs_you": {"count": needs_count, "groups": needs_you},
-            "running": lane_of(Lane::Running),
-            "finished": lane_of(Lane::Finished),
-        },
-        "backlog": backlog_json(input, &units),
-        "projects": projects,
-        "reviewed_marks": input.reviewed.is_some(),
-        // The numbers every client shows, one meaning each (PARITY P3,
-        // apps/shared/Design/COUNTS.md): a lane header says its count and
-        // the badge says `your_turn`.
-        "counts": counts,
-        // What each host's queue covers and could not read, so a client can
-        // tell an empty Your turn from one it could not see.
-        "decision_hosts": input.decisions.iter().map(|section| json!({
-            "alias": section.get("alias"),
-            "local": section.get("local"),
-            "control": section.get("control"),
-            "decides_reviews": section.get("decides_reviews"),
-            "approval_dashboard": section.get("approval_dashboard"),
-            "covers": section.get("covers"),
-            "truncated": section.pointer("/queue/truncated"),
-            "unavailable": section.get("unavailable"),
-            // `subject_check_v1`: folded questions can be kept here, and
-            // closed while `[review] close_unanswerable` is on; their exact
-            // count even when the list was cut.
-            "subject_check": section.get("subject_check"),
-            "close_unanswerable": section.get("close_unanswerable"),
-            // Another host's: why Keep or Close all cannot be sent there.
-            "unanswerable_note": section.get("unanswerable_note"),
-            "unanswerable_count": section.pointer("/queue/unanswerable_count"),
-        })).collect::<Vec<_>>(),
-        "agent_count": agents.len(),
-    })
+        let scoped_waiting = waiting_entries(input);
+        let decisions = decisions(input, &agents);
+        // FYIs are not the person's turn: their own lane, oldest first, until
+        // the person marks each seen (C1-A, apps/shared/Design/COUNTS.md).
+        let fyi_items: Vec<(Option<String>, bool, Value)> = decisions
+            .iter()
+            .filter(|d| d.fyi)
+            .map(|d| (d.project.clone(), d.system, decision_json(d)))
+            .collect();
+        // Your turn: decisions and units, the longest wait first; tend's own
+        // asks after everything an agent asked; a decision first on a tie.
+        let mut turn: Vec<TurnEntry> = Vec::new();
+        for (position, decision) in decisions.iter().enumerate().filter(|(_, d)| !d.fyi) {
+            turn.push((
+                decision.system,
+                decision.since,
+                position,
+                decision.project.clone(),
+                decision_json(decision),
+            ));
+        }
+        let offset = decisions.len();
+        for (position, unit) in units
+            .iter()
+            .filter(|u| u.lane == Lane::NeedsYou)
+            .enumerate()
+        {
+            let Some(item) = turn_unit(unit, &agents, reviewed, now, &approvals, &scoped_waiting)
+            else {
+                continue;
+            };
+            if let Some(question) = matching_question(&item, &decisions) {
+                if let Some(row) = turn.iter_mut().find(|row| row.4["id"] == question.id) {
+                    row.4["folded_wait"] = item["scoped_waiting"].clone();
+                    continue;
+                }
+            }
+            turn.push((
+                false,
+                unit.since,
+                offset + position,
+                unit.project().map(str::to_owned),
+                item,
+            ));
+        }
+        turn.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        // Questions nobody can answer (`subject_check_v1`) stay in the lane for
+        // older clients, which list them as before, but are not the person's
+        // turn: a client that knows them folds them into their own group.
+        let needs_count = turn
+            .iter()
+            .filter(|entry| entry.4.pointer("/entry/unanswerable").is_none())
+            .count();
+        let mut counts = counts_json(&turn, &units, reviewed, input, now);
+        counts["fyi"] = json!(fyi_items.len());
+        let fyi_lane = json!({"count": fyi_items.len(), "groups": grouped(fyi_items)});
+        let needs_you = grouped(
+            turn.into_iter()
+                .map(|(system, _, _, repo, item)| (repo, system, item))
+                .collect(),
+        );
+        let lane_of = |lane: Lane| {
+            let items: Vec<(Option<String>, bool, Value)> = units
+                .iter()
+                .filter(|u| u.lane == lane)
+                .map(|u| {
+                    (
+                        u.project().map(str::to_owned),
+                        false,
+                        unit_json(u, &agents, reviewed, now, &approvals),
+                    )
+                })
+                .collect();
+            let count = items.len();
+            json!({"count": count, "groups": grouped(items)})
+        };
+        let backlog = backlog_json(input, &units);
+        let mut projects: Vec<String> = units
+            .iter()
+            .filter_map(Unit::project)
+            .chain(decisions.iter().filter_map(|d| d.project.as_deref()))
+            .chain(
+                backlog
+                    .iter()
+                    .chain(&input.scheduled)
+                    .filter_map(|item| non_empty(item, "project")),
+            )
+            .map(str::to_owned)
+            .collect();
+        projects.sort();
+        projects.dedup();
+        json!({
+            "generated_at": format_time(Some(now)),
+            "hosts": input.hosts.iter().map(|h| json!({
+                "alias": h.alias, "local": h.local, "state": h.state, "error": h.error,
+                "mode": h.mode, "tend_version": h.tend_version,
+            })).collect::<Vec<_>>(),
+            "lanes": {
+                "needs_you": {"count": needs_count, "groups": needs_you},
+                // Declared FYIs, outside Your turn and its number.
+                "fyi": fyi_lane,
+                "running": lane_of(Lane::Running),
+                "finished": lane_of(Lane::Finished),
+            },
+            "backlog": backlog,
+            "scheduled": input.scheduled,
+            "project_activity": input.hosts.iter().map(|host| project_activity(host, &agents)).collect::<Vec<_>>(),
+            "projects": projects,
+            "reviewed_marks": reviewed.is_some(),
+            // The numbers every client shows, one meaning each (PARITY P3,
+            // apps/shared/Design/COUNTS.md): a lane header says its count and
+            // the badge says `your_turn`.
+            "counts": counts,
+            // What each host's queue covers and could not read, so a client can
+            // tell an empty Your turn from one it could not see.
+            "decision_hosts": input.decisions.iter().map(|section| json!({
+                "alias": section.get("alias"),
+                "node_id": section.get("node_id"),
+                "local": section.get("local"),
+                "control": section.get("control"),
+                "decides_reviews": section.get("decides_reviews"),
+                "approval_dashboard": section.get("approval_dashboard"),
+                "covers": section.get("covers"),
+                "turn_people": section.pointer("/queue/turn_people"),
+                "truncated": section.pointer("/queue/truncated"),
+                "unavailable": section.get("unavailable"),
+                // `subject_check_v1`: folded questions can be kept here, and
+                // closed while `[review] close_unanswerable` is on; their exact
+                // count even when the list was cut.
+                "subject_check": section.get("subject_check"),
+                "close_unanswerable": section.get("close_unanswerable"),
+                // Another host's: why Keep or Close all cannot be sent there.
+                "unanswerable_note": section.get("unanswerable_note"),
+                "unanswerable_count": section.pointer("/queue/unanswerable_count"),
+            })).collect::<Vec<_>>(),
+            "agent_count": agents.len(),
+        })
+    }
 }
 
 /// The review keys of the board's finished units, to look their marks up.
@@ -2103,6 +2592,7 @@ pub fn host_from_snapshot(snapshot: &Value) -> BoardHost {
     };
     BoardHost {
         alias: str_of(snapshot, "alias").unwrap_or("").to_owned(),
+        node_id: str_of(snapshot, "node_id").map(str::to_owned),
         local: snapshot
             .get("local")
             .and_then(Value::as_bool)
@@ -2113,9 +2603,20 @@ pub fn host_from_snapshot(snapshot: &Value) -> BoardHost {
         tend_version: str_of(snapshot, "tend_version").map(str::to_owned),
         agents: list("agents"),
         panes: list("panes"),
+        projects: serde_json::from_value(remote["projects"].clone()).unwrap_or_default(),
     }
 }
 
+pub mod dismiss;
+#[cfg(feature = "dashboard")]
+mod later;
+pub mod triage;
+#[cfg(feature = "dashboard")]
+pub(crate) use later::{cards, queue_counts, scope_queue};
+#[cfg(feature = "dashboard")]
+pub use later::{turn_summary, LaterChoice, LaterRequest};
+mod observation;
+pub use observation::{backlog_events, checkout_roots, scheduled_events, ProjectObservation};
 mod sources;
 pub use sources::{accepted, HomeSources, BOARD_REUSE};
 

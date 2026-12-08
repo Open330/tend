@@ -41,7 +41,7 @@ struct FleetReviewView: View {
             header
             Divider()
             if showsHistory {
-                FleetDecisionHistoryView(feed: feed) { [client = model.client] in
+                FleetDecisionHistoryView(feed: feed, model: model) { [client = model.client] in
                     await feed.loadHistory(client, force: true)
                 }
             } else {
@@ -138,6 +138,8 @@ struct FleetReviewView: View {
             }
             .buttonStyle(.tendGhost)
             .help("What you already decided, newest first")
+            MacUsageGuideButton(title: "Review help", topic: "decisions")
+                .buttonStyle(.link)
             Button("Done") { dismiss() }
                 .keyboardShortcut(.cancelAction)
         }
@@ -168,7 +170,7 @@ enum FleetReviewKey: Equatable {
     case looksGood, later, sendBack, open, next, previous
 
     /// Home-row keys first, as mail clients and vim use them: E (done) or
-    /// L (right) Looks Good, H (left) Later, J/K next and previous, R Send
+    /// L (right) Mark reviewed, H (left) Later, J/K next and previous, R Send
     /// Back, O or Return Open. The arrows and Space do the same.
     static func from(keyCode: UInt16, characters: String?) -> FleetReviewKey? {
         switch keyCode {
@@ -327,7 +329,7 @@ struct FleetReviewDetail: View {
     }
 }
 
-/// Looks Good, Later, Send Back and Open, with their keys.
+/// Mark reviewed, Later, Send feedback and Open, with their keys.
 private struct FleetReviewButtons: View {
     let work: FleetWork
     let actions: FleetReviewActions
@@ -336,7 +338,7 @@ private struct FleetReviewButtons: View {
     var body: some View {
         HStack(spacing: 10) {
             button("Later", systemImage: "arrow.left", hint: "H") { actions.later(work) }
-            button("Send Back", systemImage: "arrow.uturn.down", hint: "R") { sendingBack.toggle() }
+            button("Send feedback", systemImage: "arrow.uturn.down", hint: "R") { sendingBack.toggle() }
             if let focus = work.focus {
                 button("Open", systemImage: "arrow.up.forward.square", hint: "O") { actions.open(focus) }
             }
@@ -345,7 +347,7 @@ private struct FleetReviewButtons: View {
                 actions.looksGood(work)
             } label: {
                 HStack(spacing: 6) {
-                    Label("Looks Good", systemImage: "checkmark")
+                    Label("Mark reviewed", systemImage: "checkmark")
                     Text(verbatim: "E").font(TendType.meta).opacity(0.75)
                 }
             }
@@ -364,7 +366,7 @@ private struct FleetReviewButtons: View {
     }
 }
 
-/// The reply that sends a result back, when Send Back is open.
+/// The reply that sends a result back, when Send feedback is open.
 private struct FleetReviewSendBack: View {
     let work: FleetWork
     let actions: FleetReviewActions
@@ -373,7 +375,7 @@ private struct FleetReviewSendBack: View {
         if FleetBoard.replyTarget(for: work) != nil {
             FleetReplyField(work: work, draft: actions.draft(work.id), submit: { actions.submit(work.id) })
         } else {
-            Text("This agent is not at its prompt; open it to send it back.")
+            Text("This agent is not at its prompt; open it to send feedback.")
                 .font(TendType.meta)
                 .foregroundStyle(.secondary)
         }
@@ -397,7 +399,7 @@ private struct FleetReviewCards: View {
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
                     Spacer()
-                    Text("E Looks Good   H Later   R Send Back   O Open")
+                    Text("E Mark reviewed   H Later   R Send feedback   O Open")
                         .font(TendType.meta)
                         .foregroundStyle(.secondary)
                 }
@@ -455,13 +457,13 @@ private struct FleetReviewCards: View {
     @ViewBuilder
     private var stamp: some View {
         if offset > 40 {
-            Label("Looks Good", systemImage: "checkmark").foregroundStyle(.green).padding(16)
+            Label("Mark reviewed", systemImage: "checkmark").foregroundStyle(.green).padding(16)
         } else if offset < -40 {
             Label("Later", systemImage: "clock").foregroundStyle(.orange).padding(16)
         }
     }
 
-    /// Swipe right for Looks Good, left for Later; a short drag springs back.
+    /// Swipe right for Mark reviewed, left for Later; a short drag springs back.
     private func swipe(_ work: FleetWork) -> some Gesture {
         DragGesture(minimumDistance: 20)
             .onChanged { offset = $0.translation.width }
@@ -514,7 +516,7 @@ private struct FleetReviewInbox: View {
                     if confirmingAll {
                         Text("Mark all \(queue.count) reviewed?")
                             .font(TendType.meta)
-                        Button("Mark All") {
+                        Button("Mark all") {
                             queue.forEach(actions.looksGood)
                             confirmingAll = false
                         }
@@ -522,7 +524,7 @@ private struct FleetReviewInbox: View {
                         Button("Cancel") { confirmingAll = false }
                             .controlSize(.small)
                     } else {
-                        Button("Mark All Reviewed…") { confirmingAll = true }
+                        Button("Mark all reviewed…") { confirmingAll = true }
                             .buttonStyle(.tendGhost)
                             .controlSize(.small)
                     }
@@ -636,7 +638,7 @@ private struct FleetReviewDigest: View {
                                         .controlSize(.small)
                                         .help("Write one reply; tend's Ask provider turns it into a message for each agent")
                                 }
-                                Button("Mark Project Reviewed") { group.works.forEach(actions.looksGood) }
+                                Button("Mark project reviewed") { group.works.forEach(actions.looksGood) }
                                     .buttonStyle(.tendGhost)
                                     .controlSize(.small)
                             }
@@ -657,7 +659,7 @@ private struct FleetReviewDigest: View {
                         .buttonStyle(.tendGhost)
                         .controlSize(.small)
                     Spacer()
-                    Button("Mark Reviewed") {
+                    Button("Mark reviewed") {
                         selection.forEach(actions.looksGood)
                         selected = []
                     }
@@ -743,6 +745,7 @@ private struct FleetReviewDigest: View {
                 ))
                 .toggleStyle(.checkbox)
                 .labelsHidden()
+                .accessibilityLabel(Text(verbatim: work.title))
                 .help("Select to reply to several at once")
                 VStack(alignment: .leading, spacing: 2) {
                     Text(work.title)
@@ -766,7 +769,7 @@ private struct FleetReviewDigest: View {
                     Image(systemName: "checkmark.circle")
                 }
                 .buttonStyle(.tendGhost)
-                .help("Looks Good")
+                .help("Mark reviewed")
                 Button {
                     expandedID = expandedID == work.id ? nil : work.id
                 } label: {

@@ -45,7 +45,8 @@ use tend::screen::{AgentManifest, ManifestSet, ScreenState};
 use tend::state::SYNTHETIC_SESSION_PREFIX;
 use tend::tmux::PaneInfo;
 use tend::{
-    AgentId, AgentKind, AgentState, Config, HostKind, PaneBackend, SharedBackend, SharedStore,
+    AgentEvent, AgentId, AgentKind, AgentState, Config, HostKind, PaneBackend, SharedBackend,
+    SharedStore,
 };
 use time::OffsetDateTime;
 use tokio::sync::broadcast;
@@ -123,6 +124,50 @@ fn observable_hook_owners(occupants: &[tend::Agent]) -> (Option<tend::Agent>, Op
     (owner(AgentKind::Codex), owner(AgentKind::ClaudeCode))
 }
 
+/// Read a named startup menu or the manifest's general state rules.
+fn classify_capture(
+    manifest: &AgentManifest,
+    raw: &str,
+) -> Option<(ScreenState, Option<&'static str>)> {
+    let prepared = tend::screen::prepare_capture(raw, CAPTURE_TAIL_LINES);
+    if let Some(message) = tend::discovery::classify_command(&manifest.name)
+        .and_then(|kind| tend::worker_startup::operator_startup_prompt(kind, &prepared))
+    {
+        return Some((ScreenState::Blocked, Some(message)));
+    }
+    manifest.classify(&prepared).map(|state| (state, None))
+}
+
+fn attention_events(
+    id: AgentId,
+    owner_state: AgentState,
+    (state, startup_message): (ScreenState, Option<&'static str>),
+    name: &str,
+    occupants: &[tend::Agent],
+) -> Vec<AgentEvent> {
+    let at = OffsetDateTime::now_utc();
+    if let Some(message) = startup_message.filter(|_| {
+        occupants.iter().any(|agent| {
+            agent.session_id == id.session_id && synthetic::awaiting_provider_setup(agent)
+        })
+    }) {
+        return vec![AgentEvent::NotificationFired {
+            id,
+            level: tend::event::NotificationLevel::NeedsInput,
+            message: message.to_owned(),
+            at,
+        }];
+    }
+    synthetic::attention_refinement_events(
+        id,
+        owner_state,
+        to_synthetic(state),
+        name,
+        startup_message.map(str::to_owned),
+        at,
+    )
+}
+
 /// Whether a synthetic row on the pane already shows `screen`. `last_state`
 /// remembers what we last classified, not what the registry holds now: other
 /// writers move a synthetic row behind our back — the reconciler's stale sweep
@@ -188,7 +233,7 @@ struct ScreenDetector {
     /// pane id → last classified state. A capture that classifies to the same
     /// state is a no-op; a classification of `None` (unknown screen) leaves the
     /// entry untouched — the "unknown transitions are dropped" rule.
-    last_state: HashMap<String, ScreenState>,
+    last_state: HashMap<String, (ScreenState, Option<&'static str>)>,
     /// Panes we currently own a synthetic row for. When a tracked pane stops
     /// being a candidate (its foreground command changed away from the agent),
     /// its synthetic row is stopped so it doesn't freeze.
@@ -458,17 +503,14 @@ impl ScreenDetector {
             return recap_changed;
         }
 
-        let prepared = tend::screen::prepare_capture(&raw, CAPTURE_TAIL_LINES);
-
         // `None` = unknown screen → keep previous state, no change.
-        let Some(state) = manifest.classify(&prepared) else {
+        let Some(observation @ (state, startup_message)) = classify_capture(manifest, &raw) else {
             return recap_changed;
         };
-
-        if self.already_applied(&pane_id, state, &ownership, &occupants) {
-            return recap_changed; // no state change since last capture
+        if self.already_applied(&pane_id, observation, &ownership, &occupants) {
+            return recap_changed; // no state or message change since last capture
         }
-        self.last_state.insert(pane_id.clone(), state);
+        self.last_state.insert(pane_id.clone(), observation);
 
         if let synthetic::PaneOwnership::AttentionBlind {
             id,
@@ -479,14 +521,7 @@ impl ScreenDetector {
             // gets the attention signal ONLY — applied to the real row, and
             // never tracked: `tracked` drives the stop-sweep, and a real row is
             // not ours to stop.
-            let events = synthetic::attention_refinement_events(
-                id,
-                owner_state,
-                to_synthetic(state),
-                &manifest.name,
-                None,
-                OffsetDateTime::now_utc(),
-            );
+            let events = attention_events(id, owner_state, observation, &manifest.name, &occupants);
             if events.is_empty() {
                 return recap_changed;
             }
@@ -507,7 +542,7 @@ impl ScreenDetector {
             id,
             to_synthetic(state),
             &manifest.name,
-            None,
+            startup_message.map(str::to_owned),
             OffsetDateTime::now_utc(),
         );
         synthetic::apply_if_unowned(&self.store, &pane_id, &events, StateSource::Screen).await;
@@ -522,13 +557,18 @@ impl ScreenDetector {
     fn already_applied(
         &self,
         pane_id: &str,
-        state: ScreenState,
+        observation: (ScreenState, Option<&'static str>),
         ownership: &synthetic::PaneOwnership,
         occupants: &[tend::Agent],
     ) -> bool {
-        self.last_state.get(pane_id) == Some(&state)
+        self.last_state.get(pane_id) == Some(&observation)
             && (matches!(ownership, synthetic::PaneOwnership::AttentionBlind { .. })
-                || synthetic_row_shows(occupants, state))
+                || synthetic_row_shows(occupants, observation.0))
+            && observation.1.is_none_or(|message| {
+                occupants
+                    .iter()
+                    .any(|agent| agent.last_notification.as_deref() == Some(message))
+            })
     }
 
     async fn observe_claude_idle(
@@ -841,14 +881,18 @@ mod tests {
     /// manifest, and the fresh hooked row must still be refinable.
     #[tokio::test]
     async fn startup_gates_are_detected_on_panes_running_as_node() {
-        for (kind, screen) in [
+        for (kind, screen, composer, provider) in [
             (
                 AgentKind::Codex,
-                "  Do you trust this folder?\n› 1. Yes, continue\n  2. No, quit\n",
+                "  Folder access\n  Trust this folder?\n› 1. Trust and continue\n  2. Back to Agent Command Center\n  enter continue · esc back",
+                "› Ask Codex to do anything",
+                "Codex",
             ),
             (
                 AgentKind::ClaudeCode,
                 " ❯ No, exit\n   Yes, I trust this folder\n Enter to confirm · Esc to cancel",
+                "❯ ",
+                "Claude",
             ),
         ] {
             let captures = Arc::new(Mutex::new(HashMap::new()));
@@ -888,6 +932,12 @@ mod tests {
                 AgentState::WaitingInput,
                 "a pane sitting on the trust gate is waiting on the operator",
             );
+            assert_eq!(rows[0].last_notification.as_deref(), Some(
+                format!("{provider} is asking you to trust this folder — open the agent to answer").as_str()
+            ));
+            captures.lock().unwrap().insert("%1".into(), composer.into());
+            assert_eq!(det.run_tick().await, 1, "a real composer clears the setup wait");
+            assert_eq!(store.by_pane("%1").await[0].state, AgentState::Idle);
             assert!(
                 !det.tracked.contains("%1"),
                 "a real row is not ours to stop-sweep",

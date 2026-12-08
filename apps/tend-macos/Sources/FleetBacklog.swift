@@ -35,6 +35,27 @@ struct TendWorkRecord: Decodable, Hashable, Identifiable, Sendable {
         let prompt: String?
         let external: String?
         let priority: Int?
+        /// Where a task started (Task contract `WorkPlan.checkout`); nil on
+        /// older Work and on a shape this app cannot read.
+        var checkout: TendTaskCheckout? = nil
+        /// A checkout was recorded in a shape this app cannot read: not the
+        /// same as none.
+        var checkoutUnreadable = false
+
+        private enum CodingKeys: String, CodingKey { case cwd, pipeline, prompt, external, priority, checkout }
+
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            cwd = try values.decodeIfPresent(String.self, forKey: .cwd)
+            pipeline = try values.decodeIfPresent(String.self, forKey: .pipeline)
+            prompt = try values.decodeIfPresent(String.self, forKey: .prompt)
+            external = try values.decodeIfPresent(String.self, forKey: .external)
+            priority = try values.decodeIfPresent(Int.self, forKey: .priority)
+            if values.contains(.checkout), (try? values.decodeNil(forKey: .checkout)) != true {
+                checkout = try? values.decode(TendTaskCheckout.self, forKey: .checkout)
+                checkoutUnreadable = checkout == nil
+            }
+        }
     }
 
     let identity: TendWorkIdentity
@@ -43,8 +64,7 @@ struct TendWorkRecord: Decodable, Hashable, Identifiable, Sendable {
 
     var id: String { identity.id }
 
-    /// The project its plan starts in, as Home's project filter names it.
-    var project: String? { plan?.cwd.map { ($0 as NSString).lastPathComponent } }
+    var project: String { identity.workspaceID }
 
     var title: String {
         metadata.title?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank ?? identity.workID
@@ -56,6 +76,30 @@ struct TendWorkRecord: Decodable, Hashable, Identifiable, Sendable {
         [metadata.goal, metadata.nextAction, plan?.prompt]
             .compactMap { $0?.split(whereSeparator: \.isNewline).first.map(String.init)?.trimmingCharacters(in: .whitespaces) }
             .first { !$0.isEmpty }
+    }
+}
+
+/// A task's checkout record (Task contract `WorkPlan.checkout`).
+struct TendTaskCheckout: Decodable, Hashable, Sendable {
+    /// `checkout` or `worktree`.
+    let mode: String?
+    /// The directory the agent runs in.
+    let path: String
+    let branch: String?
+    let baseCommit: String?
+    /// A commit of the whole tree at start: Changes are counted from it.
+    let startSnapshot: String?
+
+    enum CodingKeys: String, CodingKey {
+        case mode, path, branch
+        case baseCommit = "base_commit"
+        case startSnapshot = "start_snapshot"
+    }
+
+    /// Where the task page counts changes from, when the record says.
+    var start: TaskStart? {
+        guard let startSnapshot, TendRevisionSpec.isCommitSHA(startSnapshot), path.hasPrefix("/") else { return nil }
+        return TaskStart(snapshot: startSnapshot, path: path, branch: branch)
     }
 }
 
@@ -91,7 +135,7 @@ final class FleetBacklogFeed: ObservableObject {
             if self.records != records { self.records = records }
             if problem != nil { problem = nil }
         } catch {
-            let problem = String(localized: "Could not read the backlog: \(error.localizedDescription)")
+            let problem = String(localized: "Could not read planned tasks: \(error.localizedDescription)")
             if self.problem != problem { self.problem = problem }
         }
     }
@@ -137,14 +181,14 @@ struct FleetBacklogColumn: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text("Backlog")
+                Text("Planned")
                     .font(TendType.section)
                 Text("\(records.count)")
                     .font(TendType.detail.weight(.semibold))
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 4)
-                Text("Planned, not started")
+                Text("Start manually")
                     .font(TendType.meta)
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
@@ -202,7 +246,7 @@ struct FleetBacklogCard: View {
                         .padding(.vertical, 1)
                         .background(Color.secondary.opacity(0.15), in: Capsule())
                         .foregroundStyle(.secondary)
-                        .help(String(localized: "Backlog priority: lower starts first"))
+                        .help(String(localized: "Task priority: lower starts first"))
                 }
             }
             if let line = record.line {
@@ -213,7 +257,7 @@ struct FleetBacklogCard: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             HStack(spacing: 6) {
-                Text(verbatim: [record.identity.workspaceID, record.plan?.pipeline, record.plan?.external]
+                Text(verbatim: [String(localized: "Project · \(record.project)"), record.plan?.pipeline, record.plan?.external]
                     .compactMap { $0 }.joined(separator: " · "))
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -229,7 +273,7 @@ struct FleetBacklogCard: View {
                 }
                 .buttonStyle(.tendSecondary)
                 .disabled(busy)
-                .help(String(localized: "Start this Work from its plan (tend work up)"))
+                .help(String(localized: "Start this task from its plan (tend work up)"))
             }
             .font(TendType.meta)
             .foregroundStyle(.tertiary)

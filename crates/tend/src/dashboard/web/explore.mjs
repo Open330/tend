@@ -60,13 +60,13 @@ export function mountExplore(root, deps) {
   const sidebar = el("aside", "ex-side");
   const viewer = el("section", "ex-view");
 
-  /// Panes | Messages, in both views' headers.
+  /// Watch | Messages, in both views' headers.
   function modeSwitch(current) {
     const box = el("div", "seg ex-mode");
     box.setAttribute("role", "radiogroup");
     box.setAttribute("aria-label", S.exploreMode);
     for (const mode of ["panes", "messages"]) {
-      const option = el("button", null, S[mode]);
+      const option = el("button", null, mode === "panes" ? S.watch : S.messages);
       option.type = "button";
       option.setAttribute("role", "radio");
       option.dataset.mode = mode;
@@ -264,6 +264,11 @@ export function mountExplore(root, deps) {
       return;
     }
     const nodes = [];
+    if (model.earlierSessions > 0) {
+      const note = el("div", "ex-empty", S.exploreIdleSessions(model.earlierSessions));
+      note.title = S.exploreIdleHelp;
+      nodes.push(note);
+    }
     if (model.attention.length && view.grouping === "host") {
       nodes.push(el("div", "ex-group attention", `${S.needsAttention} · ${model.attention.length}`));
       nodes.push(...model.attention.slice(0, PINNED_ATTENTION_LIMIT).map(row));

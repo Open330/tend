@@ -33,6 +33,7 @@ time = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
+which = "7"
 # Renders a native session's raw output into the screen startup checks read.
 vt100 = "0.15"
 
@@ -44,7 +45,7 @@ sysinfo = { version = "0.37.2", default-features = false, features = ["system"] 
 
 [target.'cfg(unix)'.dependencies]
 # Kill a timed-out command's whole process group (`subprocess`).
-nix = { version = "0.29", features = ["signal"] }
+nix = { version = "0.29", features = ["signal", "user"] }
 
 [dev-dependencies]
 tempfile = "3"

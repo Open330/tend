@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildBoard, cantAnswerGroup, evidenceChip, fromServerBoard, groupByProject, hostHue, isPaneless, lastTurn, needsAttention, productOf, TEND_PROJECT } from "../src/dashboard/web/home-board.mjs";
+import { buildBoard, cantAnswerGroup, evidenceChip, fromServerBoard, groupByProject, hostHue, isPaneless, lastTurn, needsAttention, productOf, seenPayload, taskOf, TEND_PROJECT, turnCategory } from "../src/dashboard/web/home-board.mjs";
 
 const fixtures = join(dirname(fileURLToPath(import.meta.url)), "../../../apps/shared/Fixtures");
 const load = (name) => JSON.parse(readFileSync(join(fixtures, name), "utf8"));
@@ -37,6 +37,30 @@ const fleet = {
     { alias: "mini", local: false, state: "offline", error: "ssh timed out", remote: null },
   ],
 };
+
+test("a remote provider approval is categorized without exposing approval buttons", () => {
+  const queue = { hosts: [{ alias: "mini", local: false, queue: { items: [
+    { kind: "agent_waiting", session_id: "approval", state: "waiting_choice", provider_approvals: [{ id: "p1" }] },
+    { kind: "agent_waiting", session_id: "question", state: "waiting_choice" },
+  ] } }] };
+  const canonical = {
+    hosts: [{ alias: "mini", local: false, state: "online" }],
+    lanes: {
+      needs_you: { groups: [{ items: [
+        { type: "unit", id: "mini:approval", lane: "needs_you", has_provider_approval: true, host_aliases: ["mini"] },
+        { type: "unit", id: "mini:question", lane: "needs_you", host_aliases: ["mini"], focus: { host: "mini", state: "waiting_choice" } },
+      ] }] },
+    },
+  };
+  for (const board of [buildBoard({ decisions: queue, now: NOW }), fromServerBoard(canonical, { now: NOW })]) {
+    const cards = board.lanes.needsYou.groups.flatMap((group) => group.units);
+    const approval = cards.find((card) => card.id === "mini:approval");
+    const question = cards.find((card) => card.id === "mini:question");
+    assert.equal(turnCategory(approval), "approvals");
+    assert.equal(turnCategory(question), "questions");
+    assert.deepEqual(approval.providerApprovals, []);
+  }
+});
 
 test("lanes: the queue in Your turn, working agents in progress, idle ones finished", () => {
   const board = buildBoard({ decisions, fleet, now: NOW });
@@ -106,13 +130,20 @@ test("remote cards: observe-only hosts cannot act; results only where the host d
   assert.ok(units.every((u) => u !== null));
 });
 
-test("history lands in Finished with what was decided", () => {
+test("Recent activity distinguishes decisions from acknowledgements and feedback", () => {
   const history = load("decisions-history.json");
+  const accepted = history.history.items.find((item) => item.kind === "review" && item.disposition?.kind === "accepted");
+  history.history.items.push(
+    { ...accepted, id: "rv_ack", idempotency_key: "home:mark" },
+    { ...accepted, id: "rv_feedback", idempotency_key: "home-sendback:reply", disposition: { ...accepted.disposition, kind: "returned" } },
+  );
   const board = buildBoard({ history: { hosts: [{ alias: "local", local: true, history: history.history }] }, now: Date.parse("2026-11-15T09:00:00Z"), window: 365 * 86400_000 });
   const decided = board.lanes.finished.groups.flatMap((g) => g.units).filter((u) => u.type === "decided");
   assert.ok(decided.length >= 2);
   assert.ok(decided.some((u) => u.outcome === "accepted"));
   assert.ok(decided.some((u) => u.outcome === "answered"));
+  assert.ok(decided.some((u) => u.outcome === "reviewed"));
+  assert.ok(decided.some((u) => u.outcome === "feedbackSent"));
 });
 
 test("filters narrow every lane to one host or project", () => {
@@ -305,7 +336,7 @@ test("an older daemon's board still says N of M under a filter, and partial from
   assert.equal(board.partial, true, "a cut queue: not all there is");
 });
 
-test("finished: age is the last turn, and over a week folds into its own row", () => {
+test("finished: age is the last turn, and everything idle over a day is one Earlier row", () => {
   const now = Date.parse("2026-11-26T09:00:00Z");
   const ago = (h) => new Date(now - h * 3600_000).toISOString();
   const idle = (id, turnHoursAgo) => ({
@@ -316,8 +347,9 @@ test("finished: age is the last turn, and over a week folds into its own row", (
   const fleet = { hosts: [{ alias: "mba", local: true, remote: { agents: [idle("1", 1), idle("2", 72), idle("3", 24 * 20)], panes: [] } }] };
   const board = buildBoard({ fleet, now });
   assert.deepEqual(board.lanes.finished.groups.flatMap((g) => g.units).map((u) => u.title), ["task 1"]);
-  assert.equal(board.lanes.finished.older.length, 1);
-  assert.equal(board.lanes.finished.stale.length, 1);
+  assert.equal(board.lanes.finished.older.length, 2, "older and over a week: one fold");
+  assert.equal(board.lanes.finished.stale, undefined, "no separate idle-over-a-week row");
+  assert.equal(board.lanes.finished.earlier, 2, "counted locally");
   assert.equal(board.lanes.finished.count, 1, "the header counts the main list");
   assert.equal(lastTurn(idle("x", 5)), now - 5 * 3600_000);
 
@@ -329,6 +361,155 @@ test("finished: age is the last turn, and over a week folds into its own row", (
   };
   const fromServer = fromServerBoard(server, { now });
   assert.equal(fromServer.lanes.finished.count, 1);
-  assert.deepEqual(fromServer.lanes.finished.folds.older.map((u) => u.id), ["b"]);
-  assert.deepEqual(fromServer.lanes.finished.folds.stale.map((u) => u.id), ["c", "d"]);
+  assert.deepEqual(fromServer.lanes.finished.folds.older.map((u) => u.id), ["b", "c", "d"], "older and stale: one Earlier fold");
+  assert.equal(fromServer.lanes.finished.folds.stale, undefined);
+  assert.equal(fromServer.lanes.finished.earlier, 3, "an older tendd: older + stale");
+  // tendd's one number when it sends it, unfiltered; filtered, what is listed.
+  const counted = fromServerBoard({ ...server, counts: { ...server.counts, finished_earlier: 5 } }, { now });
+  assert.equal(counted.lanes.finished.earlier, 5);
+  const narrowed = fromServerBoard({ ...server, counts: { ...server.counts, finished_earlier: 5 } }, { now, filter: { host: "x" } });
+  assert.equal(narrowed.lanes.finished.earlier, 0);
+});
+
+test("FYI: listed apart from Your turn, never in its number or the badge (C1-A)", () => {
+  const at = new Date(NOW - 3600_000).toISOString();
+  const decision = (id, attention, host = "mba", local = true) => ({
+    type: "decision", id: `human:${host}:${id}`, host, local, actionable: true, since: at, attention,
+    entry: { kind: "human_request", request_id: id, body: `body ${id}`, created_at: at, attention },
+  });
+  const server = {
+    hosts: [{ alias: "mba", local: true, state: "online" }, { alias: "mini", local: false, state: "online" }],
+    decision_hosts: [{ alias: "mba", local: true, control: true }, { alias: "mini", local: false, control: true }],
+    lanes: {
+      needs_you: { count: 1, groups: [{ items: [decision("d1", "decide")] }] },
+      fyi: { count: 2, groups: [{ items: [decision("f1", "fyi"), decision("f2", "fyi", "mini", false)] }] },
+      running: { groups: [] }, finished: { groups: [] },
+    },
+    counts: { your_turn: 1, fyi: 2, coverage: "complete" },
+  };
+  const board = fromServerBoard(server, { now: NOW });
+  assert.equal(board.yourTurn, 1, "the badge counts decisions only");
+  assert.equal(board.lanes.needsYou.count, 1);
+  assert.deepEqual(board.lanes.needsYou.groups.flatMap((g) => g.units).map((u) => u.id), ["d1"]);
+  assert.equal(board.lanes.needsYou.fyi.count, 2);
+  assert.deepEqual(board.lanes.needsYou.fyi.units.map((u) => u.id), ["f1", "f2"]);
+  assert.ok(board.lanes.needsYou.fyi.units.every((u) => u.fyi));
+  assert.deepEqual(seenPayload(board.lanes.needsYou.fyi.units[0]), { request_id: "f1" }, "this host: no host");
+  assert.deepEqual(seenPayload(board.lanes.needsYou.fyi.units[1]), { request_id: "f2", host: "mini" });
+  assert.equal(board.empty, false);
+
+  // An older tendd: no lanes.fyi; an FYI it lists in needs_you still moves.
+  const older = fromServerBoard({ ...server, lanes: { ...server.lanes, fyi: undefined, needs_you: { groups: [{ items: [decision("d1"), decision("f1", "fyi")] }] } }, counts: {} }, { now: NOW });
+  assert.equal(older.yourTurn, 1);
+  assert.deepEqual(older.lanes.needsYou.fyi.units.map((u) => u.id), ["f1"]);
+});
+
+test("the fallback board: attention fyi is FYI, absent attention is a decision", () => {
+  const at = (m) => new Date(NOW - m * 60_000).toISOString();
+  const decisions = { hosts: [{ alias: "mba", local: true, control: true, queue: { items: [
+    { kind: "human_request", request_id: "q1", body: "Ship it?", created_at: at(30) },
+    { kind: "human_request", request_id: "q2", body: "Deploy?", created_at: at(20), attention: "decide" },
+    { kind: "human_request", request_id: "n1", body: "Deployed to staging.", created_at: at(10), attention: "fyi" },
+    { kind: "human_request", request_id: "n0", body: "Tests green.", created_at: at(40), attention: "fyi" },
+  ] } }] };
+  const board = buildBoard({ decisions, now: NOW });
+  assert.deepEqual(board.lanes.needsYou.groups.flatMap((g) => g.units).map((u) => u.id), ["q1", "q2"]);
+  assert.equal(board.lanes.needsYou.count, 2);
+  assert.equal(board.yourTurn, 2, "FYIs never reach the badge");
+  assert.equal(board.lanes.needsYou.fyi.count, 2);
+  assert.deepEqual(board.lanes.needsYou.fyi.units.map((u) => u.id), ["n0", "n1"], "oldest first");
+});
+
+test("the shared home-board fixture: FYI apart, the badge is Decide only", () => {
+  const server = load("home-board.json");
+  const board = fromServerBoard(server, { now: Date.parse(server.generated_at || "2026-11-16T10:00:00Z") });
+  assert.equal(board.yourTurn, server.counts.your_turn);
+  assert.equal(board.lanes.needsYou.fyi.count, server.counts.fyi);
+  const fyiIds = board.lanes.needsYou.fyi.units.map((u) => u.id);
+  assert.ok(fyiIds.length > 0);
+  const turnIds = board.lanes.needsYou.groups.flatMap((g) => g.units).map((u) => u.id);
+  assert.ok(fyiIds.every((id) => !turnIds.includes(id)), "an FYI is never also in Your turn");
+});
+
+test("only an accepted result that closed its task offers Create PR and Clean up", () => {
+  const work = { kind: "work", workspace: "app", work: "TASK-1" };
+  const accepted = (state, target = work) => ({ kind: "review", target, disposition: { kind: "accepted" }, ...(state ? { work_close: { state } } : {}) });
+  assert.deepEqual(taskOf(accepted("done")), { workspace: "app", work: "TASK-1" });
+  assert.equal(taskOf(accepted("left_open")), null);
+  assert.equal(taskOf(accepted("pending")), null);
+  assert.equal(taskOf(accepted(null)), null, "an older daemon says nothing");
+  assert.equal(taskOf(accepted("done", { kind: "session", session_id: "s" })), null);
+  assert.equal(taskOf({ kind: "human_answer" }), null);
+});
+
+test("a start that did not start is decided on its own host: a handoff on another host's card", () => {
+  const start = (id) => ({ kind: "human_request", request_id: id, body: "did not start", created_at: at(30), from_session_id: "tend:start-failed",
+    decision: { options: ["Retry", "Edit draft", "Discard"] } });
+  const decisions = { hosts: [
+    { alias: "local", local: true, control: true, decides_reviews: true, queue: { items: [start("here")] } },
+    { alias: "mini", local: false, control: true, decides_reviews: true, queue: { items: [start("there"),
+      { kind: "human_request", request_id: "ask", body: "which?", created_at: at(20), from_session_id: "a" }] } },
+  ] };
+  const units = buildBoard({ decisions, now: NOW }).lanes.needsYou.groups.flatMap((g) => g.units);
+  const byId = Object.fromEntries(units.map((u) => [u.id, u]));
+  assert.equal(byId.here.actionable, true, "decided on its own host");
+  assert.equal(byId.there.actionable, false, "another host's start item is a handoff");
+  assert.equal(byId.ask.actionable, true, "an ordinary question there is still answered here");
+});
+
+test("Mine uses explicit targeting; Older FYIs do not add to either headline", () => {
+  const question = (id, mine, older = false, fyi = false) => ({
+    type: "decision", host: "local", local: true, mine, older,
+    entry: { kind: "human_request", request_id: id, body: id, attention: fyi ? "fyi" : "decide" },
+  });
+  const server = {
+    person_targeting: true,
+    bulk_older: true,
+    counts: { your_turn: 2, fyi: 1 },
+    lanes: {
+      needs_you: { groups: [{ items: [question("mine", true), question("all-only", false, true)] }] },
+      fyi: { groups: [{ items: [question("old-fyi", true, true, true)] }] },
+    },
+  };
+  const mine = fromServerBoard(server, { filter: { mine: true } });
+  assert.equal(mine.yourTurn, 1);
+  assert.equal(mine.allTurn, 2);
+  assert.deepEqual(mine.lanes.needsYou.older.map((item) => item.id), ["old-fyi"]);
+  const all = fromServerBoard(server);
+  assert.equal(all.yourTurn, 2);
+  assert.deepEqual(all.lanes.needsYou.older.map((item) => item.id), ["all-only", "old-fyi"]);
+  const unsupported = fromServerBoard({ ...server, person_targeting: undefined, turn_targeting: true }, { filter: { mine: true } });
+  assert.equal(unsupported.yourTurn, all.yourTurn);
+});
+
+test("a paired browser filters its queue by the server's personal flags and keeps All one tap away", () => {
+  const hosts = [{ alias: "remote", queue: { items: ["mine", "theirs"].map((id) => ({
+    kind: "human_request", request_id: id, body: id, mine: id === "mine",
+  })) } }];
+  const board = (known, mine) => buildBoard({ decisions: { hosts, person_targeting: known }, filter: { mine } });
+  const mine = board(true, true);
+  assert.equal(mine.turnTargeting, true);
+  assert.equal(mine.allTurn, 2);
+  assert.equal(mine.yourTurn, 1);
+  assert.equal(mine.lanes.needsYou.groups[0].units[0].id, "mine");
+  assert.equal(board(true, false).lanes.needsYou.count, 2);
+  assert.equal(board(undefined, true).lanes.needsYou.count, 2);
+});
+
+test("the paired web queue keeps outside waits in the person's fold until recheck", () => {
+  const items = [true, false].map((mine) => ({
+    kind: "human_request", request_id: String(mine), mine,
+    waiting_on_you: { recheck_at: at(-30) },
+  }));
+  const decisions = { person_targeting: true, hosts: [{ alias: "build", queue: { items } }] };
+  const get = (mine, now) => buildBoard({ decisions, now, filter: { mine } });
+  const current = get(true, NOW);
+  assert.equal(current.allTurn, 0);
+  assert.equal(current.lanes.needsYou.count, 0);
+  assert.deepEqual(current.lanes.needsYou.waiting.map((unit) => unit.id), ["true"]);
+  assert.equal(get(false, NOW).lanes.needsYou.waiting.length, 2);
+  const due = get(true, NOW + 31 * 60_000);
+  assert.equal(due.lanes.needsYou.waiting.length, 0);
+  assert.equal(due.lanes.needsYou.count, 1);
+  assert.equal(due.allTurn, 2);
 });

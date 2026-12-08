@@ -1349,7 +1349,7 @@ after = ['impl', 'plan']
         )
         .unwrap();
         let before = Config::load(&path).unwrap();
-        let printed = serde_json::to_value(options(&before, &path)).unwrap();
+        let printed = serde_json::to_value(options(&before, &path, None)).unwrap();
         let full = printed["pipelines"]
             .as_array()
             .unwrap()
@@ -1375,7 +1375,7 @@ after = ['impl', 'plan']
         assert_eq!(after.route, before.route);
         assert_eq!(after.pipeline["triad"], before.pipeline["triad"]);
         assert_eq!(
-            serde_json::to_value(options(&after, &path)).unwrap(),
+            serde_json::to_value(options(&after, &path, None)).unwrap(),
             printed
         );
 

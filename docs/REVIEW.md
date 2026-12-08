@@ -44,6 +44,31 @@ tend review withdraw rv_… [--note "…"]
 Every command takes `--json`. `request` and the dispositions take
 `--as user|agent` (default `user`) and an optional `--label`.
 
+## Task patches
+
+When a Git task files a result, its host saves the patch and a SHA-256 digest
+of the changed paths, modes and blob IDs. Tracked and untracked changes
+participate. The host uses the task's start snapshot to separate its hunks
+from edits that were already present in the checkout. The filed patch shows
+the task's hunks against the committed baseline, including when both sets of
+edits touched the same file. Ignored untracked files are excluded. Review
+shows the filed copy after a restart or checkout removal. Patch text uses
+the existing review evidence permissions.
+
+Accept records the digest and review generation. Create PR checks both a
+proposed commit and the commit to push against the accepted changes. A
+rebase can pass when the task changes still match on the new base.
+
+An incomplete capture shows its reason and omissions. The reviewer can
+choose **Accept without a complete patch** or run
+`tend review accept ID --without-complete-patch`. The acceptance records
+the exception and Create PR records the commit selected through its usual
+preview and confirmation. This flow also covers cases where the task's hunks
+overlap pre-existing changes and the host cannot separate them.
+
+Historical and non-Git results remain reviewable. For a task accepted before
+the upgrade, file and accept a fresh result to enable Create PR.
+
 ## From agents
 
 An agent files a result record with the `tend_file_result` MCP tool (target:
@@ -234,6 +259,7 @@ On the wire (`subject_check_v1`), a folded `human_request` carries
 after every live one, so they never crowd a live question out. Older readers
 ignore both and list the item as before.
 
+- **Seen** applies to an FYI only; see [Decide or FYI](#decide-or-fyi).
 - **Keep** (`decision_keep {request_id, episode}`, `POST
   /api/decisions/keep`, `tend review keep <id>`) puts the item back in the
   person's turn until its subject is seen alive and then gone again.
@@ -345,3 +371,116 @@ file for later flow metrics. If the file cannot be opened, tendd still
 starts and refuses review requests with the reason.
 
 Requires a tendd that advertises `review_items_v1`.
+
+## Decide or FYI
+
+Every open question to the person is one of two things, read only from what
+its asker declared (`collaboration_fyi_v1`):
+
+- **FYI**: information to see, with no answer owed. Only a question declared
+  FYI: `tend msg attention BODY --fyi` or MCP `tend_request_attention` with
+  `fyi: true`. An FYI
+  takes `action information` and no `decision_needed` or options, and its
+  sender is never woken for it.
+- **Decide**: everything else, including every question stored before the
+  flag existed. An empty `decision_needed` is missing structure, not a sign
+  that nobody waits.
+
+The queue marks each `human_request` with `attention: "decide" | "fyi"`.
+Home's Your turn, its header, every badge, push alerts, the tray, `tend
+attend` and `tend fleet`'s ATTN count decisions only; FYIs are listed apart
+(Home's `lanes.fyi`, the "FYI" group in `tend review queue`).
+
+An FYI clears once the person marks it **seen**, explicitly: opening it is
+not seen. `tend review seen <id> [--host <alias>]`, the Seen button on the
+Mac, web and iOS (`decision_seen`, `decision_seen_on_host`, `POST
+/api/decisions/seen`, Fleet `fleet_decision_seen_v1`) record who saw it,
+from where and when on the host that holds it, then complete it with
+"Seen by the person. This FYI needed no answer." Every client reading that
+host stops listing it, and history shows it as seen. The mark and that
+reply are one write: a failed write leaves the FYI open and listed, and an
+answer that landed first wins. Seen is refused on a decision (answer it
+instead), and to an agent: like Keep or Close on another host, only the
+person marks an FYI seen. tendd tells by the caller's process, which a
+Windows named pipe does not give: there, and on a Windows Fleet host, Seen is
+not offered over IPC or Fleet; use that host's own dashboard.
+
+FYIs come after every decision in the queue, so a page cut by its limit
+drops FYIs first. An FYI is never folded as "can't be answered": it needs
+nobody to answer it, and Seen clears it after its sender is gone.
+
+### Later, Older, and the fleet count
+
+Later is an operator's choice, shared across their linked devices, including
+decide-only devices for cards they can see. A device uses the account that
+approved its pairing. Local Mac and CLI access share the dashboard token’s
+owner profile. With OIDC, set `owner_subject` under `[dashboard.login]` to
+the owner's subject at the configured issuer to link that sign-in and its
+paired devices to the same profile. Each card offers one hour,
+tomorrow, and until it changes. Tomorrow uses 9 a.m. the next day in the device’s time zone. The deadline caps any deferral. A card
+returns when the chosen time or deadline arrives, or when the asker sends a
+new message or its decision state changes. Heartbeats leave deferrals alone.
+Overdue/Deferred shows cards put aside in Later and decisions with an
+elapsed deadline. Overdue decisions also stay in Your turn.
+
+Your turn folds asks, FYIs, and non-blocking standalone results after 72
+hours without activity into **Older (N)**. An item with a deadline stays
+out of Older. Its decisions still count in Your turn. FYIs stay outside
+the headline.
+
+In Older, preview a bulk dismissal to see the exact items grouped by host.
+A question or approval is eligible when the owning daemon establishes that
+its asker is gone. Older FYIs and standalone results without a decision
+can be marked reviewed. The review log records this as a withdrawal of the
+request to review, with a "Marked reviewed in Older" note. System recovery and items explicitly kept for a
+decision stay open. Confirm sends the previewed generations back to their
+owning hosts. The receipt reports removals and items kept separately from
+the Your turn headline. A lost host reply stays unconfirmed until a receipt
+can be read by retrying the same batch.
+
+The terminal offers the same preview with `tend review close-older`. Use
+`--preview --json` to save a preview and `--confirm PREVIEW_FILE` to confirm
+the eligible items from it within an hour.
+
+**Stale** offers a triage pass for Your turn cards after seven days without
+asker activity. Set `[review] stale_after_days` to a different positive
+number on the daemon that serves Home. The prompt appears on Mac, web and
+iOS and leaves the cards in Your turn until you choose an action. Waiting
+on me saves a re-check time. Snooze project uses the project activity,
+deadline and 30-day return rules. Close (dismiss) opens a signed preview
+under the same eligibility rules as Older. Confirm the preview to close
+eligible questions or mark eligible standalone results reviewed.
+
+`tend status` points to `tend review stale`. Use the displayed
+`ID@REVISION` with `tend review triage waiting`, `tend review triage
+snooze-project`, or `tend review stale --close`. For a saved close preview,
+add `--json` and pass the output file to `tend review stale --confirm`.
+Each pass preserves the partial-coverage indicator for unread hosts.
+
+Web and iOS open **Mine** for a signed-in operator or a device paired by
+that account. Each host maps its console asks to its configured
+`[dashboard.login].owner_subject` at that issuer. Mine also includes
+decisions for Work you started from the dashboard or a paired device, and
+Work you took with **Assign this Work to me** on its host's web dashboard.
+Fleet matches the account's issuer and subject across hosts. Work matches
+by host, workspace ID and Work ID. Permissions still apply at each host.
+
+Unassigned approvals, overdue decisions and waiting errors stay visible
+when your credential can act on them. **All** is one tap away. A shared
+dashboard token, a device paired with it, and older controllers open All.
+Older relays can still contribute visible urgent items and decisions for a
+remote Work whose start this controller recorded. Offline queues retain
+their partial-coverage indicator.
+
+Supply an RFC 3339 `deadline` when asking with MCP, or `--deadline` when
+filing a review with the CLI.
+
+The fleet Your turn count includes visible, currently due decisions once per
+authoritative item ID, even when several relays report them. It excludes
+account-limit errors, which appear under **Needs account**. An incomplete
+fleet read shows the known count as **N+**. CLI status, Fleet status,
+Mac, and the web and iOS All views use this same count.
+
+`tend status --all` lists Older and Overdue/Deferred cards with their IDs.
+Use `tend review later <id> 1h|tomorrow|change|clear` to defer a card or
+bring it back from the terminal.

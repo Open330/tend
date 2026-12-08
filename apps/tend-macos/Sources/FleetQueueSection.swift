@@ -13,29 +13,6 @@ extension Notification.Name {
 
 // MARK: - Wording
 
-extension TendQueueItem.Wait {
-    /// Why it has not gone yet, for people.
-    var text: String {
-        switch self {
-        case .agentBusy: String(localized: "Waiting for the agent to finish its turn")
-        case .agentNeedsYou: String(localized: "Waiting: the agent needs you first")
-        case .agentRateLimited: String(localized: "Waiting: the agent is at its usage limit")
-        case .agentError: String(localized: "Waiting: the agent shows an error")
-        case .agentMissing: String(localized: "Waiting: the agent is not running")
-        case .agentAmbiguous: String(localized: "Waiting: the agent shows in more than one pane")
-        case .workAmbiguous: String(localized: "Waiting: the Work has several agents; name one")
-        case .draining: String(localized: "Waiting: the agent's input is paused")
-        case .reserved: String(localized: "Waiting: an earlier queued prompt to this agent has not been picked up")
-        case .behind: String(localized: "Waiting behind an earlier item for the same agent")
-        case .noSlot: String(localized: "Waiting for a free slot: too many agents are busy")
-        case .launching: String(localized: "Waiting: another queued Work is starting")
-        case .retryLater: String(localized: "Will try again shortly")
-        case .storeUnsaved: String(localized: "Paused: tendd could not save the queue")
-        default: String(localized: "Waiting")
-        }
-    }
-}
-
 extension TendQueueItem.FailReason {
     var text: String? {
         switch self {
@@ -43,7 +20,7 @@ extension TendQueueItem.FailReason {
         case .targetNotWorker: String(localized: "The target is not a worker agent")
         case .paneRefusedInput: String(localized: "The pane would not take the text")
         case .launchRefused: String(localized: "tendd refused to start it")
-        case .identityInUse: String(localized: "That Work ID is already in use")
+        case .identityInUse: String(localized: "That task ID is already in use")
         case .notLocal: String(localized: "The target is not on this Mac")
         default: nil
         }
@@ -62,7 +39,7 @@ extension TendQueueItem {
             return [work, alias].compactMap { $0?.nonEmpty }.joined(separator: " · ")
         case .newWork(let work, _, let cwd, let pipeline):
             let folder = cwd.map { ($0 as NSString).lastPathComponent }
-            return ([String(localized: "New Work")] + [work, folder, pipeline].compactMap { $0?.nonEmpty })
+            return ([String(localized: "New task")] + [work, folder, pipeline].compactMap { $0?.nonEmpty })
                 .joined(separator: " · ")
         case .other:
             return String(localized: "Unknown target")
@@ -87,7 +64,7 @@ extension TendQueueItem {
     /// warning on an attempt that may have gone.
     var detailText: String? {
         switch state {
-        case .waiting: wait?.text
+        case .waiting: wait?.text ?? String(localized: "Waiting for the scheduler")
         case .uncertain: String(localized: "May already have been sent — check the agent")
         case .failed(let reason, let detail): reason.text ?? detail.nonEmpty
         default: nil
@@ -205,14 +182,14 @@ struct FleetQueueColumn: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text("Queued")
+                Text("Scheduled to start")
                     .font(TendType.section)
                 Text("\(items.count)")
                     .font(TendType.detail.weight(.semibold))
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 4)
-                Text("Goes when its target is ready")
+                Text("Starts automatically")
                     .font(TendType.meta)
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)

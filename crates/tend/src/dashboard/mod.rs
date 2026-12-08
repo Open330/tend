@@ -31,24 +31,40 @@ pub mod assets;
 pub mod auth;
 pub mod config;
 #[cfg(feature = "dashboard")]
+mod decision_submit;
+#[cfg(feature = "dashboard")]
 mod decisions;
 #[cfg(feature = "dashboard")]
 mod devices;
 #[cfg(feature = "dashboard")]
-mod home;
+pub(crate) mod dismiss_seen;
+#[cfg(feature = "dashboard")]
+pub(crate) mod home;
 #[cfg(feature = "dashboard")]
 mod oidc;
 #[cfg(feature = "dashboard")]
+pub(crate) mod older;
+#[cfg(feature = "dashboard")]
 pub mod operator;
+#[cfg(feature = "dashboard")]
+pub(crate) mod outside;
 pub mod pane_scan;
 #[cfg(feature = "dashboard")]
 mod pane_stream;
 #[cfg(feature = "dashboard")]
 mod push;
 #[cfg(feature = "dashboard")]
+mod remote_mcp;
+#[cfg(feature = "dashboard")]
 pub mod server;
 #[cfg(feature = "dashboard")]
 pub mod sharing;
+#[cfg(feature = "dashboard")]
+mod task_finish;
+#[cfg(feature = "dashboard")]
+mod task_start;
+#[cfg(feature = "dashboard")]
+pub(crate) mod turn_people;
 /// Durable operator annotations for work items. Public so read-only
 /// consumers (the CLI's `work list`/`work show`) can show the stage the
 /// dashboard records without a second copy of the schema.
@@ -58,6 +74,8 @@ pub use config::{DashboardConfig, DashboardConfigError, DashboardOverrides};
 pub use pane_scan::multi_host_pane_scan;
 #[cfg(feature = "dashboard")]
 pub use server::{router, serve, AppState, DashboardRuntimeConfig};
+#[cfg(feature = "dashboard")]
+pub use task_start::{TaskAgent, TaskAgents, TaskInput, TaskLauncher, TaskReceipt, TaskRunError};
 
 /// Read the durable Work records without constructing the HTTP dashboard.
 /// CLI surfaces use this together with [`crate::work::build_snapshot`] so the

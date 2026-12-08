@@ -28,6 +28,7 @@ fn pane(id: &str, path: &str) -> Value {
 fn host(alias: &str, local: bool, agents: Vec<Value>, panes: Vec<Value>) -> BoardHost {
     BoardHost {
         alias: alias.into(),
+        node_id: None,
         local,
         state: "online".into(),
         error: None,
@@ -35,6 +36,7 @@ fn host(alias: &str, local: bool, agents: Vec<Value>, panes: Vec<Value>) -> Boar
         tend_version: None,
         agents,
         panes,
+        projects: ProjectObservation::default(),
     }
 }
 
@@ -52,6 +54,31 @@ fn items(board: &Value, lane: &str) -> Vec<Value> {
         .iter()
         .flat_map(|g| g["items"].as_array().unwrap().clone())
         .collect()
+}
+
+#[test]
+fn remote_provider_approval_is_classified_without_a_local_action_card() {
+    let b = board(BoardInput {
+        hosts: vec![host(
+            "mini",
+            false,
+            vec![agent("a", "%1", "waiting_choice", "check status", 10)],
+            vec![pane("%1", "/w/tend")],
+        )],
+        decisions: vec![json!({
+            "alias": "mini",
+            "local": false,
+            "queue": {"items": [{
+                "kind": "agent_waiting", "session_id": "a", "state": "waiting_choice",
+                "provider_approvals": [{"id": "approval"}]
+            }]}
+        })],
+        ..Default::default()
+    });
+    let turn = items(&b, "needs_you");
+    assert_eq!(turn[0]["id"], "agent:mini:a");
+    assert_eq!(turn[0]["has_provider_approval"], true);
+    assert_eq!(turn[0]["provider_approvals"], json!([]));
 }
 
 #[test]
@@ -90,18 +117,75 @@ fn solo_agents_take_the_lane_of_their_state() {
 }
 
 #[test]
+fn a_working_row_tend_no_longer_vouches_for_is_unknown_not_working() {
+    let mut silent = agent("u", "%1", "working", "resume", 300);
+    silent["working_unverified_since"] = json!(at(5));
+    // A mark from an earlier stretch of Working is not read.
+    let mut stale_mark = agent("w", "%2", "working", "port the board", 2);
+    stale_mark["working_unverified_since"] = json!(at(60));
+    let b = board(BoardInput {
+        hosts: vec![host(
+            "mba",
+            true,
+            vec![silent, stale_mark],
+            vec![pane("%1", "/w/tend"), pane("%2", "/w/site")],
+        )],
+        ..Default::default()
+    });
+    let running = items(&b, "running");
+    let unit = |id: &str| running.iter().find(|u| u["id"] == id).cloned().unwrap();
+    let unknown = unit("agent:mba:u");
+    assert_eq!(unknown["stages"][0]["state"], "waiting", "not running");
+    assert_eq!(unknown["focus"]["status"]["status"], "unknown");
+    assert_eq!(unit("agent:mba:w")["stages"][0]["state"], "running");
+}
+
+#[test]
+fn managed_units_without_workspaces_group_by_checkout_identity() {
+    let local = host("mba", true, Vec::new(), Vec::new());
+    let input = BoardInput {
+        hosts: vec![local],
+        ..Default::default()
+    };
+    let make = |work: &str, cwd: &str| {
+        let run = json!({ "cwd": cwd });
+        managed_unit(
+            &Group {
+                workspace: String::new(),
+                work: work.into(),
+                run: Some(&run),
+                participants: Vec::new(),
+            },
+            &[],
+            &input,
+        )
+    };
+    let left = make("one", "/left/app");
+    let right = make("two", "/right/app");
+    let same = make("three", "/left/app");
+    assert_eq!(left.project(), Some("app"));
+    assert_eq!(right.project(), Some("app"));
+    assert_eq!(left.project_id(), same.project_id());
+    assert_ne!(left.project_id(), right.project_id());
+    assert!(left.project_id().unwrap().starts_with("checkout:"));
+}
+
+#[test]
 fn a_pipeline_run_groups_its_agents_into_one_unit_with_stages() {
     let mut impl_pane = pane("%1", "/w/tend");
     impl_pane["workspace_id"] = json!("tend");
     impl_pane["work_id"] = json!("fix-login");
     impl_pane["agent_alias"] = json!("impl");
+    impl_pane["session"] = json!("tend");
+    impl_pane["window_index"] = json!("1");
+    impl_pane["pane_index"] = json!("0");
     let mut review_pane = pane("%2", "/w/tend");
     review_pane["workspace_id"] = json!("tend");
     review_pane["work_id"] = json!("fix-login");
     review_pane["agent_alias"] = json!("review");
     let run = json!({
         "identity": {"workspace_id": "tend", "work_id": "fix-login"},
-        "pipeline": "impl-review", "cwd": "/w/tend", "generation": 3,
+        "pipeline": "impl-review", "cwd": "/w/tend", "generation": 3, "window_id": "@1",
         "desired": [
             {"alias": "impl", "program": "claude", "role": "Implement"},
             {"alias": "review", "program": "codex", "role": "Review"},
@@ -120,6 +204,10 @@ fn a_pipeline_run_groups_its_agents_into_one_unit_with_stages() {
             vec![impl_pane, review_pane],
         )],
         runs: vec![run],
+        backlog: vec![json!({
+            "identity": {"workspace_id": "tend", "work_id": "fix-login"},
+            "plan": {"checkout": {"path": "/w/tend", "branch": "fix-login"}}
+        })],
         ..Default::default()
     });
     let running = items(&b, "running");
@@ -127,6 +215,13 @@ fn a_pipeline_run_groups_its_agents_into_one_unit_with_stages() {
     let unit = &running[0];
     assert_eq!(unit["id"], "work:tend/fix-login");
     assert_eq!(unit["title"], "fix-login");
+    assert_eq!(unit["project"], "tend");
+    assert_eq!(unit["runs"][0]["generation"], 3);
+    assert_eq!(unit["runs"][0]["host"], "mba");
+    assert_eq!(unit["runs"][0]["checkout"], "/w/tend");
+    assert_eq!(unit["runs"][0]["branch"], "fix-login");
+    assert_eq!(unit["runs"][0]["terminals"], json!(["tend:1.0"]));
+    assert_eq!(unit["runs"].as_array().unwrap().len(), 1);
     assert_eq!(unit["stages"].as_array().unwrap().len(), 2);
     assert_eq!(unit["stages"][0]["name"], "Implement");
     assert_eq!(unit["stages"][0]["state"], "done");
@@ -343,6 +438,31 @@ fn reviewed_marks_use_the_macs_key() {
     assert_eq!(items(&reviewed, "finished")[0]["requested_by_person"], true);
 }
 
+#[test]
+fn a_draft_names_the_finished_keys_and_finishes_into_the_built_board() {
+    // `/api/home` looks the marks up from the draft, then finishes that
+    // same draft: one grouping pass, and the board `build` would give.
+    let finished = json!({"agent_session_id": "d", "kind": "claude_code", "pane": "%3", "state": "idle",
+                           "last_prompt": "fix toast", "last_response": "done", "state_entered_at": at(10)});
+    let running = json!({"agent_session_id": "e", "kind": "codex", "pane": "%4", "state": "running",
+                          "last_prompt": "port it", "state_entered_at": at(5)});
+    let mut input = BoardInput {
+        hosts: vec![host("mba", true, vec![finished, running], vec![])],
+        now: Some(now()),
+        ..Default::default()
+    };
+    let keys = draft(&input).finished_keys();
+    assert_eq!(keys, finished_keys(&build(&input)));
+    assert_eq!(keys.len(), 1);
+    let reviewed = HashSet::from([keys[0].clone()]);
+    let finished_once = draft(&input).finish(Some(&reviewed));
+    input.reviewed = Some(reviewed);
+    assert_eq!(finished_once, build(&input));
+    assert_eq!(items(&finished_once, "finished")[0]["reviewed"], true);
+    input.reviewed = None;
+    assert_eq!(draft(&input).finish(None), build(&input));
+}
+
 fn hex_of(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     bytes.iter().fold(String::new(), |mut out, b| {
@@ -455,6 +575,29 @@ fn a_blocked_stage_with_nobody_on_it_has_no_focus() {
     assert!(unit["focus"].is_null(), "not impl's pane: {unit}");
     // The planned Codex stage's mark shows, though no Codex agent runs yet.
     assert_eq!(unit["agent_kinds"], json!(["claude_code", "codex"]));
+}
+
+#[test]
+fn task_questions_and_reviews_use_the_project_instead_of_the_checkout_name() {
+    let mut asker = agent("q", "%2", "waiting_input", "pick", 5);
+    asker["cwd"] = json!("/worktrees/site-fix");
+    let mut terminal = pane("%2", "/worktrees/site-fix");
+    terminal["workspace_id"] = json!("website");
+    terminal["work_id"] = json!("fix");
+    let input = BoardInput {
+        hosts: vec![host("mba", true, vec![asker], vec![terminal])],
+        decisions: vec![json!({"alias": "mba", "local": true, "queue": {"items": [
+            {"kind": "human_request", "request_id": "question", "body": "pick", "from_session_id": "q"},
+            {"kind": "review", "id": "result", "target": {"kind": "work", "workspace": "website", "work": "fix"}},
+        ]}})],
+        ..Default::default()
+    };
+    let b = board(input);
+    assert_eq!(b["projects"], json!(["website"]));
+    let groups = b["lanes"]["needs_you"]["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["project"], "website");
+    assert_eq!(groups[0]["items"].as_array().unwrap().len(), 3);
 }
 
 #[test]
@@ -805,4 +948,109 @@ fn finished_folds_by_the_last_turn_and_its_header_counts_what_it_shows() {
     assert_eq!(counts["finished_shown"], 1);
     assert_eq!(counts["finished_older"], 2);
     assert_eq!(counts["finished_stale"], 2);
+    // One "Earlier" row holds both: everything idle over a day.
+    assert_eq!(counts["finished_earlier"], 4);
+}
+
+#[test]
+fn an_fyi_is_listed_apart_and_never_counted_as_your_turn() {
+    let decisions = vec![json!({
+        "alias": "mba", "local": true, "control": true, "decides_reviews": true,
+        "covers": ["questions", "waiting agents", "review items"],
+        "queue": {"items": [
+            {"kind": "human_request", "request_id": "ask", "action": "information",
+             "body": "Which signing key?", "created_at": at(30), "from_session_id": "a",
+             "attention": "decide"},
+            {"kind": "human_request", "request_id": "note", "action": "information",
+             "body": "Deployed 1.2 to staging.", "created_at": at(20), "from_session_id": "a",
+             "attention": "fyi"},
+            // An older tendd sends no attention: a decision.
+            {"kind": "human_request", "request_id": "old", "action": "information",
+             "body": "Done.", "created_at": at(10), "from_session_id": "a"},
+        ], "truncated": false},
+        "unavailable": [],
+    })];
+    let b = board(BoardInput {
+        hosts: vec![host("mba", true, vec![], vec![])],
+        decisions,
+        ..Default::default()
+    });
+    let counts = &b["counts"];
+    assert_eq!(counts["your_turn"], 2, "{counts}");
+    assert_eq!(counts["your_turn"], b["lanes"]["needs_you"]["count"]);
+    assert_eq!(counts["fyi"], 1);
+    assert_eq!(b["lanes"]["fyi"]["count"], 1);
+    let turn: Vec<String> = items(&b, "needs_you")
+        .iter()
+        .map(|i| i["entry"]["request_id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(turn, ["ask", "old"]);
+    let fyi = items(&b, "fyi");
+    assert_eq!(fyi[0]["entry"]["request_id"], "note");
+    assert_eq!(fyi[0]["attention"], "fyi");
+    assert_eq!(items(&b, "needs_you")[0]["attention"], "decide");
+    // The FYI changes nothing about how much was read.
+    assert_eq!(counts["coverage"], "complete");
+}
+
+/// A "did not start" item's answers operate its own host: decidable there,
+/// a handoff on every other host's board (`start_failed_card_v1`).
+#[test]
+fn a_start_that_did_not_start_is_decided_on_its_own_host() {
+    let start = |id: &str| {
+        json!({"kind": "human_request", "request_id": id, "body": "did not start", "created_at": at(30),
+               "from_session_id": crate::collaboration::start_failed::START_FAILED_SESSION})
+    };
+    let decisions = vec![
+        json!({"alias": "mba", "local": true, "control": true, "decides_reviews": true,
+               "queue": {"items": [start("here")]}}),
+        json!({"alias": "mini", "local": false, "control": true, "decides_reviews": true,
+               "queue": {"items": [start("there"),
+                   {"kind": "human_request", "request_id": "ask", "body": "which?", "created_at": at(20), "from_session_id": "a"}]}}),
+    ];
+    let b = board(BoardInput {
+        hosts: vec![host("mba", true, vec![], vec![])],
+        decisions,
+        ..Default::default()
+    });
+    // All three are the person's turn; the other host's start item is not
+    // decidable from here, its ordinary question is.
+    assert_eq!(b["counts"]["your_turn"], 3, "{}", b["counts"]);
+    assert_eq!(b["counts"]["actionable"], 2, "{}", b["counts"]);
+}
+
+#[test]
+fn folds_only_a_unique_question_from_the_exact_pane_episode() {
+    let mut asker = agent("source", "%2", "idle", "inspect", 8);
+    asker["awaiting_reply"] = json!({"question":"Approve?","since":at(3)});
+    let wait = json!({"kind":"agent_waiting","session_id":"source","pane":"%2","tmux_socket":"s","state":"idle","since":at(3)});
+    let ask = json!({"kind":"human_request","request_id":"Q","from_session_id":"source","from_pane":"%2","from_socket":"s","source_wait_since":at(3),"created_at":at(2)});
+    let build = |questions: Vec<Value>| {
+        let rows: Vec<_> = questions.into_iter().chain([wait.clone()]).collect();
+        items(
+            &board(BoardInput {
+                hosts: vec![host("local", true, vec![asker.clone()], vec![])],
+                decisions: vec![json!({"alias":"local","local":true,"queue":{"items":rows}})],
+                ..Default::default()
+            }),
+            "needs_you",
+        )
+    };
+    let folded = build(vec![ask.clone()]);
+    assert_eq!(folded.len(), 1);
+    assert_eq!(folded[0]["folded_wait"], wait);
+    for (key, value) in [
+        ("from_socket", json!("other")),
+        ("from_pane", json!("%3")),
+        ("from_session_id", json!("reused")),
+        ("source_wait_since", json!(at(4))),
+        ("source_wait_since", Value::Null),
+    ] {
+        let mut different = ask.clone();
+        different[key] = value;
+        assert_eq!(build(vec![different]).len(), 2, "{key}");
+    }
+    let mut independent = ask.clone();
+    independent["request_id"] = json!("Q2");
+    assert_eq!(build(vec![ask, independent]).len(), 3);
 }

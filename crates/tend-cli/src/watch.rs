@@ -257,11 +257,12 @@ use runtime::{compute_refresh, refresh_task, request_refresh, setup_terminal, Te
 use theme::{resolve_display_columns, resolve_width};
 use topology::{
     agent_matches_query, agent_needs_attention, annotate_work_rows, build_watch_topology,
-    build_work_rows, compare_topology_siblings, contains_ci, default_tree_expanded,
-    pane_work_display_name, pane_work_group_key, row_host, row_matches_query, row_needs_attention,
-    selected_tree_target_from, session_group_key, sort_agents, state_sort_rank, target_pane,
-    topology_key_label, topology_keys, tree_pane_relevant, tree_session_relevant,
-    tree_window_relevant, visible_tree_parent_key, SortContext, TopologySortFacts,
+    build_work_rows, compare_topology_siblings, contains_ci, default_tree_expanded, earlier_agents,
+    pane_is_earlier, pane_work_display_name, pane_work_group_key, row_host, row_matches_query,
+    row_needs_attention, selected_tree_target_from, session_group_key, session_is_earlier,
+    sort_agents, state_sort_rank, target_pane, topology_key_label, topology_keys,
+    tree_pane_relevant, tree_session_relevant, tree_window_relevant, visible_tree_parent_key,
+    window_is_earlier, SortContext, TopologySortFacts,
 };
 
 pub(crate) use app::App;

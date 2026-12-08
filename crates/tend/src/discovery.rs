@@ -95,6 +95,43 @@ pub fn is_wrapper_command(cmd: &str) -> bool {
     )
 }
 
+fn classify_pane_root(pane: &PaneInfo) -> Option<AgentKind> {
+    classify_command(&pane.current_command).or_else(|| {
+        // Claude's native installer execs e.g. claude/versions/2.1.333.
+        // tmux can report the version filename even when argv[0] is claude.
+        if pane.pane_pid == 0 || !is_version_named(&pane.current_command) {
+            return None;
+        }
+        let argv = crate::process_snapshot::process_argv(pane.pane_pid)?;
+        let program = argv.first()?;
+        (classify_command(program) == Some(AgentKind::ClaudeCode)
+            || std::path::Path::new(program)
+                .parent()
+                .is_some_and(|dir| dir.ends_with("claude/versions")))
+        .then_some(AgentKind::ClaudeCode)
+    })
+}
+
+/// A foreground command named like a version (`2.1.333`): what tmux on
+/// macOS reports for Claude's native install (`claude/versions/2.1.333`).
+fn is_version_named(cmd: &str) -> bool {
+    let parts: Vec<_> = command_name(cmd).split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit()))
+}
+
+// The private Codex approval relay remains the pane process while its TUI
+// runs as a child. Other Tend commands may spawn headless agents.
+fn is_agent_wrapper(pane: &PaneInfo) -> bool {
+    is_wrapper_command(&pane.current_command)
+        || (command_name(&pane.current_command) == "tend"
+            && crate::process_snapshot::process_argv(pane.pane_pid).is_some_and(|argv| {
+                matches!(argv.get(1..3), Some([hook, sub]) if hook == "hook" && sub == "codex-task")
+            }))
+}
+
 /// Filter a list of panes down to the ones running a known agent CLI.
 ///
 /// Pure on `panes` for direct foreground commands. For wrapper panes it
@@ -105,9 +142,9 @@ pub fn discover_from_panes(panes: &[PaneInfo]) -> Vec<Discovered> {
     panes
         .iter()
         .filter_map(|p| {
-            classify_command(&p.current_command)
+            classify_pane_root(p)
                 .or_else(|| {
-                    if is_wrapper_command(&p.current_command) {
+                    if is_agent_wrapper(p) {
                         classify_descendants(p.pane_pid)
                     } else {
                         None
@@ -129,7 +166,47 @@ pub fn discover_from_panes(panes: &[PaneInfo]) -> Vec<Discovered> {
         std::time::Instant::now(),
         &crate::pid_liveness::pid_alive,
         &crate::process_snapshot::read_current_process_table,
+        &foreground_claude,
     )
+}
+
+/// Claude typed into a shell by hand (C7-C). tmux on macOS names the
+/// foreground process by its file, so Claude's native install shows as
+/// `2.1.335` while the pane process is the person's shell. Only the
+/// process in the pane's *foreground* process group counts, and only when
+/// its file is the name tmux reported and its argv is Claude: a background
+/// Claude, or some other program named like a version, is not it.
+#[cfg(not(target_os = "linux"))]
+fn foreground_claude(pane: &PaneInfo) -> Option<u32> {
+    let tty = pane.tty.strip_prefix("/dev/").unwrap_or(&pane.tty);
+    if tty.is_empty() {
+        return None;
+    }
+    let out = std::process::Command::new("ps")
+        .args(["-o", "pid=,pgid=,tpgid=,ucomm=,args=", "-t", tty])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())?;
+    foreground_claude_in(&String::from_utf8_lossy(&out.stdout), &pane.current_command)
+}
+
+/// [`foreground_claude`] on `ps -o pid=,pgid=,tpgid=,ucomm=,args=` output.
+#[cfg(not(target_os = "linux"))]
+fn foreground_claude_in(ps: &str, command: &str) -> Option<u32> {
+    let file = command_name(command);
+    ps.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        let pid: u32 = fields.next()?.parse().ok()?;
+        let group: i64 = fields.next()?.parse().ok()?;
+        let terminal_group: i64 = fields.next()?.parse().ok()?;
+        let ucomm = fields.next()?;
+        let program = fields.next()?;
+        let claude = classify_command(program) == Some(AgentKind::ClaudeCode)
+            || std::path::Path::new(program)
+                .parent()
+                .is_some_and(|dir| dir.ends_with("claude/versions"));
+        (group == terminal_group && ucomm == file && claude).then_some(pid)
+    })
 }
 
 /// Process-wide memo of wrapper-pane tree walks; see [`WrapperCache`].
@@ -144,11 +221,10 @@ fn discover_from_panes_cached(
     now: std::time::Instant,
     alive: &dyn Fn(u32) -> bool,
     read_table: &dyn Fn() -> ProcessTable,
+    foreground: &dyn Fn(&PaneInfo) -> Option<u32>,
 ) -> Vec<Discovered> {
     let wrapper = |p: &PaneInfo| {
-        classify_command(&p.current_command).is_none()
-            && is_wrapper_command(&p.current_command)
-            && p.pane_pid != 0
+        classify_command(&p.current_command).is_none() && p.pane_pid != 0 && is_agent_wrapper(p)
     };
     // Answer what the cache can, and walk the table only for the rest.
     let mut known: HashMap<&str, Option<AgentKind>> = HashMap::new();
@@ -182,8 +258,17 @@ fn discover_from_panes_cached(
     panes
         .iter()
         .filter_map(|p| {
-            classify_command(&p.current_command)
+            classify_pane_root(p)
                 .or_else(|| known.get(p.pane_id.as_str()).copied().flatten())
+                // Claude typed into a shell: asked of the pane's own tty on
+                // every pass, never cached, since the foreground job can
+                // change while the same shell and version name stay.
+                .or_else(|| {
+                    (p.pane_pid != 0 && is_version_named(&p.current_command))
+                        .then(|| foreground(p))
+                        .flatten()
+                        .map(|_| AgentKind::ClaudeCode)
+                })
                 .map(|kind| Discovered {
                     pane: p.clone(),
                     kind,
@@ -736,6 +821,95 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_a_version_triple_is_version_named() {
+        // tmux on macOS names the foreground process by its file, and
+        // Claude's native install runs `claude/versions/2.1.335`.
+        assert!(is_version_named("2.1.335"));
+        assert!(!is_version_named("bash"));
+        assert!(!is_version_named("1.2"));
+        assert!(!is_version_named("v1.2.3"));
+        assert!(!is_agent_wrapper(&pane("%2", "2.1.335")));
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn only_the_foreground_claude_of_a_version_named_pane_counts() {
+        // pid pgid tpgid ucomm args, as `ps -t <tty>` prints them.
+        let typed = "  500   500   600 bash     -bash\n  600   600   600 2.1.335  claude\n";
+        assert_eq!(foreground_claude_in(typed, "2.1.335"), Some(600));
+        // A background Claude in the same shell, and an unrelated program
+        // named like a version in front: not Claude.
+        let background = "  500   500   700 bash     -bash\n  600   600   700 2.1.335  claude\n  700   700   700 1.4.2    /opt/tool/1.4.2 serve\n";
+        assert_eq!(foreground_claude_in(background, "1.4.2"), None);
+        assert_eq!(foreground_claude_in(background, "2.1.335"), None);
+        // Claude in front, but tmux saw another version: not this pane's.
+        assert_eq!(foreground_claude_in(typed, "2.1.336"), None);
+        // Run by its full path.
+        let full =
+            "  600   600   600 2.1.335  /Users/u/.local/share/claude/versions/2.1.335 --resume\n";
+        assert_eq!(foreground_claude_in(full, "2.1.335"), Some(600));
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn claude_typed_into_a_shell_is_discovered_by_its_tty_not_the_table() {
+        use std::cell::Cell;
+        let reads = Cell::new(0);
+        let read = || {
+            reads.set(reads.get() + 1);
+            ProcessTable::default()
+        };
+        let panes = [PaneInfo {
+            pane_pid: 4_000_000,
+            ..pane("%2", "2.1.335")
+        }];
+        let cache = std::sync::Mutex::new(WrapperCache::default());
+        let now = std::time::Instant::now();
+        let found =
+            discover_from_panes_cached(&panes, &cache, now, &|_| true, &read, &|_| Some(4_000_001));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].kind, AgentKind::ClaudeCode);
+        assert_eq!(
+            reads.get(),
+            0,
+            "no whole-table walk for a version-named pane"
+        );
+        // Nothing Claude in front (a background one, another program): none.
+        let cache = std::sync::Mutex::new(WrapperCache::default());
+        assert!(
+            discover_from_panes_cached(&panes, &cache, now, &|_| true, &read, &|_| None).is_empty()
+        );
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn a_version_named_pane_is_checked_again_on_every_pass() {
+        use std::cell::Cell;
+        // Claude in front, then sent to the background while another job of
+        // the same version name comes to the front: same shell pid, same
+        // command, the old Claude pid still alive.
+        let in_front = Cell::new(true);
+        let foreground = |_: &PaneInfo| in_front.get().then_some(4_000_001);
+        let panes = [PaneInfo {
+            pane_pid: 4_000_000,
+            ..pane("%2", "2.1.335")
+        }];
+        let cache = std::sync::Mutex::new(WrapperCache::default());
+        let start = std::time::Instant::now();
+        let read = ProcessTable::default;
+        assert_eq!(
+            discover_from_panes_cached(&panes, &cache, start, &|_| true, &read, &foreground).len(),
+            1
+        );
+        in_front.set(false);
+        let later = start + std::time::Duration::from_secs(3);
+        assert!(
+            discover_from_panes_cached(&panes, &cache, later, &|_| true, &read, &foreground)
+                .is_empty()
+        );
+    }
+
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn wrapper_walk_is_reused_while_the_found_agent_lives() {
@@ -759,6 +933,7 @@ mod tests {
                 start + Duration::from_secs(3 * tick),
                 &is_alive,
                 &read,
+                &|_| None,
             );
             assert_eq!(found.len(), 1);
             assert_eq!(found[0].kind, AgentKind::ClaudeCode);
@@ -773,6 +948,7 @@ mod tests {
             start + Duration::from_secs(20),
             &is_alive,
             &read,
+            &|_| None,
         );
         assert_eq!(reads.get(), 2);
 
@@ -784,6 +960,7 @@ mod tests {
             start + Duration::from_secs(21),
             &is_alive,
             &read,
+            &|_| None,
         );
         assert_eq!(reads.get(), 2);
         discover_from_panes_cached(
@@ -792,6 +969,7 @@ mod tests {
             start + Duration::from_secs(400),
             &is_alive,
             &read,
+            &|_| None,
         );
         assert_eq!(reads.get(), 3);
     }
@@ -814,15 +992,21 @@ mod tests {
 
         // Inside the grace window every call walks: the agent may be starting.
         for secs in [0, 3, 6] {
-            assert!(
-                discover_from_panes_cached(&panes, &cache, at(secs), &|_| true, &read).is_empty()
-            );
+            assert!(discover_from_panes_cached(
+                &panes,
+                &cache,
+                at(secs),
+                &|_| true,
+                &read,
+                &|_| None
+            )
+            .is_empty());
         }
         assert_eq!(reads.get(), 3);
         // The agent appears and is found on the very next call.
         has_agent.set(true);
         assert_eq!(
-            discover_from_panes_cached(&panes, &cache, at(9), &|_| true, &read).len(),
+            discover_from_panes_cached(&panes, &cache, at(9), &|_| true, &read, &|_| None).len(),
             1
         );
 
@@ -830,14 +1014,14 @@ mod tests {
         let cache = std::sync::Mutex::new(WrapperCache::default());
         has_agent.set(false);
         reads.set(0);
-        discover_from_panes_cached(&panes, &cache, at(0), &|_| true, &read);
-        discover_from_panes_cached(&panes, &cache, at(31), &|_| true, &read);
+        discover_from_panes_cached(&panes, &cache, at(0), &|_| true, &read, &|_| None);
+        discover_from_panes_cached(&panes, &cache, at(31), &|_| true, &read, &|_| None);
         assert_eq!(reads.get(), 2);
         for secs in [34, 40, 55] {
-            discover_from_panes_cached(&panes, &cache, at(secs), &|_| true, &read);
+            discover_from_panes_cached(&panes, &cache, at(secs), &|_| true, &read, &|_| None);
         }
         assert_eq!(reads.get(), 2, "misses are cached after the grace window");
-        discover_from_panes_cached(&panes, &cache, at(62), &|_| true, &read);
+        discover_from_panes_cached(&panes, &cache, at(62), &|_| true, &read, &|_| None);
         assert_eq!(reads.get(), 3);
     }
 
@@ -859,16 +1043,18 @@ mod tests {
         let panes = [wrapper_pane()];
         // A long-lived wrapper with an agent.
         assert_eq!(
-            discover_from_panes_cached(&panes, &cache, at(0), &alive, &read).len(),
+            discover_from_panes_cached(&panes, &cache, at(0), &alive, &read, &|_| None).len(),
             1
         );
         // The agent exits; the wrapper is between agents for a tick.
         has_agent.set(false);
-        assert!(discover_from_panes_cached(&panes, &cache, at(60), &alive, &read).is_empty());
+        assert!(
+            discover_from_panes_cached(&panes, &cache, at(60), &alive, &read, &|_| None).is_empty()
+        );
         // The next agent is found at once, not after a cached 30 s miss.
         has_agent.set(true);
         assert_eq!(
-            discover_from_panes_cached(&panes, &cache, at(63), &alive, &read).len(),
+            discover_from_panes_cached(&panes, &cache, at(63), &alive, &read, &|_| None).len(),
             1
         );
         assert_eq!(reads.get(), 3);
@@ -880,15 +1066,26 @@ mod tests {
         use std::time::Instant;
         let cache = std::sync::Mutex::new(WrapperCache::default());
         let now = Instant::now();
-        discover_from_panes_cached(&[wrapper_pane()], &cache, now, &|_| true, &|| {
-            wrapper_table(true)
-        });
+        discover_from_panes_cached(
+            &[wrapper_pane()],
+            &cache,
+            now,
+            &|_| true,
+            &|| wrapper_table(true),
+            &|_| None,
+        );
         let node = PaneInfo {
             pane_pid: 100,
             ..pane("%1", "node")
         };
-        let found =
-            discover_from_panes_cached(&[node], &cache, now, &|_| true, &|| wrapper_table(false));
+        let found = discover_from_panes_cached(
+            &[node],
+            &cache,
+            now,
+            &|_| true,
+            &|| wrapper_table(false),
+            &|_| None,
+        );
         assert!(
             found.is_empty(),
             "the `aas` result is not reused for `node`"

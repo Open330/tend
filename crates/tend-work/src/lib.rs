@@ -14,6 +14,10 @@ pub mod reload;
 pub mod spawn_provenance;
 pub mod subprocess;
 pub mod surface_names;
+pub mod task_checkout;
+pub mod task_commit;
+pub mod task_finish;
+pub mod task_start;
 pub mod tmux_work;
 #[cfg(windows)]
 pub mod windows_detach;

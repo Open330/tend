@@ -15,6 +15,43 @@ pub(super) async fn handle(
         body @ RequestBody::WorkUpStatus { .. } => work_up_status(ctx, conn, turn, body).await,
         body @ RequestBody::WorkCommand { .. } => work_command(ctx, conn, turn, body).await,
         body @ RequestBody::AgentStart { .. } => agent_start(ctx, conn, turn, body).await,
+        RequestBody::TaskFinish {
+            request,
+            host,
+            target,
+        } => {
+            turn.kind = "task_finish";
+            let answer = task_finish(ctx, conn, request, host.as_deref(), target.as_ref()).await;
+            Ok(Flow::Respond(Response {
+                task_finish: Some(answer),
+                ..Response::ok()
+            }))
+        }
+        RequestBody::TaskPreview { request, host } => {
+            turn.kind = "task_preview";
+            Ok(Flow::Respond(task_response(
+                true,
+                ctx.work_up.task(request, host.as_deref(), true).await,
+            )))
+        }
+        RequestBody::TaskStartNeedsDaemon => {
+            turn.kind = "task_start_needs_daemon";
+            let agent = matches!(
+                Box::pin(declarer(ctx, conn)).await,
+                crate::work_verify::Declarer::Agent { .. }
+            );
+            Ok(Flow::Respond(Response {
+                task_start_needs_daemon: Some(agent),
+                ..Response::ok()
+            }))
+        }
+        RequestBody::TaskStart { request, host } => {
+            turn.kind = "task_start";
+            Ok(Flow::Respond(task_response(
+                false,
+                ctx.work_up.task(request, host.as_deref(), false).await,
+            )))
+        }
         body @ RequestBody::MuxSnapshotList => mux_snapshot_list(ctx, conn, turn, body).await,
         body @ RequestBody::MuxSnapshotSave => mux_snapshot_save(ctx, conn, turn, body).await,
         body @ RequestBody::MuxSnapshotPlan { .. } => {
@@ -34,6 +71,40 @@ pub(super) async fn handle(
     }
 }
 
+async fn task_finish(
+    ctx: &ServerCtx,
+    conn: &mut Conn,
+    request: crate::task_control::FinishRequest,
+    host: Option<&str>,
+    target: Option<&crate::NodeId>,
+) -> serde_json::Value {
+    use crate::task_control::{self, FinishAction};
+
+    if request.action != FinishAction::Status
+        && !matches!(
+            Box::pin(declarer(ctx, conn)).await,
+            crate::work_verify::Declarer::Operator
+        )
+    {
+        return task_control::finish_failure(
+            &request,
+            host.unwrap_or("local"),
+            "refused",
+            "Ask an operator to finish this task.",
+        );
+    }
+    match (host, target) {
+        (Some(host), None) => task_control::finish_remote(ctx.fleet.as_ref(), host, request).await,
+        (None, _) => ctx.work_up.finish(&request, target).await,
+        (Some(host), Some(_)) => task_control::finish_failure(
+            &request,
+            host,
+            "refused",
+            "The owning host cannot be forwarded again.",
+        ),
+    }
+}
+
 async fn work_up(
     ctx: &ServerCtx,
     _conn: &mut Conn,
@@ -47,7 +118,7 @@ async fn work_up(
     };
     let response = {
         *kind = "work_up";
-        match work_up.start(request).await {
+        match work_up.start(*request).await {
             Ok(operation) => Response::with_work_operation(operation),
             Err(error) => Response::err(error),
         }
@@ -117,6 +188,16 @@ async fn agent_start(
         }
     };
     Ok(Flow::Respond(response))
+}
+
+fn task_response(
+    preview: bool,
+    result: Result<serde_json::Value, crate::task_control::TaskStartFailure>,
+) -> Response {
+    match result {
+        Ok(value) => Response::with_task(preview, value),
+        Err(failure) => Response::task_failed(failure),
+    }
 }
 
 // WS-F: snapshot
@@ -298,7 +379,7 @@ async fn work_compose(
     Ok(Flow::Respond(response))
 }
 
-/// Who is declaring a Work's acceptance and checks: the agent whose pane
+/// Who is declaring a Work's verification or checkout: the agent whose pane
 /// the caller runs in, as tendd observes the caller's process, or else the
 /// person.
 pub(super) async fn declarer(ctx: &ServerCtx, conn: &mut Conn) -> crate::work_verify::Declarer {

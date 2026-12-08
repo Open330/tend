@@ -397,6 +397,8 @@ struct WorkPresetGallery: View {
 /// the same request for real.
 struct WorkPlanView: View {
     let result: TendWorkStartResult
+    let host: String?
+    let allowsLaunch: Bool
     let launch: () -> Void
 
     private var steps: [TendWorkPlanStep] { result.plan?.steps ?? [] }
@@ -413,6 +415,31 @@ struct WorkPlanView: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
+            LabeledContent("Host") {
+                Text(host ?? String(localized: "This Mac"))
+            }
+            .font(TendType.detail)
+            if let cwd = result.cwd, !cwd.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Directory").font(TendType.detail.weight(.semibold))
+                    Text(verbatim: cwd)
+                        .font(TendType.monoSmall)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if let command = result.prepareCommand {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Provisioning command").font(TendType.detail.weight(.semibold))
+                    Text("Launch can run this command on the selected host to create the directory.")
+                        .font(TendType.detail)
+                        .foregroundStyle(.secondary)
+                    Text(verbatim: command)
+                        .font(TendType.monoSmall)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
             if steps.isEmpty {
                 Text("Nothing would change: the Work window already matches its pipeline.")
                     .font(TendType.detail)
@@ -422,7 +449,9 @@ struct WorkPlanView: View {
                 WorkPlanStepRow(step: step)
             }
             HStack {
-                Text("Nothing was created. Launch runs the same request without Plan only.")
+                Text(allowsLaunch
+                     ? "No agents started. Launch checks the host configuration, directory, and provisioning against this plan."
+                     : "No agents started. Launch from this preview requires an up-to-date tend and tendd.")
                     .font(TendType.meta)
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -431,7 +460,7 @@ struct WorkPlanView: View {
                 }
                 .buttonStyle(.tendPrimary)
                 .controlSize(.small)
-                .disabled(steps.isEmpty)
+                .disabled(steps.isEmpty || !allowsLaunch)
             }
         }
     }
@@ -441,7 +470,6 @@ struct WorkPlanView: View {
         if let pipeline = result.pipeline, !pipeline.isEmpty {
             parts.append(String(localized: "pipeline \(pipeline)"))
         }
-        if let cwd = result.cwd, !cwd.isEmpty { parts.append(cwd) }
         return parts.joined(separator: " · ")
     }
 }

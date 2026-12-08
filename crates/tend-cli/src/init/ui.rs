@@ -99,7 +99,11 @@ pub fn error_line(mode: Mode, msg: &str) {
 /// Render the pre-flight detection block.
 pub fn render_detection(mode: Mode, d: &Detection) {
     let mut lines = Vec::new();
-    lines.push(check("cargo", d.cargo.as_deref()));
+    // A release installation is already built: a missing cargo is only
+    // worth a red mark when there is no tendd to wire (see `init::run`).
+    if d.cargo.is_some() || which::which("tendd").is_err() {
+        lines.push(check("cargo", d.cargo.as_deref()));
+    }
     lines.push(check("tmux", d.tmux.as_deref()));
     if d.zellij.is_some() {
         lines.push(check("zellij", d.zellij.as_deref()));

@@ -101,7 +101,12 @@ const RECONCILE_POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// left that agent without tend tools for the rest of its life. Each tool
 /// call opens its own daemon connection, so calls fail with the daemon's
 /// error while it is down and work again when it is back.
-pub async fn run(client: Client, config: tend::config::Config) -> Result<()> {
+pub async fn run(
+    client: Client,
+    config: tend::config::Config,
+    config_path: Option<std::path::PathBuf>,
+) -> Result<()> {
+    let _ = CONFIG_PATH.set(config_path);
     if let Err(e) = client.hello(PROBE_TIMEOUT).await {
         eprintln!(
             "tend mcp: daemon is not reachable ({e}); serving anyway. Tools report the \
@@ -125,6 +130,51 @@ pub async fn run(client: Client, config: tend::config::Config) -> Result<()> {
         UpgradeWatch::for_this_process(),
     )
     .await
+}
+
+/// The config file this server was started with, read again for what must
+/// not outlive a `tend config set` (the account policy).
+static CONFIG_PATH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+
+/// `config` with its account policy — `[agent.<program>].account`,
+/// `[[accounts.*]]`, `[swap].aas`, `[modules].accounts` — as the config
+/// file says it now. The server lives as long as its agent session, and its
+/// startup copy would keep a pin the owner has since lifted (`tend config
+/// set agent.claude.account auto`), refusing every launch on an account no
+/// longer asked for. Everything else stays as read at start. An unreadable
+/// file keeps the startup copy.
+fn with_live_accounts(config: &tend::config::Config) -> tend::config::Config {
+    with_accounts_from(config, CONFIG_PATH.get().and_then(Option::as_deref))
+}
+
+fn with_accounts_from(
+    config: &tend::config::Config,
+    path: Option<&std::path::Path>,
+) -> tend::config::Config {
+    let mut live = config.clone();
+    let Some(path) = path else {
+        return live;
+    };
+    let now = match tend::config::Config::load_or_default(Some(path)) {
+        Ok(now) => now,
+        Err(e) => {
+            tracing::warn!(
+                "tend mcp: {} unreadable ({e:#}); account routing uses the copy read at start",
+                path.display()
+            );
+            return live;
+        }
+    };
+    for agent in live.agent.values_mut() {
+        agent.account = None;
+    }
+    for (program, agent) in now.agent {
+        live.agent.entry(program).or_default().account = agent.account;
+    }
+    live.accounts = now.accounts;
+    live.swap.aas = now.swap.aas;
+    live.modules.accounts = now.modules.accounts;
+    live
 }
 
 /// How often an idle server checks whether its binary was upgraded.
@@ -919,7 +969,7 @@ fn tool_definitions(config: &tend::config::Config) -> Vec<Value> {
         }),
         json!({
             "name": "tend_call_peer",
-            "description": "Send one durable request to another agent; the reply returns to you. Default: Tend selects a healthy same-window worker for target (or creates one with configured permissions), expands an optional /skill, and returns at once. Defaults to review + read_only; execute=true only on the user's explicit authorization. context_bound=true when that exact conversation is required. For an existing reply use tend_inbox(view=report).",
+            "description": "Send one durable request to another agent; the reply returns to you. Default: Tend selects a healthy same-window worker for target (or creates one with configured permissions), expands an optional /skill, and returns at once. Defaults to review + read_only; execute=true only on the user's explicit authorization. An explicit intent=review to a pane keeps that exact reviewer. context_bound=true when another request needs that exact conversation. For an existing reply use tend_inbox(view=report).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -953,6 +1003,7 @@ fn tool_definitions(config: &tend::config::Config) -> Vec<Value> {
                 "properties": {
                     "target": { "type": "string", "description": "Optional report author filter: peer/auto/@tend-peer, provider, pane id, @alias, or role:<name>. Default newest report from any peer." },
                     "request_id": { "type": "string", "description": "Retrieve one exact prior Tend request/reply instead of selecting the newest report." },
+                    "include_body": { "type": "boolean", "description": "Return the reply body even when this session already received it. Default false: a repeat read returns body_omitted." },
                     "full": { "type": "boolean", "description": "Return the legacy full request record. Default false: only receipt and reply." }
                 },
                 "additionalProperties": false
@@ -978,6 +1029,7 @@ fn tool_definitions(config: &tend::config::Config) -> Vec<Value> {
                 "properties": {
                     "body": { "type": "string" },
                     "action": { "type": "string", "enum": ["approval", "choice", "information"], "default": "information" },
+                    "fyi": { "type": "boolean", "description": "Information the person should see, not a decision: no answer owed, you are not woken, and it is not counted as their turn; it clears when they mark it seen. Only with action information and no decision_needed or options. Omit when you wait for an answer." },
                     "dispatch_id": { "type": "string", "description": "A UUID. Reuse for retries of the same decision to avoid duplicate requests." },
                     "parent_request_id": { "type": "string" },
                     "thread_id": { "type": "string" },
@@ -1498,7 +1550,7 @@ async fn call_tool_inner(
                 task: args.get("task").and_then(Value::as_str).map(str::to_string),
                 generation: None,
                 direction,
-                account: config.account_route(agent.label()),
+                account: with_live_accounts(config).account_route(agent.label()),
             };
             let is_rmux = endpoint
                 .as_ref()
@@ -2447,7 +2499,7 @@ fn collaboration_guide(
             "reads": "Reports omit original requests. Lists default to 20 metadata records; request_id + include_body reads instructions, full=true opts into legacy records.",
             "cli": "tend msg wait REQUEST --body [--output FILE] prints the reply directly. Keep exit status/stderr; do not hide errors with grep or retry sends after empty filtered output. --notify means true; --notify false is quiet. Never judge completion from body keywords.",
             "authority": "execute=true and bypass-permission spawning require existing explicit authorization. Preserve request identity on retry; a timeout never authorizes duplicate work.",
-            "fleet": "Use exact returned host/pane_key/request_id. Observe hosts cannot execute. Resume yielded host tool cells instead of duplicating waits."
+            "fleet": "Use exact returned host/pane_key/request_id. Observe hosts cannot execute. A Fleet console label is transport attribution. A claim and recipient session activity do not prove this request is executing or independently approved. Follow delivery_diagnostics and reuse its linked approval ID on the destination host. Resume yielded host tool cells instead of duplicating waits."
         },
         "next_step": next_step,
         "workflows": {
@@ -2600,7 +2652,7 @@ async fn peer_report(client: &Client, args: &Value) -> Value {
         {
             Ok(request) if request.reply.is_some() => json_result(&json!({
                 "selection_reason": "explicit request_id",
-                if args.get("full").and_then(Value::as_bool).unwrap_or(false) { "request" } else { "result" }: report_view(&request, args),
+                if args.get("full").and_then(Value::as_bool).unwrap_or(false) { "request" } else { "result" }: lean_report_view(&request, args),
             })),
             Ok(_) => error_result(&format!(
                 "Tend request {request_id:?} has no final reply yet"
@@ -2625,7 +2677,7 @@ async fn peer_report(client: &Client, args: &Value) -> Value {
     {
         Ok(request) => json_result(&json!({
             "selection_reason": format!("newest received report matching {target:?}"),
-            if args.get("full").and_then(Value::as_bool).unwrap_or(false) { "request" } else { "result" }: report_view(&request, args),
+            if args.get("full").and_then(Value::as_bool).unwrap_or(false) { "request" } else { "result" }: lean_report_view(&request, args),
         })),
         Err(error) => error_result(&format!("peer_report failed: {error}")),
     }
@@ -2729,13 +2781,15 @@ fn peer_worker_route(
         .get("context_bound")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let exact_review = args["intent"] == "review"
+        && is_pane_selector(target.trim().strip_prefix("pane:").unwrap_or(target.trim()));
     // The user asked for this exact session: deliver there, not to a worker.
     let user_authorized = args
         .get("user_authorized")
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let mut worker_program = None;
-    if !context_bound && !user_authorized {
+    if !context_bound && !user_authorized && !exact_review {
         if let Some(primary) = selection
             .as_ref()
             .and_then(|selected| selected.peer.as_ref())
@@ -2764,6 +2818,73 @@ fn peer_worker_route(
         );
     }
     Ok((selection, worker_program))
+}
+
+/// Read-only CLI preview. Reuse normal routing, including primary-to-worker
+/// substitution, but leave worker acquisition and delivery to the send.
+pub(crate) async fn preview_peer(
+    client: &Client,
+    args: &Value,
+    config: &tend::config::Config,
+) -> std::result::Result<String, String> {
+    let (kind, _) = peer_call_contract(args).map_err(str::to_owned)?;
+    let origin = resolve_collaboration_origin(client).await?;
+    let room = client
+        .collaboration_context(&origin)
+        .await
+        .map_err(|e| e.to_string())?;
+    let target = review_provider_target(
+        args["target"].as_str().unwrap_or("auto"),
+        kind,
+        room.current.agent_kind,
+    );
+    let resolve = |target: String| {
+        let origin = &origin;
+        async move {
+            client
+                .collaboration_preview_recipient(origin, &target)
+                .await
+                .map(|recipient| crate::mailbox_handlers::recipient_label(&recipient))
+                .map_err(|error| error.to_string())
+        }
+    };
+    if tend::collaboration::parse_slot_path(target).is_some() {
+        if args["context_bound"] == true {
+            return Err("context_bound requires an exact pane or alias".into());
+        }
+        return resolve(target.to_owned()).await;
+    }
+    let (selection, worker_program) = peer_worker_route(&room, target, args)?;
+    if let Some(selection) = selection {
+        let logical = args["context_bound"] != true
+            && args["user_authorized"] != true
+            && worker_program.is_none()
+            && names_a_slot(target);
+        if logical {
+            if let Ok(description) = resolve(target.to_owned()).await {
+                return Ok(description);
+            }
+        }
+        return resolve(format!("pane:{}", selection.pane)).await;
+    }
+    let spawn_target = match worker_program {
+        Some(program) => program.label(),
+        None => target,
+    };
+    let program = peer_spawn_program(args, &room.current, spawn_target, &config.mcp.guide)?;
+    if !args
+        .get("spawn_if_missing")
+        .and_then(Value::as_bool)
+        .unwrap_or(config.collaboration.auto_spawn_workers)
+    {
+        return Err(format!(
+            "No eligible {target} worker is available and automatic creation is disabled."
+        ));
+    }
+    Ok(format!(
+        "new {} worker if no existing worker becomes available",
+        program.label()
+    ))
 }
 
 /// Whether `target` names a collaboration slot (`@alias`, `alias:`,
@@ -3008,7 +3129,15 @@ pub(crate) async fn call_peer(
         }
     }
 
-    if let Some(selected) = &selection {
+    if let Some(selected) = selection.as_ref().filter(|selected| {
+        // An exact protected review uses a mailbox-only handoff. Do not
+        // probe its composer with the worker launch readiness flow.
+        kind != RequestKind::Review
+            || selected
+                .peer
+                .as_ref()
+                .is_none_or(Participant::accepts_peer_work)
+    }) {
         let host = tend::backend::pane_id_host_kind(&selected.pane);
         if let Some(host) = host.filter(|host| crate::mux_control::supported(*host)) {
             let socket = selected
@@ -3133,7 +3262,18 @@ pub(crate) async fn call_peer(
         "kind": kind,
         "work_mode": work_mode,
     });
-    if !sent.bypasses_primary_protection() && !sent.to.accepts_peer_work() {
+    if sent.review_held() {
+        common["final_reply_received"] = json!(false);
+        common["reason"] = json!("held");
+        common["delivery_state"] = json!("held");
+        common["route"] = json!("your_turn");
+        common["next_step"] = json!(sent.review_handoff_instruction());
+        return json_result(&common);
+    }
+    if sent.protected_review.is_some() {
+        common["route"] = json!("review_notice");
+        common["delivery_state"] = json!("queued");
+    } else if !sent.bypasses_primary_protection() && !sent.to.accepts_peer_work() {
         common["final_reply_received"] = json!(false);
         common["reason"] = json!("deferred_primary");
         common["next_step"] = json!("Target is a protected human session. Use a worker; explicit by-id acceptance remains available on the target.");
@@ -3173,7 +3313,16 @@ pub(crate) async fn call_peer(
                 .extend(request_outcome(&request).as_object().unwrap().clone());
             if compact_short_reply && request.status.is_terminal() && request.reply.is_some() {
                 payload = crate::collaboration_output::short_call_outcome(payload, &request);
+            } else {
+                crate::mcp_reply_ledger::compact_outcome(&mut payload, &request);
             }
+            // Recorded, so a later report or wait on this id is not a second copy.
+            crate::mcp_reply_ledger::dedupe_reply(
+                call_conversation_id().as_deref(),
+                &request,
+                &mut payload,
+                false,
+            );
             json_result(&payload)
         }
         Ok(None) => {
@@ -3295,10 +3444,8 @@ async fn fleet_call_peer(
             request.initiator = Some(Box::new(room.current));
         }
     }
-    if request.task_contract.is_some() && request.initiator.is_none() {
-        return error_result(
-            "contracted Fleet dispatch requires a resolved initiating agent session",
-        );
+    if let Err(error) = request.validate_fleet_contract() {
+        return error_result(&format!("{error}; nothing was sent"));
     }
     if let Err(error) = ensure_fleet_collaboration_ready(client, host).await {
         return error_result(&format!("fleet_call_peer refused: {error}"));
@@ -3361,6 +3508,7 @@ async fn fleet_call_peer(
             &tend::FleetOperation::CollaborationSend {
                 pane: pane_key.clone(),
                 request: Box::new(request),
+                session: None,
             },
         )
         .await
@@ -3381,7 +3529,7 @@ async fn fleet_call_peer(
     if let Ok(pane_key_value) = serde_json::to_value(&pane_key) {
         crate::mcp_surface::remember_fleet_request(&sent.id, host, &pane_key_value);
     }
-    let common = json!({
+    let mut common = json!({
         "dispatch_id": dispatch_id,
         "sent": true,
         "host": host,
@@ -3400,6 +3548,7 @@ async fn fleet_call_peer(
         "kind": kind,
         "work_mode": work_mode,
     });
+    add_fleet_observation(&mut common, Some(&sent));
     if !args.get("wait").and_then(Value::as_bool).unwrap_or(true) {
         let mut payload = common;
         payload["final_reply_received"] = json!(false);
@@ -3434,10 +3583,7 @@ async fn fleet_call_peer(
             payload["final_reply_received"] = json!(false);
             payload["reason"] = json!("timeout");
             payload["timeout_secs"] = json!(timeout_secs);
-            payload["delivery_state"] =
-                crate::collaboration_output::receipt(current.as_ref().unwrap_or(&sent))
-                    ["delivery_state"]
-                    .clone();
+            add_fleet_observation(&mut payload, current.as_ref());
             payload["next_step"] = json!({
                 "tool": "tend_wait",
                 "arguments": {
@@ -3445,7 +3591,7 @@ async fn fleet_call_peer(
                     "pane_key": pane_key,
                     "request_id": payload["request_id"],
                 },
-                "message": "The request remains durable on the target host; continue by exact request id. Do not poll terminal capture."
+                "message": "Read delivery_diagnostics for the next action. Keep this exact request; do not resend it."
             });
             json_result(&payload)
         }
@@ -3458,8 +3604,7 @@ async fn fleet_call_peer(
             payload["final_reply_received"] = json!(false);
             payload["reason"] = json!("wait_failed");
             payload["error"] = json!(error);
-            payload["delivery_state"] =
-                crate::collaboration_output::receipt(&sent)["delivery_state"].clone();
+            add_fleet_observation(&mut payload, None);
             payload["next_step"] = json!({
                 "tool": "tend_wait",
                 "arguments": {
@@ -3472,6 +3617,57 @@ async fn fleet_call_peer(
             json_result(&payload)
         }
     }
+}
+
+fn add_fleet_observation(payload: &mut Value, request: Option<&CollaborationRequest>) {
+    use crate::collaboration_output::{delivery_diagnostics, mutation_receipt};
+    payload["delivery_state"] = request.map_or(Value::Null, |request| {
+        mutation_receipt(request)["delivery_state"].clone()
+    });
+    payload["delivery_diagnostics"] = request.map_or_else(
+        || json!({
+            "stage": "request_unobserved",
+            "execution_state": "unverified",
+            "next_action": "A current request record is unavailable. Retry the exact read with this host, pane key, and request ID; do not resend."
+        }),
+        delivery_diagnostics,
+    );
+    payload["execution_state"] = payload["delivery_diagnostics"]["execution_state"].clone();
+}
+
+fn fleet_wait_error(mut pending: Value, error: String) -> Value {
+    pending["reason"] = json!("wait_failed");
+    pending["error"] = json!(error);
+    add_fleet_observation(&mut pending, None);
+    let mut result = json_result(&pending);
+    result["isError"] = json!(true);
+    result
+}
+
+#[cfg(test)]
+#[test]
+fn fleet_wait_keeps_its_handle_when_current_execution_cannot_be_observed() {
+    let mut request = crate::collaboration_output::fixture();
+    request.status = RequestStatus::Claimed;
+    request.work_mode = WorkMode::Execute;
+    let mut payload = json!({"host":"mini","pane_key":{"pane_id":"%2"},"request_id":request.id});
+    add_fleet_observation(&mut payload, Some(&request));
+    assert_eq!(payload["delivery_state"], "claimed");
+    assert_eq!(payload["execution_state"], "unverified");
+    add_fleet_observation(&mut payload, None);
+    assert_eq!(payload["delivery_state"], Value::Null);
+    assert_eq!(
+        payload["delivery_diagnostics"]["stage"],
+        "request_unobserved"
+    );
+    assert_eq!(payload["request_id"], request.id);
+    assert_eq!(payload["pane_key"]["pane_id"], "%2");
+    let failure = fleet_wait_error(payload, "relay unavailable".into());
+    assert_eq!(failure["isError"], true);
+    let details: Value =
+        serde_json::from_str(failure["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(details["reason"], "wait_failed");
+    assert_eq!(details["request_id"], request.id);
 }
 
 async fn fleet_wait_reply(client: &Client, args: &Value) -> Value {
@@ -3504,21 +3700,28 @@ async fn fleet_wait_reply(client: &Client, args: &Value) -> Value {
             ));
         }
     };
-    if let Err(error) = ensure_fleet_collaboration_ready(client, host).await {
-        return error_result(&format!("fleet_wait_reply refused: {error}"));
-    }
     let timeout_secs = args
         .get("timeout_secs")
         .and_then(Value::as_u64)
         .unwrap_or(DEFAULT_WAIT_SECS)
         .clamp(1, MAX_WAIT_SECS);
+    let mut pending = json!({
+        "final_reply_received": false,
+        "host": host,
+        "pane_key": pane_key,
+        "request_id": request_id,
+    });
+    if let Err(error) = ensure_fleet_collaboration_ready(client, host).await {
+        return fleet_wait_error(pending, error);
+    }
+    let after_update = args.get("after_update").and_then(Value::as_u64);
     match await_fleet_collaboration_reply(
         client,
         host,
         &pane_key,
         request_id,
         timeout_secs,
-        args.get("after_update").and_then(Value::as_u64),
+        after_update,
     )
     .await
     {
@@ -3532,38 +3735,30 @@ async fn fleet_wait_reply(client: &Client, args: &Value) -> Value {
             let mut result = request_outcome(&request);
             result["host"] = json!(host);
             result["pane_key"] = json!(pane_key);
-            result["updates"] = crate::collaboration_output::updates(
-                &request,
-                args.get("after_update")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-            );
+            result["updates"] =
+                crate::collaboration_output::updates(&request, after_update.unwrap_or(0));
             result["next_after_update"] = json!(request.updates.last().map(|u| u.sequence));
             json_result(&result)
         }
         Ok(Some(request))
-            if args
-                .get("after_update")
-                .and_then(Value::as_u64)
+            if after_update
                 .is_some_and(|seen| request.updates.last().is_some_and(|u| u.sequence > seen)) =>
         {
-            json_result(&json!({
-                "final_reply_received":false, "reason":"updated", "host":host, "pane_key":pane_key,
-                "request_id":request.id, "delivery_state":crate::collaboration_output::receipt(&request)["delivery_state"], "updates":crate::collaboration_output::updates(&request, args.get("after_update").and_then(Value::as_u64).unwrap_or(0)),
-                "first_retained_sequence":request.updates.first().map(|u| u.sequence),
-                "next_after_update":request.updates.last().map(|u| u.sequence),
-            }))
+            pending["reason"] = json!("updated");
+            pending["updates"] =
+                crate::collaboration_output::updates(&request, after_update.unwrap_or(0));
+            pending["first_retained_sequence"] = json!(request.updates.first().map(|u| u.sequence));
+            pending["next_after_update"] = json!(request.updates.last().map(|u| u.sequence));
+            add_fleet_observation(&mut pending, Some(&request));
+            json_result(&pending)
         }
-        Ok(current) => json_result(&json!({
-            "final_reply_received": false,
-            "reason": "timeout",
-            "timeout_secs": timeout_secs,
-            "host": host,
-            "pane_key": pane_key,
-            "request_id": request_id,
-            "delivery_state": current.as_ref().map(|request| crate::collaboration_output::receipt(request)["delivery_state"].clone()),
-        })),
-        Err(error) => error_result(&format!("fleet_wait_reply failed: {error}")),
+        Ok(current) => {
+            pending["reason"] = json!("timeout");
+            pending["timeout_secs"] = json!(timeout_secs);
+            add_fleet_observation(&mut pending, current.as_ref());
+            json_result(&pending)
+        }
+        Err(error) => fleet_wait_error(pending, error),
     }
 }
 
@@ -3766,6 +3961,9 @@ async fn start_work(client: &Client, args: &Value, config: &tend::config::Config
         new_only: false,
         queue_lease: None,
         route_key: None,
+        plan_config_revision: None,
+        plan_directory_revision: None,
+        plan_route: None,
         show_prompts: false,
         yes: true,
         no_ticket: flag("no_ticket"),
@@ -3783,7 +3981,8 @@ async fn start_work(client: &Client, args: &Value, config: &tend::config::Config
             return error_result(&format!("{error:#}"));
         }
     }
-    let resolved = match crate::work_up::resolve(&up, config, Some(client)).await {
+    let config = with_live_accounts(config);
+    let resolved = match crate::work_up::resolve(&up, &config, Some(client)).await {
         Ok(resolved) => resolved,
         Err(error) => return error_result(&format!("{error:#}")),
     };
@@ -4455,7 +4654,7 @@ async fn spawn_peer(
             config.mcp.guide.direction.as_str(),
         ))
         .expect("MCP guide direction has the same closed value set"),
-        account: config.account_route(program.label()),
+        account: with_live_accounts(config).account_route(program.label()),
     };
     // Arm the daemon transition subscription before creating the pane. A
     // Started hook can register very quickly; subscribing first ensures the
@@ -4792,6 +4991,11 @@ fn new_request_from_args(
             Some(_) => return Err("allow_path_overlap must be a boolean".into()),
         },
         decision: crate::decision_record::request_decision(args)?,
+        fyi: match args.get("fyi") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(fyi)) => *fyi,
+            Some(_) => return Err("fyi must be a boolean".into()),
+        },
         task_contract,
         supersedes_request_id,
         dispatch_id: optional_string(args, "dispatch_id")?,
@@ -4893,10 +5097,10 @@ async fn wait_for_reply(client: &Client, args: &Value) -> Value {
         .await
     {
         Ok(request) if request.status.is_terminal() || request.peer_interrupted() => {
-            json_result(&request_outcome(&request))
+            json_result(&lean_outcome(&request, request_outcome(&request), args))
         }
         Ok(request) => {
-            let mut value = request_outcome(&request);
+            let mut value = lean_outcome(&request, request_outcome(&request), args);
             value["reason"] = json!("timeout");
             json_result(&value)
         }
@@ -5500,6 +5704,35 @@ fn report_view(request: &CollaborationRequest, args: &Value) -> Value {
     }
 }
 
+/// The conversation the host named on this `tools/call` (`_meta`), if any.
+/// Never the pane, `CODEX_THREAD_ID` or the process: those outlive a
+/// conversation (`/clear`, `/new`, a new TUI in the same pane).
+fn call_conversation_id() -> Option<String> {
+    CALLER_SESSION.try_with(Clone::clone).ok().flatten()
+}
+
+/// A requester's outcome as MCP returns it: compact envelope, and a reply
+/// body this conversation already received replaced by a note
+/// (`include_body` or `full` returns it again). `full` keeps the legacy
+/// record.
+fn lean_outcome(request: &CollaborationRequest, mut value: Value, args: &Value) -> Value {
+    if args.get("full").and_then(Value::as_bool) == Some(true) {
+        return value;
+    }
+    crate::mcp_reply_ledger::compact_outcome(&mut value, request);
+    crate::mcp_reply_ledger::dedupe_reply(
+        call_conversation_id().as_deref(),
+        request,
+        &mut value,
+        crate::mcp_reply_ledger::wants_body(args),
+    );
+    value
+}
+
+fn lean_report_view(request: &CollaborationRequest, args: &Value) -> Value {
+    lean_outcome(request, report_view(request, args), args)
+}
+
 #[cfg(test)]
 fn message_page(mut requests: Vec<CollaborationRequest>, args: &Value) -> Value {
     requests.sort_by(|left, right| {
@@ -5536,6 +5769,7 @@ fn message_view(request: &CollaborationRequest, args: &Value) -> Value {
             .and_then(Value::as_bool)
             .unwrap_or(false),
     );
+    crate::mcp_reply_ledger::compact_message(&mut value);
     if args.get("request_id").is_some() {
         if let Some(reply) = &request.reply {
             value["reply"] = json!(reply);
@@ -6203,6 +6437,48 @@ mod tests {
 
     use super::*;
 
+    /// A pin lifted with `tend config set` after this server started is
+    /// lifted for its next launch: the 2026-11-30 refusals on a capped
+    /// `t-tei@claude` the config no longer named.
+    #[test]
+    fn a_launch_reads_the_account_policy_from_the_file_as_it_is_now() {
+        let startup: tend::config::Config = toml::from_str(
+            "[agent.claude]\naccount = \"t-tei@claude\"\noptions = [\"--model\", \"opus\"]\n",
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[agent.claude]\naccount = \"auto\"\n").unwrap();
+        let live = with_accounts_from(&startup, Some(&path));
+        assert_eq!(
+            live.account_route("claude").unwrap().choice,
+            tend::swap_api::SpawnAccount::Auto
+        );
+        // Only the account policy is read again.
+        assert_eq!(
+            live.agent["claude"].options,
+            startup.agent["claude"].options
+        );
+
+        // Unset since: no routing at all.
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(
+            with_accounts_from(&startup, Some(&path)).account_route("claude"),
+            None
+        );
+
+        // Unreadable, or no file to read: the copy from start.
+        std::fs::write(&path, "[agent.claude\n").unwrap();
+        assert_eq!(
+            with_accounts_from(&startup, Some(&path)).account_route("claude"),
+            startup.account_route("claude")
+        );
+        assert_eq!(
+            with_accounts_from(&startup, None).account_route("claude"),
+            startup.account_route("claude")
+        );
+    }
+
     // --- tend_swap_account -------------------------------------------------
 
     fn key_in(argv: &[String]) -> Option<String> {
@@ -6677,6 +6953,45 @@ mod tests {
         assert_eq!(tail["requests"][0]["body"], "original instructions");
     }
 
+    #[tokio::test]
+    async fn a_call_without_a_conversation_id_always_gets_the_reply_body() {
+        let mut request = crate::collaboration_output::fixture();
+        request.id = "req_no_conversation_1".into();
+        request.status = RequestStatus::Completed;
+        request.reply = Some(tend::collaboration::CollaborationReply {
+            submission: None,
+            operator_approval: None,
+            report: None,
+            status: RequestStatus::Completed,
+            body: "reply for a pane-only caller".into(),
+            artifacts: vec![],
+            at: time::OffsetDateTime::UNIX_EPOCH,
+        });
+        // Outside a tools/call scope, and inside one with no `_meta` id.
+        for _ in 0..3 {
+            let value = lean_report_view(&request, &json!({}));
+            assert_eq!(value["reply"]["body"], "reply for a pane-only caller");
+        }
+        for _ in 0..3 {
+            let value = CALLER_SESSION
+                .scope(None, async { lean_report_view(&request, &json!({})) })
+                .await;
+            assert_eq!(value["reply"]["body"], "reply for a pane-only caller");
+            assert!(value["reply"].get("body_omitted").is_none());
+        }
+        // A named conversation does get the repeat note.
+        let named = || {
+            CALLER_SESSION.scope(Some("no-conversation-contrast".into()), async {
+                lean_report_view(&request, &json!({}))
+            })
+        };
+        assert_eq!(
+            named().await["reply"]["body"],
+            "reply for a pane-only caller"
+        );
+        assert!(named().await["reply"].get("body").is_none());
+    }
+
     #[test]
     fn report_and_message_views_are_bounded_and_full_is_explicit() {
         let request = crate::collaboration_output::fixture();
@@ -6699,6 +7014,7 @@ mod tests {
         let mut request = crate::collaboration_output::fixture();
         request.status = RequestStatus::Completed;
         request.reply = Some(tend::collaboration::CollaborationReply {
+            submission: None,
             operator_approval: None,
             report: None,
             status: RequestStatus::Completed,
@@ -7153,6 +7469,24 @@ mod tests {
             )
             .await
             .unwrap();
+        let direct = client
+            .collaboration_preview_recipient(&origin, "%3")
+            .await
+            .unwrap();
+        assert_eq!(direct.agent_session_id, "slot-primary");
+        let delegated = preview_peer(
+            &client,
+            &json!({"target":"%3","intent":"question","spawn_if_missing":false}),
+            &tend::config::Config::default(),
+        )
+        .await
+        .unwrap();
+        assert!(delegated.ends_with("/%2"), "{delegated}");
+        assert!(client
+            .collaboration_list(&origin, RequestMailbox::Sent)
+            .await
+            .unwrap()
+            .is_empty());
         let tool = |target: &str| {
             json!({"jsonrpc":"2.0", "id":1,"method":"tools/call",
             "params":{"name":"tend_call_peer","arguments":{
@@ -7188,18 +7522,14 @@ mod tests {
         crate::peer_cli::run(
             &client,
             &tend::config::Config::default(),
-            crate::peer_cli::Args {
-                target: "%3".into(),
-                body: "CLI worker routing regression".into(),
-                intent: "question".into(),
-                execute: false,
-                context_bound: false,
-                user_authorized: false,
-                no_spawn: true,
-                wait: false,
-                timeout_secs: 60,
-                paths: vec![],
-            },
+            clap::Parser::parse_from([
+                "peer",
+                "%3",
+                "--intent",
+                "question",
+                "--no-spawn",
+                "CLI worker routing regression",
+            ]),
         )
         .await
         .unwrap();
@@ -7215,6 +7545,18 @@ mod tests {
         assert_eq!(cli[0].to.pane, "%2");
         assert!(cli[0].to.accepts_peer_work());
         assert_eq!(cli[0].work_mode, tend::collaboration::WorkMode::ReadOnly);
+        let exact_review = json!({"jsonrpc":"2.0", "id":1,"method":"tools/call",
+            "params":{"name":"tend_call_peer","arguments":{
+                "target":"%3", "intent":"review", "body":"Exact protected review", "wait":false
+            },"_meta":{"threadId":"slot-sender"}}});
+        let response = dispatch(&client, &exact_review).await.unwrap();
+        assert!(response["result"].get("isError").is_none(), "{response}");
+        let receipt: Value =
+            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(receipt["delivery_state"], "held");
+        assert_eq!(receipt["route"], "your_turn");
+        assert_eq!(receipt["selected_peer"]["pane"], "%3");
         // A context-bound call stays with the exact session it selected,
         // and a path cannot name one.
         let bound = |target: &str| {
@@ -7572,6 +7914,51 @@ mod tests {
         assert!(report["result"].get("body").is_none());
         assert_eq!(
             report["result"]["reply"]["body"],
+            "pending text in a final failure reply"
+        );
+        assert!(report["result"].get("from").is_none());
+        // This session already has the reply: a repeat read, through report
+        // or wait, says so instead of carrying the body again.
+        let repeat = decode(
+            dispatch(
+                &client,
+                &tool("tend_peer_report", json!({"request_id":request.id})),
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(repeat["result"]["reply"].get("body").is_none());
+        assert!(repeat["result"]["reply"]["body_omitted"]
+            .as_str()
+            .unwrap()
+            .contains("include_body=true"));
+        assert_eq!(repeat["result"]["reported_status"], "failed");
+        let waited = decode(
+            dispatch(
+                &client,
+                &tool(
+                    "tend_wait_reply",
+                    json!({"request_id":request.id,"timeout_secs":1}),
+                ),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(waited["final_reply_received"], true);
+        assert!(waited["reply"].get("body").is_none());
+        let again = decode(
+            dispatch(
+                &client,
+                &tool(
+                    "tend_peer_report",
+                    json!({"request_id":request.id,"include_body":true}),
+                ),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(
+            again["result"]["reply"]["body"],
             "pending text in a final failure reply"
         );
         let legacy = decode(
@@ -8432,6 +8819,23 @@ mod tests {
     }
 
     #[test]
+    fn an_explicit_pane_review_keeps_the_protected_recipient() {
+        let caller = peer_participant(AgentKind::ClaudeCode, "%1", AgentState::Idle);
+        let mut primary = peer_participant(AgentKind::Codex, "%2", AgentState::Idle);
+        primary.launch_purpose = tend::collaboration::LaunchPurpose::Primary;
+        let worker = peer_participant(AgentKind::Codex, "%3", AgentState::Idle);
+        let room = peer_room(caller, vec![primary, worker]);
+        for target in ["%2", "pane:%2"] {
+            let (selection, program) =
+                peer_worker_route(&room, target, &json!({"intent": "review"})).unwrap();
+            let selected = selection.unwrap();
+            assert_eq!(selected.pane, "%2");
+            assert!(!selected.peer.unwrap().accepts_peer_work());
+            assert!(program.is_none());
+        }
+    }
+
+    #[test]
     fn generic_pinned_primary_reuses_worker_but_context_bound_keeps_the_session() {
         let caller = peer_participant(AgentKind::ClaudeCode, "%1", AgentState::Idle);
         let mut primary = peer_participant(AgentKind::Codex, "%2", AgentState::Working);
@@ -8617,6 +9021,7 @@ mod tests {
         let mut newer = crate::collaboration_output::fixture();
         newer.status = RequestStatus::Completed;
         newer.reply = Some(tend::collaboration::CollaborationReply {
+            submission: None,
             operator_approval: None,
             report: None,
             status: RequestStatus::Completed,

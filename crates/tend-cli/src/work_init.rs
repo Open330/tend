@@ -38,7 +38,7 @@ pub struct InitArgs {
     /// Describe the setup in your own words. Omit to be asked.
     #[arg(long)]
     pub describe: Option<String>,
-    /// Resolver: claude, codex, anthropic, openai, or apple. Defaults to
+    /// Resolver: claude, codex, agy, anthropic, openai, or apple. Defaults to
     /// `[ticket].agent`.
     #[arg(long)]
     pub agent: Option<String>,
@@ -151,7 +151,7 @@ fn notice_lines(cwd: &std::path::Path, config: &Config, dry_run: bool) -> Vec<St
         "tend is about to run one headless agent turn to write your config.".to_string(),
         format!("  runs in   {}", cwd.display()),
         format!(
-            "  policy    {:?} permissions, {}s ceiling",
+            "  policy    {:?} configured permissions, {}s ceiling (agy always uses sandboxed plan mode)",
             config.ticket.permission_mode, config.ticket.timeout_secs
         ),
         "  cost      billed to that agent's account, like any other turn".to_string(),
@@ -427,13 +427,11 @@ program = 'claude'
     #[test]
     fn only_providers_that_could_actually_run_are_offered() {
         let none = BTreeMap::new();
-        // Every CLI installed, no key anywhere: the two agent CLIs, in
-        // order, then the keyless apple helper.
+        // Every CLI installed, no key anywhere: the agent CLIs in order,
+        // then the keyless apple helper.
         let all = available_agents(&none, &|_| true, &|_| None);
-        assert_eq!(all, ["claude", "codex", "apple"]);
-        // The launcher knows agy/opencode; the headless bridge does not, so
-        // they must never appear here however installed.
-        assert!(!all.iter().any(|name| name == "agy"), "{all:?}");
+        assert_eq!(all, ["claude", "codex", "agy", "apple"]);
+        // OpenCode still has no headless Ask engine.
         assert!(!all.iter().any(|name| name == "opencode"), "{all:?}");
 
         // Supported but absent from PATH is still not offered: picking it

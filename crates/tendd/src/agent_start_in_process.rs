@@ -254,9 +254,11 @@ mod tests {
             role: Some("reviewer".into()),
             options: Some(vec!["--model".into(), "gpt-5-codex".into()]),
             env: BTreeMap::new(),
+            provider_permissions: true,
         };
         let args = tend_work::agent_launch::parse_start_argv(&request.arguments()).unwrap();
         assert!(args.json);
+        assert!(args.provider_permissions);
         assert_eq!(args.target.as_deref(), Some("%3"));
         assert_eq!(args.prompt.as_deref(), Some("--model is not a flag here"));
         assert_eq!(args.role.as_deref(), Some("reviewer"));

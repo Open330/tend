@@ -98,4 +98,15 @@ final class PushTests: XCTestCase {
             XCTFail("a plain question was refused: \(refusal)")
         }
     }
+
+    func testAQuestionAddedToAfterItsNotificationOpensTheApp() throws {
+        let shown = payload(ref("request", "req_1"), category: PushCategory.question, body: "Ship it behind a flag?", subtitle: "lead")
+        let asAsked = question.replacingOccurrences(of: #""from_alias":"lead","#, with: #""from_alias":"lead","generation":0,"#)
+        if case .failure(let refusal) = PushActionCheck.verify(shown, binding: binding, contentSwitch: true, hostAllowsContent: true, fresh: try section(asAsked)) {
+            XCTFail("the question as asked was refused: \(refusal)")
+        }
+        // The asker added a constraint after the notification went out.
+        let added = question.replacingOccurrences(of: #""from_alias":"lead","#, with: #""from_alias":"lead","generation":1,"updates":[{"sequence":1,"body":"EU only."}],"#)
+        XCTAssertEqual(PushActionCheck.verify(shown, binding: binding, contentSwitch: true, hostAllowsContent: true, fresh: try section(added)), .failure(.changed))
+    }
 }

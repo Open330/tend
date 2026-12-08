@@ -16,6 +16,7 @@ pub use contract::{
     EvidenceReference, TaskAttempt, TaskContract, TaskReport, TASK_CONTRACT_CAPABILITY,
 };
 mod execute_overlap;
+pub mod fyi;
 mod human_decisions;
 mod mailbox_snapshot;
 mod open_counts;
@@ -222,6 +223,7 @@ fn dispatch_matches(
         && existing.expects_reply == input.expects_reply
         && existing.notify == input.notify
         && existing.human_action == input.human_action
+        && existing.fyi == input.fyi
         && existing.allow_path_overlap == input.allow_path_overlap
         && existing.decision
             == input
@@ -788,6 +790,21 @@ pub struct CollaborationReply {
     pub artifacts: Vec<String>,
     #[serde(with = "time::serde::rfc3339")]
     pub at: OffsetDateTime,
+    /// The operator decision's client key and sender
+    /// (`decision_submission_v1`); absent on every other reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission: Option<Box<crate::decision::Submission>>,
+}
+
+/// What an operator decision's reply is checked against
+/// (`decision_submission_v1`); empty for every other reply.
+#[derive(Debug, Default)]
+struct OperatorGuard {
+    generation: Option<u64>,
+    start_attempt: Option<u64>,
+    submission: Option<crate::decision::Submission>,
+    /// Seen's mark (`fyi.rs`), written with its reply.
+    seen: Option<fyi::SeenMark>,
 }
 
 /// A progress report or guidance update, separate from the one terminal reply.
@@ -808,7 +825,18 @@ pub struct DelegationRef {
     pub request_id: String,
 }
 
+/// Read-time observations on an open execute request. Neither carries authority
+/// or binds activity in the recipient session to this particular request.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExecutionObservation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_approval_request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_state: Option<AgentState>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[allow(clippy::struct_excessive_bools)] // independent wire flags, each declared by the sender or daemon
 pub struct CollaborationRequest {
     /// Caller-generated UUID, reused for retries of the same immutable request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -825,6 +853,25 @@ pub struct CollaborationRequest {
     /// Explicit operator decision. Never inferred from prose or the sender.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub human_action: Option<HumanAction>,
+    /// The sender declared this human request FYI (`--fyi`): information
+    /// for the person, no answer owed and no reply wake. Never inferred
+    /// ([`fyi::attention_of`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fyi: bool,
+    /// An FYI the person explicitly opened or acknowledged
+    /// ([`fyi::FYI_CAPABILITY`]). It leaves the queue on every client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<fyi::SeenMark>,
+    /// An open question the person is handling outside Tend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_on_you: Option<outside::Plan>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub source_wait_since: Option<OffsetDateTime>,
+
     pub id: String,
     pub from: Participant,
     pub to: Participant,
@@ -833,6 +880,8 @@ pub struct CollaborationRequest {
     /// prevent mixing requests dispatched for different initiating agents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initiator: Option<Box<Participant>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_observation: Option<Box<ExecutionObservation>>,
     /// Bounded nonterminal conversation on this exact request.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub updates: Vec<CollaborationUpdate>,
@@ -901,6 +950,9 @@ pub struct CollaborationRequest {
         with = "time::serde::rfc3339::option"
     )]
     pub wake_prompt_observed_at: Option<OffsetDateTime>,
+    /// Set by tendd for a review addressed to a protected recipient.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected_review: Option<protected_review::Route>,
     /// Set when tendd successfully injects a short reply notification. A
     /// sender that reads the result first also sets this to suppress a later
     /// redundant wake. The reply body itself remains in the mailbox.
@@ -998,6 +1050,12 @@ pub struct CollaborationRequest {
 }
 
 impl CollaborationRequest {
+    pub fn observes_execution(&self) -> bool {
+        self.status == RequestStatus::Claimed
+            && self.work_mode == WorkMode::Execute
+            && !self.to.console
+    }
+
     /// Whether a protected primary takes this request without by-id
     /// acceptance: it came from the operator console, or the sending agent
     /// delivered it on the user's explicit instruction.
@@ -1011,6 +1069,39 @@ impl CollaborationRequest {
     /// there, and pasting plus Enter would submit it with the request.
     pub fn awaits_turn_boundary(&self, recipient: &Participant) -> bool {
         self.user_authorized && !self.from.console && !recipient.accepts_peer_work()
+    }
+
+    /// What the person read when they decided: the sequence of the last
+    /// update on this request, 0 before any. An answer written against an
+    /// older generation did not see what the asker added since, so the
+    /// decision routes refuse it (`decision_submission_v1`).
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.updates.last().map_or(0, |update| update.sequence)
+    }
+
+    fn append_update(&mut self, author: Participant, body: String, at: OffsetDateTime) {
+        self.waiting_on_you = None;
+        if !author.console {
+            self.source_wait_since = None;
+        }
+        let sequence = self.generation().saturating_add(1);
+        self.updates.push(CollaborationUpdate {
+            sequence,
+            author,
+            body,
+            at,
+        });
+        while self.updates.len() > 32
+            || self
+                .updates
+                .iter()
+                .map(|update| update.body.len())
+                .sum::<usize>()
+                > 32768
+        {
+            self.updates.remove(0);
+        }
     }
 }
 
@@ -1134,6 +1225,7 @@ pub struct RoomContext {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)] // independent wire flags, each declared by the sender
 pub struct NewRequest {
     /// Caller-generated UUID, reused for retries of the same immutable request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1195,6 +1287,11 @@ pub struct NewRequest {
     /// `human_action`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<crate::decision::Decision>,
+    /// Declare this human request FYI: information the person should see,
+    /// not a decision. Requires `human_action` information and no
+    /// `decision.needed` or options ([`fyi::FYI_CAPABILITY`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fyi: bool,
     /// An execute task whose `paths` overlap an open execute task in the
     /// same checkout is refused unless this is set
     /// ([`EXECUTE_OVERLAP_CAPABILITY`]).
@@ -1232,6 +1329,7 @@ impl Default for NewRequest {
             supersedes_request_id: None,
             user_authorized: false,
             decision: None,
+            fyi: false,
             allow_path_overlap: false,
         }
     }
@@ -1347,7 +1445,11 @@ fn pane_of<'p>(participant: &Participant, panes: &'p [PaneInfo]) -> Option<&'p P
 /// Parse `workspace/work/role`, `workspace/work/role@alias` or
 /// `workspace/work/@alias`. Anything else is not a slot path.
 pub fn parse_slot_path(selector: &str) -> Option<(String, String, Option<String>, Option<String>)> {
-    if crate::backend::pane_id_host_kind(selector).is_some() || selector.starts_with("pane:") {
+    // `session:<id>` names one session whatever its id contains.
+    if crate::backend::pane_id_host_kind(selector).is_some()
+        || selector.starts_with("pane:")
+        || selector.starts_with("session:")
+    {
         return None;
     }
     let mut parts = selector.split('/');
@@ -1522,6 +1624,9 @@ impl CollaborationReadView {
 impl CollaborationRequest {
     /// A display-only projection. Exact get/claim/reply paths retain their full contract.
     pub fn omit_list_bodies(&mut self) {
+        if let Some(plan) = &mut self.waiting_on_you {
+            plan.note = None;
+        }
         self.body.clear();
         if let Some(retirement) = &mut self.retirement {
             retirement.reason.clear();
@@ -1677,6 +1782,10 @@ pub enum CollaborationError {
     /// episode that ended, or Close all while it is turned off.
     #[error("{0}")]
     SubjectCheck(String),
+    /// A Seen refused (`fyi.rs`): the request is a decision, or the
+    /// surface is unknown.
+    #[error("{0}")]
+    NotFyi(String),
     #[error("parent collaboration request not found: {0}")]
     ParentNotFound(String),
     #[error("parent collaboration request {0} does not involve this participant pair and room")]
@@ -1697,6 +1806,10 @@ pub enum CollaborationError {
     InvalidReplyStatus,
     #[error("request {0} is already terminal")]
     AlreadyTerminal(String),
+    /// The person answered an older generation of an open request: the
+    /// asker added to it since. Nothing was recorded.
+    #[error("request {request} changed since it was read (now generation {generation})")]
+    Changed { request: String, generation: u64 },
     #[error("request {0} has already been claimed and can no longer be cancelled")]
     AlreadyClaimed(String),
     #[error(
@@ -3234,7 +3347,6 @@ impl CollaborationStore {
     /// [`Self::create_with_provenance`], also recording the durable Work
     /// (`workspace_id`, `work_id`) of the sender's pane, so a reply wake can
     /// follow the sender's slot into a recreated window of the same Work.
-    #[allow(clippy::too_many_lines)] // request construction and persistence rollback form one transaction
     pub async fn create_with_sender_work(
         &self,
         from: Participant,
@@ -3242,6 +3354,19 @@ impl CollaborationStore {
         input: NewRequest,
         provenance: Option<CollaborationProvenance>,
         sender_work: Option<(String, String)>,
+    ) -> Result<CollaborationRequest, CollaborationError> {
+        Box::pin(self.create_from_pane(from, to, input, provenance, sender_work, None)).await
+    }
+
+    #[allow(clippy::too_many_lines)] // request construction and persistence rollback form one transaction
+    pub(crate) async fn create_from_pane(
+        &self,
+        from: Participant,
+        to: Participant,
+        input: NewRequest,
+        provenance: Option<CollaborationProvenance>,
+        sender_work: Option<(String, String)>,
+        source_wait_since: Option<OffsetDateTime>,
     ) -> Result<CollaborationRequest, CollaborationError> {
         self.ensure_enabled()?;
         let body = input.body.trim().to_string();
@@ -3255,6 +3380,7 @@ impl CollaborationStore {
         if body.is_empty() {
             return Err(CollaborationError::EmptyMessage);
         }
+        fyi::validate_new(&input)?;
         let decision = input
             .decision
             .clone()
@@ -3300,6 +3426,7 @@ impl CollaborationStore {
             ));
         }
         reject_blank_withdrawals(&input.withdraw_reply_wakes)?;
+        let review_route = self.protected_review_route(&from, &to, &input).await;
         let _transaction = self.transaction_lock.lock().await;
         let now = OffsetDateTime::now_utc();
         let id = dispatch_request_id(&input, now)?;
@@ -3385,7 +3512,7 @@ impl CollaborationStore {
                 ..Default::default()
             }
         });
-        let request = CollaborationRequest {
+        let mut request = CollaborationRequest {
             sender_follow,
             attempt: input.task_contract.as_ref().map(TaskContract::attempt),
             task_contract: input.task_contract,
@@ -3407,11 +3534,16 @@ impl CollaborationStore {
             delegation_parent: input.delegation_parent,
             interruption: None,
             retirement: None,
+            fyi: input.fyi,
+            seen: None,
+            waiting_on_you: None,
+            source_wait_since,
             human_action: input.human_action,
             id,
             from,
             to,
             initiator: input.initiator,
+            execution_observation: None,
             updates: Vec::new(),
             provenance,
             kind: input.kind,
@@ -3436,11 +3568,17 @@ impl CollaborationStore {
             wake_delivery: None,
             notified_at: None,
             wake_prompt_observed_at: None,
+            protected_review: None,
             reply_notified_at: None,
             reply_read_at: None,
-            reply_wake: None,
+            // An FYI owes its sender nothing: Seen closes it without a wake.
+            reply_wake: input.fyi.then(|| ReplyWake::Released {
+                reason: ReplyWakeRelease::Withdrawn,
+                at: OffsetDateTime::now_utc(),
+            }),
             reply: None,
         };
+        request.protected_review = review_route;
         let mut stage_ids = request
             .withdrew_reply_wakes
             .iter()
@@ -3457,20 +3595,7 @@ impl CollaborationStore {
                 if let Some(old) = requests.get_mut(old_id) {
                     if old.status == RequestStatus::Claimed {
                         let notice = contract::supersession_notice(old, &request, now);
-                        old.updates.push(CollaborationUpdate {
-                            sequence: old
-                                .updates
-                                .last()
-                                .map_or(1, |u| u.sequence.saturating_add(1)),
-                            author: request.from.clone(),
-                            body: notice.body.clone(),
-                            at: now,
-                        });
-                        while old.updates.len() > 32
-                            || old.updates.iter().map(|u| u.body.len()).sum::<usize>() > 32768
-                        {
-                            old.updates.remove(0);
-                        }
+                        old.append_update(request.from.clone(), notice.body.clone(), now);
                         changed.push(notice);
                     }
                     old.superseded_by = Some(request.id.clone());
@@ -3494,6 +3619,9 @@ impl CollaborationStore {
                 requests.insert(record.id.clone(), record.clone());
             }
             requests.insert(request.id.clone(), request.clone());
+            if request.review_held() {
+                changed.push(protected_review::handoff(&request, now));
+            }
             changed.push(request.clone());
             changed
         };
@@ -3825,21 +3953,7 @@ impl CollaborationStore {
         {
             return Ok(updated);
         }
-        let sequence = updated
-            .updates
-            .last()
-            .map_or(1, |last| last.sequence.saturating_add(1));
-        updated.updates.push(CollaborationUpdate {
-            sequence,
-            author: caller.clone(),
-            body,
-            at: OffsetDateTime::now_utc(),
-        });
-        while updated.updates.len() > 32
-            || updated.updates.iter().map(|u| u.body.len()).sum::<usize>() > 32768
-        {
-            updated.updates.remove(0);
-        }
+        updated.append_update(caller.clone(), body, OffsetDateTime::now_utc());
         self.persist_requests(std::slice::from_ref(&updated))?;
         self.requests
             .write()
@@ -3871,8 +3985,41 @@ impl CollaborationStore {
         artifacts: Vec<String>,
         report: Option<TaskReport>,
     ) -> Result<CollaborationRequest, CollaborationError> {
-        self.reply_with_provenance(caller, request_id, status, body, artifacts, report, None)
-            .await
+        Box::pin(self.reply_with_provenance(
+            caller,
+            request_id,
+            status,
+            body,
+            artifacts,
+            report,
+            None,
+            OperatorGuard::default(),
+        ))
+        .await
+    }
+
+    /// Seen's write (`fyi.rs`): the mark and the terminal reply together.
+    pub(crate) async fn reply_seen(
+        &self,
+        caller: &Participant,
+        request_id: &str,
+        body: String,
+        seen: fyi::SeenMark,
+    ) -> Result<CollaborationRequest, CollaborationError> {
+        Box::pin(self.reply_with_provenance(
+            caller,
+            request_id,
+            RequestStatus::Completed,
+            body,
+            Vec::new(),
+            None,
+            None,
+            OperatorGuard {
+                seen: Some(seen),
+                ..OperatorGuard::default()
+            },
+        ))
+        .await
     }
 
     #[cfg(feature = "dashboard")]
@@ -3887,7 +4034,7 @@ impl CollaborationStore {
             ApprovalDecision::Approved => RequestStatus::Completed,
             ApprovalDecision::Declined => RequestStatus::Declined,
         };
-        self.reply_with_provenance(
+        Box::pin(self.reply_with_provenance(
             caller,
             request_id,
             status,
@@ -3895,7 +4042,85 @@ impl CollaborationStore {
             Vec::new(),
             None,
             Some(approval),
-        )
+            OperatorGuard::default(),
+        ))
+        .await
+    }
+
+    /// The operator console's answer (`decision_submission_v1`). With a
+    /// `generation`, recorded only while the request is still at it (see
+    /// [`CollaborationRequest::generation`]), checked in the same
+    /// transaction as the reply: a newer one is
+    /// [`CollaborationError::Changed`] with nothing recorded. With a
+    /// `submission`, an existing reply is a replay only when it was recorded
+    /// under that same key and sender with the same content; any other
+    /// existing reply is [`CollaborationError::AlreadyTerminal`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn reply_as_operator(
+        &self,
+        caller: &Participant,
+        request_id: &str,
+        status: RequestStatus,
+        body: String,
+        approval: Option<OperatorApproval>,
+        generation: Option<u64>,
+        submission: Option<crate::decision::Submission>,
+    ) -> Result<CollaborationRequest, CollaborationError> {
+        if !caller.console || submission.as_ref().is_some_and(|s| !s.valid()) {
+            return Err(CollaborationError::InvalidOperatorApproval(
+                request_id.to_string(),
+            ));
+        }
+        let status = match approval.as_ref().map(|approval| approval.decision) {
+            Some(ApprovalDecision::Approved) => RequestStatus::Completed,
+            Some(ApprovalDecision::Declined) => RequestStatus::Declined,
+            None => status,
+        };
+        Box::pin(self.reply_with_provenance(
+            caller,
+            request_id,
+            status,
+            body,
+            Vec::new(),
+            None,
+            approval,
+            OperatorGuard {
+                generation,
+                submission,
+                ..OperatorGuard::default()
+            },
+        ))
+        .await
+    }
+
+    pub(crate) async fn recover_start(
+        &self,
+        recovery: start_failed::StartRecovery,
+    ) -> Result<CollaborationRequest, CollaborationError> {
+        let answer = recovery
+            .answer()
+            .filter(|_| recovery.submission.valid())
+            .ok_or_else(|| CollaborationError::InvalidDecision("invalid start recovery".into()))?;
+        let console = Participant::console(RoomId {
+            host: CONSOLE_PANE.into(),
+            socket: None,
+            window_id: CONSOLE_PANE.into(),
+        });
+        Box::pin(self.reply_with_provenance(
+            &console,
+            &recovery.id,
+            RequestStatus::Completed,
+            answer.into(),
+            Vec::new(),
+            None,
+            None,
+            OperatorGuard {
+                generation: Some(recovery.generation),
+                start_attempt: Some(recovery.attempt),
+                submission: Some(recovery.submission),
+                ..OperatorGuard::default()
+            },
+        ))
         .await
     }
 
@@ -3909,7 +4134,14 @@ impl CollaborationStore {
         artifacts: Vec<String>,
         report: Option<TaskReport>,
         operator_approval: Option<OperatorApproval>,
+        guard: OperatorGuard,
     ) -> Result<CollaborationRequest, CollaborationError> {
+        let OperatorGuard {
+            generation: expected_generation,
+            start_attempt,
+            submission,
+            seen,
+        } = guard;
         self.ensure_enabled()?;
         if !matches!(
             status,
@@ -3974,13 +4206,57 @@ impl CollaborationStore {
                     request_id.to_string(),
                 ));
             }
+            if let Some(expected) = start_attempt {
+                let Some(attempt) =
+                    start_failed::attempt_of(request).filter(|a| a.generation == expected)
+                else {
+                    return Err(CollaborationError::InvalidDecision(
+                        "start attempt changed".into(),
+                    ));
+                };
+                if request.reply.is_none()
+                    && self.requests.read().await.values().any(|other| {
+                        start_failed::same_work(other, &attempt.identity)
+                            && start_failed::attempt_generation(other)
+                                .is_some_and(|generation| generation > expected)
+                    })
+                {
+                    return Err(CollaborationError::InvalidDecision(
+                        "start attempt changed".into(),
+                    ));
+                }
+            }
+            // With a submission key, only a reply recorded under that same
+            // key and sender is this decision again.
             let identical = |previous: &CollaborationReply| {
                 previous.status == status
                     && previous.body == body
                     && previous.artifacts == artifacts
                     && previous.report == report
                     && previous.operator_approval == operator_approval
+                    && submission.as_ref().is_none_or(|mine| {
+                        previous.submission.as_ref().is_some_and(|recorded| {
+                            recorded.key == mine.key && recorded.actor == mine.actor
+                        })
+                    })
             };
+            // Seen: the mark and its reply in this one write, only on an open
+            // FYI; whatever answered it first wins (`fyi.rs`).
+            if let Some(seen) = &seen {
+                if !fyi::attention_of(request).is_fyi() {
+                    return Err(CollaborationError::NotFyi(format!(
+                        "request {request_id} is a decision, not an FYI: answer it instead"
+                    )));
+                }
+                // A Seen that raced this one already wrote both.
+                if request.seen.is_some() && request.reply.as_ref().is_some_and(identical) {
+                    return Ok(request.clone());
+                }
+                if !request.needs_human_response() {
+                    return Err(CollaborationError::AlreadyTerminal(request_id.to_string()));
+                }
+                request.seen = Some(seen.clone());
+            }
             if request.reply.as_ref().is_some_and(identical) {
                 return Ok(request.clone());
             }
@@ -3994,6 +4270,14 @@ impl CollaborationStore {
                 && request.reply.is_none();
             if request.status.is_terminal() && !late {
                 return Err(CollaborationError::AlreadyTerminal(request_id.to_string()));
+            }
+            if let Some(expected) = expected_generation {
+                if request.generation() != expected {
+                    return Err(CollaborationError::Changed {
+                        request: request_id.to_string(),
+                        generation: request.generation(),
+                    });
+                }
             }
             if operator_approval.is_some() && !request.needs_human_response() {
                 return Err(CollaborationError::InvalidOperatorApproval(
@@ -4022,6 +4306,7 @@ impl CollaborationStore {
                 body,
                 artifacts,
                 at: OffsetDateTime::now_utc(),
+                submission: submission.map(Box::new),
             };
             if late {
                 if request.late_replies.len() >= 4 {
@@ -4101,7 +4386,7 @@ impl CollaborationStore {
         self.ensure_enabled()?;
         let _transaction = self.transaction_lock.lock().await;
         let mut previous = None;
-        let request = {
+        let mut request = {
             let mut requests = self.requests.write().await;
             // Participants may await the daemon's linked human decision, but
             // this grants no authority to answer/cancel the service request.
@@ -4171,6 +4456,25 @@ impl CollaborationStore {
                 return Err(error);
             }
             self.publish_change();
+        }
+        if request.observes_execution() {
+            let requests = self.requests.read().await;
+            let pending_approval_request_id = requests
+                .values()
+                .filter(|child| {
+                    child.parent_request_id.as_deref() == Some(request_id)
+                        && child.human_action == Some(HumanAction::Approval)
+                        && child.needs_human_response()
+                        && child.from.same_session(&request.to)
+                })
+                .max_by_key(|child| (child.created_at, &child.id))
+                .map(|child| child.id.clone());
+            if let Some(id) = pending_approval_request_id {
+                request.execution_observation = Some(Box::new(ExecutionObservation {
+                    pending_approval_request_id: Some(id),
+                    recipient_state: None,
+                }));
+            }
         }
         Ok(request)
     }
@@ -4476,6 +4780,7 @@ impl CollaborationStore {
             .values()
             .filter(|request| {
                 !request.to.console
+                    && !request.review_held()
                     && ((request.notified_at.is_none()
                     // Finish an already reserved delivery even after an upgrade.
                     && (request.should_notify() || request.wake_delivery.is_some())
@@ -4507,11 +4812,14 @@ impl CollaborationStore {
     /// Human attention has its own delivery queue; never wake a pane for it.
     pub async fn pending_human_notifications(&self) -> Vec<CollaborationRequest> {
         let _transaction = self.transaction_lock.lock().await;
-        self.requests
-            .read()
-            .await
+        let requests = self.requests.read().await;
+        requests
             .values()
-            .filter(|request| request.needs_human_response() && request.notified_at.is_none())
+            .filter(|request| {
+                request.needs_human_response()
+                    && request.notified_at.is_none()
+                    && protected_review::handoff_pending(&requests, request)
+            })
             .cloned()
             .collect()
     }
@@ -4531,6 +4839,7 @@ impl CollaborationStore {
                     && request.claimed_at.is_none()
                     && request.notified_at.is_none()
                     && request.wake_delivery.is_none()
+                    && request.protected_review.is_none()
                     && !request.to.console
             })
             .cloned()
@@ -4563,6 +4872,7 @@ impl CollaborationStore {
                 || request.claimed_at.is_some()
                 || request.notified_at.is_some()
                 || request.wake_delivery.is_some()
+                || request.protected_review.is_some()
                 || !request.to.same_endpoint(from)
                 || to.console
             {
@@ -4855,8 +5165,10 @@ impl CollaborationStore {
         &self,
         rows: &[CollaborationRequest],
     ) -> Result<(), CollaborationError> {
-        self.persist_requests(rows)?;
+        // The memory lock first: once the rows are durable nothing awaits,
+        // so a cancelled caller cannot leave memory behind the database.
         let mut requests = self.requests.write().await;
+        self.persist_requests(rows)?;
         for row in rows {
             requests.insert(row.id.clone(), row.clone());
         }
@@ -5227,17 +5539,21 @@ pub fn resolve_target(
     // One exact agent session, wherever it now runs: the recipient an
     // operator chose, never a successor in the same pane or a same-id pane on
     // another server. Room-limited unless host scope.
+    // Several live rows with that id (one session seen on two endpoints)
+    // are refused, never one of them picked.
     if let Some(session) = selector.strip_prefix("session:") {
-        return participants
+        let matches: Vec<_> = participants
             .iter()
-            .find(|candidate| {
-                candidate.agent_session_id == session
+            .filter(|candidate| {
+                !session.is_empty()
+                    && !candidate.console
+                    && candidate.agent_session_id == session
                     && !candidate.same_endpoint(sender)
                     && (scope == crate::config::CollaborationScope::Host
                         || candidate.room == sender.room)
             })
-            .cloned()
-            .ok_or_else(|| CollaborationError::UnknownTarget(selector.to_string()));
+            .collect();
+        return select_target(matches, selector);
     }
     if scope == crate::config::CollaborationScope::Host {
         let pane = selector.strip_prefix("pane:").unwrap_or(selector);
@@ -5704,6 +6020,37 @@ fn valid_identity_token(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+/// Fixtures other modules' tests use to drive a real in-memory store.
+#[cfg(all(test, feature = "dashboard"))]
+pub(crate) mod test_support {
+    use super::{AgentKind, AgentState, LaunchPurpose, Participant, RoomId};
+
+    /// An idle Codex worker in `/repo`, window `@1`.
+    pub(crate) fn participant(pane: &str, session: &str) -> Participant {
+        Participant {
+            launch_purpose: LaunchPurpose::Worker,
+            draining: false,
+            agent_kind: AgentKind::Codex,
+            agent_session_id: session.into(),
+            pane: pane.into(),
+            socket: Some("default".into()),
+            room: RoomId {
+                host: "tmux".into(),
+                socket: Some("default".into()),
+                window_id: "@1".into(),
+            },
+            tmux_session_id: Some("$1".into()),
+            tmux_session_name: Some("main".into()),
+            window_name: Some("feature".into()),
+            state: AgentState::Idle,
+            cwd: Some(crate::test_paths::abs("/repo")),
+            alias: None,
+            roles: Vec::new(),
+            console: false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -6563,6 +6910,99 @@ mod tests {
         assert!(!serde_json::from_value::<CollaborationRequest>(legacy)
             .unwrap()
             .needs_human_response());
+    }
+
+    #[tokio::test]
+    async fn exact_execute_status_shows_only_its_recipients_existing_pending_approval() {
+        let mailbox = CollaborationStore::load(CollaborationOptions::default())
+            .await
+            .unwrap();
+        let recipient = participant("%2", "recipient");
+        let console = Participant::console(recipient.room.clone());
+        let parent = mailbox
+            .create(
+                console.clone(),
+                recipient.clone(),
+                NewRequest {
+                    kind: RequestKind::Task,
+                    work_mode: WorkMode::Execute,
+                    body: "Review deployment inputs".into(),
+                    ..NewRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        let claimed = mailbox.claim_by_id(&recipient, &parent.id).await.unwrap();
+        assert!(claimed.observes_execution());
+        assert!(claimed.execution_observation.is_none());
+        let approval = |parent_request_id| NewRequest {
+            kind: RequestKind::Question,
+            body: "Approve this exact scoped operation?".into(),
+            human_action: Some(HumanAction::Approval),
+            parent_request_id,
+            ..NewRequest::default()
+        };
+        mailbox
+            .create(recipient.clone(), console.clone(), approval(None))
+            .await
+            .unwrap();
+        assert!(mailbox
+            .peek_for(&console, &parent.id)
+            .await
+            .unwrap()
+            .execution_observation
+            .is_none());
+        let linked = mailbox
+            .create(
+                recipient.clone(),
+                console.clone(),
+                approval(Some(parent.id.clone())),
+            )
+            .await
+            .unwrap();
+        let observed = mailbox.get_for(&console, &parent.id).await.unwrap();
+        assert_eq!(
+            observed
+                .execution_observation
+                .unwrap()
+                .pending_approval_request_id,
+            Some(linked.id.clone())
+        );
+        assert!(mailbox
+            .get_for(&recipient, &parent.id)
+            .await
+            .unwrap()
+            .reply
+            .is_none());
+        assert!(mailbox.requests.read().await[&parent.id]
+            .execution_observation
+            .is_none());
+        assert!(mailbox
+            .reply(
+                &recipient,
+                &linked.id,
+                RequestStatus::Completed,
+                "spoof".into(),
+                vec![]
+            )
+            .await
+            .is_err());
+        mailbox
+            .reply(
+                &console,
+                &linked.id,
+                RequestStatus::Completed,
+                "answered".into(),
+                vec![],
+            )
+            .await
+            .unwrap();
+        assert!(mailbox
+            .get_for(&console, &parent.id)
+            .await
+            .unwrap()
+            .execution_observation
+            .is_none());
     }
 
     #[tokio::test]
@@ -7701,6 +8141,57 @@ mod tests {
                 "{status:?} with no body should be refused, got {refused:?}",
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_held_review_has_one_card_until_explicit_acceptance() {
+        let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+        let sender = participant("%1", "sender");
+        let mut recipient = participant("%2", "detached-primary");
+        recipient.launch_purpose = LaunchPurpose::Primary;
+        let request = mailbox
+            .create(
+                sender,
+                recipient.clone(),
+                NewRequest {
+                    kind: RequestKind::Review,
+                    body: "Please review the draft.".into(),
+                    ..NewRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(request.review_held());
+        assert!(mailbox.pending_unnotified().await.is_empty());
+        let cards = mailbox
+            .open_human_requests_folded(10)
+            .await
+            .unwrap()
+            .requests;
+        assert_eq!(cards.len(), 1);
+        assert_eq!(
+            cards[0].parent_request_id.as_deref(),
+            Some(request.id.as_str())
+        );
+        assert!(cards[0]
+            .body
+            .contains(&format!("tend msg accept {}", request.id)));
+        assert!(mailbox.claim_for(&recipient).await.unwrap().is_empty());
+        assert_eq!(
+            mailbox
+                .claim_by_id(&recipient, &request.id)
+                .await
+                .unwrap()
+                .body,
+            request.body
+        );
+        assert!(mailbox
+            .open_human_requests_folded(10)
+            .await
+            .unwrap()
+            .requests
+            .is_empty());
     }
 
     #[tokio::test]
@@ -10470,6 +10961,7 @@ mod tests {
         unread.created_at = old;
         unread.status = RequestStatus::Completed;
         unread.reply = Some(CollaborationReply {
+            submission: None,
             operator_approval: None,
             report: None,
             status: RequestStatus::Completed,
@@ -10541,6 +11033,9 @@ mod tests {
 
 #[cfg(test)]
 mod database_tests;
+pub mod older;
+pub mod outside;
+pub mod protected_review;
 #[cfg(test)]
 mod purpose_promote_tests;
 #[cfg(test)]
@@ -10548,6 +11043,7 @@ mod recipient_slot_tests;
 mod recovery;
 mod retirement;
 pub mod sender_follow;
+pub mod start_failed;
 pub mod subject_check;
 pub mod system_asks;
 pub mod wake_retry;

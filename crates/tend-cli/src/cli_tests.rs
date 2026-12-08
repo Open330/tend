@@ -176,6 +176,7 @@ fn reply_output_preserves_json_escapes_and_direct_body() {
     let body = "pending\nquote: \" \\ path\n한글";
     request.status = RequestStatus::Failed;
     request.reply = Some(tend::collaboration::CollaborationReply {
+        submission: None,
         operator_approval: None,
         report: None,
         status: RequestStatus::Failed,
@@ -717,6 +718,20 @@ fn ask_accepts_every_provider_id_and_its_admin_subcommands() {
         "--clear-model"
     ])
     .is_err());
+    for engine in tend::ask::supported_agents() {
+        let args =
+            Args::try_parse_from(["tend", "ask", "provider", "add", "work", "--engine", engine])
+                .unwrap();
+        assert!(matches!(
+            args.cmd,
+            Some(Cmd::Ask {
+                action: Some(AskCmd::Provider {
+                    action: AskProviderCmd::Add { engine: parsed, .. },
+                }),
+                ..
+            }) if parsed.label() == *engine
+        ));
+    }
     // Composing a provider: the id is free text, the engine is not.
     let args = Args::try_parse_from([
         "tend",
@@ -889,6 +904,10 @@ fn collaboration_request(
         system_ask: None,
         subject_check: None,
         subject_bindings: std::collections::BTreeMap::default(),
+        fyi: false,
+        seen: None,
+        waiting_on_you: None,
+        source_wait_since: None,
         closure: None,
         user_authorized: false,
         task_contract: None,
@@ -927,9 +946,11 @@ fn collaboration_request(
         wake_delivery: None,
         notified_at: None,
         wake_prompt_observed_at: None,
+        protected_review: None,
         reply_notified_at: None,
         reply_read_at: None,
         reply_wake: None,
+        execution_observation: None,
         reply: None,
         withdrew_reply_wakes: Vec::new(),
         rebound_from: Vec::new(),
@@ -1171,7 +1192,12 @@ fn session_target_prefers_the_stable_id_over_the_name() {
     assert_eq!(session_target("", "webapp"), "webapp");
 }
 
-fn agent(session_id: &str, pane: Option<&str>, state: AgentState, prompt: &str) -> Agent {
+pub(crate) fn agent(
+    session_id: &str,
+    pane: Option<&str>,
+    state: AgentState,
+    prompt: &str,
+) -> Agent {
     Agent {
         ask_origin: None,
         tmux_socket: None,
@@ -1210,10 +1236,11 @@ fn agent(session_id: &str, pane: Option<&str>, state: AgentState, prompt: &str) 
         last_event_at: None,
         last_response_at: None,
         awaiting_reply: None,
+        working_unverified_since: None,
     }
 }
 
-fn pane(id: &str, session: &str) -> tend::tmux::PaneInfo {
+pub(crate) fn pane(id: &str, session: &str) -> tend::tmux::PaneInfo {
     tend::tmux::PaneInfo {
         session_group: None,
         agent_program: None,
@@ -1236,6 +1263,25 @@ fn pane(id: &str, session: &str) -> tend::tmux::PaneInfo {
         pane_pid: 0,
         current_path: String::new(),
     }
+}
+
+#[test]
+fn watch_accepts_either_earlier_override() {
+    for (flag, expected) in [
+        ("--all", (true, false)),
+        ("-a", (true, false)),
+        ("--fold-earlier", (false, true)),
+    ] {
+        let args = Args::try_parse_from(["tend", "watch", flag]).unwrap();
+        let Some(Cmd::Watch {
+            all, fold_earlier, ..
+        }) = args.cmd
+        else {
+            panic!("expected watch");
+        };
+        assert_eq!((all, fold_earlier), expected);
+    }
+    assert!(Args::try_parse_from(["tend", "watch", "--fold-earlier", "--all"]).is_err());
 }
 
 #[test]
@@ -1558,6 +1604,35 @@ fn agent_start_cli_parses_a_structured_pane_launch() {
 }
 
 #[test]
+fn new_task_accepts_a_prompt_and_separate_launch_options() {
+    for argv in [
+        vec!["tend", "new", "Fix the login redirect"],
+        vec![
+            "tend",
+            "new",
+            "--agent",
+            "claude",
+            "--cwd",
+            "/tmp",
+            "--json",
+            "--",
+            "-- literal prompt",
+        ],
+    ] {
+        assert!(matches!(
+            Args::try_parse_from(argv).unwrap().cmd,
+            Some(Cmd::New(_))
+        ));
+    }
+    assert!(Args::try_parse_from(["tend", "new", "--agent", "claude"]).is_err());
+    assert!(
+        Args::try_parse_from(["tend", "new", "--worktree", "--dry-run", "--json", "p"]).is_ok()
+    );
+    // Isolation and an explicit yes to a shared checkout contradict.
+    assert!(Args::try_parse_from(["tend", "new", "--worktree", "--shared-checkout", "p"]).is_err());
+}
+
+#[test]
 fn work_start_cli_pins_ticket_agent_and_role() {
     let args = Args::try_parse_from([
         "tend",
@@ -1805,6 +1880,28 @@ fn bare_cli_and_explicit_start_share_the_entry_point() {
 }
 
 #[test]
+fn your_turn_filters_keep_the_legacy_queue_and_messages_commands() {
+    for filter in ["questions", "approvals", "results"] {
+        for command in [&["your-turn"][..], &["review", "queue"][..]] {
+            let args = ["tend"]
+                .into_iter()
+                .chain(command.iter().copied())
+                .chain(["--filter", filter, "--json"]);
+            assert!(Args::try_parse_from(args).is_ok());
+        }
+    }
+    for command in ["msg", "messages"] {
+        let parsed = Args::try_parse_from(["tend", command, "list", "--mailbox", "sent"]).unwrap();
+        assert!(matches!(
+            parsed.cmd,
+            Some(Cmd::Msg {
+                action: MsgCmd::List { .. }
+            })
+        ));
+    }
+}
+
+#[test]
 fn fleet_attach_accepts_app_fit_mode() {
     assert!(Args::try_parse_from([
             "tend",
@@ -1865,11 +1962,45 @@ fn status_json_cli_flag_parses_and_conflicts_with_theme() {
     assert!(matches!(
         args.cmd.expect("explicit subcommand"),
         Cmd::Status {
+            expand_turn: false,
             json: true,
             theme: None,
+            all: false,
             flat: false,
             verbose: false,
+            dismiss_seen: false,
+            undo_dismiss: None,
         }
+    ));
+    assert!(matches!(
+        Args::try_parse_from(["tend", "status", "--dismiss-seen", "--json"])
+            .unwrap()
+            .cmd,
+        Some(Cmd::Status {
+            dismiss_seen: true,
+            json: true,
+            ..
+        })
+    ));
+    assert!(matches!(
+        Args::try_parse_from(["tend", "status", "--undo-dismiss", "b1"])
+            .unwrap()
+            .cmd,
+        Some(Cmd::Status { undo_dismiss: Some(ref batch), .. }) if batch == "b1"
+    ));
+    assert!(Args::try_parse_from(["tend", "status", "--dismiss-seen", "--all"]).is_err());
+    assert!(
+        Args::try_parse_from(["tend", "status", "--dismiss-seen", "--undo-dismiss", "b1"]).is_err()
+    );
+    assert!(matches!(
+        Args::try_parse_from(["tend", "status", "--json", "--expand-turn"])
+            .unwrap()
+            .cmd,
+        Some(Cmd::Status {
+            json: true,
+            expand_turn: true,
+            ..
+        })
     ));
     assert!(Args::try_parse_from(["tend", "status", "--json", "--theme", "minimal"]).is_err());
     assert!(matches!(
@@ -1880,6 +2011,14 @@ fn status_json_cli_flag_parses_and_conflicts_with_theme() {
         Cmd::Status { flat: true, .. }
     ));
     assert!(Args::try_parse_from(["tend", "status", "--json", "--flat"]).is_err());
+    assert!(matches!(
+        Args::try_parse_from(["tend", "status", "--all"])
+            .unwrap()
+            .cmd
+            .expect("explicit subcommand"),
+        Cmd::Status { all: true, .. }
+    ));
+    assert!(Args::try_parse_from(["tend", "status", "--json", "--all"]).is_err());
 }
 
 #[test]

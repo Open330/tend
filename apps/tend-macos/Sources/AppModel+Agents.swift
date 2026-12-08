@@ -24,6 +24,10 @@ final class TendAgentLauncher: ObservableObject {
     /// A first prompt typed elsewhere (Fleet Home's assign bar) that the
     /// sheet starts with; taken once when the sheet seeds itself.
     @Published var draftPrompt: String?
+    /// Task composer state kept while the operator resolves a launch blocker.
+    @Published var homeTaskDraft = ""
+    @Published var taskDraftFolder = ""
+    var taskResume: FleetTaskResume?
 
     let defaults: UserDefaults
 
@@ -48,6 +52,7 @@ extension AppModel {
         agentLauncher.error = error
         agentLauncher.status = nil
         agentLauncher.focus = agentLaunchFocus()
+        agentLauncher.launchSettings = nil
         agentLauncher.isPresenting = true
         Task { [weak self] in
             await self?.loadAgentLaunchSettings()
@@ -138,7 +143,9 @@ extension AppModel {
             shell: shell,
             appVersion: appVersion
         )
-        environment["PATH"] = await InstalledTools.searchDirectories().joined(separator: ":")
+        let directories = await InstalledTools.searchDirectories()
+        let helpers = Self.bundledTendCLI().map { [$0.deletingLastPathComponent().path] } ?? []
+        environment["PATH"] = (helpers + directories).joined(separator: ":")
         return environment.filter { TendAgentStartRequest.nativeEnvironmentKeys.contains($0.key) }
     }
 
@@ -190,14 +197,14 @@ extension AppModel {
 
     /// A no-sheet launch request: the remembered provider options, the
     /// configured split direction, and a native PTY's environment. Shared by
-    /// ⌥⌘T and the Welcome guide's first agent, which resolve the placement
-    /// themselves.
+    /// ⌥⌘T and the Welcome guide's first agent.
     func defaultAgentStartRequest(
         program: TendAgentProgram,
         placement: TendAgentPlacementKind,
         focus: TendAgentLaunchFocus,
         windowSession: (id: String, socket: String)?,
-        cwd: String
+        cwd: String,
+        prompt: String? = nil
     ) async -> TendAgentStartRequest {
         TendAgentStartRequest.make(
             program: program,
@@ -206,6 +213,7 @@ extension AppModel {
             focus: focus,
             windowSession: windowSession,
             cwd: cwd,
+            prompt: prompt,
             options: agentLauncher.rememberedDefaults.options,
             guideDirection: agentLauncher.launchSettings?.legacyGuide.direction,
             environment: placement == .native ? await nativeAgentEnvironment() : [:]
@@ -235,11 +243,21 @@ extension AppModel {
         }
         do {
             let result: TendAgentStartResult
-            if await client.supports(TendIPCClient.agentStartCapability) {
+            let capability = request.providerPermissions
+                ? "agent_start_provider_permissions_v1"
+                : TendIPCClient.agentStartCapability
+            if await client.supports(capability) {
                 result = try await client.makeAgentStartClient().start(request)
             } else if request.hostAlias == nil {
+                let arguments: [String]
+                if request.providerPermissions {
+                    let config = try await client.readDaemonConfig()
+                    arguments = ["--config", config.path] + request.cliArguments()
+                } else {
+                    arguments = request.cliArguments()
+                }
                 result = try await Self.startAgentWithBundledCLI(
-                    arguments: request.cliArguments(),
+                    arguments: arguments,
                     socketPath: client.socketPath,
                     environment: request.environment
                 )
@@ -283,10 +301,11 @@ extension AppModel {
     /// Refreshes until the new agent's pane (or native session) is listed,
     /// then hands it to ContentView to open pinned. Gives up quietly after
     /// about 15 s: the pane still appears on a later refresh.
-    private func openStartedAgent(
+    func openStartedAgent(
         _ result: TendAgentStartResult,
         hostAlias: String,
-        excluding existingPanes: Set<TendWatchPaneIdentity>
+        excluding existingPanes: Set<TendWatchPaneIdentity>,
+        handsOffDialogs: Bool = false
     ) async {
         for delay in TendPendingAgentTab.refreshDelays {
             try? await Task.sleep(for: .seconds(delay))
@@ -300,6 +319,11 @@ extension AppModel {
                 panes: panes.filter { !existingPanes.contains($0) },
                 sessionIDs: Set(sessions.map(\.id))
             ) {
+                // A task's agent: its startup dialogs are answered in the
+                // tab with the terminal focused, then back to the task.
+                if handsOffDialogs, case .pane(let pane) = selection {
+                    beginStartHandoff(pane)
+                }
                 agentLauncher.pendingEditor = selection
                 return
             }

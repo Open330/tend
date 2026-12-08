@@ -118,6 +118,7 @@ final class AskProviderStore: ObservableObject {
     /// `ask_provider_add` / `ask_provider_remove`. Older daemons keep the
     /// read-only pane.
     @Published private(set) var supportsInstances = false
+    @Published private var supportsAGY = false
     @Published private(set) var isLoading = false
     @Published private(set) var isConfiguring = false
     @Published private(set) var loadError: String?
@@ -152,6 +153,7 @@ final class AskProviderStore: ObservableObject {
         isLoading = true
         defer { isLoading = false }
         loadError = nil
+        supportsAGY = await model.client.supports(TendIPCClient.askAGYCapability)
         if await model.client.supports(TendIPCClient.askProvidersCapability) {
             do {
                 let listed = try await model.client.listAskProviders()
@@ -247,6 +249,15 @@ final class AskProviderStore: ObservableObject {
         providers.first { $0.id == id }
     }
 
+    /// Prefer the daemon's engine for an instance. An older daemon may
+    /// already have a key-based provider with the id of a newer engine.
+    func keyForTurn(providerID: String) -> String? {
+        if let provider = provider(id: providerID) {
+            return TendProviderCredentialStore.key(for: provider)
+        }
+        return TendProviderCredentialStore.key(forProviderID: providerID)
+    }
+
     /// Instances the user has written into config: the ones that can be
     /// renamed, re-keyed and removed.
     var configuredProviders: [TendAskProvider] {
@@ -257,6 +268,12 @@ final class AskProviderStore: ObservableObject {
     /// into config so it can carry its own title, model and key.
     var detectedProviders: [TendAskProvider] {
         providers.filter { !$0.isConfigured }
+    }
+
+    /// Older daemons also speak `ask_providers_v1`. Only offer AGY
+    /// when this daemon says it can add an instance of the engine.
+    var availableEngines: [AskProviderEngine] {
+        Self.availableEngines(listed: providers, supportsAGY: supportsAGY)
     }
 
     /// Ids already in config, which the Add sheet must not reuse.
@@ -424,7 +441,8 @@ final class AskProviderStore: ObservableObject {
             )
             adopt(updated, selected: appModel.askAgent)
             if let apiKey, !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-               let saved = provider(id: providerID) ?? TendAskProvider(rawValue: providerID) {
+               let saved = provider(id: providerID) ?? TendAskProvider(rawValue: providerID),
+               saved.takesCredential {
                 _ = saveKey(apiKey, for: saved, model: appModel)
             }
             configureStatus = String(localized: "Added \(provider(id: providerID)?.title ?? providerID).")
@@ -472,6 +490,16 @@ final class AskProviderStore: ObservableObject {
     }
 
     // MARK: Pure rules (unit-tested)
+
+    nonisolated static func availableEngines(
+        listed: [TendAskProvider],
+        supportsAGY: Bool
+    ) -> [AskProviderEngine] {
+        // A preexisting key-based provider can own the "agy" id, so the
+        // capability can tell us about AGY even when that row is absent.
+        let hasAGY = supportsAGY || listed.contains { $0.declaresEngine && $0.engineDescriptor == .agy }
+        return AskProviderEngine.allCases.filter { $0 != .agy || hasAGY }
+    }
 
     /// The "usable" rule table: API providers need a key the app can hand
     /// over, or one tendd already has in its environment

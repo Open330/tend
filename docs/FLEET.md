@@ -150,6 +150,9 @@ apply to remote inventory entries:
 - `mode = "observe"` allows snapshots and on-demand captures but rejects
   prompt delivery. This is the default.
 - `mode = "control"` additionally permits exact-pane prompt delivery.
+  With a current relay, the dashboard's operator and paired devices with
+  `operate` can also Retry or Discard a failed start. The owning daemon
+  records the choice for that start attempt and supplies its receipt.
 - `connect = "auto"` keeps a relay connected with bounded exponential
   reconnect backoff.
 - `connect = "on_demand"` remains disconnected until `tend fleet connect`.
@@ -192,11 +195,67 @@ that identity again against a fresh pane list before a control action.
 The local adapter performs the same exact-key verification in process; local
 attach jumps directly without opening an SSH TTY.
 
-The default status table is deliberately compact (`HOST/STATE/MODE/AGENTS/
-PANES/ATTN/AGE`) and never prints the full managed-label set into a normal
-terminal row. Use `-L` for selected Kubernetes-style label columns,
-`--show-labels` for the complete label map, `-o wide` for host/version/latency
-details as space permits, or `-o json` for the lossless machine interface.
+The default fleet status table is compact. Use `-L` for selected
+Kubernetes-style label columns, `--show-labels` for the complete label map,
+`-o wide` for host/version/latency details as space permits, or `-o json`
+for the machine interface.
+
+`tend fleet status` and `tend status` show the fleet’s **Your turn** count
+from the daemon. It matches Home, deduplicates decisions seen through
+several relays, and adds `+` when coverage is partial. Host selection
+narrows the table. `ATTN` shows each host's share of the fleet count.
+Older daemons report per-host queue counts.
+
+Your turn groups cards by project and host. Expand a group in Home or use
+`tend fleet status --expand-turn` to see each card's `ID@REVISION` and title.
+`tend status --expand-turn` shows the local groups. `tend status --json`
+lists `id`, `revision` and `title` in `your_turn_cards` for local operators.
+Add `--expand-turn` to JSON status to require access to card details. Collapsed CLI groups report how many items have an
+approval, an error, or a deadline.
+
+Use **Triage group…** in Home to select cards. The terminal accepts a list
+of `ID@REVISION` selections or a project and host. A stale selection reports
+`changed since shown`. Plain IDs and project-and-host selections use current
+revisions and print a warning. Each submitted card gets a receipt.
+
+```sh
+tend review triage waiting CARD_ID_1@REVISION_1 CARD_ID_2@REVISION_2 --recheck 2026-12-10T09:00:00Z
+tend review triage snooze-project --host build --project release
+tend fleet status --why
+```
+
+Outside waits appear under **Waiting on you**. Project snoozes appear under
+**Later**. A new, updated, or removed Your turn or FYI card on any host
+wakes that project's snoozes. Filing a result for review adds a Your turn card.
+Changes to queued or scheduled work also wake the project. An agent can send
+heartbeats, use tools, and finish an ordinary turn while the project stays snoozed.
+Returning cards show the reason. Both actions expire by the earlier of the
+card's deadline and 30 days.
+
+**Dismiss seen** folds the Older and Unknown rows you have already looked at.
+It is one step, from `tend status --dismiss-seen` or the **Dismiss seen**
+button under Home's Older fold on the Mac and the dashboard. Nothing is
+answered, closed or withdrawn. Each row is bound to the revision you saw:
+
+- an Older card to its generation and body;
+- an Unknown agent (Working, but no longer vouched for) to its last activity
+  and state.
+
+New activity gives a new revision, so the row comes back on its own. Every row
+gets a receipt: `dismissed`, or `kept` with a reason (for example `changed
+since shown`). The command also prints a batch ID.
+`tend status --undo-dismiss BATCH` brings back the rows that batch still hides.
+A row that already changed is reported as `kept` (already showing).
+`tend status` counts folded rows as `Dismissed (N)`. It offers the command
+while Older or Unknown rows show. The marks belong to the operator and are
+kept in the daemon's Later store. The Mac and dashboard buttons cover the
+Older cards on screen. Unknown agents are this host's and are dismissed from
+the terminal.
+
+```sh
+tend status --dismiss-seen          # receipts, then: Undo: tend status --undo-dismiss 3f9c0a1b2d4e
+tend status --undo-dismiss 3f9c0a1b2d4e
+```
 
 When the selector contains only the controller's `local` node, Fleet watch
 delegates to the full native `tend watch` surface. There is no redundant host
@@ -239,8 +298,8 @@ The multi-node Fleet TUI uses the same focused navigation conventions:
   as native watch. `focus` expansion follows the selected view depth,
   `manual` changes only through structural keys, and global `J`/`K` jumps
   reveal only the target's ancestors.
-- `--include-paneless` exposes agents hidden by the default setting as explicit
-  rows with inspectors; pane-only attach/capture/message actions stay disabled.
+- Shift+P shows or hides agents without panes. `--include-paneless` starts with
+  them shown. These rows have inspectors, and pane actions are unavailable.
 
 Session inspectors roll up their windows and panes. A selected window fetches
 its panes on demand and renders their actual tmux split geometry. Captures are
@@ -273,7 +332,14 @@ snapshot. The server installs the stream before acknowledging it and the
 client then performs a fresh snapshot, closing the startup race. Refreshes are
 coalesced for 75 ms and capped at four snapshots per second. With a current
 daemon it performs a slow 15-second reconciliation poll; an older daemon that
-does not advertise `fleet_subscribe` falls back to one-second polling. Idle
+does not advertise `fleet_subscribe` falls back to one-second polling. A daemon
+with `fleet_host_revisions_v1` stamps every published host change with a
+`content_revision` (one counter per daemon, seeded with its start time, so it
+keeps rising across restarts); `fleet_snapshot` accepts a `hosts` list and
+returns `fleet_revisions`, each host's stamp read under the same lock as the
+snapshot. A client holding a host at an equal or newer stamp skips the
+update; otherwise it reads just that host. Silent bookkeeping (timestamps,
+latency) never moves a stamp; a silent change of state or error is published. Idle
 frames redraw at most once per second, while input and state changes repaint
 immediately.
 

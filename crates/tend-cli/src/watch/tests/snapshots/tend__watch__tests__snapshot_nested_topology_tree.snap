@@ -2,7 +2,7 @@
 source: crates/tend-cli/src/watch.rs
 expression: "snapshot_helpers::buffer_string(&terminal)"
 ---
- tend watch   2 sessions · 3 windows · 4 panes   sort NAME   <clock>
+ tend watch   Explore › Watch  2 sessions · 3 windows · 4 panes   sort NAME   <clock>
 j/k move  ·  / filter  ·  : commands  ·  ? help
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 ┌ Topology ──────────────────────────────────────────────────────────────────────────────────────────────────────────┐
@@ -17,4 +17,4 @@ j/k move  ·  / filter  ·  : commands  ·  ? help
 │                                                                                                                    │
 │                                                                                                                    │
 └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
- j/k  move   h/l  tree   /  filter   :  commands   ⏎  jump   o  preview   m  message   Alt-M  move   M  mailbox   ?  h
+P hide paneless     j/k  move   h/l  tree   /  filter   :  commands   ⏎  jump   o  preview   m  message   Alt-M  move

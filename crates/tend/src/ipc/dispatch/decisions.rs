@@ -40,6 +40,23 @@ fn decision_audit(body: &RequestBody) -> Option<CollaborationAuditContext> {
                 context.via_fleet.clone_from(via_fleet);
                 context
             }),
+        RequestBody::DecisionSeen {
+            origin,
+            request_id,
+            via_fleet,
+            ..
+        } => origin
+            .as_ref()
+            .filter(|origin| origin.console)
+            .map(|origin| {
+                let mut context = CollaborationAuditContext::new(
+                    CollaborationAuditOperation::DecisionSeen,
+                    origin.clone(),
+                );
+                context.request_id = Some(request_id.clone());
+                context.via_fleet.clone_from(via_fleet);
+                context
+            }),
         RequestBody::DecisionCloseUnanswerable {
             origin, via_fleet, ..
         } => origin
@@ -72,12 +89,131 @@ fn decision_audit(body: &RequestBody) -> Option<CollaborationAuditContext> {
     }
 }
 
+// Keep Older out of the shared decisions dispatch frame. Its two reply
+// payloads stay boxed in Response so their size does not tax other requests.
+pub(super) async fn older(
+    ctx: &ServerCtx,
+    conn: &mut Conn,
+    turn: &mut Turn,
+    body: RequestBody,
+) -> Result<Flow, RuntimeError> {
+    let response = match body {
+        #[cfg(feature = "dashboard")]
+        RequestBody::HomeOlder { request, surface } => {
+            turn.kind = "home_older";
+            if let Some(error) = refuse_agent_caller(ctx, conn, "Bulk Older").await {
+                return Ok(Flow::Respond(Response::err(error)));
+            }
+            if !matches!(surface.as_str(), "mac" | "cli") {
+                return Ok(Flow::Respond(Response::err("invalid Bulk Older surface")));
+            }
+            match &ctx.home_state {
+                Some(state) => match Box::pin(crate::dashboard::older::run(
+                    state,
+                    &crate::dashboard::older::Operator {
+                        profile: "owner",
+                        decide_only: false,
+                        actor: "owner",
+                        credential: "local_socket",
+                        surface: &surface,
+                    },
+                    request,
+                ))
+                .await
+                {
+                    Ok(outcome) => Response {
+                        home_older: Some(Box::new(outcome)),
+                        ..Response::ok()
+                    },
+                    Err(error) => Response::err(error),
+                },
+                None => Response::err("Home is not available"),
+            }
+        }
+        #[cfg(feature = "dashboard")]
+        RequestBody::HomeOutside { request } => {
+            turn.kind = "home_outside";
+            if let Some(error) = refuse_agent_caller(ctx, conn, "Waiting outside Tend").await {
+                return Ok(Flow::Respond(Response::err(error)));
+            }
+            match &ctx.home_state {
+                Some(state) => match Box::pin(crate::dashboard::outside::set(
+                    state, "owner", false, request,
+                ))
+                .await
+                {
+                    Ok(()) => Response::ok(),
+                    Err(error) => Response::err(error),
+                },
+                None => Response::err("Home is not available"),
+            }
+        }
+        RequestBody::DecisionOutside { action } => {
+            turn.kind = "decision_outside";
+            if let Some(error) = refuse_agent_caller(ctx, conn, "Waiting outside Tend").await {
+                return Ok(Flow::Respond(Response::err(error)));
+            }
+            if let Err(error) = action.verify_node(crate::worktree_change::local_node().as_deref())
+            {
+                return Ok(Flow::Respond(Response::err(error)));
+            }
+            match ctx
+                .collaboration
+                .set_waiting_outside(&action.id, action.generation, action.waiting)
+                .await
+            {
+                Ok(()) => Response::ok(),
+                Err(error) => Response::err(error.to_string()),
+            }
+        }
+        RequestBody::DecisionOlder { action } => {
+            turn.kind = "decision_older";
+            if let Some(error) = refuse_agent_caller(ctx, conn, "Bulk Older").await {
+                return Ok(Flow::Respond(Response::err(error)));
+            }
+            if let Err(error) =
+                action.verify_fleet_node(crate::worktree_change::local_node().as_deref())
+            {
+                return Ok(Flow::Respond(Response::err(error)));
+            }
+            match Box::pin(collaboration::older::on_host(
+                &ctx.collaboration,
+                &ctx.store,
+                &ctx.reviews,
+                action,
+            ))
+            .await
+            {
+                Ok(receipts) => Response {
+                    decision_older: Some(receipts.into_boxed_slice()),
+                    ..Response::ok()
+                },
+                Err(error) => Response::err(error),
+            }
+        }
+        other => unreachable!("dispatch routed {other:?} to Older"),
+    };
+    Ok(Flow::Respond(response))
+}
+
+#[allow(clippy::too_many_lines)] // one arm per decision request; each delegates
 pub(super) async fn handle(
     ctx: &ServerCtx,
     conn: &mut Conn,
     turn: &mut Turn,
     body: RequestBody,
 ) -> Result<Flow, RuntimeError> {
+    // Seen: only the person, like Keep or Close on another host. Every
+    // caller is checked, a Fleet relay's too (its `via_fleet` is only an
+    // audit claim): a relay or this tendd's own Fleet runtime is not an
+    // agent, an agent's pane or a process under one is.
+    if matches!(body, RequestBody::DecisionSeen { .. }) && seen_refused(ctx, conn).await {
+        turn.kind = "decision_seen";
+        return Ok(Flow::Respond(Response::err(
+            "only the person marks an FYI seen: run this from your own terminal, \
+             not from an agent, or use the Mac app or the dashboard",
+        )));
+    }
     let store = &ctx.store;
     let collaboration = &ctx.collaboration;
     let reviews = &ctx.reviews;
@@ -85,17 +221,169 @@ pub(super) async fn handle(
     let kind = &mut turn.kind;
     let pending_audit = &mut turn.pending_audit;
     let response = match body {
+        #[cfg(feature = "dashboard")]
+        RequestBody::HomeTriage { request } => {
+            *kind = "home_triage";
+            if let Some(error) = refuse_agent_caller(ctx, conn, "Batch triage").await {
+                return Ok(Flow::Respond(Response::err(error)));
+            }
+            match &ctx.home_state {
+                Some(state) => match Box::pin(crate::dashboard::outside::batch(
+                    state, "owner", false, request,
+                ))
+                .await
+                {
+                    Ok(receipts) => Response {
+                        home_triage: Some(receipts.into_boxed_slice()),
+                        ..Response::ok()
+                    },
+                    Err(error) => Response::err(error),
+                },
+                None => Response::err("Home is not available"),
+            }
+        }
+        #[cfg(feature = "dashboard")]
+        RequestBody::HomeDismissSeen { request } => {
+            *kind = "home_dismiss_seen";
+            if let Some(error) = refuse_agent_caller(ctx, conn, "Dismiss seen").await {
+                return Ok(Flow::Respond(Response::err(error)));
+            }
+            match &ctx.home_state {
+                Some(state) => match Box::pin(crate::dashboard::dismiss_seen::run(
+                    state, "owner", false, request,
+                ))
+                .await
+                {
+                    Ok(outcome) => Response {
+                        home_dismiss_seen: Some(Box::new(outcome)),
+                        ..Response::ok()
+                    },
+                    Err(error) => Response::err(error),
+                },
+                None => Response::err("Home is not available"),
+            }
+        }
+        #[cfg(feature = "dashboard")]
+        RequestBody::HomeWhy { hosts } => {
+            *kind = "home_why";
+            match &ctx.home_state {
+                Some(state) => {
+                    match Box::pin(crate::dashboard::older::why(state, hosts.as_deref())).await {
+                        Ok(report) => Response {
+                            home_turn: Some(report),
+                            ..Response::ok()
+                        },
+                        Err(error) => Response::err(error),
+                    }
+                }
+                None => Response::err("Home is not available"),
+            }
+        }
+        #[cfg(feature = "dashboard")]
+        RequestBody::HomeTurn { details } => {
+            *kind = "home_turn";
+            if details {
+                if let Some(error) = refuse_agent_caller(ctx, conn, "Home card details").await {
+                    return Ok(Flow::Respond(Response::err(error)));
+                }
+            }
+            match &ctx.home_state {
+                Some(state) => {
+                    let board =
+                        crate::dashboard::home::scoped_board(state, 100, "owner", false, None)
+                            .await;
+                    let mut response = Response::ok();
+                    response.home_turn = Some(crate::home_board::turn_summary(&board, details));
+                    response
+                }
+                None => Response::err("Home is not available"),
+            }
+        }
+        #[cfg(feature = "dashboard")]
+        RequestBody::HomeLater { request } => {
+            *kind = "home_later";
+            if let Some(error) = refuse_agent_caller(ctx, conn, "Later").await {
+                return Ok(Flow::Respond(Response::err(error)));
+            }
+            match &ctx.home_state {
+                Some(state) => {
+                    match crate::dashboard::home::set_later(state, "owner", request, false).await {
+                        Ok(()) => Response::ok(),
+                        Err(error) => Response::err(error),
+                    }
+                }
+                None => Response::err("Home is not available"),
+            }
+        }
+
+        RequestBody::ReviewSubmissionCheck { check } => {
+            *kind = "review_submission_check";
+            match Box::pin(check.read(reviews)).await {
+                Ok(receipt) => {
+                    let mut response = Response::ok();
+                    response.review_submission_check = Some(Box::new(receipt));
+                    response
+                }
+                Err(error) => Response::err(error),
+            }
+        }
+        RequestBody::StartRecovery { recovery, target } => {
+            *kind = "start_recovery";
+            if let Some(error) = Box::pin(refuse_agent_caller(ctx, conn, "Start recovery")).await {
+                return Ok(Flow::Respond(Response::err(error)));
+            }
+            if crate::worktree_change::local_node().as_deref() != Some(target.as_str()) {
+                return Ok(Flow::Respond(Response::err(
+                    "start recovery target is not this daemon",
+                )));
+            }
+            match Box::pin(ctx.collaboration.recover_start(recovery)).await {
+                Ok(request) => Response::with_collaboration_request(request),
+                Err(error) => Response::err(error.to_string()),
+            }
+        }
+        RequestBody::StartFailed { report } => {
+            *kind = "start_failed";
+            // The item's Retry replays the start it carries: only the
+            // person's own tools (the CLI, the app, the dashboard) file it.
+            if let Some(error) = refuse_agent_caller(ctx, conn, "Start failed").await {
+                return Ok(Flow::Respond(Response::err(error)));
+            }
+            match ctx.collaboration.report_start_failure(*report).await {
+                Ok(_) => Response::ok(),
+                Err(error) => Response::err(error.to_string()),
+            }
+        }
+        RequestBody::StartSettled { identity, attempt } => {
+            *kind = "start_settled";
+            match ctx.collaboration.settle_start(&identity, attempt).await {
+                Ok(_) => Response::ok(),
+                Err(error) => Response::err(error.to_string()),
+            }
+        }
         // Every way a result enters the store: an agent's result on a Work
         // with declared checks is verified by tend first, and a failure
         // keeps it from the person.
         RequestBody::ReviewCreate { mut review } => {
             let caller_is_agent = caller_is_agent(ctx, conn).await;
             *kind = "review_create";
+            let binding = Box::pin(bind_to_launch_work(ctx, &mut review)).await;
             match Box::pin(verify_result(ctx, &mut review, caller_is_agent)).await {
-                Ok(verification) => match reviews.create_verified(*review, verification).await {
-                    Ok(item) => Response::with_review_item(item),
-                    Err(error) => Response::err(error.to_string()),
-                },
+                Ok(verification) => {
+                    match reviews
+                        .create_superseding(
+                            *review,
+                            verification,
+                            binding,
+                            crate::turn_result::KEY_PREFIX,
+                            crate::turn_result::OWN_RESULT_NOTE.into(),
+                        )
+                        .await
+                    {
+                        Ok(item) => Response::with_review_item(item),
+                        Err(error) => Response::err(error.to_string()),
+                    }
+                }
                 Err(refusal) => Response::err(refusal),
             }
         }
@@ -128,10 +416,42 @@ pub(super) async fn handle(
                 }
             }
         }
+        RequestBody::ReviewEvidenceDiff { review_id, host } => {
+            *kind = "review_evidence_diff";
+            Box::pin(review_evidence_diff(ctx, conn, review_id, host.as_deref())).await
+        }
+        RequestBody::ReviewDispose {
+            id,
+            disposition,
+            by,
+            note,
+        } => {
+            *kind = "review_dispose";
+            Box::pin(review_dispose(ctx, conn, id, disposition, by, note, None)).await
+        }
+        RequestBody::ReviewDisposeSubmitted {
+            id,
+            disposition,
+            by,
+            note,
+            generation,
+            submission,
+        } => {
+            *kind = "review_dispose_submitted";
+            Box::pin(review_dispose(
+                ctx,
+                conn,
+                id,
+                disposition,
+                by,
+                note,
+                Some((generation, submission)),
+            ))
+            .await
+        }
         body @ (RequestBody::ReviewGet { .. }
         | RequestBody::ReviewList { .. }
-        | RequestBody::ReviewSummary
-        | RequestBody::ReviewDispose { .. }) => {
+        | RequestBody::ReviewSummary) => {
             // One boxed arm keeps this dispatch frame from growing.
             let (name, response) = Box::pin(review_response(reviews, body)).await;
             *kind = name;
@@ -141,6 +461,7 @@ pub(super) async fn handle(
         | RequestBody::DecisionHistory { .. }
         | RequestBody::SystemAskCleanup { .. }
         | RequestBody::DecisionKeep { .. }
+        | RequestBody::DecisionSeen { .. }
         | RequestBody::DecisionCloseUnanswerable { .. }) => {
             let audit = decision_audit(&body);
             let (name, response) = Box::pin(super::review::decision_response(
@@ -151,6 +472,16 @@ pub(super) async fn handle(
             ))
             .await;
             *kind = name;
+            #[cfg(feature = "dashboard")]
+            let response = {
+                let mut response = response;
+                if let (Some(state), Some(queue), Some(_)) =
+                    (&ctx.home_state, response.decision_queue.as_mut(), &audit)
+                {
+                    crate::dashboard::turn_people::enrich(state, queue, None).await;
+                }
+                response
+            };
             if let Some(context) = audit {
                 *pending_audit = Some(collaboration_audit_entry(
                     collaboration_actor,
@@ -161,6 +492,7 @@ pub(super) async fn handle(
             response
         }
         body @ (RequestBody::DecisionKeepOnHost { .. }
+        | RequestBody::DecisionSeenOnHost { .. }
         | RequestBody::DecisionCloseOnHost { .. }) => {
             return Ok(Flow::Respond(
                 Box::pin(on_host(ctx, conn, turn, body)).await,
@@ -169,6 +501,135 @@ pub(super) async fn handle(
         other => unreachable!("dispatch routed {other:?} to decisions"),
     };
     Ok(Flow::Respond(response))
+}
+
+/// `review_dispose`. A person accepting a Work's newest result closes the
+/// Work with it (`work_accept_done_v1`). A request from an agent's pane that
+/// declares the person is refused.
+async fn review_dispose(
+    ctx: &ServerCtx,
+    conn: &mut Conn,
+    id: String,
+    disposition: crate::review::ReviewAction,
+    by: crate::review::ReviewActor,
+    note: Option<String>,
+    submitted: Option<(Option<u64>, crate::decision::Submission)>,
+) -> Response {
+    // An agent's pane cannot decide as the person: refused before anything
+    // is stored, so its claim can neither close the task nor stand in for
+    // the person's own Accept later.
+    if by.kind == crate::review::ActorKind::User && caller_is_agent(ctx, conn).await {
+        return Response::err(
+            "invalid review request: an agent cannot record the person's decision",
+        );
+    }
+    let may_close = disposition.kind() == crate::review::DispositionKind::Accepted
+        && by.kind == crate::review::ActorKind::User;
+    // A person's Accept of a turn result its agent moved past is refused, in
+    // step with the agent's prompts (`turn_result::accept_fenced`).
+    let open_item = if may_close {
+        ctx.reviews
+            .get(id.clone())
+            .await
+            .ok()
+            .filter(crate::review::ReviewItem::is_open)
+    } else {
+        None
+    };
+    let record = async {
+        match submitted {
+            // The keyed path (`decision_submission_v1`), under the same rules.
+            Some((generation, submission)) => {
+                ctx.reviews
+                    .dispose_submitted(id, disposition, by, note, generation, submission, may_close)
+                    .await
+            }
+            None => {
+                ctx.reviews
+                    .dispose_closing(id, disposition, by, note, false, may_close)
+                    .await
+            }
+        }
+    };
+    let decided = match open_item {
+        Some(item) => match crate::turn_result::accept_fenced(&ctx.store, &item, record).await {
+            Ok(decided) => decided,
+            Err(stale) => return Response::err(stale),
+        },
+        None => record.await,
+    };
+    match decided {
+        Ok((item, _)) => Response::with_review_item(
+            crate::work_accept::settled(
+                &ctx.reviews,
+                &ctx.work_store,
+                Some(ctx.pipeline_runs.clone()),
+                item,
+            )
+            .await,
+        ),
+        Err(error) => Response::err(error.to_string()),
+    }
+}
+
+pub(super) async fn resolve_permission(
+    ctx: &ServerCtx,
+    conn: &mut Conn,
+    id: uuid::Uuid,
+    session_id: &str,
+    choice: crate::provider_approval::Choice,
+) -> Response {
+    use crate::provider_approval as approval;
+    if let Some(error) = Box::pin(refuse_agent_caller(
+        ctx,
+        conn,
+        "only the person can resolve provider permissions",
+    ))
+    .await
+    {
+        Response::err(error)
+    } else if approval::decide(id, session_id, choice) {
+        Response::ok()
+    } else {
+        Response::err(approval::OPEN_AGENT)
+    }
+}
+
+async fn review_evidence_diff(
+    ctx: &ServerCtx,
+    conn: &mut Conn,
+    review_id: String,
+    host: Option<&str>,
+) -> Response {
+    // The Mac app is eligible through socket peer credentials and process
+    // ancestry. A caller-supplied console declaration could not establish
+    // that the caller is an operator.
+    if host.is_some() {
+        if let Some(refusal) = Box::pin(refuse_agent_caller(
+            ctx,
+            conn,
+            "only the person opens a review diff on another host",
+        ))
+        .await
+        {
+            return Response::err(refusal);
+        }
+    }
+    match crate::review_evidence::fetch(
+        &ctx.reviews,
+        &ctx.work_store,
+        ctx.fleet.as_ref(),
+        review_id,
+        host,
+    )
+    .await
+    {
+        Ok(evidence) => Response {
+            review_evidence_diff: Some(Box::new(evidence)),
+            ..Response::ok()
+        },
+        Err(refusal) => Response::err(refusal.to_string()),
+    }
 }
 
 /// `decision_keep_on_host` and `decision_close_on_host`: a person's Keep
@@ -191,6 +652,18 @@ async fn on_host(ctx: &ServerCtx, conn: &mut Conn, turn: &mut Turn, body: Reques
             origin.clone(),
             Some(request_id.clone()),
         ),
+        RequestBody::DecisionSeenOnHost {
+            host,
+            request_id,
+            origin,
+            ..
+        } => (
+            CollaborationAuditOperation::DecisionSeen,
+            "decision_seen_on_host",
+            host.clone(),
+            origin.clone(),
+            Some(request_id.clone()),
+        ),
         RequestBody::DecisionCloseOnHost {
             host,
             request_id,
@@ -209,7 +682,13 @@ async fn on_host(ctx: &ServerCtx, conn: &mut Conn, turn: &mut Turn, body: Reques
     let Some(origin) = origin.filter(|origin| origin.console) else {
         return Response::err(collaboration::CollaborationError::ScopeDenied.to_string());
     };
-    if let Some(refused) = Box::pin(refuse_agent_caller(ctx, conn)).await {
+    if let Some(refused) = Box::pin(refuse_agent_caller(
+        ctx,
+        conn,
+        "only the person keeps or closes questions on another host",
+    ))
+    .await
+    {
         return Response::err(refused);
     }
     let response = Box::pin(send_on_host(ctx, &host, body)).await;
@@ -224,12 +703,26 @@ async fn on_host(ctx: &ServerCtx, conn: &mut Conn, turn: &mut Turn, body: Reques
     response
 }
 
+/// Seen is the person's: refused when an agent asks.
+async fn seen_refused(ctx: &ServerCtx, conn: &mut Conn) -> bool {
+    Box::pin(refuse_agent_caller(ctx, conn, "seen"))
+        .await
+        .is_some()
+}
+
 /// Why this caller may not decide for the person over Fleet, if it may not.
-async fn refuse_agent_caller(ctx: &ServerCtx, conn: &mut Conn) -> Option<String> {
-    const REFUSED: &str = "only the person keeps or closes questions on another host: \
-         run this from your own terminal, not from an agent, or use the dashboard";
+pub(super) async fn refuse_agent_caller(
+    ctx: &ServerCtx,
+    conn: &mut Conn,
+    action: &str,
+) -> Option<String> {
+    let refused = || {
+        format!(
+            "{action}: run this from your own terminal, not from an agent, or use the dashboard"
+        )
+    };
     if caller_is_agent(ctx, conn).await {
-        return Some(REFUSED.into());
+        return Some(refused());
     }
     let Some(pid) = conn.collaboration_actor.caller_pid else {
         return Some("could not tell who is asking; use the dashboard".into());
@@ -240,7 +733,7 @@ async fn refuse_agent_caller(ctx: &ServerCtx, conn: &mut Conn) -> Option<String>
     .await
     {
         Ok(Some(false)) => None,
-        Ok(Some(true)) => Some(REFUSED.into()),
+        Ok(Some(true)) => Some(refused()),
         _ => Some("could not tell whether an agent runs this; use the dashboard".into()),
     }
 }
@@ -261,6 +754,30 @@ async fn send_on_host(ctx: &ServerCtx, host: &str, body: RequestBody) -> Respons
     } else {
         format!("cli:{user}")
     };
+    if let RequestBody::DecisionSeenOnHost {
+        request_id,
+        by_label,
+        ..
+    } = &body
+    {
+        let surface = match by_label.as_deref() {
+            Some("mac") => "mac",
+            _ => "cli",
+        };
+        let by = crate::fleet_decisions::Decider {
+            actor: &actor,
+            surface,
+        };
+        return match crate::fleet_decisions::seen_remote(fleet, &hosts, alias, request_id, &by)
+            .await
+        {
+            Ok(seen) => Response {
+                decision_seen: Some(Box::new(seen)),
+                ..Response::ok()
+            },
+            Err(refusal) => Response::err(refusal.to_string()),
+        };
+    }
     let by = crate::fleet_decisions::Decider {
         actor: &actor,
         surface: "cli",
@@ -317,6 +834,36 @@ async fn send_on_host(ctx: &ServerCtx, host: &str, body: RequestBody) -> Respons
 /// Run the declared checks of the Work an agent's result belongs to, and
 /// put their outcome on the record. Any client claim that tend ran its
 /// evidence is cleared, verified or not.
+/// A result filed on a session that tendd launched for a Work, before the
+/// agent could read its pane's marks, belongs to that Work: accepting it
+/// must close the task. Moved only on the launch record's proof
+/// ([`crate::launch_identity::LaunchIdentities::bound_work`]), and recorded
+/// on the item.
+async fn bind_to_launch_work(
+    ctx: &ServerCtx,
+    review: &mut crate::review::NewReview,
+) -> Option<crate::launch_identity::LaunchBinding> {
+    let crate::review::ReviewTarget::Session { session_id, .. } = &review.target else {
+        return None;
+    };
+    let binding = ctx.store.launch_bound_work(session_id).await?;
+    tracing::info!(
+        session = binding.session_id,
+        launch_id = binding.launch_id,
+        work = binding.work.key(),
+        "result filed on a session moved to the Work its launch was started for",
+    );
+    // The launch's own alias and run: a pipeline result is of the run it
+    // was started for, which the accept's run fence then checks.
+    review.target = crate::review::ReviewTarget::Work {
+        workspace: binding.work.workspace_id.clone(),
+        work: binding.work.work_id.clone(),
+        alias: binding.pipeline_generation.and(binding.alias.clone()),
+        pipeline_generation: binding.alias.as_ref().and(binding.pipeline_generation),
+    };
+    Some(binding)
+}
+
 async fn verify_result(
     ctx: &ServerCtx,
     review: &mut crate::review::NewReview,

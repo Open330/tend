@@ -193,6 +193,26 @@ impl Client {
         serde_json::from_value(resp["room"].clone()).map_err(RuntimeError::Json)
     }
 
+    /// Resolve the equivalent send's current recipient without creating a request.
+    pub async fn collaboration_preview_recipient(
+        &self,
+        origin: &CollaborationOrigin,
+        target: &str,
+    ) -> Result<collaboration::Participant, RuntimeError> {
+        let response = self
+            .call_checked(&serde_json::json!({
+                "protocol": PROTOCOL_VERSION,
+                "kind": "collaboration_context",
+                "origin": origin,
+                "preview_target": target,
+            }))
+            .await?;
+        let value = response.get("resolved_recipient").ok_or_else(|| {
+            RuntimeError::Daemon("this tendd does not support recipient previews".into())
+        })?;
+        serde_json::from_value(value.clone()).map_err(RuntimeError::Json)
+    }
+
     /// Ask the room's arbiter for a handle for `pane`.
     ///
     /// `Ok(None)` covers every "carry on without a name" case — no free name,
@@ -765,6 +785,32 @@ impl Client {
             .map_err(RuntimeError::Json)?;
         view.apply(&mut request);
         Ok(request)
+    }
+
+    /// A person's answer through the operator console, checked against
+    /// `generation` and recorded under `submission` in the reply's own
+    /// transaction (`decision_submission_v1`).
+    pub async fn collaboration_reply_as_operator(
+        &self,
+        origin: &CollaborationOrigin,
+        request_id: &str,
+        status: RequestStatus,
+        body: &str,
+        generation: Option<u64>,
+        submission: &crate::decision::Submission,
+    ) -> Result<CollaborationRequest, RuntimeError> {
+        let req = serde_json::json!({
+            "protocol": PROTOCOL_VERSION,
+            "kind": "collaboration_reply_submitted",
+            "origin": origin,
+            "request_id": request_id,
+            "status": status,
+            "body": body,
+            "generation": generation,
+            "submission": submission,
+        });
+        let resp = self.call_checked(&req).await?;
+        serde_json::from_value(resp["collaboration_request"].clone()).map_err(RuntimeError::Json)
     }
 
     pub async fn collaboration_get(

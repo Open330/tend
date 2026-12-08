@@ -52,7 +52,10 @@ const EXTERNAL_STATUS_OPTION: &str = "@tend_external_status";
 
 pub const SESSION_FORMAT: &str = "#{session_name}\t#{session_id}\t#{@tend_workspace_id}\t#{@tend_workspace_cwd}\t#{@tend_managed_workspace}\t#{session_attached}\t#{session_windows}\t#{session_group}";
 const WINDOW_FORMAT: &str = "#{session_name}\t#{session_id}\t#{window_id}\t#{window_index}\t#{window_name}\t#{@tend_work_id}\t#{@tend_work_cwd}\t#{@tend_managed_work}\t#{@tend_external_source}\t#{@tend_external_scope}\t#{@tend_external_stable_id}\t#{@tend_external_key}\t#{@tend_external_title}\t#{@tend_external_url}\t#{@tend_external_status}";
-const PANE_FORMAT: &str = "#{session_name}\t#{window_id}\t#{pane_id}\t#{@tend_agent}\t#{@tend_agent_role}\t#{@tend_agent_task}\t#{pane_current_command}\t#{pane_current_path}\t#{@tend_managed_agent}\t#{@tend_agent_workspace_id}\t#{@tend_agent_work_id}\t#{@tend_agent_alias}";
+const PANE_FORMAT: &str = "#{session_name}\t#{window_id}\t#{pane_id}\t#{@tend_agent}\t#{@tend_agent_role}\t#{@tend_agent_task}\t#{pane_current_command}\t#{pane_current_path}\t#{@tend_managed_agent}\t#{@tend_agent_workspace_id}\t#{@tend_agent_work_id}\t#{@tend_agent_alias}\t#{@tend_launch_pending}";
+/// Set on a pane from its creation until its provider replaces the
+/// placeholder: a pane carrying it runs no agent yet, whatever its marks say.
+pub const PANE_PENDING_OPTION: &str = "@tend_launch_pending";
 const WINDOW_IDENTITY_FORMAT: &str =
     "#{window_id}\t#{session_id}\t#{session_name}\t#{window_name}\t#{automatic-rename}";
 
@@ -1008,6 +1011,21 @@ pub fn pane_pipeline(
     ))
 }
 
+/// The Work an agent pane tend launched is bound to (`tend new`, Start a
+/// task): the managed mark and the Work binding, with or without a pipeline
+/// alias. None for a pane tend did not launch or one bound to no Work.
+pub fn pane_work(pane: &str) -> Result<Option<tend::work::WorkIdentity>> {
+    validate_pane_id(pane)?;
+    if pane_option(pane, MANAGED_AGENT_OPTION)?.as_deref() != Some("1") {
+        return Ok(None);
+    }
+    let workspace = pane_option(pane, PANE_WORKSPACE_OPTION)?;
+    let work = pane_option(pane, PANE_WORK_OPTION)?;
+    Ok(workspace
+        .zip(work)
+        .map(|(workspace, work)| tend::work::WorkIdentity::new(workspace, work)))
+}
+
 /// Give `pane` a room-local handle if nothing has named it yet. Returns the
 /// alias the pane now answers to, or `None` when it already had one or the
 /// room has no free name left.
@@ -1851,6 +1869,232 @@ pub fn session_name_for_pane(pane: &str) -> Result<String> {
     Ok(session.to_string())
 }
 
+/// Whether `pane` is, right now, an agent pane tend launched for this Work:
+/// the managed mark and the Work binding tend sets when it starts one. A
+/// pane a person opened, or one bound to another Work, is not.
+pub fn owned_agent_pane(pane: &str, workspace: &str, work: &str) -> Result<bool> {
+    validate_pane_id(pane)?;
+    let output = tmux_output(&[
+        "display-message",
+        "-p",
+        "-t",
+        pane,
+        "#{pane_id}\t#{@tend_managed_agent}\t#{@tend_agent}\t#{@tend_agent_workspace_id}\t#{@tend_agent_work_id}",
+    ])?;
+    let fields: Vec<&str> = output.trim_end_matches('\n').split('\t').collect();
+    Ok(fields.len() == 5
+        && fields[0] == pane
+        && fields[1] == "1"
+        && !fields[2].trim().is_empty()
+        && fields[3].eq_ignore_ascii_case(workspace)
+        && fields[4].eq_ignore_ascii_case(work))
+}
+
+/// Which pane this is, beyond its id: the server it lives on and its
+/// process. A pane closed and another opened can reuse `%N`; not both.
+pub fn pane_incarnation(pane: &str) -> Result<String> {
+    validate_pane_id(pane)?;
+    Ok(tmux_output(&[
+        "display-message",
+        "-p",
+        "-t",
+        pane,
+        "#{socket_path}\t#{pane_pid}",
+    ])?
+    .trim()
+    .to_owned())
+}
+
+/// Every pane on every tmux server this user runs (each socket in the
+/// tmux socket directory, and the ambient one), with its current
+/// directory: a folder is free only if no server has a pane in it. `Err`
+/// when a server that is up could not be listed: the inventory would be
+/// incomplete. A socket whose server is gone (nothing listening) has no
+/// panes and is skipped.
+pub fn panes_on_every_server() -> std::result::Result<Vec<(String, PathBuf)>, String> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut sockets: Vec<PathBuf> = Vec::new();
+    // Other tmux servers live in the per-user socket directory; Windows
+    // (rmux) has no such directory, only the ambient server.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        let tmpdir =
+            std::env::var_os("TMUX_TMPDIR").map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
+        let uid = nix::unistd::getuid().as_raw();
+        let dir = tmpdir.join(format!("tmux-{uid}"));
+        match std::fs::read_dir(&dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry.map_err(|error| format!("{}: {error}", dir.display()))?;
+                    let kind = entry
+                        .file_type()
+                        .map_err(|error| format!("{}: {error}", entry.path().display()))?;
+                    if kind.is_socket() {
+                        sockets.push(entry.path());
+                    }
+                }
+            }
+            // No tmux server has run as this user.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("{}: {error}", dir.display())),
+        }
+    }
+    let mut panes = Vec::new();
+    let format = "#{socket_path}:#{pane_id}\t#{pane_current_path}";
+    let mut read = |output: String| {
+        for line in output.lines() {
+            if let Some((pane, path)) = line.split_once('\t') {
+                panes.push((pane.to_owned(), PathBuf::from(path)));
+            }
+        }
+    };
+    match tmux_output_allow_no_server(&["list-panes", "-a", "-F", format]) {
+        Ok(output) => read(output),
+        Err(error) => return Err(format!("the current tmux server: {error:#}")),
+    }
+    for socket in sockets {
+        let output = std::process::Command::new("tmux")
+            .arg("-S")
+            .arg(&socket)
+            .args(["list-panes", "-a", "-F", format])
+            .env_remove("TMUX")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|error| format!("{}: {error}", socket.display()))?;
+        if output.status.success() {
+            read(String::from_utf8_lossy(&output.stdout).into_owned());
+            continue;
+        }
+        if !server_gone(&String::from_utf8_lossy(&output.stderr)) {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("{}: {}", socket.display(), stderr.trim()));
+        }
+    }
+    panes.sort();
+    panes.dedup();
+    Ok(panes)
+}
+
+/// Whether tmux's error says nothing is listening on the socket (a server
+/// that exited), as opposed to one it could not reach (permission denied, a
+/// hung server), whose panes are unknown.
+fn server_gone(stderr: &str) -> bool {
+    stderr.contains("no server running")
+        || (stderr.contains("error connecting to")
+            && (stderr.contains("Connection refused")
+                || stderr.contains("No such file or directory")))
+}
+
+/// Every pane on the server with its window and current directory.
+pub fn all_pane_paths() -> Result<Vec<(String, String, PathBuf)>> {
+    Ok(tmux_output_allow_no_server(&[
+        "list-panes",
+        "-a",
+        "-F",
+        "#{pane_id}\t#{window_id}\t#{pane_current_path}",
+    ])?
+    .lines()
+    .filter_map(|line| {
+        let mut fields = line.splitn(3, '\t');
+        Some((
+            fields.next()?.to_owned(),
+            fields.next()?.to_owned(),
+            PathBuf::from(fields.next()?),
+        ))
+    })
+    .collect())
+}
+
+/// Close one pane. Errors when tmux refuses.
+/// A pane a start for this Work marked pending and never cleared: the start
+/// died, or lost its answer, between creating the pane and recording that
+/// its provider runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingPane {
+    pub pane: String,
+    pub state: PendingState,
+}
+
+/// What a pending pane is, on positive evidence only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingState {
+    /// Alive, still exactly the placeholder it was created with: no
+    /// provider ran. Safe to close.
+    Placeholder,
+    /// Alive, running the launch line of the very launch it is pending
+    /// for (its command carries that launch id): that is the agent.
+    Provider,
+    /// Its process has exited: nothing runs there to reuse or to double.
+    Dead,
+    /// Anything else (no start command, or one that names neither): left
+    /// exactly as it is, and the start neither reuses it nor starts another.
+    Unknown,
+}
+
+/// Classify one pending pane from its marks and tmux's own facts.
+#[must_use]
+pub fn pending_state(launch_id: &str, start_command: &str, dead: Option<bool>) -> PendingState {
+    let command = start_command.trim().trim_matches('"').trim();
+    match dead {
+        Some(true) => return PendingState::Dead,
+        // `#{pane_dead}` said neither 0 nor 1: whether a process runs
+        // there is not known, so the pane is left exactly as it is.
+        None => return PendingState::Unknown,
+        Some(false) => {}
+    }
+    if command == crate::agent_launch::hold_command() {
+        return PendingState::Placeholder;
+    }
+    if !launch_id.trim().is_empty()
+        && uuid::Uuid::parse_str(launch_id.trim()).is_ok()
+        && command.contains(launch_id.trim())
+        && command.contains("TEND_LAUNCH_ID")
+    {
+        return PendingState::Provider;
+    }
+    PendingState::Unknown
+}
+
+/// This Work's panes still marked pending ([`PendingPane`]).
+pub fn pending_panes(workspace: &str, work: &str) -> Result<Vec<PendingPane>> {
+    let panes = tmux_output_allow_no_server(&[
+        "list-panes",
+        "-a",
+        "-F",
+        "#{pane_id}\t#{@tend_launch_pending}\t#{@tend_agent_workspace_id}\t#{@tend_agent_work_id}\t#{pane_dead}\t#{pane_start_command}",
+    ])?;
+    Ok(panes
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.splitn(6, '\t').collect();
+            (fields.len() >= 5
+                && !fields[1].trim().is_empty()
+                && fields[2].eq_ignore_ascii_case(workspace)
+                && fields[3].eq_ignore_ascii_case(work))
+            .then(|| PendingPane {
+                pane: fields[0].to_owned(),
+                state: pending_state(
+                    fields[1],
+                    fields.get(5).copied().unwrap_or_default(),
+                    tend::tmux::parse_pane_dead(fields[4]),
+                ),
+            })
+        })
+        .collect())
+}
+
+/// The provider runs in `pane`; only its pending mark was not cleared.
+pub fn clear_pending(pane: &str) -> Result<()> {
+    validate_pane_id(pane)?;
+    tmux_status(&["set-option", "-pu", "-t", pane, PANE_PENDING_OPTION])
+}
+
+pub fn kill_pane(pane: &str) -> Result<()> {
+    validate_pane_id(pane)?;
+    tmux_status(&["kill-pane", "-t", pane])
+}
+
 pub fn cleanup_pane(pane: &str) {
     if validate_pane_id(pane).is_ok() {
         let _ = tmux_status(&["kill-pane", "-t", pane]);
@@ -2112,6 +2356,8 @@ fn parse_agent_pane(
         || fields[8] != "1"
         || !fields[9].eq_ignore_ascii_case(workspace)
         || !fields[10].eq_ignore_ascii_case(work)
+        // Still the placeholder: its start has not run the provider.
+        || fields.get(12).is_some_and(|pending| !pending.trim().is_empty())
     {
         return None;
     }
@@ -2644,6 +2890,21 @@ mod tests {
     }
 
     #[test]
+    fn only_a_server_that_is_gone_counts_as_having_no_panes() {
+        assert!(server_gone("no server running on /tmp/tmux-501/x"));
+        assert!(server_gone(
+            "error connecting to /tmp/tmux-501/x (Connection refused)"
+        ));
+        assert!(server_gone(
+            "error connecting to /tmp/tmux-501/x (No such file or directory)"
+        ));
+        assert!(!server_gone(
+            "error connecting to /tmp/tmux-501/x (Permission denied)"
+        ));
+        assert!(!server_gone("server exited unexpectedly"));
+    }
+
+    #[test]
     fn a_stage_follows_the_logical_work_across_runs() {
         let work = work_at("webapp", "ENG-1234");
         let records = vec![
@@ -2720,5 +2981,61 @@ mod tests {
         assert!(validate_pane_id("%42").is_ok());
         assert!(validate_pane_id("42").is_err());
         assert!(validate_pane_id("%4x").is_err());
+    }
+
+    #[test]
+    fn a_pane_still_holding_its_placeholder_is_not_a_running_agent() {
+        let line = |pending: &str| {
+            format!("web\t@3\t%7\tclaude\t\t\tsleep\t/tmp\t1\tweb\tTASK-1\t\t{pending}")
+        };
+        assert!(parse_agent_pane(&line(""), "@3", "web", "TASK-1").is_some());
+        assert!(parse_agent_pane(
+            &line("ca58dbee-96bd-46e0-9090-fc1ede12e009"),
+            "@3",
+            "web",
+            "TASK-1"
+        )
+        .is_none());
+        // A tmux that predates the field still reads as before.
+        let old = "web\t@3\t%7\tclaude\t\t\tclaude\t/tmp\t1\tweb\tTASK-1\t";
+        assert!(parse_agent_pane(old, "@3", "web", "TASK-1").is_some());
+    }
+
+    #[test]
+    fn a_pending_pane_is_only_ever_reused_on_its_own_launch_line() {
+        let id = "ca58dbee-96bd-46e0-9090-fc1ede12e009";
+        let hold = crate::agent_launch::hold_command();
+        let line = format!("export TEND_LAUNCH_ID='{id}'; exec claude --session-id x");
+        let ps = format!("$env:TEND_LAUNCH_ID='{id}'; claude --session-id x");
+        assert_eq!(
+            pending_state(id, &format!("\"{hold}\""), Some(false)),
+            PendingState::Placeholder
+        );
+        assert_eq!(
+            pending_state(id, &line, Some(false)),
+            PendingState::Provider
+        );
+        // rmux on Windows runs the PowerShell form of the same line.
+        assert_eq!(pending_state(id, &ps, Some(false)), PendingState::Provider);
+        // Exited, whatever it ran: nothing to reuse, nothing to double.
+        assert_eq!(pending_state(id, &line, Some(true)), PendingState::Dead);
+        assert_eq!(pending_state(id, hold, Some(true)), PendingState::Dead);
+        // `#{pane_dead}` neither 0 nor 1 (empty, or a value this build does
+        // not know): not proved dead, not proved alive, so left alone.
+        assert_eq!(pending_state(id, &line, None), PendingState::Unknown);
+        assert_eq!(pending_state(id, hold, None), PendingState::Unknown);
+        // No command (an rmux without the format), another launch's line, or
+        // a shell: proven to be nothing, so left alone.
+        assert_eq!(pending_state(id, "", Some(false)), PendingState::Unknown);
+        let other = line.replace(id, "9b2f4c1e-6a7d-4b8e-9f00-112233445566");
+        assert_eq!(
+            pending_state(id, &other, Some(false)),
+            PendingState::Unknown
+        );
+        assert_eq!(pending_state(id, "zsh", Some(false)), PendingState::Unknown);
+        assert_eq!(
+            pending_state("not-a-uuid", "TEND_LAUNCH_ID=not-a-uuid", Some(false)),
+            PendingState::Unknown
+        );
     }
 }

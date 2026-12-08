@@ -10,25 +10,7 @@ let tendWorkQueueCapability = "work_queue_v1"
 /// One queued item as `work_queue_list` returns it (the queue item with its
 /// place and wait reason flattened in).
 struct TendQueueItem: Decodable, Hashable, Identifiable, Sendable {
-    /// Why a waiting item has not gone yet. A string so an unknown reason
-    /// from a newer tendd still decodes.
-    struct Wait: RawRepresentable, Hashable, Sendable {
-        let rawValue: String
-        static let agentBusy = Wait(rawValue: "agent_busy")
-        static let agentNeedsYou = Wait(rawValue: "agent_needs_you")
-        static let agentRateLimited = Wait(rawValue: "agent_rate_limited")
-        static let agentError = Wait(rawValue: "agent_error")
-        static let agentMissing = Wait(rawValue: "agent_missing")
-        static let agentAmbiguous = Wait(rawValue: "agent_ambiguous")
-        static let workAmbiguous = Wait(rawValue: "work_ambiguous")
-        static let draining = Wait(rawValue: "draining")
-        static let reserved = Wait(rawValue: "reserved")
-        static let behind = Wait(rawValue: "behind")
-        static let noSlot = Wait(rawValue: "no_slot")
-        static let launching = Wait(rawValue: "launching")
-        static let retryLater = Wait(rawValue: "retry_later")
-        static let storeUnsaved = Wait(rawValue: "store_unsaved")
-    }
+    typealias Wait = ScheduledStartWait
 
     /// Why an item failed; unknown reasons decode as themselves.
     struct FailReason: RawRepresentable, Hashable, Sendable {

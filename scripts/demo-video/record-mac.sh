@@ -197,7 +197,7 @@ act 3.0 read
 step review-open
 press "merge" AXButton || true
 sleep 1
-press "Accept" AXButton || press "Accept" || fail "Accept"
+press "Accept result" AXButton || press "Accept result" || fail "Accept result"
 sleep 0.6; act 2.0 read; sleep 1.4
 step review-accepted
 press "Done" AXButton || cliclick kp:esc || true

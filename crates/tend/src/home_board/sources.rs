@@ -29,9 +29,18 @@ pub struct HomeSources {
     pub automation: Option<Arc<crate::automation::AutomationStore>>,
     pub swap: Option<Arc<dyn crate::swap_api::SwapJobs>>,
     pub work_store: Option<crate::dashboard::work_store::SharedWorkStore>,
+    schedule: Option<Arc<crate::work_queue::WorkQueueStore>>,
     swap_ready: Cached<Option<bool>>,
     /// The last board built and when.
     pub last_board: Cached<Value>,
+    #[cfg(feature = "dashboard")]
+    later: super::later::Store,
+    #[cfg(feature = "dashboard")]
+    pub(crate) people: crate::dashboard::turn_people::Store,
+    /// Serializes Dismiss seen from its board read to its write, so an
+    /// older read never prunes or overwrites a newer dismissal.
+    #[cfg(feature = "dashboard")]
+    pub(crate) dismiss_lock: Arc<Mutex<()>>,
 }
 
 impl HomeSources {
@@ -52,6 +61,95 @@ impl HomeSources {
     }
 }
 
+#[cfg(feature = "dashboard")]
+impl HomeSources {
+    #[must_use]
+    pub fn with_schedule(mut self, queue: Arc<crate::work_queue::WorkQueueStore>) -> Self {
+        self.schedule = Some(queue);
+        self
+    }
+
+    #[must_use]
+    pub fn with_stale_after_days(mut self, days: std::num::NonZeroU32) -> Self {
+        self.later.stale_after = Some(time::Duration::days(i64::from(days.get())));
+        self
+    }
+
+    /// Configure operator triage persistence in the daemon's own data directory.
+    pub fn with_later_store(mut self, path: Option<std::path::PathBuf>) -> Result<Self, String> {
+        self.people = crate::dashboard::turn_people::Store::open(
+            path.as_ref().map(|p| p.with_extension("people.json")),
+        )?;
+        let stale_after = self.later.stale_after;
+        self.later = super::later::Store::open(path)?;
+        self.later.stale_after = stale_after;
+        Ok(self)
+    }
+
+    pub(crate) async fn operator_board(
+        &self,
+        board: Value,
+        actor: &str,
+        decide_only: bool,
+        person: Option<&str>,
+    ) -> Value {
+        self.later.apply(board, actor, decide_only, person).await
+    }
+
+    pub(crate) async fn suggested_older(&self, actor: &str) -> bool {
+        self.later.suggested_older(actor).await
+    }
+    pub(crate) async fn claim_older_suggestion(&self, actor: &str) -> Result<bool, String> {
+        self.later.claim_older_suggestion(actor).await
+    }
+
+    pub(crate) async fn preview_turn(&self, board: Value, actor: &str) -> Value {
+        self.later.preview(board, actor).await
+    }
+
+    pub(crate) async fn snooze(
+        &self,
+        board: &Value,
+        actor: &str,
+        cards: Vec<super::triage::Target>,
+        raw: &Value,
+    ) -> Result<Vec<super::triage::Receipt>, String> {
+        self.later.snooze(board, actor, cards, raw).await
+    }
+
+    /// Dismiss seen on this projected board: preview, dismiss or undo.
+    pub(crate) async fn dismiss_seen(
+        &self,
+        board: &Value,
+        agents: Option<&[crate::state::Agent]>,
+        actor: &str,
+        request: super::dismiss::Request,
+    ) -> Result<super::dismiss::Outcome, String> {
+        use super::dismiss::Request;
+        let rows = super::later::seen_rows(board, agents);
+        let current = super::later::seen_current(board, agents);
+        match request {
+            Request::Preview => Ok(super::later::seen_preview(&rows)),
+            Request::Dismiss { targets } => {
+                self.later
+                    .dismiss_seen(actor, &rows, current, targets)
+                    .await
+            }
+            Request::Undo { batch } => self.later.undo_seen(actor, current, &batch).await,
+        }
+    }
+
+    pub(crate) async fn record_later(
+        &self,
+        board: &Value,
+        actor: &str,
+        request: super::LaterRequest,
+        decide_only: bool,
+    ) -> Result<(), String> {
+        self.later.record(board, actor, request, decide_only).await
+    }
+}
+
 impl std::fmt::Debug for HomeSources {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HomeSources")
@@ -65,9 +163,9 @@ impl std::fmt::Debug for HomeSources {
 
 impl HomeSources {
     /// Everything the board needs besides the reviewed marks, read now.
-    pub async fn gather(&self, hosts: Vec<BoardHost>, decisions: Vec<Value>) -> BoardInput {
+    pub async fn gather(&self, mut hosts: Vec<BoardHost>, decisions: Vec<Value>) -> BoardInput {
         let now = time::OffsetDateTime::now_utc();
-        let runs = match &self.pipeline_runs {
+        let runs: Vec<Value> = match &self.pipeline_runs {
             Some(store) => store
                 .list()
                 .await
@@ -80,17 +178,49 @@ impl HomeSources {
             Some(store) => serde_json::to_value(store.views(now).await).ok(),
             None => None,
         };
-        let backlog = match &self.work_store {
+        let records = match &self.work_store {
             Some(store) => {
                 let mut records = store.lock().await.records();
                 crate::work::sort_backlog(&mut records);
-                records
-                    .iter()
-                    .filter_map(|record| serde_json::to_value(record).ok())
-                    .collect()
+                Some(records)
             }
-            None => Vec::new(),
+            None => None,
         };
+        let schedule = match &self.schedule {
+            Some(store) => Some(store.snapshot(false).await),
+            None => None,
+        };
+        if let Some(local) = hosts.iter_mut().find(|host| host.local) {
+            let paths = local
+                .agents
+                .iter()
+                .filter_map(|a| super::non_empty(a, "cwd"))
+                .chain(
+                    local
+                        .panes
+                        .iter()
+                        .filter_map(|p| super::non_empty(p, "current_path")),
+                )
+                .chain(
+                    runs.iter()
+                        .filter(|run| run["identity"]["workspace_id"] == "")
+                        .filter_map(|run| super::non_empty(run, "cwd")),
+                )
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            local.projects = super::ProjectObservation {
+                roots: tokio::task::spawn_blocking(|| super::checkout_roots(paths))
+                    .await
+                    .unwrap_or_default(),
+                backlog: records.as_deref().map(super::backlog_events),
+                scheduled: schedule.as_ref().and_then(super::scheduled_events),
+            };
+        }
+        let backlog = records
+            .iter()
+            .flatten()
+            .filter_map(|record| serde_json::to_value(record).ok())
+            .collect();
         BoardInput {
             hosts,
             runs,
@@ -99,8 +229,33 @@ impl HomeSources {
             swap_ready: self.swap_ready().await,
             reviewed: None,
             backlog,
+            scheduled: Self::scheduled(schedule),
             now: Some(now),
         }
+    }
+
+    fn scheduled(snapshot: Option<crate::work_queue::QueueSnapshot>) -> Vec<Value> {
+        use crate::work_queue::{QueueState, QueueTarget};
+        use serde_json::json;
+
+        snapshot.into_iter().flat_map(|queue| queue.items).map(|view| {
+            let item = view.item;
+            let title = item.title.as_deref().map(str::trim).filter(|title| !title.is_empty())
+                .or_else(|| item.prompt.lines().map(str::trim).find(|line| !line.is_empty()))
+                .unwrap_or(&item.id);
+            let title: String = title.chars().take(160).collect();
+            let (state, project) = match &item.target {
+                QueueTarget::NewWork { request } => ("starting", request.workspace.as_deref()),
+                QueueTarget::Work { identity, .. } => ("sending", Some(identity.workspace_id.as_str())),
+                QueueTarget::Agent { .. } => ("sending", None),
+            };
+            let state = match item.state {
+                QueueState::Waiting => "waiting",
+                QueueState::Uncertain { .. } => "uncertain",
+                _ => state,
+            };
+            json!({"id": item.id, "title": title, "state": state, "wait": view.wait, "project": project})
+        }).collect()
     }
 
     async fn swap_ready(&self) -> Option<bool> {

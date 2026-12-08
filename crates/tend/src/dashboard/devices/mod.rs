@@ -21,8 +21,10 @@
 //! evidence of every host this dashboard covers, and answer them, which can
 //! tell an agent to go ahead. An `operate` token adds the device-only
 //! routes in `operate_routes` (the Fleet snapshot cut down, an agent's
-//! recent output, starting new work) and nothing else: no pane input,
-//! generic Fleet commands, Work control, shares or access management. The
+//! recent output, starting new work, and, with `[dashboard]
+//! allow_session_followup`, a follow-up to one existing session through its
+//! host's mailbox) and nothing else: no raw pane input, generic Fleet
+//! commands, Work control, shares or access management. The
 //! device asks for a scope; the approving operator grants it or less; a
 //! token is never widened, and `limit` narrows it in place.
 //!
@@ -36,6 +38,9 @@
 //!   in all, whichever comes first, and when removed. Devices are their own
 //!   principals: removing the operator who approved one, or rotating the
 //!   dashboard token, does not unpair it. **Remove all** does.
+//! - A remote MCP client registered for refresh tokens also holds a
+//!   rotating refresh token (hashed, on disk too) and a device token that
+//!   lasts an hour ([`refresh`]); neither outlives the device.
 //!
 //! # Storage
 //!
@@ -43,8 +48,12 @@
 //! an exclusive lock and its own application id. Nothing is created until
 //! the first device is paired; an existing store is opened at start.
 
+mod followup;
+#[cfg(test)]
+pub(in crate::dashboard) mod followup_tests;
 mod operate;
 mod push;
+mod refresh;
 mod routes;
 mod storage;
 #[cfg(test)]
@@ -64,7 +73,13 @@ pub(in crate::dashboard) type WorkUpRunner = std::sync::Arc<
         + Sync,
 >;
 
+pub(in crate::dashboard) use followup::{
+    availability as followup_availability, spawn as spawn_followups,
+    MAX_TEXT_BYTES as FOLLOWUP_MAX_TEXT_BYTES,
+};
+pub(in crate::dashboard) use operate::{local_projects, start_answer};
 pub(in crate::dashboard) use push::{PushRegistered, PushRow};
+pub(in crate::dashboard) use refresh::{Refresh, RefreshKey};
 pub(in crate::dashboard) use routes::{
     admin_routes, audit_entry, device_auth, device_routes, operate_routes, pairing_routes,
 };
@@ -75,6 +90,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// A store namespace reserved for starts authorized by the operator gate.
+pub(in crate::dashboard) const OPERATOR_START_ID: &str = ":dashboard-operator";
+
 const DEFAULT_STORAGE_PATH: &str = "tend/dashboard-devices/devices.sqlite3";
 const TOKEN_PREFIX: &str = "tdv_";
 const REQUEST_TTL: Duration = Duration::from_secs(10 * 60);
@@ -83,7 +101,7 @@ const POLL_INTERVAL_SECS: u64 = 2;
 const MAX_REQUESTS: usize = 32;
 const MAX_DEVICES: usize = 16;
 const IDLE_EXPIRY: i64 = 30 * 24 * 3600;
-const MAX_LIFETIME: i64 = 90 * 24 * 3600;
+pub(in crate::dashboard) const MAX_LIFETIME: i64 = 90 * 24 * 3600;
 /// `last_seen_at` is written back at most this often per device.
 const TOUCH_INTERVAL: i64 = 3600;
 const MAX_NAME_CHARS: usize = 64;
@@ -101,6 +119,9 @@ const USER_CODE_LEN: usize = 8;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(in crate::dashboard) enum Scope {
+    /// Only read what needs the person (a remote MCP client granted
+    /// `read`): every decision route's `GET`, nothing that answers.
+    Read,
     /// Read and answer what needs the person.
     Decide,
     /// Also the hosts, agents, recent output, and starting new work.
@@ -110,17 +131,19 @@ pub(in crate::dashboard) enum Scope {
 impl Scope {
     pub(in crate::dashboard) fn as_str(self) -> &'static str {
         match self {
+            Self::Read => "read",
             Self::Decide => "decide",
             Self::Operate => "operate",
         }
     }
 
-    /// A stored or requested value: anything but `operate` is `decide`.
+    /// A stored or requested value: anything but `operate` or `read` is
+    /// `decide`.
     pub(in crate::dashboard) fn from_stored(value: &str) -> Self {
-        if value == "operate" {
-            Self::Operate
-        } else {
-            Self::Decide
+        match value {
+            "operate" => Self::Operate,
+            "read" => Self::Read,
+            _ => Self::Decide,
         }
     }
 
@@ -128,6 +151,7 @@ impl Scope {
     /// (`decisions` first, for clients that only knew phase 1).
     pub(in crate::dashboard) fn names(self) -> &'static [&'static str] {
         match self {
+            Self::Read => &["decisions_read"],
             Self::Decide => &["decisions"],
             Self::Operate => &["decisions", "operate"],
         }
@@ -157,8 +181,21 @@ pub(in crate::dashboard) struct Device {
     pub created_at: i64,
     pub last_seen_at: i64,
     pub scope: Scope,
+    /// The remote MCP client this device was issued to (a short reference
+    /// to its `client_id`); `None` for a phone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
     #[serde(skip)]
     token_hash: [u8; 32],
+    /// A remote MCP client's refresh token family ([`refresh`]); `None`
+    /// for a phone and for a client registered without one.
+    #[serde(skip)]
+    refresh: Option<refresh::RefreshState>,
+    /// When the current device token stops working (unix seconds): set for
+    /// a client with a refresh token, which trades it for a new pair
+    /// before then. `None`: the token lasts as long as the device.
+    #[serde(skip)]
+    access_expires_at: Option<i64>,
 }
 
 impl Device {
@@ -179,6 +216,8 @@ pub(in crate::dashboard) struct DeviceAuth {
     pub approved_by: ApprovedBy,
     /// The scope as the registry held it when this request was admitted.
     pub scope: Scope,
+    /// [`Device::client`].
+    pub client: Option<String>,
 }
 
 /// A pending request as an operator sees it before approving: nothing is
@@ -203,6 +242,8 @@ struct PendingRequest {
     granted: Scope,
     expires: Instant,
     approved_by: Option<ApprovedBy>,
+    /// [`Device::client`] for the device this request becomes.
+    client: Option<String>,
 }
 
 #[derive(Default)]
@@ -213,9 +254,9 @@ struct Registry {
 
 /// One start of new work by a device (`POST /api/device/work`), reserved
 /// before anything is dispatched. `state`: `reserved` (dispatching now),
-/// `started`, `failed`, `refused` or `unknown` (it may have run: a timeout,
-/// or a restart while reserved). A reserved or unknown start is never
-/// dispatched again.
+/// `started`, `failed`, `refused`, `launch_failed` (a task was saved), or
+/// `unknown` (a timeout or restart may have cut off the answer). Only a saved
+/// task can be retried, using its reserved Work ID.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::dashboard) struct Start {
     pub device: String,
@@ -224,6 +265,7 @@ pub(in crate::dashboard) struct Start {
     pub work: String,
     pub state: String,
     pub detail: Option<String>,
+    pub task_receipt: Option<super::TaskReceipt>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -278,6 +320,15 @@ pub(in crate::dashboard) struct Devices {
     /// in-memory registry), with the generation counter. Changed only under
     /// `transitions`; taken after `registry` and `storage`.
     pushes: Mutex<push::PushMirror>,
+    /// Follow-ups to existing sessions, mirrored from the store (or only
+    /// here, for an in-memory registry). Changed under `transitions`.
+    followups: Mutex<Vec<followup::Followup>>,
+    /// Follow-ups one task is advancing now (hand-off, delivery check):
+    /// another waits for its next turn instead of doing it twice.
+    followups_busy: Mutex<std::collections::HashSet<String>>,
+    /// Test-only: holds hand-offs between their audit and authorization.
+    #[cfg(test)]
+    followup_gate: Mutex<Option<Arc<followup::HandoffGate>>>,
 }
 
 fn sha256(value: &str) -> [u8; 32] {
@@ -345,7 +396,7 @@ fn clean_name(name: &str) -> String {
 
 fn clean_platform(platform: &str) -> String {
     match platform {
-        "ios" | "ipados" | "android" | "windows" | "macos" | "linux" => platform.to_owned(),
+        "ios" | "ipados" | "android" | "windows" | "macos" | "linux" | "mcp" => platform.to_owned(),
         _ => "other".into(),
     }
 }
@@ -367,6 +418,10 @@ impl Devices {
             captures: Mutex::default(),
             starts: Mutex::default(),
             pushes: Mutex::default(),
+            followups: Mutex::default(),
+            followups_busy: Mutex::default(),
+            #[cfg(test)]
+            followup_gate: Mutex::default(),
         })
     }
 
@@ -383,6 +438,10 @@ impl Devices {
             captures: Mutex::default(),
             starts: Mutex::default(),
             pushes: Mutex::default(),
+            followups: Mutex::default(),
+            followups_busy: Mutex::default(),
+            #[cfg(test)]
+            followup_gate: Mutex::default(),
         });
         if let Some(path) = path.filter(|path| path.exists()) {
             let (storage, stored) =
@@ -391,10 +450,12 @@ impl Devices {
                     .map_err(std::io::Error::other)??;
             let starts = storage.starts()?;
             let pushes = push::PushMirror::load(&storage, &stored)?;
+            let followups = followup::load(&storage, &stored)?;
             *devices.storage_slot() = Some(Arc::new(storage));
             devices.registry().devices = stored;
             *devices.start_list() = starts;
             *devices.push_list() = pushes;
+            *devices.followup_list() = followups;
         }
         Ok(devices)
     }
@@ -472,6 +533,18 @@ impl Devices {
         platform: &str,
         scope: Scope,
     ) -> Option<(String, String, u64, u64)> {
+        self.request_for_client(name, platform, scope, None)
+    }
+
+    /// [`Self::request`] for a remote MCP client: the device it becomes
+    /// keeps `client` (audit lines name it).
+    pub(in crate::dashboard) fn request_for_client(
+        &self,
+        name: &str,
+        platform: &str,
+        scope: Scope,
+        client: Option<String>,
+    ) -> Option<(String, String, u64, u64)> {
         let device_code = random_secret();
         let mut registry = self.pruned();
         if registry.requests.len() >= MAX_REQUESTS {
@@ -492,6 +565,7 @@ impl Devices {
             granted: Scope::Decide,
             expires: Instant::now() + REQUEST_TTL,
             approved_by: None,
+            client,
         });
         Some((
             device_code,
@@ -584,7 +658,10 @@ impl Devices {
             created_at: at,
             last_seen_at: at,
             scope: request.granted,
+            client: request.client,
             token_hash: sha256(&token),
+            refresh: None,
+            access_expires_at: None,
         };
         let stored = match self.storage() {
             Ok(Some(storage)) => storage.insert(&device),
@@ -603,6 +680,7 @@ impl Devices {
                 granted: device.scope,
                 expires: request_expires,
                 approved_by: Some(device.approved_by),
+                client: device.client,
             });
             return Poll::Storage(error.to_string());
         }
@@ -624,6 +702,11 @@ impl Devices {
                 .devices
                 .iter_mut()
                 .find(|device| same(&device.token_hash, &hash))?;
+            // A refreshable client's token is short-lived: past its time
+            // the client trades its refresh token for a new one.
+            if device.access_expires_at.is_some_and(|until| at >= until) {
+                return None;
+            }
             let touch = at - device.last_seen_at >= TOUCH_INTERVAL;
             if touch {
                 device.last_seen_at = at;
@@ -634,6 +717,7 @@ impl Devices {
                     name: device.name.clone(),
                     approved_by: device.approved_by.clone(),
                     scope: device.scope,
+                    client: device.client.clone(),
                 },
                 touch,
             )
@@ -664,13 +748,16 @@ impl Devices {
         self.registry().devices.retain(|device| device.id != id);
         self.start_list().retain(|start| start.device != id);
         self.push_list().rows.retain(|row| row.device != id);
+        // Its follow-ups go with it: one still queued is never delivered.
+        self.followup_list()
+            .retain(|followup| followup.device != id);
         Ok(true)
     }
 
     /// Limit a device to deciding, keeping it paired. Irreversible for its
     /// token; persisted before it is reported, serialized with issuance and
     /// removal. `false` when no such device exists; `Ok(true)` also when it
-    /// already could only decide.
+    /// already could only decide, or only read (never widened).
     pub(in crate::dashboard) fn limit(&self, id: &str) -> std::io::Result<bool> {
         let _transition = self.transition();
         let Some(scope) = self
@@ -682,7 +769,7 @@ impl Devices {
         else {
             return Ok(false);
         };
-        if scope == Scope::Decide {
+        if scope <= Scope::Decide {
             return Ok(true);
         }
         if let Some(storage) = self.storage()? {
@@ -718,6 +805,7 @@ impl Devices {
         self.registry().devices.clear();
         self.start_list().clear();
         self.push_list().rows.clear();
+        self.followup_list().clear();
         Ok(count)
     }
 
@@ -739,14 +827,14 @@ impl Devices {
     ) -> std::io::Result<Reservation> {
         let _transition = self.transition();
         let at = now_unix();
-        if !self.registry().devices.iter().any(|d| d.id == device) {
+        if device != OPERATOR_START_ID && !self.registry().devices.iter().any(|d| d.id == device) {
             return Ok(Reservation::Conflict);
         }
         {
             let mut starts = self.start_list();
             starts.retain(|start| match start.state.as_str() {
                 "reserved" | "unknown" => true,
-                _ => at - start.created_at < SETTLED_START_KEPT,
+                _ => at - start.updated_at < SETTLED_START_KEPT,
             });
             if let Some(start) = starts.iter().find(|s| s.device == device && s.key == key) {
                 return Ok(if start.fingerprint == fingerprint {
@@ -756,10 +844,12 @@ impl Devices {
                 });
             }
             let mine = starts.iter().filter(|s| s.device == device);
-            if mine.clone().any(|s| s.state == "reserved") {
+            if device != OPERATOR_START_ID && mine.clone().any(|s| s.state == "reserved") {
                 return Ok(Reservation::Busy);
             }
-            if mine.filter(|s| at - s.created_at < 3600).count() >= MAX_STARTS_PER_HOUR {
+            if device != OPERATOR_START_ID
+                && mine.filter(|s| at - s.created_at < 3600).count() >= MAX_STARTS_PER_HOUR
+            {
                 return Ok(Reservation::RateLimited);
             }
         }
@@ -770,6 +860,7 @@ impl Devices {
             work: work.to_owned(),
             state: "reserved".into(),
             detail: None,
+            task_receipt: None,
             created_at: at,
             updated_at: at,
         };
@@ -781,6 +872,59 @@ impl Devices {
         Ok(Reservation::New(start))
     }
 
+    /// A deliberate retry after the Work was saved may dispatch the same
+    /// Work again. The lock and durable state transition allow one caller.
+    pub(in crate::dashboard) fn retry_task_start(
+        &self,
+        original: &Start,
+    ) -> std::io::Result<Reservation> {
+        let _transition = self.transition();
+        if original.device != OPERATOR_START_ID
+            && !self
+                .registry()
+                .devices
+                .iter()
+                .any(|d| d.id == original.device)
+        {
+            return Ok(Reservation::Conflict);
+        }
+        let mut starts = self.start_list();
+        if original.device != OPERATOR_START_ID
+            && starts
+                .iter()
+                .any(|s| s.device == original.device && s.state == "reserved")
+        {
+            return Ok(Reservation::Busy);
+        }
+        let Some(start) = starts
+            .iter_mut()
+            .find(|s| s.device == original.device && s.key == original.key)
+        else {
+            return Ok(Reservation::Conflict);
+        };
+        if start.state != "launch_failed" {
+            return Ok(Reservation::Replay(start.clone()));
+        }
+        if start.fingerprint != original.fingerprint || start.work != original.work {
+            return Ok(Reservation::Conflict);
+        }
+        let at = now_unix();
+        if let Some(storage) = self.storage()? {
+            storage.finish_start(
+                &start.device,
+                &start.key,
+                "reserved",
+                None,
+                start.task_receipt.as_ref(),
+                at,
+            )?;
+        }
+        start.state = "reserved".into();
+        start.detail = None;
+        start.updated_at = at;
+        Ok(Reservation::New(start.clone()))
+    }
+
     /// The start this device made with this key, if any.
     pub(in crate::dashboard) fn find_start(&self, device: &str, key: &str) -> Option<Start> {
         self.start_list()
@@ -790,8 +934,8 @@ impl Devices {
     }
 
     /// Record how a reserved start ended. A store that cannot be written
-    /// leaves it reserved in the store, which a restart turns into
-    /// unknown: never into a second dispatch.
+    /// leaves its last durable state in place. On restart a reservation
+    /// becomes unknown and keeps any receipt already written.
     pub(in crate::dashboard) fn finish_start(
         &self,
         device: &str,
@@ -799,10 +943,21 @@ impl Devices {
         state: &str,
         detail: Option<&str>,
     ) {
+        self.finish_start_with_receipt(device, key, state, detail, None);
+    }
+
+    pub(in crate::dashboard) fn finish_start_with_receipt(
+        &self,
+        device: &str,
+        key: &str,
+        state: &str,
+        detail: Option<&str>,
+        task_receipt: Option<&super::TaskReceipt>,
+    ) {
         let _transition = self.transition();
         let at = now_unix();
         if let Ok(Some(storage)) = self.storage() {
-            if let Err(error) = storage.finish_start(device, key, state, detail, at) {
+            if let Err(error) = storage.finish_start(device, key, state, detail, task_receipt, at) {
                 tracing::warn!(%error, %device, "could not record how a device start ended");
             }
         }
@@ -813,6 +968,9 @@ impl Devices {
         {
             state.clone_into(&mut start.state);
             start.detail = detail.map(str::to_owned);
+            if let Some(receipt) = task_receipt {
+                start.task_receipt = Some(receipt.clone());
+            }
             start.updated_at = at;
         }
     }
@@ -847,4 +1005,8 @@ impl Devices {
             device.last_seen_at -= seen_by;
         }
     }
+}
+
+pub(in crate::dashboard) fn turn_board(board: &serde_json::Value) -> serde_json::Value {
+    operate::device_board(board, None)
 }

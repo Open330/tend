@@ -52,7 +52,16 @@ pub(super) async fn handle(
             collaboration_update(ctx, conn, turn, body).await
         }
         body @ RequestBody::CollaborationReply { .. } => {
-            collaboration_reply(ctx, conn, turn, body).await
+            if let Some(refused) = refuse_start_answer(ctx, conn, turn, &body).await {
+                return Ok(refused);
+            }
+            Box::pin(collaboration_reply(ctx, conn, turn, body)).await
+        }
+        body @ RequestBody::CollaborationReplySubmitted { .. } => {
+            if let Some(refused) = refuse_start_answer(ctx, conn, turn, &body).await {
+                return Ok(refused);
+            }
+            Box::pin(collaboration_reply_submitted(ctx, conn, turn, body)).await
         }
         body @ RequestBody::CollaborationGet { .. } => {
             collaboration_get(ctx, conn, turn, body).await
@@ -86,6 +95,31 @@ pub(super) async fn handle(
     }
 }
 
+/// An answer to a "did not start" item is a control action (Retry starts
+/// an agent, Edit draft and Discard change the task): from an agent's pane
+/// it is refused, whatever origin it declares. The person's own terminal
+/// and app answer it; the dashboard checks a device's operate scope, and
+/// the Fleet relay refuses it (`start_failed.rs`).
+async fn refuse_start_answer(
+    ctx: &ServerCtx,
+    conn: &mut Conn,
+    turn: &mut Turn,
+    body: &RequestBody,
+) -> Option<Flow> {
+    let (RequestBody::CollaborationReply { request_id, .. }
+    | RequestBody::CollaborationReplySubmitted { request_id, .. }) = body
+    else {
+        return None;
+    };
+    if !ctx.collaboration.is_start_item(request_id).await {
+        return None;
+    }
+    let refused =
+        super::decisions::refuse_agent_caller(ctx, conn, "Retry, Edit draft and Discard").await?;
+    turn.kind = "collaboration_reply";
+    Some(Flow::Respond(Response::err(refused)))
+}
+
 async fn collaboration_context(
     ctx: &ServerCtx,
     conn: &mut Conn,
@@ -98,14 +132,19 @@ async fn collaboration_context(
     let collaboration_actor = &mut conn.collaboration_actor;
     let kind = &mut turn.kind;
     let pending_audit = &mut turn.pending_audit;
-    let RequestBody::CollaborationContext { origin } = body else {
+    let RequestBody::CollaborationContext {
+        origin,
+        preview_target,
+    } = body
+    else {
         unreachable!("dispatch routed another request to collaboration_context")
     };
     let response = {
         *kind = "collaboration_context";
         collaboration_actor.observe_pane(backends).await;
-        let audit_context =
+        let mut audit_context =
             CollaborationAuditContext::new(CollaborationAuditOperation::Context, origin.clone());
+        audit_context.target.clone_from(&preview_target);
         let response = if collaboration.enabled() {
             let topology = collaboration_participants(
                 store,
@@ -116,6 +155,20 @@ async fn collaboration_context(
             )
             .await;
             match topology.resolve_origin(&origin) {
+                Ok(current) if preview_target.is_some() => {
+                    match topology.resolve_target_with_slot(
+                        &current,
+                        preview_target.as_deref().unwrap_or_default(),
+                        collaboration.scope(),
+                    ) {
+                        Ok((recipient, _)) => {
+                            let mut response = Response::ok();
+                            response.resolved_recipient = Some(recipient);
+                            response
+                        }
+                        Err(error) => Response::err(error.to_string()),
+                    }
+                }
                 Ok(current) => Response::with_room(
                     collaboration::room_context(
                         collaboration.as_ref(),
@@ -293,6 +346,35 @@ async fn collaboration_send(
         let response = match result {
             Ok((sender, recipient, slot)) => {
                 request.recipient_slot = slot;
+                let source_wait_since = if recipient.console
+                    && !sender.console
+                    && request.expects_reply
+                    && !request.fyi
+                {
+                    store
+                        .by_session(&sender.agent_session_id)
+                        .await
+                        .filter(|agent| {
+                            agent.pane.as_deref() == Some(&sender.pane)
+                                && sender.socket.is_some()
+                                && agent.tmux_socket == sender.socket
+                        })
+                        .and_then(|agent| {
+                            agent
+                                .awaiting_reply()
+                                .filter(|ask| {
+                                    ask.question.trim() == request.body.trim()
+                                        || request
+                                            .decision
+                                            .as_ref()
+                                            .and_then(|d| d.needed.as_deref())
+                                            .is_some_and(|text| text.trim() == ask.question.trim())
+                                })
+                                .map(|ask| ask.since)
+                        })
+                } else {
+                    None
+                };
                 // A console represents the operator, so stamp the
                 // pane it dispatches to. Agent-originated sends are
                 // stamped from the sending execution surface.
@@ -301,12 +383,13 @@ async fn collaboration_send(
                 let provenance = collaboration_actor.provenance(&origin);
                 let sender_work = topology.durable_work(&sender);
                 match collaboration
-                    .create_with_sender_work(
+                    .create_from_pane(
                         sender,
                         recipient,
                         *request,
                         Some(provenance),
                         sender_work,
+                        source_wait_since,
                     )
                     .await
                 {
@@ -929,6 +1012,97 @@ async fn collaboration_reply(
     Ok(Flow::Respond(response))
 }
 
+/// `collaboration_reply_submitted` (`decision_submission_v1`): a person's
+/// answer through the operator console, refused for anyone else.
+async fn collaboration_reply_submitted(
+    ctx: &ServerCtx,
+    conn: &mut Conn,
+    turn: &mut Turn,
+    body: RequestBody,
+) -> Result<Flow, RuntimeError> {
+    let store = &ctx.store;
+    let backends = &ctx.backends;
+    let collaboration = &ctx.collaboration;
+    let collaboration_actor = &mut conn.collaboration_actor;
+    let RequestBody::CollaborationReplySubmitted {
+        origin,
+        request_id,
+        status,
+        body,
+        generation,
+        submission,
+    } = body
+    else {
+        unreachable!("dispatch routed another request to collaboration_reply_submitted")
+    };
+    turn.kind = "collaboration_reply_submitted";
+    collaboration_actor.observe_pane(backends).await;
+    let mut audit_context =
+        CollaborationAuditContext::new(CollaborationAuditOperation::Reply, origin.clone());
+    audit_context.request_id = Some(request_id.clone());
+    audit_context.status = Some(status);
+    audit_context.message_bytes = Some(body.len());
+    let topology = collaboration_participants(
+        store,
+        backends,
+        collaboration,
+        origin.agent_session_id.as_deref(),
+        collaboration_actor.take_request_panes(),
+    )
+    .await;
+    let response = match topology.resolve_origin(&origin) {
+        Ok(current) => match collaboration
+            .reply_as_operator(
+                &current,
+                &request_id,
+                status,
+                body,
+                None,
+                generation,
+                Some(submission),
+            )
+            .await
+        {
+            Ok(request) => Response::with_collaboration_request(request),
+            Err(error) => Response::err(error.to_string()),
+        },
+        Err(error) => Response::err(error.to_string()),
+    };
+    turn.pending_audit = Some(collaboration_audit_entry(
+        collaboration_actor,
+        audit_context,
+        &response,
+    ));
+    Ok(Flow::Respond(response))
+}
+
+async fn observe_recipient(
+    store: &crate::state::Store,
+    mut request: CollaborationRequest,
+) -> CollaborationRequest {
+    if !request.observes_execution() || request.to.socket.is_none() {
+        return request;
+    }
+    let Some(agent) = store.by_session(&request.to.agent_session_id).await else {
+        return request;
+    };
+    if agent.pane.as_deref() == Some(&request.to.pane)
+        && agent.tmux_socket == request.to.socket
+        && (agent.state != crate::event::AgentState::Working
+            || (agent.working_unverified().is_none()
+                && request.claimed_at.is_some_and(|claimed| {
+                    agent.state_entered_at >= claimed
+                        || agent.last_event_at.is_some_and(|event| event >= claimed)
+                })))
+    {
+        request
+            .execution_observation
+            .get_or_insert_with(Default::default)
+            .recipient_state = Some(agent.state);
+    }
+    request
+}
+
 async fn collaboration_get(
     ctx: &ServerCtx,
     conn: &mut Conn,
@@ -967,7 +1141,9 @@ async fn collaboration_get(
         .await;
         let response = match topology.resolve_origin(&origin) {
             Ok(current) => match collaboration.get_for(&current, &request_id).await {
-                Ok(request) => Response::with_collaboration_request(request),
+                Ok(request) => {
+                    Response::with_collaboration_request(observe_recipient(store, request).await)
+                }
                 Err(error) => Response::err(error.to_string()),
             },
             Err(error) => Response::err(error.to_string()),
@@ -1020,7 +1196,9 @@ async fn collaboration_peek(
         .await;
         let response = match topology.resolve_origin(&origin) {
             Ok(current) => match collaboration.peek_for(&current, &request_id).await {
-                Ok(request) => Response::with_collaboration_request(request),
+                Ok(request) => {
+                    Response::with_collaboration_request(observe_recipient(store, request).await)
+                }
                 Err(error) => Response::err(error.to_string()),
             },
             Err(error) => Response::err(error.to_string()),
@@ -1088,7 +1266,9 @@ async fn collaboration_wait(
             ))
             .await
             {
-                Some(Ok(request)) => Response::with_collaboration_request(request),
+                Some(Ok(request)) => {
+                    Response::with_collaboration_request(observe_recipient(store, request).await)
+                }
                 Some(Err(error)) => Response::err(error.to_string()),
                 None => Response::restarting(),
             },

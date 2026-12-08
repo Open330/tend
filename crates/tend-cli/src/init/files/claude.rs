@@ -28,9 +28,19 @@ const HOOK_EVENTS: &[(&str, &str)] = &[
     ("PreToolUse", "pre_tool_use"),
     ("PostToolUse", "post_tool_use"),
     ("Notification", "notification"),
+    // Notify only (C7-C): the dialog reaches Your turn as it opens, and
+    // `Notification` stays as the fallback for a Claude without this event.
+    ("PermissionRequest", "permission_notice"),
     ("Stop", "stop"),
     ("SessionEnd", "session_end"),
 ];
+
+/// An explicit Claude-side timeout (seconds) for a hook on a path that
+/// waits for it: the notify-only `PermissionRequest` returns at once, and
+/// Claude's dialog must never wait on a slow daemon for longer than this.
+fn hook_timeout(flag: &str) -> Option<u64> {
+    (flag == "permission_notice").then_some(5)
+}
 
 const STATUSLINE_CMD: &str = "tend hook claude-statusline";
 const HOOK_CMD_PREFIX: &str = "tend hook claude";
@@ -174,9 +184,11 @@ fn upsert_hooks(root: &mut Map<String, Value>) -> bool {
         if arr.iter().any(|e| entry_command_eq(e, &want_cmd)) {
             continue;
         }
-        arr.push(json!({
-            "hooks": [{ "type": "command", "command": want_cmd }]
-        }));
+        let mut hook = json!({ "type": "command", "command": want_cmd });
+        if let Some(timeout) = hook_timeout(flag) {
+            hook["timeout"] = json!(timeout);
+        }
+        arr.push(json!({ "hooks": [hook] }));
         changed = true;
     }
     changed
@@ -253,6 +265,21 @@ mod tests {
             );
         }
         assert_eq!(v["statusLine"]["command"], STATUSLINE_CMD);
+    }
+
+    #[test]
+    fn the_permission_notice_is_installed_with_a_short_timeout() {
+        let (out, _) = upsert("").unwrap();
+        let v: Value = serde_json::from_str(&out).unwrap();
+        let hook = &v["hooks"]["PermissionRequest"][0]["hooks"][0];
+        assert_eq!(
+            hook["command"],
+            "tend hook claude --event permission_notice"
+        );
+        assert_eq!(hook["timeout"], 5);
+        assert!(v["hooks"]["Notification"][0]["hooks"][0]
+            .get("timeout")
+            .is_none());
     }
 
     #[test]

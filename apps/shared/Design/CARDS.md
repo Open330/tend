@@ -56,12 +56,22 @@ the platform's prominent style.
 - A question that can't be answered keeps **Keep / 유지** and **Close all
   / 모두 닫기**, in its own group.
 
+#### A task that did not start
+
+A start that fails before its agent has a pane is a question from "Tend
+start", with three options: **Retry**, **Edit draft**, **Discard**. Each
+surface shows it as above; no surface has its own card for it. tendd acts
+on the answer once (`start_failed_card_v1`): Retry starts the same task
+again and reuses an agent that did start, Edit draft puts the task back
+with the drafts, Discard closes it. A Retry that fails again opens the next
+item; one that starts closes it.
+
 ### Review (`review`)
 
 | Where | |
 |---|---|
-| Action row | option rows (when the asker offered options), then **Accept** · **Return…** |
-| An option chosen | composer with the option shown; **Cancel** · **Accept** (primary) |
+| Action row | option rows (when the asker offered options), then **Accept result** · **Return…** |
+| An option chosen | composer with the option shown; **Cancel** · **Accept result** (primary) |
 | Return composer | field "Note for the asker (optional)" / "요청자에게 남길 메모 (선택)"; **Cancel** · **Return** (primary, enabled without text) |
 | ⋯ | **Withdraw** / 철회 |
 

@@ -18,7 +18,7 @@ enum FleetLane: Int, CaseIterable, Identifiable, Sendable {
         switch self {
         case .needsYou: String(localized: "Your turn")
         case .running: String(localized: "In progress")
-        case .finished: String(localized: "Finished")
+        case .finished: String(localized: "Recent activity")
         }
     }
 }
@@ -72,6 +72,17 @@ struct FleetWork: Identifiable, Sendable {
     let title: String
     /// The last path component of the working directory.
     let repo: String?
+    var project: String? {
+        if case .work(let identity) = source, !identity.workspaceID.isEmpty { return identity.workspaceID }
+        return repo
+    }
+    var checkoutProjectID: String? = nil
+    var projectID: String? {
+        if case .work(let identity) = source {
+            return identity.workspaceID.isEmpty ? checkoutProjectID ?? id : identity.workspaceID
+        }
+        return project
+    }
     var lane: FleetLane
     let stages: [FleetWorkStage]
     /// One line: the question for the person, or what is happening now.
@@ -87,6 +98,12 @@ struct FleetWork: Identifiable, Sendable {
     /// Changes whenever any agent of the unit or its pipeline moves on, so
     /// a mark made on one version of the unit never covers a later one.
     var revision: String = ""
+    var hasLocalRun = false
+    /// The host whose tendd holds the Work's record and Run, when known for
+    /// certain (`TendWorkGroup.ownerHost`). Finishing writes go only there.
+    var ownerHost: TendFleetHostIdentity? = nil
+    /// Every host with a Run of this name (`TendWorkGroup.runHosts`).
+    var runHosts: [TendFleetHostIdentity] = []
     /// The latest moment any of the unit's agents changed state: when a
     /// finished unit finished, whichever agent the card names.
     var lastChange: Date?
@@ -130,6 +147,18 @@ struct FleetWork: Identifiable, Sendable {
         return stages.compactMap(\.kind).filter { kind in
             seen.insert(TendAgentProgram(configValue: kind)?.rawValue ?? kind).inserted
         }
+    }
+
+    /// Where the Work's record may be: its owner when known, else each
+    /// host with a Run of its name and each host one of its own agents
+    /// (not a helper) runs on. Ask them which
+    /// holds it (`task_finish` status) before sending a write anywhere.
+    var ownerCandidates: [TendFleetHostIdentity] {
+        if let ownerHost { return [ownerHost] }
+        var seen = Set<String>()
+        return (runHosts + agents.map(\.host))
+            .filter { seen.insert($0.alias).inserted }
+            .sorted { $0.alias < $1.alias }
     }
 
     /// The hosts behind `hostAliases`, one each, in the same order.
@@ -439,6 +468,10 @@ enum FleetBoard {
             source: .work(group.identity),
             title: group.title,
             repo: group.cwd.flatMap(repoName),
+            checkoutProjectID: group.cwd.map { path in
+                let host = group.ownerHost ?? group.participants.first?.host
+                return "checkout:\(host?.alias ?? "")\u{0}\(path)"
+            },
             lane: lane,
             stages: stages,
             headline: headline,
@@ -447,6 +480,9 @@ enum FleetBoard {
             focus: focus,
             handledLimit: group.participants.contains { isHandledLimit($0.agent, now: now) },
             revision: revision(agents: group.participants, run: group.pipelineRun),
+            hasLocalRun: group.pipelineRun != nil,
+            ownerHost: group.ownerHost,
+            runHosts: group.runHosts,
             lastChange: latestChange(group.participants),
             lastTurn: latestTurn(group.participants)
         )
@@ -684,7 +720,8 @@ struct FleetProjectGroup: Identifiable, Sendable {
     let project: String?
     let works: [FleetWork]
 
-    var id: String { project ?? "" }
+    var projectID: String? = nil
+    var id: String { projectID ?? project ?? "" }
 }
 
 /// One entry of Your turn: a decision from tendd's queue, or a unit whose
@@ -710,8 +747,47 @@ enum FleetTurnItem: Identifiable, Sendable {
 
     var repo: String? {
         switch self {
-        case .decision(let decision): decision.repo
-        case .work(let work): work.repo
+        case .decision(let decision): decision.project
+        case .work(let work): work.project
+        }
+    }
+
+    func category(approvalSessions: [String: Set<String>]) -> TurnFilter {
+        switch self {
+        case .decision(let decision): decision.turnCategory
+        case .work(let work):
+            .waiting(hasApproval: (work.agents + work.helpers).contains {
+                approvalSessions[$0.host.alias]?.contains($0.agent.agentSessionID) == true
+            })
+        }
+    }
+
+    static func approvalSessions(queue: TendPendingQueue) -> Set<String> {
+        Set(queue.items.compactMap { item -> String? in
+            guard case .agentWaiting(let waiting) = item,
+                  waiting.providerApprovals?.isEmpty == false else { return nil }
+            return waiting.sessionID
+        })
+    }
+
+    var triageHost: String {
+        switch self {
+        case .decision(let decision): decision.host.alias
+        case .work(let work): work.focus?.host.alias ?? work.hostAliases.first ?? "local"
+        }
+    }
+
+    var cardID: String {
+        switch self {
+        case .decision(let decision): decision.id
+        case .work(let work): work.id
+        }
+    }
+
+    var triageTitle: String {
+        switch self {
+        case .decision(let decision): decision.title
+        case .work(let work): work.title
         }
     }
 
@@ -723,9 +799,9 @@ enum FleetTurnItem: Identifiable, Sendable {
 
 /// Home's numbers, each with one meaning (apps/shared/Design/COUNTS.md),
 /// as `FleetBoard.counts` works them out. Your turn is its units and
-/// decisions without the questions nobody can answer, and is also the
-/// rail's Home badge; In progress and Finished count their folded units
-/// too; Finished leaves out what Looks Good set aside, which is
+/// decisions without the questions nobody can answer and without FYIs,
+/// and is also the rail's Home badge; In progress and Finished count their folded units
+/// too; Finished leaves out what Mark reviewed set aside, which is
 /// `reviewed`. Decided history is never counted.
 struct FleetCounts: Equatable, Sendable {
     var yourTurn = 0
@@ -734,10 +810,18 @@ struct FleetCounts: Equatable, Sendable {
     /// Of `finished`, the main list: recent, not an empty session or a
     /// possible helper. Finished's header.
     var finishedShown = 0
-    /// Of `finished`, the "N older" and "N idle over a week" rows.
+    /// Of `finished`, idle over a day and idle over a week (tendd's
+    /// `AgeGroup`). Both fold into the one Earlier row.
     var finishedOlder = 0
     var finishedStale = 0
     var reviewed = 0
+    /// Declared FYIs (`collaboration_fyi_v1`): Your turn's FYI group, never
+    /// in Your turn's number or a badge. tendd's `counts.fyi`.
+    var fyi = 0
+
+    /// Of `finished`, the one Earlier row: every unit idle over a day.
+    /// tendd's `counts.finished_earlier`.
+    var finishedEarlier: Int { finishedOlder + finishedStale }
 
     /// The number a lane's header shows: Finished's counts only its main
     /// list, each fold row says its own.
@@ -784,30 +868,43 @@ struct FleetTurnGroup: Identifiable, Sendable {
     /// tendd's own items, after every project's.
     var isSystem = false
 
-    var id: String { isSystem ? "\u{0}system" : project ?? "" }
+    var projectID: String? = nil
+    var id: String { isSystem ? "\u{0}system" : projectID ?? project ?? "" }
 }
 
 extension FleetBoard {
     /// How long a finished unit stays in the Finished lane's main list.
     static let recentFinish: TimeInterval = 24 * 3600
-    /// Idle longer than this, a finished unit folds into "N idle over a
-    /// week", after "N older".
+    /// Idle longer than this, a finished unit is `stale` (tendd's
+    /// `AgeGroup`); in Home it folds into Earlier like any unit idle over
+    /// `recentFinish`.
     static let staleFinish: TimeInterval = 7 * 24 * 3600
 
     /// Units grouped by project, a project placed where its first unit
     /// is, so the lane's order (the longest wait, the latest change) still
     /// decides which project comes first.
-    static func byProject(_ works: [FleetWork]) -> [FleetProjectGroup] {
-        grouped(works, by: \.repo).map { FleetProjectGroup(project: $0.project, works: $0.items) }
+    static func byProject(_ works: [FleetWork], workProjectIDs: [String: String] = [:]) -> [FleetProjectGroup] {
+        grouped(works) { workProjectIDs[$0.id] ?? $0.projectID }.map { group in
+            FleetProjectGroup(project: group.items.first?.project, works: group.items, projectID: group.project)
+        }
     }
 
     /// Your turn's entries grouped by project the same way.
     /// tendd's own items are kept out of the projects and come last in a
     /// group of their own, so grouping never pulls one ahead of an agent's.
-    static func byProject(_ items: [FleetTurnItem]) -> [FleetTurnGroup] {
+    static func byProject(
+        _ items: [FleetTurnItem], cards: [String: FleetTurnSummary.Card] = [:], workProjectIDs: [String: String] = [:]
+    ) -> [FleetTurnGroup] {
         let system = items.filter(\.isSystemAsk)
-        let groups = grouped(items.filter { !$0.isSystemAsk }, by: \.repo)
-            .map { FleetTurnGroup(project: $0.project, items: $0.items) }
+        let groups = grouped(items.filter { !$0.isSystemAsk }) { item in
+            if let projectID = workProjectIDs[item.cardID] ?? cards[item.cardID]?.projectID { return projectID }
+            if case .work(let work) = item { return work.projectID }
+            return item.repo
+        }.map { group in
+            let first = group.items.first
+            let label = first.flatMap { cards[$0.cardID]?.project ?? $0.repo }
+            return FleetTurnGroup(project: label, items: group.items, projectID: group.project)
+        }
         return system.isEmpty ? groups : groups + [FleetTurnGroup(project: nil, items: system, isSystem: true)]
     }
 
@@ -861,7 +958,9 @@ extension FleetBoard {
     /// filter leaves.
     static func counts(works: [FleetWork], decisions: [FleetDecision], marks: FleetReviewMarks, now: Date = .now) -> FleetCounts {
         var counts = FleetCounts()
-        counts.yourTurn = decisions.lazy.filter { !$0.isUnanswerable }.count
+        // Your turn is decisions only: an FYI is not the person's turn.
+        counts.yourTurn = decisions.lazy.filter(\.isYourTurn).count
+        counts.fyi = decisions.lazy.filter(\.isFYI).count
         for work in works {
             switch work.lane {
             case .needsYou: counts.yourTurn += 1
@@ -888,7 +987,7 @@ extension FleetBoard {
     static func filter(_ works: [FleetWork], host: String?, project: String?) -> [FleetWork] {
         works.filter { work in
             (host == nil || work.hostAliases.contains(host!))
-                && (project == nil || work.repo == project)
+                && (project == nil || work.project == project)
         }
     }
 }
@@ -1049,7 +1148,7 @@ struct FleetReviewMarks: Equatable, Sendable {
     static let defaultsKey = "fleetHome.reviewed"
 
     private(set) var marks: [String: String] = [:]
-    /// The results tendd recorded as Looks Good from Home (their review
+    /// The results tendd recorded as Mark reviewed from Home (their review
     /// keys). When set, it decides what is hidden and the local marks are
     /// only what is left to migrate.
     var recorded: Set<String>?

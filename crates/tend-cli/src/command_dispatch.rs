@@ -3,15 +3,15 @@ use super::{
     cmd_dashboard, cmd_detach, cmd_fleet_watch, cmd_forget_agent, cmd_identity, cmd_msg, cmd_panes,
     cmd_peers, cmd_prune, cmd_recap, cmd_register, cmd_run, cmd_status, cmd_status_line, cmd_sync,
     cmd_watch, cmd_zellij_plugin_snapshot, collaboration_client_kind, config_cmd, daemon, doctor,
-    fleet_cli, handle_hook, init, logs, mcp, message_skill, mux_control, onboarding, parse_args,
-    paths, peek, relay, reload, run_agent_cmd, run_window_cmd, run_work_cmd, run_workspace_cmd,
-    servers_cmd, set_icon_set, sidebar, start, stats, swap, timeline, upgrade, worker_cmd,
-    worktrees_cmd, AgentCmd, AgentViewCmd, AskOptions, Client, Cmd, Config, Context, ProcCmd,
-    RegistryCmd, Result, WatchInvocation, WindowCmd, WorkCmd, WorkspaceCmd, CALLER_CLIENT,
+    fleet_cli, handle_hook, init, logs, mcp, message_skill, mux_control, onboarding, paths, peek,
+    relay, reload, run_agent_cmd, run_window_cmd, run_work_cmd, run_workspace_cmd, servers_cmd,
+    set_icon_set, sidebar, start, stats, swap, timeline, upgrade, worker_cmd, worktrees_cmd,
+    AgentCmd, AgentViewCmd, Args, AskOptions, Client, Cmd, Config, Context, ProcCmd, RegistryCmd,
+    Result, WatchInvocation, WindowCmd, WorkCmd, WorkspaceCmd, CALLER_CLIENT,
 };
 
 #[allow(clippy::too_many_lines)] // top-level CLI subcommand wiring
-pub(super) async fn main() -> Result<()> {
+pub(super) async fn main(args: Args) -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -20,7 +20,6 @@ pub(super) async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
-    let args = parse_args();
     if args.check_config {
         let path = args.config.clone().or_else(paths::default_config_file);
         Config::load_or_default(path.as_deref()).context("checking startup configuration")?;
@@ -99,12 +98,14 @@ pub(super) async fn main() -> Result<()> {
 
     let invalidates_directory = matches!(
         &cmd,
-        Cmd::Agent {
-            action: AgentCmd::Start(_)
-                | AgentCmd::Prepare(_)
-                | AgentCmd::Control(_)
-                | AgentCmd::Move(_)
-        } | Cmd::Window { .. }
+        Cmd::New(_)
+            | Cmd::Agent {
+                action: AgentCmd::Start(_)
+                    | AgentCmd::Prepare(_)
+                    | AgentCmd::Control(_)
+                    | AgentCmd::Move(_)
+            }
+            | Cmd::Window { .. }
             | Cmd::Reload(_)
             | Cmd::Restore(_)
             | Cmd::Swap(_)
@@ -123,6 +124,9 @@ pub(super) async fn main() -> Result<()> {
     let invalidation_client = Client::new(socket.clone());
     let result = match cmd {
         Cmd::Start => start::run(&client, cfg, socket, config_path).await,
+        Cmd::New(args) => {
+            crate::task_start::run(args, &client, &cfg, &socket, config_path.clone()).await
+        }
         Cmd::AgentView(AgentViewCmd::Agents(_)) => {
             println!(
                 "{}",
@@ -131,11 +135,35 @@ pub(super) async fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Status {
+            expand_turn,
             theme,
+            all,
             flat,
             json,
             verbose,
-        } => cmd_status(&client, &cfg, theme, flat, json, verbose).await,
+            dismiss_seen,
+            undo_dismiss,
+        } => {
+            if dismiss_seen {
+                crate::dismiss_seen::dismiss(&client, json).await
+            } else if let Some(batch) = undo_dismiss {
+                crate::dismiss_seen::undo(&client, &batch, json).await
+            } else {
+                // A person's first look starts Tend's daemon; a script or widget
+                // (`--json`, redirected) still gets the plain "not reachable" error.
+                if !json && start::interactive() {
+                    super::status_handlers::start_daemon_for_first_look(
+                        &client,
+                        &cfg,
+                        &socket,
+                        config_path.as_deref(),
+                        true,
+                    )
+                    .await?;
+                }
+                cmd_status(&client, &cfg, theme, all, flat, json, verbose, expand_turn).await
+            }
+        }
         Cmd::StatusLine {
             pane,
             needs_attention,
@@ -180,6 +208,7 @@ pub(super) async fn main() -> Result<()> {
         Cmd::Config(a) => config_cmd::run(a, socket.clone()).await,
         Cmd::Workers(a) => worker_cmd::run(a, &Client::new(socket.clone())).await,
         Cmd::Review(a) => Box::pin(super::review_cmd::run(*a, &client)).await,
+        Cmd::YourTurn(args) => super::review_cmd::show_queue(&client, args).await,
         Cmd::Worktrees(a) => worktrees_cmd::run(a).await,
         Cmd::Servers(a) => servers_cmd::run(a, &Client::new(socket.clone())).await,
         Cmd::Host(a) => fleet_cli::run_host(a, &client, &cfg, config_path.as_deref()).await,
@@ -223,6 +252,8 @@ pub(super) async fn main() -> Result<()> {
             fleet,
             selector,
             include_paneless,
+            all,
+            fold_earlier,
             view,
             layout,
             collab_layout,
@@ -235,6 +266,9 @@ pub(super) async fn main() -> Result<()> {
             caller_pane,
         } => {
             let mut cfg = cfg;
+            if all || fold_earlier {
+                cfg.watch.show_earlier = all;
+            }
             if let Some(board_sort) = board_sort {
                 cfg.watch.board_sort = board_sort;
             }
@@ -266,6 +300,16 @@ pub(super) async fn main() -> Result<()> {
                     },
                 )
                 .await;
+            }
+            if start::interactive() {
+                super::status_handlers::start_daemon_for_first_look(
+                    &client,
+                    &cfg,
+                    &socket,
+                    config_path.as_deref(),
+                    false,
+                )
+                .await?;
             }
             cmd_watch(
                 &client,
@@ -329,13 +373,18 @@ pub(super) async fn main() -> Result<()> {
         Cmd::Attend(attend_args) => cmd_attend(&client, attend_args).await,
         Cmd::Sync => cmd_sync(&client).await,
         Cmd::Init(init_args) => init::run(init_args, socket, config_path).await,
-        Cmd::Doctor { verbose } => doctor::run(socket, config_path.as_deref(), verbose).await,
+        Cmd::Doctor {
+            verbose,
+            observe: true,
+            self_test,
+        } => doctor::run_observe(&socket, config_path.as_deref(), verbose, self_test).await,
+        Cmd::Doctor { verbose, .. } => doctor::run(socket, config_path.as_deref(), verbose).await,
         Cmd::Daemon { action } => {
             daemon::run(action, &client, &socket, config_path.as_deref()).await
         }
         Cmd::Onboard(onboard_args) => onboarding::run(onboard_args),
-        Cmd::Mcp => mcp::run(client, cfg).await,
-        Cmd::Logs(logs_args) => logs::run(logs_args).await,
+        Cmd::Mcp => mcp::run(client, cfg, config_path).await,
+        Cmd::Logs(logs_args) => logs::run(logs_args, &socket).await,
         Cmd::Snapshot(snapshot_args) => reload::snapshot(&client, snapshot_args).await,
         Cmd::Restore(mut restore_args) => {
             restore_args.jobs = restore_args.jobs.or(cfg.snapshot.restore_jobs);

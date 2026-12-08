@@ -36,6 +36,25 @@ private func run(aliases: [String: String]) throws -> TendPipelineRun {
     return try JSONDecoder().decode(TendPipelineRun.self, from: JSONSerialization.data(withJSONObject: object))
 }
 
+@Test func turnFilterRecognizesProviderApprovalsByHostAndSession() throws {
+    let waiting = TendHostedAgent(
+        host: host,
+        agent: try agent(["state": "waiting_choice"], id: "shared-session"),
+        pane: nil
+    )
+    let work = try #require(FleetBoard.works(groups: [], agents: [waiting]).first)
+    let turn = FleetTurnItem.work(work)
+    let request = TendProviderApproval(id: "approval", sessionID: "shared-session", tool: "Bash", detail: "Check status")
+    let queue = TendPendingQueue(items: [.agentWaiting(TendAgentWaitingEntry(
+        sessionID: "shared-session", agentKind: "claude_code", pane: "%4", state: "waiting_choice",
+        message: nil, since: "2026-11-08T02:00:00Z", providerApprovals: [request]
+    ))])
+    let sessions = FleetTurnItem.approvalSessions(queue: queue)
+    #expect(turn.category(approvalSessions: [:]) == .questions)
+    #expect(turn.category(approvalSessions: ["mba": sessions]) == .questions)
+    #expect(turn.category(approvalSessions: [host.alias: sessions]) == .approvals)
+}
+
 @Test func soloAgentsBecomeOneStageWorkInTheirLane() throws {
     let waiting = TendHostedAgent(host: host, agent: try agent([
         "state": "waiting_input", "ai_title": "Sandbox location", "last_notification": "Where should the sandbox live?",
@@ -377,6 +396,35 @@ private func member(_ id: String, _ state: String, alias: String, pane paneID: S
     let now = try #require(TendUsageTimestamp.parse("2026-11-09T12:00:00Z"))
     #expect(FleetBoard.isRecent(try solo("e", path: nil, state: "idle", at: "2026-11-09T01:00:00Z"), now: now))
     #expect(!FleetBoard.isRecent(try solo("f", path: nil, state: "idle", at: "2026-11-07T01:00:00Z"), now: now))
+}
+
+@Test func managedUnitsWithoutWorkspacesUseFullCheckoutIdentity() throws {
+    func work(_ id: String, _ path: String) throws -> FleetWork {
+        let participant = TendHostedAgent(host: host, agent: try agent(["cwd": path, "state": "working"], id: id), pane: nil)
+        let group = TendWorkGroup(identity: TendWorkIdentity(workspaceID: "", workID: id), pipelineRun: nil, participants: [participant])
+        return FleetBoard.work(for: group, now: .now)
+    }
+    let works = try [work("one", "/left/app"), work("two", "/right/app"), work("three", "/left/app")]
+    let groups = FleetBoard.byProject(works)
+    #expect(groups.map(\.project) == ["app", "app"])
+    #expect(groups.map { $0.works.count } == [2, 1])
+    #expect(groups[0].id != groups[1].id)
+    let turn = FleetBoard.byProject(works.map(FleetTurnItem.work))
+    #expect(turn.map { $0.items.count } == [2, 1])
+
+    let subdirectory = try work("four", "/left/app/src")
+    let projectIDs = Dictionary(uniqueKeysWithValues: [
+        (works[0].id, "checkout:left"), (works[1].id, "checkout:right"),
+        (works[2].id, "checkout:left"), (subdirectory.id, "checkout:left"),
+    ])
+    let all = works + [subdirectory]
+    let authoritative = FleetBoard.byProject(all, workProjectIDs: projectIDs)
+    #expect(authoritative.map { $0.works.count } == [3, 1])
+    let card = try JSONDecoder().decode(FleetTurnSummary.Card.self, from: Data(
+        #"{"lane":"needs_you","revision":"0","project_id":"checkout:left"}"#.utf8
+    ))
+    let partiallyLoaded = FleetBoard.byProject(all.map(FleetTurnItem.work), cards: [works[0].id: card], workProjectIDs: projectIDs)
+    #expect(partiallyLoaded.map { $0.items.count } == [3, 1])
 }
 
 @Test func aWorkIDIsMadeFromTheTask() throws {
@@ -1026,4 +1074,241 @@ private func claimed(from session: String, label: String = "claude@%1") -> Strin
     #expect(cache.key(id: nfd, revision: "r1") == legacy(nfd, "r1"))
     _ = cache.key(id: "v", revision: "caf\u{e9}")
     #expect(cache.key(id: "v", revision: "cafe\u{301}") == legacy("v", "cafe\u{301}"))
+}
+
+/// Finished folds one Earlier row: every unit idle over a day, a week or
+/// more included, counted as tendd's `finished_earlier` (older + stale).
+@Test func finishedFoldsEveryUnitIdleOverADayIntoOneEarlierRow() throws {
+    let now = try #require(TendUsageTimestamp.parse("2026-11-30T12:00:00Z"))
+    func finished(_ id: String, at: String) throws -> FleetWork {
+        let fields: [String: Any] = ["state": "idle", "state_entered_at": at, "last_prompt": "Task \(id)"]
+        return FleetBoard.work(for: TendHostedAgent(host: host, agent: try agent(fields, id: id), pane: nil), now: now)
+    }
+    let works = [
+        try finished("recent", at: "2026-11-30T10:00:00Z"),
+        try finished("day", at: "2026-11-28T12:00:00Z"),
+        try finished("week", at: "2026-11-10T12:00:00Z"),
+        try finished("month", at: "2026-10-01T12:00:00Z"),
+    ]
+    #expect(works.allSatisfy { $0.lane == .finished })
+    let counts = FleetBoard.counts(works: works, decisions: [], marks: FleetReviewMarks(), now: now)
+    #expect(counts.finished == 4)
+    #expect(counts.finishedShown == 1)
+    #expect(counts.finishedOlder == 1 && counts.finishedStale == 2)
+    #expect(counts.finishedEarlier == 3, "one Earlier row for older and stale alike")
+    #expect(counts.count(.finished) == 1, "the header counts the main list only")
+}
+
+// MARK: - C5-C: finish row owner, state trust
+
+@Test func aWorkingRowTendNoLongerVouchesForIsUnknownNotWorking() throws {
+    let silent = try agent([
+        "state_entered_at": "2026-11-15T20:00:00Z",
+        "working_unverified_since": "2026-11-16T08:00:00Z",
+    ], id: "silent")
+    #expect(silent.isWorkingUnverified)
+    #expect(TendAgentStatus(agent: silent) == .other("unknown"))
+    #expect(!TendAgentStatus(agent: silent).needsAttention)
+    // A mark from an earlier stretch of Working, or one an event outran,
+    // is not read.
+    let reentered = try agent([
+        "state_entered_at": "2026-11-16T08:30:00Z",
+        "working_unverified_since": "2026-11-16T08:00:00Z",
+    ], id: "reentered")
+    #expect(TendAgentStatus(agent: reentered) == .working)
+    let spoke = try agent([
+        "state_entered_at": "2026-11-15T20:00:00Z",
+        "working_unverified_since": "2026-11-16T08:00:00Z",
+        "last_event_at": "2026-11-16T08:10:00Z",
+    ], id: "spoke")
+    #expect(TendAgentStatus(agent: spoke) == .working)
+    let idle = try agent(["state": "idle", "working_unverified_since": "2026-11-16T08:00:00Z"], id: "idle")
+    #expect(!idle.isWorkingUnverified)
+    // The unit is in progress, but its stage is not running.
+    let unit = try #require(FleetBoard.works(groups: [], agents: [TendHostedAgent(host: host, agent: silent, pane: nil)]).first)
+    #expect(unit.stages.first?.state == .waiting)
+    let group = TendWorkGroup(
+        identity: TendWorkIdentity(workspaceID: "ws", workID: "w"), pipelineRun: nil,
+        participants: [TendHostedAgent(host: host, agent: silent, pane: nil)]
+    )
+    #expect(group.workingCount == 0)
+}
+
+@Test func aLocalRunMakesThisMacTheOwnerEvenWithEveryPaneClosed() throws {
+    let local = TendFleetHostIdentity(alias: "mba", local: true, state: "online", mode: "control")
+    let group = TendWorkGroup(
+        identity: TendWorkIdentity(workspaceID: "ws", workID: "fleet-home"),
+        pipelineRun: try run(aliases: ["impl": "done"]),
+        participants: [],
+        ownerHost: local
+    )
+    let work = FleetBoard.work(for: group, now: .now)
+    #expect(work.ownerHost == local)
+    #expect(work.ownerCandidates == [local])
+}
+
+@Test func aWorkWithoutAKnownOwnerAsksItsOwnAgentsHostsNotItsHelpers() throws {
+    let other = TendFleetHostIdentity(alias: "studio", local: false, state: "online", mode: "control")
+    let mine = TendHostedAgent(host: host, agent: try agent([:], id: "impl"), pane: try pane("%1", alias: "impl"))
+    let theirs = TendHostedAgent(host: other, agent: try agent([:], id: "review"), pane: try pane("%2", alias: "review"))
+    let group = TendWorkGroup(
+        identity: TendWorkIdentity(workspaceID: "ws", workID: "fleet-home"),
+        pipelineRun: nil, participants: [mine, theirs]
+    )
+    var work = FleetBoard.work(for: group, now: .now)
+    #expect(work.ownerHost == nil)
+    #expect(work.ownerCandidates.map(\.alias) == ["mini", "studio"])
+    work.helpers = [TendHostedAgent(host: TendFleetHostIdentity(alias: "far", local: false, state: "online", mode: "control"),
+                                    agent: try agent([:], id: "helper"), pane: nil)]
+    #expect(work.ownerCandidates.map(\.alias) == ["mini", "studio"])
+}
+
+@Test func onlyASingleHostHoldingTheRecordIsWrittenTo() {
+    typealias Status = TaskFinishModel.OwnerStatus
+    let a = TendFleetHostIdentity(alias: "a", local: false, state: "online", mode: "control")
+    let b = TendFleetHostIdentity(alias: "b", local: false, state: "online", mode: "control")
+    // One holds the record; the other says outright it holds none.
+    var decision = TaskFinishModel.owner([(a, Status(accepted: true, owner: true)), (b, Status(accepted: false, owner: false))])
+    #expect(decision.owner == a)
+    #expect(decision.accepted)
+    // The only candidate, an older tendd: `accepted` is about its own record.
+    decision = TaskFinishModel.owner([(a, Status(accepted: true, owner: nil))])
+    #expect(decision.owner == a)
+    // A second candidate that did not answer could hold one too.
+    decision = TaskFinishModel.owner([(a, Status(accepted: true, owner: true)), (b, nil)])
+    #expect(decision.owner == nil)
+    #expect(!decision.accepted)
+    // Nor can an older tendd that only says it accepted nothing.
+    decision = TaskFinishModel.owner([(a, Status(accepted: true, owner: true)), (b, Status(accepted: false, owner: nil))])
+    #expect(decision.owner == nil)
+    // Two hosts hold a record of that name: neither is written to.
+    decision = TaskFinishModel.owner([(a, Status(accepted: true, owner: true)), (b, Status(accepted: false, owner: true))])
+    #expect(decision.owner == nil)
+    #expect(!decision.accepted)
+    #expect(decision.ambiguous == ["a", "b"])
+    // Nobody answered: nothing is proved.
+    decision = TaskFinishModel.owner([(a, nil), (b, nil)])
+    #expect(decision.owner == nil)
+    #expect(decision.ambiguous.isEmpty)
+}
+
+private func fleetHost(_ alias: String, local: Bool = false, agents: [[String: Any]] = [], panes: [[String: Any]] = [],
+                       runs: [[String: Any]] = [], tasks: [[String: Any]] = []) throws -> TendFleetHost {
+    var remote: [String: Any] = ["agents": agents, "panes": panes]
+    if !runs.isEmpty { remote["pipeline_runs"] = runs }
+    if !tasks.isEmpty { remote["owned_tasks"] = tasks }
+    let object: [String: Any] = ["alias": alias, "local": local, "mode": "control", "state": "online", "remote": remote]
+    return try JSONDecoder().decode(TendFleetHost.self, from: JSONSerialization.data(withJSONObject: object))
+}
+
+private func fleetHomeRun() -> [String: Any] { [
+    "identity": ["workspace_id": "ws", "work_id": "fleet-home"], "pipeline": "implement-review",
+    "desired": [["alias": "impl", "program": "claude", "role": "Implement"]],
+    "cwd": "/w", "generation": 1, "aliases": [:] as [String: Any],
+] }
+
+@Test func aRemoteRunNamesItsHostTheOwnerWithEveryPaneClosedAndAHelperElsewhere() throws {
+    // jiun-mini's Run; its panes are gone. A helper on studio still carries
+    // the task's stamp.
+    let helperPane: [String: Any] = [
+        "pane_id": "%9", "session_id": "$1", "session": "s", "window_id": "@1", "window_name": "w",
+        "window_index": "0", "pane_index": "0", "current_command": "codex", "title": "",
+        "current_path": "/w", "workspace_id": "ws", "work_id": "fleet-home",
+    ]
+    let snapshot = TendExecutionSnapshot(hosts: [
+        try fleetHost("mac", local: true),
+        try fleetHost("jiun-mini", runs: [fleetHomeRun()]),
+        try fleetHost("studio", agents: [["kind": "codex", "agent_session_id": "helper", "pane": "%9", "state": "idle"]],
+                      panes: [helperPane]),
+    ])
+    let groups = snapshot.workGroups(pipelineRuns: [])
+    let group = try #require(groups.first { $0.identity == TendWorkIdentity(workspaceID: "ws", workID: "fleet-home") })
+    #expect(group.ownerHost?.alias == "jiun-mini")
+    #expect(group.participants.map(\.host.alias) == ["studio"])
+    #expect(groups.filter { $0.identity == group.identity }.count == 1)
+    let work = FleetBoard.work(for: group, now: .now)
+    #expect(work.ownerHost?.alias == "jiun-mini")
+    #expect(work.ownerCandidates.map(\.alias) == ["jiun-mini"])
+}
+
+@Test func aRunOfTheSameNameOnTwoHostsNamesNoOwner() throws {
+    let snapshot = TendExecutionSnapshot(hosts: [
+        try fleetHost("mac", local: true),
+        try fleetHost("jiun-mini", runs: [fleetHomeRun()]),
+    ])
+    let localRun = try run(aliases: ["impl": "done"])
+    let groups = snapshot.workGroups(pipelineRuns: [localRun])
+    #expect(groups.count == 1)
+    let group = try #require(groups.first)
+    #expect(group.ownerHost == nil)
+    #expect(group.runHosts.map(\.alias).sorted() == ["jiun-mini", "mac"])
+    let work = FleetBoard.work(for: group, now: .now)
+    // Both are asked; a write needs one holder and a denial from the other.
+    #expect(work.ownerCandidates.map(\.alias) == ["jiun-mini", "mac"])
+}
+
+@Test func anAcceptedTaskWithoutARunKeepsItsOwnerAfterItsLastPaneCloses() throws {
+    // `tend new` on jiun-mini: no Run. While its pane is open the pane's
+    // stamp is all Home has; once accepted, the host's own record says so.
+    let taskPane: [String: Any] = [
+        "pane_id": "%3", "session_id": "$1", "session": "s", "window_id": "@1", "window_name": "w",
+        "window_index": "0", "pane_index": "0", "current_command": "claude", "title": "",
+        "current_path": "/w", "workspace_id": "app", "work_id": "TASK-1A2B",
+    ]
+    let identity = TendWorkIdentity(workspaceID: "app", workID: "TASK-1A2B")
+    let started = TendExecutionSnapshot(hosts: [
+        try fleetHost("mac", local: true),
+        try fleetHost("jiun-mini", agents: [["kind": "claude_code", "agent_session_id": "a", "pane": "%3", "state": "working"]],
+                      panes: [taskPane]),
+    ])
+    let open = try #require(started.workGroups(pipelineRuns: []).first { $0.identity == identity })
+    #expect(open.ownerHost == nil)
+    #expect(FleetBoard.work(for: open, now: .now).ownerCandidates.map(\.alias) == ["jiun-mini"])
+    // Accepted, then its pane closed: only the host's record remains.
+    let closed = TendExecutionSnapshot(hosts: [
+        try fleetHost("mac", local: true),
+        try fleetHost("jiun-mini", tasks: [["workspace_id": "app", "work_id": "TASK-1A2B"]]),
+    ])
+    let group = try #require(closed.workGroups(pipelineRuns: []).first { $0.identity == identity })
+    #expect(group.participants.isEmpty)
+    #expect(group.ownerHost?.alias == "jiun-mini")
+    let work = try #require(FleetBoard.works(groups: [group], agents: []).first)
+    #expect(work.ownerHost?.alias == "jiun-mini")
+    #expect(work.lane == .finished)
+}
+
+@Test @MainActor func batchRetainsEveryOutcomeAndRetriesOnlyUnchangedCards() async {
+    struct LostReply: Error {}
+    let progress = TurnTriageProgress()
+    let targets = (0..<17).map { TurnTriageTarget(authority: "\($0)", revision: "shown", projectRevision: "project") }
+    let action = TurnTriageAction.snoozeProject
+    var requests: [[String]] = []
+    await progress.run(targets, action: action, retry: false, refresh: { _ in
+        Issue.record("An initial submission should use its displayed revisions")
+        return []
+    }, perform: { chunk, _ in
+        requests.append(chunk.map(\.authority))
+        if requests.count == 2 { throw LostReply() }
+        return chunk.map { TurnTriageReceipt(authority: $0.authority, error: $0.authority == "0" ? "refused" : nil) }
+    })
+    let firstTwoChunks = [targets[..<8].map(\.authority), targets[8..<16].map(\.authority)]
+    #expect(requests == firstTwoChunks)
+    #expect(progress.results["0"] == .failed("refused"))
+    #expect(progress.results["1"] == .saved)
+    #expect(progress.results["8"] == .reconcile)
+    #expect(progress.results["16"] == nil)
+
+    let rest = targets.filter { progress.results[$0.authority] != .saved }
+    await progress.run(rest, action: action, retry: true, refresh: { _ in
+        // 8 left Your turn after the reply was lost. 9 changed while it was open.
+        [targets[0], TurnTriageTarget(authority: "9", revision: "changed", projectRevision: "project"), targets[16]]
+    }, perform: { chunk, _ in
+        requests.append(chunk.map(\.authority))
+        return chunk.map { TurnTriageReceipt(authority: $0.authority, error: nil) }
+    })
+    #expect(requests.last == ["0", "16"])
+    #expect(progress.results["0"] == .saved)
+    #expect(progress.results["8"] == .reconcile)
+    #expect(progress.results["9"] == .reconcile)
+    #expect(progress.results["16"] == .saved)
 }

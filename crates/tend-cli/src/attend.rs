@@ -308,19 +308,22 @@ fn paneless_waiters(agents: &[Agent]) -> Vec<&Agent> {
 /// `--list`. Empty on a daemon without `decision_queue_v1`, so `attend`
 /// keeps working against an older tendd.
 #[derive(Default)]
-struct PendingDecisions {
-    human: Vec<tend::decision_queue::HumanRequestEntry>,
+pub(crate) struct PendingDecisions {
+    pub(crate) human: Vec<tend::decision_queue::HumanRequestEntry>,
     /// More human requests than were read.
-    more_human: bool,
+    pub(crate) more_human: bool,
+    pub(crate) approval_sessions: std::collections::HashSet<String>,
     /// Open review items, from the store's own count rather than a page of
     /// the queue, where higher-priority entries can push every review out.
-    reviews: u64,
-    unavailable: Vec<String>,
+    pub(crate) reviews: u64,
+    /// Open FYIs: listed by count, never as a question.
+    pub(crate) fyi: usize,
+    pub(crate) unavailable: Vec<String>,
 }
 
 impl PendingDecisions {
     fn is_empty(&self) -> bool {
-        self.human.is_empty() && self.reviews == 0 && self.unavailable.is_empty()
+        self.human.is_empty() && self.reviews == 0 && self.fyi == 0 && self.unavailable.is_empty()
     }
 
     fn render(&self, leading_blank: bool, now: OffsetDateTime) -> String {
@@ -347,13 +350,21 @@ impl PendingDecisions {
                 );
             }
             if self.more_human {
-                out.push_str("  … more: tend review queue\n");
+                out.push_str("  … more: tend your-turn\n");
             }
+        }
+        if self.fyi > 0 {
+            let _ = writeln!(
+                out,
+                "{} FYI{} (not your turn): tend your-turn",
+                self.fyi,
+                if self.fyi == 1 { "" } else { "s" }
+            );
         }
         if self.reviews > 0 {
             let _ = writeln!(
                 out,
-                "{} result{} to review: tend review queue",
+                "{} result{} to review: tend your-turn --filter results",
                 self.reviews,
                 if self.reviews == 1 { "" } else { "s" }
             );
@@ -369,7 +380,7 @@ impl PendingDecisions {
 /// that also reached past them read them all.
 const HUMAN_PAGE: usize = 100;
 
-async fn pending_decisions(client: &Client) -> PendingDecisions {
+pub(crate) async fn pending_decisions(client: &Client) -> PendingDecisions {
     if !crate::review_cmd::queue_supported(client).await {
         return PendingDecisions::default();
     }
@@ -381,8 +392,22 @@ async fn pending_decisions(client: &Client) -> PendingDecisions {
         Ok(queue) => {
             let read = queue.items.len();
             for item in queue.items {
-                if let tend::decision_queue::PendingItem::HumanRequest(entry) = item {
-                    pending.human.push(entry);
+                use tend::decision_queue::PendingItem;
+                if let PendingItem::AgentWaiting(ref agent) = item {
+                    if !agent.provider_approvals.is_empty() {
+                        pending.approval_sessions.insert(agent.session_id.clone());
+                    }
+                }
+                if let PendingItem::HumanRequest(entry) = item {
+                    // An FYI is not a question for you.
+                    if entry
+                        .attention
+                        .is_some_and(tend::collaboration::fyi::Attention::is_fyi)
+                    {
+                        pending.fyi += 1;
+                    } else {
+                        pending.human.push(entry);
+                    }
                 }
             }
             pending.more_human = queue.truncated && pending.human.len() == read;
@@ -584,6 +609,7 @@ mod tests {
             last_event_at: None,
             last_response_at: None,
             awaiting_reply: None,
+            working_unverified_since: None,
         }
     }
 
@@ -723,7 +749,7 @@ mod tests {
         };
         assert_eq!(
             pending.render(true, now),
-            "\n1 result to review: tend review queue\n"
+            "\n1 result to review: tend your-turn --filter results\n"
         );
         let broken = PendingDecisions {
             unavailable: vec!["review items: closed".into()],

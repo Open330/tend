@@ -1,0 +1,182 @@
+//! Record outside work on the exact request visible to this operator.
+use super::{home, server::AppState};
+use crate::collaboration::outside::{Change, OnHost};
+use crate::fleet::{FleetHostState, FleetOperation, HostAccessMode};
+use crate::home_board::triage::{Action, Batch, Receipt};
+use axum::{
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use futures::{stream, StreamExt};
+use serde_json::{json, Value};
+
+pub(super) async fn handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    device: Option<axum::Extension<super::devices::DeviceAuth>>,
+    Json(request): Json<Change>,
+) -> Response {
+    let Some((actor, decide_only)) = home::later_scope(&state, &headers, device.as_deref()) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    match set(&state, &actor, decide_only, request).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => (StatusCode::CONFLICT, Json(json!({"error":error}))).into_response(),
+    }
+}
+
+pub(crate) async fn set(
+    state: &AppState,
+    profile: &str,
+    decide_only: bool,
+    request: Change,
+) -> Result<(), String> {
+    let board = home::scoped_board(state, 100, profile, decide_only, None).await;
+    let card = ["needs_you", "waiting_on_you"]
+        .into_iter()
+        .flat_map(|lane| crate::home_board::cards(&board, lane))
+        .find(|card| {
+            card["authority"].as_str() == Some(&request.authority)
+                && card["entry"]["can_wait_outside"] == true
+                && card["entry"]["generation"].as_u64() == Some(request.generation)
+        })
+        .ok_or("question changed or cannot be updated here; refresh Your turn")?;
+    set_card(state, &board, card, request).await?;
+    *state.home_sources.last_board.lock().await = None;
+    Ok(())
+}
+
+async fn set_card(
+    state: &AppState,
+    board: &Value,
+    card: &Value,
+    request: Change,
+) -> Result<(), String> {
+    let id = card["entry"]["request_id"]
+        .as_str()
+        .ok_or("missing question ID")?;
+    if card["local"] == true {
+        state
+            .collaboration
+            .set_waiting_outside(id, request.generation, request.waiting)
+            .await
+            .map_err(|e| e.to_string())?;
+    } else {
+        let host = card["host"].as_str().ok_or("missing host")?;
+        let node_id = board["decision_hosts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|h| h["alias"] == host)
+            .and_then(|h| serde_json::from_value(h["node_id"].clone()).ok())
+            .ok_or("missing host identity")?;
+        let fleet = state.fleet.as_ref().ok_or("Fleet unavailable")?;
+        let snapshot = fleet.store.snapshot_selected(None).await;
+        if !snapshot.hosts.iter().any(|h| {
+            h.alias == host
+                && h.node_id.as_ref() == Some(&node_id)
+                && h.state == FleetHostState::Online
+                && h.mode == HostAccessMode::Control
+        }) {
+            return Err("host is unreachable or cannot be controlled".into());
+        }
+        let action = OnHost {
+            node_id,
+            id: id.into(),
+            generation: request.generation,
+            waiting: request.waiting,
+        };
+        let reply = fleet
+            .execute(
+                host.to_owned(),
+                FleetOperation::DecisionOutside { action },
+                crate::fleet_decisions::FLEET_WRITE_TIMEOUT,
+            )
+            .await?;
+        if !reply.accepted {
+            return Err(reply
+                .message
+                .unwrap_or_else(|| "host refused waiting status".into()));
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn batch_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    device: Option<axum::Extension<super::devices::DeviceAuth>>,
+    Json(request): Json<Batch>,
+) -> Response {
+    let Some((actor, decide_only)) = home::later_scope(&state, &headers, device.as_deref()) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    match batch(&state, &actor, decide_only, request).await {
+        Ok(receipts) => Json(receipts).into_response(),
+        Err(error) => (StatusCode::CONFLICT, Json(json!({"error":error}))).into_response(),
+    }
+}
+
+pub(crate) async fn batch(
+    state: &AppState,
+    actor: &str,
+    decide_only: bool,
+    request: Batch,
+) -> Result<Vec<Receipt>, String> {
+    use std::collections::{HashMap, HashSet};
+    let mut seen = HashSet::new();
+    if request.cards.is_empty()
+        || request.cards.len() > 200
+        || !request.cards.iter().all(|t| seen.insert(&t.authority))
+    {
+        return Err("select from 1 to 200 distinct cards".into());
+    }
+    let raw = home::board(state, home::DEFAULT_LIMIT).await;
+    let board = state
+        .home_sources
+        .operator_board(raw.clone(), actor, decide_only, None)
+        .await;
+    let Action::Waiting(plan) = request.action else {
+        return state
+            .home_sources
+            .snooze(&board, actor, request.cards, &raw)
+            .await;
+    };
+    let eligible: HashMap<_, _> = crate::home_board::cards(&board, "needs_you")
+        .filter_map(|card| Some((card["authority"].as_str()?, card)))
+        .collect();
+    let apply = |target: crate::home_board::triage::Target| {
+        let card = eligible.get(target.authority.as_str()).copied();
+        let waiting = Some(plan.clone());
+        let board = &board;
+        async move {
+            let result = if card.is_none_or(|card| card["later_revision"] != target.revision) {
+                Err("changed since shown".into())
+            } else if let Some((card, generation)) = card
+                .filter(|card| card["entry"]["can_wait_outside"] == true)
+                .and_then(|c| Some((c, c["entry"]["generation"].as_u64()?)))
+            {
+                let change = Change {
+                    authority: target.authority.clone(),
+                    generation,
+                    waiting,
+                };
+                set_card(state, board, card, change).await
+            } else {
+                Err("this card cannot wait outside Tend; refresh Your turn".into())
+            };
+            Receipt {
+                authority: target.authority,
+                error: result.err(),
+            }
+        }
+    };
+    let receipts = stream::iter(request.cards.into_iter().map(apply))
+        .buffered(8)
+        .collect()
+        .await;
+    *state.home_sources.last_board.lock().await = None;
+    Ok(receipts)
+}

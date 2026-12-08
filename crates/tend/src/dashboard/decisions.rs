@@ -33,7 +33,9 @@
 //!   answered (the store checks the recipient), once: an identical retry is
 //!   a no-op, anything else after the answer is refused (409).
 //!
-//! A replayed request therefore changes nothing. Every write is recorded
+//! A replayed request therefore changes nothing. Both also take a client
+//! submission key and the item's generation, with a receipt back
+//! (`decision_submission_v1`, [`super::decision_submit`]). Every write is recorded
 //! with who made it: the review disposition's actor label and an audit line
 //! name `web:<email>` for a signed-in operator or `web:token` for the bearer
 //! token.
@@ -79,8 +81,14 @@ use serde_json::json;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use super::decision_submit;
 use super::server::AppState;
+
+#[path = "decision_check.rs"]
+mod check;
 use crate::collaboration::CollaborationError as E;
+use crate::decision::Submission;
+pub(super) use check::check_handler;
 
 /// Tend for Mac reads other hosts' queues with the same limit
 /// (`FleetDecisions.dashboardQueueLimit`), so it never links to an item
@@ -153,6 +161,7 @@ fn approval_dashboard_url(value: &str) -> Option<url::Url> {
 
 /// One Fleet host's part of the queue.
 async fn remote_section(
+    state: &AppState,
     fleet: &crate::fleet::FleetRuntime,
     host: crate::fleet::FleetHostSnapshot,
     limit: usize,
@@ -188,7 +197,11 @@ async fn remote_section(
                 accepted: true,
                 decision_queue: Some(queue),
                 ..
-            }) => queue_section(&host, *queue),
+            }) => {
+                let mut queue = *queue;
+                super::turn_people::enrich(state, &mut queue, Some(&host)).await;
+                queue_section(&host, queue)
+            }
             // A reply without the queue is not an empty queue.
             Ok(_) => json!({
                 "alias": host.alias, "local": false, "control": control,
@@ -247,11 +260,12 @@ async fn remote_section(
         }
     };
     let mut queue = crate::decision_queue::assemble_queue(&human, &agents, Vec::new(), limit);
+    super::turn_people::enrich(state, &mut queue, Some(&host)).await;
     queue.truncated |= unavailable
         .iter()
         .any(|note| note.starts_with("older questions"));
     json!({
-        "alias": host.alias, "local": false, "control": control,
+        "alias": host.alias, "node_id": host.node_id, "local": false, "control": control,
         "covers": covers, "unavailable": unavailable, "queue": queue,
     })
 }
@@ -261,16 +275,30 @@ async fn remote_section(
 pub(super) async fn queue_handler(
     State(state): State<AppState>,
     Query(query): Query<DecisionsQuery>,
+    headers: axum::http::HeaderMap,
+    device: Option<axum::Extension<super::devices::DeviceAuth>>,
 ) -> Response {
     let limit = query.limit.unwrap_or(DEFAULT_LIMIT);
-    Json(json!({ "hosts": queue_sections(&state, limit).await })).into_response()
+    let mut hosts = queue_sections(&state, limit).await;
+    let person = super::turn_people::viewer(&state, &headers, device.as_deref());
+    let decide_only = !can_allow_permission(device.as_deref());
+    let now = time::OffsetDateTime::now_utc();
+    for host in &mut hosts {
+        crate::home_board::scope_queue(host, person.as_deref(), decide_only, now);
+    }
+    Json(json!({
+        "person_targeting": person.is_some(),
+        "hosts": hosts,
+        "can_allow_provider_permissions": can_allow_permission(device.as_deref()),
+    }))
+    .into_response()
 }
 
 /// The decision queue, one section per host, as `GET /api/decisions`
 /// returns it (Home's board interleaves these into Your turn).
 pub(super) async fn queue_sections(state: &AppState, limit: usize) -> Vec<serde_json::Value> {
     let agents = state.store.snapshot().await;
-    let local = crate::decision_queue::read_pending(
+    let mut local = crate::decision_queue::read_pending(
         &state.reviews,
         &state.collaboration,
         &agents,
@@ -278,12 +306,14 @@ pub(super) async fn queue_sections(state: &AppState, limit: usize) -> Vec<serde_
         true,
     )
     .await;
+    super::turn_people::enrich(state, &mut local, None).await;
     let fleet_hosts = fleet_hosts(state).await;
     let mut hosts = vec![json!({
         "alias": local_alias(&fleet_hosts), "local": true, "control": true,
         "decides_reviews": true,
         // Unanswerable questions are folded (`subject_check_v1`) and can be
         // kept here; Close all only while `[review] close_unanswerable` is on.
+        "outside": true,
         "subject_check": true,
         "close_unanswerable": state.collaboration.close_unanswerable_enabled(),
         "covers": ["questions", "waiting agents", "review items"],
@@ -297,7 +327,7 @@ pub(super) async fn queue_sections(state: &AppState, limit: usize) -> Vec<serde_
                         .annotations
                         .get("tend.dashboard_url")
                         .and_then(|value| approval_dashboard_url(value));
-                    let mut section = remote_section(fleet, host, limit).await;
+                    let mut section = remote_section(state, fleet, host, limit).await;
                     if let Some(dashboard) = dashboard {
                         section["approval_dashboard"] = json!(dashboard.as_str());
                     }
@@ -365,7 +395,12 @@ async fn remote_history(
 ) -> serde_json::Value {
     use crate::fleet::{FleetHostState, FleetOperation};
     let empty = || crate::decision_queue::assemble_history(Vec::new(), &[], limit);
-    let section = |history: crate::decision_queue::DecisionHistory, unavailable: Vec<String>| json!({ "alias": host.alias, "local": false, "unavailable": unavailable, "history": history });
+    let can_finish_tasks = host.mode == crate::fleet::HostAccessMode::Control
+        && host
+            .capabilities
+            .iter()
+            .any(|capability| capability == crate::task_control::FINISH_CAPABILITY);
+    let section = |history: crate::decision_queue::DecisionHistory, unavailable: Vec<String>| json!({ "alias": host.alias, "local": false, "can_finish_tasks": can_finish_tasks, "unavailable": unavailable, "history": history });
     if !matches!(
         host.state,
         FleetHostState::Online | FleetHostState::Degraded
@@ -423,8 +458,8 @@ async fn remote_history(
 /// which renders the two reads above with the Fleet snapshot. Like every
 /// dashboard page it is never framed, and it runs under a strict CSP
 /// ([`super::assets`]).
-pub(super) async fn page_handler() -> Response {
-    super::assets::serve_page("home.html")
+pub(super) async fn page_handler(headers: axum::http::HeaderMap) -> Response {
+    super::assets::page_for(&headers, "home.html")
 }
 
 const MAX_NOTE_BYTES: usize = 1024;
@@ -517,7 +552,7 @@ pub(in crate::dashboard) async fn try_audit(
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ReviewDecision {
-    disposition: crate::review::DispositionKind,
+    disposition: crate::review::ReviewAction,
     #[serde(default)]
     note: Option<String>,
     /// The option chosen from the item's decision, recorded in the note.
@@ -527,6 +562,12 @@ pub(super) struct ReviewDecision {
     /// one filed here.
     #[serde(default)]
     host: Option<String>,
+    /// `decision_submission_v1`: the client's key for this decision.
+    #[serde(default)]
+    submission: Option<String>,
+    /// `decision_submission_v1`: the item's `generation` the person saw.
+    #[serde(default)]
+    generation: Option<u64>,
 }
 
 /// `X-Tend-Via: notification`, sent by the iOS app when a notification's
@@ -539,13 +580,68 @@ trait Via {
 
 impl Via for serde_json::Value {
     fn via(mut self, headers: &HeaderMap) -> Self {
-        if headers
+        // `mcp`: sent by the remote MCP endpoint's own call to this route.
+        match headers
             .get("x-tend-via")
-            .is_some_and(|value| value.as_bytes() == b"notification")
+            .map(axum::http::HeaderValue::as_bytes)
         {
-            self["via"] = json!("notification");
+            Some(b"notification") => self["via"] = json!("notification"),
+            Some(b"mcp") => self["via"] = json!("mcp"),
+            _ => {}
         }
         self
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ReviewEvidenceQuery {
+    host: Option<String>,
+}
+
+/// Open the one reviewed comparison, under the same credentials as the
+/// decision queue. Only the source host resolves the item and reads Git.
+pub(super) async fn review_evidence_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<ReviewEvidenceQuery>,
+    headers: HeaderMap,
+    device: Option<axum::Extension<super::devices::DeviceAuth>>,
+) -> Response {
+    use crate::review_evidence::DiffStatus;
+
+    let (by, account) = operator_identity(&state, &headers, device.as_deref());
+    let result = crate::review_evidence::fetch(
+        &state.reviews,
+        &state.work_store,
+        state.fleet.as_ref(),
+        id.clone(),
+        query.host.as_deref(),
+    )
+    .await;
+    let (status, host, outcome) = match &result {
+        Ok(evidence) => (
+            StatusCode::OK,
+            Some(evidence.host.as_str()),
+            match &evidence.evidence {
+                DiffStatus::Available { .. } => json!("available"),
+                DiffStatus::Unavailable { reason, .. } => json!(reason),
+            },
+        ),
+        Err(_) => (
+            StatusCode::FORBIDDEN,
+            query.host.as_deref(),
+            json!("scope_denied"),
+        ),
+    };
+    audit(state.decision_audit.as_ref(), json!({
+        "at": time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).ok(),
+        "by": by, "account": account, "action": "review_evidence_diff",
+        "host": host, "id": id, "outcome": outcome, "status": status.as_u16()
+    })).await;
+    match result {
+        Ok(evidence) => Json(evidence).into_response(),
+        Err(refusal) => error(status, refusal.to_string()),
     }
 }
 
@@ -559,12 +655,32 @@ pub(super) async fn review_handler(
     Json(decision): Json<ReviewDecision>,
 ) -> Response {
     let (by, account) = operator_identity(&state, &headers, device.as_deref());
+    let actor = decision_submit::actor(device.as_deref(), &by, &account);
+    let submission = match decision_submit::submission(decision.submission.as_deref(), actor, &by) {
+        Ok(submission) => submission,
+        Err(response) => return *response,
+    };
+    decision_submit::detached(review_decide(
+        state, headers, id, decision, submission, by, account,
+    ))
+    .await
+}
+
+async fn review_decide(
+    state: AppState,
+    headers: HeaderMap,
+    id: String,
+    decision: ReviewDecision,
+    submission: Option<Submission>,
+    by: String,
+    account: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
     let note = crate::review::decision_note(decision.option.as_deref(), decision.note.as_deref());
     if note
         .as_ref()
         .is_some_and(|note| note.len() > MAX_NOTE_BYTES)
     {
-        return error(
+        return failure(
             StatusCode::BAD_REQUEST,
             format!("note exceeds {MAX_NOTE_BYTES} bytes"),
         );
@@ -575,9 +691,10 @@ pub(super) async fn review_handler(
         .as_deref()
         .filter(|alias| *alias != local_alias(&hosts) && *alias != "this host")
         .map(str::to_owned);
-    let (status, outcome, item) = match &remote {
-        Some(alias) => review_remote(&state, &hosts, alias, &id, &decision, &by).await,
-        None => review_local(&state, &id, &decision, note, &by).await,
+    let mine = submission.as_ref();
+    let (status, outcome, body) = match &remote {
+        Some(alias) => review_remote(&state, &hosts, alias, &id, &decision, &by, mine).await,
+        None => review_local(&state, &id, &decision, note, &by, mine).await,
     };
     audit(
         state.decision_audit.as_ref(),
@@ -585,19 +702,52 @@ pub(super) async fn review_handler(
             "at": time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).ok(),
             "by": by, "account": account, "action": "review", "host": remote, "id": id,
             "disposition": decision.disposition, "option": decision.option,
+            "submission": mine.map(|s| &s.key),
             "outcome": outcome, "status": status.as_u16(),
         }).via(&headers),
     )
     .await;
-    match item {
-        Some(item) if status == StatusCode::OK => {
-            Json(json!({ "review": item, "host": remote })).into_response()
-        }
-        _ => error(status, outcome),
-    }
+    (status, body)
 }
 
-type ReviewResult = (StatusCode, String, Option<Box<crate::review::ReviewItem>>);
+fn failure(status: StatusCode, message: impl Into<String>) -> (StatusCode, serde_json::Value) {
+    (status, json!({ "error": message.into() }))
+}
+
+/// The status, what the audit says, and the body.
+type ReviewResult = (StatusCode, String, serde_json::Value);
+
+fn review_failure(status: StatusCode, message: String) -> ReviewResult {
+    let body = json!({ "error": message });
+    (status, message, body)
+}
+
+fn with_audit((status, body): (StatusCode, serde_json::Value)) -> ReviewResult {
+    let outcome = body["error"].as_str().unwrap_or_default().to_owned();
+    (status, outcome, body)
+}
+
+/// An unkeyed decision made against another generation of `item`. An item's
+/// generation never changes: checking it before recording is exact.
+fn generation_changed(
+    item: &crate::review::ReviewItem,
+    decision: &ReviewDecision,
+    note: Option<&str>,
+) -> Option<ReviewResult> {
+    let decided = item.decided_as(decision.disposition.kind(), note);
+    decision
+        .generation
+        .is_some_and(|seen| !decided && seen != item.generation)
+        .then(|| {
+            with_audit((
+                StatusCode::CONFLICT,
+                json!({
+                    "error": format!("review {} is generation {}", item.id, item.generation),
+                    "receipt": decision_submit::changed(item.generation),
+                }),
+            ))
+        })
+}
 
 /// A review item filed on this host, decided in its store.
 async fn review_local(
@@ -606,57 +756,146 @@ async fn review_local(
     decision: &ReviewDecision,
     note: Option<String>,
     by: &str,
+    mine: Option<&Submission>,
 ) -> ReviewResult {
+    use crate::review::ReviewError;
     let item = match state.reviews.get(id.to_owned()).await {
         Ok(item) => item,
-        Err(crate::review::ReviewError::NotFound(_)) => {
-            return (StatusCode::NOT_FOUND, format!("no review item {id}"), None);
+        Err(ReviewError::NotFound(_)) => {
+            return review_failure(StatusCode::NOT_FOUND, format!("no review item {id}"));
         }
-        Err(other) => return (StatusCode::SERVICE_UNAVAILABLE, other.to_string(), None),
+        Err(other) => return review_failure(StatusCode::SERVICE_UNAVAILABLE, other.to_string()),
     };
     if decision
         .option
         .as_ref()
         .is_some_and(|option| !item.offers(option))
     {
-        return (
+        return review_failure(
             StatusCode::BAD_REQUEST,
             "that option is not one this item offers".into(),
-            None,
         );
     }
-    let result = state
-        .reviews
-        .dispose_exact(
-            id.to_owned(),
-            decision.disposition,
-            crate::review::ReviewActor {
-                kind: crate::review::ActorKind::User,
-                label: Some(by.to_owned()),
-            },
-            note,
-        )
-        .await;
-    match result {
-        Ok((item, false)) => (StatusCode::OK, "recorded".into(), Some(Box::new(item))),
-        // The same decision again: nothing changed, and the audit says so.
-        Ok((item, true)) => (
-            StatusCode::OK,
-            "already recorded".into(),
-            Some(Box::new(item)),
-        ),
-        Err(crate::review::ReviewError::Conflict(message)) => (StatusCode::CONFLICT, message, None),
-        Err(crate::review::ReviewError::Invalid(message)) => {
-            (StatusCode::BAD_REQUEST, message, None)
+    let actor = crate::review::ReviewActor {
+        kind: crate::review::ActorKind::User,
+        label: Some(by.to_owned()),
+    };
+    // Checked and recorded in the store's own transaction.
+    if mine.is_none() {
+        if let Some(changed) = generation_changed(&item, decision, note.as_deref()) {
+            return changed;
         }
-        Err(other) => (StatusCode::SERVICE_UNAVAILABLE, other.to_string(), None),
     }
+    let record = async {
+        if let Some(submission) = mine {
+            state
+                .reviews
+                .dispose_submitted(
+                    id.to_owned(),
+                    decision.disposition,
+                    actor,
+                    note,
+                    decision.generation,
+                    submission.clone(),
+                    true,
+                )
+                .await
+        } else {
+            state
+                .reviews
+                .dispose_exact(id.to_owned(), decision.disposition, actor, note)
+                .await
+        }
+    };
+    // A person's Accept of a turn result its agent moved past is refused, in
+    // step with the agent's prompts (`turn_result::accept_fenced`).
+    let result = if decision.disposition.kind() == crate::review::DispositionKind::Accepted
+        && item.is_open()
+    {
+        match crate::turn_result::accept_fenced(&state.store, &item, record).await {
+            Ok(result) => result,
+            Err(refusal) => return review_failure(StatusCode::CONFLICT, refusal.into()),
+        }
+    } else {
+        record.await
+    };
+    let result = settle_accepted(state, result).await;
+    match result {
+        Ok((item, replay)) => (
+            StatusCode::OK,
+            if replay {
+                "already recorded"
+            } else {
+                "recorded"
+            }
+            .into(),
+            json!({ "review": item, "host": null, "receipt": decision_submit::recorded(mine) }),
+        ),
+        Err(ReviewError::Changed { generation, .. }) => with_audit((
+            StatusCode::CONFLICT,
+            json!({
+                "error": format!("review {id} is generation {generation}"),
+                "receipt": decision_submit::changed(generation),
+            }),
+        )),
+        Err(ReviewError::Conflict(message)) => {
+            // What is recorded instead, read after the refusal.
+            match state
+                .reviews
+                .get(id.to_owned())
+                .await
+                .ok()
+                .and_then(|item| item.disposition)
+            {
+                Some(recorded) => with_audit(decision_submit::disposed(&recorded, mine, message)),
+                None => review_failure(StatusCode::CONFLICT, message),
+            }
+        }
+        Err(ReviewError::Invalid(message)) => review_failure(StatusCode::BAD_REQUEST, message),
+        Err(other) => review_failure(StatusCode::SERVICE_UNAVAILABLE, other.to_string()),
+    }
+}
+
+/// Accepting a task's newest result closes the task
+/// (`work_accept_done_v1`): the answer carries what it did.
+async fn settle_accepted(
+    state: &AppState,
+    result: Result<(crate::review::ReviewItem, bool), crate::review::ReviewError>,
+) -> Result<(crate::review::ReviewItem, bool), crate::review::ReviewError> {
+    let (item, replay) = result?;
+    let item = crate::work_accept::settled(
+        &state.reviews,
+        &state.work_store,
+        state.home_sources.pipeline_runs.clone(),
+        item,
+    )
+    .await;
+    Ok((item, replay))
+}
+
+/// Why a keyed decision is not sent to a host too old to check it.
+fn too_old_for_keys(alias: &str) -> String {
+    format!(
+        "{alias} cannot check this decision's submission; upgrade tend on {alias}, or decide it on {alias}'s own dashboard"
+    )
+}
+
+/// Whether a Fleet host checks a decision's key and generation in its own
+/// store (`fleet_decision_submission_v1`).
+fn checks_submissions(host: &crate::fleet::FleetHostSnapshot) -> bool {
+    host.capabilities
+        .iter()
+        .any(|c| c == crate::fleet::FLEET_DECISION_SUBMISSION_CAPABILITY)
 }
 
 /// A review item on another Fleet host, decided there over Fleet
 /// (`fleet_review_dispose_v1`): only on a control-mode host, the option
 /// checked and the note composed by that host's relay against its own copy
-/// of the item, with the same final, exact semantics as here.
+/// of the item, with the same final, exact semantics as here. A keyed
+/// decision is checked there too when the host can
+/// (`fleet_decision_submission_v1`); an older host takes only an unkeyed
+/// decision, as before.
+#[allow(clippy::too_many_lines)] // each refusal names its own reason
 async fn review_remote(
     state: &AppState,
     hosts: &[crate::fleet::FleetHostSnapshot],
@@ -664,35 +903,30 @@ async fn review_remote(
     id: &str,
     decision: &ReviewDecision,
     by: &str,
+    mine: Option<&Submission>,
 ) -> ReviewResult {
     use crate::fleet::{FleetOperation, FleetReviewDispose, FleetReviewOutcome, HostAccessMode};
     let Some(fleet) = &state.fleet else {
-        return (
-            StatusCode::NOT_FOUND,
-            "Fleet is not enabled here".into(),
-            None,
-        );
+        return review_failure(StatusCode::NOT_FOUND, "Fleet is not enabled here".into());
     };
     let Some(host) = hosts.iter().find(|host| host.alias == alias && !host.local) else {
-        return (
-            StatusCode::NOT_FOUND,
-            format!("no Fleet host {alias}"),
-            None,
-        );
+        return review_failure(StatusCode::NOT_FOUND, format!("no Fleet host {alias}"));
     };
     if host.mode != HostAccessMode::Control {
-        return (
+        return review_failure(
             StatusCode::FORBIDDEN,
             format!("{alias} is observe-only; decide it there, or set mode = \"control\""),
-            None,
         );
     }
     if !decides_reviews(host) {
-        return (
+        return review_failure(
             StatusCode::CONFLICT,
             format!("{alias} cannot decide review items over Fleet; upgrade tend there, or decide it on that host"),
-            None,
         );
+    }
+    let checked = checks_submissions(host);
+    if mine.is_some() && !checked {
+        return review_failure(StatusCode::CONFLICT, too_old_for_keys(alias));
     }
     let operation = FleetOperation::ReviewDispose {
         dispose: FleetReviewDispose {
@@ -701,6 +935,8 @@ async fn review_remote(
             by: by.to_owned(),
             option: decision.option.clone(),
             note: decision.note.clone(),
+            generation: decision.generation.filter(|_| checked),
+            submission: mine.cloned(),
         },
     };
     let outcome = match fleet
@@ -708,31 +944,42 @@ async fn review_remote(
         .await
     {
         Ok(result) => result.review_dispose,
-        Err(error) => return (StatusCode::BAD_GATEWAY, format!("{alias}: {error}"), None),
+        Err(error) => return review_failure(StatusCode::BAD_GATEWAY, format!("{alias}: {error}")),
     };
+    let note = crate::review::decision_note(decision.option.as_deref(), decision.note.as_deref());
     match outcome {
         // The host must report the item it was asked about; anything else
         // is not taken as this decision.
-        Some(FleetReviewOutcome::Recorded { item, .. }) if item.id != id => (
+        Some(FleetReviewOutcome::Recorded { item, .. }) if item.id != id => review_failure(
             StatusCode::BAD_GATEWAY,
             format!("{alias} answered for review {} instead of {id}", item.id),
-            None,
         ),
         // Nor an item that does not hold this decision, or a new
         // recording made in someone else's name.
         Some(FleetReviewOutcome::Recorded { item, replay }) => {
-            let note =
-                crate::review::decision_note(decision.option.as_deref(), decision.note.as_deref());
             let ours = item.disposition.as_ref().is_some_and(|d| {
                 d.by.kind == crate::review::ActorKind::User && d.by.label.as_deref() == Some(by)
             });
-            if !item.decided_as(decision.disposition, note.as_deref()) || (!replay && !ours) {
-                (
+            let proven = match (checked, mine) {
+                (true, Some(mine)) => item
+                    .disposition
+                    .as_ref()
+                    .and_then(|d| d.submission.as_ref())
+                    .is_some_and(|recorded| {
+                        recorded.key == mine.key && recorded.actor == mine.actor
+                    }),
+                _ => true,
+            };
+            if !item.decided_as(decision.disposition.kind(), note.as_deref())
+                || (!replay && !ours)
+                || !proven
+            {
+                review_failure(
                     StatusCode::BAD_GATEWAY,
                     format!("{alias} reported review {id} without this decision"),
-                    None,
                 )
             } else {
+                let receipt = decision_submit::recorded(mine);
                 (
                     StatusCode::OK,
                     if replay {
@@ -741,17 +988,33 @@ async fn review_remote(
                         "recorded"
                     }
                     .into(),
-                    Some(item),
+                    json!({ "review": item, "host": alias, "receipt": receipt }),
                 )
             }
         }
-        Some(FleetReviewOutcome::NotFound { message }) => (StatusCode::NOT_FOUND, message, None),
-        Some(FleetReviewOutcome::Conflict { message }) => (StatusCode::CONFLICT, message, None),
-        Some(FleetReviewOutcome::Invalid { message }) => (StatusCode::BAD_REQUEST, message, None),
-        None => (
+        Some(FleetReviewOutcome::NotFound { message }) => {
+            review_failure(StatusCode::NOT_FOUND, message)
+        }
+        Some(FleetReviewOutcome::Conflict { message, item }) => {
+            match item.and_then(|item| item.disposition) {
+                Some(recorded) => with_audit(decision_submit::disposed(&recorded, mine, message)),
+                // The host names what it holds only in words.
+                None => with_audit(decision_submit::elsewhere_said(message)),
+            }
+        }
+        Some(FleetReviewOutcome::Changed {
+            message,
+            generation,
+        }) => with_audit((
+            StatusCode::CONFLICT,
+            json!({ "error": message, "receipt": decision_submit::changed(generation) }),
+        )),
+        Some(FleetReviewOutcome::Invalid { message }) => {
+            review_failure(StatusCode::BAD_REQUEST, message)
+        }
+        None => review_failure(
             StatusCode::BAD_GATEWAY,
             format!("{alias} did not say how the decision ended"),
-            None,
         ),
     }
 }
@@ -764,15 +1027,25 @@ fn queue_section(
 ) -> serde_json::Value {
     let unanswerable = crate::fleet_decisions::unanswerable_actions(host);
     json!({
-        "alias": host.alias, "local": false,
+        "alias": host.alias, "node_id": host.node_id, "local": false,
         "control": host.mode == crate::fleet::HostAccessMode::Control,
         "decides_reviews": decides_reviews(host),
+        "recovers_starts": recovers_starts(host),
+        "outside": host.capabilities.iter().any(|c| c == crate::collaboration::outside::CAPABILITY),
         "subject_check": unanswerable.keep,
         "close_unanswerable": unanswerable.close,
         "unanswerable_note": unanswerable.note,
         "covers": ["questions", "waiting agents", "review items"],
         "unavailable": queue.unavailable.clone(), "queue": queue,
     })
+}
+
+fn recovers_starts(host: &crate::fleet::FleetHostSnapshot) -> bool {
+    host.mode == crate::fleet::HostAccessMode::Control
+        && host.node_id.is_some()
+        && host.capabilities.iter().any(|capability| {
+            capability == crate::collaboration::start_failed::START_RECOVERY_CAPABILITY
+        })
 }
 
 /// A Fleet host whose review items can be decided from here: control mode
@@ -814,6 +1087,14 @@ pub(super) struct HumanAnswer {
     /// An explicit approval decision rather than a free-form answer.
     #[serde(default)]
     approval: Option<crate::collaboration::ApprovalDecision>,
+    /// `decision_submission_v1`: the client's key for this answer.
+    #[serde(default)]
+    submission: Option<String>,
+    /// `decision_submission_v1`: the question's `generation` the person
+    /// saw; the answer is refused (409, nothing recorded) if the asker
+    /// added to it since.
+    #[serde(default)]
+    generation: Option<u64>,
 }
 
 fn operator_approval(
@@ -842,17 +1123,95 @@ fn operator_approval(
 
 /// `POST /api/decisions/requests/{id}`: answer a human request as the
 /// operator console.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ProviderPermissionAnswer {
+    session_id: String,
+    choice: crate::provider_approval::Choice,
+}
+
+fn can_allow_permission(device: Option<&super::devices::DeviceAuth>) -> bool {
+    device.is_none_or(|device| device.scope == super::devices::Scope::Operate)
+}
+
+pub(super) async fn provider_permission_handler(
+    State(state): State<AppState>,
+    Path(id): Path<uuid::Uuid>,
+    headers: HeaderMap,
+    device: Option<axum::Extension<super::devices::DeviceAuth>>,
+    Json(answer): Json<ProviderPermissionAnswer>,
+) -> Response {
+    use crate::provider_approval::{self, Choice};
+    let (by, _) = operator_identity(&state, &headers, device.as_deref());
+    let status = if answer.choice == Choice::AllowOnce && !can_allow_permission(device.as_deref()) {
+        StatusCode::FORBIDDEN
+    } else if provider_approval::decide(id, &answer.session_id, answer.choice) {
+        StatusCode::ACCEPTED
+    } else {
+        StatusCode::CONFLICT
+    };
+    audit(
+        state.decision_audit.as_ref(),
+        json!({
+            "action": "provider_permission_decision",
+            "outcome": if status == StatusCode::ACCEPTED { "delivered_to_waiter" } else { "refused" }, "by": by, "id": id,
+            "session_id": answer.session_id, "choice": answer.choice, "status": status.as_u16(),
+        }),
+    )
+    .await;
+    match status {
+        StatusCode::ACCEPTED => {
+            (status, Json(json!({ "status": "delivered_to_waiter" }))).into_response()
+        }
+        StatusCode::FORBIDDEN => error(status, "Allow once requires operate scope."),
+        _ => error(status, provider_approval::OPEN_AGENT),
+    }
+}
+
+/// Whether this caller may answer a "did not start" item: the operator
+/// (session or token), or a paired device with operate scope.
+fn can_operate_start(device: Option<&super::devices::DeviceAuth>) -> bool {
+    device.is_none_or(|device| device.scope == super::devices::Scope::Operate)
+}
+
+async fn start_item(state: &AppState, id: &str) -> bool {
+    state.collaboration.is_start_item(id).await
+}
+
 pub(super) async fn answer_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
     headers: HeaderMap,
     device: Option<axum::Extension<super::devices::DeviceAuth>>,
-    Json(mut answer): Json<HumanAnswer>,
+    Json(answer): Json<HumanAnswer>,
 ) -> Response {
-    use crate::collaboration::ApprovalDecision;
     let (by, account) = operator_identity(&state, &headers, device.as_deref());
+    let actor = decision_submit::actor(device.as_deref(), &by, &account);
+    let submission = match decision_submit::submission(answer.submission.as_deref(), actor, &by) {
+        Ok(submission) => submission,
+        Err(response) => return *response,
+    };
+    let device = device.map(|device| device.0);
+    decision_submit::detached(Box::pin(answer_decide(
+        state, headers, device, id, answer, submission, by, account,
+    )))
+    .await
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn answer_decide(
+    state: AppState,
+    headers: HeaderMap,
+    device: Option<super::devices::DeviceAuth>,
+    id: String,
+    mut answer: HumanAnswer,
+    submission: Option<Submission>,
+    by: String,
+    account: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    use crate::collaboration::ApprovalDecision;
     if answer.answer.len() > MAX_ANSWER_BYTES {
-        return error(
+        return failure(
             StatusCode::BAD_REQUEST,
             format!("answer exceeds {MAX_ANSWER_BYTES} bytes"),
         );
@@ -860,15 +1219,15 @@ pub(super) async fn answer_handler(
     // Checked as sent: a decline's standard words replace only an empty
     // reason, never an oversized one.
     if answer.declined && answer.approval == Some(ApprovalDecision::Approved) {
-        return error(StatusCode::BAD_REQUEST, "approval and decline disagree");
+        return failure(StatusCode::BAD_REQUEST, "approval and decline disagree");
     }
     answer.declined |= answer.approval == Some(ApprovalDecision::Declined);
     let approval = match answer.approval {
         Some(decision) => {
             let Some(record) =
-                operator_approval(&state, &headers, device.as_deref(), decision, by.clone())
+                operator_approval(&state, &headers, device.as_ref(), decision, by.clone())
             else {
-                return error(
+                return failure(
                     StatusCode::UNAUTHORIZED,
                     "operator authentication is required",
                 );
@@ -886,103 +1245,214 @@ pub(super) async fn answer_handler(
     } else {
         crate::collaboration::RequestStatus::Completed
     };
+    let mine = submission.as_ref();
     let hosts = fleet_hosts(&state).await;
-    if let Some(remote) = answer
+    let remote = answer
         .host
         .as_deref()
         .filter(|alias| *alias != local_alias(&hosts) && *alias != "this host")
-    {
+        .map(str::to_owned);
+    let (code, body) = if let Some(remote) = &remote {
         if approval.is_some() {
-            return error(
+            return failure(
                 StatusCode::BAD_REQUEST,
                 "record this approval on the request's host",
             );
         }
-        let remote = remote.to_owned();
-        let (code, outcome) =
-            answer_remote(&state, &hosts, &remote, &id, status, &answer.answer).await;
-        audit(
-            state.decision_audit.as_ref(),
-            json!({
-                "at": time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).ok(),
-                "by": by, "account": account, "action": "answer", "host": remote, "id": id, "declined": answer.declined,
-                "outcome": outcome, "status": code.as_u16(),
-            }).via(&headers),
+        answer_remote(
+            &state,
+            &hosts,
+            remote,
+            &id,
+            status,
+            &answer.answer,
+            answer.generation,
+            mine,
+            can_operate_start(device.as_ref()),
         )
-        .await;
-        return if code == StatusCode::OK {
-            Json(json!({ "request_id": id, "host": remote, "status": status })).into_response()
-        } else {
-            error(code, outcome)
-        };
-    }
-    let result = record_local_answer(&state, &id, status, answer.answer, approval).await;
-    let (code, outcome) = match &result {
-        Ok(_) => (StatusCode::OK, "recorded".to_owned()),
-        Err(e @ E::NotFound(_)) => (StatusCode::NOT_FOUND, e.to_string()),
-        Err(e @ E::NotParticipant(_)) => (StatusCode::FORBIDDEN, e.to_string()),
-        Err(e @ E::AlreadyTerminal(_)) => (StatusCode::CONFLICT, e.to_string()),
-        Err(
-            e @ (E::EmptyMessage
-            | E::MessageTooLarge(_)
-            | E::InvalidReplyStatus
-            | E::InvalidOperatorApproval(_)),
-        ) => (StatusCode::BAD_REQUEST, e.to_string()),
-        Err(other) => (StatusCode::SERVICE_UNAVAILABLE, other.to_string()),
+        .await
+    } else if !can_operate_start(device.as_ref()) && start_item(&state, &id).await {
+        // A "did not start" item's answers start an agent or change the
+        // task: only an operator, or a device allowed to operate.
+        failure(
+            StatusCode::FORBIDDEN,
+            crate::collaboration::start_failed::NEEDS_OPERATE,
+        )
+    } else {
+        answer_local(
+            &state,
+            &id,
+            status,
+            answer.answer,
+            approval,
+            answer.generation,
+            mine,
+        )
+        .await
     };
+    let outcome = body["error"].as_str().unwrap_or("recorded").to_owned();
     audit(
         state.decision_audit.as_ref(),
         json!({
             "at": time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).ok(),
-            "by": by, "account": account, "action": "answer", "id": id, "declined": answer.declined, "approval": answer.approval,
+            "by": by, "account": account, "action": "answer", "host": remote, "id": id,
+            "declined": answer.declined, "approval": answer.approval,
+            "submission": mine.map(|s| &s.key),
             "outcome": outcome, "status": code.as_u16(),
         }).via(&headers),
     )
     .await;
-    match result {
-        Ok(request) => Json(json!({
-            "request_id": request.id,
-            "status": request.status,
-        }))
-        .into_response(),
-        Err(_) => error(code, outcome),
-    }
+    (code, body)
 }
 
-async fn record_local_answer(
+/// The console of any room is the operator: the store checks that the
+/// request is addressed to the console at all.
+fn console() -> crate::collaboration::Participant {
+    crate::collaboration::Participant::console(crate::collaboration::RoomId {
+        host: "web".into(),
+        socket: None,
+        window_id: "dashboard".into(),
+    })
+}
+
+#[cfg(test)]
+pub(super) fn console_for_test() -> crate::collaboration::Participant {
+    console()
+}
+
+/// A question asked on this host, answered in its store. A key or a
+/// generation is checked in the reply's own transaction.
+async fn answer_local(
     state: &AppState,
     id: &str,
     status: crate::collaboration::RequestStatus,
     answer: String,
     approval: Option<crate::collaboration::OperatorApproval>,
-) -> Result<crate::collaboration::CollaborationRequest, E> {
-    // The console of any room is the operator: the store checks that the
-    // request is addressed to the console at all.
-    let console = crate::collaboration::Participant::console(crate::collaboration::RoomId {
-        host: "web".into(),
-        socket: None,
-        window_id: "dashboard".into(),
-    });
-    match approval {
-        Some(approval) => {
-            state
+    generation: Option<u64>,
+    mine: Option<&Submission>,
+) -> (StatusCode, serde_json::Value) {
+    let console = console();
+    let result = if generation.is_some() || mine.is_some() {
+        state
+            .collaboration
+            .reply_as_operator(
+                &console,
+                id,
+                status,
+                answer,
+                approval,
+                generation,
+                mine.cloned(),
+            )
+            .await
+    } else if let Some(approval) = approval {
+        state
+            .collaboration
+            .reply_with_operator_approval(&console, id, answer, approval)
+            .await
+    } else {
+        state
+            .collaboration
+            .reply(&console, id, status, answer, Vec::new())
+            .await
+    };
+    match result {
+        Ok(request) => (
+            StatusCode::OK,
+            json!({
+                "request_id": request.id,
+                "status": request.status,
+                "receipt": decision_submit::recorded(mine),
+            }),
+        ),
+        Err(E::Changed { generation, .. }) => (
+            StatusCode::CONFLICT,
+            json!({
+                "error": format!("request {id} changed since it was read (now generation {generation})"),
+                "receipt": decision_submit::changed(generation),
+            }),
+        ),
+        Err(e @ E::AlreadyTerminal(_)) => {
+            match state
                 .collaboration
-                .reply_with_operator_approval(&console, id, answer, approval)
+                .peek_for(&console, id)
                 .await
+                .ok()
+                .and_then(|request| request.reply)
+            {
+                Some(reply) => decision_submit::answered(&reply, mine, e.to_string()),
+                None => failure(StatusCode::CONFLICT, e.to_string()),
+            }
         }
-        None => {
-            state
-                .collaboration
-                .reply(&console, id, status, answer, Vec::new())
-                .await
-        }
+        Err(e @ E::NotFound(_)) => failure(StatusCode::NOT_FOUND, e.to_string()),
+        Err(e @ E::NotParticipant(_)) => failure(StatusCode::FORBIDDEN, e.to_string()),
+        Err(
+            e @ (E::EmptyMessage
+            | E::MessageTooLarge(_)
+            | E::InvalidReplyStatus
+            | E::InvalidOperatorApproval(_)),
+        ) => failure(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(other) => failure(StatusCode::SERVICE_UNAVAILABLE, other.to_string()),
     }
+}
+
+/// A receipt proves that the owning daemon recorded this choice for this
+/// start attempt. The daemon's start worker carries it out asynchronously.
+fn start_recovery_receipt(
+    alias: &str,
+    row: &crate::collaboration::CollaborationRequest,
+    recovery: &crate::collaboration::start_failed::StartRecovery,
+) -> Option<(StatusCode, serde_json::Value)> {
+    use crate::collaboration::{start_failed::attempt_generation, RequestStatus};
+    if row.id != recovery.id || attempt_generation(row) != Some(recovery.attempt) {
+        return None;
+    }
+    let mine = &recovery.submission;
+    if let Some(reply) = &row.reply {
+        let matching = reply.status == RequestStatus::Completed
+            && Some(reply.body.as_str()) == recovery.answer()
+            && reply
+                .submission
+                .as_ref()
+                .is_some_and(|s| s.key == mine.key && s.actor == mine.actor);
+        if matching {
+            let mut receipt = decision_submit::recorded(Some(mine));
+            receipt["host"] = json!(alias);
+            return Some((
+                StatusCode::OK,
+                json!({
+                    "request_id": row.id, "host": alias, "status": row.status, "receipt": receipt,
+                }),
+            ));
+        }
+        return Some(decision_submit::answered(
+            reply,
+            Some(mine),
+            format!("start recovery on {alias} was already answered"),
+        ));
+    }
+    let generation = row.generation();
+    if generation != recovery.generation {
+        return Some((
+            StatusCode::CONFLICT,
+            json!({
+                "error": format!("start recovery on {alias} changed"),
+                "receipt": decision_submit::changed(generation),
+            }),
+        ));
+    }
+    None
 }
 
 /// Answer a question on a Fleet host as its operator console: refused for
 /// an unknown or observe-only host, and for any request that is not
 /// addressed to the console there (a Fleet reply to an agent's request
-/// would be sent as that agent).
+/// would be sent as that agent). A keyed answer is checked and recorded by
+/// the host's own store when it can (`fleet_decision_submission_v1`); an
+/// older host is answered as before, its generation checked against the
+/// read-back just before, and only without a key: a keyed answer is
+/// refused there.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn answer_remote(
     state: &AppState,
     hosts: &[crate::fleet::FleetHostSnapshot],
@@ -990,65 +1460,217 @@ async fn answer_remote(
     id: &str,
     status: crate::collaboration::RequestStatus,
     body: &str,
-) -> (StatusCode, String) {
+    generation: Option<u64>,
+    mine: Option<&Submission>,
+    can_operate: bool,
+) -> (StatusCode, serde_json::Value) {
     use crate::fleet::{FleetOperation, HostAccessMode};
     let Some(fleet) = &state.fleet else {
-        return (StatusCode::NOT_FOUND, "Fleet is not enabled here".into());
+        return failure(StatusCode::NOT_FOUND, "Fleet is not enabled here");
     };
     let Some(host) = hosts.iter().find(|host| host.alias == alias && !host.local) else {
-        return (StatusCode::NOT_FOUND, format!("no Fleet host {alias}"));
+        return failure(StatusCode::NOT_FOUND, format!("no Fleet host {alias}"));
     };
     if host.mode != HostAccessMode::Control {
-        return (
+        return failure(
             StatusCode::FORBIDDEN,
             format!("{alias} is observe-only; answer it there, or set mode = \"control\""),
         );
     }
-    let stored = match fleet
-        .execute(
-            alias.to_owned(),
-            FleetOperation::CollaborationGet {
-                pane: console_route(),
-                request_id: id.to_owned(),
-            },
-            FLEET_WRITE_TIMEOUT,
-        )
-        .await
-    {
-        Ok(result) => result.collaboration_request,
-        Err(error) => return (StatusCode::BAD_GATEWAY, format!("{alias}: {error}")),
+    let read_back = || async {
+        fleet
+            .execute(
+                alias.to_owned(),
+                FleetOperation::CollaborationGet {
+                    pane: console_route(),
+                    request_id: id.to_owned(),
+                },
+                FLEET_WRITE_TIMEOUT,
+            )
+            .await
+            .map(|result| result.collaboration_request)
     };
-    let Some(stored) = stored else {
-        return (
-            StatusCode::NOT_FOUND,
-            format!("{alias} has no request {id}"),
-        );
+    let stored = match read_back().await {
+        Ok(Some(stored)) => stored,
+        Ok(None) => {
+            return failure(
+                StatusCode::NOT_FOUND,
+                format!("{alias} has no request {id}"),
+            );
+        }
+        Err(error) => return failure(StatusCode::BAD_GATEWAY, format!("{alias}: {error}")),
     };
-    if !stored.to.console {
-        return (
+    if stored.id != id || !stored.to.console {
+        return failure(
             StatusCode::FORBIDDEN,
-            "that request is not addressed to you".into(),
+            "that request is not addressed to you",
         );
     }
     if stored.human_action == Some(crate::collaboration::HumanAction::Approval) {
-        return (
+        return failure(
             StatusCode::CONFLICT,
             format!("open the authenticated dashboard on {alias} for approval {id}"),
         );
     }
+    if let Some(attempt) = crate::collaboration::start_failed::attempt_generation(&stored) {
+        use crate::collaboration::start_failed::{StartChoice, StartRecovery, NEEDS_OPERATE};
+        let Some(target) = host
+            .node_id
+            .clone()
+            .filter(|_| can_operate && recovers_starts(host))
+        else {
+            return failure(StatusCode::FORBIDDEN, format!("{NEEDS_OPERATE} ({alias})"));
+        };
+        let choice = StartChoice::from_answer(body);
+        if status != crate::collaboration::RequestStatus::Completed
+            || !matches!(choice, StartChoice::Retry | StartChoice::Discard)
+        {
+            return failure(
+                StatusCode::BAD_REQUEST,
+                format!("Choose Retry or Discard, or open the task on {alias}."),
+            );
+        }
+        let (Some(submission), Some(generation)) = (mine, generation) else {
+            return failure(
+                StatusCode::BAD_REQUEST,
+                "start recovery requires a submission key and generation",
+            );
+        };
+        let recovery = StartRecovery {
+            id: id.to_owned(),
+            generation,
+            attempt,
+            choice,
+            submission: submission.clone(),
+        };
+        if let Some(receipt) = start_recovery_receipt(alias, &stored, &recovery) {
+            return receipt;
+        }
+        let result = fleet
+            .execute(
+                alias,
+                FleetOperation::StartRecovery {
+                    recovery: recovery.clone(),
+                    target,
+                },
+                FLEET_WRITE_TIMEOUT,
+            )
+            .await;
+        if let Ok(result) = result {
+            if let Some(receipt) = result
+                .collaboration_request
+                .as_ref()
+                .and_then(|row| start_recovery_receipt(alias, row, &recovery))
+            {
+                return receipt;
+            }
+        }
+        // A missing write reply is ambiguous. Read the same attempt before
+        // telling the caller whether the choice was recorded.
+        if let Ok(Some(row)) = read_back().await {
+            if let Some(receipt) = start_recovery_receipt(alias, &row, &recovery) {
+                return receipt;
+            }
+        }
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({
+                "error": format!("Could not confirm start recovery on {alias}."),
+                "receipt": {"state": "pending", "host": alias},
+            }),
+        );
+    }
+    let recorded = |receipt| {
+        (
+            StatusCode::OK,
+            json!({ "request_id": id, "host": alias, "status": status, "receipt": receipt }),
+        )
+    };
+    if let (Some(submission), true) = (mine, checks_submissions(host)) {
+        // The host checks the generation and the key in its own reply
+        // transaction; what it then holds is the answer.
+        let result = fleet
+            .execute(
+                alias.to_owned(),
+                FleetOperation::DecisionAnswer {
+                    request_id: id.to_owned(),
+                    status,
+                    body: body.to_owned(),
+                    generation,
+                    submission: submission.clone(),
+                },
+                FLEET_WRITE_TIMEOUT,
+            )
+            .await;
+        return match result {
+            Ok(result) => {
+                let proven = result
+                    .collaboration_request
+                    .as_ref()
+                    .filter(|request| request.id == id)
+                    .and_then(|request| request.reply.as_ref())
+                    .and_then(|reply| reply.submission.as_ref())
+                    .is_some_and(|recorded| {
+                        recorded.key == submission.key && recorded.actor == submission.actor
+                    });
+                if proven {
+                    recorded(decision_submit::recorded(mine))
+                } else {
+                    failure(
+                        StatusCode::BAD_GATEWAY,
+                        format!("{alias} reported request {id} without this answer"),
+                    )
+                }
+            }
+            Err(error) if error.contains("changed since it was read") => match read_back().await {
+                Ok(Some(now)) => (
+                    StatusCode::CONFLICT,
+                    json!({ "error": error, "receipt": decision_submit::changed(now.generation()) }),
+                ),
+                _ => failure(StatusCode::CONFLICT, error),
+            },
+            Err(error) if error.contains("already terminal") => match read_back().await {
+                Ok(Some(now)) => match now.reply {
+                    Some(reply) => decision_submit::answered(&reply, mine, error),
+                    None => failure(StatusCode::CONFLICT, error),
+                },
+                _ => decision_submit::elsewhere_said(error),
+            },
+            Err(error) => failure(StatusCode::BAD_GATEWAY, format!("{alias}: {error}")),
+        };
+    }
+    // A keyed answer is never written where it cannot be checked: the
+    // person would read Recorded for what may be someone else's answer.
+    if mine.is_some() {
+        return failure(StatusCode::CONFLICT, too_old_for_keys(alias));
+    }
+    let receipt = decision_submit::recorded(None);
     if stored.status.is_terminal() {
         let same = stored
             .reply
             .as_ref()
             .is_some_and(|reply| reply.status == status && reply.body == body.trim());
-        return if same {
-            (StatusCode::OK, "recorded".into())
-        } else {
-            (
+        return match (&stored.reply, same) {
+            (_, true) => recorded(receipt),
+            (Some(reply), false) => {
+                decision_submit::answered(reply, None, format!("request {id} is already answered"))
+            }
+            (None, false) => failure(
                 StatusCode::CONFLICT,
                 format!("request {id} is already answered"),
-            )
+            ),
         };
+    }
+    // An older host: read back just now, not in the reply's transaction
+    // there; the window is this round trip.
+    if generation.is_some_and(|seen| seen != stored.generation()) {
+        return (
+            StatusCode::CONFLICT,
+            json!({
+                "error": format!("request {id} changed since it was read (now generation {})", stored.generation()),
+                "receipt": decision_submit::changed(stored.generation()),
+            }),
+        );
     }
     match fleet
         .execute(
@@ -1064,9 +1686,9 @@ async fn answer_remote(
         )
         .await
     {
-        Ok(_) => (StatusCode::OK, "recorded".into()),
-        Err(error) if error.contains("already") => (StatusCode::CONFLICT, error),
-        Err(error) => (StatusCode::BAD_GATEWAY, format!("{alias}: {error}")),
+        Ok(_) => recorded(receipt),
+        Err(error) if error.contains("already") => decision_submit::elsewhere_said(error),
+        Err(error) => failure(StatusCode::BAD_GATEWAY, format!("{alias}: {error}")),
     }
 }
 
@@ -1119,6 +1741,77 @@ pub(super) async fn keep_handler(
     .await;
     match result {
         Ok(kept) => Json(kept).into_response(),
+        Err(_) => error(code, outcome),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SeenRequest {
+    request_id: String,
+    /// The Fleet host the FYI is on; absent (or this host's alias) for one
+    /// here.
+    #[serde(default)]
+    host: Option<String>,
+}
+
+/// `POST /api/decisions/seen`: record that the person saw one FYI
+/// (`collaboration/fyi.rs`), on this host or the Fleet host that holds it.
+/// It leaves the queue on every client; a decision is refused (409).
+pub(super) async fn seen_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    device: Option<axum::Extension<super::devices::DeviceAuth>>,
+    Json(seen): Json<SeenRequest>,
+) -> Response {
+    let (by, account) = operator_identity(&state, &headers, device.as_deref());
+    let surface = if device.is_some() { "ios" } else { "web" };
+    let hosts = fleet_hosts(&state).await;
+    let remote = remote_alias(seen.host.as_deref(), &hosts);
+    let result: Result<crate::collaboration::fyi::SeenOutcome, (StatusCode, String)> = match remote
+    {
+        Some(alias) => match &state.fleet {
+            Some(fleet) => {
+                let decider = crate::fleet_decisions::Decider {
+                    actor: &by,
+                    surface,
+                };
+                crate::fleet_decisions::seen_remote(
+                    fleet,
+                    &hosts,
+                    alias,
+                    &seen.request_id,
+                    &decider,
+                )
+                .await
+                .map_err(refusal)
+            }
+            None => Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "fleet is not enabled in tendd".into(),
+            )),
+        },
+        None => state
+            .collaboration
+            .mark_seen(&seen.request_id, surface, Some(by.clone()))
+            .await
+            .map_err(|e| subject_error(&e)),
+    };
+    let (code, outcome) = match &result {
+        Ok(_) => (StatusCode::OK, "seen".to_owned()),
+        Err((code, message)) => (*code, message.clone()),
+    };
+    audit(
+        state.decision_audit.as_ref(),
+        json!({
+            "at": time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).ok(),
+            "by": by, "account": account, "action": "seen", "id": seen.request_id,
+            "host": remote, "outcome": outcome, "status": code.as_u16(),
+        }),
+    )
+    .await;
+    match result {
+        Ok(seen) => Json(seen).into_response(),
         Err(_) => error(code, outcome),
     }
 }
@@ -1198,7 +1891,7 @@ fn subject_error(error: &E) -> (StatusCode, String) {
         {
             StatusCode::FORBIDDEN
         }
-        E::AlreadyTerminal(_) | E::SubjectCheck(_) => StatusCode::CONFLICT,
+        E::AlreadyTerminal(_) | E::SubjectCheck(_) | E::NotFyi(_) => StatusCode::CONFLICT,
         _ => StatusCode::SERVICE_UNAVAILABLE,
     };
     (code, error.to_string())

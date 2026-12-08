@@ -1,0 +1,157 @@
+//! Dismiss seen (`POST /api/home/dismiss-seen`, IPC `home_dismiss_seen`):
+//! fold the Older and Unknown rows the person has seen, with receipts and
+//! Undo. See [`crate::home_board::dismiss`].
+use super::{home, server::AppState};
+use crate::home_board::dismiss::{Outcome, Request};
+use axum::{
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use serde_json::json;
+
+pub(super) async fn handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    device: Option<axum::Extension<super::devices::DeviceAuth>>,
+    Json(request): Json<Request>,
+) -> Response {
+    let Some((actor, decide_only)) = home::later_scope(&state, &headers, device.as_deref()) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    match run(&state, &actor, decide_only, request).await {
+        Ok(outcome) => Json(outcome).into_response(),
+        Err(error) => (StatusCode::CONFLICT, Json(json!({ "error": error }))).into_response(),
+    }
+}
+
+pub(crate) async fn run(
+    state: &AppState,
+    actor: &str,
+    decide_only: bool,
+    request: Request,
+) -> Result<Outcome, String> {
+    // One at a time, each from a fresh read: an older read can never
+    // prune or overwrite the marks a newer dismissal wrote.
+    let _serial = state.home_sources.dismiss_lock.lock().await;
+    *state.home_sources.last_board.lock().await = None;
+    let raw = home::board(state, home::DEFAULT_LIMIT).await;
+    let board = state
+        .home_sources
+        .operator_board(raw, actor, decide_only, None)
+        .await;
+    // Unknown rows are this host's agents; a decide-only device reads none
+    // (and so never prunes an agent's mark).
+    let agents = if decide_only {
+        None
+    } else {
+        Some(state.store.snapshot().await)
+    };
+    let outcome = state
+        .home_sources
+        .dismiss_seen(&board, agents.as_deref(), actor, request)
+        .await?;
+    if outcome.dismissed + outcome.restored > 0 {
+        *state.home_sources.last_board.lock().await = None;
+    }
+    Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::home_board::dismiss::{Kind, Status};
+    use time::{Duration, OffsetDateTime};
+
+    fn unknown(at: OffsetDateTime) -> crate::state::Agent {
+        let mut agent = crate::agent_locator::tests::agent("silent", None);
+        agent.state_entered_at = at - Duration::hours(50);
+        agent.last_activity_at = at - Duration::hours(50);
+        agent.working_unverified_since = Some(at - Duration::hours(1));
+        agent
+    }
+
+    fn dashboard() -> AppState {
+        AppState::new(
+            crate::Store::shared(),
+            std::sync::Arc::new(crate::dashboard::DashboardConfig::loopback_default()),
+            std::sync::Arc::new(crate::tmux::scanner::PaneCache::new(
+                std::time::Duration::from_secs(1),
+            )),
+            crate::session::PtySessionBackend::shared(),
+        )
+    }
+
+    fn agent_targets(outcome: &Outcome) -> Vec<crate::home_board::dismiss::Target> {
+        outcome
+            .eligible()
+            .into_iter()
+            .filter(|t| t.kind == Kind::Agent)
+            .collect()
+    }
+
+    /// Two clients dismiss the same row at once: one wins, the other is
+    /// kept. A request read before the row changed, arriving after a newer
+    /// dismissal, neither claims it nor disturbs the newer mark.
+    #[tokio::test]
+    async fn concurrent_and_stale_dismissals_never_take_over_a_newer_one() {
+        let dash = dashboard();
+        let now = OffsetDateTime::now_utc();
+        dash.store.hydrate(vec![unknown(now)]).await;
+        let first = run(&dash, "owner", false, Request::Preview).await.unwrap();
+        let stale = agent_targets(&first);
+        assert_eq!(stale.len(), 1, "{first:?}");
+
+        let dismiss = || {
+            run(
+                &dash,
+                "owner",
+                false,
+                Request::Dismiss {
+                    targets: stale.clone(),
+                },
+            )
+        };
+        let (a, b) = tokio::join!(dismiss(), dismiss());
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_eq!(a.dismissed + b.dismissed, 1, "{a:?} {b:?}");
+        let loser = if a.dismissed == 1 { &b } else { &a };
+        assert_eq!(loser.items[0].reason.as_deref(), Some("already dismissed"));
+
+        // The row changes, and is dismissed again at its new revision.
+        let mut moved = unknown(now);
+        moved.last_activity_at = now - Duration::hours(2);
+        dash.store.hydrate(vec![moved]).await;
+        let newer = run(&dash, "owner", false, Request::Preview).await.unwrap();
+        let newer = run(
+            &dash,
+            "owner",
+            false,
+            Request::Dismiss {
+                targets: agent_targets(&newer),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(newer.dismissed, 1);
+
+        // The request read before the change arrives late: kept, and the
+        // newer dismissal (and its Undo) stays.
+        let late = dismiss().await.unwrap();
+        assert_eq!(late.dismissed, 0);
+        assert_eq!(late.items[0].status, Status::Kept);
+        assert_eq!(late.items[0].reason.as_deref(), Some("changed since shown"));
+        let undone = run(
+            &dash,
+            "owner",
+            false,
+            Request::Undo {
+                batch: newer.batch.unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(undone.restored, 1);
+    }
+}

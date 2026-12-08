@@ -146,6 +146,12 @@ enum FleetCommand {
     Host(HostArgs),
     /// Print the aggregated host/session/window/pane state.
     Status {
+        /// List the cards in each project and host group.
+        #[arg(long, conflicts_with = "why")]
+        expand_turn: bool,
+        /// Explain the decision queue using counts only.
+        #[arg(long)]
+        why: bool,
         #[command(flatten)]
         table: HostTableArgs,
     },
@@ -406,20 +412,118 @@ pub(crate) async fn run_fleet(
         FleetCommand::Sync(args) => crate::fleet_sync::run(args, client, cfg).await,
         FleetCommand::SyncReceive => crate::fleet_sync::receive(client).await,
         FleetCommand::Host(host) => Box::pin(run_host(host, client, cfg, config_path)).await,
-        FleetCommand::Status { table } => {
+        FleetCommand::Status {
+            table,
+            why,
+            expand_turn,
+        } => {
             let selector = parse_selector(table.selector.as_deref())?;
+            if why {
+                let aliases = match selector.as_deref() {
+                    Some(selector) => Some(
+                        client
+                            .fleet_snapshot(Some(selector))
+                            .await?
+                            .hosts
+                            .into_iter()
+                            .map(|h| h.alias)
+                            .collect::<Vec<_>>(),
+                    ),
+                    None => None,
+                };
+                let counts = client
+                    .home_why(aliases.as_deref())
+                    .await
+                    .context("reading queue counts (requires a daemon with fleet status --why)")?;
+                if matches!(table.output(), HostOutputArg::Json) {
+                    println!("{}", serde_json::to_string_pretty(&counts)?);
+                } else {
+                    for (key, label) in [
+                        ("decide_now", "Your turn"),
+                        ("waiting_on_you", "Waiting on you"),
+                        ("safe_older", "Safe Older"),
+                        ("deferred", "Later"),
+                        ("recently_woke", "Project snoozes returned in the last hour"),
+                        ("partial_hosts", "Hosts with partial coverage"),
+                    ] {
+                        println!("{label} ({})", counts[key]);
+                    }
+                    for (key, label) in [
+                        ("by_kind", "Kind"),
+                        ("by_action", "Action"),
+                        ("by_age", "Age"),
+                        ("by_host", "Host"),
+                    ] {
+                        println!("{label}");
+                        for (name, n) in counts[key].as_object().into_iter().flatten() {
+                            println!("  {}  {n}", tend::fleet::sanitize_terminal_text(name));
+                        }
+                    }
+                }
+                return Ok(());
+            }
             let snapshot = client
                 .fleet_snapshot(selector.as_deref())
                 .await
                 .context("reading fleet state from tendd")?;
+            let board = if expand_turn {
+                Some(client.home_turn_details().await?)
+            } else {
+                client.home_turn().await.ok()
+            };
             match table.output() {
-                HostOutputArg::Json => println!("{}", serde_json::to_string_pretty(&snapshot)?),
-                output => print_hosts(
-                    &snapshot.hosts,
-                    output,
-                    &table.label_columns,
-                    table.show_labels,
-                ),
+                HostOutputArg::Json => {
+                    let mut json = serde_json::to_value(&snapshot)?;
+                    if let Some(board) = &board {
+                        json["your_turn"] = board["counts"]["your_turn"].clone();
+                        json["waiting_on_you"] = board["counts"]["waiting_on_you"].clone();
+                        json["your_turn_coverage"] = board["counts"]["coverage"].clone();
+                    }
+                    println!("{}", serde_json::to_string_pretty(&json)?);
+                }
+                output => {
+                    let attention = if let Some(board) = &board {
+                        let counts = &board["counts"];
+                        let count = counts["your_turn"].as_u64().unwrap_or_default();
+                        let suffix = if counts["coverage"] == "partial" {
+                            "+"
+                        } else {
+                            ""
+                        };
+                        println!("Your turn ({count}{suffix})");
+                        if board["batch_triage"] == true {
+                            print!(
+                                "{}",
+                                crate::turn_batch::groups(board, expand_turn, |card| snapshot
+                                    .hosts
+                                    .iter()
+                                    .any(|h| card["host"] == h.alias))
+                            );
+                        }
+                        if let Some(n) = counts["waiting_on_you"].as_u64().filter(|&n| n > 0) {
+                            println!("Waiting on you ({n})");
+                        }
+                        if let Some(count) =
+                            counts["needs_account"].as_u64().filter(|&count| count > 0)
+                        {
+                            println!("Needs account ({count})");
+                        }
+                        Some(attention_from_board(board, &snapshot.hosts))
+                    } else {
+                        Some(decide_counts(client, &snapshot.hosts).await)
+                    };
+                    println!(
+                        "{}",
+                        render_hosts_with(
+                            &snapshot.hosts,
+                            output,
+                            &table.label_columns,
+                            table.show_labels,
+                            crate::terminal_width(),
+                            attention.as_ref(),
+                        )
+                    );
+                }
             }
             Ok(())
         }
@@ -1238,12 +1342,167 @@ fn render_hosts(
     show_labels: bool,
     terminal_width: usize,
 ) -> String {
+    render_hosts_with(
+        hosts,
+        output,
+        label_columns,
+        show_labels,
+        terminal_width,
+        None,
+    )
+}
+
+/// What ATTN says for one host: its decisions (`collaboration/fyi.rs`),
+/// read from its decision queue, never FYIs or questions nobody can answer.
+/// It counts queue items: each question, each result to review and each
+/// agent waiting in its pane. Home's Your turn counts cards instead (two
+/// agents blocked in one Work are one card), so the two are separate
+/// numbers and named so in docs/FLEET.md.
+/// `N+` when the queue was cut or part of it unreadable, or when only the
+/// agents waiting in their panes are known; `?` when nothing reliable is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DecideCount {
+    Exact(usize),
+    AtLeast(usize),
+    Unknown,
+}
+
+impl std::fmt::Display for DecideCount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Exact(n) => write!(f, "{n}"),
+            Self::AtLeast(n) => write!(f, "{n}+"),
+            Self::Unknown => f.write_str("?"),
+        }
+    }
+}
+
+/// The decisions in one host's queue, by the same rules as Home's Your turn.
+fn decide_count(queue: &tend::decision_queue::PendingQueue) -> DecideCount {
+    use tend::decision_queue::PendingItem;
+    let decide = queue
+        .items
+        .iter()
+        .filter(|item| match item {
+            PendingItem::HumanRequest(entry) => {
+                entry.unanswerable.is_none()
+                    && !entry
+                        .attention
+                        .is_some_and(tend::collaboration::fyi::Attention::is_fyi)
+            }
+            PendingItem::AgentWaiting(_) | PendingItem::Review(_) => true,
+        })
+        .count();
+    if queue.truncated || !queue.unavailable.is_empty() {
+        DecideCount::AtLeast(decide)
+    } else {
+        DecideCount::Exact(decide)
+    }
+}
+
+/// When a host's queue cannot be read: the agents waiting in their panes are
+/// decisions too, so they are a floor, but only from a host online now; a
+/// cached snapshot of an offline or lagging host says nothing current.
+fn fallback_count(host: &FleetHostSnapshot) -> DecideCount {
+    if host.remote.is_some() && host.state == tend::fleet::FleetHostState::Online {
+        DecideCount::AtLeast(host.needs_attention())
+    } else {
+        DecideCount::Unknown
+    }
+}
+
+/// Each host's ATTN, read from its decision queue over Fleet, all at once
+/// and briefly: a slow host shows its floor, not a stalled table.
+async fn decide_counts(
+    client: &Client,
+    hosts: &[FleetHostSnapshot],
+) -> std::collections::BTreeMap<String, String> {
+    const READ: std::time::Duration = std::time::Duration::from_secs(4);
+    let reads = hosts.iter().map(|host| async move {
+        let readable = host.local
+            || host
+                .capabilities
+                .iter()
+                .any(|c| c == tend::fleet::FLEET_DECISION_QUEUE_CAPABILITY);
+        let count = if readable {
+            let alias = if host.local {
+                LOCAL_HOST_ALIAS
+            } else {
+                host.alias.as_str()
+            };
+            let operation = tend::fleet::FleetOperation::DecisionQueue { limit: 200 };
+            match tokio::time::timeout(READ, client.fleet_execute(alias, &operation)).await {
+                Ok(Ok(result)) => result
+                    .decision_queue
+                    .map_or_else(|| fallback_count(host), |queue| decide_count(&queue)),
+                _ => fallback_count(host),
+            }
+        } else {
+            fallback_count(host)
+        };
+        (host.alias.clone(), count.to_string())
+    });
+    futures_util::future::join_all(reads)
+        .await
+        .into_iter()
+        .collect()
+}
+
+fn attention_from_board(
+    board: &serde_json::Value,
+    hosts: &[FleetHostSnapshot],
+) -> std::collections::BTreeMap<String, String> {
+    let mut counts = std::collections::HashMap::new();
+    for card in board["cards"]
+        .as_object()
+        .into_iter()
+        .flat_map(serde_json::Map::values)
+    {
+        if let Some(host) = card["host"].as_str().filter(|_| card["counted"] == true) {
+            *counts.entry(host).or_insert(0usize) += 1;
+        }
+    }
+    let partial: std::collections::HashSet<_> = board["partial_hosts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    hosts
+        .iter()
+        .map(|host| {
+            let count = counts.get(host.alias.as_str()).copied().unwrap_or(0);
+            let suffix = if partial.contains(host.alias.as_str()) {
+                "+"
+            } else {
+                ""
+            };
+            (host.alias.clone(), format!("{count}{suffix}"))
+        })
+        .collect()
+}
+
+fn render_hosts_with(
+    hosts: &[FleetHostSnapshot],
+    output: HostOutputArg,
+    label_columns: &[String],
+    show_labels: bool,
+    terminal_width: usize,
+    attention: Option<&std::collections::BTreeMap<String, String>>,
+) -> String {
+    let cell = |host: &FleetHostSnapshot, kind: &HostColumnKind, now| match (kind, attention) {
+        (HostColumnKind::Attention, Some(attention)) => attention
+            .get(&host.alias)
+            .cloned()
+            .unwrap_or_else(|| fallback_count(host).to_string()),
+        _ => host_column_value(host, kind, now),
+    };
     let mut columns = host_columns(output, label_columns, show_labels, terminal_width);
     let now = time::OffsetDateTime::now_utc();
     for column in &mut columns {
         let content_width = hosts
             .iter()
-            .map(|host| UnicodeWidthStr::width(host_column_value(host, &column.kind, now).as_str()))
+            .map(|host| UnicodeWidthStr::width(cell(host, &column.kind, now).as_str()))
             .max()
             .unwrap_or(0);
         column.width = column.width.max(content_width).min(column.cap());
@@ -1267,7 +1526,7 @@ fn render_hosts(
     for host in hosts {
         table.add_row(columns.iter().map(|column| {
             Cell::new(crate::truncate_cell(
-                &host_column_value(host, &column.kind, now),
+                &cell(host, &column.kind, now),
                 column.width,
             ))
         }));
@@ -1698,6 +1957,39 @@ async fn request_reload(client: &Client) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn attn_counts_decisions_only_and_never_reads_a_cut_queue_as_all() {
+        use tend::decision_queue::{PendingItem, PendingQueue};
+        let human = |id: &str, fyi: bool| {
+            let mut entry: tend::decision_queue::HumanRequestEntry =
+                serde_json::from_value(serde_json::json!({
+                    "request_id": id, "body": "b", "from_session_id": "s", "from_pane": "%1",
+                    "created_at": "2026-11-29T00:00:00Z",
+                }))
+                .unwrap();
+            if fyi {
+                entry.attention = Some(tend::collaboration::fyi::Attention::Fyi);
+            }
+            PendingItem::HumanRequest(entry)
+        };
+        let queue = PendingQueue {
+            items: vec![human("a", false), human("b", true), human("c", false)],
+            ..PendingQueue::default()
+        };
+        assert_eq!(decide_count(&queue).to_string(), "2");
+        let cut = PendingQueue {
+            truncated: true,
+            ..queue.clone()
+        };
+        assert_eq!(decide_count(&cut).to_string(), "2+");
+        let partly = PendingQueue {
+            unavailable: vec!["review items: closed".into()],
+            ..queue
+        };
+        assert_eq!(decide_count(&partly).to_string(), "2+");
+        assert_eq!(DecideCount::Unknown.to_string(), "?");
+    }
+
     use super::*;
     use tempfile::tempdir;
 

@@ -16,8 +16,8 @@ import { checksOf, decidedCard, isSystemAsk, safeHref } from "./needs-model.mjs"
 
 
 export const FINISHED_WINDOW_MS = 24 * 60 * 60 * 1000;
-/// Finished units idle longer than this fold into their own row, after
-/// "older" (tendd's STALE_FINISH).
+/// tendd's STALE_FINISH. Finished units idle longer than a day, this
+/// included, fold into one "Earlier" row (C1-A); kept for the age mark.
 export const STALE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
 /// An agent's last turn: its last prompt or response, whichever is later,
@@ -80,10 +80,14 @@ function hostsOf(fleet) {
 function agentsOf(host) {
   const agents = Array.isArray(host?.remote?.agents) ? host.remote.agents : [];
   const panes = Array.isArray(host?.remote?.panes) ? host.remote.panes : [];
-  const pathOf = new Map(panes.map((pane) => [`${pane.socket || ""}\u0000${pane.pane_id}`, pane.current_path]));
+  const byPane = new Map(panes.map((pane) => [`${pane.socket || ""}\u0000${pane.pane_id}`, pane]));
   return agents
     .filter((agent) => !isPaneless(agent) && agent.state !== "stopped")
-    .map((agent) => ({ ...agent, project_path: pathOf.get(`${agent.tmux_socket || ""}\u0000${agent.pane}`) || agent.cwd || null }));
+    .map((agent) => {
+      const pane = byPane.get(`${agent.tmux_socket || ""}\u0000${agent.pane}`);
+      return { ...agent, project_path: pane?.current_path || agent.cwd || null,
+        project_workspace: pane?.work_id && pane.workspace_id || null };
+    });
 }
 
 /// Which product an agent is, for its mark: the logos Tend for Mac ships.
@@ -178,14 +182,19 @@ export function evidenceChip(item) {
   }
 }
 
-function decisionFields(decision, verification) {
+function decisionFields(decision, verification, anchor) {
   const checks = checksOf(verification);
   const evidence = Array.isArray(decision?.evidence) ? decision.evidence : [];
+  // Older reviews can carry a PR link as an anchor instead of typed evidence.
+  const anchorURL = typeof anchor === "string" ? safeHref(anchor.trim().replace(/^pr\s*:\s*/, "")) : null;
+  const withAnchor = anchorURL && !evidence.some((item) => item?.kind === "pull_request" && safeHref(item.url) === anchorURL)
+    ? [...evidence, { kind: "pull_request", url: anchorURL }]
+    : evidence;
   return {
     checks,
     options: Array.isArray(decision?.options) ? decision.options.map(String) : [],
     recommendation: decision?.recommendation ? String(decision.recommendation) : null,
-    evidence: evidence
+    evidence: withAnchor
       .filter((item) => !(checks && item?.kind === "test" && item.verified === true))
       .map(evidenceChip)
       .filter(Boolean),
@@ -202,11 +211,15 @@ export function unanswerableOf(item) {
 }
 
 /// A question or a result to review: the Mac's decision card.
+/** tendd's "did not start" items (`start_failed_card_v1`). */
+const START_FAILED_SESSION = "tend:start-failed";
+
 function decisionUnit(item, host, index) {
   const remote = !host.local;
   const control = host.control !== false;
   if (item.kind === "human_request") {
     const system = isSystemAsk(item);
+    const startRecovery = item.from_session_id === START_FAILED_SESSION;
     const found = findAgent(index, host.alias, item.from_session_id, item.from_pane, null);
     const needed = item.decision?.needed ? String(item.decision.needed) : "";
     return {
@@ -215,9 +228,14 @@ function decisionUnit(item, host, index) {
       lane: "needsYou",
       id: item.request_id,
       host: host.alias,
+      ...(host.node_id ? { hostNode: host.node_id } : {}),
       remote,
-      actionable: !remote || control,
+      actionable: !remote || (control && (!startRecovery || host.recovers_starts === true)),
+      startRecovery,
       system,
+      // Declared information (`attention: "fyi"`): listed apart, outside
+      // Your turn and its number, cleared with Seen. Absent: a decision.
+      fyi: item.attention === "fyi",
       asker: item.from_alias ? `@${item.from_alias}` : item.from_pane || (system ? "tend" : null),
       // tendd names nobody: the page says "an agent" in its language.
       askerMissing: !item.from_alias && !item.from_pane && !system,
@@ -226,15 +244,21 @@ function decisionUnit(item, host, index) {
       title: needed || String(item.body || ""),
       detail: needed ? String(item.body || "") : "",
       since: item.created_at || null,
-      project: system ? TEND_PROJECT : repoOf(found?.agent?.cwd),
+      project: system ? TEND_PROJECT : (item.work_id && item.workspace_id) || found?.agent?.project_workspace || repoOf(found?.agent?.cwd),
       pane: remote ? null : item.from_pane || null,
       socket: remote ? null : found?.agent?.tmux_socket || null,
       agentKind: found?.agent?.kind || null,
       unanswerable: unanswerableOf(item),
       // Keep and Close all, here or on a Fleet host whose section says it
       // takes them (docs/proposals/FLEET_UNANSWERABLE.md).
+      // What the task page matches it by (taskDecisions in home.mjs).
+      askerSession: item.from_session_id || null,
+      work: item.work_id ? { workspace: item.workspace_id || null, work: String(item.work_id) } : null,
       keepable: host.subject_check === true,
       closable: host.close_unanswerable === true,
+      // Sent back with the answer (`decision_submission_v1`).
+      generation: Number.isInteger(item.generation) ? item.generation : null,
+      updates: Array.isArray(item.updates) ? item.updates.filter((u) => u && typeof u.body === "string") : [],
       ...decisionFields(item.decision, null),
     };
   }
@@ -245,9 +269,11 @@ function decisionUnit(item, host, index) {
     return {
       type: "decision",
       decision: "review",
+      patchIncomplete: item.patch_incomplete || null,
       lane: "needsYou",
       id: item.id,
       host: host.alias,
+      ...(host.node_id ? { hostNode: host.node_id } : {}),
       remote,
       actionable: !remote || (control && host.decides_reviews === true),
       system: false,
@@ -255,8 +281,13 @@ function decisionUnit(item, host, index) {
       title: needed || String(item.summary || ""),
       detail: needed ? String(item.summary || "") : "",
       since: item.requested_at || null,
-      project: repoOf(found?.agent?.cwd) || (target.kind === "work" ? String(target.workspace || "") : ""),
-      ...decisionFields(item.decision, item.verification),
+      project: (target.kind === "work" && target.workspace) || found?.agent?.project_workspace || repoOf(found?.agent?.cwd),
+      generation: Number.isInteger(item.generation) ? item.generation : null,
+      askerSession: target.session_id || null,
+      work: target.work ? { workspace: target.workspace || null, work: String(target.work) } : null,
+      // Another host's diff is read only under control mode.
+      control,
+      ...decisionFields(item.decision, item.verification, item.anchor),
     };
   }
   return null;
@@ -276,11 +307,11 @@ function agentUnit(agent, host, lane, overrides = {}) {
     stages: [{ name: kindName(agent.kind), state: stage }],
     agentKind: agent.kind || null,
     product: productOf(agent.kind),
-    project: repoOf(agent.project_path || agent.cwd),
+    project: agent.project_workspace || repoOf(agent.project_path || agent.cwd),
     since: agent.state_entered_at || agent.last_activity_at || null,
     pane: agent.pane || null,
     socket: agent.tmux_socket || null,
-    agents: [{ kind: agent.kind, name: kindName(agent.kind), product: productOf(agent.kind), state: agent.state, host: host.alias, pane: host.local ? agent.pane || null : null, socket: host.local ? agent.tmux_socket || null : null, session: agent.agent_session_id || null, since: agent.state_entered_at || null, owner: `${kindName(agent.kind)} · ${host.alias}`, remote: !host.local, status: agent.awaiting_reply ? { key: "status", status: "asked" } : null }],
+    agents: [{ kind: agent.kind, name: kindName(agent.kind), product: productOf(agent.kind), state: agent.state, host: host.alias, pane: host.local ? agent.pane || null : null, socket: host.local ? agent.tmux_socket || null : null, session: agent.agent_session_id || null, targetPane: agent.pane || null, targetSocket: agent.tmux_socket || null, since: agent.state_entered_at || null, owner: `${kindName(agent.kind)} · ${host.alias}`, remote: !host.local, status: agent.awaiting_reply ? { key: "status", status: "asked" } : null }],
     ...overrides,
   };
 }
@@ -288,7 +319,7 @@ function agentUnit(agent, host, lane, overrides = {}) {
 /// A waiting agent from the queue (it stopped on a question in its pane).
 function waitingUnit(item, host, index) {
   const found = findAgent(index, host.alias, item.session_id, item.pane, item.tmux_socket);
-  const agent = found?.agent || { kind: item.agent_kind, pane: item.pane, tmux_socket: item.tmux_socket, state: item.state };
+  const agent = found?.agent || { kind: item.agent_kind, pane: item.pane, tmux_socket: item.tmux_socket, state: item.state, agent_session_id: item.session_id };
   const message = firstLine(item.message);
   return agentUnit(agent, host, "needsYou", {
     id: `${host.alias}:${item.session_id || item.pane || ""}`,
@@ -296,9 +327,20 @@ function waitingUnit(item, host, index) {
     since: item.since || agent.state_entered_at || null,
     pane: host.local ? item.pane || agent.pane || null : null,
     socket: host.local ? item.tmux_socket || agent.tmux_socket || null : null,
+    providerApprovals: host.local ? item.provider_approvals || [] : [],
+    hasProviderApproval: Boolean(item.provider_approvals?.length),
     waiting: item.state || null,
     remote: !host.local,
   });
+}
+
+/// The task an accepted result closed, as `{workspace, work}`; null for
+/// anything else.
+export function taskOf(item) {
+  if (item?.kind !== "review" || item.work_close?.state !== "done") return null;
+  const target = item.target || {};
+  if (target.kind !== "work" || !target.workspace || !target.work) return null;
+  return { workspace: String(target.workspace), work: String(target.work) };
 }
 
 /// A decision already made, shown in Finished.
@@ -326,7 +368,12 @@ function decidedUnit(item, host, now) {
     };
   }
   const disposition = item.kind === "review" ? item.disposition || {} : null;
-  const outcome = item.kind === "review" ? disposition.kind || "decided" : item.status === "completed" ? "answered" : item.status || "answered";
+  const homeKey = typeof item.idempotency_key === "string" ? item.idempotency_key : "";
+  const olderReviewed = disposition?.kind === "withdrawn" && disposition.note === "Marked reviewed in Older.";
+  const homeOutcome = homeKey.startsWith("home:") || olderReviewed ? "reviewed"
+    : homeKey.startsWith("home-sendback:") ? "feedbackSent"
+    : homeKey.startsWith("home-answer:") ? "answered" : null;
+  const outcome = item.kind === "review" ? homeOutcome || disposition.kind || "decided" : item.status === "completed" ? "answered" : item.status || "answered";
   return {
     type: "decided",
     lane: "finished",
@@ -339,7 +386,12 @@ function decidedUnit(item, host, now) {
     note: item.kind === "review" ? firstLine(disposition.note) : firstLine(item.answer),
     by: disposition?.by?.label || null,
     since: (item.kind === "review" ? disposition.at : item.answered_at) || null,
-    project: "",
+    project: item.target?.workspace || item.workspace_id || "",
+    // An accepted result that closed its task (`work_accept_done_v1`):
+    // the task, for Create PR and Clean up; or why the task stayed open.
+    task: taskOf(item),
+    canFinishTask: host.local === true || host.can_finish_tasks === true,
+    taskLeftOpen: item.kind === "review" && item.work_close?.state === "left_open" ? String(item.work_close.reason || "") : null,
     // A person closed it from Can't be answered: why (the asker's cause).
     closure: item.kind === "human_answer" && item.closure ? { cause: String(item.closure.cause || ""), surface: item.closure.surface || null, by: item.closure.by || "person" } : null,
   };
@@ -401,6 +453,21 @@ export function keepPayload(unit) {
   return unit.remote ? { ...payload, host: unit.host } : payload;
 }
 
+/// `POST /api/decisions/seen`: this FYI seen, with its host when it is
+/// another one.
+export function seenPayload(unit) {
+  const payload = { request_id: unit.id };
+  return unit.remote ? { ...payload, host: unit.host } : payload;
+}
+
+/// The FYI group below Your turn's decisions: its own number, never the
+/// badge's. `given` is tendd's unfiltered count when it sends one.
+function fyiGroup(units, filter, given) {
+  const filtered = Boolean(filter.host || filter.project);
+  const count = !filtered && Number.isInteger(given) ? Math.max(given, units.length) : units.length;
+  return { count, units };
+}
+
 /// `POST /api/decisions/close-unanswerable`: exactly these pairs.
 export function closeAllPayload(units) {
   const payload = { items: units.map((u) => ({ request_id: u.id, episode: u.unanswerable.episode })), by_label: "web" };
@@ -421,11 +488,11 @@ function ordered(hosts) {
 export function groupByProject(units) {
   const groups = new Map();
   for (const unit of units) {
-    const key = unit.project || "";
+    const key = unit.projectID || unit.project || "";
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(unit);
   }
-  const all = [...groups.entries()].map(([project, list]) => ({ project, units: list }));
+  const all = [...groups.entries()].map(([projectID, list]) => ({ project: list[0].project || "", projectID, units: list }));
   return [...all.filter((g) => g.project !== TEND_PROJECT), ...all.filter((g) => g.project === TEND_PROJECT)];
 }
 
@@ -434,12 +501,23 @@ export function buildBoard({ decisions = null, history = null, fleet = null, now
   const index = agentIndex(fleet);
   const lanes = { needsYou: [], running: [], finished: [] };
   const notes = { needsYou: [], running: [], finished: [] };
+  const turnTargeting = decisions?.person_targeting === true;
+  const mine = Boolean(turnTargeting && filter.mine);
+  const waiting = [];
   const queueHosts = Array.isArray(decisions?.hosts) ? decisions.hosts : [];
 
   for (const host of ordered(queueHosts)) {
     for (const item of host.queue?.items || []) {
       const unit = item?.kind === "agent_waiting" ? waitingUnit(item, host, index) : decisionUnit(item, host, index);
-      if (unit) lanes.needsYou.push(unit);
+      if (!unit) continue;
+      unit.mine = item.mine === true;
+      const recheck = item.waiting_on_you?.recheck_at;
+      const deadline = instant(item.decision?.deadline);
+      if (!unit.unanswerable && instant(recheck) > now && (!deadline || deadline > now)) {
+        waiting.push({ ...unit, waitingOutside: true, recheckAt: recheck });
+      } else {
+        lanes.needsYou.push(unit);
+      }
     }
     if (host.queue?.truncated) notes.needsYou.push({ key: "more", host: host.alias });
     for (const source of host.unavailable || []) notes.needsYou.push({ key: "unavailable", host: host.alias, what: source });
@@ -457,7 +535,6 @@ export function buildBoard({ decisions = null, history = null, fleet = null, now
       } else if (agent.state === "idle" && agent.awaiting_reply == null && (agent.last_response || agent.last_prompt)) {
         const at = lastTurn(agent);
         if (at && now - at <= window && at - now <= 60_000) lanes.finished.push(agentUnit(agent, host, "finished"));
-        else if (at && now - at > STALE_WINDOW_MS) lanes.finished.push({ ...agentUnit(agent, host, "finished"), older: true, stale: true });
         else if (at && now - at > window) lanes.finished.push({ ...agentUnit(agent, host, "finished"), older: true });
       }
     }
@@ -476,16 +553,20 @@ export function buildBoard({ decisions = null, history = null, fleet = null, now
     }
   }
 
+  // FYIs leave Your turn: their own group, oldest first.
+  const fyi = lanes.needsYou.filter((u) => u.fyi);
+  lanes.needsYou = lanes.needsYou.filter((u) => !u.fyi);
+  fyi.sort((a, b) => instant(a.since) - instant(b.since));
   // Your turn: the longest wait first; a decision before a unit on a tie.
   lanes.needsYou.sort((a, b) => instant(a.since) - instant(b.since) || (a.type === "decision" ? -1 : 1) - (b.type === "decision" ? -1 : 1));
   lanes.running.sort((a, b) => instant(b.since) - instant(a.since));
   lanes.finished.sort((a, b) => instant(b.since) - instant(a.since));
 
-  const projects = [...new Set(LANES.flatMap((lane) => lanes[lane].map((u) => u.project)).filter((p) => p && p !== TEND_PROJECT))].sort();
+  const projects = [...new Set([...LANES.flatMap((lane) => lanes[lane]), ...waiting].map((u) => u.project).filter((p) => p && p !== TEND_PROJECT))].sort();
   const keep = (unit) => (!filter.host || unit.host === filter.host) && (!filter.project || unit.project === filter.project);
   const result = {};
   for (const lane of LANES) {
-    const all = lanes[lane].filter(keep);
+    const all = lanes[lane].filter((unit) => keep(unit) && (lane !== "needsYou" || !mine || unit.mine));
     const visible = all.filter((u) => !u.unanswerable);
     // apps/shared/Design/COUNTS.md: decided history never counts, and
     // Finished's header counts only its main list; its folds count their own.
@@ -493,12 +574,17 @@ export function buildBoard({ decisions = null, history = null, fleet = null, now
     result[lane] = {
       count: counted.length,
       groups: groupByProject(visible.filter((u) => !u.older)),
-      older: visible.filter((u) => u.older && !u.stale && u.type !== "decided"),
-      stale: visible.filter((u) => u.stale),
+      // One "Earlier" row: every unit idle over a day.
+      older: visible.filter((u) => u.older && u.type !== "decided"),
       olderDecided: visible.filter((u) => u.older && u.type === "decided"),
       notes: notes[lane],
     };
-    if (lane === "needsYou") result[lane].cantAnswer = cantAnswerGroup(all, queueHosts, filter);
+    if (lane === "needsYou") {
+      result[lane].waiting = waiting.filter((unit) => keep(unit) && (!mine || unit.mine));
+      result[lane].cantAnswer = cantAnswerGroup(all, mine ? [] : queueHosts, filter);
+      result[lane].fyi = fyiGroup(fyi.filter((unit) => keep(unit) && (!mine || unit.mine)), filter, null);
+    }
+    if (lane === "finished") result[lane].earlier = result[lane].older.length;
   }
   const filtered = Boolean(filter.host || filter.project);
   if (filtered) {
@@ -508,13 +594,14 @@ export function buildBoard({ decisions = null, history = null, fleet = null, now
   }
   return {
     lanes: result,
-    // The badge: Your turn, never narrowed by a filter.
-    yourTurn: lanes.needsYou.filter((u) => !u.unanswerable).length,
+    turnTargeting,
+    allTurn: lanes.needsYou.filter((u) => !u.unanswerable).length,
+    yourTurn: lanes.needsYou.filter((u) => !u.unanswerable && (!mine || u.mine)).length,
     partial: LANES.some((lane) => notes[lane].some((note) => note.key === "more" || note.key === "unavailable")),
     projects,
     hosts: hostList(fleet, decisions),
     agentCount: hostsOf(fleet).reduce((sum, host) => sum + agentsOf(host).length, 0),
-    empty: LANES.every((lane) => lanes[lane].length === 0),
+    empty: LANES.every((lane) => lanes[lane].length === 0) && !fyi.length && !waiting.length,
   };
 }
 
@@ -561,6 +648,8 @@ function serverAgent(ref) {
     needsAttention: ref?.needs_attention === true,
     pane: ref?.local ? ref?.pane || null : null,
     socket: ref?.local ? ref?.socket || null : null,
+    targetPane: ref?.pane || null,
+    targetSocket: ref?.socket || null,
     remote: !ref?.local,
   };
 }
@@ -575,17 +664,28 @@ function serverUnit(item) {
     lane,
     id: item.id,
     source: item.source || null,
+    runs: Array.isArray(item.runs) ? item.runs : [],
+    triage: item.triage,
+    stale: item.stale === true,
+    staleClose: item.stale_close === true,
+    snoozeWake: item.snooze_wake?.reason,
+    laterID: item.authority || item.id,
+    laterRevision: item.later_revision,
+    mine: item.mine === true,
     focus: focus ? serverAgent(focus) : null,
     host: focus?.host || item.host_aliases?.[0] || item.agents?.[0]?.host || "",
     hosts: item.host_aliases || [],
     remote: focus ? !focus.local : !(item.agents || []).some((a) => a.local),
     title: item.title,
     headline: item.headline,
+    providerApprovals: item.provider_approvals || [],
+    hasProviderApproval: item.has_provider_approval === true || Boolean(item.scoped_waiting?.provider_approvals?.length),
     stages: (item.stages || []).map((stage) => ({ name: stage.name, owner: stage.owner, state: STAGE[stage.state] || "waiting", kind: stage.kind })),
     agentKind: focus?.kind || null,
     product: productOf(item.agent_kinds?.[0] || focus?.kind),
     products: [...new Set((item.agent_kinds || []).map(productOf).filter(Boolean))],
-    project: item.repo || "",
+    project: item.project || item.source?.workspace || item.repo || "",
+    projectID: item.project_id,
     since: item.shown_time || item.since || null,
     pane: focus?.local ? focus.pane || null : null,
     socket: focus?.local ? focus.socket || null : null,
@@ -611,6 +711,7 @@ function serverDecision(item, sections) {
   const section = sections.find((s) => s.alias === item.host) || {};
   const host = {
     alias: item.host,
+    node_id: section.node_id,
     local: item.local === true,
     control: section.control !== false,
     decides_reviews: section.decides_reviews === true,
@@ -624,7 +725,19 @@ function serverDecision(item, sections) {
   const asker = item.asker && item.asker.local ? { pane: item.asker.pane || unit.pane, socket: item.asker.socket || null } : null;
   return {
     ...unit,
-    project: item.system ? TEND_PROJECT : item.repo || "",
+    canWaitOutside: item.entry?.can_wait_outside === true,
+    recheckAt: item.entry?.waiting_on_you?.recheck_at,
+    triage: item.triage,
+    stale: item.stale === true,
+    staleClose: item.stale_close === true,
+    snoozeWake: item.snooze_wake?.reason,
+    laterID: item.authority || item.id,
+    laterRevision: item.later_revision,
+    older: item.older === true,
+    mine: item.mine === true,
+    overdue: item.overdue === true,
+    project: item.system ? TEND_PROJECT : item.project || unit.project || item.repo || "",
+    projectID: item.system ? TEND_PROJECT : item.project_id,
     actionable: item.actionable !== false,
     system: item.system === true,
     pane: asker ? asker.pane : unit.pane,
@@ -645,6 +758,23 @@ export function fromServerBoard(server, { history = null, filter = {}, now = Dat
       }
     }
   }
+  // Declared FYIs (`lanes.fyi`, C1-A): apart from Your turn. An older
+  // tendd sends none; one that lists an FYI in needs_you still has it
+  // moved here by its `attention`.
+  const extra = (lane) => (server?.lanes?.[lane]?.groups || []).flatMap((group) =>
+    (group.items || []).map((item) => item.type === "decision" ? serverDecision(item, sections) : serverUnit(item)).filter(Boolean));
+  const deferred = extra("deferred").map((unit) => ({ ...unit, deferred: true }));
+  const account = extra("needs_account");
+  const waiting = extra("waiting_on_you").map((unit) => ({ ...unit, waitingOutside: true }));
+  const fyi = [];
+  for (const group of server?.lanes?.fyi?.groups || []) {
+    for (const item of group.items || []) {
+      const unit = item.type === "decision" ? serverDecision(item, sections) : null;
+      if (unit) fyi.push({ ...unit, fyi: true });
+    }
+  }
+  for (const unit of lanes.needsYou.filter((u) => u.fyi)) if (!fyi.some((f) => f.id === unit.id && f.host === unit.host)) fyi.push(unit);
+  lanes.needsYou = lanes.needsYou.filter((u) => !u.fyi);
   const notes = { needsYou: [], running: [], finished: [] };
   for (const section of sections) {
     if (section.truncated) notes.needsYou.push({ key: "more", host: section.alias });
@@ -666,22 +796,26 @@ export function fromServerBoard(server, { history = null, filter = {}, now = Dat
   const keep = (unit) =>
     (!filter.host || unit.host === filter.host || unit.hosts?.includes(filter.host)) && (!filter.project || unit.project === filter.project);
   const result = {};
+  const allTurn = Number.isInteger(server?.counts?.your_turn)
+    ? server.counts.your_turn : lanes.needsYou.filter((unit) => !unit.unanswerable).length;
+  const mine = filter.mine === true && server?.person_targeting === true;
+  const keepTurn = (unit) => keep(unit) && (!mine || unit.mine === true);
   for (const lane of LANES) {
-    const all = lanes[lane].filter(keep);
+    const all = lanes[lane].filter(lane === "needsYou" ? keepTurn : keep);
     const visible = all.filter((u) => !u.unanswerable);
     // The Mac's folds, outside Your turn: possible helpers, empty
     // sessions, then older than a day; reviewed units hide behind
     // "Show N reviewed".
-    const folds = { helpers: [], empty: [], older: [], stale: [], olderDecided: [], reviewed: [] };
+    // Everything idle over a day, older and stale, is one "Earlier" fold.
+    const folds = { helpers: [], empty: [], older: [], olderDecided: [], reviewed: [] };
     const shown = [];
     for (const unit of visible) {
-      if (lane === "needsYou") shown.push(unit);
+      if (lane === "needsYou") (unit.older ? folds.older : shown).push(unit);
       else if (unit.reviewed && !showReviewed) folds.reviewed.push(unit);
       else if (unit.probableHelper) folds.helpers.push(unit);
       else if (unit.emptySession) folds.empty.push(unit);
       else if (unit.type === "decided" && unit.older) folds.olderDecided.push(unit);
-      else if (unit.ageGroup === "stale") folds.stale.push(unit);
-      else if (unit.recent === false || unit.older) folds.older.push(unit);
+      else if (unit.recent === false || unit.older || unit.ageGroup === "stale" || unit.ageGroup === "older") folds.older.push(unit);
       else shown.push(unit);
     }
     // tendd's numbers as given (apps/shared/Design/COUNTS.md); under a
@@ -694,27 +828,57 @@ export function fromServerBoard(server, { history = null, filter = {}, now = Dat
     const total = Number.isInteger(given) ? given : unfiltered;
     const filtered = Boolean(filter.host || filter.project);
     result[lane] = {
-      count: filtered ? own : total,
-      total: filtered ? total : undefined,
+      count: filtered || (lane === "needsYou" && mine) ? own : total,
+      total: filtered && !(lane === "needsYou" && mine) ? total : undefined,
       groups: groupByProject(shown),
       older: folds.older,
       folds,
       notes: notes[lane],
     };
     if (lane === "needsYou") {
-      result[lane].cantAnswer = cantAnswerGroup(all, sections, filter);
+      result[lane].deferred = deferred.filter(keepTurn);
+      result[lane].overdue = visible.filter((unit) => unit.overdue);
+      result[lane].waiting = waiting.filter(keepTurn);
+      result[lane].account = account.filter(keepTurn);
+      // The host's total can include items outside Mine. Only the visible
+      // rows establish a count for that scope.
+      result[lane].cantAnswer = cantAnswerGroup(all, mine ? [] : sections, filter);
       // tendd's unfiltered number when it gives one.
       const given = server?.counts?.cant_answer;
-      if (!filter.host && !filter.project && Number.isInteger(given)) result[lane].cantAnswer.count = Math.max(given, result[lane].cantAnswer.units?.length || 0);
+      if (!mine && !filter.host && !filter.project && Number.isInteger(given)) result[lane].cantAnswer.count = Math.max(given, result[lane].cantAnswer.units?.length || 0);
+      const scopedFYI = fyi.filter(keepTurn);
+      folds.older.push(...scopedFYI.filter((unit) => unit.older));
+      const recentFYI = scopedFYI.filter((unit) => !unit.older);
+      const totalFYI = server?.counts?.fyi;
+      result[lane].fyi = fyiGroup(recentFYI, filter, !mine && Number.isInteger(totalFYI)
+        ? Math.max(0, totalFYI - (scopedFYI.length - recentFYI.length)) : undefined);
+
+    }
+    if (lane === "finished") {
+      // tendd's one Earlier number (older + stale) when it sends it,
+      // unfiltered; else the two it does send, else what is listed.
+      const c = server?.counts || {};
+      const sum = Number.isInteger(c.finished_older) && Number.isInteger(c.finished_stale) ? c.finished_older + c.finished_stale : null;
+      const earlier = Number.isInteger(c.finished_earlier) ? c.finished_earlier : sum;
+      result[lane].earlier = !filtered && Number.isInteger(earlier) ? Math.max(earlier, folds.older.length) : folds.older.length;
     }
   }
   const reviewedCount = result.finished.folds.reviewed.length;
   const counts = server?.counts || {};
+  const scheduled = Array.isArray(server?.scheduled) ? server.scheduled : [];
+  const local = (server?.hosts || []).find((host) => host.local);
   return {
     server: true,
+    turnTargeting: server?.person_targeting === true,
+    bulkOlder: server?.bulk_older === true,
+    olderSuggestions: server?.older_suggestions === true,
+    dismissSeen: server?.dismiss_seen === true,
+    allTurn,
+    scheduled: scheduled.filter((item) => (!filter.host || filter.host === local?.alias)
+      && (!filter.project || item.project === filter.project)),
     lanes: result,
     // The badge: Your turn as tendd counts it, never narrowed by a filter.
-    yourTurn: Number.isInteger(counts.your_turn) ? counts.your_turn : lanes.needsYou.filter((u) => !u.unanswerable).length,
+    yourTurn: mine ? lanes.needsYou.filter((unit) => unit.mine && !unit.unanswerable).length : allTurn,
     // tendd's coverage, or (an older tendd) any section cut or unread.
     partial: counts.coverage ? counts.coverage === "partial" : sections.some((s) => s.truncated || (s.unavailable || []).length),
     projects: Array.isArray(server?.projects) ? server.projects : [],
@@ -722,10 +886,21 @@ export function fromServerBoard(server, { history = null, filter = {}, now = Dat
     agentCount: Number(server?.agent_count) || 0,
     // Hosts registered in observe mode: nothing is sent to their agents.
     observeHosts: sections.filter((s) => !s.local && s.control === false).map((s) => s.alias),
-    backlog: (Array.isArray(server?.backlog) ? server.backlog : []).filter((b) => !filter.project || b.project === filter.project),
+    backlog: (Array.isArray(server?.backlog) ? server.backlog : []).filter((item) =>
+      (!filter.host || filter.host === local?.alias) && (!filter.project || item.project === filter.project)),
     reviewedCount,
-    empty: LANES.every((lane) => lanes[lane].length === 0) && !(server?.backlog || []).length,
+    empty: LANES.every((lane) => lanes[lane].length === 0) && !fyi.length && !deferred.length && !account.length && !waiting.length && !(server?.backlog || []).length && !scheduled.length,
   };
+}
+
+/// The filter category for one item already on Your turn.
+export function turnCategory(unit) {
+  if (unit.fyi) return "fyi";
+  if (unit.type === "decision") {
+    if (unit.decision === "review") return "results";
+    return unit.action === "approval" ? "approvals" : "questions";
+  }
+  return unit.hasProviderApproval || unit.providerApprovals?.length ? "approvals" : "questions";
 }
 
 /// Units Review lists (FleetReview.reviewQueue): finished, asked for by a
@@ -739,7 +914,6 @@ export function reviewQueue(board, scope = "day", now = Date.now()) {
   const all = [
     ...board.lanes.finished.groups.flatMap((g) => g.units),
     ...board.lanes.finished.older,
-    ...(board.lanes.finished.stale || []),
     ...(board.lanes.finished.olderDecided || []),
     ...Object.values(board.lanes.finished.folds || {}).flat(),
   ];
@@ -768,6 +942,23 @@ export function replyTarget(unit) {
   return { kind, session: focus.session || null, state: focus.state || null, since: focus.since || null, owner: focus.owner || focus.name || focus.kind || "", pane: focus.pane, socket: focus.socket || null };
 }
 
+/// A terminal handoff can name a remote agent even when Home cannot act there.
+export function blockerHandoff(agent, { note = "", permission = false } = {}) {
+  if (!agent) return "inspectBlockedRun";
+  if (permission || note === "Provider permission requested"
+      || note.startsWith("Claude approval required:") || note.startsWith("codex permission:")) return "reviewAgentPermission";
+  if (note.startsWith("Open the agent to answer")) return "respondInAgent";
+  if (agent.status?.status === "limited") return "switchOrWait";
+  if (agent.state === "waiting_choice") return "chooseInAgent";
+  if (agent.state === "waiting_input" || agent.status?.status === "asked") return "answerAgentQuestion";
+  return "inspectBlockedAgent";
+}
+
+export function blockerTarget(...parts) {
+  const address = parts.filter(Boolean);
+  return address.length > 1 ? address.join(" · ") : null;
+}
+
 /// A draft's target is still the agent at the same question.
 export function sameTarget(a, b) {
   return Boolean(
@@ -787,8 +978,8 @@ export function withLater(queue, later = []) {
 export function byProject(units) {
   const groups = new Map();
   for (const unit of units) {
-    const key = unit.project || "";
-    if (!groups.has(key)) groups.set(key, { project: unit.project || null, units: [] });
+    const key = unit.projectID || unit.project || "";
+    if (!groups.has(key)) groups.set(key, { project: unit.project || null, projectID: key, units: [] });
     groups.get(key).units.push(unit);
   }
   return [...groups.values()];
@@ -837,4 +1028,19 @@ export function boardAttention(server) {
     }
   }
   return attention;
+}
+
+/// A history read that answered in full for every host in `aliases` (the
+/// board's or the Fleet's hosts): each has a section with a history in it,
+/// none cut short or unavailable. A host missing from the history may hide
+/// a decided task.
+export function historyComplete(history, aliases) {
+  if (!history || !Array.isArray(history.hosts) || !aliases?.length) return false;
+  const whole = new Set(
+    history.hosts
+      .filter((host) => host.history && typeof host.history === "object")
+      .filter((host) => !(host.unavailable || []).length && !host.history.truncated && !(host.history.unavailable || []).length)
+      .map((host) => host.alias),
+  );
+  return aliases.every((alias) => whole.has(alias));
 }

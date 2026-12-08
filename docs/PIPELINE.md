@@ -399,7 +399,7 @@ tend work route set --match '<regex>' [--pipeline <name>] [--position <n>]   # a
 tend work route remove --match '<regex>'             # drop that route
 tend work up <work> --external <id>  # link issue, route, create what is missing
 tend work up <id>                    # compatibility: also look up <id> as an issue
-tend work up <id> --dry-run          # print the plan, touch nothing
+tend work up <id> --dry-run          # preview the plan without starting agents
 tend work up <id> --pipeline triad   # override the route's pipeline
 tend work up <id> --body "..."       # what the work is; launches or steers
 tend work up <id> --skill review-plan --context "..."   # same composer as tend_call_peer
@@ -408,6 +408,12 @@ tend work up <id> --refresh          # ignore the cached ticket
 tend work up <id> --json             # structured plan + result
 tend work down <id>                  # close the window and every agent in it
 ```
+
+Work planning may create a Git worktree and can call the ticket resolver for
+an uncached issue. Use `--no-ticket` to skip lookup. A route's `prepare`
+command is displayed in a plan and runs at launch when it needs to create
+the target directory.
+
 
 `tend work down` is a spelling of `tend work close`; both refuse to touch an
 unmanaged window, and both need `--workspace` when the same work id exists in

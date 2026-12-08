@@ -36,7 +36,7 @@ enum TendSidebarMode: String, CaseIterable, Identifiable {
         switch self {
         case .work: String(localized: "Work")
         case .watch: String(localized: "Explore")
-        case .inbox: String(localized: "Inbox")
+        case .inbox: String(localized: "Messages")
         case .ask: String(localized: "Ask")
         case .shells: String(localized: "Shells")
         case .files: String(localized: "Files")
@@ -48,7 +48,7 @@ enum TendSidebarMode: String, CaseIterable, Identifiable {
         switch self {
         case .work: String(localized: "Filter work")
         case .watch: String(localized: "Filter Explore")
-        case .inbox: String(localized: "Filter inbox")
+        case .inbox: String(localized: "Filter messages")
         case .ask: String(localized: "Filter conversations")
         case .shells: String(localized: "Filter shells")
         case .files: String(localized: "Filter files")
@@ -100,13 +100,20 @@ final class AppModel: ObservableObject {
     @Published private(set) var executionSnapshot = TendExecutionSnapshot.empty {
         // WS-A: every snapshot, from either refresh path, updates unread state.
         didSet {
+            executionRevision &+= 1
             // Limit policies cover only this Mac's own agents.
             TendLimitCoverage.setLocalAgents(Set(
                 executionSnapshot.hostedAgents.lazy.filter(\.host.local).map(\.agent.agentSessionID)
             ))
             attention.ingest(executionSnapshot)
+            // A host that left control mode (or the Fleet) takes its review
+            // diffs with it, shown or not.
+            ReviewEvidenceStore.shared.hostsChanged(executionSnapshot.hosts.map { ($0.alias, $0.local, $0.mode) })
         }
     }
+    /// Bumped on every `executionSnapshot` assignment: a cheap "did the
+    /// snapshot change" for observers that would otherwise compare it.
+    private(set) var executionRevision: UInt64 = 0
     @Published private(set) var workGroups: [TendWorkGroup] = []
     @Published private(set) var hostedAgents: [TendHostedAgent] = []
     /// `hostedAgents` by id, and by host and agent session, built with them
@@ -130,6 +137,7 @@ final class AppModel: ObservableObject {
         didSet {
             // Coming back to Home folds the lists away again.
             if Self.isHome(sidebarSelection), !Self.isHome(oldValue) { showsListOverHome = false }
+            if dialogHandoff != nil { dialogHandoffNavigated() }
         }
     }
     @Published var sidebarMode: TendSidebarMode = .watch
@@ -168,6 +176,7 @@ final class AppModel: ObservableObject {
     @Published var isPresentingFleetDispatch = false
     @Published private(set) var askUsesSnapshots = false
     @Published var isPresentingWorkStart = false
+    @Published var workStartUsesTeam = false
     /// The Work templates (pipelines and routes), opened from Start Work.
     @Published var isPresentingTemplates = false
     /// The Save / Restore snapshot sheet, when one is up. WS-F: snapshot
@@ -210,6 +219,11 @@ final class AppModel: ObservableObject {
     @Published private(set) var activeAskConversationID: String?
     @Published private(set) var askAgent = "claude"
     @Published private(set) var askEnabled: Bool?
+    @Published private(set) var askPermissionMode: String?
+    private var askRuntimeID: UUID?
+    private var checkedAskSendObserved = false
+    @Published private(set) var askNeedsRuntimeStatus = false
+    @Published private(set) var askHostNeedsUpdate = false
     @Published private(set) var askConfigurationPendingReload = false
     /// The boot id from the last successful `hello` — every refresh and
     /// every Fleet stream (re)connect — or from the daemon that served the
@@ -241,7 +255,17 @@ final class AppModel: ObservableObject {
     @Published private(set) var askError: String?
     @Published private(set) var askSettingsStatus: String?
     @Published private(set) var askSettingsError: String?
-    @Published var pendingOperatorMessageID: String?
+    @Published var pendingYourTurnMessageID: String?
+    /// The task unit Home opens its panel for, once: where a provider-dialog
+    /// handoff returns the person (C9-B).
+    @Published var pendingHomeUnitID: String?
+    /// The pane a provider-dialog handoff attaches and focuses
+    /// (`answerProviderDialog`, a task's Start).
+    @Published var dialogHandoffPane: TendWatchPaneIdentity?
+    /// The handoff being followed; read every few hundred ms, so not
+    /// published.
+    var dialogHandoff: TendDialogHandoff?
+    var dialogHandoffTask: Task<Void, Never>?
     @Published private(set) var operatorMessages: [TendOperatorMessage] = []
     @Published private(set) var mailboxRevisions: [String: UInt64] = [:]
     @Published private(set) var isRefreshingInbox = false
@@ -289,6 +313,30 @@ final class AppModel: ObservableObject {
     private var askRefreshPending = false
     private var pipelineRefreshPending = false
     private var lastFleetRefresh = Date.distantPast
+    /// Per-host content stamps on screen and still to read
+    /// (`fleet_host_revisions_v1`).
+    private var fleetStamps = TendFleetStamps()
+    /// The live Fleet stream carries per-host stamps, so single hosts can be
+    /// read and reconciliation can leave the Fleet to it.
+    var fleetDeltasLive: Bool { fleetStamps.deltas }
+    /// A Fleet read failed since the last full one: reconciliation repairs.
+    private var fleetStale = false
+    private var lastFullFleetRead = Date.distantPast
+    /// With deltas live, the whole Fleet is still read this often, as a
+    /// backstop.
+    static let fleetSafetyRead: TimeInterval = 300
+    private var askStream = TendStreamLiveness()
+    private var pipelineStream = TendStreamLiveness()
+    /// Set when the stream asks for a read, cleared only when one succeeds:
+    /// reconciliation keeps reading until then, even with the stream open.
+    private var askDirty = false
+    private var pipelineDirty = false
+    /// Full refreshes and stream-asked reads race: only a read that started
+    /// after the last one applied may overwrite it.
+    private var askFence = TendReadFence()
+    private var pipelineFence = TendReadFence()
+    private var askStreamLive: Bool { askStream.live && !askDirty }
+    private var pipelineStreamLive: Bool { pipelineStream.live && !pipelineDirty }
     private var pendingInboxHosts = Set<String>()
     /// How many mailbox reads have started, so Home can tell a read that
     /// began after an answer from one that began before it.
@@ -403,6 +451,15 @@ final class AppModel: ObservableObject {
         fleetRefreshPending = false
         askRefreshPending = false
         pipelineRefreshPending = false
+        resetFleetDeltas()
+        askPermissionMode = nil
+        askRuntimeID = nil
+        askNeedsRuntimeStatus = checkedAskSendObserved
+        askHostNeedsUpdate = false
+        askStream.reset()
+        pipelineStream.reset()
+        askDirty = false
+        pipelineDirty = false
         pendingInboxHosts.removeAll()
         inboxReadTokens.removeAll()
         connectionGeneration &+= 1
@@ -552,18 +609,18 @@ final class AppModel: ObservableObject {
     /// Callers always observe a refresh that started after they asked: one
     /// that finds another refresh running waits for the single follow-up
     /// refresh rather than returning with stale state.
-    private func refresh(ifGeneration generation: UInt64?) async {
+    private func refresh(ifGeneration generation: UInt64?, light: Bool = false) async {
         guard !refreshInFlight else {
             await withCheckedContinuation { continuation in
-                var pending = pendingFullRefresh ?? PendingFullRefresh(generation: generation)
-                pending.merge(generation: generation)
+                var pending = pendingFullRefresh ?? PendingFullRefresh(generation: generation, light: light)
+                pending.merge(generation: generation, light: light)
                 pending.waiters.append(continuation)
                 pendingFullRefresh = pending
             }
             return
         }
         refreshInFlight = true
-        await performFullRefresh(ifGeneration: generation)
+        await performFullRefresh(ifGeneration: generation, light: light)
         releaseRefreshSlot()
     }
 
@@ -578,25 +635,39 @@ final class AppModel: ObservableObject {
         // The slot stays held, so nothing can slip in between.
         Task { [weak self] in
             if let self {
-                await performFullRefresh(ifGeneration: pending.generation)
+                await performFullRefresh(ifGeneration: pending.generation, light: pending.light)
                 releaseRefreshSlot()
             }
             for waiter in pending.waiters { waiter.resume() }
         }
     }
 
-    private func performFullRefresh(ifGeneration generation: UInt64?) async {
+    /// `light`: a reconciliation turn. Reads that a live push stream already
+    /// carries are skipped (the Ask history alone can be over a megabyte);
+    /// each stream re-reads once whenever it (re)connects, so a gap is never
+    /// left to this loop.
+    private func performFullRefresh(ifGeneration generation: UInt64?, light: Bool = false) async {
         do {
             let epoch = daemonIdentityEpoch
             let hello = try await client.hello()
+            let supportsCheckedAskSend = await client.supports(TendIPCClient.askCheckedSendCapability)
             if daemonIdentityEpoch == epoch, generation == nil || connectionGeneration == generation {
                 adoptDaemonHello(hello)
             }
+            let skips = TendStreamedReads(
+                light: light, fleet: fleetDeltasLive && !fleetStale
+                    && Date().timeIntervalSince(lastFullFleetRead) < Self.fleetSafetyRead,
+                ask: askStreamLive, pipeline: pipelineStreamLive)
+            if skips.fleet { TendPerf.count("reconcile.skip.fleet") }
+            if skips.ask { TendPerf.count("reconcile.skip.ask") }
+            let askToken = skips.ask ? nil : askFence.begin()
+            let pipelineToken = skips.pipeline ? nil : pipelineFence.begin()
             async let sessionsRequest = client.listSessions()
-            async let pipelineRequest = client.listPipelineRuns()
-            async let executionRequest = client.executionSnapshot()
-            async let askEntriesRequest = try? client.listAskEntries()
-            async let askConversationsRequest = try? client.listAskConversations()
+            async let pipelineRequest: [TendPipelineRun]? = skips.pipeline ? nil : client.listPipelineRuns()
+            async let executionRequest: (snapshot: TendExecutionSnapshot, revisions: [String: UInt64])? =
+                skips.fleet ? nil : client.fleetState()
+            async let askEntriesRequest = skips.ask ? nil : try? client.listAskEntries()
+            async let askConversationsRequest = skips.ask ? nil : try? client.listAskConversations()
             async let askAgentRequest = try? client.selectedAskAgent()
             async let askStatusRequest = try? client.askStatus()
             let (
@@ -622,26 +693,39 @@ final class AppModel: ObservableObject {
                     return (lhs.displayName ?? lhs.id) < (rhs.displayName ?? rhs.id)
                 }
             if let generation, connectionGeneration != generation { return }
-            let sortedRuns = listedRuns.sorted {
+            // A stream-asked read that started after this one and already
+            // applied is newer: keep it.
+            let currentRuns = listedRuns.flatMap { runs in pipelineToken.flatMap { pipelineFence.adopt($0) ? runs : nil } }
+            let sortedRuns = currentRuns?.sorted {
                 if $0.identity.workspaceID != $1.identity.workspaceID {
                     return $0.identity.workspaceID < $1.identity.workspaceID
                 }
                 return $0.identity.workID < $1.identity.workID
             }
             let sessionsChanged = sessions != updated
-            let runsChanged = pipelineRuns != sortedRuns
-            let executionChanged = !executionSnapshot.hasSameSource(as: listedExecution)
+            let runsChanged = sortedRuns.map { pipelineRuns != $0 } ?? false
+            let executionChanged = listedExecution.map { !executionSnapshot.hasSameSource(as: $0.snapshot) } ?? false
             if sessionsChanged { sessions = updated }
-            if runsChanged { pipelineRuns = sortedRuns }
-            if executionChanged { executionSnapshot = listedExecution }
+            if runsChanged, let sortedRuns { pipelineRuns = sortedRuns }
+            if let listedExecution {
+                if executionChanged { executionSnapshot = listedExecution.snapshot }
+                adoptFullFleetRead(revisions: listedExecution.revisions)
+            }
+            // Caught up, unless a stream-asked read is still to run (its
+            // failure must keep reconciliation reading).
+            let askRead = listedAskEntries != nil && listedAskConversations != nil
+            if sortedRuns != nil, !pipelineRefreshPending, pipelineEventRefreshTask == nil { pipelineDirty = false }
             if runsChanged || executionChanged || Date().timeIntervalSince(projectionBuiltAt) >= 15 {
                 await rebuildWorkspaceProjections()
             }
             if let generation, connectionGeneration != generation { return }
-            if let listedAskEntries, askEntries != listedAskEntries {
+            // Checked here, after the awaits above, where it is applied.
+            let askCurrent = askToken.map { askFence.adopt($0) } ?? false
+            if askCurrent, askRead, !askRefreshPending, askEventRefreshTask == nil { askDirty = false }
+            if askCurrent, let listedAskEntries, askEntries != listedAskEntries {
                 askEntries = listedAskEntries
             }
-            if let listedAskConversations {
+            if askCurrent, let listedAskConversations {
                 if askConversations != listedAskConversations.conversations {
                     askConversations = listedAskConversations.conversations
                 }
@@ -651,9 +735,20 @@ final class AppModel: ObservableObject {
             }
             if let selectedAskAgent, askAgent != selectedAskAgent { askAgent = selectedAskAgent }
             if let listedAskStatus {
-                if askEnabled != listedAskStatus { askEnabled = listedAskStatus }
-                if listedAskStatus { askConfigurationPendingReload = false }
+                if askEnabled != listedAskStatus.enabled { askEnabled = listedAskStatus.enabled }
+                if listedAskStatus.enabled { askConfigurationPendingReload = false }
             }
+            askRuntimeID = listedAskStatus?.runtimeID
+            checkedAskSendObserved = checkedAskSendObserved || askRuntimeID != nil
+                || supportsCheckedAskSend
+            let needsStatus = askRuntimeID == nil && checkedAskSendObserved
+            if askNeedsRuntimeStatus != needsStatus { askNeedsRuntimeStatus = needsStatus }
+            // A successful reply without a runtime id is an older host, not
+            // a failed status read. Waiting cannot supply that field.
+            let hostNeedsUpdate = needsStatus && listedAskStatus != nil
+            if askHostNeedsUpdate != hostNeedsUpdate { askHostNeedsUpdate = hostNeedsUpdate }
+            let reportedMode = askRuntimeID == nil ? nil : listedAskStatus?.permissionMode
+            if askPermissionMode != reportedMode { askPermissionMode = reportedMode }
             if Date().timeIntervalSince(lastInboxRefresh) >= 60,
                !isRefreshingInbox {
                 Task { [weak self] in await self?.refreshOperatorInbox() }
@@ -691,6 +786,7 @@ final class AppModel: ObservableObject {
     /// gaps without returning to a high-frequency poll.
     private func runFleetSubscription(ifGeneration generation: UInt64) async {
         guard await client.supports(TendIPCClient.fleetSubscribeCapability) else { return }
+        let deltas = await client.supports(TendIPCClient.fleetHostRevisionsCapability)
         while !Task.isCancelled, connectionGeneration == generation {
             do {
                 // The stream's own hello says which daemon serves the socket
@@ -704,6 +800,11 @@ final class AppModel: ObservableObject {
                         guard let self, self.connectionGeneration == generation,
                               self.daemonIdentityEpoch == epoch else { return }
                         self.fleetStreamHello(hello, attempt: stream)
+                        guard self.liveFleetStream == stream else { return }
+                        // Whatever changed before the stream was acknowledged
+                        // is in one fresh read of the whole Fleet.
+                        self.fleetStreamConnected(deltas: deltas)
+                        self.scheduleFleetRefresh(ifGeneration: generation)
                     }
                 })
                 for try await update in updates {
@@ -713,14 +814,16 @@ final class AppModel: ObservableObject {
                             mailboxRevisions[update.host] = update.mailboxRevision
                         }
                         scheduleInboxRefresh(host: update.host, ifGeneration: generation)
-                    } else {
+                    } else if fleetUpdateNeedsRead(update) {
                         scheduleFleetRefresh(ifGeneration: generation)
                     }
                 }
+                resetFleetDeltas()
             } catch is CancellationError {
                 return
             } catch {
                 guard connectionGeneration == generation else { return }
+                resetFleetDeltas()
                 // The stream broke: the daemon may have been replaced
                 // without a refresh ever failing.
                 daemonPIDLookupDue = true
@@ -756,7 +859,7 @@ final class AppModel: ObservableObject {
             if reconciliationDue(at: Date()) {
                 lastReconciliation = Date()
                 TendPerf.count("reconcile.run")
-                await refresh(ifGeneration: generation)
+                await refresh(ifGeneration: generation, light: true)
             }
             // Automation rules and the swaps they start have no push: they
             // keep the 15 s period, since limit coverage decides which caps
@@ -823,6 +926,18 @@ final class AppModel: ObservableObject {
     }
 
     func setConnectedForTesting() { connectionState = .connected }
+    func adoptFleetRevisionsForTesting(_ revisions: [String: UInt64]) { adoptFullFleetRead(revisions: revisions) }
+    /// Which reads a reconciliation turn would leave to live streams.
+    var streamedReadsForTesting: TendStreamedReads {
+        TendStreamedReads(light: true, fleet: fleetDeltasLive, ask: askStreamLive, pipeline: pipelineStreamLive)
+    }
+    func refreshAskForTesting() async { await refreshAskState(ifGeneration: connectionGeneration) }
+    func refreshFleetForTesting() async { await refreshFleetState(ifGeneration: connectionGeneration) }
+    func askStreamForTesting(ready: Bool, dirty: Bool) {
+        let attempt = askStream.opened()
+        if ready { _ = askStream.ready(attempt) }
+        askDirty = dirty
+    }
     func markReconciledForTesting(at date: Date) { lastReconciliation = date }
 
     private var isDisconnected: Bool {
@@ -835,7 +950,17 @@ final class AppModel: ObservableObject {
         guard await client.supports(TendIPCClient.askSubscribeCapability) else { return }
         while !Task.isCancelled, connectionGeneration == generation {
             do {
-                let updates = try await client.askUpdates()
+                let attempt = askStream.opened()
+                defer { askStream.ended(attempt) }
+                let updates = try await client.askUpdates(onReady: { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.connectionGeneration == generation,
+                              self.askStream.ready(attempt) else { return }
+                        // Reconciliation leaves Ask to the stream from now
+                        // on; one read covers what changed before the ack.
+                        self.scheduleAskRefresh(ifGeneration: generation)
+                    }
+                })
                 for try await _ in updates {
                     guard connectionGeneration == generation else { return }
                     scheduleAskRefresh(ifGeneration: generation)
@@ -860,7 +985,15 @@ final class AppModel: ObservableObject {
         guard await client.supports(TendIPCClient.pipelineSubscribeCapability) else { return }
         while !Task.isCancelled, connectionGeneration == generation {
             do {
-                let updates = try await client.pipelineUpdates()
+                let attempt = pipelineStream.opened()
+                defer { pipelineStream.ended(attempt) }
+                let updates = try await client.pipelineUpdates(onReady: { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.connectionGeneration == generation,
+                              self.pipelineStream.ready(attempt) else { return }
+                        self.schedulePipelineRefresh(ifGeneration: generation)
+                    }
+                })
                 for try await _ in updates {
                     guard connectionGeneration == generation else { return }
                     schedulePipelineRefresh(ifGeneration: generation)
@@ -879,6 +1012,7 @@ final class AppModel: ObservableObject {
 
     private func scheduleAskRefresh(ifGeneration generation: UInt64) {
         askRefreshPending = true
+        askDirty = true
         guard askEventRefreshTask == nil else { return }
         askEventRefreshTask = Task { [weak self] in
             guard let self else { return }
@@ -895,6 +1029,7 @@ final class AppModel: ObservableObject {
 
     private func schedulePipelineRefresh(ifGeneration generation: UInt64) {
         pipelineRefreshPending = true
+        pipelineDirty = true
         guard pipelineEventRefreshTask == nil else { return }
         pipelineEventRefreshTask = Task { [weak self] in
             guard let self else { return }
@@ -911,10 +1046,13 @@ final class AppModel: ObservableObject {
 
     private func refreshAskState(ifGeneration generation: UInt64) async {
         do {
+            let token = askFence.begin()
             async let entriesRequest = client.listAskEntries()
             async let conversationsRequest = client.listAskConversations()
             let (entries, conversations) = try await (entriesRequest, conversationsRequest)
-            guard connectionGeneration == generation else { return }
+            guard connectionGeneration == generation, askFence.adopt(token) else { return }
+            // A failed read leaves it dirty, so reconciliation reads it.
+            if !askRefreshPending { askDirty = false }
             if askEntries != entries { askEntries = entries }
             if askConversations != conversations.conversations {
                 askConversations = conversations.conversations
@@ -933,13 +1071,16 @@ final class AppModel: ObservableObject {
 
     private func refreshPipelineState(ifGeneration generation: UInt64) async {
         do {
+            let token = pipelineFence.begin()
             let listedRuns = try await client.listPipelineRuns().sorted {
                 if $0.identity.workspaceID != $1.identity.workspaceID {
                     return $0.identity.workspaceID < $1.identity.workspaceID
                 }
                 return $0.identity.workID < $1.identity.workID
             }
-            guard connectionGeneration == generation, pipelineRuns != listedRuns else { return }
+            guard connectionGeneration == generation, pipelineFence.adopt(token) else { return }
+            if !pipelineRefreshPending { pipelineDirty = false }
+            guard pipelineRuns != listedRuns else { return }
             pipelineRuns = listedRuns
             await rebuildWorkspaceProjections()
             guard connectionGeneration == generation else { return }
@@ -997,6 +1138,29 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private func resetFleetDeltas() {
+        fleetStamps.reset()
+    }
+
+    /// A Fleet stream was acknowledged: read the whole Fleet once, then
+    /// follow single hosts when the daemon stamps them.
+    func fleetStreamConnected(deltas: Bool) {
+        fleetStamps.connected(deltas: deltas)
+    }
+
+    /// Whether a (non-mailbox) Fleet update needs a read; notes what to read.
+    func fleetUpdateNeedsRead(_ update: TendFleetUpdate) -> Bool {
+        let needs = fleetStamps.needsRead(update)
+        if !needs { TendPerf.count("fleet.event.current") }
+        return needs
+    }
+
+    private func adoptFullFleetRead(revisions: [String: UInt64]) {
+        fleetStamps.committed(full: true, revisions: revisions)
+        lastFullFleetRead = Date()
+        fleetStale = false
+    }
+
     private func refreshFleetState(ifGeneration generation: UInt64) async {
         guard connectionGeneration == generation else { return }
         guard !refreshInFlight else {
@@ -1004,27 +1168,74 @@ final class AppModel: ObservableObject {
             try? await Task.sleep(for: .milliseconds(100))
             return
         }
+        guard let read = fleetStamps.take() else {
+            TendPerf.count("fleet.read.skipped")
+            return
+        }
         refreshInFlight = true
         defer {
             lastFleetRefresh = Date()
             releaseRefreshSlot()
         }
+        // Until every read below succeeded and its result is applied, what
+        // this read covers is not on screen.
+        var applied = false
+        defer { if !applied { fleetStamps.failed(read) } }
         do {
-            async let sessionsRequest = client.listSessions()
-            async let executionRequest = client.executionSnapshot()
-            let (listedSessions, listedExecution) = try await (sessionsRequest, executionRequest)
+            // Native sessions live on this Mac's daemon: a remote host's
+            // change cannot move them.
+            let readsSessions = read.full || read.hosts.contains { alias in
+                executionSnapshot.hosts.first { $0.alias == alias }?.local ?? true
+            }
+            async let sessionsRequest: [TendSession]? = readsSessions ? client.listSessions() : nil
+            let listedHosts: [TendFleetHost]
+            let revisions: [String: UInt64]
+            if read.full {
+                TendPerf.count("fleet.read.full")
+                let state = try await client.fleetState()
+                listedHosts = state.snapshot.hosts
+                revisions = state.revisions
+            } else {
+                TendPerf.count("fleet.read.hosts")
+                guard let partial = try await client.fleetHosts(read.hosts) else {
+                    fleetStamps.needFullRead()
+                    fleetRefreshPending = true
+                    return
+                }
+                switch TendFleetDelta.merge(partial.hosts, requested: read.hosts, into: executionSnapshot.hosts) {
+                case .merged(let hosts):
+                    listedHosts = hosts
+                    revisions = partial.revisions
+                case .needsFullRead:
+                    // A host arrived or left: the whole Fleet, in order.
+                    fleetStamps.needFullRead()
+                    fleetRefreshPending = true
+                    return
+                }
+            }
+            let listedSessions = try await sessionsRequest
             guard connectionGeneration == generation else { return }
-            let sortedSessions = listedSessions.sorted { lhs, rhs in
-                if lhs.exited != rhs.exited { return !lhs.exited }
-                return (lhs.displayName ?? lhs.id) < (rhs.displayName ?? rhs.id)
+            var sessionsChanged = false
+            if let listedSessions {
+                let sortedSessions = listedSessions.sorted { lhs, rhs in
+                    if lhs.exited != rhs.exited { return !lhs.exited }
+                    return (lhs.displayName ?? lhs.id) < (rhs.displayName ?? rhs.id)
+                }
+                sessionsChanged = sessions != sortedSessions
+                if sessionsChanged { sessions = sortedSessions }
             }
-            let sessionsChanged = sessions != sortedSessions
-            let executionChanged = !executionSnapshot.hasSameSource(as: listedExecution)
-            if sessionsChanged { sessions = sortedSessions }
+            let executionChanged = listedHosts != executionSnapshot.hosts
             if executionChanged {
-                executionSnapshot = listedExecution
-                await rebuildWorkspaceProjections()
+                executionSnapshot = TendExecutionSnapshot(hosts: listedHosts)
             }
+            // The snapshot and the stamps it was read at go on screen together.
+            applied = true
+            if read.full {
+                adoptFullFleetRead(revisions: revisions)
+            } else {
+                fleetStamps.committed(full: false, revisions: revisions)
+            }
+            if executionChanged { await rebuildWorkspaceProjections() }
             guard connectionGeneration == generation else { return }
             if sessionsChanged || executionChanged {
                 reconcileWatchSelection()
@@ -1035,6 +1246,7 @@ final class AppModel: ObservableObject {
         } catch is CancellationError {
             return
         } catch {
+            fleetStale = true
             TendLog.app.warning(
                 "Fleet event refresh failed: \(error.localizedDescription, privacy: .public)"
             )
@@ -1151,6 +1363,14 @@ final class AppModel: ObservableObject {
         isPresentingTemplates = true
     }
 
+    func presentStartTask() {
+        guard !isPresentingWorkStart else { return }
+        workStartPreselectedPipeline = nil
+        workStartPreselectedHost = nil
+        workStartUsesTeam = false
+        isPresentingWorkStart = true
+    }
+
     func presentWorkStart(pipeline: String? = nil, host: String? = nil) {
         if isPresentingWorkStart && isPresentingTemplates {
             // Chosen in the template manager over an open Start Work: close
@@ -1164,6 +1384,7 @@ final class AppModel: ObservableObject {
         workStartPlan = nil
         workStartPreselectedPipeline = pipeline
         workStartPreselectedHost = host
+        workStartUsesTeam = true
         isPresentingWorkStart = true
         Task { [weak self] in await self?.loadWorkOptions(host: host) }
     }
@@ -1240,21 +1461,26 @@ final class AppModel: ObservableObject {
         )
     }
 
+    func fetchWorkOptions(host: String?) async throws -> TendWorkOptions {
+        let output = try await runWorkCommand(host: host, arguments: ["work", "options", "--json"])
+        return try TendWorkOptions.decode(Data(output.utf8))
+    }
+
     /// Reads routes, pipelines, message skills, and presets for one host
     /// through the canonical CLI so the Start Work form and the Command
     /// Center can offer real choices. The config file on that host is the
     /// source of truth, so this is a fresh read every time.
-    func loadWorkOptions(host: String? = nil) async {
+    @discardableResult
+    func loadWorkOptions(host: String? = nil) async -> TendWorkOptions? {
         let local = isLocalHost(host)
         if local {
-            guard !isLoadingWorkOptions else { return }
+            guard !isLoadingWorkOptions else { return nil }
             isLoadingWorkOptions = true
         }
         defer { if local { isLoadingWorkOptions = false } }
         supportsHostWorkCommands = await client.supports(TendIPCClient.workCommandCapability)
         do {
-            let output = try await runWorkCommand(host: host, arguments: ["work", "options", "--json"])
-            let decoded = try TendWorkOptions.decode(Data(output.utf8))
+            let decoded = try await fetchWorkOptions(host: host)
             if local {
                 if workOptions != decoded { workOptions = decoded }
                 workOptionsError = nil
@@ -1262,6 +1488,7 @@ final class AppModel: ObservableObject {
                 if workOptionsByHost[host] != decoded { workOptionsByHost[host] = decoded }
                 workOptionsErrorsByHost[host] = nil
             }
+            return decoded
         } catch {
             TendLog.app.warning(
                 "work options unavailable on \(host ?? "local", privacy: .public): \(error.localizedDescription, privacy: .public)"
@@ -1271,6 +1498,7 @@ final class AppModel: ObservableObject {
             } else if let host {
                 workOptionsErrorsByHost[host] = error.localizedDescription
             }
+            return nil
         }
     }
 
@@ -1598,22 +1826,35 @@ final class AppModel: ObservableObject {
         return sent
     }
 
-    func sendAsk(prompt: String, agent: String) async -> Bool {
+    func sendAsk(prompt: String, agent: String, conversationID: String?) async -> Bool {
         let prompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty, !isSendingAsk else { return false }
+        let runtimeID = askRuntimeID
         isSendingAsk = true
         askError = nil
         defer { isSendingAsk = false }
+        if runtimeID == nil {
+            if !checkedAskSendObserved {
+                checkedAskSendObserved = await client.supports(TendIPCClient.askCheckedSendCapability)
+            }
+            if checkedAskSendObserved {
+                askError = String(localized: askHostNeedsUpdate
+                    ? "Update the host serving Global Ask to use checked sends."
+                    : "Waiting for Global Ask’s runtime status. Check the connection and try again.")
+                return false
+            }
+        }
         do {
-            if askAgent != agent {
+            if runtimeID == nil, askAgent != agent {
                 askAgent = try await client.selectAskAgent(agent)
                 let snapshot = try await client.listAskConversations()
                 askConversations = snapshot.conversations
                 activeAskConversationID = snapshot.active?.id
             }
-            let provider = TendAskProvider(rawValue: agent)
-            let apiKey = provider.flatMap { TendProviderCredentialStore.key(for: $0) }
-            let entry = try await client.sendAsk(prompt, agent: agent, apiKey: apiKey)
+            let apiKey = AskProviderStore.shared.keyForTurn(providerID: agent)
+            let entry = try await client.sendAsk(
+                prompt, agent: agent, apiKey: apiKey, runtimeID: runtimeID, conversationID: conversationID
+            )
             askEntries.removeAll { $0.id == entry.id }
             askEntries.insert(entry, at: 0)
             if let snapshot = try? await client.listAskConversations() {
@@ -1633,7 +1874,7 @@ final class AppModel: ObservableObject {
     }
 
     func enableAsk() async {
-        guard !isEnablingAsk else { return }
+        guard !isEnablingAsk, !askUsesSnapshots else { return }
         isEnablingAsk = true
         askError = nil
         defer { isEnablingAsk = false }
@@ -1907,9 +2148,13 @@ final class AppModel: ObservableObject {
         await refreshFoldedQuestions(force: false)
     }
 
-    /// The hosts whose messages differ between two mailbox reads.
+    /// The hosts whose messages differ between two mailbox reads. Only the
+    /// requests count: `routePane` is whichever pane the read went through,
+    /// and its title and command change with the agent working there, which
+    /// says nothing about the host's queue (and asked for a re-read of it).
     static func changedHosts(_ old: [TendOperatorMessage], _ new: [TendOperatorMessage]) -> Set<TendFleetHostIdentity> {
-        let before = Dictionary(grouping: old, by: \.host), after = Dictionary(grouping: new, by: \.host)
+        let before = Dictionary(grouping: old, by: \.host).mapValues { $0.map(\.request) }
+        let after = Dictionary(grouping: new, by: \.host).mapValues { $0.map(\.request) }
         return Set(before.keys).union(after.keys).filter { before[$0] != after[$0] }
     }
 
@@ -2111,7 +2356,11 @@ final class AppModel: ObservableObject {
         hostRegistrationError = nil
         defer { isRegisteringHost = false }
         do {
-            var arguments = ["host", "add", alias, ssh, "--mode", request.mode, "--connect", request.connect]
+            let config = try await client.readDaemonConfig()
+            var arguments = [
+                "--config", config.path, "host", "add", alias, ssh,
+                "--mode", request.mode, "--connect", request.connect,
+            ]
             let tendPath = request.tendPath.trimmingCharacters(in: .whitespacesAndNewlines)
             arguments += ["--tend-path", tendPath.isEmpty ? "tend" : tendPath]
             if let socket = request.remoteSocket?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -2325,12 +2574,18 @@ final class AppModel: ObservableObject {
     }
 
     func terminateSelectedSession() {
-        guard isConnected, let selectedSessionID, !isTerminatingSession else { return }
+        guard let selectedSessionID else { return }
+        terminateSession(id: selectedSessionID)
+    }
+
+    func terminateSession(id: String) {
+        guard isConnected, !isTerminatingSession,
+              sessions.contains(where: { $0.id == id && !$0.exited }) else { return }
         isTerminatingSession = true
         Task {
             defer { isTerminatingSession = false }
             do {
-                try await client.terminateSession(id: selectedSessionID)
+                try await client.terminateSession(id: id)
                 await refresh()
             } catch {
                 TendLog.app.error(
@@ -2418,13 +2673,85 @@ struct TendTemplateChoice: Equatable {
 }
 
 /// Full refresh requests that arrived while another refresh held the slot.
+/// Orders reads of one source that race: each takes a token when it starts,
+/// and a result applies only if no read that started later has applied.
+struct TendReadFence {
+    private var started: UInt64 = 0
+    private var applied: UInt64 = 0
+
+    mutating func begin() -> UInt64 {
+        started &+= 1
+        return started
+    }
+
+    /// Whether the read that took `token` may apply; records it if so.
+    mutating func adopt(_ token: UInt64) -> Bool {
+        guard token > applied else { return false }
+        applied = token
+        return true
+    }
+}
+
+/// Which reads a reconciliation turn leaves to a live push stream.
+struct TendStreamedReads: Equatable {
+    let fleet: Bool
+    let ask: Bool
+    let pipeline: Bool
+
+    /// `fleet`: the Fleet stream is live with per-host stamps and the last
+    /// whole read is recent and succeeded. Only a `light` (reconciliation)
+    /// refresh skips anything.
+    init(light: Bool, fleet: Bool, ask: Bool, pipeline: Bool) {
+        self.fleet = light && fleet
+        self.ask = light && ask
+        self.pipeline = light && pipeline
+    }
+}
+
+/// Whether a push stream is acknowledged and still open. A late ack of an
+/// attempt that already ended cannot mark a newer one live.
+struct TendStreamLiveness {
+    private var attempt: UInt64 = 0
+    private var liveAttempt: UInt64?
+
+    var live: Bool { liveAttempt != nil }
+
+    mutating func opened() -> UInt64 {
+        attempt &+= 1
+        liveAttempt = nil
+        return attempt
+    }
+
+    /// The attempt's ack arrived; false when it is no longer the current one.
+    mutating func ready(_ ready: UInt64) -> Bool {
+        guard ready == attempt else { return false }
+        liveAttempt = ready
+        return true
+    }
+
+    mutating func ended(_ ended: UInt64) {
+        guard ended == attempt else { return }
+        attempt &+= 1
+        liveAttempt = nil
+    }
+
+    mutating func reset() {
+        attempt &+= 1
+        liveAttempt = nil
+    }
+}
+
 private struct PendingFullRefresh {
     /// `nil` applies the result whatever the connection generation; a
     /// generation-scoped request is dropped if the connection moved on.
     var generation: UInt64?
+    /// Only a reconciliation turn asked: reads a live stream already
+    /// carries may be skipped. Any other request makes it a full read.
+    var light = false
     var waiters: [CheckedContinuation<Void, Never>] = []
 
-    mutating func merge(generation other: UInt64?) {
+    mutating func merge(generation other: UInt64?, light otherLight: Bool = false) {
+        light = light && otherLight
         guard let current = generation, let other else {
             generation = nil
             return

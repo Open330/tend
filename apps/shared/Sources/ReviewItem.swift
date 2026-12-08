@@ -6,6 +6,7 @@ import Foundation
 
 enum TendReviewDisposition: String, Sendable {
     case accepted, returned, withdrawn
+    case acceptIncomplete = "accept_without_complete_patch"
 }
 
 /// An explicit request that one result be looked at (`tend review`).
@@ -59,16 +60,78 @@ struct TendReviewItem: Decodable, Hashable, Identifiable, Sendable {
     /// What tendd ran itself (the Work's declared checks) before the item
     /// reached the person; nil when it ran nothing.
     var verification: TendVerification? = nil
+    var patchIncomplete: String? = nil
+    /// What accepting this result did to its task (`work_accept_done_v1`):
+    /// nil from an older daemon or for a result that names no task.
+    var workClose: WorkClose? = nil
+
+    struct WorkClose: Decodable, Hashable, Sendable {
+        /// `pending`, `done` or `left_open`.
+        let state: String
+        let reason: String?
+
+        var isDone: Bool { state == "done" }
+    }
 
     struct Disposition: Decodable, Hashable, Sendable {
         let kind: String
         let by: Actor
         let at: String
         let note: String?
+        /// The patch Accept bound on the owning host: nil from an older
+        /// daemon, for a decision other than Accept, or one with no task.
+        var acceptedPatch: AcceptedPatch? = nil
+
+        enum CodingKeys: String, CodingKey {
+            case kind, by, at, note
+            case acceptedPatch = "accepted_patch"
+        }
+
+        init(kind: String, by: Actor, at: String, note: String?, acceptedPatch: AcceptedPatch? = nil) {
+            self.kind = kind
+            self.by = by
+            self.at = at
+            self.note = note
+            self.acceptedPatch = acceptedPatch
+        }
+
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            kind = try values.decode(String.self, forKey: .kind)
+            by = try values.decode(Actor.self, forKey: .by)
+            at = try values.decode(String.self, forKey: .at)
+            note = try values.decodeIfPresent(String.self, forKey: .note)
+            // A binding this app cannot read leaves the decision readable.
+            acceptedPatch = try? values.decodeIfPresent(AcceptedPatch.self, forKey: .acceptedPatch)
+        }
+    }
+
+    /// What Accept bound (`accepted_patch`): the filed patch's digest and the
+    /// result generation, or, without a complete patch, the reason given.
+    struct AcceptedPatch: Decodable, Hashable, Sendable {
+        var digest: String?
+        var generation: UInt64?
+        var incomplete: String?
+
+        /// "Patch ab12cd34ef56 · result 2" for the finish row; nil when
+        /// nothing was bound.
+        var shortLabel: String? {
+            if let digest, !digest.isEmpty {
+                let short = String(digest.prefix(12))
+                return generation.map { String(localized: "Patch \(short) · result \($0)") }
+                    ?? String(localized: "Patch \(short)")
+            }
+            if incomplete != nil {
+                return String(localized: "Accepted without a complete patch")
+            }
+            return nil
+        }
     }
 
     enum CodingKeys: String, CodingKey {
         case id, target, generation, summary, anchor, decision, disposition, verification
+        case patchIncomplete = "patch_incomplete"
+        case workClose = "work_close"
         case requestedAt = "requested_at"
         case requestedBy = "requested_by"
         case idempotencyKey = "idempotency_key"
@@ -89,6 +152,33 @@ struct TendReviewItem: Decodable, Hashable, Identifiable, Sendable {
         // A verification record this app cannot read leaves the item
         // visible, without its checks.
         verification = (try? values.decodeIfPresent(TendLenient<TendVerification>.self, forKey: .verification))?.value
+        patchIncomplete = try? values.decodeIfPresent(String.self, forKey: .patchIncomplete)
+        workClose = try? values.decodeIfPresent(WorkClose.self, forKey: .workClose)
+    }
+
+    /// A Home action stored in the legacy review format. Its key distinguishes
+    /// an acknowledgement or a pane reply from a result decision.
+    enum HomeAction: Equatable, Sendable {
+        case looksGood, sentBack, answered
+
+        static let reviewedPrefix = "home:"
+        static let feedbackPrefix = "home-sendback:"
+        static let answerPrefix = "home-answer:"
+
+        static func of(key: String?) -> Self? {
+            guard let key else { return nil }
+            if key.hasPrefix(Self.reviewedPrefix) { return .looksGood }
+            if key.hasPrefix(Self.feedbackPrefix) { return .sentBack }
+            if key.hasPrefix(Self.answerPrefix) { return .answered }
+            return nil
+        }
+    }
+
+    var homeAction: HomeAction? {
+        if disposition?.kind == "withdrawn", disposition?.note == "Marked reviewed in Older." {
+            return .looksGood
+        }
+        return HomeAction.of(key: idempotencyKey)
     }
 
     /// Who asked, as they declared it (not verified).

@@ -44,11 +44,13 @@ use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::broadcast;
 
 mod binary_watch;
+mod dashboard_task_start;
 #[cfg(feature = "aas")]
 mod swap_runner;
 #[cfg(not(feature = "aas"))]
 #[path = "swap_runner_off.rs"]
 mod swap_runner;
+mod turn_results;
 use swap_runner::{open_swap_service, run_swap_operation, DaemonSwap};
 mod agent_start_in_process;
 mod fleet_manager;
@@ -64,6 +66,7 @@ mod automation_engine;
 use automation_engine::spawn_automation_task;
 mod collaboration_waker;
 use collaboration_waker::spawn_collaboration_waker_task;
+mod start_choices;
 
 /// Inactivity window before a stopped agent is evicted from the in-memory store.
 const STOPPED_AGENT_TTL_MINUTES: i64 = 60;
@@ -350,16 +353,23 @@ async fn run() -> Result<()> {
     let automation = build_automation(&cfg, config_path.clone());
     let pipeline_runs = PipelineRunStore::load(paths::default_pipeline_run_file())
         .context("loading durable pipeline Runs")?;
-    // One review store for IPC and the dashboard's decision queue.
-    let reviews = build_reviews();
-    // A result filed with its completion that a crash interrupted: finish
-    // it before IPC or the reconciler can touch the alias.
-    recover_completions(&pipeline_runs, &reviews, owns_data_dir).await;
     // One Work store for IPC (the backlog) and the dashboard, so a save
     // from either never drops the other's records.
     let work_store = Arc::new(tokio::sync::Mutex::new(
         tend::dashboard::work_store::WorkStore::load(paths::default_dashboard_work_file()),
     ));
+    // One review store for IPC and the dashboard's decision queue.
+    let reviews = build_reviews().with_work_store(work_store.clone());
+    // A result filed with its completion that a crash interrupted: finish
+    // it before IPC or the reconciler can touch the alias.
+    recover_completions(&pipeline_runs, &reviews, owns_data_dir).await;
+    // A task whose result was accepted before a crash closed it: close it
+    // now (`work_accept_done_v1`). Same rule as the completions above.
+    if owns_data_dir {
+        for item in tend::work_accept::settle(&reviews, &work_store, Some(&pipeline_runs)).await {
+            tracing::info!(item = %item.id, close = ?item.work_close, "finished closing an accepted task");
+        }
+    }
 
     // The set of backends this daemon observes simultaneously — tmux + herdr
     // during a migration (see `docs/MULTI_HOST.md`). Resolution honors
@@ -502,6 +512,18 @@ async fn run() -> Result<()> {
         backends.clone(),
         &shutdown_tx,
     );
+    let turn_result_handle = turn_results::spawn_turn_result_task(
+        store.clone(),
+        reviews.clone(),
+        work_store.clone(),
+        &shutdown_tx,
+    );
+    let start_choice_handle = start_choices::spawn_start_choice_task(
+        &cfg,
+        collaboration.clone(),
+        socket.clone(),
+        &shutdown_tx,
+    );
     let pipeline_state_handle =
         spawn_pipeline_state_task(pipeline_runs.clone(), store.clone(), &shutdown_tx);
     // Daemon-owned swap jobs: automation swaps and `tend swap` requests
@@ -579,6 +601,34 @@ async fn run() -> Result<()> {
         tracing::info!("desktop notifier enabled");
     }
 
+    let work_queue =
+        tend::work_queue::WorkQueueStore::load(tend::work_queue::default_work_queue_file());
+    let home_sources = tend::home_board::HomeSources::new(
+        Some(pipeline_runs.clone()),
+        Some(automation.clone()),
+        Some(swap_jobs.clone()),
+        Some(work_store.clone()),
+    )
+    .with_schedule(work_queue.clone())
+    .with_stale_after_days(cfg.review.stale_after_days)
+    .with_later_store(if owns_data_dir {
+        paths::data_dir().map(|dir| dir.join("tend").join("later.json"))
+    } else {
+        Some(socket.with_extension("later.json"))
+    })
+    .map_err(anyhow::Error::msg)?;
+    let local_home = tend::dashboard::AppState::new(
+        store.clone(),
+        Arc::new(dash_cfg.clone()),
+        Arc::new(PaneCache::new(dash_cfg.pane_cache_ttl)),
+        sessions.clone(),
+    )
+    .with_collaboration(collaboration.clone())
+    .with_backends(backends.clone())
+    .with_reviews(reviews.clone())
+    .with_fleet(Some(fleet_runtime.clone()))
+    .with_home_sources(home_sources.clone());
+
     // HTTP dashboard. A bind failure is non-fatal to unix-socket IPC.
     if dash_cfg.enabled {
         let dash_cfg = Arc::new(dash_cfg);
@@ -619,17 +669,17 @@ async fn run() -> Result<()> {
             session_activity_path: dashboard_session_activity_path,
             work_store_path: paths::default_dashboard_work_file(),
             work_store: Some(work_store.clone()),
+            socket_path: Some(socket.clone()),
             reviews: Some(reviews.clone()),
             decision_audit_path: paths::data_dir()
                 .map(|dir| dir.join("tend").join("dashboard-decisions.jsonl")),
             stats_config: dashboard_stats_config,
             fleet: Some(fleet_runtime.clone()),
-            home: Some(tend::home_board::HomeSources::new(
-                Some(pipeline_runs.clone()),
-                Some(automation.clone()),
-                Some(swap_jobs.clone()),
-                Some(work_store.clone()),
+            task_launcher: Some(dashboard_task_start::launcher(
+                Arc::new(cfg.clone()),
+                socket.clone(),
             )),
+            home: Some(home_sources),
             bound_link: local_dashboard.then(|| dashboard_url.clone()),
         };
         tokio::spawn(async move {
@@ -671,6 +721,7 @@ async fn run() -> Result<()> {
     let mux_snapshot_handle =
         spawn_mux_snapshot_task(&cfg.snapshot, Arc::clone(&mux_snapshots), &shutdown_tx);
     let server = Server::new(socket.clone(), store)
+        .with_home_state(local_home)
         .with_backend(ipc_backend)
         // The full observed set, so control methods (`send_prompt`,
         // `capture`) resolve the backend per pane-id namespace. `backends`
@@ -689,10 +740,7 @@ async fn run() -> Result<()> {
         .with_pipeline_runs(pipeline_runs.clone())
         .with_reviews(reviews)
         .with_work_store(work_store)
-        .with_work_queue(
-            tend::work_queue::WorkQueueStore::load(tend::work_queue::default_work_queue_file()),
-            cfg.work_queue.max_busy_agents,
-        )
+        .with_work_queue(work_queue, cfg.work_queue.max_busy_agents)
         .with_mux_snapshots(mux_snapshots) // WS-F: snapshot
         .with_swap(Some(swap_jobs))
         .with_restart_controller(Arc::clone(&restart));
@@ -776,6 +824,8 @@ async fn run() -> Result<()> {
     await_shutdown_task("history compaction", history_compaction_handle).await;
     await_shutdown_task("activity compaction", activity_compaction_handle).await;
     await_shutdown_task("collaboration waker", collaboration_waker_handle).await;
+    await_shutdown_task("start answers", start_choice_handle).await;
+    await_shutdown_task("turn results", Some(turn_result_handle)).await;
     await_shutdown_task("automation", Some(automation_handle)).await;
     await_shutdown_task("pipeline reconciler", Some(pipeline_reconciler_handle)).await;
     await_shutdown_task("pipeline state projection", Some(pipeline_state_handle)).await;
@@ -1759,6 +1809,9 @@ fn spawn_reconciler_task(
     .with_paneless_max_live(cfg.reconciler.paneless_max_live_rows)
     .with_codex_sessions_root(codex_sessions_root.clone())
     .with_copilot_home(copilot_home.clone())
+    .with_pane_output_reader(std::sync::Arc::new(
+        tend::reconcile::tmux_pane_output_fingerprint,
+    ))
     .with_agent_directory(agent_directory);
     let shutdown_rx = shutdown_tx.subscribe();
     let handle = tokio::spawn(runner.run(shutdown_rx));
@@ -1985,6 +2038,50 @@ async fn hydrate_state(cfg: &Config, store: &tend::SharedStore) {
     store.hydrate(initial).await;
 }
 
+/// An idle row for `pane`, rebuilt from its newest prompt in the history.
+fn history_candidate(entry: tend::HistoryEntry, pane: &tend::tmux::PaneInfo) -> tend::Agent {
+    tend::Agent {
+        ask_origin: None,
+        kind: entry.kind,
+        session_id: entry.session_id,
+        surface: None,
+        pane: Some(pane.pane_id.clone()),
+        tmux_socket: pane.socket.clone(),
+        tmux_session: Some(pane.session.clone()),
+        cwd: entry.cwd,
+        pid: None,
+        workload: tend::WorkloadSummary::default(),
+        subagents: Vec::new(),
+        state: tend::AgentState::Idle,
+        last_prompt: Some(entry.prompt),
+        last_prompt_at: Some(entry.at),
+        last_response: None,
+        recap: None,
+        ai_title: None,
+        pending_command: None,
+        last_notification: None,
+        model: entry.model,
+        context_used_pct: None,
+        cost_usd: None,
+        rate_limit_5h_pct: None,
+        rate_limit_5h_resets_at: None,
+        rate_limit_7d_pct: None,
+        rate_limit_7d_resets_at: None,
+        rate_limited_until: None,
+        rate_limit_scope: None,
+        rate_limit_source: None,
+        state_source: None,
+        started_at: entry.at,
+        last_activity_at: entry.at,
+        state_entered_at: entry.at,
+        last_prompt_origin: None,
+        last_event_at: None,
+        last_response_at: None,
+        awaiting_reply: None,
+        working_unverified_since: None,
+    }
+}
+
 /// Bridge `prompts.ndjson` into the live registry on startup.
 ///
 /// `state.json` is the authoritative restart-recovery surface, but the
@@ -2076,45 +2173,7 @@ async fn enrich_from_history(
         {
             continue;
         }
-        candidates.push(tend::Agent {
-            ask_origin: None,
-            kind: entry.kind,
-            session_id: entry.session_id,
-            surface: None,
-            pane: Some(pane.pane_id.clone()),
-            tmux_socket: pane.socket.clone(),
-            tmux_session: Some(pane.session.clone()),
-            cwd: entry.cwd,
-            pid: None,
-            workload: tend::WorkloadSummary::default(),
-            subagents: Vec::new(),
-            state: tend::AgentState::Idle,
-            last_prompt: Some(entry.prompt),
-            last_prompt_at: Some(entry.at),
-            last_response: None,
-            recap: None,
-            ai_title: None,
-            pending_command: None,
-            last_notification: None,
-            model: entry.model,
-            context_used_pct: None,
-            cost_usd: None,
-            rate_limit_5h_pct: None,
-            rate_limit_5h_resets_at: None,
-            rate_limit_7d_pct: None,
-            rate_limit_7d_resets_at: None,
-            rate_limited_until: None,
-            rate_limit_scope: None,
-            rate_limit_source: None,
-            state_source: None,
-            started_at: entry.at,
-            last_activity_at: entry.at,
-            state_entered_at: entry.at,
-            last_prompt_origin: None,
-            last_event_at: None,
-            last_response_at: None,
-            awaiting_reply: None,
-        });
+        candidates.push(history_candidate(entry, pane));
     }
 
     let inserted = store.seed_if_absent(candidates).await;

@@ -12,6 +12,141 @@ fn field<T: serde::de::DeserializeOwned>(
 }
 
 impl Client {
+    /// Fleet-wide Your turn for the local operator.
+    pub async fn home_turn(&self) -> Result<serde_json::Value, RuntimeError> {
+        self.read_home_turn(false).await
+    }
+
+    /// The expanded operator status includes a one-line title for each card.
+    pub async fn home_turn_details(&self) -> Result<serde_json::Value, RuntimeError> {
+        self.read_home_turn(true).await
+    }
+
+    async fn read_home_turn(&self, details: bool) -> Result<serde_json::Value, RuntimeError> {
+        let request = serde_json::json!({"protocol": PROTOCOL_VERSION, "kind": "home_turn", "details": details});
+        let response = self
+            .call_with_timeout(&request, Duration::from_secs(9))
+            .await?;
+        if !response["ok"].as_bool().unwrap_or(false) {
+            return Err(super::response_error(&response));
+        }
+        field(&response, "home_turn")
+    }
+
+    pub async fn home_why(
+        &self,
+        hosts: Option<&[String]>,
+    ) -> Result<serde_json::Value, RuntimeError> {
+        let request =
+            serde_json::json!({"protocol": PROTOCOL_VERSION, "kind": "home_why", "hosts": hosts});
+        self.older_response(&request, "home_turn", Duration::from_secs(35))
+            .await
+    }
+
+    pub async fn home_older(
+        &self,
+        request: &crate::collaboration::older::Request,
+    ) -> Result<crate::collaboration::older::Outcome, RuntimeError> {
+        let request = serde_json::json!({
+            "protocol": PROTOCOL_VERSION, "kind": "home_older", "surface": "cli",
+            "request": request,
+        });
+        self.older_response(&request, "home_older", Duration::from_secs(35))
+            .await
+    }
+
+    pub async fn home_triage(
+        &self,
+        batch: &crate::home_board::triage::Batch,
+    ) -> Result<Vec<crate::home_board::triage::Receipt>, RuntimeError> {
+        let request = serde_json::json!({"protocol": PROTOCOL_VERSION, "kind": "home_triage", "request": batch});
+        self.older_response(&request, "home_triage", Duration::from_secs(35))
+            .await
+    }
+
+    /// Dismiss seen: preview, dismiss exactly the rows shown, or undo.
+    pub async fn home_dismiss_seen(
+        &self,
+        request: &crate::home_board::dismiss::Request,
+    ) -> Result<crate::home_board::dismiss::Outcome, RuntimeError> {
+        let request = serde_json::json!({"protocol": PROTOCOL_VERSION, "kind": "home_dismiss_seen", "request": request});
+        self.older_response(&request, "home_dismiss_seen", Duration::from_secs(35))
+            .await
+    }
+
+    pub async fn home_outside(
+        &self,
+        change: &crate::collaboration::outside::Change,
+    ) -> Result<(), RuntimeError> {
+        let request = serde_json::json!({"protocol": PROTOCOL_VERSION, "kind": "home_outside", "request": change});
+        self.waiting_response(&request).await
+    }
+
+    pub async fn decision_outside(
+        &self,
+        action: &crate::collaboration::outside::OnHost,
+    ) -> Result<(), RuntimeError> {
+        let request = serde_json::json!({"protocol": PROTOCOL_VERSION, "kind": "decision_outside", "action": action});
+        self.waiting_response(&request).await
+    }
+
+    async fn waiting_response(&self, request: &serde_json::Value) -> Result<(), RuntimeError> {
+        let response = self
+            .call_with_timeout(request, Duration::from_secs(35))
+            .await?;
+        if response["ok"] == true {
+            Ok(())
+        } else {
+            Err(super::response_error(&response))
+        }
+    }
+
+    pub async fn decision_older(
+        &self,
+        action: &crate::collaboration::older::OnHost,
+    ) -> Result<Vec<crate::collaboration::older::Receipt>, RuntimeError> {
+        let request = serde_json::json!({
+            "protocol": PROTOCOL_VERSION, "kind": "decision_older", "action": action,
+        });
+        self.older_response(&request, "decision_older", Duration::from_secs(9))
+            .await
+    }
+
+    async fn older_response<T: serde::de::DeserializeOwned>(
+        &self,
+        request: &serde_json::Value,
+        name: &str,
+        timeout: Duration,
+    ) -> Result<T, RuntimeError> {
+        let response = self.call_with_timeout(request, timeout).await?;
+        if !response["ok"].as_bool().unwrap_or(false) {
+            return Err(super::response_error(&response));
+        }
+        field(&response, name)
+    }
+
+    /// Store a deferral for the card revision the local operator read.
+    pub async fn home_later(
+        &self,
+        id: &str,
+        revision: &str,
+        choice: Option<&str>,
+        tomorrow: Option<&str>,
+    ) -> Result<(), RuntimeError> {
+        let request = serde_json::json!({
+            "protocol": PROTOCOL_VERSION, "kind": "home_later",
+            "request": {"id": id, "revision": revision, "choice": choice, "tomorrow": tomorrow},
+        });
+        let response = self
+            .call_with_timeout(&request, Duration::from_secs(9))
+            .await?;
+        if response["ok"].as_bool().unwrap_or(false) {
+            Ok(())
+        } else {
+            Err(super::response_error(&response))
+        }
+    }
+
     /// Record a claim that a result needs review. Requires `review_items_v1`.
     pub async fn review_create(&self, review: &NewReview) -> Result<ReviewItem, RuntimeError> {
         let req = serde_json::json!({
@@ -27,6 +162,48 @@ impl Client {
             return Err(super::response_error(&response));
         }
         field(&response, "review_item")
+    }
+
+    /// Open one result held by this daemon. The Fleet controller handles
+    /// host routing before handing off the ID to the source relay.
+    pub async fn review_evidence_diff(
+        &self,
+        review_id: &str,
+    ) -> Result<crate::review_evidence::ReviewEvidenceDiff, RuntimeError> {
+        let req = serde_json::json!({
+            "protocol": PROTOCOL_VERSION,
+            "kind": "review_evidence_diff",
+            "review_id": review_id,
+        });
+        let response = self.call_with_timeout(&req, Duration::from_secs(5)).await?;
+        if !response["ok"].as_bool().unwrap_or(false) {
+            return Err(super::response_error(&response));
+        }
+        field(&response, "review_evidence_diff")
+    }
+
+    pub async fn review_submission_check(
+        &self,
+        check: &crate::decision::ReviewSubmissionCheck,
+    ) -> Result<serde_json::Value, RuntimeError> {
+        let request = serde_json::json!({
+            "protocol": PROTOCOL_VERSION, "kind": "review_submission_check", "check": check,
+        });
+        field(
+            &self.call_checked(&request).await?,
+            "review_submission_check",
+        )
+    }
+
+    pub async fn start_recovery(
+        &self,
+        recovery: &crate::collaboration::start_failed::StartRecovery,
+        target: &crate::NodeId,
+    ) -> Result<crate::collaboration::CollaborationRequest, RuntimeError> {
+        let request = serde_json::json!({
+            "protocol": PROTOCOL_VERSION, "kind": "start_recovery", "recovery": recovery, "target": target,
+        });
+        field(&self.call_checked(&request).await?, "collaboration_request")
     }
 
     pub async fn review_get(&self, id: &str) -> Result<ReviewItem, RuntimeError> {
@@ -96,7 +273,7 @@ impl Client {
     pub async fn review_dispose(
         &self,
         id: &str,
-        disposition: DispositionKind,
+        disposition: impl Into<crate::review::ReviewAction>,
         by: &ReviewActor,
         note: Option<&str>,
     ) -> Result<ReviewItem, RuntimeError> {
@@ -104,9 +281,33 @@ impl Client {
             "protocol": PROTOCOL_VERSION,
             "kind": "review_dispose",
             "id": id,
-            "disposition": disposition,
+            "disposition": disposition.into(),
             "by": by,
             "note": note,
+        });
+        field(&self.call_checked(&req).await?, "review_item")
+    }
+
+    /// [`Self::review_dispose`] under a person's client key, checked in the
+    /// store's transaction (`decision_submission_v1`).
+    pub async fn review_dispose_submitted(
+        &self,
+        id: &str,
+        disposition: impl Into<crate::review::ReviewAction>,
+        by: &ReviewActor,
+        note: Option<&str>,
+        generation: Option<u64>,
+        submission: &crate::decision::Submission,
+    ) -> Result<ReviewItem, RuntimeError> {
+        let req = serde_json::json!({
+            "protocol": PROTOCOL_VERSION,
+            "kind": "review_dispose_submitted",
+            "id": id,
+            "disposition": disposition.into(),
+            "by": by,
+            "note": note,
+            "generation": generation,
+            "submission": submission,
         });
         field(&self.call_checked(&req).await?, "review_item")
     }
@@ -364,7 +565,12 @@ impl Client {
             }
         }
         let note = crate::review::decision_note(request.option.as_deref(), request.note.as_deref());
-        if before.decided_as(request.disposition, note.as_deref()) {
+        if let Some(submission) = &request.submission {
+            return self
+                .review_dispose_under(request, &before, note.as_deref(), submission)
+                .await;
+        }
+        if before.decided_as(request.disposition.kind(), note.as_deref()) {
             return Ok(Outcome::Recorded {
                 item: Box::new(before),
                 replay: true,
@@ -372,6 +578,7 @@ impl Client {
         }
         if let Some(existing) = &before.disposition {
             return Ok(Outcome::Conflict {
+                item: None,
                 message: format!(
                     "review {} is already {}",
                     request.id,
@@ -404,30 +611,171 @@ impl Client {
                 request.id, after.id
             )));
         }
-        Ok(if after.decided_as(request.disposition, note.as_deref()) {
-            // The same decision by someone else won the race: a replay of
-            // theirs, not a new one in this person's name.
-            let replay = after
-                .disposition
-                .as_ref()
-                .is_some_and(|existing| existing.by != by);
-            Outcome::Recorded {
-                item: Box::new(after),
-                replay,
+        Ok(
+            if after.decided_as(request.disposition.kind(), note.as_deref()) {
+                // The same decision by someone else won the race: a replay of
+                // theirs, not a new one in this person's name.
+                let replay = after
+                    .disposition
+                    .as_ref()
+                    .is_some_and(|existing| existing.by != by);
+                Outcome::Recorded {
+                    item: Box::new(after),
+                    replay,
+                }
+            } else {
+                Outcome::Conflict {
+                    item: None,
+                    message: match &after.disposition {
+                        Some(existing) => {
+                            format!(
+                                "review {} is already {}",
+                                request.id,
+                                existing.kind.as_str()
+                            )
+                        }
+                        None => format!("review {} was not decided", request.id),
+                    },
+                }
+            },
+        )
+    }
+}
+
+impl Client {
+    /// The relay's side of a keyed review decision: the store checks the
+    /// generation and the key itself; what it holds after is the answer.
+    async fn review_dispose_under(
+        &self,
+        request: &crate::fleet::FleetReviewDispose,
+        before: &ReviewItem,
+        note: Option<&str>,
+        submission: &crate::decision::Submission,
+    ) -> Result<crate::fleet::FleetReviewOutcome, RuntimeError> {
+        use crate::fleet::FleetReviewOutcome as Outcome;
+        let by = ReviewActor {
+            kind: crate::review::ActorKind::User,
+            label: Some(request.by.clone()),
+        };
+        match self
+            .review_dispose_submitted(
+                &request.id,
+                request.disposition,
+                &by,
+                note,
+                request.generation,
+                submission,
+            )
+            .await
+        {
+            Ok(item) if item.id == request.id => Ok(Outcome::Recorded {
+                replay: before.disposition.is_some(),
+                item: Box::new(item),
+            }),
+            Ok(item) => Err(RuntimeError::Daemon(format!(
+                "asked to decide review {} and got {}",
+                request.id, item.id
+            ))),
+            Err(RuntimeError::Daemon(message)) if message.contains("invalid review request") => {
+                Ok(Outcome::Invalid { message })
             }
-        } else {
-            Outcome::Conflict {
-                message: match &after.disposition {
-                    Some(existing) => {
-                        format!(
-                            "review {} is already {}",
-                            request.id,
-                            existing.kind.as_str()
-                        )
-                    }
-                    None => format!("review {} was not decided", request.id),
-                },
+            Err(RuntimeError::Daemon(message)) if message.contains(" is generation ") => {
+                Ok(Outcome::Changed {
+                    message,
+                    generation: before.generation,
+                })
             }
-        })
+            Err(RuntimeError::Daemon(message)) if message.contains("is already") => {
+                let item = self.review_get(&request.id).await.ok().map(Box::new);
+                Ok(Outcome::Conflict { message, item })
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Record that the person saw the FYI `request_id`, from `surface`
+    /// (`collaboration_fyi_v1`). Refused on a decision.
+    pub async fn decision_seen(
+        &self,
+        request_id: &str,
+        surface: &str,
+    ) -> Result<crate::collaboration::fyi::SeenOutcome, RuntimeError> {
+        let req = serde_json::json!({
+            "protocol": PROTOCOL_VERSION,
+            "kind": "decision_seen",
+            "request_id": request_id,
+            "origin": crate::decision_queue::operator_origin(),
+            "by_label": surface,
+        });
+        field(&self.call_checked(&req).await?, "decision_seen")
+    }
+
+    /// Seen for `request_id` on Fleet host `host`, as the person.
+    pub async fn decision_seen_on_host(
+        &self,
+        host: &str,
+        request_id: &str,
+    ) -> Result<crate::collaboration::fyi::SeenOutcome, RuntimeError> {
+        let req = serde_json::json!({
+            "protocol": PROTOCOL_VERSION,
+            "kind": "decision_seen_on_host",
+            "host": host,
+            "request_id": request_id,
+            "origin": crate::decision_queue::operator_origin(),
+        });
+        field(&self.call_on_host(&req).await?, "decision_seen")
+    }
+
+    /// Apply a Fleet Seen on this host, as the operator, recording where it
+    /// came from in the collaboration audit.
+    pub async fn decision_seen_from_fleet(
+        &self,
+        seen: &crate::fleet::FleetDecisionSeen,
+    ) -> Result<crate::collaboration::fyi::SeenOutcome, RuntimeError> {
+        let req = serde_json::json!({
+            "protocol": PROTOCOL_VERSION,
+            "kind": "fleet_decision_seen",
+            "request_id": seen.id,
+            "origin": crate::decision_queue::operator_origin(),
+            "by_label": seen.surface,
+            "actor": seen.actor,
+            "via_fleet": crate::collaboration_audit::FleetVia {
+                controller: seen.controller.clone(),
+                actor: seen.actor.clone(),
+                surface: seen.surface.clone(),
+            },
+        });
+        field(&self.call_checked(&req).await?, "decision_seen")
+    }
+}
+
+impl Client {
+    /// Open the Your turn item for a task that did not start
+    /// (`start_failed_card_v1`).
+    pub async fn start_failed(
+        &self,
+        report: &crate::collaboration::start_failed::StartFailureReport,
+    ) -> Result<(), RuntimeError> {
+        let req = serde_json::json!({
+            "protocol": PROTOCOL_VERSION,
+            "kind": "start_failed",
+            "report": report,
+        });
+        self.call_checked(&req).await.map(|_| ())
+    }
+
+    /// The task's agent started: close its "did not start" item.
+    pub async fn start_settled(
+        &self,
+        identity: &crate::work::WorkIdentity,
+        attempt: Option<u64>,
+    ) -> Result<(), RuntimeError> {
+        let req = serde_json::json!({
+            "protocol": PROTOCOL_VERSION,
+            "kind": "start_settled",
+            "identity": identity,
+            "attempt": attempt,
+        });
+        self.call_checked(&req).await.map(|_| ())
     }
 }

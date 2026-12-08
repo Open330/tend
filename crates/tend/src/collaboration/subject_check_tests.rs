@@ -1223,6 +1223,7 @@ async fn close_all_is_refused_while_turned_off() {
 }
 
 #[tokio::test]
+#[allow(clippy::large_stack_arrays)] // a few whole requests, once
 async fn close_all_closes_exactly_the_list_and_loses_every_race() {
     let store = CollaborationStore::in_memory(CollaborationOptions::default());
     store.set_close_unanswerable(true);
@@ -2528,4 +2529,218 @@ async fn tend_closes_a_question_whose_asker_is_gone_past_the_setting() {
         .await
         .unwrap();
     assert_eq!(off, CloseOutcome::default());
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // A mixed batch exercises the same preview, confirmation and replay.
+async fn older_preview_keeps_live_deadline_and_changed_questions_and_acknowledges_fyi() {
+    use crate::collaboration::{
+        fyi,
+        older::{self, Fence, Kind, OnHost, Status},
+    };
+
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let registry = registry(&[("live", "%33")]).await;
+    let departed = participant("s5", "%5", "default");
+    let keeper = participant("live", "%33", "default");
+    let gone = question(&store, &departed).await;
+    let live = question(&store, &keeper).await;
+    let changed = question(&store, &departed).await;
+    let recovery = Box::pin(console_recovery(&store, 3)).await.1;
+    backdate(&store, &recovery.id, Duration::days(8)).await;
+    let mut due = question(&store, &departed).await;
+    due = get(&store, &due.id).await;
+    due.decision = Some(crate::decision::Decision {
+        deadline: Some(OffsetDateTime::now_utc() + Duration::hours(1)),
+        ..crate::decision::Decision::default()
+    });
+    put(&store, due.clone()).await;
+    let fyi = store
+        .create(
+            keeper.clone(),
+            Participant::console(keeper.room.clone()),
+            NewRequest {
+                kind: RequestKind::Question,
+                human_action: Some(HumanAction::Information),
+                fyi: true,
+                body: "already deployed".into(),
+                ..NewRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    backdate(&store, &fyi.id, Duration::days(8)).await;
+
+    let fence = |request: &CollaborationRequest, kind| Fence {
+        id: request.id.clone(),
+        kind,
+        generation: request.generation(),
+    };
+    let batch = OnHost {
+        node_id: None,
+        items: vec![
+            fence(&gone, Kind::Question),
+            fence(&live, Kind::Question),
+            fence(&due, Kind::Question),
+            fence(&changed, Kind::Question),
+            fence(&fyi, Kind::Fyi),
+            fence(&recovery, Kind::Question),
+        ],
+        confirm: false,
+        actor: "test:older".into(),
+        surface: "cli".into(),
+    };
+    let reviews = crate::review::ReviewStore::in_memory();
+    let read = |confirm| {
+        older::on_host(
+            &store,
+            &registry,
+            &reviews,
+            OnHost {
+                confirm,
+                ..batch.clone()
+            },
+        )
+    };
+    let statuses =
+        |rows: Vec<older::Receipt>| rows.into_iter().map(|row| row.status).collect::<Vec<_>>();
+    assert_eq!(
+        statuses(read(false).await.unwrap()),
+        [
+            Status::Eligible,
+            Status::Kept,
+            Status::Kept,
+            Status::Eligible,
+            Status::Eligible,
+            Status::Kept,
+        ]
+    );
+    assert!(get(&store, &gone.id).await.needs_human_response());
+
+    let mut edited = get(&store, &changed.id).await;
+    edited
+        .updates
+        .push(crate::collaboration::CollaborationUpdate {
+            sequence: 1,
+            author: departed,
+            body: "new evidence".into(),
+            at: OffsetDateTime::now_utc(),
+        });
+    put(&store, edited).await;
+    let expected = [
+        Status::Removed,
+        Status::Kept,
+        Status::Kept,
+        Status::Kept,
+        Status::Removed,
+        Status::Kept,
+    ];
+    assert_eq!(statuses(read(true).await.unwrap()), expected);
+    assert_eq!(
+        statuses(read(true).await.unwrap()),
+        expected,
+        "retry reports the existing receipts"
+    );
+    for id in [&live.id, &due.id, &changed.id, &recovery.id] {
+        assert!(get(&store, id).await.needs_human_response());
+    }
+    let closed = get(&store, &gone.id).await;
+    assert_eq!(closed.reply.unwrap().body, DISMISSED_BODY);
+    assert!(closed.closure.is_some());
+    let seen = get(&store, &fyi.id).await;
+    assert_eq!(seen.reply.unwrap().body, fyi::SEEN_REPLY);
+    assert!(seen.seen.is_some());
+}
+
+#[tokio::test]
+async fn outside_status_is_nonterminal_fenced_and_returns_on_update_date_or_demand() {
+    use crate::collaboration::outside::Plan;
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let sender = participant("outside-asker", "%9", "private");
+    let ask = question(&store, &sender).await;
+    let now = OffsetDateTime::now_utc();
+    let plan = Plan {
+        note: Some("Waiting for the order".into()),
+        recheck_at: now + Duration::days(1),
+    };
+    store
+        .set_waiting_outside(&ask.id, 0, Some(plan.clone()))
+        .await
+        .unwrap();
+    let waiting = get(&store, &ask.id).await;
+    assert!(waiting.needs_human_response());
+    assert!(waiting.waiting_outside(now));
+    assert!(!waiting.waiting_outside(plan.recheck_at));
+    assert!(waiting.reply.is_none());
+    assert!(waiting
+        .updates
+        .last()
+        .unwrap()
+        .body
+        .contains("Waiting for the order"));
+    assert!(store.set_waiting_outside(&ask.id, 0, None).await.is_err());
+    let changed = store
+        .update_request(&sender, &ask.id, "The order arrived".into())
+        .await
+        .unwrap();
+    assert!(changed.waiting_on_you.is_none());
+    store
+        .set_waiting_outside(&ask.id, changed.generation(), Some(plan))
+        .await
+        .unwrap();
+    let marked = get(&store, &ask.id).await;
+    store
+        .set_waiting_outside(&ask.id, marked.generation(), None)
+        .await
+        .unwrap();
+    assert!(get(&store, &ask.id).await.waiting_on_you.is_none());
+}
+
+#[tokio::test]
+async fn outside_recheck_uses_the_chosen_date_thirty_day_limit_or_earlier_deadline() {
+    use crate::collaboration::outside::Plan;
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let sender = participant("outside-dates", "%9", "private");
+    let now = OffsetDateTime::now_utc();
+    for (chosen, deadline) in [
+        (2, None),
+        (100, None),
+        (100, Some(4)),
+        (100, Some(90)),
+        (2, Some(4)),
+    ] {
+        let ask = question(&store, &sender).await;
+        let mut row = get(&store, &ask.id).await;
+        let deadline = deadline.map(|days| now + Duration::days(days));
+        row.decision = Some(crate::decision::Decision {
+            deadline,
+            ..Default::default()
+        });
+        let generation = row.generation();
+        put(&store, row).await;
+        let chosen = now + Duration::days(chosen);
+        store
+            .set_waiting_outside(
+                &ask.id,
+                generation,
+                Some(Plan {
+                    note: None,
+                    recheck_at: chosen,
+                }),
+            )
+            .await
+            .unwrap();
+        let saved = get(&store, &ask.id).await;
+        let update = saved.updates.last().unwrap();
+        let expected = chosen
+            .min(update.at + Duration::days(30))
+            .min(deadline.unwrap_or(chosen));
+        assert_eq!(saved.waiting_on_you.as_ref().unwrap().recheck_at, expected);
+        assert!(update.body.contains(
+            &expected
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap()
+        ));
+        assert!(!saved.waiting_outside(expected));
+    }
 }

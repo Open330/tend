@@ -9,6 +9,20 @@ final class BoardTests: XCTestCase {
         try JSONDecoder().decode(DeviceHome.self, from: Data(json.utf8))
     }
 
+    func testPlannedTaskLinkCarriesItsExactIdentityWithoutCredentials() throws {
+        let record = try JSONDecoder().decode(BacklogRecord.self, from: Data(
+            #"{"workspace":"my workspace","work":"task+1"}"#.utf8
+        ))
+        let origin = try ServerOrigin(parsing: "https://dashboard.example:8443")
+        let link = try XCTUnwrap(record.operatorURL(at: origin))
+        let parts = try XCTUnwrap(URLComponents(url: link, resolvingAgainstBaseURL: false))
+        XCTAssertEqual(parts.host, "dashboard.example")
+        XCTAssertEqual(parts.port, 8443)
+        XCTAssertEqual(parts.path, "/home")
+        XCTAssertNil(parts.query)
+        XCTAssertEqual(parts.percentEncodedFragment, "item=backlog:my%20workspace/task%2B1")
+    }
+
     func testTheRecordedBoardDecodesLaneByLane() throws {
         let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "device-home", withExtension: "json"))
         let board = try JSONDecoder().decode(DeviceHome.self, from: Data(contentsOf: url))
@@ -53,6 +67,48 @@ final class BoardTests: XCTestCase {
         XCTAssertEqual(Lane.board.map(board.listedCount), [2, 2, 2])
         XCTAssertEqual(board.cantAnswerCount, 0)
         XCTAssertFalse(board.yourTurnMayBeMore)
+        // FYI: below Your turn, outside its number.
+        XCTAssertEqual(counts.fyi, 1)
+        XCTAssertEqual(board.fyiCount, 1)
+        XCTAssertEqual(board.fyi.map(\.requestID), ["req_18e87e265b79fd28_2"])
+        XCTAssertTrue(board.fyi.allSatisfy { $0.fyi && $0.decidable && $0.hostIsLocal })
+        XCTAssertFalse(board.decisions.contains { $0.fyi })
+    }
+
+    /// `lanes.fyi` and `counts.fyi`; Your turn and its number are
+    /// decisions only. An in-between tendd that left an FYI in Your turn
+    /// still has it listed under FYI; one nobody can answer stays in Can't
+    /// be answered; an older tendd (no `attention`) has no FYI.
+    func testFYIIsApartFromYourTurnAndItsNumber() throws {
+        let question = { (id: String, extra: String) in
+            #"{"kind": "human_request", "request_id": "\#(id)", "body": "\#(id)", "from_session_id": "s", "from_pane": "%1", "created_at": "2026-11-16T09:59:14Z", "host": "a", "actionable": true\#(extra)}"#
+        }
+        let lanes = #""lanes": {"needs_you": {"groups": [{"items": [\#(question("ask", #", "attention": "decide""#)), \#(question("told", #", "attention": "fyi""#)), \#(question("gone", #", "attention": "fyi", "unanswerable": {"cause": "ended", "episode": "e", "since": "2026-11-16T00:00:00Z"}"#))]}]}, "fyi": {"count": 2, "groups": [{"items": [\#(question("deployed", #", "attention": "fyi""#))]}]}}"#
+        let hosts = #""decision_hosts": [{"alias": "a", "local": true}]"#
+        let b = try board(#"{\#(lanes), \#(hosts), "counts": {"your_turn": 1, "fyi": 3, "coverage": "complete"}}"#)
+        XCTAssertEqual(b.decisions.compactMap(\.requestID), ["ask"])
+        XCTAssertEqual(b.fyi.compactMap(\.requestID), ["deployed", "told"])
+        XCTAssertEqual(b.cantAnswer.compactMap(\.requestID), ["gone"])
+        XCTAssertEqual(b.count(.yourTurn), 1)
+        XCTAssertEqual(b.fyiCount, 3, "tendd's count as given")
+        // Seen held here: the row goes and the count drops with it.
+        let hidden = b.hidingFYI([b.fyi[0].id])
+        XCTAssertEqual(hidden.fyi.compactMap(\.requestID), ["told"])
+        XCTAssertEqual(hidden.fyiCount, 2)
+        XCTAssertEqual(hidden.count(.yourTurn), 1)
+        // Without counts: Your turn counts its decisions, FYI its rows.
+        let uncounted = try board(#"{\#(lanes), \#(hosts)}"#)
+        XCTAssertEqual(uncounted.count(.yourTurn), 1)
+        XCTAssertEqual(uncounted.fyiCount, 2)
+        // Only FYIs left: Your turn is all clear.
+        let onlyTold = try board(#"{"lanes": {"needs_you": {"groups": []}, "fyi": {"groups": [{"items": [\#(question("deployed", #", "attention": "fyi""#))]}]}}, \#(hosts), "counts": {"your_turn": 0, "fyi": 1, "coverage": "complete"}}"#)
+        XCTAssertTrue(onlyTold.allClear)
+        XCTAssertEqual(onlyTold.fyiCount, 1)
+        // An older tendd: no `attention`, no lane; every question decides.
+        let older = try board(#"{"lanes": {"needs_you": {"groups": [{"items": [\#(question("ask", "")), \#(question("other", ""))]}]}}, \#(hosts)}"#)
+        XCTAssertEqual(older.decisions.count, 2)
+        XCTAssertTrue(older.fyi.isEmpty)
+        XCTAssertEqual(older.fyiCount, 0)
     }
 
     /// COUNTS.md: the numbers are tendd's when it sends them, even where
@@ -84,8 +140,9 @@ final class BoardTests: XCTestCase {
         XCTAssertEqual(Lane.board.map(older.count), [1, 0, 1])
     }
 
-    /// Finished folds by tendd's `age_group`; a held Looks Good mark moves
-    /// a unit out of the row it was counted in.
+    /// Finished folds by tendd's `age_group`, older and stale into one
+    /// Earlier row; a held Looks Good mark moves a unit out of the row it
+    /// was counted in.
     func testFinishedFoldsByAgeGroupAndAHeldMarkLeavesItsRow() throws {
         let unit = { (id: String, flags: String) in
             #"{"kind": "unit", "id": "\#(id)", "lane": "finished", "title": "\#(id)", "review_key": "k-\#(id)", \#(flags)}"#
@@ -95,17 +152,24 @@ final class BoardTests: XCTestCase {
             unit("days", #""recent": false, "age_group": "older""#),
             unit("weeks", #""recent": false, "age_group": "stale""#),
         ].joined(separator: ",")
-        let counts = #""counts": {"finished": 3, "finished_shown": 1, "finished_older": 1, "finished_stale": 1, "reviewed": 0}"#
+        let counts = #""counts": {"finished": 3, "finished_shown": 1, "finished_older": 1, "finished_stale": 1, "finished_earlier": 2, "reviewed": 0}"#
         let b = try board(#"{"lanes": {"needs_you": {"groups": []}, "finished": {"groups": [{"items": [\#(items)]}]}}, \#(counts), "reviewed_marks": true}"#)
         let folded = FoldedLane(b, lane: .finished)
         XCTAssertEqual(folded.groups.flatMap(\.items).map(\.id), ["u:now"])
-        XCTAssertEqual(folded.older.map(\.id), ["days"])
-        XCTAssertEqual(folded.stale.map(\.id), ["weeks"])
+        XCTAssertEqual(folded.earlier.map(\.id), ["days", "weeks"])
+        XCTAssertEqual(b.earlierCount(folded), 2)
         XCTAssertEqual(b.count(.finished), 1, "the header counts the main list")
         let held = b.holding(["now": "k-now", "weeks": "k-weeks"])
         XCTAssertEqual(held.count(.finished), 0)
         XCTAssertEqual(held.counts?.finishedStale, 0)
         XCTAssertEqual(held.counts?.finishedOlder, 1)
+        XCTAssertEqual(held.counts?.finishedEarlier, 1)
+        XCTAssertEqual(held.earlierCount(FoldedLane(held, lane: .finished)), 1)
+        // An older tendd sends no `finished_earlier`: the row counts what
+        // it folded here, older and stale together.
+        let older = try board(#"{"lanes": {"needs_you": {"groups": []}, "finished": {"groups": [{"items": [\#(items)]}]}}, "counts": {"finished": 3, "finished_older": 1, "finished_stale": 1}}"#)
+        XCTAssertNil(older.counts?.finishedEarlier)
+        XCTAssertEqual(older.earlierCount(FoldedLane(older, lane: .finished)), 2)
         XCTAssertEqual(held.counts?.reviewed, 2)
     }
 
@@ -169,6 +233,25 @@ final class BoardTests: XCTestCase {
         XCTAssertFalse(cut.allClear)
     }
 
+    /// The first-run card needs a board known to be empty everywhere.
+    func testEmptyEverywhereNeedsOnlineHostsAndNothingInAnyLane() throws {
+        let host = #""decision_hosts": [{"alias": "a", "local": true}], "counts": {"your_turn": 0, "coverage": "complete"}"#
+        let online = #""hosts": [{"alias": "a", "local": true, "state": "online"}]"#
+        let none = #""lanes": {"needs_you": {"groups": []}, "running": {"groups": []}, "finished": {"groups": []}}"#
+        XCTAssertTrue(try board(#"{\#(online), \#(none), \#(host)}"#).isEmptyEverywhere)
+        // No host read, or one offline: unknown, not empty.
+        XCTAssertFalse(try board(#"{"hosts": [], \#(none), \#(host)}"#).isEmptyEverywhere)
+        let offline = #""hosts": [{"alias": "a", "local": true, "state": "online"}, {"alias": "b", "state": "offline"}]"#
+        XCTAssertFalse(try board(#"{\#(offline), \#(none), \#(host)}"#).isEmptyEverywhere)
+        // Anything in another lane, folded or not, is a task.
+        let idle = #"{"kind": "unit", "id": "old", "lane": "finished", "title": "old", "idle_secs": 600000}"#
+        let finished = #""lanes": {"needs_you": {"groups": []}, "finished": {"groups": [{"items": [\#(idle)]}]}}"#
+        XCTAssertFalse(try board(#"{\#(online), \#(finished), \#(host)}"#).isEmptyEverywhere)
+        // An entry this app cannot read is not nothing.
+        let odd = #""lanes": {"needs_you": {"groups": []}, "running": {"groups": [{"items": [{"kind": "something_new"}]}]}}"#
+        XCTAssertFalse(try board(#"{\#(online), \#(odd), \#(host)}"#).isEmptyEverywhere)
+    }
+
     func testFoldsFollowTheMac() throws {
         let unit = { (id: String, flags: String) in
             #"{"kind": "unit", "id": "\#(id)", "lane": "running", "title": "\#(id)", \#(flags)}"#
@@ -185,7 +268,7 @@ final class BoardTests: XCTestCase {
         XCTAssertEqual(folded.groups.flatMap(\.items).map(\.id), ["u:shown"])
         XCTAssertEqual(folded.helpers.map(\.id), ["helper"])
         XCTAssertEqual(folded.empty.map(\.id), ["empty"])
-        XCTAssertEqual(folded.older.map(\.id), ["old"])
+        XCTAssertEqual(folded.earlier.map(\.id), ["old"])
         // Reviewed wins over every other fold, and is not counted.
         XCTAssertEqual(folded.reviewed.map(\.id), ["seen"])
         XCTAssertEqual(folded.count, 4)
