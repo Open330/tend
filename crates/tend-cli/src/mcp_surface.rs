@@ -455,7 +455,7 @@ fn route_inbox(args: Value) -> Result<Routed, String> {
         }
         Some("report") => Ok(routed(
             "tend_peer_report",
-            copy(&args, &["target", "request_id", "full"]),
+            copy(&args, &["target", "request_id", "include_body", "full"]),
         )),
         Some(other) => Err(format!(
             "unknown inbox view {other:?}; omit it to claim work, or use incoming, sent, all or report"
@@ -590,7 +590,7 @@ fn schema_extension(name: &str) -> Option<(Value, &'static str)> {
     ),
     "tend_inbox" => (
         json!({
-            "view": {"type": "string", "enum": ["incoming", "sent", "all", "report"], "description": "Read without claiming: history, or report (newest peer reply; target filters)."},
+            "view": {"type": "string", "enum": ["incoming", "sent", "all", "report"], "description": "Read without claiming: history, or report (newest peer reply; target filters). A reply this session already received comes back as body_omitted; include_body=true reads it again."},
             "target": {"type": "string"},
             "limit": {"type": "integer", "minimum": 1, "maximum": 100},
             "offset": {"type": "integer", "minimum": 0},
