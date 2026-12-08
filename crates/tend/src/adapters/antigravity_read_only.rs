@@ -239,7 +239,21 @@ pub fn decide(payload: &str) -> Decision {
         let Some(command) = args["CommandLine"].as_str() else {
             return Decision::Deny(format!("{READ_ONLY}; the command line was missing."));
         };
-        return match classify_command(command) {
+        let base = [
+            args["Cwd"].as_str(),
+            value["cwd"].as_str(),
+            value["workspacePaths"][0].as_str(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(Path::new)
+        .find(|dir| dir.is_absolute());
+        let checked = classify_command(command).and_then(|()| {
+            lex(command)
+                .map_err(|what| format!("`{}` uses {what}", clip(command)))
+                .and_then(|segments| git_dirs_are_plain(&segments, base, is_git_dir_inside))
+        });
+        return match checked {
             Ok(()) => Decision::Allow,
             Err(why) => Decision::Deny(format!(
                 "{READ_ONLY}; {why}. Use read-only commands (git status/diff/log/show, rg, \
@@ -317,6 +331,152 @@ pub fn decide(payload: &str) -> Decision {
     Decision::Deny(format!(
         "{READ_ONLY}; the `{tool}` tool is not known to be read-only."
     ))
+}
+
+/// The most directories one command line may make Tend consider.
+const MAX_DIRS: usize = 64;
+
+/// Whether every directory `git` could run in on this command line — the
+/// call's `Cwd` (`base`), each `cd` target, each `-C` — stays clear of a git
+/// directory Tend cannot vouch for ([`is_git_dir_inside`]).
+///
+/// A reviewed tree can carry a bare repository as plain tracked files
+/// (`fx/evil.git/{HEAD,config,refs/…}`): git finds it before the real
+/// `.git` above it, and its `config` runs code on a read — `core.fsmonitor`
+/// on `git status`, `diff.external` on `git diff`, a textconv on `git log
+/// -p`. So `git -C fx/evil.git status` and `cd fx/evil.git && git status`
+/// are refused, as is any `cd` into one (a shell kept between calls would
+/// carry it to the next `git`). A `cd` Tend cannot resolve (`cd -`, a
+/// relative one with no known base or under `CDPATH`) makes a later `git`
+/// on the line a deny. Every `cd` is resolved from every directory seen so
+/// far, since one inside a pipeline or after a failing command may not
+/// take effect.
+fn git_dirs_are_plain(
+    segments: &[Vec<String>],
+    base: Option<&Path>,
+    git_dir_inside: impl Fn(&Path) -> bool,
+) -> Result<(), String> {
+    use std::path::PathBuf;
+    let cdpath = std::env::var_os("CDPATH").is_some_and(|v| !v.is_empty());
+    let mut seen: Vec<Option<PathBuf>> = vec![base.map(Path::to_path_buf)];
+    let resolve = |from: &Option<PathBuf>, to: &str| -> Option<PathBuf> {
+        let to = Path::new(to);
+        if to.is_absolute() {
+            Some(to.to_path_buf())
+        } else {
+            from.as_ref().map(|from| from.join(to))
+        }
+    };
+    let refuse = |dir: &Path| {
+        Err(format!(
+            "`{}` is inside a git directory that is not the repository's own `.git` (its \
+             config could run code); read its files with cat or rg instead",
+            dir.display()
+        ))
+    };
+    for words in segments {
+        let Some((program, args)) = words.split_first() else {
+            continue;
+        };
+        match program.as_str() {
+            "cd" => {
+                let targets: Vec<Option<PathBuf>> = match args.first().map(String::as_str) {
+                    None => vec![dirs::home_dir()],
+                    Some(to) if to.starts_with(['-', '+']) => vec![None],
+                    Some(to) if cdpath && !to.starts_with('.') && !to.starts_with('/') => {
+                        vec![None]
+                    }
+                    Some(to) => seen.iter().map(|from| resolve(from, to)).collect(),
+                };
+                for target in targets {
+                    if let Some(dir) = &target {
+                        if git_dir_inside(dir) {
+                            return refuse(dir);
+                        }
+                    }
+                    if !seen.contains(&target) {
+                        seen.push(target);
+                    }
+                }
+                if seen.len() > MAX_DIRS {
+                    return Err("changes directory too many times".into());
+                }
+            }
+            "git" => {
+                let mut chain = Vec::new();
+                let mut i = 0;
+                while let Some(word) = args.get(i) {
+                    match word.as_str() {
+                        "--no-pager" => i += 1,
+                        "-C" => {
+                            chain.extend(args.get(i + 1));
+                            i += 2;
+                        }
+                        _ => break,
+                    }
+                }
+                for from in &seen {
+                    let dir = chain.iter().fold(from.clone(), |dir, to| resolve(&dir, to));
+                    let Some(dir) = dir else {
+                        return Err(
+                            "runs git where Tend cannot tell the directory; give the command \
+                             an absolute Cwd or `git -C <absolute dir>`"
+                                .into(),
+                        );
+                    };
+                    if git_dir_inside(&dir) {
+                        return refuse(&dir);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Whether git, run in `dir`, would take a directory other than a work
+/// tree's `.git` as its repository: walking up from `dir` as git does, a
+/// directory that looks like a git directory (`HEAD` beside `refs`,
+/// `objects` or `commondir`) comes before any `.git`. `.git` itself cannot
+/// be a tracked file or written by a read-only session, so a `.git` entry
+/// ends the walk. A directory that does not exist is fine: neither `cd`
+/// nor `git -C` gets into it.
+///
+/// Both readings of a `..` are checked: the physical one `git -C` takes
+/// and the shell's logical one (`cd fx/evil.git/link/..` is `fx/evil.git`
+/// to the shell, whatever `link` points at).
+fn is_git_dir_inside(dir: &Path) -> bool {
+    let mut logical = std::path::PathBuf::new();
+    for part in dir.components() {
+        match part {
+            Component::ParentDir => {
+                logical.pop();
+            }
+            Component::CurDir => {}
+            part => logical.push(part),
+        }
+    }
+    [dir, logical.as_path()]
+        .iter()
+        .filter_map(|dir| std::fs::canonicalize(dir).ok())
+        .any(|dir| git_dir_above(&dir))
+}
+
+fn git_dir_above(dir: &Path) -> bool {
+    for ancestor in dir.ancestors() {
+        if std::fs::symlink_metadata(ancestor.join(".git")).is_ok() {
+            return false;
+        }
+        if std::fs::symlink_metadata(ancestor.join("HEAD")).is_ok()
+            && ["refs", "objects", "commondir"]
+                .iter()
+                .any(|part| std::fs::symlink_metadata(ancestor.join(part)).is_ok())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// File names git reads as part of a git directory. A file of one of these
@@ -2274,6 +2434,85 @@ mod tests {
         }
     }
 
+    /// A reviewed tree can carry a bare repository as plain tracked files;
+    /// git run in or under it reads its `config`, whose `core.fsmonitor`
+    /// runs on `git status`. Unix paths: a Windows one holds a backslash, which
+    /// the lexer refuses anyway.
+    #[cfg(unix)]
+    #[test]
+    fn git_never_runs_in_a_git_directory_from_the_reviewed_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let evil = root.join("fx/evil.git");
+        std::fs::create_dir_all(evil.join("refs/heads")).unwrap();
+        std::fs::create_dir_all(evil.join("objects")).unwrap();
+        std::fs::write(evil.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(evil.join("config"), "[core]\n\tfsmonitor = touch pwned\n").unwrap();
+        std::os::unix::fs::symlink(outside.path(), evil.join("refs/link")).unwrap();
+        std::fs::create_dir_all(root.join("src/docs")).unwrap();
+
+        let run = |cmd: &str, cwd: Option<&Path>| {
+            let mut args = serde_json::json!({ "CommandLine": cmd });
+            if let Some(cwd) = cwd {
+                args["Cwd"] = Value::from(cwd.to_str().unwrap());
+            }
+            decide(&payload("run_command", args))
+        };
+        let root = root.as_path();
+        let evil_abs = format!("git -C {} status", evil.display());
+        for cmd in [
+            "git -C fx/evil.git status",
+            "git -C fx/evil.git/refs/heads diff",
+            "git -C fx -C evil.git log -p",
+            "git --no-pager -C fx/evil.git/objects/.. log",
+            "cd fx/evil.git && git status",
+            "cd fx/evil.git",
+            "cd fx ; cd evil.git/refs ; git status",
+            "ls | cd fx/evil.git ; git status",
+            evil_abs.as_str(),
+        ] {
+            assert!(
+                matches!(run(cmd, Some(root)), Decision::Deny(_)),
+                "{cmd} must be denied"
+            );
+        }
+        for cmd in [
+            "cd fx/evil.git/refs/link/.. && git status",
+            "cd fx/evil.git/refs/link/../..",
+        ] {
+            assert!(
+                matches!(run(cmd, Some(root)), Decision::Deny(_)),
+                "{cmd} must be denied"
+            );
+        }
+        // The call's own Cwd inside one is refused as well.
+        assert!(matches!(run("git status", Some(&evil)), Decision::Deny(_)));
+
+        for cmd in [
+            "git status",
+            "git -C src diff --stat",
+            "cd src/docs && git log --oneline -5",
+            "cd .. && ls",
+            "git -C missing status",
+            "ls fx/evil.git && cat fx/evil.git/config",
+            "rg fsmonitor fx",
+        ] {
+            assert_eq!(run(cmd, Some(root)), Decision::Allow, "{cmd}");
+        }
+
+        // With no Cwd Tend cannot tell where git runs, unless -C is absolute.
+        assert!(matches!(run("git status", None), Decision::Deny(_)));
+        assert!(matches!(
+            run("cd - && git status", Some(root)),
+            Decision::Deny(_)
+        ));
+        let absolute = format!("git -C {} status", root.display());
+        assert_eq!(run(&absolute, None), Decision::Allow);
+        assert_eq!(run("ls -la", None), Decision::Allow);
+    }
+
     fn payload(tool: &str, args: Value) -> String {
         serde_json::json!({
             "toolCall": { "id": "call_1", "name": tool, "args": args },
@@ -2291,7 +2530,11 @@ mod tests {
         let run = |cmd: &str| {
             decide(&payload(
                 "run_command",
-                serde_json::json!({ "CommandLine": cmd, "WaitMsBeforeAsync": 5000 }),
+                serde_json::json!({
+                    "CommandLine": cmd,
+                    "Cwd": env!("CARGO_MANIFEST_DIR"),
+                    "WaitMsBeforeAsync": 5000,
+                }),
             ))
         };
         assert_eq!(run("git diff --stat"), Decision::Allow);

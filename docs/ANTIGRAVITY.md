@@ -299,6 +299,19 @@ arithmetic), `test`/`[`, `awk`, `python`, `node`, `sh`, `env`, `xargs`,
 word that failed, and the model is told to read with `cat`, `jq`, `rg` or
 `sed -n` instead.
 
+**3. Where git runs.** A reviewed tree can carry a bare repository as plain
+tracked files (`fx/evil.git/HEAD`, `config`, `refs/…`). git run in or under
+it takes it as the repository before the real `.git` above, and its `config`
+runs code on a read (`core.fsmonitor` on `git status`, `diff.external` on
+`git diff`). So the hook resolves every directory git could run in on the
+line — the call's `Cwd` (else the payload's `cwd` or first
+`workspacePaths`), each `cd`, each `git -C`, `..` read both physically and
+the shell's logical way — and denies the call when, walking up as git does,
+a directory with `HEAD` beside `refs`, `objects` or `commondir` comes before
+any `.git`. A `cd` into one is denied too. When the directory cannot be told
+(no `Cwd`, `cd -`, a relative `cd` under `CDPATH`), `git` is denied with a
+hint to pass `git -C <absolute dir>`.
+
 A session started without `--mode plan` is untouched: the hook prints
 nothing and agy prompts as before. There is no environment switch; the
 launch argv is the single source. Switching modes inside the TUI
