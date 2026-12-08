@@ -183,9 +183,6 @@ const READ_TOOLS: &[&str] = &[
     "list_dir",
     "list_directory",
     "list_resources",
-    // Lists, checks and stops the background commands this session started,
-    // each of which already passed `run_command`.
-    "manage_task",
     "notify_user",
     "read_browser_page",
     "read_file",
@@ -254,6 +251,26 @@ pub fn decide(payload: &str) -> Decision {
     if READ_TOOLS.contains(&tool) {
         return Decision::Allow;
     }
+    // agy's `manage_task` lists, checks, kills or types into
+    // (`send_input`) the background tasks of the session. Typing into one
+    // drives whatever it runs — a pager's `!cmd`, a prompt — so only the
+    // reading actions pass.
+    if tool == "manage_task" {
+        let action = args["Action"]
+            .as_str()
+            .or_else(|| args["action"].as_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let action = action.strip_prefix("action_").unwrap_or(&action);
+        return if matches!(action, "list" | "status") {
+            Decision::Allow
+        } else {
+            Decision::Deny(format!(
+                "{READ_ONLY}; manage_task may only list tasks or read their status here, \
+                 not `{action}`."
+            ))
+        };
+    }
     if tool == "call_mcp_tool" {
         let server = args["ServerName"].as_str().unwrap_or_default();
         if server != TEND_MCP_SERVER {
@@ -301,10 +318,14 @@ pub fn decide(payload: &str) -> Decision {
 }
 
 /// `path` is a file directly in `dir`, both absolute with no `..` to climb
-/// out, whose name does not start with a dot. Not deeper and not a dotfile:
-/// files in subdirectories could build a git directory (`config` with
-/// `core.fsmonitor`, `objects/`, `refs/`, `HEAD`) that a later
-/// `git -C <dir> status` would run code from.
+/// out, whose name does not start with a dot and has an extension
+/// (`plan.md`). Not deeper, not a dotfile and not a bare name: files in
+/// subdirectories could build a git directory (`config` with
+/// `core.fsmonitor`, `objects/`, `refs/`), and `HEAD` + `commondir` alone
+/// make `dir` a git directory sharing a real repository's objects, whose
+/// `config.worktree` (read when that repository sets
+/// `extensions.worktreeConfig`) a later `git -C <dir> --work-tree=… status`
+/// would run code from.
 fn artifact_file(path: &Path, dir: &Path) -> bool {
     let plain = |p: &Path| {
         p.is_absolute()
@@ -317,7 +338,9 @@ fn artifact_file(path: &Path, dir: &Path) -> bool {
         && path
             .file_name()
             .and_then(|name| name.to_str())
-            .is_some_and(|name| !name.starts_with('.'))
+            .is_some_and(|name| {
+                !name.starts_with('.') && name.rfind('.').is_some_and(|dot| dot > 0)
+            })
 }
 
 /// Tend MCP tools a read-only session may call: reading, waiting and
@@ -494,6 +517,13 @@ impl Lexer {
                 self.word.get_or_insert_with(String::new).push_str(&text);
                 Ok(start + len + 1)
             }
+            // `$'…'`: inside it `\'` is a quote, not the end of the word, so
+            // it is read here rather than as a plain single-quoted string.
+            Some('\'') => {
+                self.dynamic = true;
+                self.push('$');
+                self.ansi_c_quoted(i + 2)
+            }
             Some(c) if !c.is_whitespace() => {
                 self.dynamic = true;
                 self.push('$');
@@ -627,6 +657,28 @@ impl Lexer {
         redirect_target(&self.chars, at)
     }
 
+    /// The body of `$'…'` from `at`: a backslash escapes the next character
+    /// (`\'` included), so the quote ends only at an unescaped `'`.
+    fn ansi_c_quoted(&mut self, mut at: usize) -> Result<usize, &'static str> {
+        let w = self.word.get_or_insert_with(String::new);
+        loop {
+            match self.chars.get(at) {
+                None => return Err("an unterminated quote"),
+                Some('\'') => return Ok(at + 1),
+                Some('\\') => {
+                    let Some(escaped) = self.chars.get(at + 1) else {
+                        return Err("an unterminated quote");
+                    };
+                    w.push('\\');
+                    w.push(*escaped);
+                    at += 1;
+                }
+                Some(ch) => w.push(*ch),
+            }
+            at += 1;
+        }
+    }
+
     fn single_quoted(&mut self, mut at: usize) -> Result<usize, &'static str> {
         let w = self.word.get_or_insert_with(String::new);
         loop {
@@ -742,9 +794,10 @@ fn read_only(words: &[Word]) -> Result<(), String> {
             if expands
                 || args
                     .first()
-                    .is_some_and(|a| a.starts_with('-') && *a != "--") =>
+                    .is_some_and(|a| a.starts_with('-') && *a != "--")
+                || !printf_format_is_textual(&args) =>
         {
-            Err("uses a printf option or expansion, which may run code".into())
+            Err("uses a printf option, expansion or numeric conversion, which may run code".into())
         }
         "test" if expands || args.iter().any(|a| matches!(*a, "-v" | "-R")) => {
             Err("uses `test -v` or an expansion, which may run code".into())
@@ -774,6 +827,33 @@ fn read_only(words: &[Word]) -> Result<(), String> {
     }
 }
 
+/// Whether `printf`'s format only converts text (`%s`, `%b`, `%c`, `%q`,
+/// `%%`). zsh evaluates the argument of a numeric conversion (`%d`, `%f`, a
+/// `*` width) as arithmetic, and a subscript in it (`path[$(cmd)]`) runs the
+/// command.
+fn printf_format_is_textual(args: &[&str]) -> bool {
+    let format = match args.first() {
+        Some(&"--") => args.get(1),
+        first => first,
+    };
+    let Some(format) = format else {
+        return true;
+    };
+    let mut chars = format.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            continue;
+        }
+        let conversion = chars
+            .by_ref()
+            .find(|c| !(c.is_ascii_digit() || matches!(c, '-' | '+' | ' ' | '#' | '.' | '$')));
+        if !matches!(conversion, Some('s' | 'b' | 'c' | 'q' | '%')) {
+            return false;
+        }
+    }
+    true
+}
+
 /// For a reader that some options turn into a writer: `Some(Ok)` when
 /// `args` has none of them, `Some(Err(what))` naming the one it has, and
 /// `None` for a program not handled here.
@@ -792,10 +872,15 @@ fn writing_option(program: &str, args: &[&str]) -> Option<Result<(), &'static st
         .then_some("runs or deletes through find"),
         "fd" | "fdfind" => (args.iter().any(|a| a.starts_with("--exec")) || short(&['x', 'X']))
             .then_some("runs a command through fd"),
+        // `--hostname-bin` runs a program for hyperlinks.
         "rg" => args
             .iter()
-            .any(|a| *a == "--pre" || a.starts_with("--pre="))
-            .then_some("runs a preprocessor through rg"),
+            .any(|a| {
+                ["--pre", "--hostname-bin"]
+                    .iter()
+                    .any(|o| *a == *o || a.strip_prefix(o).is_some_and(|r| r.starts_with('=')))
+            })
+            .then_some("runs a preprocessor or program through rg"),
         // `--compress-program=sh` runs a program (fed the data) once sort
         // spills to temp files, which `-S 1` forces.
         "sort" => (long(args, &["--output", "--compress-program"]) || short(&['o']))
@@ -833,16 +918,24 @@ fn long(args: &[&str], options: &[&str]) -> bool {
 }
 
 /// How many file operands `uniq` has; a second one is its output file.
+/// After `--`, or after the first file (BSD getopt stops there: macOS
+/// `uniq in -x` writes `-x`), every word is a file, dashed or not.
 fn uniq_files(args: &[&str]) -> usize {
     let mut files = 0;
+    let mut options = true;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match *a {
+            _ if !options => files += 1,
+            "--" => options = false,
             "-f" | "-s" | "-w" => {
                 it.next();
             }
             a if a.starts_with('-') && a.len() > 1 => {}
-            _ => files += 1,
+            _ => {
+                files += 1;
+                options = false;
+            }
         }
     }
     files
@@ -1059,8 +1152,24 @@ fn listing_only(rest: &[&str], flags: &[&str], valued: &[&str]) -> bool {
     !positional || list
 }
 
-/// `git config` that reads: a get/list form, and no write form.
+/// `git config` that reads: a get/list action first (after scope flags
+/// that take no value), and no write form anywhere. Anywhere else a
+/// `--get` or `list` can be a value (`git config core.x -- --get`, `git
+/// config --file --get a.b v`) and the command sets it.
 fn config_reads(rest: &[&str]) -> bool {
+    const SCOPES: &[&str] = &[
+        "--global",
+        "--system",
+        "--local",
+        "--worktree",
+        "--show-origin",
+        "--show-scope",
+        "--includes",
+        "--no-includes",
+        "--null",
+        "-z",
+        "--name-only",
+    ];
     const READS: &[&str] = &[
         "--get",
         "--get-all",
@@ -1088,7 +1197,8 @@ fn config_reads(rest: &[&str]) -> bool {
         "remove-section",
         "edit",
     ];
-    rest.iter().any(|a| READS.contains(a)) && !rest.iter().any(|a| WRITES.contains(a))
+    let action = rest.iter().find(|a| !SCOPES.contains(a));
+    action.is_some_and(|a| READS.contains(a)) && !rest.iter().any(|a| WRITES.contains(a))
 }
 
 #[cfg(test)]
@@ -1378,6 +1488,76 @@ mod tests {
     }
 
     #[test]
+    fn second_review_bypasses_are_denied() {
+        // Each of these wrote a file or ran a command in bash or zsh
+        // (checked live).
+        for command in [
+            // `\'` inside `$'…'` does not end it, so the rest is code.
+            "echo $'\\'' ; touch /tmp/x ; echo \\'",
+            "echo $'\\'' ; touch /tmp/x ; echo $'\\''",
+            // zsh evaluates a numeric conversion's argument as arithmetic.
+            "printf '%d' 'path[$(touch /tmp/x)]'",
+            "printf -- '%5.1f' 'path[$(touch /tmp/x)]'",
+            "printf '%*s' 'path[$(touch /tmp/x)]' x",
+            "printf '%(%F)T'",
+            // A dashed second file is uniq's output.
+            "uniq -- -a /tmp/x",
+            "uniq /etc/hosts -x",
+            "uniq -c in -- out",
+            // A get/list word as a value: these set config or write a file.
+            "git config core.x -- --get",
+            "git config core.y list",
+            "git config --file=/tmp/x a.b get",
+            "git config --file --get a.b v",
+            "rg --hostname-bin=/bin/sh --hyperlink-format=default x",
+            "rg --hostname-bin /bin/sh x",
+        ] {
+            assert!(!allowed(command), "should deny: {command}");
+        }
+        for command in [
+            "echo $'a\\tb'",
+            "printf '%s\\n' a b",
+            "printf -- '%-10s|%5s %%\\n' a b",
+            "printf '%1$s %b %c %q' a b c d",
+            "uniq -c in",
+            "uniq in",
+            "sort f | uniq -c",
+            "git config --get remote.origin.url",
+            "git config --global --get user.name",
+            "git config --list --show-origin",
+            "git config get user.name",
+            "git config list",
+            "rg --pre-glob '*.gz' x",
+        ] {
+            assert!(
+                allowed(command),
+                "should allow: {command} ({:?})",
+                classify_command(command)
+            );
+        }
+    }
+
+    #[test]
+    fn manage_task_only_lists_and_reads_status() {
+        let task = |args: Value| decide(&payload("manage_task", args));
+        for args in [
+            serde_json::json!({ "Action": "list" }),
+            serde_json::json!({ "Action": "status", "TaskId": "t1" }),
+            serde_json::json!({ "Action": "ACTION_STATUS", "TaskId": "t1" }),
+        ] {
+            assert_eq!(task(args.clone()), Decision::Allow, "{args}");
+        }
+        // Typing into a task drives it (a pager's `!cmd`).
+        for args in [
+            serde_json::json!({ "Action": "send_input", "TaskId": "t1", "Input": "!touch /tmp/x\n" }),
+            serde_json::json!({ "Action": "kill", "TaskId": "t1" }),
+            serde_json::json!({}),
+        ] {
+            assert!(matches!(task(args.clone()), Decision::Deny(_)), "{args}");
+        }
+    }
+
+    #[test]
     fn writes_stay_plain_files_directly_in_the_artifact_directory() {
         let dir = "/home/u/.gemini/antigravity-cli/brain/c";
         let write = |args: Value| decide(&payload("write_file", args));
@@ -1391,6 +1571,11 @@ mod tests {
             format!("{dir}/r/objects/x"),
             format!("{dir}/.git"),
             format!("{dir}/.gitattributes"),
+            // `HEAD` + `commondir` make the directory a git directory whose
+            // `config.worktree` git reads.
+            format!("{dir}/HEAD"),
+            format!("{dir}/commondir"),
+            format!("{dir}/head"),
             dir.to_string(),
         ] {
             assert!(

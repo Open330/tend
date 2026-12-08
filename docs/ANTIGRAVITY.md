@@ -233,8 +233,9 @@ prompt in plan and accept-edits mode on agy 1.5.26 (verified live), while
 | Tool | Decision |
 | --- | --- |
 | `run_command` | `allow` only when every command in the line is read-only (below); otherwise `deny` |
-| `read_file`, `search_web`, `manage_task`, `update_steps`, other read/list/search tools | `allow` |
-| `write_file`, `edit_file` and other file writers | `allow` only for a plain file (not a dotfile) directly in the session's own `artifactDirectoryPath` (plan mode keeps its plan there), every path argument checked; otherwise `deny`. Subdirectories are refused so no git directory (with `core.fsmonitor`) can be built there for a later `git -C … status` |
+| `read_file`, `search_web`, `update_steps`, other read/list/search tools | `allow` |
+| `manage_task` | `allow` for `list` and `status`; `deny` for `send_input` (typing into a task drives it, e.g. a pager's `!cmd`) and `kill` |
+| `write_file`, `edit_file` and other file writers | `allow` only for a plain file with an extension (not a dotfile, not a bare `HEAD`/`commondir`) directly in the session's own `artifactDirectoryPath` (plan mode keeps its plan there), every path argument checked; otherwise `deny`. Subdirectories are refused so no git directory (with `core.fsmonitor`) can be built there for a later `git -C … status` |
 | `call_mcp_tool` | `allow` for server `tend` and its reading/reporting tools (`tend_reply`, `tend_file_result`, `tend_status`, `tend_wait`, `tend_inbox`, `tend_call_peer` except `intent=task`, `tend_manage_tmux` list/show, …); `deny` for tools that start, stop, type into or re-account agents, and for other servers |
 | anything else (subagents, browser actions, unknown tools) | `deny` |
 
@@ -250,13 +251,15 @@ A command line is read-only when, after splitting on `&&`, `||`, `;`, `|`,
   `rev-parse`, `merge-base`, `ls-files`, `ls-tree`, `blame`, `grep`,
   `describe`, `shortlog`, `cat-file`, `rev-list`, `for-each-ref`, …),
   `branch`/`tag` that only list (a name only with `--list`), `worktree list`,
-  `remote [-v]`/`remote get-url`, `stash list|show`, `config --get…/--list`.
+  `remote [-v]`/`remote get-url`, `stash list|show`, `config --get…/--list`
+  (the get/list action first, after scope flags such as `--global`).
   Global `-C`, `--no-pager`, `--git-dir`, `--work-tree` are fine; `-c` and
   `--output`, `--ext-diff`, `git grep -O` are not.
-- `ls`, `cat`, `head`, `tail`, `wc`, `pwd`, `cd`, `echo`, `printf`, `rg`
-  (not `--pre`), `grep`, `find` (not `-exec`/`-execdir`/`-ok`/`-delete`/
+- `ls`, `cat`, `head`, `tail`, `wc`, `pwd`, `cd`, `echo`, `printf` (text
+  conversions only: zsh evaluates a `%d` argument as arithmetic), `rg`
+  (not `--pre`/`--hostname-bin`), `grep`, `find` (not `-exec`/`-execdir`/`-ok`/`-delete`/
   `-fprint*`/`-fls`), `fd` (not `-x`/`-X`), `sort` (not `-o`), `uniq` (one
-  file), `cut`, `tr`, `file`, `stat`, `du`, `tree` (not `-o`), `jq`, `diff`,
+  file; every word after the first file or `--` counts as one), `cut`, `tr`, `file`, `stat`, `du`, `tree` (not `-o`), `jq`, `diff`,
   `cmp`, `comm`, `nl`, `od`, `hexdump`, `which`, `type`, `test`, `date`
   (display only), `basename`, `dirname`, `realpath`, `readlink`, `true`,
   `false`.
@@ -266,7 +269,8 @@ and the line has no command substitution (`$(…)`, backticks, even inside
 double quotes), subshell, here-document, process substitution, leading
 `VAR=value`, or output redirection other than to `/dev/null` (`2>&1` is
 fine; `> file`, `>> file` and `tee` are not). `${…}` is accepted only as a
-plain `${NAME}`, and `$[…]` not at all. A word the shell may still rewrite
+plain `${NAME}`, and `$[…]` not at all; `$'…'` is read with its `\'`
+escapes. A word the shell may still rewrite
 (`$VAR`, `$'…'`, `{a,b}`, a leading glob, `!x`) is passed only to the plain
 readers above, never to `git`, `sed`, `find`, `sort`, … whose options can
 write; abbreviated long options (`sort --out=`, `git grep --open-files=`)
