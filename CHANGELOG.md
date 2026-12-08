@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.69] - 2026-12-09
+
 ### Fixed
 - Read-only Antigravity (`agy --mode plan`) sessions no longer stall on agy's permission prompts. `tend hook agy --event pre_tool_use` finds the agy process above it, and when that process was started with `--mode plan` it answers every tool call itself (`auto_approve` — agy's documented `allow` still prompts in plan mode — or `deny`): shell commands are allowed only from an allowlist — a strict lexer refuses expansions, globs, escapes, subshells and redirections other than to `/dev/null` outside plain quotes, then each command (`git status/diff/show/log/…`, listing-only `git branch`/`tag`, `rg`, `grep`, `cat`, `ls`, `find`, `jq`, `sed -n 'N,Mp'`, …) must use only options on its own exact-match option list — and file reads, searches and Tend's reporting MCP tools (`tend_reply`, `tend_file_result`, `tend_wait`, …) are allowed; anything else (writes outside the session's artifact directory, `git commit`/`push`, `printf`, inline `python3 -c`/`node -e` scripts, Tend tools that start or message agents, unknown tools) is denied with a reason the model reads as a tool error, so the turn continues. Sessions not started in plan mode are unchanged. agy's folder-trust gate is named on Your turn and in the first-run guide (Tend does not answer it).
 
