@@ -197,7 +197,11 @@ reminded; so is a primary for user-authorized work it took through an offer,
 but not a human who accepted a request by id in their own session. A recipient
 waiting on an open request of its own, sent after the claim, is not reminded:
 ending a turn to wait for that reply's wake (until the wake is delivered) is
-the intended pattern. Every `Stop` without a reply is recorded
+the intended pattern. Neither is a recipient that posted a progress update
+(`tend_update_request`) within the last 30 minutes: the reminder asks a
+recipient still working to post one, so reminding it again right after costs a
+full-context turn for nothing; that update also keeps it from `reply_overdue`
+until the 30 minutes pass. Every `Stop` without a reply is recorded
 (`turn_offer.unanswered_stop_at`); seeing the recipient work or take a new
 prompt clears it, so an Idle inferred by a timeout never counts. If, after at
 least one reminder, the recipient is still Idle five minutes after its latest
