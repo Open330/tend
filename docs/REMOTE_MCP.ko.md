@@ -160,5 +160,6 @@ public_url = "https://tend.example.com"
 | 모든 호출이 `401` | 접근이 끝났습니다(Remove, 30일 미사용, 90일 경과). 다시 연결하고 승인합니다. |
 | Cloudflare 뒤에서 `403`이나 1010 오류 | 봇 차단 규칙이 응답하고 있습니다. `/mcp`, `/oauth/`, `/.well-known/oauth-` 경로는 Bot Fight Mode와 브라우저 무결성 검사에서 제외합니다. |
 | `operate`가 필요하다는 응답 | 체크하지 않고 승인했습니다. **Remove**한 뒤 다시 연결하고 이번에는 체크합니다. **Limit**은 권한을 낮추기만 합니다. |
+| 업그레이드 뒤 새 도구가 ChatGPT에 안 보임 | ChatGPT는 앱을 연결하거나 새로고침할 때 도구 목록을 한 번 읽어 두고 그 목록을 계속 씁니다. Tend 서버는 연결을 유지하지 않아(`listChanged: false`) 바뀐 사실을 먼저 알릴 수 없습니다. ChatGPT의 **설정 ▸ 앱**(버전에 따라 **Apps & Connectors**, **Connectors** 또는 **Plugins**)에서 Tend를 열고 **새로고침(Refresh)**을 누른 뒤 새 채팅을 시작합니다. 열려 있던 채팅은 예전 목록을 그대로 씁니다. 데스크톱·모바일 앱에 새로고침 버튼이 없으면 chatgpt.com에서 합니다. 그래도 안 보이면 연결을 끊고 다시 연결합니다. Business·Enterprise 워크스페이스에서는 관리자가 워크스페이스 앱 설정의 **Tool control ▸ Refresh**로 새로고침합니다. 후속 지시 도구는 `operate` 권한과 `allow_session_followup`도 있어야 보입니다. |
 
 프로토콜, OAuth 세부 사항, 롤백 방법은 [REMOTE_MCP.md](REMOTE_MCP.md)에 있습니다.
