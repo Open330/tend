@@ -300,6 +300,7 @@ async fn collaboration_set_identity(
     Ok(Flow::Respond(response))
 }
 
+#[allow(clippy::too_many_lines)] // one send path for routing, durable acceptance and audit
 async fn collaboration_send(
     ctx: &ServerCtx,
     conn: &mut Conn,
@@ -338,11 +339,21 @@ async fn collaboration_send(
             collaboration_actor.take_request_panes(),
         )
         .await;
-        let result = topology.resolve_origin(&origin).and_then(|sender| {
-            topology
-                .resolve_target_with_slot(&sender, &target, collaboration.scope())
-                .map(|(recipient, slot)| (sender, recipient, slot))
-        });
+        let result = match topology.resolve_origin(&origin) {
+            Ok(sender) => {
+                if let Some(launch_id) = target.strip_prefix("reservation:") {
+                    collaboration
+                        .reserved_worker_recipient(&sender, launch_id)
+                        .await
+                        .map(|recipient| (sender, recipient, None))
+                } else {
+                    topology
+                        .resolve_target_with_slot(&sender, &target, collaboration.scope())
+                        .map(|(recipient, slot)| (sender, recipient, slot))
+                }
+            }
+            Err(error) => Err(error),
+        };
         let response = match result {
             Ok((sender, recipient, slot)) => {
                 request.recipient_slot = slot;

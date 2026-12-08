@@ -3014,7 +3014,7 @@ async fn queue_for_worker_launch(
             receipt["next_step"] = if receipt["delivery_state"] == "queued" {
                 receipt["delivery_state"] = json!("held");
                 json!(format!(
-                    "The request is saved. Resolve any startup dialog and use tend agent prepare --observe-only for this pane, socket, launch ID and cwd. Use tend_wait with request ID {}; do not resend.",
+                    "The request is saved. Resolve the startup dialog, then wait on request ID {}. On an older daemon, tend agent prepare --observe-only can recheck the exact pane. Do not resend.",
                     queued.id
                 ))
             } else {
@@ -3039,6 +3039,42 @@ async fn queue_for_worker_launch(
         }
     }
     json_result(&receipt)
+}
+
+async fn save_before_worker_start(
+    client: &Client,
+    ticket: &tend::collaboration::WorkerSpawnTicket,
+    request: &NewRequest,
+) -> Result<tend::collaboration::CollaborationRequest, Value> {
+    let dispatch_id = request
+        .dispatch_id
+        .as_deref()
+        .map(uuid::Uuid::parse_str)
+        .transpose()
+        .map_err(|_| error_result("dispatch_id must be a UUID"))?;
+    let dispatch_id = match dispatch_id {
+        Some(id) => id,
+        None => held_launch_dispatch_id(&ticket.origin, &ticket.launch_id, request)
+            .map_err(|error| error_result(&error.to_string()))?,
+    };
+    let mut request = request.clone();
+    request.dispatch_id = Some(dispatch_id.to_string());
+    client.collaboration_send_view(
+        &ticket.origin,
+        &format!("reservation:{}", ticket.launch_id),
+        &request,
+        tend::collaboration::CollaborationReadView::Metadata,
+    ).await.map_err(|error| {
+        json_result(&json!({
+            "sent": false,
+            "delivery_state": if matches!(error, tend::ipc::RuntimeError::Daemon(_)) {"refused"} else {"unknown"},
+            "request_id": format!("dispatch-{dispatch_id}"),
+            "dispatch_id": dispatch_id,
+            "launch_id": ticket.launch_id,
+            "error": error.to_string(),
+            "next_step": "Check the exact request ID before retrying. No worker was started by this call."
+        }))
+    })
 }
 
 fn held_launch_dispatch_id(
@@ -3144,6 +3180,7 @@ pub(crate) async fn call_peer(
         }
     };
     let mut spawned = None;
+    let mut saved_before_start = None;
 
     if selection.is_none() && !path_target {
         let spawn_target = if let Some(program) = worker_program {
@@ -3175,10 +3212,11 @@ pub(crate) async fn call_peer(
                 "available_peers": room.peers,
             }));
         }
-        let capacity = match acquire_peer_capacity(client, &origin, args, target, suggested).await {
-            Ok(capacity) => capacity,
-            Err(error) => return error_result(&error),
-        };
+        let (capacity, preaccept) =
+            match acquire_peer_capacity(client, &origin, args, target, suggested).await {
+                Ok(capacity) => capacity,
+                Err(error) => return error_result(&error),
+            };
         match capacity {
             tend::collaboration::WorkerSpawnAcquisition::Draining {
                 drain_id,
@@ -3203,8 +3241,30 @@ pub(crate) async fn call_peer(
                 pane,
                 socket,
                 detail,
+                owned_by_caller,
                 peer: None,
             } => {
+                if preaccept && owned_by_caller && !context_bound {
+                    return match save_before_worker_start(
+                        client,
+                        &tend::collaboration::WorkerSpawnTicket {
+                            launch_id: launch_id.clone(),
+                            origin: origin.clone(),
+                        },
+                        &request,
+                    )
+                    .await
+                    {
+                        Ok(saved) => json_result(&json!({
+                            "accepted":true, "sent":false,
+                            "delivery_state": if saved.status.is_terminal() { json!(saved.status) } else { json!("held") },
+                            "request_id":saved.id, "dispatch_id":saved.dispatch_id,
+                            "launch_id":launch_id, "phase":phase, "detail":detail,
+                            "next_step":"Use tend_wait with the original request ID."
+                        })),
+                        Err(receipt) => receipt,
+                    };
+                }
                 return json_result(&json!({
                     "sent":false, "reason":"launch_pending", "launch_id":launch_id, "phase":phase,
                     "pane":pane, "socket":socket, "detail":detail,
@@ -3212,6 +3272,24 @@ pub(crate) async fn call_peer(
                 }));
             }
             tend::collaboration::WorkerSpawnAcquisition::LaunchToken { ticket } => {
+                if preaccept && !context_bound {
+                    match save_before_worker_start(client, &ticket, &request).await {
+                        Ok(saved)
+                            if saved.to.pane.is_empty()
+                                && saved.to.verified_launch_id.as_deref()
+                                    == Some(&ticket.launch_id)
+                                && !saved.status.is_terminal() =>
+                        {
+                            saved_before_start = Some(saved)
+                        }
+                        Ok(saved) => {
+                            return json_result(&crate::collaboration_output::mutation_receipt(
+                                &saved,
+                            ))
+                        }
+                        Err(receipt) => return receipt,
+                    }
+                }
                 match spawn_peer(
                     client,
                     &room,
@@ -3247,6 +3325,16 @@ pub(crate) async fn call_peer(
                                         .find(|r| r.launch_id == ticket.launch_id)
                                 });
                         let phase = launch.as_ref().map(|record| record.phase);
+                        if let Some(saved) = saved_before_start {
+                            let closed =
+                                phase == Some(tend::collaboration::WorkerSpawnPhase::Failed);
+                            return json_result(&json!({
+                                "accepted":true, "sent":false, "delivery_state":if closed {"expired"} else {"held"},
+                                "request_id":saved.id, "dispatch_id":saved.dispatch_id,
+                                "launch_id":ticket.launch_id, "phase":phase, "detail":error,
+                                "next_step":"The request is saved. Inspect this launch and use tend_wait with the original request ID."
+                            }));
+                        }
                         if let Some(record) = launch.as_ref().filter(|record| {
                             !context_bound
                                 && record.pane.is_some()
@@ -3277,11 +3365,12 @@ pub(crate) async fn call_peer(
     if let Some(selected) = selection.as_ref().filter(|selected| {
         // An exact protected review uses a mailbox-only handoff. Do not
         // probe its composer with the worker launch readiness flow.
-        kind != RequestKind::Review
-            || selected
-                .peer
-                .as_ref()
-                .is_none_or(Participant::accepts_peer_work)
+        saved_before_start.is_none()
+            && (kind != RequestKind::Review
+                || selected
+                    .peer
+                    .as_ref()
+                    .is_none_or(Participant::accepts_peer_work))
     }) {
         let host = tend::backend::pane_id_host_kind(&selected.pane);
         if let Some(host) = host.filter(|host| crate::mux_control::supported(*host)) {
@@ -3385,23 +3474,32 @@ pub(crate) async fn call_peer(
     // Adaptive synchronous output needs the exact instruction to classify short calls.
     let adaptive_reply =
         config.collaboration.wake_payload == tend::config::CollaborationWakePayload::Adaptive;
-    let sent = match send_peer_call(
-        client,
-        &origin,
-        target,
-        logical,
-        pane_selector.as_deref(),
-        &request,
-        if args.get("wait").and_then(Value::as_bool).unwrap_or(true) && adaptive_reply {
-            tend::collaboration::CollaborationReadView::Full
-        } else {
-            tend::collaboration::CollaborationReadView::Metadata
-        },
-    )
-    .await
-    {
-        Ok(request) => request,
-        Err(error) => return error_result(&format!("call_peer send failed: {error}")),
+    let accepted_before_start = saved_before_start.is_some();
+    let view = if args.get("wait").and_then(Value::as_bool).unwrap_or(true) && adaptive_reply {
+        tend::collaboration::CollaborationReadView::Full
+    } else {
+        tend::collaboration::CollaborationReadView::Metadata
+    };
+    let sent = if let Some(saved) = saved_before_start {
+        client
+            .collaboration_get_view(&origin, &saved.id, view)
+            .await
+            .unwrap_or(saved)
+    } else {
+        match send_peer_call(
+            client,
+            &origin,
+            target,
+            logical,
+            pane_selector.as_deref(),
+            &request,
+            view,
+        )
+        .await
+        {
+            Ok(request) => request,
+            Err(error) => return error_result(&format!("call_peer send failed: {error}")),
+        }
     };
     let peer_pending = tend::collaboration::is_pending_session(&sent.to.agent_session_id);
     let mut common = json!({
@@ -3419,6 +3517,13 @@ pub(crate) async fn call_peer(
         "kind": kind,
         "work_mode": work_mode,
     });
+    if accepted_before_start {
+        common["sent"] = json!(false);
+        common["accepted"] = json!(true);
+        common["dispatch_id"] = json!(sent.dispatch_id);
+        common["delivery_state"] =
+            crate::collaboration_output::mutation_receipt(&sent)["delivery_state"].clone();
+    }
     if sent.review_held() {
         common["final_reply_received"] = json!(false);
         common["reason"] = json!("held");
@@ -3438,13 +3543,17 @@ pub(crate) async fn call_peer(
     }
     if peer_pending {
         common["peer_pending"] = json!(true);
-        common["delivery"] = json!(format!(
+        common["delivery"] = if sent.to.pane.is_empty() {
+            json!("The request is saved while the daemon verifies the worker's launch.")
+        } else {
+            json!(format!(
             "pane {} has no registered agent session yet; tendd delivers this request as soon as \
              that pane reports idle, which needs tend to see an agent process there. Wait on \
              request_id {} with tend_wait — never watch the pane with capture-pane or \
              sleep. If the reply times out, check `tend status` for a row on the pane.",
             sent.to.pane, sent.id
-        ));
+        ))
+        };
     }
     if !args.get("wait").and_then(Value::as_bool).unwrap_or(true) {
         let mut payload = common;
@@ -4705,7 +4814,7 @@ async fn acquire_peer_capacity(
     args: &Value,
     target: &str,
     program: crate::agent_launch::AgentProgram,
-) -> std::result::Result<tend::collaboration::WorkerSpawnAcquisition, String> {
+) -> std::result::Result<(tend::collaboration::WorkerSpawnAcquisition, bool), String> {
     let hello = client
         .hello(Duration::from_secs(3))
         .await
@@ -4723,6 +4832,10 @@ async fn acquire_peer_capacity(
         role: target.strip_prefix("role:").map(str::to_owned),
         launch_role: spawned_peer_role(target, args).into(),
     };
+    let preaccept = hello
+        .capabilities
+        .iter()
+        .any(|cap| cap == tend::collaboration::WORKER_SPAWN_MAILBOX_CAPABILITY);
     let timeout = args
         .get("spawn_timeout_secs")
         .and_then(Value::as_u64)
@@ -4739,10 +4852,10 @@ async fn acquire_peer_capacity(
             .collaboration_worker_acquire(origin, &spec)
             .await
             .map_err(|e| e.to_string())?;
-        if !matches!(&acquisition, tend::collaboration::WorkerSpawnAcquisition::Pending { peer: None, phase, .. } if *phase != tend::collaboration::WorkerSpawnPhase::Uncertain)
+        if !matches!(&acquisition, tend::collaboration::WorkerSpawnAcquisition::Pending { peer: None, phase, owned_by_caller, .. } if *phase != tend::collaboration::WorkerSpawnPhase::Uncertain && !(preaccept && *owned_by_caller && args.get("context_bound").and_then(Value::as_bool) != Some(true)))
             || tokio::time::Instant::now() >= deadline
         {
-            return Ok(acquisition);
+            return Ok((acquisition, preaccept));
         }
         // Periodic reconciliation covers a launcher that died without publishing
         // a change. Expired Launching leases still cannot create another token.
@@ -4752,7 +4865,7 @@ async fn acquire_peer_capacity(
         );
         match tokio::time::timeout_at(wake, updates.recv()).await {
             Ok(Ok(Some(_))) | Err(_) => {}
-            Ok(Ok(None) | Err(_)) => return Ok(acquisition),
+            Ok(Ok(None) | Err(_)) => return Ok((acquisition, preaccept)),
         }
     }
 }
@@ -7625,6 +7738,21 @@ mod tests {
             id,
             held_launch_dispatch_id(&origin, "other-launch", &request).unwrap()
         );
+
+        let (_dir, socket, seen) = scripted_send_daemon(&[("reservation:abc", None)]);
+        let ticket = tend::collaboration::WorkerSpawnTicket {
+            launch_id: "abc".into(),
+            origin,
+        };
+        let result = save_before_worker_start(&Client::new(socket), &ticket, &request)
+            .await
+            .unwrap_err();
+        let receipt: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(receipt["sent"], false);
+        assert_eq!(receipt["delivery_state"], "unknown");
+        assert_eq!(receipt["request_id"], format!("dispatch-{id}"));
+        assert_eq!(*seen.lock().unwrap(), ["reservation:abc"]);
     }
 
     /// `tend_call_peer` sends a named slot as itself, so the daemon records

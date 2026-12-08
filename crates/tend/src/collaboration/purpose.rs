@@ -45,6 +45,12 @@ pub struct ProcessFence {
 }
 
 impl ProcessFence {
+    /// Check that this exact provider process still occupies the pane.
+    #[must_use]
+    pub fn matches_worker_pane(&self, pane: &PaneInfo, kind: AgentKind) -> bool {
+        Self::observe(pane, kind).as_ref() == Some(self)
+    }
+
     /// A launch-scoped process identity, including macOS and Windows births.
     pub fn capture(pid: u32) -> Option<Self> {
         Some(Self {
@@ -240,6 +246,19 @@ fn verify_pending_grants(
 }
 
 impl CollaborationStore {
+    pub async fn worker_observation_fence(
+        &self,
+        participant: &Participant,
+    ) -> Option<ProcessFence> {
+        let launch_id = participant.verified_launch_id.as_deref()?;
+        self.purposes
+            .read()
+            .await
+            .iter()
+            .find(|grant| grant.owns_launch(launch_id, participant))
+            .and_then(|grant| grant.fence.clone())
+    }
+
     /// Recheck the known launch after the terminal input guard is acquired.
     /// The periodic routing snapshot may be older than the current process.
     pub async fn launch_address_is_current(
@@ -606,6 +625,7 @@ impl CollaborationStore {
     ) {
         Box::pin(self.bind_launch_purposes(participants, panes)).await;
         self.enrich_worker_launch_ids(participants, panes).await;
+        self.bind_reserved_worker_requests(participants).await;
     }
 
     async fn bind_launch_purposes(&self, participants: &mut Vec<Participant>, panes: &[PaneInfo]) {

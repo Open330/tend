@@ -44,12 +44,23 @@ pub fn prepare(pane: &str, cwd: &Path, launch_id: &str, bypass: bool) -> Result<
         Mode::Prepare,
         false,
         Duration::from_secs(30),
+        &|| true,
     )
 }
 
 /// After a person answers setup, recover readiness without pressing any key
 /// or accepting another folder, hook, settings or permission dialog.
 pub fn probe(pane: &str, cwd: &Path, launch_id: &str) -> Result<Report> {
+    probe_while(pane, cwd, launch_id, &|| true)
+}
+
+/// Observe a worker only while its caller's additional launch evidence holds.
+pub fn probe_while(
+    pane: &str,
+    cwd: &Path,
+    launch_id: &str,
+    still_owned: &dyn Fn() -> bool,
+) -> Result<Report> {
     prepare_inner(
         pane,
         cwd,
@@ -58,6 +69,7 @@ pub fn probe(pane: &str, cwd: &Path, launch_id: &str) -> Result<Report> {
         Mode::Probe,
         false,
         Duration::from_secs(3),
+        still_owned,
     )
 }
 
@@ -72,7 +84,7 @@ pub fn watch_launch(
     fresh: bool,
     timeout: Duration,
 ) -> Result<Report> {
-    prepare_inner(pane, cwd, launch_id, bypass, mode, fresh, timeout)
+    prepare_inner(pane, cwd, launch_id, bypass, mode, fresh, timeout, &|| true)
 }
 
 /// `limit`, ending early enough for the caller to record the outcome when
@@ -104,6 +116,7 @@ impl Mode {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // the launch configuration and caller's live proof
 fn prepare_inner(
     pane: &str,
     cwd: &Path,
@@ -112,6 +125,7 @@ fn prepare_inner(
     mode: Mode,
     fresh: bool,
     timeout: Duration,
+    still_owned: &dyn Fn() -> bool,
 ) -> Result<Report> {
     let passive = mode.passive(bypass);
     let control = Control::Ambient;
@@ -120,7 +134,7 @@ fn prepare_inner(
         fence.cwd == tend::paths::canonicalize(cwd)? && fence.launch == launch_id,
         "worker pane {pane} no longer belongs to this launch and directory"
     );
-    let matches = || observe(&control, pane).as_ref() == Some(&fence);
+    let matches = || still_owned() && observe(&control, pane).as_ref() == Some(&fence);
     if mode != Mode::Probe {
         control.run(&[
             "set-option",

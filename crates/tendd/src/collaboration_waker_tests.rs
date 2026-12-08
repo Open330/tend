@@ -27,6 +27,125 @@ fn a_pending_request_is_offered_only_to_its_own_room() {
     assert_eq!(found, Some(launched));
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "isolated live tmux fixture; no coding agent or model is started"]
+#[allow(clippy::too_many_lines)] // one private terminal throughout the recovery
+async fn a_held_worker_is_reprobed_after_the_person_clears_its_dialog() {
+    use tend_work::mux_control::{self, Control};
+    struct Cleanup(Control);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = self.0.run(&["kill-server"]);
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("probe.sock");
+    let endpoint = tend::BackendEndpoint {
+        host: tend::HostKind::Tmux,
+        socket: socket.to_str().unwrap().into(),
+    };
+    let control = Control::Endpoint(endpoint.clone());
+    let _cleanup = Cleanup(control.clone());
+    let script = dir.path().join("fake.py");
+    std::fs::write(&script, r"import os,tty
+tty.setraw(0)
+print('\x1b[2J\x1b[HChoose a connection\r\n› 1. Use server\r\n  2. Skip\r\nEnter to confirm',end='',flush=True)
+while True:
+    key=os.read(0,1)
+    if not key: break
+    with open('keys','ab') as log: log.write(key)
+    if key==b'r': print('\x1b[2J\x1b[H› \r\n Ask Codex to do anything',end='',flush=True)
+").unwrap();
+    let line = tend::shell::Dialect::Posix.command_line(&[
+        "bash",
+        "-c",
+        &format!("exec -a 'codex --no-daemon' python3 {}", script.display()),
+    ]);
+    let output = control
+        .output(&[
+            "-f",
+            "/dev/null",
+            "new-session",
+            "-d",
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "-x",
+            "100",
+            "-y",
+            "30",
+            "-c",
+            dir.path().to_str().unwrap(),
+            &line,
+        ])
+        .unwrap();
+    let pane_id = output.trim();
+    let launch_id = uuid::Uuid::new_v4().to_string();
+    for (option, value) in [
+        ("@tend_launch_id", launch_id.as_str()),
+        ("@tend_worker_launch", launch_id.as_str()),
+        ("@tend_agent", "codex"),
+        ("@tend_input_readiness", "blocked"),
+    ] {
+        control
+            .run(&["set-option", "-p", "-t", pane_id, option, value])
+            .unwrap();
+    }
+    let mut pane = mux_control::with_endpoint(Some(endpoint.clone()), || {
+        mux_control::resolve_pane(pane_id)
+    })
+    .unwrap();
+    pane.socket = Some(endpoint.socket);
+    let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+    mailbox
+        .register_worker_launch(launch_id.clone(), pane.clone(), AgentKind::Codex)
+        .await
+        .unwrap();
+    let store = tend::Store::shared();
+    let mut peers = Vec::new();
+    mailbox
+        .enrich_launch_purposes(&mut peers, std::slice::from_ref(&pane))
+        .await;
+    let mut target = peers.remove(0);
+    target.agent_session_id = format!("pending-launch:{launch_id}");
+    mailbox
+        .create(
+            tend::collaboration::Participant::console(target.room.clone()),
+            target,
+            NewRequest {
+                body: "saved before recovery".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let backends: Vec<tend::SharedBackend> = vec![Arc::new(CollaborationWakeBackend {
+        panes: vec![pane],
+        sends: Arc::new(Mutex::new(Vec::new())),
+    })];
+    assert!(!probe_held_worker(mailbox.clone(), store.clone(), backends.clone(), 0, None).await);
+    let keys = dir.path().join("keys");
+    assert!(!keys.exists());
+    control.run(&["send-keys", "-t", pane_id, "r"]).unwrap();
+    assert!(probe_held_worker(mailbox, store, backends, 0, None).await);
+    assert_eq!(std::fs::read(keys).unwrap(), b"r");
+    assert_eq!(
+        control
+            .output(&[
+                "show-options",
+                "-p",
+                "-v",
+                "-t",
+                pane_id,
+                "@tend_input_readiness"
+            ])
+            .unwrap()
+            .trim(),
+        "ready"
+    );
+}
+
 #[tokio::test]
 async fn a_worker_with_an_idle_row_cannot_receive_a_wake_until_startup_is_ready() {
     let store = tend::Store::shared();
