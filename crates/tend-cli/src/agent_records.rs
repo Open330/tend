@@ -174,24 +174,24 @@ pub fn definitions() -> Vec<Value> {
     vec![
         json!({
             "name":"tend_agent_search",
-            "description":"Search local Claude/Codex conversations and commands with a Korean/English question, identifiers or keywords (local keyword expansion, no model). Returns interpreted terms/time range, ranked excerpts with event_ids, and coverage. Expand a hit with event_id; check calls AND results. No match is not proof of absence while indexing is incomplete. Read-only.",
+            "description":"Search local Claude/Codex transcripts by question or keywords (Korean/English). Returns ranked excerpts with event_ids; expand one with event_id. No match is not proof of absence while indexing is incomplete.",
             "inputSchema":{"type":"object","properties":{
-                "query":{"type":"string","description":"The question. A date+time means ±15 min, a date that day; from/to override."},
-                "terms":{"type":"array","items":{"type":"string"},"maxItems":24,"description":"Alternate literal terms (OR)."},
-                "from":{"type":"string","description":"Inclusive RFC3339 event timestamp with timezone."},
-                "to":{"type":"string","description":"Exclusive RFC3339 event timestamp with timezone."},
-                "timezone":{"type":"string","description":"For dates in query: UTC (default), KST, Asia/Seoul, or ±HH:MM."},
+                "query":{"type":"string","description":"A date+time means ±15 min, a date that day."},
+                "terms":{"type":"array","items":{"type":"string"},"maxItems":24,"description":"OR terms."},
+                "from":{"type":"string","description":"RFC3339, inclusive."},
+                "to":{"type":"string","description":"RFC3339, exclusive."},
+                "timezone":{"type":"string","description":"Default UTC."},
                 "providers":{"type":"array","items":{"type":"string","enum":["claude","codex"]}},
-                "session_id":{"type":"string","description":"Exact historical session; omit keywords to browse its timeline."},
-                "cwd":{"type":"string","description":"Exact historical working directory."},
+                "session_id":{"type":"string","description":"Without query: browse its timeline."},
+                "cwd":{"type":"string"},
                 "kinds":{"type":"array","items":{"type":"string","enum":["user","assistant","tool_call","tool_result","instruction"]}},
-                "exclude_session_ids":{"type":"array","items":{"type":"string"},"maxItems":100,"description":"Your own session and copies."},
-                "include_instructions":{"type":"boolean","description":"Include auto-attached instructions and skill text. Default false."},
+                "exclude_session_ids":{"type":"array","items":{"type":"string"},"maxItems":100,"description":"Yours."},
+                "include_instructions":{"type":"boolean"},
                 "limit":{"type":"integer","minimum":1,"maximum":100,"default":20},
                 "offset":{"type":"integer","minimum":0,"maximum":1900,"default":0},
-                "roots":{"type":"array","items":{"type":"string"},"description":"Extra transcript directories."},
-            "only_roots":{"type":"boolean","default":false,"description":"Search only roots."},
-            "max_index_bytes":{"type":"integer","minimum":1,"maximum":1_073_741_824,"default":134_217_728,"description":"Indexing budget per call; repeat calls continue."}
+                "roots":{"type":"array","items":{"type":"string"}},
+            "only_roots":{"type":"boolean","default":false},
+            "max_index_bytes":{"type":"integer","minimum":1,"maximum":1_073_741_824,"default":134_217_728}
             },"additionalProperties":false}
         }),
         json!({

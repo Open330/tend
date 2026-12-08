@@ -598,6 +598,32 @@ fn launch_guide_summary(config: &tend::config::Config) -> String {
     )
 }
 
+/// A validation schema as advertised in `tools/list`: the shape (properties,
+/// enums, required keys) without length/pattern limits, which the daemon
+/// checks itself and which only cost every caller prompt tokens.
+fn advertised_schema(mut schema: Value) -> Value {
+    fn strip(value: &mut Value) {
+        match value {
+            Value::Object(object) => {
+                for key in [
+                    "minLength",
+                    "maxLength",
+                    "pattern",
+                    "uniqueItems",
+                    "minItems",
+                ] {
+                    object.remove(key);
+                }
+                object.values_mut().for_each(strip);
+            }
+            Value::Array(items) => items.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    strip(&mut schema);
+    schema
+}
+
 fn launch_guide_value(config: &tend::config::Config) -> Value {
     let guide = &config.mcp.guide;
     // Every provider tend can launch, so a caller choosing a non-default
@@ -641,7 +667,7 @@ fn tool_definitions(config: &tend::config::Config) -> Vec<Value> {
         json!(["agent"])
     };
     let start_description = format!(
-        "Start one allowlisted coding agent in a new tmux pane, window or session (or a managed Work window) and return its pane id. The codex profile runs codex --yolo. {}",
+        "Start a coding agent in a new pane, window or session (or a managed Work window); returns its pane id. codex runs --yolo. {}",
         launch_guide_summary(config)
     );
     let mut tools = vec![
@@ -662,13 +688,13 @@ fn tool_definitions(config: &tend::config::Config) -> Vec<Value> {
         }),
         json!({
             "name": "tend_status",
-            "description": "Observe agents: a compact summary by default (full=true for the whole topology), or one pane with its screen and recent prompts in one call.",
+            "description": "Observe agents: a compact summary (full=true: whole topology), or one pane with its screen and recent prompts.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "pane": { "type": "string", "description": "Optional exact pane id." },
-                    "full": { "type": "boolean", "description": "Whole topology." },
-                    "include_capture": { "type": "boolean", "description": "pane: its visible screen." },
+                    "pane": { "type": "string" },
+                    "full": { "type": "boolean" },
+                    "include_capture": { "type": "boolean" },
                     "history_limit": { "type": "integer", "minimum": 0, "maximum": 20, "description": "Recent prompts (of pane, or all panes)." },
                     "max_capture_lines": { "type": "integer", "minimum": 1, "maximum": 400, "description": "Default 120." }
                 },
@@ -695,20 +721,20 @@ fn tool_definitions(config: &tend::config::Config) -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "purpose": {"type":"string","enum":["primary","worker"],"description":"primary (default) is protected; worker takes peer requests."},
-                    "agent": { "type": "string", "enum": ["claude", "codex", "agy", "opencode"], "description": "Optional when configured." },
-                    "options": { "type": "array", "items": { "type": "string" }, "description": "Extra CLI arguments (replace the configured ones)." },
-                    "placement": { "type": "string", "enum": ["pane", "window", "session"], "description": "Default from config (pane)." },
-                    "target": { "type": "string", "description": "Pane to split; default yours." },
-                    "cwd": { "type": "string", "description": "Default this process's cwd." },
-                    "prompt": { "type": "string", "description": "First task; omit for an empty agent." },
-                    "name": { "type": "string", "description": "Optional window/session name." },
-                    "workspace": { "type": "string", "description": "With work; default the cwd basename." },
-                    "work": { "type": "string", "description": "Managed Work id: reuse or create its window." },
-                    "role": { "type": "string", "description": "Optional pane role such as implementer or reviewer." },
-                    "alias": { "type": "string", "description": "Stable per-work pane name." },
-                    "task": { "type": "string", "description": "Optional short pane task label." },
-                    "direction": { "type": "string", "enum": ["right", "down"], "description": "Default from config (right)." }
+                    "purpose": {"type":"string","enum":["primary","worker"],"description":"primary (default) is protected from peer requests."},
+                    "agent": { "type": "string", "enum": ["claude", "codex", "agy", "opencode"] },
+                    "options": { "type": "array", "items": { "type": "string" }, "description": "Replace the configured CLI arguments." },
+                    "placement": { "type": "string", "enum": ["pane", "window", "session"] },
+                    "target": { "type": "string" },
+                    "cwd": { "type": "string" },
+                    "prompt": { "type": "string" },
+                    "name": { "type": "string" },
+                    "workspace": { "type": "string" },
+                    "work": { "type": "string" },
+                    "role": { "type": "string" },
+                    "alias": { "type": "string" },
+                    "task": { "type": "string" },
+                    "direction": { "type": "string", "enum": ["right", "down"] }
                 },
                 "required": start_required,
                 "additionalProperties": false
@@ -716,23 +742,23 @@ fn tool_definitions(config: &tend::config::Config) -> Vec<Value> {
         }),
         json!({
             "name": "tend_start_work",
-            "description": "Bring one Work to the state its pipeline declares: resolve an external issue, route it to a workspace and directory, and create only the missing agent panes (a whole team in one call). Re-running converges: running panes get body typed in instead of a relaunch. Needs [[route]]/[pipeline.*] config or pipeline. dry_run=true shows the plan. CLI: `tend work up`.",
+            "description": "Bring one Work to its pipeline's state: resolve the issue, route it, create only missing agent panes. Re-running converges (running panes get body typed in). Needs [[route]]/[pipeline.*] config. dry_run=true plans.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "work": { "type": "string", "description": "Stable Tend Work id. One managed tmux window per id." },
-                    "external": { "type": "string", "description": "Optional external issue key to resolve and link, for example ENG-1234." },
-                    "pipeline": { "type": "string", "description": "Pipeline name from [pipeline.*]. Defaults to the matching route's; required when no route matches." },
-                    "workspace": { "type": "string", "description": "Workspace/project session. Defaults to the route's, then the cwd basename." },
-                    "cwd": { "type": "string", "description": "Work directory. Overrides the route; refused when the route creates a git worktree." },
-                    "body": { "type": "string", "description": "What the work is. Launched agents get it in their first prompt; agents already running get it typed into their pane." },
-                    "skill": { "type": "string", "description": "Registered Tend message skill name, with or without leading /. Expanded ahead of body, exactly as in tend_call_peer." },
-                    "context": { "type": "string", "description": "Optional bounded context appended after the skill/body. Tend never attaches transcripts or diffs implicitly." },
-                    "no_ticket": { "type": "boolean", "description": "Skip ticket lookup and use the work id alone. Default false." },
-                    "refresh": { "type": "boolean", "description": "Ignore the cached ticket and ask the resolver again. Default false." },
-                    "dry_run": { "type": "boolean", "description": "Return the plan without creating panes or sending prompts. Default false." },
-                    "acceptance": { "type": "array", "maxItems": tend::work_verify::MAX_ACCEPTANCE, "items": { "type": "string" }, "description": "What done means, one criterion per entry. Stored on the Work; replaces its list." },
-                    "checks": { "type": "array", "maxItems": tend::work_verify::MAX_CHECKS, "items": { "type": "string" }, "description": "Shell commands tend runs in the Work's directory to verify the result before the person sees it (e.g. \"cargo test\"). Stored on the Work; replaces its list." }
+                    "work": { "type": "string", "description": "Work id; one managed window per id." },
+                    "external": { "type": "string", "description": "Issue key, e.g. ENG-1234." },
+                    "pipeline": { "type": "string", "description": "Default: the matching route's." },
+                    "workspace": { "type": "string", "description": "Default: route's, then cwd basename." },
+                    "cwd": { "type": "string", "description": "Overrides the route; refused when it creates a worktree." },
+                    "body": { "type": "string", "description": "The work; first prompt, or typed into running panes." },
+                    "skill": { "type": "string", "description": "Message skill, expanded ahead of body." },
+                    "context": { "type": "string", "description": "Appended after body." },
+                    "no_ticket": { "type": "boolean", "description": "Skip ticket lookup." },
+                    "refresh": { "type": "boolean", "description": "Re-resolve the ticket." },
+                    "dry_run": { "type": "boolean", "description": "Plan only." },
+                    "acceptance": { "type": "array", "maxItems": tend::work_verify::MAX_ACCEPTANCE, "items": { "type": "string" }, "description": "Done criteria; replaces the Work's list." },
+                    "checks": { "type": "array", "maxItems": tend::work_verify::MAX_CHECKS, "items": { "type": "string" }, "description": "Shell checks run before the person sees the result; replaces the Work's list." }
                 },
                 "required": ["work"],
                 "additionalProperties": false
@@ -741,41 +767,38 @@ fn tool_definitions(config: &tend::config::Config) -> Vec<Value> {
         crate::mcp_work_queue::definition(),
         json!({
             "name": "tend_swap_account",
-            "description": "Move Claude/Codex agents to another account and resume each conversation in its pane (stop, relaunch on the account with the same session, answer startup dialogs, continue only cut-off turns). Default targets: agents stopped by a usage cap. dry_run=true shows the plan. CLI: `tend swap`.",
+            "description": "Move Claude/Codex agents to another account, resuming each conversation in its pane. Default targets: agents stopped by a usage cap. dry_run=true plans.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "host": { "type": "string", "description": "Fleet host alias. Omit (or \"local\") for this host." },
-                    "hosts": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Instead of host: start the same swap on each of these hosts at once (\"local\" is this one). Each host runs its own job; with request_key K, host H's job key is K:H, known before anything is sent. The result lists them per host." },
-                    "targets": { "type": "array", "items": { "type": "string" }, "description": "Panes (%5, rmux:%5) or provider session ids. Omit for every capped agent." },
-                    "all": { "type": "boolean", "description": "Every Claude/Codex agent, not only capped ones." },
+                    "host": { "type": "string", "description": "Fleet host; default local." },
+                    "hosts": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Instead of host: one job per host; with request_key K, host H's key is K:H." },
+                    "targets": { "type": "array", "items": { "type": "string" }, "description": "Panes or session ids; default every capped agent." },
+                    "all": { "type": "boolean", "description": "Not only capped agents." },
                     "provider": { "type": "string", "enum": ["claude", "codex"] },
-                    "to": { "type": "string", "description": "Account name, auto (default), or same to restart each target on its own identified account." },
-                    "from": { "type": "string", "description": "Only agents running on this account (within the scope); one whose account cannot be identified is left alone." },
-                    "when_idle": { "type": "boolean", "description": "Keep busy targets pending until idle (daemon job); force takes precedence." },
-                    "idle_timeout": { "type": "string", "description": "Maximum idle wait, e.g. 30m or 6h (default 6h). Requires when_idle." },
-                    "spread": { "type": "boolean", "description": "Round-robin agents over every account with quota left." },
-                    "force": { "type": "boolean", "description": "Also stop agents that are mid-turn." },
-                    "continue_text": { "type": "string", "description": "Follow-up prompt wording. Who gets it is continue_when; naming it does not widen it." },
-                    "continue_when": { "type": "string", "enum": ["limited", "always", "never"], "description": "Who gets the follow-up: limited (default: turns cut off by a cap or this swap), always, never." },
-                    "continue_evidence": { "type": "string", "enum": ["binding", "verified"], "description": "What the relaunch must show before the follow-up: binding (resumes that conversation) or verified (also confirmed on the account)." },
-                    "no_continue": { "type": "boolean", "description": "Send no follow-up prompt." },
-                    "dry_run": { "type": "boolean", "description": "Return the plan without touching any agent." },
-                    "action": { "type": "string", "enum": ["swap", "retry", "status", "cancel"], "description": "swap (default), retry an ended job, status, cancel. Results carry the job handle; never resend a swap." },
-                    "job": { "type": "string", "description": "For retry, status and cancel: the request key (or job id) a start returned." },
-                    "request_key": { "type": "string", "description": "swap/retry: your own job key, so you hold the handle before anything is sent." },
-                    "detach": { "type": "boolean", "description": "For swap and retry: return once the job is accepted instead of waiting for it." },
-                    "wait_secs": { "type": "integer", "minimum": 0, "maximum": 120, "description": "status/cancel: wait for the job to end. Prefer tend_wait(job)." },
+                    "to": { "type": "string", "description": "Account, auto (default), or same." },
+                    "from": { "type": "string", "description": "Only agents on this account." },
+                    "when_idle": { "type": "boolean", "description": "Wait for busy targets to go idle." },
+                    "idle_timeout": { "type": "string", "description": "when_idle limit, e.g. 30m (default 6h)." },
+                    "spread": { "type": "boolean", "description": "Round-robin over accounts with quota." },
+                    "force": { "type": "boolean", "description": "Also stop mid-turn agents." },
+                    "continue_text": { "type": "string", "description": "Follow-up wording (recipients: continue_when)." },
+                    "continue_when": { "type": "string", "enum": ["limited", "always", "never"], "description": "limited (default): only cut-off turns." },
+                    "continue_evidence": { "type": "string", "enum": ["binding", "verified"], "description": "Proof needed before the follow-up." },
+                    "no_continue": { "type": "boolean" },
+                    "dry_run": { "type": "boolean" },
+                    "action": { "type": "string", "enum": ["swap", "retry", "status", "cancel"], "description": "Default swap. Never resend a swap; use the returned job." },
+                    "job": { "type": "string", "description": "Job handle a start returned." },
+                    "request_key": { "type": "string", "description": "Your own job key." },
+                    "detach": { "type": "boolean", "description": "Return once accepted." },
+                    "wait_secs": { "type": "integer", "minimum": 0, "maximum": 120 },
                 },
                 "additionalProperties": false
             },
         }),
         json!({
             "name": "tend_manage_tmux",
-            "description": "Manage Tend's tmux bindings: session=Workspace, window=current Run, \
-                and pane=agent session. List/show managed Workspaces and Work, interrupt an agent turn, \
-                or explicitly terminate an agent pane/close a work window or workspace session. \
-                Destructive actions require confirm=true and refuse unmanaged targets.",
+            "description": "List/show managed Workspaces and Work, interrupt an agent, or terminate a pane / close a Work or Workspace (confirm=true; managed targets only).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -783,10 +806,10 @@ fn tool_definitions(config: &tend::config::Config) -> Vec<Value> {
                         "type": "string",
                         "enum": ["list_workspace", "show_workspace", "list_work", "show_work", "interrupt_agent", "terminate_agent", "close_work", "close_workspace"]
                     },
-                    "pane": { "type": "string", "description": "Exact pane id from room context for agent actions, for example rmux:%42 or %42. The server must resolve uniquely." },
-                    "workspace": { "type": "string", "description": "Workspace/project id for workspace actions or to disambiguate work." },
-                    "work": { "type": "string", "description": "Tend Work id for Work actions, for example TEST-0001." },
-                    "confirm": { "type": "boolean", "description": "Must be true for terminate_agent, close_work, and close_workspace." }
+                    "pane": { "type": "string", "description": "Exact pane id, e.g. rmux:%42." },
+                    "workspace": { "type": "string" },
+                    "work": { "type": "string" },
+                    "confirm": { "type": "boolean", "description": "Required for destructive actions." }
                 },
                 "required": ["action"],
                 "additionalProperties": false
@@ -794,16 +817,16 @@ fn tool_definitions(config: &tend::config::Config) -> Vec<Value> {
         }),
         json!({
             "name": "tend_send_prompt",
-            "description": "Type keystrokes (and Enter) into an idle agent's pane; refused with target_not_idle otherwise. A control action: for work, use tend_call_peer.",
+            "description": "Type text (and Enter) into an idle agent's pane; refused otherwise. For work, use tend_call_peer.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "pane": { "type": "string", "description": "%12, rmux:%12, herdr:p1." },
-                    "socket": { "type": "string", "description": "Server endpoint; default this process's." },
-                    "session_id": { "type": "string", "description": "Only if this session still holds the pane." },
-                    "text": { "type": "string", "description": "Literal text." },
-                    "submit": { "type": "boolean", "description": "Press Enter after. Default true." },
-                    "force": { "type": "boolean", "description": "Type even into a busy, prompting or untracked pane; only on a person's instruction." },
+                    "socket": { "type": "string" },
+                    "session_id": { "type": "string" },
+                    "text": { "type": "string" },
+                    "submit": { "type": "boolean", "description": "Default true." },
+                    "force": { "type": "boolean", "description": "Even into a busy pane; only on a person's instruction." },
                 },
                 "required": ["pane", "text"],
                 "additionalProperties": false,
@@ -886,7 +909,7 @@ fn tool_definitions(config: &tend::config::Config) -> Vec<Value> {
                     "intent": { "type": "string", "enum": ["review", "question", "task"], "description": "Default review." },
                     "body": { "type": "string", "description": "Request-specific instruction. Optional when skill is supplied." },
                     "skill": { "type": "string", "description": "Registered local Tend message skill name, with or without leading /. Its prompt is expanded before sending." },
-                    "context": { "type": "string", "description": "Optional bounded context appended after the skill/body. Tend never attaches transcripts or diffs implicitly." },
+                    "context": { "type": "string", "description": "Appended after body." },
                     "execute": { "type": "boolean", "description": "Default false. Requires intent=task, explicit user authorization, and a control-mode host." },
                     "paths": { "type": "array", "items": { "type": "string" }, "description": "Advisory task path scope. For new Claude peers only, existing non-private directory entries may become --add-dir context roots. Files do not grant parent directories; Codex receives no automatic write roots. Provider approval mode still governs edits; the task contract is not a filesystem ACL." },
                     "wait": { "type": "boolean", "description": "Wait for the structured reply in this call. Default true. For a quick check with no independent local work, this avoids a separate send receipt and later wait. Use false while doing independent work." },
@@ -905,9 +928,9 @@ fn tool_definitions(config: &tend::config::Config) -> Vec<Value> {
         }),
         json!({
             "name": "tend_update_request",
-            "description": "Append verified guidance or a progress report to an existing nonterminal request without completing it. Use this instead of sending a new message to pane:console or injecting a prompt. Only existing participants may update; scope and execution authority stay unchanged. Read updates through tend_list_messages and finish with one tend_reply.",
+            "description": "Append guidance or progress to an open request you participate in, instead of a new message or typed prompt. Scope and authority stay unchanged; finish with one tend_reply.",
             "inputSchema": {"type":"object", "properties": {
-                "request_id":{"type":"string"}, "body":{"type":"string","description":"One consolidated update, at most 8192 UTF-8 bytes. Link larger artifacts."}
+                "request_id":{"type":"string"}, "body":{"type":"string","description":"At most 8192 bytes; link larger artifacts."}
             }, "required":["request_id","body"], "additionalProperties":false}
         }),
         json!({
@@ -960,7 +983,7 @@ fn tool_definitions(config: &tend::config::Config) -> Vec<Value> {
         json!({
             "name": "tend_collaboration_guide",
             "description": "Return room.self identity, peers, launch preferences and messaging guardrails. Call once; refresh peers with tend_room_context. Set workflows=true only for detailed examples.",
-            "inputSchema": { "type": "object", "properties": {"workflows":{"type":"boolean", "description":"Include detailed workflow examples. Default false."}}, "additionalProperties": false },
+            "inputSchema": { "type": "object", "properties": {"workflows":{"type":"boolean", "description":"Include detailed workflow examples. Default false."}, "refresh":{"type":"boolean"}}, "additionalProperties": false },
         }),
         json!({
             "name": "tend_room_context",
@@ -969,28 +992,28 @@ fn tool_definitions(config: &tend::config::Config) -> Vec<Value> {
         }),
         json!({
             "name": "tend_call_peer",
-            "description": "Send one durable request to another agent; the reply returns to you. Default: Tend selects a healthy same-window worker for target (or creates one with configured permissions), expands an optional /skill, and returns at once. Defaults to review + read_only; execute=true only on the user's explicit authorization. An explicit intent=review to a pane keeps that exact reviewer. context_bound=true when another request needs that exact conversation. For an existing reply use tend_inbox(view=report).",
+            "description": "Send one durable request to another agent. Tend picks (or creates) a same-window worker for target. Default review + read_only; execute=true only on the user's explicit authorization.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "target": { "type": "string", "description": "Default auto: peer, a provider (codex, claude, ...), %N, @alias, role:<name>, or workspace/work/role[@alias]." },
+                    "target": { "type": "string", "description": "Default auto; or a provider, %N, @alias, role:<name>, workspace/work/role[@alias]." },
                     "intent": { "type": "string", "enum": ["review", "question", "task", "notice"], "description": "Default review. notice is one-way, delivered exactly to target." },
-                    "body": { "type": "string", "description": "The instruction. Optional with skill." },
-                    "skill": { "type": "string", "description": "Registered Tend message skill, expanded before sending." },
-                    "context": { "type": "string", "description": "Bounded context appended after body; nothing is attached implicitly." },
-                    "execute": { "type": "boolean", "description": "Needs intent=task and the user's authorization." },
+                    "body": { "type": "string" },
+                    "skill": { "type": "string", "description": "Message skill, expanded before body." },
+                    "context": { "type": "string", "description": "Appended after body." },
+                    "execute": { "type": "boolean", "description": "intent=task with the user's authorization only." },
                     "paths": { "type": "array", "items": { "type": "string" }, "description": "Advisory path scope for execute work." },
-                    "wait": { "type": "boolean", "description": "Block for the reply in this call (timeout_secs, default 300). Default false: the reply arrives as a wake." },
+                    "wait": { "type": "boolean", "description": "Block for the reply (timeout_secs). Default false." },
                     "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 600 },
-                    "spawn_if_missing": { "type": "boolean", "description": "Override automatic worker creation." },
-                    "context_bound": {"type":"boolean","description":"Require that exact session's conversation; a primary keeps it queued for acceptance unless user_authorized."},
-                    "spawn_agent": { "type": "string", "enum": ["claude", "codex", "agy", "opencode"], "description": "Provider to create. Default: the opposite of yours." },
+                    "spawn_if_missing": { "type": "boolean" },
+                    "context_bound": {"type":"boolean","description":"Needs that exact conversation; queued on a primary unless user_authorized."},
+                    "spawn_agent": { "type": "string", "enum": ["claude", "codex", "agy", "opencode"], "description": "Default: the opposite of yours." },
                     "spawn_timeout_secs": { "type": "integer", "minimum": 1, "maximum": 60 },
-                    "parent_request_id": { "type": "string", "description": "The prior request this follows up." },
-                    "artifacts": { "type": "array", "items": { "type": "string" }, "description": "Artifact identifiers or locators." },
-                    "links": { "type": "array", "items": { "type": "string" }, "description": "Related URLs or locators." },
-                    "user_authorized": { "type": "boolean", "description": "Only when the user told you to deliver this request to that session: a protected primary takes it at its next turn boundary without being typed into. Grants no execute authority." },
-                    "withdraw_reply_wakes": { "type": "array", "maxItems": 16, "items": { "type": "string" }, "description": "Your earlier request ids this replaces; their late replies will not wake you." }
+                    "parent_request_id": { "type": "string", "description": "The request this follows up." },
+                    "artifacts": { "type": "array", "items": { "type": "string" }, "description": "Artifact locators." },
+                    "links": { "type": "array", "items": { "type": "string" }, "description": "URLs or locators." },
+                    "user_authorized": { "type": "boolean", "description": "Only when the user told you to deliver to that session; a primary then takes it at its next turn. No execute authority." },
+                    "withdraw_reply_wakes": { "type": "array", "maxItems": 16, "items": { "type": "string" }, "description": "Your requests this replaces; their late replies won't wake you." }
                 },
                 "additionalProperties": false
             },
@@ -1011,26 +1034,26 @@ fn tool_definitions(config: &tend::config::Config) -> Vec<Value> {
         }),
         json!({
             "name": "tend_set_identity",
-            "description": "Replace this exact agent session's room-local alias and roles. Aliases enable @alias routing; roles enable role:<name> routing. An empty call clears identity.",
+            "description": "Set this session's @alias and role:<name> routing names; an empty call clears them.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "alias": { "type": "string", "description": "Unique room-local alias, 1-32 slug characters." },
-                    "roles": { "type": "array", "maxItems": 8, "items": { "type": "string" }, "description": "Advisory role names used for routing." }
+                    "alias": { "type": "string", "description": "1-32 slug characters." },
+                    "roles": { "type": "array", "maxItems": 8, "items": { "type": "string" } }
                 },
                 "additionalProperties": false
             },
         }),
         json!({
             "name": "tend_request_attention",
-            "description": "Ask the person for a required approval, choice or missing information, including when you would otherwise end your turn on a question only they can answer. One durable request, shown in every Fleet client and the Mac app. body says what and why; options, recommendation and evidence carry the choices, your pick and what to check. Keep the id; its answer arrives as a wake (tend_wait(id)). Timeout or delivery is never approval. Not for progress or peer work. Ask once: put every decision you need now in one request, and while it is unanswered do not ask the same thing again.",
+            "description": "Ask the person for a required approval, choice or information instead of ending your turn on it. The answer arrives as a wake (tend_wait(id)); timeout is never approval. Not for progress or peer work. Ask once.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "body": { "type": "string" },
                     "action": { "type": "string", "enum": ["approval", "choice", "information"], "default": "information" },
-                    "fyi": { "type": "boolean", "description": "Information the person should see, not a decision: no answer owed, you are not woken, and it is not counted as their turn; it clears when they mark it seen. Only with action information and no decision_needed or options. Omit when you wait for an answer." },
-                    "dispatch_id": { "type": "string", "description": "A UUID. Reuse for retries of the same decision to avoid duplicate requests." },
+                    "fyi": { "type": "boolean", "description": "Information only: no answer owed, no wake. Not with decision_needed or options." },
+                    "dispatch_id": { "type": "string", "description": "UUID; reuse on retry." },
                     "parent_request_id": { "type": "string" },
                     "thread_id": { "type": "string" },
                     "workspace_id": { "type": "string" },
@@ -1071,8 +1094,8 @@ fn tool_definitions(config: &tend::config::Config) -> Vec<Value> {
         }),
         json!({
             "name": "tend_inbox",
-            "description": "Read worker inbox requests, or explicitly accept one request_id on a protected primary session. Primary sessions do not auto-claim queued peer work. Instructions are included; full=true is for diagnostics. Honor kind/work_mode/paths; reply only when requested.",
-            "inputSchema": { "type": "object", "properties": {"request_id":{"type":"string","description":"Explicitly accept this one inbound request, including on a protected primary. Use the ID from a wake to avoid rereading other open requests."},"full": {"type":"boolean", "description":"Return legacy full records. Default false."}}, "additionalProperties": false },
+            "description": "Claim queued requests (a primary claims only an explicit request_id). Instructions included. Honor kind/work_mode/paths; reply only when expects_reply.",
+            "inputSchema": { "type": "object", "properties": {"request_id":{"type":"string","description":"Accept this one request (the id from a wake)."},"full": {"type":"boolean", "description":"Return legacy full records. Default false."}}, "additionalProperties": false },
         }),
         json!({
             "name": "tend_list_messages",
@@ -1093,7 +1116,7 @@ fn tool_definitions(config: &tend::config::Config) -> Vec<Value> {
         }),
         json!({
             "name": "tend_reply",
-            "description": "Finish a claimed request with a structured response. The response returns directly to the sender; do not type into its pane.",
+            "description": "Finish a claimed request; the reply goes to the sender.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1148,9 +1171,9 @@ fn tool_definitions(config: &tend::config::Config) -> Vec<Value> {
             Some("tend_send_message" | "tend_call_peer" | "tend_fleet_call_peer")
         ) {
             tool["inputSchema"]["properties"]["task_contract"] =
-                tend::collaboration::task_contract_schema();
-            tool["inputSchema"]["properties"]["supersedes_request_id"] = json!({"type":"string","description":"Close your read-only request for the same task_id and replace it; never transfers edit authority."});
-            tool["inputSchema"]["properties"]["allow_path_overlap"] = json!({"type":"boolean","description":"Allow paths that overlap another agent's open execute task; refused by default."});
+                advertised_schema(tend::collaboration::task_contract_schema());
+            tool["inputSchema"]["properties"]["supersedes_request_id"] = json!({"type":"string","description":"Replace your read-only request for the same task_id; no edit authority."});
+            tool["inputSchema"]["properties"]["allow_path_overlap"] = json!({"type":"boolean","description":"Allow overlap with another open execute task's paths."});
         }
         if tool["name"] == "tend_request_attention" {
             if let (Some(properties), Value::Object(decision)) = (
@@ -1161,7 +1184,8 @@ fn tool_definitions(config: &tend::config::Config) -> Vec<Value> {
             }
         }
         if tool["name"] == "tend_reply" {
-            tool["inputSchema"]["properties"]["report"] = tend::collaboration::task_report_schema();
+            tool["inputSchema"]["properties"]["report"] =
+                advertised_schema(tend::collaboration::task_report_schema());
         }
     }
     tools.extend(crate::agent_records::definitions());
@@ -1853,14 +1877,26 @@ async fn call_tool_inner(
                 Ok(origin) => origin,
                 Err(error) => return Ok(error_result(&error)),
             };
+            let workflows = args
+                .get("workflows")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let refresh = args
+                .get("refresh")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let conversation = CALLER_SESSION.try_with(Clone::clone).ok().flatten();
             Ok(match client.collaboration_context(&origin).await {
-                Ok(room) => json_result(&collaboration_guide(
-                    room,
-                    config,
-                    args.get("workflows")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                    crate::mcp_output::human_actions_supported(client).await,
+                Ok(room) => json_result(&crate::mcp_guide_memo::compact_repeat(
+                    collaboration_guide(
+                        room,
+                        config,
+                        workflows,
+                        crate::mcp_output::human_actions_supported(client).await,
+                    ),
+                    conversation.as_deref(),
+                    workflows,
+                    refresh,
                 )),
                 Err(error) => error_result(&format!("collaboration guide failed: {error}")),
             })
@@ -8318,6 +8354,37 @@ mod tests {
         handle.await.unwrap();
     }
 
+    /// Codex sends the whole `tools/list` with every model request, so its
+    /// size is a per-request cost. 0.10.63 listed 30,053 bytes.
+    #[test]
+    fn listed_tool_schemas_stay_within_budget() {
+        let tools = tool_definitions(&tend::config::Config::default());
+        let bytes = json!({ "tools": tools }).to_string().len();
+        assert!(bytes <= 21_000, "tools/list grew to {bytes} bytes");
+        let attention = tools
+            .iter()
+            .find(|tool| tool["name"] == "tend_request_attention")
+            .unwrap();
+        for field in DERIVED_ID_FIELDS {
+            assert!(
+                attention["inputSchema"]["properties"].get(field).is_none(),
+                "{field} still listed on tend_request_attention"
+            );
+        }
+        // Advertised contract schemas keep their shape, not their limits.
+        let contract = &tools
+            .iter()
+            .find(|tool| tool["name"] == "tend_call_peer")
+            .unwrap()["inputSchema"]["properties"]["task_contract"];
+        assert_eq!(
+            contract["required"],
+            json!(["version", "task_id", "objective", "acceptance_criteria"])
+        );
+        assert!(!contract.to_string().contains("maxLength"));
+    }
+
+    const DERIVED_ID_FIELDS: [&str; 4] = ["thread_id", "workspace_id", "work_id", "run_id"];
+
     #[test]
     fn status_and_wait_tool_definitions_bound_context() {
         let tools = tool_definitions(&tend::config::Config::default());
@@ -8346,7 +8413,7 @@ mod tests {
         assert!(call["inputSchema"]["properties"]["host"]["description"]
             .as_str()
             .unwrap()
-            .contains("never auto-selects remotely"));
+            .contains("exact pane"));
         let wait = tools
             .iter()
             .find(|tool| tool["name"] == "tend_wait")
@@ -8369,7 +8436,7 @@ mod tests {
         assert!(call_peer["description"]
             .as_str()
             .unwrap()
-            .contains("Defaults to review + read_only"));
+            .contains("Default review + read_only"));
         let inbox = tools
             .iter()
             .find(|tool| tool["name"] == "tend_inbox")
@@ -8463,6 +8530,41 @@ mod tests {
             .unwrap()
             .iter()
             .any(|rule| rule.as_str().unwrap().contains("separate worktrees")));
+    }
+
+    /// The memo's live keys are the guide's: a repeat keeps the room and
+    /// drops every rule section of the real guide.
+    #[test]
+    fn repeat_collaboration_guide_drops_only_the_static_sections() {
+        let request = crate::collaboration_output::fixture();
+        let room: RoomContext = serde_json::from_value(json!({
+            "self":request.from, "peers":[request.to], "unread":0, "unread_replies":0
+        }))
+        .unwrap();
+        let config = tend::config::Config::default();
+        let full = collaboration_guide(room.clone(), &config, true, true);
+        let first = crate::mcp_guide_memo::compact_repeat(
+            full.clone(),
+            Some("guide-sections"),
+            true,
+            false,
+        );
+        assert_eq!(first, full);
+        let repeat = crate::mcp_guide_memo::compact_repeat(
+            collaboration_guide(room, &config, true, true),
+            Some("guide-sections"),
+            true,
+            false,
+        );
+        let mut keys: Vec<_> = repeat.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            ["capabilities", "next_step", "room", "static_guide"],
+            "repeat carries only live state"
+        );
+        assert_eq!(repeat["room"], full["room"]);
+        assert!(repeat.to_string().len() * 3 < full.to_string().len());
     }
 
     #[test]

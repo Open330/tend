@@ -8,14 +8,14 @@ use tend::decision::{clean_tail, Decision, Evidence};
 /// JSON Schema properties shared by every tool that carries a decision.
 pub(crate) fn decision_schema_properties() -> Value {
     serde_json::json!({
-        "deadline": { "type": "string", "format": "date-time", "description": "The decision deadline as an RFC 3339 timestamp." },
-        "decision_needed": { "type": "string", "description": "The decision the person is asked to make, in one or two sentences." },
-        "options": { "type": "array", "maxItems": tend::decision::MAX_OPTIONS, "items": { "type": "string" }, "description": "The choices on offer, one line each." },
-        "recommendation": { "type": "string", "description": "What you would do, and why." },
+        "deadline": { "type": "string", "format": "date-time", "description": "RFC 3339." },
+        "decision_needed": { "type": "string", "description": "One or two sentences." },
+        "options": { "type": "array", "maxItems": tend::decision::MAX_OPTIONS, "items": { "type": "string" }, "description": "One line each." },
+        "recommendation": { "type": "string", "description": "Your pick and why." },
         "evidence": {
             "type": "array",
             "maxItems": tend::decision::MAX_EVIDENCE,
-            "description": "What the person can open to check. Each entry is a shorthand string (commit:SHA, pr:URL or a bare https URL, diff:RANGE, test:CMD, test-pass:CMD, test-fail:CMD, path:PATH) or an object {kind: commit|pull_request|diff|test|path, ...}: commit {sha, repo?}, pull_request {url}, diff {range, repo?}, test {command, passed?, tail?}, path {path}. repo is an absolute checkout path; tail is the last lines of output.",
+            "description": "What to check: commit:SHA, pr:URL, diff:RANGE, test-pass:CMD, test-fail:CMD, path:PATH, or {kind, ...} objects.",
             "items": { "type": ["string", "object"] }
         }
     })
@@ -203,11 +203,11 @@ pub(crate) const FILE_RESULT_TOOL: &str = "tend_file_result";
 /// MCP definition of [`FILE_RESULT_TOOL`].
 pub(crate) fn definitions() -> Vec<Value> {
     let mut properties = serde_json::json!({
-        "summary": { "type": "string", "description": "What you finished, in one paragraph the person can read without your pane." },
-        "commit": { "type": "array", "items": { "type": "string" }, "description": "Commit SHAs holding the result, in your working directory's checkout." },
-        "request_id": { "type": "string", "description": "File the record against this collaboration request's result instead of your own Work or session." },
-        "key": { "type": "string", "description": "Retry key: the same key returns the same record instead of filing another. Reuse it when retrying one result." },
-        "complete": { "type": "boolean", "description": "Also report your pipeline alias done, in the same tendd operation as filing the record (what `tend work done --summary` does). Only inside a managed Work alias; not with request_id." }
+        "summary": { "type": "string", "description": "One self-contained paragraph." },
+        "commit": { "type": "array", "items": { "type": "string" }, "description": "Result SHAs in your checkout." },
+        "request_id": { "type": "string", "description": "File against this request instead of your Work/session." },
+        "key": { "type": "string", "description": "Retry key; same key, same record." },
+        "complete": { "type": "boolean", "description": "Also mark your pipeline alias done. Managed Work only; not with request_id." }
     });
     if let (Some(properties), Value::Object(decision)) =
         (properties.as_object_mut(), decision_schema_properties())
@@ -216,7 +216,7 @@ pub(crate) fn definitions() -> Vec<Value> {
     }
     vec![serde_json::json!({
         "name": FILE_RESULT_TOOL,
-        "description": "File the durable result record for finished work: what you did, the decision the person needs to make (if any), the options, your recommendation and evidence (commits, PR, tests). It becomes an open review item the person decides from (`tend review show`); it does not wait for an answer and is not approval. The record targets your managed Work alias when you run in one, else your session. If your Work declares checks, tend runs them first: a failure returns checks_failed with each check's output and files nothing, so fix and call again. Call it once when you finish a result someone must look at; inside a pipeline, pass complete=true (or run `tend work done --summary ...`) to file it and complete your alias as one operation.",
+        "description": "File finished work as a review item for the person (not approval; no wait). Work checks run first; checks_failed files nothing. In a pipeline, complete=true.",
         "inputSchema": {
             "type": "object",
             "properties": properties,

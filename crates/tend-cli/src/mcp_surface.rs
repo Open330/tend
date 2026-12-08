@@ -51,22 +51,23 @@ pub(crate) fn definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "tend_guide",
-            "description": "Orientation; call once. topic=collaboration (default): your identity, peers, launch preferences, guardrails (workflows=true adds examples). room: refresh peers and unread counts. launch: launch preferences.",
+            "description": "Orientation, once per session: identity, peers, guardrails (workflows=true: examples). topic=room refreshes peers/unread; launch: launch preferences.",
             "inputSchema": {"type": "object", "properties": {
                 "topic": {"type": "string", "enum": ["collaboration", "room", "launch"]},
-                "workflows": {"type": "boolean" }
+                "workflows": {"type": "boolean" },
+                "refresh": {"type": "boolean", "description": "Full guide again (repeat reads omit unchanged rules)."}
             }, "additionalProperties": false}
         }),
         json!({
             "name": "tend_wait",
-            "description": "Wait on one handle: a request id (its reply), a swap job (until it ends), a dispatch UUID (current status, at once), or a pane's next state change (pane, no id). A timeout changes nothing. Prefer wakes; wait 30-60 s, not 1 s probes.",
+            "description": "Wait on a request id (reply), swap job, dispatch UUID, or a pane's next state change (pane, no id). Timeout changes nothing. Prefer wakes; wait 30-60 s, not 1 s probes.",
             "inputSchema": {"type": "object", "properties": {
                 "id": {"type": "string" },
-                "request_id": {"type": "string", "description": "Same as id (receipts' next_step uses it)."},
+                "request_id": {"type": "string", "description": "Alias of id."},
                 "kind": {"type": "string", "enum": ["request", "dispatch", "swap"] },
                 "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 600 },
-                "after_update": {"type": "integer", "minimum": 0, "description": "Fleet: return on newer progress."},
-                "host": {"type": "string", "description": "Where it runs (default local); a Fleet request sent elsewhere also needs pane_key."},
+                "after_update": {"type": "integer", "minimum": 0},
+                "host": {"type": "string", "description": "Default local; other processes' Fleet requests need pane_key."},
                 "pane_key": {"type": "object"},
                 "pane": {"type": "string" },
                 "until": {"type": "string", "enum": ["any", "settled", "idle", "blocked", "stopped"]},
@@ -153,7 +154,7 @@ pub(crate) fn route(name: &str, args: Value) -> Result<Routed, String> {
             match topic {
                 "collaboration" => Ok(routed(
                     "tend_collaboration_guide",
-                    copy(&args, &["workflows"]),
+                    copy(&args, &["workflows", "refresh"]),
                 )),
                 "room" => Ok(routed("tend_room_context", serde_json::Map::new())),
                 "launch" => Ok(routed("tend_launch_guide", serde_json::Map::new())),
@@ -551,74 +552,74 @@ const DERIVED_IDS: &[&str] = &["thread_id", "workspace_id", "work_id", "run_id"]
 /// Fold the absorbed tools' arguments into the listed schemas, tersely.
 fn schema_extension(name: &str) -> Option<(Value, &'static str)> {
     Some(match name {
-    "tend_status" => (
-        json!({
-            "query": {"type": "string", "description": "Find agents by task: keywords or an identifier. Ranked panes with evidence; not proof of ownership."},
-            "limit": {"type": "integer", "minimum": 1, "maximum": 50 },
-            "refresh": {"type": "boolean" },
-            "exclude_sessions": {"type": "array", "items": {"type": "string"}, "description": "query: skip these (yours)."},
-            "host": {"type": "string", "description": "A Fleet host with pane: its screen there. all: the Fleet summary (selector filters)."},
-            "selector": {"type": "string" }
-        }),
-        "",
-    ),
-    "tend_send_prompt" => (
-        json!({"host": {"type": "string", "description": "Control-mode Fleet host; gated on Idle the same way."}}),
-        "",
-    ),
-    "tend_start_work" => (
-        json!({
-            "commit": {"type": "string", "description": "Dispatch via the Fleet coordinator: isolated worktree at this commit (with dispatch_id, workspace, body; dry_run plans). Launched means started, not done."},
-            "dispatch_id": {"type": "string" },
-            "host": {"type": "string"},
-            "selector": {"type": "string"},
-            "plan": {"type": "boolean" }
-        }),
-        "",
-    ),
-    "tend_call_peer" => (
-        json!({
-            "intent": {"type": "string", "enum": ["review", "question", "task", "notice"], "description": "Default review. notice is one-way, delivered exactly to target."},
-            "exact": {"type": "boolean", "description": "Deliver to exactly target (queued on a protected primary) instead of selecting or creating a worker."},
-            "notify": {"type": "boolean", "description": "exact/notice: notices are quiet by default; true only for blockers, decisions, handoffs."},
-            "expects_reply": {"type": "boolean", "description": "exact/notice only; independent of notify."},
-            "host": {"type": "string", "description": "Control-mode Fleet host: one exact pane (pane or target); never auto-selects remotely."},
-            "pane": {"type": "string" },
-            "dispatch_id": {"type": "string", "description": "host: UUID, reuse on retry."}
-        }),
-        " Returns at once (wait=false); the reply arrives as a wake: tend_inbox(view=report, request_id) or tend_wait(id).",
-    ),
-    "tend_inbox" => (
-        json!({
-            "view": {"type": "string", "enum": ["incoming", "sent", "all", "report"], "description": "Read without claiming: history, or report (newest peer reply; target filters). A reply this session already received comes back as body_omitted; include_body=true reads it again."},
-            "target": {"type": "string"},
-            "limit": {"type": "integer", "minimum": 1, "maximum": 100},
-            "offset": {"type": "integer", "minimum": 0},
-            "include_body": {"type": "boolean"},
-            "after_update": {"type": "integer", "minimum": 0}
-        }),
-        "",
-    ),
-    "tend_update_request" => (
-        json!({
-            "action": {"type": "string", "enum": ["update", "cancel", "withdraw_wake"], "description": "update (default): append body. cancel: yours, while queued. withdraw_wake: no wake for your request_ids' late replies."},
-            "request_ids": {"type": "array", "maxItems": 16, "items": {"type": "string"}},
-            "host": {"type": "string", "description": "Fleet request sent elsewhere; with pane_key."},
-            "pane_key": {"type": "object"}
-        }),
-        "",
-    ),
-    "tend_agent_search" => (
-        json!({
-            "event_id": {"type": "string", "description": "Expand one hit: events around it with paired tool results."},
-            "before": {"type": "integer", "minimum": 0, "maximum": 50},
-            "after": {"type": "integer", "minimum": 0, "maximum": 50},
-            "include_tool_pair": {"type": "boolean"},
-            "text_offset": {"type": "integer", "minimum": 0},
-            "max_chars": {"type": "integer", "minimum": 1, "maximum": 64000}
-        }),
-        "",
-    ),
+        "tend_status" => (
+            json!({
+                "query": {"type": "string", "description": "Find agents by task keywords; ranked, not proof of ownership."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50 },
+                "refresh": {"type": "boolean" },
+                "exclude_sessions": {"type": "array", "items": {"type": "string"}, "description": "query: skip these (yours)."},
+                "host": {"type": "string", "description": "Fleet host (with pane), or all for the Fleet summary."},
+                "selector": {"type": "string" }
+            }),
+            "",
+        ),
+        "tend_send_prompt" => (
+            json!({"host": {"type": "string", "description": "Control-mode Fleet host."}}),
+            "",
+        ),
+        "tend_start_work" => (
+            json!({
+                "commit": {"type": "string", "description": "Fleet dispatch: isolated worktree at this commit."},
+                "dispatch_id": {"type": "string" },
+                "host": {"type": "string"},
+                "selector": {"type": "string"},
+                "plan": {"type": "boolean" }
+            }),
+            "",
+        ),
+        "tend_call_peer" => (
+            json!({
+                "intent": {"type": "string", "enum": ["review", "question", "task", "notice"], "description": "Default review; notice is one-way to exactly target."},
+                "exact": {"type": "boolean", "description": "Exactly target, not a selected worker."},
+                "notify": {"type": "boolean", "description": "Wake the recipient; only for blockers, decisions, handoffs."},
+                "expects_reply": {"type": "boolean", "description": "exact/notice only."},
+                "host": {"type": "string", "description": "Control-mode Fleet host; needs an exact pane."},
+                "pane": {"type": "string" },
+                "dispatch_id": {"type": "string", "description": "UUID; reuse on retry."}
+            }),
+            " The reply arrives as a wake: tend_inbox(view=report, request_id) or tend_wait(id).",
+        ),
+        "tend_inbox" => (
+            json!({
+                "view": {"type": "string", "enum": ["incoming", "sent", "all", "report"], "description": "Read without claiming; report: a peer reply. A reply already returned in this conversation comes back as body_omitted; include_body=true re-reads it."},
+                "target": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                "offset": {"type": "integer", "minimum": 0},
+                "include_body": {"type": "boolean"},
+                "after_update": {"type": "integer", "minimum": 0}
+            }),
+            "",
+        ),
+        "tend_update_request" => (
+            json!({
+                "action": {"type": "string", "enum": ["update", "cancel", "withdraw_wake"], "description": "update (default); cancel yours while queued; withdraw_wake for request_ids."},
+                "request_ids": {"type": "array", "maxItems": 16, "items": {"type": "string"}},
+                "host": {"type": "string", "description": "Fleet request; with pane_key."},
+                "pane_key": {"type": "object"}
+            }),
+            "",
+        ),
+        "tend_agent_search" => (
+            json!({
+                "event_id": {"type": "string", "description": "Expand one hit."},
+                "before": {"type": "integer", "minimum": 0, "maximum": 50},
+                "after": {"type": "integer", "minimum": 0, "maximum": 50},
+                "include_tool_pair": {"type": "boolean"},
+                "text_offset": {"type": "integer", "minimum": 0},
+                "max_chars": {"type": "integer", "minimum": 1, "maximum": 64000}
+            }),
+            "",
+        ),
         _ => return None,
     })
 }
@@ -628,6 +629,15 @@ pub(crate) fn extend_schemas(tools: &mut [Value]) {
         let Some(name) = tool["name"].as_str().map(str::to_string) else {
             continue;
         };
+        // Before the extension lookup: tend_request_attention has no
+        // extension but must not advertise the derived ids either.
+        if matches!(name.as_str(), "tend_call_peer" | "tend_request_attention") {
+            if let Some(properties) = tool["inputSchema"]["properties"].as_object_mut() {
+                for id in DERIVED_IDS {
+                    properties.remove(*id);
+                }
+            }
+        }
         let Some((extra, description)) = schema_extension(&name) else {
             continue;
         };
@@ -635,13 +645,6 @@ pub(crate) fn extend_schemas(tools: &mut [Value]) {
             (tool["inputSchema"]["properties"].as_object_mut(), extra)
         {
             properties.extend(extra);
-        }
-        if let Some(properties) = tool["inputSchema"]["properties"].as_object_mut() {
-            for id in DERIVED_IDS {
-                if matches!(name.as_str(), "tend_call_peer" | "tend_request_attention") {
-                    properties.remove(*id);
-                }
-            }
         }
         if matches!(name.as_str(), "tend_update_request" | "tend_agent_search") {
             // Each action needs its own argument now; the handler checks.

@@ -17,14 +17,14 @@ pub fn task_contract_schema() -> serde_json::Value {
             "acceptance_criteria":{"type":"array","minItems":1,"maxItems":32,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":1024}},
             "basis_revision":revision_schema(),
             "inputs":{"type":"array","maxItems":16,"items":evidence_schema()}
-        },"description":"Immutable v1 task contract. References and reported checks do not authorize execution or prove success. basis_revision is the exact starting/reviewed commit; output commits belong in evidence."})
+        },"description":"Immutable v1 task contract; grants no authority. basis_revision: the starting commit."})
 }
 
 pub fn task_report_schema() -> serde_json::Value {
     use serde_json::json;
     json!({"type":"object","additionalProperties":false,"required":["attempt_id"],
         "properties":{
-            "attempt_id":{"type":"string","description":"Echo the daemon-minted request.attempt.id."},
+            "attempt_id":{"type":"string","description":"request.attempt.id"},
             "basis_revision":revision_schema(),
             "criteria":{"type":"array","maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["criterion","outcome"],"properties":{
                 "criterion":{"type":"integer","minimum":0,"maximum":31},
@@ -32,7 +32,7 @@ pub fn task_report_schema() -> serde_json::Value {
                 "evidence":{"type":"array","maxItems":16,"items":evidence_schema()}
             }}},
             "evidence":{"type":"array","maxItems":16,"items":evidence_schema()}
-        },"description":"Recipient-reported evidence, not independent verification. completed requires every criterion to be reported as pass with evidence and the attempt/revision to match."})
+        },"description":"completed needs every criterion pass with evidence, matching attempt/revision."})
 }
 
 fn revision_schema() -> serde_json::Value {
@@ -42,7 +42,7 @@ fn revision_schema() -> serde_json::Value {
 fn evidence_schema() -> serde_json::Value {
     serde_json::json!({"type":"object","additionalProperties":false,"required":["kind","locator"],"properties":{
         "kind":{"enum":["agent_event","commit","artifact","test_run"]},
-        "locator":{"type":"string","minLength":1,"maxLength":2048,"description":"Reference only. Tend never opens or executes this value."},
+        "locator":{"type":"string","minLength":1,"maxLength":2048},
         "sha256":{"type":"string","pattern":"^[0-9a-fA-F]{64}$"}
     }})
 }
