@@ -24,8 +24,8 @@
 //!   with a reason the model can act on.
 //! - Reading, listing and searching tools are allowed; writes are allowed
 //!   only inside the session's own artifact directory (plan mode keeps its
-//!   plan there); Tend's own MCP server is allowed (a reviewer reports
-//!   through it); every other tool is denied.
+//!   plan there); Tend's own reporting MCP tools are allowed (a reviewer
+//!   reports through them); every other tool is denied.
 //!
 //! A session agy did not start in plan mode is not touched: the hook prints
 //! nothing and agy asks as it always has.
@@ -283,8 +283,10 @@ pub fn decide(payload: &str) -> Decision {
             Decision::Allow
         } else {
             Decision::Deny(format!(
-                "{READ_ONLY}; Tend's `{name}` starts, stops or drives agents. Report what you \
-                 found with tend_reply or tend_file_result instead."
+                "{READ_ONLY}; Tend's `{name}` is not one of its reporting tools (tend_reply, \
+                 tend_update_request, tend_inbox, tend_wait, tend_status, tend_guide, \
+                 tend_file_result, tend_request_attention without host/pane/spawn). Report \
+                 what you found with tend_reply or tend_file_result instead."
             ))
         };
     }
@@ -317,13 +319,28 @@ pub fn decide(payload: &str) -> Decision {
     ))
 }
 
+/// File names git reads as part of a git directory. A file of one of these
+/// names in the artifact directory could help turn it into one.
+const GIT_DIR_NAMES: &[&str] = &[
+    "HEAD",
+    "ORIG_HEAD",
+    "FETCH_HEAD",
+    "MERGE_HEAD",
+    "config",
+    "config.worktree",
+    "commondir",
+    "gitdir",
+    "index",
+    "packed-refs",
+];
+
 /// `path` is a file directly in `dir`, both absolute with no `..` to climb
-/// out, whose name does not start with a dot and has an extension
-/// (`plan.md`). Not deeper, not a dotfile and not a bare name: files in
-/// subdirectories could build a git directory (`config` with
-/// `core.fsmonitor`, `objects/`, `refs/`), and `HEAD` + `commondir` alone
-/// make `dir` a git directory sharing a real repository's objects, whose
-/// `config.worktree` (read when that repository sets
+/// out, whose name does not start with a dot, has an extension (`plan.md`)
+/// and is not one git reads in a git directory. Not deeper, not a dotfile
+/// and not a bare name: files in subdirectories could build a git directory
+/// (`config` with `core.fsmonitor`, `objects/`, `refs/`), and `HEAD` +
+/// `commondir` alone make `dir` a git directory sharing a real repository's
+/// objects, whose `config.worktree` (read when that repository sets
 /// `extensions.worktreeConfig`) a later `git -C <dir> --work-tree=… status`
 /// would run code from.
 fn artifact_file(path: &Path, dir: &Path) -> bool {
@@ -339,55 +356,72 @@ fn artifact_file(path: &Path, dir: &Path) -> bool {
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| {
-                !name.starts_with('.') && name.rfind('.').is_some_and(|dot| dot > 0)
+                !name.starts_with('.')
+                    && name.rfind('.').is_some_and(|dot| dot > 0)
+                    && !GIT_DIR_NAMES
+                        .iter()
+                        .any(|git| git.eq_ignore_ascii_case(name))
             })
 }
 
-/// Tend MCP tools a read-only session may call: reading, waiting and
-/// reporting. Starting, stopping, typing into or re-accounting agents, and
-/// handing a peer a task to execute, are not read-only.
+/// Tend MCP tools a read-only session may call: reading its own inbox,
+/// waiting, and reporting. Nothing that starts, stops, types into,
+/// re-accounts or messages another agent, or hands anyone a task.
+const TEND_READ_TOOLS: &[&str] = &[
+    "tend_reply",
+    "tend_update_request",
+    "tend_inbox",
+    "tend_wait",
+    "tend_status",
+    "tend_guide",
+    "tend_file_result",
+    "tend_request_attention",
+];
+
 fn tend_tool_reads(name: &str, arguments: &Value) -> bool {
+    if !TEND_READ_TOOLS.contains(&name) {
+        return false;
+    }
+    if name != "tend_request_attention" {
+        return true;
+    }
     // agy may pass the arguments as an object or as JSON text.
     let parsed;
     let arguments = match arguments.as_str() {
         Some(text) => {
-            parsed = serde_json::from_str::<Value>(text).unwrap_or(Value::Null);
+            let Ok(value) = serde_json::from_str::<Value>(text) else {
+                return false;
+            };
+            parsed = value;
             &parsed
         }
         None => arguments,
     };
-    let field = |key: &str| arguments.get(key).and_then(Value::as_str);
-    match name {
-        "tend_guide"
-        | "tend_status"
-        | "tend_agent_search"
-        | "tend_inbox"
-        | "tend_reply"
-        | "tend_file_result"
-        | "tend_update_request"
-        | "tend_request_attention"
-        | "tend_wait"
-        | "tend_set_identity" => true,
-        "tend_call_peer" => {
-            field("intent") != Some("task")
-                && arguments.get("execute").and_then(Value::as_bool) != Some(true)
-        }
-        "tend_manage_tmux" => field("action").is_some_and(|action| {
-            matches!(
-                action,
-                "list_workspace" | "show_workspace" | "list_work" | "show_work"
-            )
+    // Asking the person is reporting; naming a host, a pane or something
+    // to spawn would route it somewhere else.
+    match arguments {
+        Value::Null => true,
+        Value::Object(fields) => !fields.keys().any(|key| {
+            let key = key.to_ascii_lowercase();
+            key.contains("host") || key.contains("pane") || key.contains("spawn")
         }),
-        "tend_work_queue" => field("action") == Some("list"),
         _ => false,
     }
 }
 
-/// Whether a shell command line only reads: every command in it (split on
-/// `&&`, `||`, `;`, `|`, `&` and newlines) is a known read-only command, with
-/// no command substitution, subshell, here-document, environment
-/// assignment, or output redirection other than to `/dev/null`. `Err` says
-/// why not, for the model to read.
+/// Whether a shell command line only reads. Safe by construction rather
+/// than by listing what is dangerous:
+///
+/// 1. [`lex`] refuses every shell feature that could make the words the
+///    program sees differ from the words Tend read — expansions, globs,
+///    escapes, subshells, redirections other than a few fixed `/dev/null`
+///    ones — so what is checked is what runs.
+/// 2. Each command must be on [`read_only`]'s list, and every option it is
+///    given must be on that command's own allowlist, spelled exactly (no
+///    abbreviations); a word that starts with `-` is always checked as an
+///    option, wherever it stands.
+///
+/// `Err` says why not, for the model to read.
 pub fn classify_command(command: &str) -> Result<(), String> {
     let segments = lex(command).map_err(|what| format!("`{}` uses {what}", clip(command)))?;
     if segments.is_empty() {
@@ -395,22 +429,10 @@ pub fn classify_command(command: &str) -> Result<(), String> {
     }
     for words in &segments {
         if let Err(why) = read_only(words) {
-            let text: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
-            return Err(format!("`{}` {why}", clip(&text.join(" "))));
+            return Err(format!("`{}` {why}", clip(&words.join(" "))));
         }
     }
     Ok(())
-}
-
-/// One shell word with its quotes removed. `dynamic` when the shell may
-/// turn it into something else than `text` before the program sees it — a
-/// parameter expansion (`$X`, `${X}`), ANSI-C or locale quoting (`$'…'`,
-/// `$"…"`), brace expansion (`{a,b}`), a glob at its start (which can
-/// expand to a file named like an option), or history expansion (`!x`).
-#[derive(Debug, Clone)]
-struct Word {
-    text: String,
-    dynamic: bool,
 }
 
 fn clip(text: &str) -> String {
@@ -423,782 +445,1090 @@ fn clip(text: &str) -> String {
     }
 }
 
-/// Split a command line into its simple commands' words, with quotes
-/// removed. `Err` names a construct Tend will not reason about.
-fn lex(command: &str) -> Result<Vec<Vec<Word>>, &'static str> {
-    let mut lexer = Lexer::new(command.chars().collect(), Vec::new());
-    lexer.run()?;
-    lexer.end_segment();
-    Ok(lexer.segments)
+/// The only redirections accepted, each a whole word of its own.
+const REDIRECTIONS: &[&str] = &["2>/dev/null", ">/dev/null", "2>&1"];
+
+/// Characters a word may hold outside quotes. Everything else — `$`, a
+/// backtick, `\`, `{ }`, `( )`, `< >`, `* ? [ ]`, `~`, `#`, `!`, a lone
+/// `&`, non-ASCII, control characters — is refused there.
+fn bare(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(
+            c,
+            '-' | '_' | '.' | '/' | ':' | ',' | '@' | '+' | '%' | '^' | '='
+        )
 }
 
-struct Lexer {
-    chars: Vec<char>,
-    segments: Vec<Vec<Word>>,
-    words: Vec<Word>,
-    /// The word being read; `Some("")` after an empty quoted word.
-    word: Option<String>,
-    /// Whether the word being read is [`Word::dynamic`].
-    dynamic: bool,
-}
-
-impl Lexer {
-    fn new(chars: Vec<char>, words: Vec<Word>) -> Self {
-        Self {
-            chars,
-            segments: Vec::new(),
-            words,
-            word: None,
-            dynamic: false,
+/// Split a command line into its simple commands' words, quotes removed,
+/// separated by `&&`, `||`, `;`, `|` and newlines. `Err` names the first
+/// shell construct that is refused.
+///
+/// - Outside quotes only [`bare`] characters, blanks, separators and the
+///   [`REDIRECTIONS`] are accepted, and a word may not start with `=`
+///   (zsh's `=cmd`) or `^` (a zsh extended-glob negation, which could
+///   expand to any file name, an option-like one included).
+/// - Single quotes are literal in sh, bash and zsh: anything but `\` (fish
+///   reads `\'` there) and control characters may stand inside them. Two
+///   single-quoted strings may not touch (`'a''b'` is `a'b` under zsh's
+///   `RC_QUOTES`).
+/// - Double quotes may not hold `$`, a backtick, `\` or `!` (the only
+///   characters a shell still reads there); globs and separators inside
+///   them are literal.
+fn lex(command: &str) -> Result<Vec<Vec<String>>, String> {
+    let chars: Vec<char> = command.chars().collect();
+    let mut segments: Vec<Vec<String>> = Vec::new();
+    let mut words: Vec<String> = Vec::new();
+    let mut word: Option<String> = None;
+    let end_word = |word: &mut Option<String>, words: &mut Vec<String>| {
+        if let Some(w) = word.take() {
+            words.push(w);
         }
-    }
-
-    fn run(&mut self) -> Result<(), &'static str> {
-        let mut i = 0;
-        while i < self.chars.len() {
-            i = self.step(i)?;
+    };
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        if word.is_none() {
+            if let Some(len) = redirection_at(&chars, i) {
+                i += len;
+                continue;
+            }
         }
-        Ok(())
-    }
-
-    fn end_word(&mut self) {
-        if let Some(text) = self.word.take() {
-            self.words.push(Word {
-                text,
-                dynamic: std::mem::take(&mut self.dynamic),
-            });
-        }
-        self.dynamic = false;
-    }
-
-    /// A comment from `#` (at `i`) to the end of its line. A shell may not
-    /// treat it as one (interactive zsh without `interactivecomments` runs
-    /// it), so its text is also read as code, bounded at the newline: any
-    /// command in it must be read-only as well, and it cannot open a quote
-    /// that swallows the lines after it.
-    fn comment(&mut self, i: usize) -> Result<usize, &'static str> {
-        let end = self.chars[i..]
-            .iter()
-            .position(|c| *c == '\n')
-            .map_or(self.chars.len(), |n| i + n);
-        let mut inner = Lexer::new(
-            self.chars[i + 1..end].to_vec(),
-            std::mem::take(&mut self.words),
-        );
-        inner.word = self.word.take();
-        inner.dynamic = self.dynamic;
-        inner.run()?;
-        self.segments.append(&mut inner.segments);
-        self.words = inner.words;
-        self.word = inner.word;
-        self.dynamic = inner.dynamic;
-        Ok(end)
-    }
-
-    /// `$` at `i`, outside single quotes. Command substitution and
-    /// arithmetic are refused; `${…}` only as a plain `${NAME}` (its other
-    /// forms assign, evaluate arithmetic, or — zsh `${(e)…}`, bash
-    /// `${x@P}` — run code); anything else marks the word dynamic.
-    fn dollar(&mut self, i: usize) -> Result<usize, &'static str> {
-        match self.chars.get(i + 1) {
-            Some('(') => Err("command substitution"),
-            Some('[') => Err("arithmetic expansion"),
-            Some('{') => {
-                let start = i + 2;
-                let len = self.chars[start..]
+        match c {
+            ' ' | '\t' => end_word(&mut word, &mut words),
+            '\n' | ';' | '|' | '&' => {
+                if c == '&' && next != Some('&') {
+                    return Err("`&` other than `&&` (a background job or redirection)".into());
+                }
+                end_word(&mut word, &mut words);
+                if !words.is_empty() {
+                    segments.push(std::mem::take(&mut words));
+                }
+                if (c == '|' && next == Some('|')) || c == '&' {
+                    i += 1;
+                }
+            }
+            '\'' => {
+                let close = chars[i + 1..]
                     .iter()
-                    .take_while(|c| c.is_ascii_alphanumeric() || **c == '_')
-                    .count();
-                if len == 0 || self.chars.get(start + len) != Some(&'}') {
-                    return Err("a parameter expansion Tend cannot read");
-                }
-                self.dynamic = true;
-                let text: String = self.chars[i..=start + len].iter().collect();
-                self.word.get_or_insert_with(String::new).push_str(&text);
-                Ok(start + len + 1)
-            }
-            // `$'…'`: inside it `\'` is a quote, not the end of the word, so
-            // it is read here rather than as a plain single-quoted string.
-            Some('\'') => {
-                self.dynamic = true;
-                self.push('$');
-                self.ansi_c_quoted(i + 2)
-            }
-            Some(c) if !c.is_whitespace() => {
-                self.dynamic = true;
-                self.push('$');
-                Ok(i + 1)
-            }
-            _ => {
-                self.push('$');
-                Ok(i + 1)
-            }
-        }
-    }
-
-    fn end_segment(&mut self) {
-        self.end_word();
-        if !self.words.is_empty() {
-            self.segments.push(std::mem::take(&mut self.words));
-        }
-    }
-
-    fn push(&mut self, c: char) {
-        self.word.get_or_insert_with(String::new).push(c);
-    }
-
-    /// `2>`, `2<`: the digits before a redirection name a descriptor, not
-    /// a word.
-    fn drop_descriptor(&mut self) {
-        if self
-            .word
-            .as_deref()
-            .is_some_and(|w| !w.is_empty() && w.chars().all(|c| c.is_ascii_digit()))
-        {
-            self.word = None;
-        }
-        self.end_word();
-    }
-
-    /// Read the character at `i`; the index of the next one to read.
-    fn step(&mut self, i: usize) -> Result<usize, &'static str> {
-        let next = self.chars.get(i + 1).copied();
-        match self.chars[i] {
-            '\n' | ';' => self.end_segment(),
-            c if c.is_whitespace() => self.end_word(),
-            '&' if next == Some('>') => {
-                self.end_word();
-                return redirect_target(&self.chars, i + 2);
-            }
-            '&' | '|' => {
-                self.end_segment();
-                // `&&`, `||`, `|&`.
-                if matches!(next, Some('&' | '|')) {
-                    return Ok(i + 2);
-                }
-            }
-            '>' => {
-                self.drop_descriptor();
-                return self.output_redirect(i + 1);
-            }
-            '<' => {
-                match next {
-                    Some('<') => return Err("a here-document"),
-                    Some('(') => return Err("process substitution"),
-                    _ => {}
-                }
-                self.drop_descriptor();
-                // Input from a file only reads it; skip the file name.
-                return read_word(&self.chars, i + 1).map(|(_, end)| end);
-            }
-            '(' | ')' => return Err("a subshell"),
-            '`' => return Err("command substitution"),
-            '$' => return self.dollar(i),
-            '#' if self.word.is_none() => return self.comment(i),
-            // A glob that starts a word can expand to a file named like an
-            // option; brace expansion (`{-x,}`) can make any word at all
-            // (`@{u}`, `HEAD@{1}` are git's, not the shell's); `!x` is
-            // history expansion in an interactive shell.
-            c @ ('*' | '?' | '[') => {
-                if self.word.as_deref().is_none_or(str::is_empty) {
-                    self.dynamic = true;
-                }
-                self.push(c);
-            }
-            '{' => {
-                if !self.word.as_deref().is_some_and(|w| w.ends_with('@')) {
-                    self.dynamic = true;
-                }
-                self.push('{');
-            }
-            '!' => {
-                if next.is_some_and(|n| !n.is_whitespace() && n != '=') {
-                    self.dynamic = true;
-                }
-                self.push('!');
-            }
-            '\\' => {
-                match next {
-                    // A line continuation joins the lines.
-                    Some('\n') => {}
-                    Some(escaped) => self.push(escaped),
-                    None => self.push('\\'),
-                }
-                return Ok(i + 2);
-            }
-            '\'' => return self.single_quoted(i + 1),
-            '"' => return self.double_quoted(i + 1),
-            c => self.push(c),
-        }
-        Ok(i + 1)
-    }
-
-    /// After `>`: `>>`, `>|` and `>` to `/dev/null`, or a descriptor
-    /// duplication (`>&2`, `2>&1`, `>&-`).
-    fn output_redirect(&self, mut at: usize) -> Result<usize, &'static str> {
-        match self.chars.get(at) {
-            Some('>' | '|') => at += 1,
-            Some('(') => return Err("process substitution"),
-            Some('&') => {
-                let start = at + 1;
-                let end = start
-                    + self.chars[start..]
-                        .iter()
-                        .take_while(|c| c.is_ascii_digit() || **c == '-')
-                        .count();
-                return if end == start {
-                    Err("output redirection to a file")
-                } else {
-                    Ok(end)
-                };
-            }
-            _ => {}
-        }
-        redirect_target(&self.chars, at)
-    }
-
-    /// The body of `$'…'` from `at`: a backslash escapes the next character
-    /// (`\'` included), so the quote ends only at an unescaped `'`.
-    fn ansi_c_quoted(&mut self, mut at: usize) -> Result<usize, &'static str> {
-        let w = self.word.get_or_insert_with(String::new);
-        loop {
-            match self.chars.get(at) {
-                None => return Err("an unterminated quote"),
-                Some('\'') => return Ok(at + 1),
-                Some('\\') => {
-                    let Some(escaped) = self.chars.get(at + 1) else {
-                        return Err("an unterminated quote");
-                    };
-                    w.push('\\');
-                    w.push(*escaped);
-                    at += 1;
-                }
-                Some(ch) => w.push(*ch),
-            }
-            at += 1;
-        }
-    }
-
-    fn single_quoted(&mut self, mut at: usize) -> Result<usize, &'static str> {
-        let w = self.word.get_or_insert_with(String::new);
-        loop {
-            match self.chars.get(at) {
-                None => return Err("an unterminated quote"),
-                Some('\'') => return Ok(at + 1),
-                Some(ch) => w.push(*ch),
-            }
-            at += 1;
-        }
-    }
-
-    /// Inside double quotes `$(`, `${…}` and backticks still expand, and
-    /// `\` + newline still joins lines.
-    fn double_quoted(&mut self, mut at: usize) -> Result<usize, &'static str> {
-        self.word.get_or_insert_with(String::new);
-        loop {
-            match self.chars.get(at).copied() {
-                None => return Err("an unterminated quote"),
-                Some('"') => return Ok(at + 1),
-                Some('`') => return Err("command substitution"),
-                Some('$') => {
-                    at = self.dollar(at)?;
-                    continue;
-                }
-                Some('\\') if self.chars.get(at + 1) == Some(&'\n') => at += 1,
-                Some('\\') if matches!(self.chars.get(at + 1), Some('"' | '\\' | '$' | '`')) => {
-                    let escaped = self.chars[at + 1];
-                    self.push(escaped);
-                    at += 1;
-                }
-                Some('!') => {
-                    if self
-                        .chars
-                        .get(at + 1)
-                        .is_some_and(|n| !n.is_whitespace() && *n != '=' && *n != '"')
-                    {
-                        self.dynamic = true;
-                    }
-                    self.push('!');
-                }
-                Some(ch) => self.push(ch),
-            }
-            at += 1;
-        }
-    }
-}
-
-/// Past the file name of an output redirection starting at `at`, which must
-/// be `/dev/null`: anything else writes a file.
-fn redirect_target(chars: &[char], at: usize) -> Result<usize, &'static str> {
-    let (target, end) = read_word(chars, at)?;
-    if target == "/dev/null" {
-        Ok(end)
-    } else {
-        Err("output redirection to a file")
-    }
-}
-
-/// The plain word starting at `at` (after blanks), and where it ends.
-/// Quoting or expansion in a redirection target is not reasoned about.
-fn read_word(chars: &[char], mut at: usize) -> Result<(String, usize), &'static str> {
-    while chars.get(at).is_some_and(|c| *c == ' ' || *c == '\t') {
-        at += 1;
-    }
-    let mut word = String::new();
-    while let Some(c) = chars.get(at) {
-        if c.is_whitespace() || matches!(c, ';' | '&' | '|' | '<' | '>' | '(' | ')') {
-            break;
-        }
-        if matches!(c, '\'' | '"' | '`' | '$' | '\\') {
-            return Err("a redirection Tend cannot read");
-        }
-        word.push(*c);
-        at += 1;
-    }
-    if word.is_empty() {
-        return Err("a redirection Tend cannot read");
-    }
-    Ok((word, at))
-}
-
-/// Commands that only read whatever their options.
-const PLAIN_READERS: &[&str] = &[
-    "basename", "cat", "cd", "cmp", "comm", "cut", "diff", "dirname", "du", "echo", "egrep",
-    "false", "fgrep", "grep", "head", "hexdump", "jq", "ls", "nl", "od", "printf", "pwd",
-    "readlink", "realpath", "stat", "tail", "test", "tr", "true", "type", "wc", "which",
-];
-
-/// Why one simple command may change state, or `Ok` when it only reads.
-fn read_only(words: &[Word]) -> Result<(), String> {
-    let Some(first) = words.first() else {
-        return Ok(());
-    };
-    let program = first.text.as_str();
-    let args: Vec<&str> = words[1..].iter().map(|w| w.text.as_str()).collect();
-    let is_assignment = program.split_once('=').is_some_and(|(name, _)| {
-        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-    });
-    if is_assignment {
-        return Err("sets an environment variable; run the command without it".into());
-    }
-    if first.dynamic {
-        return Err("names its program through a shell expansion".into());
-    }
-    // What the program sees of a dynamic word is not what Tend read, so
-    // only a reader whose options never write may take one.
-    let expands = words[1..].iter().any(|w| w.dynamic);
-    match program {
-        // bash's `printf -v 'a[$(cmd)]'` and `test -v 'a[$(cmd)]'` evaluate
-        // the array subscript, running the command.
-        "printf"
-            if expands
-                || args
-                    .first()
-                    .is_some_and(|a| a.starts_with('-') && *a != "--")
-                || !printf_format_is_textual(&args) =>
-        {
-            Err("uses a printf option, expansion or numeric conversion, which may run code".into())
-        }
-        "test" if expands || args.iter().any(|a| matches!(*a, "-v" | "-R")) => {
-            Err("uses `test -v` or an expansion, which may run code".into())
-        }
-        p if PLAIN_READERS.contains(&p) => Ok(()),
-        "python" | "python3" | "node" | "ruby" | "perl" | "bash" | "sh" | "zsh" | "deno"
-        | "bun" | "awk" | "gawk" | "osascript" => Err(
-            "runs an inline script, which Tend cannot check is read-only; use cat, jq, rg or \
-             sed -n to read files instead"
-                .into(),
-        ),
-        _ if expands => Err(
-            "passes a shell expansion ($VAR, $'…', {a,b}, a leading glob) to a program whose \
-             options can write; spell the arguments out"
-                .into(),
-        ),
-        "git" => git(&args),
-        "sed" => sed(&args),
-        p => match writing_option(p, &args) {
-            Some(Ok(())) => Ok(()),
-            Some(Err(what)) => Err(format!("{what}, which may change state")),
-            None if p.contains('/') => {
-                Err("runs a program by path, which Tend cannot check is read-only".into())
-            }
-            None => Err("is not a command Tend knows to be read-only".into()),
-        },
-    }
-}
-
-/// Whether `printf`'s format only converts text (`%s`, `%b`, `%c`, `%q`,
-/// `%%`). zsh evaluates the argument of a numeric conversion (`%d`, `%f`, a
-/// `*` width) as arithmetic, and a subscript in it (`path[$(cmd)]`) runs the
-/// command.
-fn printf_format_is_textual(args: &[&str]) -> bool {
-    let format = match args.first() {
-        Some(&"--") => args.get(1),
-        first => first,
-    };
-    let Some(format) = format else {
-        return true;
-    };
-    let mut chars = format.chars();
-    while let Some(c) = chars.next() {
-        if c != '%' {
-            continue;
-        }
-        let conversion = chars
-            .by_ref()
-            .find(|c| !(c.is_ascii_digit() || matches!(c, '-' | '+' | ' ' | '#' | '.' | '$')));
-        if !matches!(conversion, Some('s' | 'b' | 'c' | 'q' | '%')) {
-            return false;
-        }
-    }
-    true
-}
-
-/// For a reader that some options turn into a writer: `Some(Ok)` when
-/// `args` has none of them, `Some(Err(what))` naming the one it has, and
-/// `None` for a program not handled here.
-fn writing_option(program: &str, args: &[&str]) -> Option<Result<(), &'static str>> {
-    let has = |flags: &[&str]| args.iter().any(|a| flags.contains(a));
-    // A cluster of single-letter options (`-rno`) holding `letters`.
-    let short = |letters: &[char]| {
-        args.iter()
-            .any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains(letters))
-    };
-    let found = match program {
-        "find" => has(&[
-            "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf",
-            "-fls",
-        ])
-        .then_some("runs or deletes through find"),
-        "fd" | "fdfind" => (args.iter().any(|a| a.starts_with("--exec")) || short(&['x', 'X']))
-            .then_some("runs a command through fd"),
-        // `--hostname-bin` runs a program for hyperlinks.
-        "rg" => args
-            .iter()
-            .any(|a| {
-                ["--pre", "--hostname-bin"]
+                    .position(|ch| *ch == '\'')
+                    .map(|n| i + 1 + n)
+                    .ok_or("an unterminated quote")?;
+                let inner = &chars[i + 1..close];
+                if let Some(bad) = inner
                     .iter()
-                    .any(|o| *a == *o || a.strip_prefix(o).is_some_and(|r| r.starts_with('=')))
-            })
-            .then_some("runs a preprocessor or program through rg"),
-        // `--compress-program=sh` runs a program (fed the data) once sort
-        // spills to temp files, which `-S 1` forces.
-        "sort" => (long(args, &["--output", "--compress-program"]) || short(&['o']))
-            .then_some("writes a file or runs a program through sort"),
-        "uniq" => (uniq_files(args) > 1).then_some("writes its output file"),
-        // `-R` reruns tree with `-o 00Tree.html` in every directory.
-        "tree" => (short(&['o', 'R']) || long(args, &["--output"]))
-            .then_some("writes a file through tree -o/-R"),
-        "file" => (short(&['C']) || long(args, &["--compile"])).then_some("compiles a magic file"),
-        "date" => (!args.iter().all(|a| {
-            a.starts_with('+')
-                || matches!(*a, "-u" | "--utc" | "-R" | "--rfc-email")
-                || a.starts_with("-I")
-                || a.starts_with("--iso-8601")
-                || a.starts_with("--rfc-3339")
-        }))
-        .then_some("may set the clock"),
-        _ => return None,
-    };
-    Some(found.map_or(Ok(()), Err))
+                    .find(|ch| **ch == '\\' || (ch.is_control() && **ch != '\n' && **ch != '\t'))
+                {
+                    return Err(refused(*bad, "inside single quotes"));
+                }
+                if chars.get(close + 1) == Some(&'\'') {
+                    return Err("two single-quoted strings back to back".into());
+                }
+                word.get_or_insert_with(String::new).extend(inner);
+                i = close;
+            }
+            '"' => {
+                let close = chars[i + 1..]
+                    .iter()
+                    .position(|ch| *ch == '"')
+                    .map(|n| i + 1 + n)
+                    .ok_or("an unterminated quote")?;
+                let inner = &chars[i + 1..close];
+                if let Some(bad) = inner.iter().find(|ch| {
+                    matches!(**ch, '$' | '`' | '\\' | '!')
+                        || (ch.is_control() && **ch != '\n' && **ch != '\t')
+                }) {
+                    return Err(refused(*bad, "inside double quotes"));
+                }
+                word.get_or_insert_with(String::new).extend(inner);
+                i = close;
+            }
+            c if bare(c) => {
+                let starts = word.as_deref().is_none_or(str::is_empty);
+                if starts && matches!(c, '=' | '^') {
+                    return Err(format!("a word starting with `{c}`"));
+                }
+                word.get_or_insert_with(String::new).push(c);
+            }
+            c => return Err(refused(c, "outside quotes")),
+        }
+        i += 1;
+    }
+    end_word(&mut word, &mut words);
+    if !words.is_empty() {
+        segments.push(words);
+    }
+    Ok(segments)
 }
 
-/// Whether `args` has one of the `options` (long ones, `--name`), or an
-/// abbreviation of one: `getopt_long` and git accept any unique prefix
-/// (`sort --out=x`, `git grep --open-files=cmd`).
-fn long(args: &[&str], options: &[&str]) -> bool {
-    args.iter().any(|a| {
-        let name = a.split_once('=').map_or(*a, |(name, _)| name);
-        name.len() > 2
-            && name.starts_with("--")
-            && options
-                .iter()
-                .any(|option| option.starts_with(name) || name.starts_with(option))
+/// The length of the [`REDIRECTIONS`] word at `i`, if one starts there and
+/// ends at a blank, a separator or the end of the line.
+fn redirection_at(chars: &[char], i: usize) -> Option<usize> {
+    REDIRECTIONS.iter().find_map(|token| {
+        let len = token.chars().count();
+        let matches = chars.len() >= i + len && chars[i..i + len].iter().copied().eq(token.chars());
+        let ends = chars
+            .get(i + len)
+            .is_none_or(|c| matches!(c, ' ' | '\t' | '\n' | ';' | '|' | '&'));
+        (matches && ends).then_some(len)
     })
 }
 
-/// How many file operands `uniq` has; a second one is its output file.
-/// After `--`, or after the first file (BSD getopt stops there: macOS
-/// `uniq in -x` writes `-x`), every word is a file, dashed or not.
-fn uniq_files(args: &[&str]) -> usize {
-    let mut files = 0;
-    let mut options = true;
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        match *a {
-            _ if !options => files += 1,
-            "--" => options = false,
-            "-f" | "-s" | "-w" => {
-                it.next();
-            }
-            a if a.starts_with('-') && a.len() > 1 => {}
-            _ => {
-                files += 1;
-                options = false;
-            }
-        }
-    }
-    files
-}
-
-/// `sed` only as a line printer: `-n` with `N`, `N,M`, `$` or `N,$` + `p`
-/// scripts. Any other script can write (`w`), run (`e`) or edit in place.
-fn sed(args: &[&str]) -> Result<(), String> {
-    let mut quiet = false;
-    let mut scripts: Vec<&str> = Vec::new();
-    let mut explicit = false;
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        match *a {
-            "-n" | "--quiet" | "--silent" => quiet = true,
-            "-E" | "-r" | "--regexp-extended" => {}
-            "-e" => {
-                explicit = true;
-                scripts.extend(it.next());
-            }
-            a if a.starts_with('-') && a.len() > 1 => {
-                return Err(format!(
-                    "uses sed option `{a}`; only `sed -n 'N,Mp'` is allowed here"
-                ));
-            }
-            a if !explicit && scripts.is_empty() => scripts.push(a),
-            _ => {}
-        }
-    }
-    let prints = |script: &str| {
-        script.split([';', '\n']).all(|part| {
-            let part = part.trim();
-            let Some(range) = part.strip_suffix('p') else {
-                return false;
-            };
-            let address =
-                |a: &str| a == "$" || (!a.is_empty() && a.chars().all(|c| c.is_ascii_digit()));
-            match range.split_once(',') {
-                Some((from, to)) => address(from) && address(to),
-                None => address(range),
-            }
-        })
+fn refused(c: char, place: &str) -> String {
+    let what = match c {
+        '$' => "`$` (expansion)",
+        '`' => "a backtick (command substitution)",
+        '\\' => "`\\` (an escape)",
+        '(' | ')' => "a parenthesis (subshell or substitution)",
+        '{' | '}' => "a brace (brace expansion or a group)",
+        '<' | '>' => "a redirection other than 2>/dev/null, >/dev/null or 2>&1",
+        '*' | '?' | '[' | ']' => "a glob (quote the pattern)",
+        '~' => "`~` (tilde expansion; quote it or spell the path out)",
+        '#' => "`#` (a comment)",
+        '!' => "`!` (history expansion; it is literal only inside single quotes)",
+        c if c.is_control() => "a control character",
+        c if !c.is_ascii() => "a non-ASCII character (quote it)",
+        _ => "a shell character Tend does not accept",
     };
-    if quiet && !scripts.is_empty() && scripts.iter().all(|s| prints(s)) {
-        Ok(())
-    } else {
-        Err("is not a plain `sed -n 'N,Mp'` line print".into())
+    format!("{what} {place}")
+}
+
+/// What one command accepts. Every word starting with `-` must be one of
+/// these options, spelled exactly; any other word is a positional.
+#[derive(Default)]
+struct Options {
+    /// Whole words accepted as they are: `--stat`, `-vv`, `-uno`.
+    flags: &'static [&'static [&'static str]],
+    /// Letters that may stand alone or be bundled (`-la`).
+    short: &'static str,
+    /// Letters that take a value, attached (`-n5`) when [`Self::attached`]
+    /// or as the next word (`-n 5`).
+    short_valued: &'static str,
+    /// Long options that take a value as `--name=value`.
+    long_eq: &'static [&'static [&'static str]],
+    /// Long options that take a value as the next word as well.
+    long_sep: &'static [&'static str],
+    /// Long options whose value, when the next word is not an option, is
+    /// that word (git's `--contains [<commit>]`).
+    long_optional: &'static [&'static str],
+    /// Long options that take two values (`jq --arg name value`).
+    long_pair: &'static [&'static str],
+    /// `-<N>` is a count (`head -5`, `git log -3`).
+    numeric: bool,
+    /// Whether a short option's value may be attached (`-n5`). tree before
+    /// 2.0 reads a value from the next word and the rest of the cluster as
+    /// more options (`-Io x y` is `-I x -o y`), so it may not.
+    attached: bool,
+}
+
+impl Options {
+    /// The positionals of `args`, or which option is not accepted. A
+    /// separate value never starts with `-`, so a word a program may read
+    /// as an option is always checked as one. After `--` no word may start
+    /// with `-` either: a program that does not know `--` would read it as
+    /// an option, one that does as an operand (`uniq -- -c out`).
+    fn parse<'w>(&self, args: &[&'w str]) -> Result<Vec<&'w str>, String> {
+        let mut positionals = Vec::new();
+        let mut ended = false;
+        let mut i = 0;
+        // The word at `i` as `option`'s value; `i` moves past it.
+        let value = |i: &mut usize, option: &str| -> Result<(), String> {
+            let word = args.get(*i);
+            *i += 1;
+            match word {
+                Some(v) if !v.starts_with('-') => Ok(()),
+                Some(v) => Err(format!(
+                    "gives `{option}` the value `{v}`, which reads like an option"
+                )),
+                None => Err(format!("gives `{option}` no value")),
+            }
+        };
+        while let Some(&a) = args.get(i) {
+            i += 1;
+            if !a.starts_with('-') || a == "-" {
+                positionals.push(a);
+                continue;
+            }
+            if ended {
+                return Err(format!("passes `{a}` after `--`; drop the leading `-`"));
+            }
+            if a == "--" {
+                ended = true;
+                continue;
+            }
+            if self.flags.iter().any(|set| set.contains(&a)) {
+                continue;
+            }
+            let unknown = || {
+                Err(format!(
+                    "uses option `{a}`, which is not on its read-only list"
+                ))
+            };
+            if let Some(long) = a.strip_prefix("--") {
+                if let Some((name, _)) = long.split_once('=') {
+                    let name = format!("--{name}");
+                    if self.long_eq.iter().any(|set| set.contains(&name.as_str())) {
+                        continue;
+                    }
+                } else if self.long_sep.contains(&a) {
+                    value(&mut i, a)?;
+                    continue;
+                } else if self.long_pair.contains(&a) {
+                    value(&mut i, a)?;
+                    value(&mut i, a)?;
+                    continue;
+                } else if self.long_optional.contains(&a) {
+                    if args.get(i).is_some_and(|next| !next.starts_with('-')) {
+                        i += 1;
+                    }
+                    continue;
+                }
+                return unknown();
+            }
+            let cluster = &a[1..];
+            if self.numeric && cluster.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let first = cluster.chars().next().unwrap_or('-');
+            if self.short_valued.contains(first) {
+                if cluster.len() == first.len_utf8() {
+                    value(&mut i, a)?;
+                    continue;
+                }
+                if self.attached {
+                    continue;
+                }
+            } else if cluster.chars().all(|c| self.short.contains(c)) {
+                continue;
+            }
+            return unknown();
+        }
+        Ok(positionals)
     }
 }
 
-/// git subcommands that only read.
-const GIT_READERS: &[&str] = &[
-    "annotate",
-    "blame",
-    "cat-file",
-    "check-attr",
-    "check-ignore",
-    "cherry",
-    "count-objects",
-    "describe",
-    "diff",
-    "diff-files",
-    "diff-index",
-    "diff-tree",
-    "for-each-ref",
-    "grep",
-    "help",
-    "log",
-    "ls-files",
-    "ls-remote",
-    "ls-tree",
-    "merge-base",
-    "name-rev",
-    "range-diff",
-    "rev-list",
-    "rev-parse",
-    "shortlog",
-    "show",
-    "show-branch",
-    "show-ref",
-    "status",
-    "var",
-    "version",
-    "whatchanged",
-];
-
-/// Options `git branch` and `git tag` list with.
-const LIST_FLAGS: &[&str] = &[
-    "-a",
-    "--all",
-    "-r",
-    "--remotes",
-    "-v",
-    "-vv",
-    "--verbose",
-    "--show-current",
-    "--no-color",
-    "--color",
-    "-i",
-    "--ignore-case",
-    "--omit-empty",
-    "--no-column",
-    "--column",
-];
-
-/// Listing filters of `git branch` and `git tag` that take a value.
-const LIST_FILTERS: &[&str] = &[
-    "--contains",
-    "--no-contains",
-    "--merged",
-    "--no-merged",
-    "--points-at",
-    "--sort",
-    "--format",
-];
-
-fn git(args: &[&str]) -> Result<(), String> {
-    let mut i = 0;
-    while let Some(arg) = args.get(i) {
-        match *arg {
-            "-C" | "--git-dir" | "--work-tree" | "--namespace" => i += 2,
-            "--no-pager"
-            | "-P"
-            | "--no-optional-locks"
-            | "--literal-pathspecs"
-            | "--no-replace-objects"
-            | "--bare" => i += 1,
-            a if a.starts_with("--git-dir=")
-                || a.starts_with("--work-tree=")
-                || a.starts_with("--namespace=") =>
-            {
-                i += 1;
-            }
-            a if a.starts_with('-') => {
-                return Err(format!("uses git option `{a}`, which may change state"));
-            }
-            _ => break,
-        }
+/// How many positionals a command takes.
+fn count(positionals: &[&str], min: usize, max: usize) -> Result<(), String> {
+    let n = positionals.len();
+    if n < min {
+        Err(format!("needs at least {min} argument(s)"))
+    } else if n > max {
+        Err(format!("takes at most {max} argument(s) here"))
+    } else {
+        Ok(())
     }
-    let Some(sub) = args.get(i) else {
+}
+
+const ANY: usize = usize::MAX;
+
+/// Why one simple command may change state, or `Ok` when it only reads.
+// One arm per allowed command, each its whole allowlist: kept together so
+// the list reads as the policy.
+#[allow(clippy::too_many_lines)]
+fn read_only(words: &[String]) -> Result<(), String> {
+    let Some(program) = words.first() else {
         return Ok(());
     };
-    if git_reads(sub, &args[i + 1..]) {
+    let args: Vec<&str> = words[1..].iter().map(String::as_str).collect();
+    let args = args.as_slice();
+    let program = program.as_str();
+    if program.contains('/') {
+        return Err("runs a program by path, which Tend cannot check is read-only".into());
+    }
+    if program.contains('=') {
+        return Err("sets an environment variable; run the command without it".into());
+    }
+    let parse = |options: Options, min: usize, max: usize| {
+        let positionals = options.parse(args)?;
+        count(&positionals, min, max)
+    };
+    let o = || Options {
+        attached: true,
+        ..Options::default()
+    };
+    match program {
+        "git" => git(args),
+        "sed" => sed(args),
+        "find" => find(args),
+        // echo prints its words and nothing else.
+        "echo" => Ok(()),
+        "true" => count(args, 0, 0),
+        "pwd" => parse(Options { short: "LP", ..o() }, 0, 0),
+        "cd" => parse(o(), 0, 1),
+        "date" => match args {
+            [] => Ok(()),
+            [format] if format.starts_with('+') => Ok(()),
+            _ => Err("may set the clock; only `date` or `date +FORMAT` is allowed".into()),
+        },
+        "ls" => parse(
+            Options {
+                short: "1aAdFhilLnprRStuUcgGo",
+                ..o()
+            },
+            0,
+            ANY,
+        ),
+        "cat" => parse(
+            Options {
+                short: "nbsAvET",
+                ..o()
+            },
+            0,
+            ANY,
+        ),
+        "head" | "tail" => {
+            let files = Options {
+                short_valued: "nc",
+                numeric: true,
+                ..o()
+            }
+            .parse(args)?;
+            // A `+5f` operand is the obsolete `-n +5 -f` to BSD tail.
+            if files.iter().any(|f| f.starts_with('+')) {
+                Err("passes a `+` word, which tail reads as an obsolete option".into())
+            } else {
+                Ok(())
+            }
+        }
+        "wc" => parse(
+            Options {
+                short: "lcwm",
+                ..o()
+            },
+            0,
+            ANY,
+        ),
+        "grep" => parse(
+            Options {
+                short: "nirRlLcvwEFohHsqxI",
+                short_valued: "ABCem",
+                long_eq: &[&["--include", "--exclude", "--exclude-dir", "--color"]],
+                ..o()
+            },
+            1,
+            ANY,
+        ),
+        "rg" => parse(
+            Options {
+                short: "nilcwFSuoLsxvqN",
+                short_valued: "ABCegtTmdM",
+                flags: &[&[
+                    "--files",
+                    "--hidden",
+                    "--no-ignore",
+                    "--no-heading",
+                    "--heading",
+                    "--files-with-matches",
+                    "--count",
+                    "--fixed-strings",
+                    "--ignore-case",
+                    "--smart-case",
+                    "--line-number",
+                    "--word-regexp",
+                    "--only-matching",
+                    "--follow",
+                    "--no-messages",
+                    "--column",
+                ]],
+                long_eq: &[&[
+                    "--glob",
+                    "--iglob",
+                    "--type",
+                    "--type-not",
+                    "--max-count",
+                    "--max-depth",
+                    "--sort",
+                    "--sortr",
+                    "--context",
+                    "--before-context",
+                    "--after-context",
+                    "--color",
+                ]],
+                long_sep: &["--glob", "--iglob", "--type", "--max-depth", "--sort"],
+                ..o()
+            },
+            0,
+            ANY,
+        ),
+        "sort" => parse(
+            Options {
+                short: "nrufbhV",
+                short_valued: "kt",
+                ..o()
+            },
+            0,
+            ANY,
+        ),
+        "uniq" => uniq(args),
+        "cut" => parse(
+            Options {
+                short_valued: "dfcb",
+                ..o()
+            },
+            0,
+            ANY,
+        ),
+        "tr" => parse(
+            Options {
+                short: "dsc",
+                ..o()
+            },
+            1,
+            2,
+        ),
+        "jq" => parse(
+            Options {
+                short: "rcesSnjC",
+                flags: &[&[
+                    "--raw-output",
+                    "--compact-output",
+                    "--slurp",
+                    "--sort-keys",
+                    "--exit-status",
+                    "--null-input",
+                    "--tab",
+                ]],
+                long_pair: &["--arg"],
+                ..o()
+            },
+            0,
+            ANY,
+        ),
+        "diff" => parse(
+            Options {
+                short: "urq",
+                ..o()
+            },
+            2,
+            2,
+        ),
+        "stat" => parse(
+            Options {
+                short: "L",
+                short_valued: "cf",
+                ..o()
+            },
+            1,
+            ANY,
+        ),
+        "du" => parse(
+            Options {
+                short: "shakc",
+                short_valued: "d",
+                ..o()
+            },
+            0,
+            ANY,
+        ),
+        "file" | "dirname" => parse(o(), 1, ANY),
+        "which" => parse(Options { short: "as", ..o() }, 1, ANY),
+        "basename" => parse(o(), 1, 2),
+        "nl" => parse(
+            Options {
+                short_valued: "bnw",
+                ..o()
+            },
+            0,
+            ANY,
+        ),
+        "tree" => parse(
+            Options {
+                short: "ad",
+                short_valued: "LI",
+                attached: false,
+                ..Options::default()
+            },
+            0,
+            ANY,
+        ),
+        "printf" => Err(
+            "is not allowed: zsh evaluates a numeric argument as arithmetic, which can run \
+             code; use echo"
+                .into(),
+        ),
+        "python" | "python3" | "node" | "ruby" | "perl" | "bash" | "sh" | "zsh" | "deno"
+        | "bun" | "awk" | "gawk" | "osascript" | "env" | "xargs" => Err(
+            "runs other code, which Tend cannot check is read-only; use cat, jq, rg or \
+             sed -n to read files instead"
+                .into(),
+        ),
+        _ => Err("is not a command Tend knows to be read-only".into()),
+    }
+}
+
+/// `uniq` with at most one file, as the last word: a second operand is its
+/// output file, and BSD `uniq` reads every word after the first file as an
+/// operand (`uniq in -c` writes `-c`).
+fn uniq(args: &[&str]) -> Result<(), String> {
+    let options = Options {
+        short: "cdui",
+        attached: true,
+        ..Options::default()
+    };
+    let positionals = options.parse(args)?;
+    count(&positionals, 0, 1)?;
+    match positionals.first() {
+        Some(file) if args.last() != Some(file) || args.contains(&"--") => {
+            Err("may take a second word as its output file; give the file last".into())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `sed` only as a line printer: `sed -n 'N,Mp' file…`. Any other script
+/// can write (`w`), run (`e`) or edit in place.
+fn sed(args: &[&str]) -> Result<(), String> {
+    let prints = |script: &str| {
+        let Some(range) = script.strip_suffix('p') else {
+            return false;
+        };
+        let number = |a: &str| !a.is_empty() && a.chars().all(|c| c.is_ascii_digit());
+        match range.split_once(',') {
+            Some((from, to)) => number(from) && number(to),
+            None => number(range),
+        }
+    };
+    match args {
+        ["-n", script, files @ ..]
+            if prints(script) && files.iter().all(|f| !f.starts_with('-')) =>
+        {
+            Ok(())
+        }
+        _ => Err("is not a plain `sed -n 'N,Mp' file` line print".into()),
+    }
+}
+
+/// `find` with paths, then only testing predicates: nothing that runs,
+/// deletes or writes (`-exec`, `-delete`, `-fprint`, …).
+fn find(args: &[&str]) -> Result<(), String> {
+    const FLAGS: &[&str] = &["-print", "-print0", "-not", "-o", "-a"];
+    const VALUED: &[&str] = &[
+        "-name",
+        "-iname",
+        "-path",
+        "-ipath",
+        "-type",
+        "-maxdepth",
+        "-mindepth",
+        "-newer",
+        "-size",
+        "-mtime",
+    ];
+    let start = args
+        .iter()
+        .position(|a| a.starts_with('-'))
+        .unwrap_or(args.len());
+    let mut it = args[start..].iter();
+    while let Some(a) = it.next() {
+        if FLAGS.contains(a) {
+            continue;
+        }
+        if !VALUED.contains(a) {
+            return Err(format!(
+                "uses find `{a}`, which is not on its read-only list"
+            ));
+        }
+        let Some(value) = it.next() else {
+            return Err(format!("gives find `{a}` no value"));
+        };
+        // `-size -10k`, `-mtime +7`: a signed number is the only value that
+        // may start with `-`.
+        let signed = |v: &str| {
+            let digits = v.trim_start_matches(['-', '+']);
+            let digits = digits.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+            v.len() - digits.len() <= 2
+                && !digits.is_empty()
+                && digits.chars().all(|c| c.is_ascii_digit())
+        };
+        if value.starts_with('-') && !(matches!(*a, "-size" | "-mtime") && signed(value)) {
+            return Err(format!(
+                "gives find `{a}` the value `{value}`, which reads like an option"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Options of git's diff output, shared by `diff`, `show` and `log`.
+const GIT_DIFF_FLAGS: &[&str] = &[
+    "-p",
+    "-u",
+    "--patch",
+    "-s",
+    "--no-patch",
+    "--raw",
+    "--stat",
+    "--shortstat",
+    "--numstat",
+    "--name-only",
+    "--name-status",
+    "--summary",
+    "--compact-summary",
+    "--dirstat",
+    "--cached",
+    "--staged",
+    "--color",
+    "--no-color",
+    "-w",
+    "-b",
+    "--ignore-all-space",
+    "--ignore-space-change",
+    "--ignore-blank-lines",
+    "--word-diff",
+    "--color-words",
+    "--minimal",
+    "--patience",
+    "--histogram",
+    "-R",
+    "--exit-code",
+    "--quiet",
+    "--check",
+    "--full-index",
+    "--no-renames",
+    "-M",
+    "--find-renames",
+    "--relative",
+    "--no-prefix",
+    "--abbrev",
+    "-z",
+    "-W",
+    "--function-context",
+    "--merge-base",
+    "--pickaxe-all",
+    "--pickaxe-regex",
+    "--no-ext-diff",
+    "--no-textconv",
+];
+
+const GIT_DIFF_EQ: &[&str] = &[
+    "--stat",
+    "--diff-filter",
+    "--unified",
+    "--color",
+    "--word-diff",
+    "--relative",
+    "--abbrev",
+    "--find-renames",
+    "--dirstat",
+    "--diff-algorithm",
+];
+
+/// Options of git's revision walk and log formatting.
+const GIT_LOG_FLAGS: &[&str] = &[
+    "--oneline",
+    "--graph",
+    "--decorate",
+    "--no-decorate",
+    "--all",
+    "--pretty",
+    "--follow",
+    "--first-parent",
+    "--reverse",
+    "--no-merges",
+    "--merges",
+    "--abbrev-commit",
+    "--no-abbrev-commit",
+    "--branches",
+    "--tags",
+    "--remotes",
+    "--left-right",
+    "--cherry-pick",
+    "--cherry-mark",
+    "--cherry",
+    "--boundary",
+    "--ancestry-path",
+    "--simplify-by-decoration",
+    "--topo-order",
+    "--date-order",
+    "--author-date-order",
+    "--source",
+    "--full-history",
+    "--no-walk",
+    "--regexp-ignore-case",
+    "--extended-regexp",
+    "--fixed-strings",
+    "--all-match",
+    "--invert-grep",
+    "--parents",
+    "--children",
+    "--mailmap",
+    "--use-mailmap",
+    "--relative-date",
+];
+
+const GIT_LOG_EQ: &[&str] = &[
+    "--decorate",
+    "--format",
+    "--pretty",
+    "--since",
+    "--until",
+    "--after",
+    "--before",
+    "--author",
+    "--committer",
+    "--grep",
+    "--date",
+    "--max-count",
+    "--skip",
+    "--branches",
+    "--tags",
+    "--remotes",
+    "--exclude",
+];
+
+fn git_log() -> Options {
+    Options {
+        flags: &[GIT_DIFF_FLAGS, GIT_LOG_FLAGS],
+        short: "pusRbwzWMiEF",
+        short_valued: "nSGU",
+        long_eq: &[GIT_DIFF_EQ, GIT_LOG_EQ],
+        numeric: true,
+        attached: true,
+        ..Options::default()
+    }
+}
+
+/// `git` with only `-C <dir>` and `--no-pager` before a reading
+/// subcommand, each with its own option allowlist. `-c`, `--output`,
+/// `--ext-diff`, `--textconv`, `-O`, `--open-files-in-pager`, `--exec`,
+/// `--upload-pack` are in none of them.
+#[allow(clippy::too_many_lines)]
+fn git(args: &[&str]) -> Result<(), String> {
+    let mut i = 0;
+    loop {
+        match args.get(i).copied() {
+            Some("--no-pager") => i += 1,
+            Some("-C") => match args.get(i + 1) {
+                Some(dir) if !dir.starts_with('-') => i += 2,
+                _ => return Err("gives git `-C` no directory".into()),
+            },
+            Some(a) if a.starts_with('-') => {
+                return Err(format!(
+                    "uses git option `{a}`; only `-C <dir>` and `--no-pager` are allowed before \
+                     the subcommand"
+                ));
+            }
+            Some(_) => break,
+            None => return Err("names no git subcommand".into()),
+        }
+    }
+    let sub = args[i];
+    let rest = &args[i + 1..];
+    let o = |options: Options| options.parse(rest).map(drop);
+    let base = || Options {
+        attached: true,
+        ..Options::default()
+    };
+    let result = match sub {
+        "log" | "show" => o(git_log()),
+        "diff" => o(Options {
+            flags: &[GIT_DIFF_FLAGS],
+            short: "pusRbwzWM",
+            short_valued: "SGU",
+            long_eq: &[GIT_DIFF_EQ],
+            ..base()
+        }),
+        "rev-list" => o(Options {
+            flags: &[GIT_LOG_FLAGS, &["--count", "--objects"]],
+            short_valued: "n",
+            long_eq: &[GIT_LOG_EQ],
+            numeric: true,
+            ..base()
+        }),
+        "status" => o(Options {
+            flags: &[&[
+                "--short",
+                "--branch",
+                "--porcelain",
+                "--porcelain=v1",
+                "--porcelain=v2",
+                "--long",
+                "-u",
+                "-uno",
+                "-unormal",
+                "-uall",
+                "--ignored",
+                "--show-stash",
+                "--ahead-behind",
+                "--no-ahead-behind",
+                "--no-renames",
+                "--find-renames",
+            ]],
+            short: "sbvz",
+            long_eq: &[&["--untracked-files", "--ignored", "--find-renames"]],
+            ..base()
+        }),
+        "rev-parse" => o(Options {
+            flags: &[&[
+                "--show-toplevel",
+                "--abbrev-ref",
+                "--short",
+                "--verify",
+                "--quiet",
+                "--git-dir",
+                "--git-common-dir",
+                "--absolute-git-dir",
+                "--is-inside-work-tree",
+                "--is-bare-repository",
+                "--show-prefix",
+                "--show-cdup",
+                "--symbolic-full-name",
+                "--show-superproject-working-tree",
+                "--all",
+                "--branches",
+                "--tags",
+            ]],
+            short: "q",
+            long_eq: &[&["--short", "--abbrev-ref"]],
+            ..base()
+        }),
+        "merge-base" => o(Options {
+            flags: &[&[
+                "--is-ancestor",
+                "--all",
+                "--octopus",
+                "--fork-point",
+                "--independent",
+            ]],
+            short: "a",
+            ..base()
+        }),
+        "ls-files" => o(Options {
+            flags: &[&[
+                "--cached",
+                "--deleted",
+                "--modified",
+                "--others",
+                "--ignored",
+                "--stage",
+                "--unmerged",
+                "--killed",
+                "--exclude-standard",
+                "--full-name",
+                "--error-unmatch",
+                "--directory",
+                "--no-empty-directory",
+                "--eol",
+            ]],
+            short: "cdmoiskuztv",
+            long_eq: &[&["--abbrev", "--format", "--with-tree", "--exclude"]],
+            ..base()
+        }),
+        "ls-tree" => o(Options {
+            flags: &[&[
+                "--name-only",
+                "--name-status",
+                "--full-name",
+                "--full-tree",
+                "--long",
+                "--abbrev",
+                "--object-only",
+            ]],
+            short: "rtdlz",
+            long_eq: &[&["--abbrev", "--format"]],
+            ..base()
+        }),
+        "blame" => o(Options {
+            flags: &[&[
+                "--porcelain",
+                "--line-porcelain",
+                "--show-name",
+                "--show-number",
+                "--show-email",
+                "--root",
+            ]],
+            short: "wMesltpfnb",
+            short_valued: "L",
+            long_eq: &[&["--date", "--since"]],
+            ..base()
+        }),
+        "grep" => o(Options {
+            flags: &[&[
+                "--cached",
+                "--untracked",
+                "--heading",
+                "--break",
+                "--name-only",
+                "--files-with-matches",
+                "--files-without-match",
+                "--count",
+                "--all-match",
+                "--and",
+                "--or",
+                "--not",
+                "--only-matching",
+                "--line-number",
+                "--ignore-case",
+                "--word-regexp",
+                "--invert-match",
+                "--extended-regexp",
+                "--fixed-strings",
+                "--perl-regexp",
+                "--show-function",
+                "--function-context",
+                "--column",
+                "--full-name",
+            ]],
+            short: "nilLcvwEFPhHIpWo",
+            short_valued: "ABCem",
+            long_eq: &[&[
+                "--max-depth",
+                "--context",
+                "--before-context",
+                "--after-context",
+                "--color",
+            ]],
+            ..base()
+        }),
+        "describe" => o(Options {
+            flags: &[&[
+                "--tags",
+                "--all",
+                "--always",
+                "--long",
+                "--contains",
+                "--exact-match",
+                "--first-parent",
+            ]],
+            long_eq: &[&["--abbrev", "--match", "--exclude", "--candidates"]],
+            ..base()
+        }),
+        "shortlog" => o(Options {
+            flags: &[&[
+                "--summary",
+                "--numbered",
+                "--email",
+                "--no-merges",
+                "--merges",
+                "--all",
+            ]],
+            short: "sne",
+            long_eq: &[&["--since", "--until", "--author", "--format", "--group"]],
+            ..base()
+        }),
+        "cat-file" => o(Options {
+            flags: &[&["-t", "-s", "-p", "-e"]],
+            ..base()
+        }),
+        "branch" => listing(
+            rest,
+            Options {
+                flags: &[&[
+                    "--list",
+                    "--all",
+                    "--remotes",
+                    "--verbose",
+                    "--show-current",
+                    "--no-color",
+                ]],
+                short: "arv",
+                long_eq: &[&[
+                    "--contains",
+                    "--no-contains",
+                    "--merged",
+                    "--no-merged",
+                    "--sort",
+                    "--format",
+                ]],
+                long_optional: &["--contains", "--no-contains", "--merged", "--no-merged"],
+                ..base()
+            },
+            &["--list"],
+        ),
+        "tag" => listing(
+            &rest
+                .iter()
+                .copied()
+                // `-n<lines>`: annotation lines, attached only (a separate
+                // number would be a tag name).
+                .filter(|a| {
+                    !(a.len() > 2
+                        && a.starts_with("-n")
+                        && a[2..].chars().all(|c| c.is_ascii_digit()))
+                })
+                .collect::<Vec<_>>(),
+            Options {
+                flags: &[&["-l", "--list", "-n"]],
+                long_eq: &[&[
+                    "--sort",
+                    "--contains",
+                    "--no-contains",
+                    "--points-at",
+                    "--merged",
+                    "--no-merged",
+                    "--format",
+                ]],
+                long_optional: &[
+                    "--contains",
+                    "--no-contains",
+                    "--points-at",
+                    "--merged",
+                    "--no-merged",
+                ],
+                ..base()
+            },
+            &["-l", "--list"],
+        ),
+        "worktree" => match rest {
+            ["list", options @ ..]
+                if options
+                    .iter()
+                    .all(|a| matches!(*a, "--porcelain" | "-v" | "--verbose" | "-z")) =>
+            {
+                Ok(())
+            }
+            _ => Err("only `git worktree list` is allowed".into()),
+        },
+        "remote" => {
+            if rest.iter().all(|a| matches!(*a, "-v" | "--verbose")) {
+                Ok(())
+            } else {
+                Err("only `git remote` and `git remote -v` are allowed".into())
+            }
+        }
+        "stash" => match rest {
+            ["list", options @ ..] => git_log().parse(options).map(drop),
+            _ => Err("only `git stash list` is allowed".into()),
+        },
+        "config" => match rest {
+            [action, keys @ ..]
+                if matches!(
+                    *action,
+                    "--get" | "--get-all" | "--get-regexp" | "--list" | "-l"
+                ) && keys.iter().all(|k| !k.starts_with('-')) =>
+            {
+                Ok(())
+            }
+            _ => Err(
+                "only `git config --get/--get-all/--get-regexp/--list` with keys is allowed".into(),
+            ),
+        },
+        _ => Err(format!(
+            "runs `git {sub}`, which is not on the read-only list"
+        )),
+    };
+    result.map_err(|why| {
+        if why.starts_with("runs `git") || why.starts_with("only `git") {
+            why
+        } else {
+            format!("(git {sub}) {why}")
+        }
+    })
+}
+
+/// `git branch`/`git tag` that only lists: a name (a positional) only with
+/// one of `list` given; without it a name creates.
+fn listing(rest: &[&str], options: Options, list: &[&str]) -> Result<(), String> {
+    let positionals = options.parse(rest)?;
+    if positionals.is_empty() || rest.iter().any(|a| list.contains(a)) {
         Ok(())
     } else {
-        Err(format!("runs `git {sub}` in a way that may change state"))
+        Err(format!(
+            "would create `{}`; pass `{}` to list by pattern",
+            positionals[0],
+            list.last().unwrap_or(&"--list")
+        ))
     }
-}
-
-/// Whether `git <sub> <rest>` only reads.
-fn git_reads(sub: &str, rest: &[&str]) -> bool {
-    // Options that write a file or run a program even under a reader.
-    // `--upload-pack`/`--exec` (ls-remote) run a program; `-O` may sit in
-    // a cluster (`git grep -nOcmd`).
-    let short = |letter: char| {
-        rest.iter()
-            .any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains(letter))
-    };
-    let writes = long(
-        rest,
-        &[
-            "--output",
-            "--ext-diff",
-            "--open-files-in-pager",
-            "--upload-pack",
-            "--exec",
-        ],
-    ) || (sub == "grep" && short('O'))
-        || (sub == "ls-remote" && short('u'));
-    if writes {
-        return false;
-    }
-    let first = rest.first().copied();
-    match sub {
-        s if GIT_READERS.contains(&s) => true,
-        // Without `--list`, a name creates one; every listing option is
-        // harmless to both.
-        "branch" | "tag" => listing_only(rest, LIST_FLAGS, LIST_FILTERS),
-        "worktree" => first == Some("list"),
-        "remote" => {
-            rest.iter().all(|a| matches!(*a, "-v" | "--verbose")) || first == Some("get-url")
-        }
-        "stash" | "notes" => matches!(first, Some("list" | "show")),
-        "reflog" => !matches!(first, Some("expire" | "delete" | "drop" | "write")),
-        "config" => config_reads(rest),
-        _ => false,
-    }
-}
-
-/// `git branch`/`git tag` that only lists: every option is a listing one,
-/// and a name is given only with `--list`/`-l` (without it, a name creates).
-fn listing_only(rest: &[&str], flags: &[&str], valued: &[&str]) -> bool {
-    let mut list = false;
-    let mut positional = false;
-    let mut it = rest.iter().peekable();
-    while let Some(a) = it.next() {
-        match *a {
-            "-l" | "--list" => list = true,
-            a if flags.contains(&a) => {}
-            a if valued.contains(&a) => {
-                if it.peek().is_some_and(|next| !next.starts_with('-')) {
-                    it.next();
-                }
-            }
-            a if a.starts_with("--")
-                && a.split_once('=')
-                    .is_some_and(|(name, _)| valued.contains(&name) || flags.contains(&name)) => {}
-            // `git tag -n3`: how many annotation lines to list.
-            a if a.starts_with("-n") && a[2..].chars().all(|c| c.is_ascii_digit()) => {}
-            a if a.starts_with('-') => return false,
-            _ => positional = true,
-        }
-    }
-    !positional || list
-}
-
-/// `git config` that reads: a get/list action first (after scope flags
-/// that take no value), and no write form anywhere. Anywhere else a
-/// `--get` or `list` can be a value (`git config core.x -- --get`, `git
-/// config --file --get a.b v`) and the command sets it.
-fn config_reads(rest: &[&str]) -> bool {
-    const SCOPES: &[&str] = &[
-        "--global",
-        "--system",
-        "--local",
-        "--worktree",
-        "--show-origin",
-        "--show-scope",
-        "--includes",
-        "--no-includes",
-        "--null",
-        "-z",
-        "--name-only",
-    ];
-    const READS: &[&str] = &[
-        "--get",
-        "--get-all",
-        "--get-regexp",
-        "--get-urlmatch",
-        "--get-color",
-        "--get-colorbool",
-        "--list",
-        "-l",
-        "get",
-        "list",
-    ];
-    const WRITES: &[&str] = &[
-        "--add",
-        "--unset",
-        "--unset-all",
-        "--replace-all",
-        "--rename-section",
-        "--remove-section",
-        "-e",
-        "--edit",
-        "set",
-        "unset",
-        "rename-section",
-        "remove-section",
-        "edit",
-    ];
-    let action = rest.iter().find(|a| !SCOPES.contains(a));
-    action.is_some_and(|a| READS.contains(a)) && !rest.iter().any(|a| WRITES.contains(a))
 }
 
 #[cfg(test)]
@@ -1309,7 +1639,7 @@ mod tests {
             "git worktree list --porcelain",
             "git remote -v",
             "git config --get remote.origin.url",
-            "git config --list --show-origin",
+            "git config --list",
             "git stash list",
             "git merge-base HEAD origin/main",
             "git ls-files | wc -l",
@@ -1318,17 +1648,15 @@ mod tests {
             "rg foo >/dev/null 2>&1 || echo missing",
             "grep -rn hello . | sort | uniq -c",
             "find . -name '*.rs' -type f | head",
-            "fd -e rs src",
             "sed -n '10,40p' src/lib.rs",
-            "sed -n -e 1p -e '$p' Cargo.toml",
             "cat Cargo.toml | jq . 2>/dev/null; ls -la",
             "cd /tmp/repo && git log -1",
-            "wc -l < src/lib.rs",
+            "wc -l src/lib.rs",
             "tail -n 20 log.txt\nhead -5 README.md",
-            "git log --format='%h %s' -5 # newest first",
+            "tail -n +2 data.csv",
+            "git log --format='%h %s' -5",
             "diff a.txt b.txt; stat a.txt; du -sh .; tree -L 2",
             "which agy && date +%Y-%m-%d",
-            "echo $HOME ${PWD}",
         ] {
             assert!(
                 allowed(command),
@@ -1432,6 +1760,8 @@ mod tests {
         ] {
             assert!(!allowed(command), "should deny: {command}");
         }
+        // Under the allowlist model these are refused too: the lexer takes
+        // no expansion, glob, comment or brace, and test/printf are gone.
         for command in [
             "echo $HOME ${PWD} \"$USER\"",
             "git log @{u}.. --oneline",
@@ -1443,6 +1773,9 @@ mod tests {
             "git log -5 # newest first",
             "test -d src || echo different",
         ] {
+            assert!(!allowed(command), "should deny: {command}");
+        }
+        for command in ["git log -- 'src/*.rs'", "ls '*.rs'", "git log -5"] {
             assert!(
                 allowed(command),
                 "should allow: {command} ({:?})",
@@ -1474,7 +1807,6 @@ mod tests {
         }
         for command in [
             "git log --oneline --exit-code",
-            "git ls-remote --heads origin",
             "git ls-files --exclude-standard -o",
             "sort -rn",
             "tree -L 2 -a",
@@ -1515,19 +1847,13 @@ mod tests {
             assert!(!allowed(command), "should deny: {command}");
         }
         for command in [
-            "echo $'a\\tb'",
-            "printf '%s\\n' a b",
-            "printf -- '%-10s|%5s %%\\n' a b",
-            "printf '%1$s %b %c %q' a b c d",
             "uniq -c in",
             "uniq in",
             "sort f | uniq -c",
             "git config --get remote.origin.url",
-            "git config --global --get user.name",
-            "git config --list --show-origin",
-            "git config get user.name",
-            "git config list",
-            "rg --pre-glob '*.gz' x",
+            "git config --list",
+            "git config -l",
+            "git config --get-regexp 'remote[.]'",
         ] {
             assert!(
                 allowed(command),
@@ -1576,6 +1902,12 @@ mod tests {
             format!("{dir}/HEAD"),
             format!("{dir}/commondir"),
             format!("{dir}/head"),
+            format!("{dir}/config.worktree"),
+            format!("{dir}/CONFIG.WORKTREE"),
+            format!("{dir}/packed-refs"),
+            format!("{dir}/ORIG_HEAD"),
+            format!("{dir}/index"),
+            format!("{dir}/gitdir"),
             dir.to_string(),
         ] {
             assert!(
@@ -1631,6 +1963,28 @@ mod tests {
             ),
             ("tend_dispatch_work", serde_json::json!({})),
             ("", serde_json::json!({})),
+            // Not reporting: these message, drive or inspect other agents.
+            (
+                "tend_manage_tmux",
+                serde_json::json!({ "action": "list_work" }),
+            ),
+            ("tend_call_peer", serde_json::json!({ "intent": "review" })),
+            ("tend_work_queue", serde_json::json!({ "action": "list" })),
+            ("tend_set_identity", serde_json::json!({})),
+            ("tend_agent_search", serde_json::json!({})),
+            (
+                "tend_request_attention",
+                serde_json::json!({ "body": "x", "host": "jiun-mini" }),
+            ),
+            (
+                "tend_request_attention",
+                serde_json::json!({ "body": "x", "pane": "%1" }),
+            ),
+            (
+                "tend_request_attention",
+                serde_json::json!({ "body": "x", "spawn_agent": true }),
+            ),
+            ("tend_request_attention", serde_json::json!("not json")),
         ] {
             assert!(
                 matches!(call(tool, arguments), Decision::Deny(_)),
@@ -1639,17 +1993,20 @@ mod tests {
         }
         for (tool, arguments) in [
             ("tend_reply", serde_json::json!({})),
+            ("tend_update_request", serde_json::json!({})),
+            ("tend_inbox", serde_json::json!({})),
+            ("tend_wait", serde_json::json!({})),
+            ("tend_guide", serde_json::json!({})),
             ("tend_file_result", serde_json::json!({})),
             ("tend_status", serde_json::json!({})),
             (
-                "tend_manage_tmux",
-                serde_json::json!({ "action": "list_work" }),
+                "tend_request_attention",
+                serde_json::json!({ "body": "approve?", "action": "approval" }),
             ),
             (
-                "tend_manage_tmux",
-                serde_json::json!("{\"action\":\"show_work\"}"),
+                "tend_request_attention",
+                serde_json::json!("{\"body\":\"x\"}"),
             ),
-            ("tend_call_peer", serde_json::json!({ "intent": "review" })),
         ] {
             assert_eq!(call(tool, arguments), Decision::Allow, "{tool}");
         }
@@ -1668,10 +2025,253 @@ mod tests {
         assert!(allowed("rg 'a|b;c' src"));
         assert!(allowed("grep -E \"x && y\" f"));
         // Single quotes make `$(` literal; double quotes do not.
-        assert!(allowed("rg '\\$\\(' f"));
+        assert!(allowed("rg 'a$' f"));
+        assert!(!allowed("rg '\\$\\(' f"));
         assert!(!allowed("echo \"$(id)\""));
         // A quoted `>` is text.
         assert!(allowed("echo 'a > b'"));
+    }
+
+    #[test]
+    fn common_reviewer_commands_still_pass() {
+        // Seen in live agy reviewer sessions.
+        for command in [
+            "git diff && echo \"--- SHOW STAT ---\" && git show --stat a5805c9",
+            "git status -sb && git branch -vv && git log fix/x -n 10 --oneline",
+            "find .claude -maxdepth 3 2>/dev/null; rg -n --glob '!DerivedData/**' -i \"a|b\" .",
+            "ls -la gyeot ios scripts tests && git log -n 40 --oneline",
+            "wc -l STATE.md README.md",
+            "git -C /x/y log --oneline -n 35 e4fd5c8 && git -C /x/y tag --sort=-creatordate | head -n 10",
+            "git show c3efe00:haejo/web_upload_cli.py | nl -ba",
+            "git worktree list && ls -la scripts/",
+            "git merge-base main fd82f9f && git log main..fd82f9f --oneline",
+            "rg -n \"C4-TRAVEL\" .",
+            "git log -S 'fn main' --oneline -- src",
+            "git log --since=2.weeks --author=june --format='%h %an %s' HEAD^",
+            "git diff --stat=200 HEAD^ 'HEAD~1'",
+            "git blame -L 10,20 src/lib.rs",
+            "git grep -n -e needle -- 'crates/*.rs'",
+            "git rev-parse --abbrev-ref HEAD && git rev-parse --show-toplevel",
+            "git ls-files -o --exclude-standard",
+            "git cat-file -p HEAD",
+            "git rev-list --count main..HEAD",
+            "git describe --tags --always",
+            "git shortlog -sn",
+            "git stash list",
+            "git tag -n3 -l 'v1.*'",
+            "git branch --list 'fix/*' -a",
+            "grep -rn -A 3 --include='*.rs' TODO crates",
+            "rg -uu --hidden -g '*.md' -t rust -C2 needle",
+            "find . -name '*.rs' -type f -mtime -7 -size +1k",
+            "sort -t , -k 2 -nr data.csv | uniq -c",
+            "cut -d : -f 1 /etc/passwd | head -5",
+            "tr -d ' ' && tr a-z A-Z",
+            "jq -r --arg name x '.items[] | .name' f.json",
+            "diff -u a.txt b.txt",
+            "stat -f %z f && du -sh . && file f && which git",
+            "tree -L 2 -I 'target|node_modules' -a",
+            "basename /a/b.rs && dirname /a/b.rs && date && true && pwd",
+            "cd /tmp/repo && git status",
+            "echo '$HOME is literal; so is `x` and $(id)'",
+        ] {
+            assert!(
+                allowed(command),
+                "should allow: {command} ({:?})",
+                classify_command(command)
+            );
+        }
+    }
+
+    #[test]
+    fn the_lexer_refuses_shell_features_outright() {
+        for command in [
+            // Expansions and substitutions, quoted or not.
+            "echo $HOME",
+            "echo \"$HOME\"",
+            "echo ${HOME}",
+            "echo `id`",
+            "echo \"`id`\"",
+            "echo $(id)",
+            "echo \"a\\\"b\"",
+            // An escape anywhere, single quotes included (fish reads `\'`).
+            "echo a\\ b",
+            "echo 'a\\' ' ; touch /tmp/x ; echo '",
+            // Braces, parentheses, here-docs, redirections.
+            "echo {a,b}",
+            "(git status)",
+            "{ git status; }",
+            "cat < f",
+            "git log > out",
+            "git log 2> err",
+            "git log 1>/dev/null",
+            "git log >/dev/nullx",
+            "git log>/dev/null",
+            "git log 2>&2",
+            "git log &>/dev/null",
+            // Globs, tilde, comment, history, background.
+            "ls *.rs",
+            "ls src/?.rs",
+            "ls [ab].rs",
+            "ls ~/x",
+            "git diff HEAD~1",
+            "git log # x",
+            "git log !$",
+            "echo \"!x\"",
+            "git log &",
+            "git log & touch /tmp/x",
+            // zsh `=cmd`, extended-glob `^`, an env prefix.
+            "cat =ls",
+            "ls ^x",
+            "ls ''^x",
+            "FOO=1 git log",
+            // Control characters and carriage returns; non-ASCII outside quotes.
+            "git status\r\ntouch /tmp/x",
+            "echo 'a\u{7}'",
+            "echo \u{a0}x",
+            // Two single-quoted strings back to back (zsh RC_QUOTES).
+            "echo 'a''b'",
+            // Unterminated quotes.
+            "echo 'a",
+            "echo \"a",
+        ] {
+            assert!(!allowed(command), "should deny: {command:?}");
+        }
+        for command in [
+            "echo '!x' 'a*b' 'HEAD~1' '#x' '{a}' '(x)' '<>' '&'",
+            "echo \"a*b?[c]\" \"~\" \"#\" \"(x)\" \"a|b;c&&d\"",
+            "echo 'line one\nline two'",
+            "echo '검색'",
+            "git log 2>/dev/null >/dev/null",
+            "git log 2>&1 | head",
+            "git status;",
+            "git status\n",
+            "echo ''",
+        ] {
+            assert!(
+                allowed(command),
+                "should allow: {command:?} ({:?})",
+                classify_command(command)
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn options_must_be_on_each_commands_allowlist() {
+        for command in [
+            // Not on any allowlist.
+            "git -c core.pager=x log",
+            "git --git-dir=/x log",
+            "git --work-tree=/x status",
+            "git -P log",
+            "git log --output=x",
+            "git log --ext-diff",
+            "git log --textconv",
+            "git show --textconv HEAD:f",
+            "git grep -O x",
+            "git grep --open-files-in-pager x",
+            "git cat-file --textconv HEAD:f",
+            "git cat-file --filters HEAD:f",
+            "git ls-remote --upload-pack=x .",
+            "git ls-remote origin",
+            "git log -c",
+            "git log --show-signature",
+            "git fetch",
+            "git reflog",
+            "git notes list",
+            "git remote get-url origin",
+            "git remote add x y",
+            "git stash show",
+            "git worktree list x",
+            "git config --list --show-origin",
+            "git config --global --get user.name",
+            "git config get user.name",
+            "git config --get a.b --add",
+            "git config --get a.b -- --add",
+            // Abbreviations of allowed options are not those options.
+            "git log --onel",
+            "git log --stat-",
+            "git diff --name-on",
+            "rg --hid x",
+            "grep --incl='*.rs' x .",
+            // A value that reads like an option.
+            "git log -n --output=x",
+            "git grep -e --open-files-in-pager=x",
+            "head -n -5 f",
+            "rg -g --pre=x y",
+            "find . -name -delete",
+            "find . -mtime -exec",
+            "jq --arg a --rawfile x",
+            // After `--`, nothing may start with `-`.
+            "git log -- --output=x",
+            "uniq -- -c -d",
+            "uniq -c -- in",
+            // Per-command limits.
+            "git branch -l foo",
+            "git branch -d x",
+            "git tag -n 5",
+            "git tag -nx",
+            "uniq in -c",
+            "uniq a b",
+            "diff a",
+            "diff a b c",
+            "tr a b c",
+            "tail -f log",
+            "tail -5f log",
+            "tail +5f log",
+            "tail -F log",
+            "sort -o out in",
+            "sort -T /tmp in",
+            "sort --compress-program=sh in",
+            "rg --pre x y",
+            "rg -z x",
+            "rg --json x",
+            "grep -f patterns x",
+            "jq --rawfile a f .",
+            "jq --slurpfile a f .",
+            "jq -L /tmp .",
+            "tree -o out",
+            "tree -R",
+            "tree -Io x y",
+            "tree -L2",
+            "file -C -m m",
+            "cd -P /x",
+            "cd a b",
+            "date -s 2020-01-01",
+            "date -u",
+            "pwd x",
+            "true x",
+            "nl -ba -- -x",
+            "stat --printf=x f",
+            "du --max-depth=1",
+            "ls --hyperlink",
+            "cat -- -n",
+            "wc --files0-from=f",
+            "sed -n '1,$p' f",
+            "sed -n 1p -i f",
+            "sed -n -e 1p f",
+            "sed -E -n 1p f",
+            "sed -n '1p;2p' f",
+            "find -L .",
+            "find . -fprint x",
+            "find . -execdir rm {} +",
+            "find . -name x y",
+            "find . -newer",
+            // Gone entirely.
+            "printf x",
+            "test -f x",
+            "fd x",
+            "cmp a b",
+            "env",
+            "xargs ls",
+            "less f",
+            "more f",
+            "man ls",
+            "awk 1 f",
+            "readlink x",
+        ] {
+            assert!(!allowed(command), "should deny: {command}");
+        }
     }
 
     fn payload(tool: &str, args: Value) -> String {

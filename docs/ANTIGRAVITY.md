@@ -235,8 +235,8 @@ prompt in plan and accept-edits mode on agy 1.5.26 (verified live), while
 | `run_command` | `allow` only when every command in the line is read-only (below); otherwise `deny` |
 | `read_file`, `search_web`, `update_steps`, other read/list/search tools | `allow` |
 | `manage_task` | `allow` for `list` and `status`; `deny` for `send_input` (typing into a task drives it, e.g. a pager's `!cmd`) and `kill` |
-| `write_file`, `edit_file` and other file writers | `allow` only for a plain file with an extension (not a dotfile, not a bare `HEAD`/`commondir`) directly in the session's own `artifactDirectoryPath` (plan mode keeps its plan there), every path argument checked; otherwise `deny`. Subdirectories are refused so no git directory (with `core.fsmonitor`) can be built there for a later `git -C … status` |
-| `call_mcp_tool` | `allow` for server `tend` and its reading/reporting tools (`tend_reply`, `tend_file_result`, `tend_status`, `tend_wait`, `tend_inbox`, `tend_call_peer` except `intent=task`, `tend_manage_tmux` list/show, …); `deny` for tools that start, stop, type into or re-account agents, and for other servers |
+| `write_file`, `edit_file` and other file writers | `allow` only for a plain file with an extension (not a dotfile, and not a name git reads in a git directory: `HEAD`, `ORIG_HEAD`, `config`, `config.worktree`, `commondir`, `gitdir`, `index`, `packed-refs`, any case) directly in the session's own `artifactDirectoryPath` (plan mode keeps its plan there), every path argument checked; otherwise `deny`. Subdirectories are refused so no git directory (with `core.fsmonitor`) can be built there for a later `git -C … status` |
+| `call_mcp_tool` | `allow` only for server `tend` and only its reporting tools: `tend_reply`, `tend_update_request`, `tend_inbox`, `tend_wait`, `tend_status`, `tend_guide`, `tend_file_result`, and `tend_request_attention` when its arguments name no host, pane or spawn. Everything else — `tend_call_peer`, `tend_send_prompt`, `tend_start_agent`, `tend_start_work`, `tend_manage_tmux`, `tend_swap_account`, `tend_work_queue`, other servers — is `deny` |
 | anything else (subagents, browser actions, unknown tools) | `deny` |
 
 A deny reaches the model as a tool error carrying the reason —
@@ -244,42 +244,60 @@ A deny reaches the model as a tool error carrying the reason —
 commands …, or report what you would run instead.` — and the turn keeps going.
 (Answering agy's own menu with *No, cancel* ends the turn instead.)
 
-A command line is read-only when, after splitting on `&&`, `||`, `;`, `|`,
-`&` and newlines (quotes respected), every command is one of:
+`run_command` is checked against an **allowlist**, built to be safe by
+construction rather than by naming dangerous cases: two review rounds of a
+denylist each found new bypasses (an expansion hiding an option, `$'\''`
+quoting, zsh `printf %d` arithmetic, abbreviated long options, output-file
+operands). A command line is auto-approved only when both steps pass; any
+doubt is a `deny`, which costs the model one tool error.
 
-- `git` with a reading subcommand (`status`, `diff`, `show`, `log`,
-  `rev-parse`, `merge-base`, `ls-files`, `ls-tree`, `blame`, `grep`,
-  `describe`, `shortlog`, `cat-file`, `rev-list`, `for-each-ref`, …),
-  `branch`/`tag` that only list (a name only with `--list`), `worktree list`,
-  `remote [-v]`/`remote get-url`, `stash list|show`, `config --get…/--list`
-  (the get/list action first, after scope flags such as `--global`).
-  Global `-C`, `--no-pager`, `--git-dir`, `--work-tree` are fine; `-c` and
-  `--output`, `--ext-diff`, `git grep -O` are not.
-- `ls`, `cat`, `head`, `tail`, `wc`, `pwd`, `cd`, `echo`, `printf` (text
-  conversions only: zsh evaluates a `%d` argument as arithmetic), `rg`
-  (not `--pre`/`--hostname-bin`), `grep`, `find` (not `-exec`/`-execdir`/`-ok`/`-delete`/
-  `-fprint*`/`-fls`), `fd` (not `-x`/`-X`), `sort` (not `-o`), `uniq` (one
-  file; every word after the first file or `--` counts as one), `cut`, `tr`, `file`, `stat`, `du`, `tree` (not `-o`), `jq`, `diff`,
-  `cmp`, `comm`, `nl`, `od`, `hexdump`, `which`, `type`, `test`, `date`
-  (display only), `basename`, `dirname`, `realpath`, `readlink`, `true`,
-  `false`.
-- `sed` only as a line printer: `sed -n 'N,Mp'` (`N`, `N,M`, `$`).
+**1. Lexing.** The line is split on `&&`, `||`, `;`, `|` and newlines into
+simple commands. The whole line is denied when, outside quotes, it holds
+anything but letters, digits, `- _ . / : , @ + % ^ =`, blanks and those
+separators — so no `$`, backtick, `\`, `{ }`, `( )`, `< >`, glob (`* ? [ ]`),
+`~`, `#`, `!`, lone `&`, non-ASCII or control character (`\r` included) —
+or a word starts with `=` (zsh `=cmd`) or `^` (zsh extended glob). The only
+redirections are the whole words `2>/dev/null`, `>/dev/null` and `2>&1`.
+Quotes are literal wrappers only:
 
-and the line has no command substitution (`$(…)`, backticks, even inside
-double quotes), subshell, here-document, process substitution, leading
-`VAR=value`, or output redirection other than to `/dev/null` (`2>&1` is
-fine; `> file`, `>> file` and `tee` are not). `${…}` is accepted only as a
-plain `${NAME}`, and `$[…]` not at all; `$'…'` is read with its `\'`
-escapes. A word the shell may still rewrite
-(`$VAR`, `$'…'`, `{a,b}`, a leading glob, `!x`) is passed only to the plain
-readers above, never to `git`, `sed`, `find`, `sort`, … whose options can
-write; abbreviated long options (`sort --out=`, `git grep --open-files=`)
-count as the option they abbreviate. `printf -v` and `test -v` are denied
-(bash evaluates their array subscript). A `# comment` is checked as code
-too, since an interactive zsh may run it. Inline interpreters
-(`python3 -c`, `node -e`, `awk`, `sh -c`, …) and programs run by path are
-denied: Tend cannot show them read-only. The model is told to read with
-`cat`, `jq`, `rg` or `sed -n` instead.
+- single quotes may hold anything but `\` (fish reads `\'` there) and
+  control characters — `!`, globs, `$`, `|` are literal text inside them
+  (`rg --glob '!DerivedData/**'`, `rg 'end$'`); two single-quoted strings
+  may not touch (`'a''b'` is `a'b` under zsh `RC_QUOTES`);
+- double quotes may not hold `$`, a backtick, `\` or `!`, the only
+  characters a shell still reads there; globs and separators inside them are
+  literal (`rg -n "a|b"`).
+
+So the words Tend checks are exactly the words the program receives.
+
+**2. Per-command allowlists.** The first word must be one of the commands
+below, never a path (`./x`, `/bin/rm`) or `NAME=value`. Every word that
+starts with `-` must be on that command's option list, spelled exactly —
+abbreviations (`--out`, `--onel`) are not accepted — and a short-option
+cluster (`-la`, `-sb`, `-vv`) may hold only that command's no-value letters.
+A value given as the next word (`-n 10`, `--glob X`) may not itself start
+with `-`, and after `--` no word may, so a word a program might read as an
+option is always checked as one.
+
+| Command | Accepted |
+| --- | --- |
+| `git` | global `-C <dir>` and `--no-pager` only, then: `status`, `diff`, `show`, `log`, `rev-parse`, `merge-base`, `ls-files`, `ls-tree`, `blame`, `grep`, `describe`, `shortlog`, `cat-file` (`-t/-s/-p/-e`), `rev-list`, each with its own curated read options (log/show: `--oneline`, `-n N`, `-<N>`, `--stat`, `--graph`, `--decorate`, `--all`, `--format=`, `--pretty=`, `--since=`, `--until=`, `--author=`, `--grep=`, `-p`, `--name-only`, `--name-status`, `--follow`, `--first-parent`, `--reverse`, `--date=`, `-S`, `-G`, `--no-merges`, …); `branch` (`--list`, `-a`, `-r`, `-v`, `-vv`, `--show-current`, `--contains`, `--merged`, `--no-merged`, `--sort=`, `--format=`; a pattern only with `--list`); `tag` (`-l`/`--list`, `--sort=`, `-n`/`-n<N>`, `--contains`, `--points-at`; a pattern only with `-l`/`--list`); `worktree list`; `remote [-v]`; `stash list`; `config --get/--get-all/--get-regexp/--list/-l` with keys. `-c`, `--output`, `--ext-diff`, `--textconv`, `--filters`, `-O`, `--open-files-in-pager`, `--exec`, `--upload-pack` are on no list |
+| `ls`, `cat`, `wc`, `pwd`, `cd <dir>`, `echo` | their display options; `echo` any words |
+| `head`, `tail` | `-n N`, `-c N`, `-<N>` (not `tail -f`) |
+| `grep` | `-n -i -r -R -l -L -c -v -w -E -F -o -h -H -s -q -x -I`, `-A/-B/-C N`, `-e PAT`, `-m N`, `--include=`, `--exclude=`, `--exclude-dir=` |
+| `rg` | `-n -i -l -c -w -F -S -u -o -L -s -x -v -q -N`, `--hidden`, `--no-ignore`, `--files`, `-g`/`--glob`, `-t`/`--type`, `-A/-B/-C N`, `-e PAT`, … (not `--pre`, `--hostname-bin`, `-z`, `--json`) |
+| `find` | paths, then only `-name -iname -path -ipath -type -maxdepth -mindepth -newer -size -mtime -print -print0 -not -o -a` |
+| `sort`, `uniq`, `cut`, `tr`, `nl` | `sort -n -r -u -f -b -h -V -k N -t X`; `uniq -c -d -u -i` with at most one file, given last; `cut -d -f -c -b`; `tr -d -s -c` with one or two sets; `nl -ba` |
+| `jq` | `-r -c -e -s -S -n -j`, `--arg name value`, filter first (not `--rawfile`, `--slurpfile`, `-L`) |
+| `diff` | `-u -r -q`, exactly two paths |
+| `stat`, `du`, `file`, `which`, `basename`, `dirname`, `date`, `true`, `tree` | `stat -L -c/-f FMT`; `du -s -h -a -k -c -d N`; `file` no options; `date` or `date +FORMAT`; `tree -L N -a -d -I PAT` (not `-o`, `-R`) |
+| `sed` | only `sed -n 'N,Mp' file…` (digits only) |
+
+Everything else is denied: `printf` (zsh evaluates a `%d` argument as
+arithmetic), `test`/`[`, `awk`, `python`, `node`, `sh`, `env`, `xargs`,
+`less`, `more`, `man`, `fd`, unknown commands. The deny reason names the
+word that failed, and the model is told to read with `cat`, `jq`, `rg` or
+`sed -n` instead.
 
 A session started without `--mode plan` is untouched: the hook prints
 nothing and agy prompts as before. There is no environment switch; the
