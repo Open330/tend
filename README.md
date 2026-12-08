@@ -435,7 +435,8 @@ wake_payload = "operator_full"
 ```
 
 Install shared collaboration instructions, the symlinked skill, and MCP for
-detected Codex and Claude Code installations, then restart running agents.
+detected Codex, Claude Code, and Antigravity CLI (`agy`) installations, then
+restart running agents.
 The standard preset includes this setup.
 
 ```bash

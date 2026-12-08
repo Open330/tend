@@ -175,8 +175,8 @@ remove tend hook entries without deleting user hooks. Files are backed up
 to `<file>.tend-backup-<unix_ts>` before writes.
 
 The `standard` and `full` presets also install global entry points, a shared
-symlinked collaboration skill, and MCP registrations for detected Codex and
-Claude Code installations. Existing installs can add them with
+symlinked collaboration skill, and MCP registrations for detected Codex,
+Claude Code, and Antigravity CLI (`agy`) installations. Existing installs can add them with
 `tend init --component agent-instructions,agent-skills,agent-mcp`.
 See [Global agent integration](AGENT_INTEGRATION.md) for paths, ownership,
 updates, and component-specific uninstall. Restart agents after installing.

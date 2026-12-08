@@ -62,6 +62,43 @@ error.
 > does not take effect in an agy session that is already running — restart it.
 > The same cache means a stale hook can outlive the file that declared it.
 
+## Global agent integration
+
+The `agent-mcp`, `agent-instructions`, and `agent-skills` components (see
+[Global agent integration](AGENT_INTEGRATION.md)) cover agy as well as Codex
+and Claude Code, so an agy session can use Tend's MCP tools — peer requests,
+`tend_request_attention`, the inbox — and knows when to use them:
+
+```sh
+tend init --component agent-instructions,agent-skills,agent-mcp
+agy mcp list         # → tend  stdio  enabled  tend mcp
+```
+
+| Component | File agy reads |
+| --- | --- |
+| `agent-mcp` | `mcpServers.tend` in `~/.gemini/config/mcp_config.json` |
+| `agent-instructions` | a managed block in `~/.gemini/GEMINI.md` (agy's global rules) |
+| `agent-skills` | `~/.gemini/config/skills/tend-collaboration` → the shared bundle |
+
+The MCP entry is what `agy mcp add tend tend mcp` would write, minus the
+`"disabled": false` agy adds; agy infers `stdio` from `command`. agy starts
+stdio servers with its own environment, so `TMUX_PANE`, `TEND_SOCKET`, and the
+rest reach `tend mcp` without an `env` block. agy creates `mcp_config.json` as
+an empty (0-byte) file, which tend treats as no servers. Other servers and
+their `disabled` flags are kept, the file is backed up before each edit, and
+uninstall restores whatever `tend` entry was there before. `tend doctor` lists
+the agy files with the other agent integration checks, and reports a `tend`
+server turned off with `agy mcp disable tend`. The `"disabled": false` that
+`agy mcp add` writes counts as the same entry, so re-adding it natively keeps
+it Tend-owned. agy's records in the ownership manifest stay readable by older
+Tend releases (they see a Claude-format JSON entry), so rolling back Tend does
+not break `tend init --uninstall` or `tend doctor`.
+
+agy also discovers skills in `~/.agents/skills`, where the Codex adapter links
+the same skill; the `~/.gemini` copy takes precedence, so it loads once. Like
+hooks, MCP servers and rules load when an agy session starts: restart running
+sessions.
+
 ## Global Ask
 
 Open `agy` on the daemon host and sign in once. With Ask enabled, select
