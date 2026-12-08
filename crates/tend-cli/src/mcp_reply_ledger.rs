@@ -1,5 +1,9 @@
 //! Token-lean MCP reply reads.
 //!
+//! Bodies are omitted only for a call that names its conversation
+//! (Codex `_meta.threadId`, or a session id the host sends); a pane or a
+//! long-lived `tend mcp` process is not a conversation.
+//!
 //! A peer's reply body is most of what a report or wait result carries, and
 //! agents read the same reply again and again: `tend_wait` and then
 //! `tend_inbox(view=report)`, or a report read two to four times while they
@@ -19,7 +23,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::{LazyLock, Mutex};
 
 use serde_json::{json, Value};
-use tend::collaboration::{CollaborationOrigin, CollaborationRequest};
+use tend::collaboration::CollaborationRequest;
 
 /// Replies remembered per caller; older ones are returned in full again.
 const PER_CALLER: usize = 256;
@@ -34,19 +38,6 @@ struct Ledger {
 }
 
 static LEDGER: LazyLock<Mutex<Ledger>> = LazyLock::new(Mutex::default);
-
-/// The session a result is returned to: the thread id when the host sends
-/// one (shared Codex app-server), else the pane.
-pub(crate) fn caller_key(origin: &CollaborationOrigin) -> String {
-    match origin.agent_session_id.as_deref() {
-        Some(session) if !session.trim().is_empty() => format!("session:{session}"),
-        _ => format!(
-            "pane:{}:{}",
-            origin.socket.as_deref().unwrap_or_default(),
-            origin.pane
-        ),
-    }
-}
 
 /// Whether the caller asked to see the body again.
 pub(crate) fn wants_body(args: &Value) -> bool {
@@ -106,15 +97,24 @@ fn seen_before(caller: &str, request: &CollaborationRequest) -> Option<String> {
     None
 }
 
-/// Replaces a reply body this caller already received with a note, unless
-/// `force_body`. Records a first delivery. `value` must carry `reply` at its
-/// top level (outcome projections do).
+/// Replaces a reply body this conversation already received with a note,
+/// unless `force_body`. Records a first delivery. `value` must carry `reply`
+/// at its top level (outcome projections do).
+///
+/// `conversation` must identify one model conversation (a host-supplied
+/// thread/session id on this call). A pane or process outlives its
+/// conversation (`/clear`, a new TUI session in the same pane), so without
+/// such an id the body is always returned and nothing is recorded.
 pub(crate) fn dedupe_reply(
-    caller: &str,
+    conversation: Option<&str>,
     request: &CollaborationRequest,
     value: &mut Value,
     force_body: bool,
 ) {
+    let Some(caller) = conversation.map(str::trim).filter(|id| !id.is_empty()) else {
+        return;
+    };
+    let caller = &format!("conversation:{caller}");
     if request.reply.is_none() || value.get("reply").is_none() {
         return;
     }
@@ -223,7 +223,7 @@ mod tests {
 
     #[test]
     fn a_repeated_read_of_the_same_reply_omits_its_body() {
-        let caller = "session:ledger-repeat";
+        let caller = Some("ledger-repeat");
         let request = completed("req_ledger_repeat_1", &"검토 결과 ".repeat(800));
         let mut first = crate::collaboration_output::outcome(&request);
         dedupe_reply(caller, &request, &mut first, false);
@@ -253,14 +253,29 @@ mod tests {
     }
 
     #[test]
+    fn without_a_conversation_id_the_body_is_returned_every_time() {
+        let request = completed("req_ledger_anonymous_1", &"본문 ".repeat(200));
+        for id in [None, Some(""), Some("  "), None] {
+            let mut value = crate::collaboration_output::outcome(&request);
+            dedupe_reply(id, &request, &mut value, false);
+            assert_eq!(value["reply"]["body"], request.reply.as_ref().unwrap().body);
+            assert!(value["reply"].get("body_omitted").is_none());
+        }
+        // An anonymous read records nothing a later named read could match.
+        let mut named = crate::collaboration_output::outcome(&request);
+        dedupe_reply(Some("ledger-anonymous"), &request, &mut named, false);
+        assert_eq!(named["reply"]["body"], request.reply.as_ref().unwrap().body);
+    }
+
+    #[test]
     fn a_changed_reply_or_another_session_gets_the_body() {
-        let caller = "session:ledger-changed";
+        let caller = Some("ledger-changed");
         let mut request = completed("req_ledger_changed_1", "first answer");
         let mut value = crate::collaboration_output::outcome(&request);
         dedupe_reply(caller, &request, &mut value, false);
 
         let mut other = crate::collaboration_output::outcome(&request);
-        dedupe_reply("session:ledger-other", &request, &mut other, false);
+        dedupe_reply(Some("ledger-other"), &request, &mut other, false);
         assert_eq!(other["reply"]["body"], "first answer");
 
         request.reply.as_mut().unwrap().body = "corrected answer".into();

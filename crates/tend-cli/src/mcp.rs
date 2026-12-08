@@ -2652,7 +2652,7 @@ async fn peer_report(client: &Client, args: &Value) -> Value {
         {
             Ok(request) if request.reply.is_some() => json_result(&json!({
                 "selection_reason": "explicit request_id",
-                if args.get("full").and_then(Value::as_bool).unwrap_or(false) { "request" } else { "result" }: lean_report_view(&origin, &request, args),
+                if args.get("full").and_then(Value::as_bool).unwrap_or(false) { "request" } else { "result" }: lean_report_view(&request, args),
             })),
             Ok(_) => error_result(&format!(
                 "Tend request {request_id:?} has no final reply yet"
@@ -2677,7 +2677,7 @@ async fn peer_report(client: &Client, args: &Value) -> Value {
     {
         Ok(request) => json_result(&json!({
             "selection_reason": format!("newest received report matching {target:?}"),
-            if args.get("full").and_then(Value::as_bool).unwrap_or(false) { "request" } else { "result" }: lean_report_view(&origin, &request, args),
+            if args.get("full").and_then(Value::as_bool).unwrap_or(false) { "request" } else { "result" }: lean_report_view(&request, args),
         })),
         Err(error) => error_result(&format!("peer_report failed: {error}")),
     }
@@ -3318,7 +3318,7 @@ pub(crate) async fn call_peer(
             }
             // Recorded, so a later report or wait on this id is not a second copy.
             crate::mcp_reply_ledger::dedupe_reply(
-                &crate::mcp_reply_ledger::caller_key(&origin),
+                call_conversation_id().as_deref(),
                 &request,
                 &mut payload,
                 false,
@@ -5096,11 +5096,11 @@ async fn wait_for_reply(client: &Client, args: &Value) -> Value {
         )
         .await
     {
-        Ok(request) if request.status.is_terminal() || request.peer_interrupted() => json_result(
-            &lean_outcome(&origin, &request, request_outcome(&request), args),
-        ),
+        Ok(request) if request.status.is_terminal() || request.peer_interrupted() => {
+            json_result(&lean_outcome(&request, request_outcome(&request), args))
+        }
         Ok(request) => {
-            let mut value = lean_outcome(&origin, &request, request_outcome(&request), args);
+            let mut value = lean_outcome(&request, request_outcome(&request), args);
             value["reason"] = json!("timeout");
             json_result(&value)
         }
@@ -5704,21 +5704,24 @@ fn report_view(request: &CollaborationRequest, args: &Value) -> Value {
     }
 }
 
+/// The conversation the host named on this `tools/call` (`_meta`), if any.
+/// Never the pane, `CODEX_THREAD_ID` or the process: those outlive a
+/// conversation (`/clear`, `/new`, a new TUI in the same pane).
+fn call_conversation_id() -> Option<String> {
+    CALLER_SESSION.try_with(Clone::clone).ok().flatten()
+}
+
 /// A requester's outcome as MCP returns it: compact envelope, and a reply
-/// body this session already received replaced by a note (`include_body` or
-/// `full` returns it again). `full` keeps the legacy record.
-fn lean_outcome(
-    origin: &CollaborationOrigin,
-    request: &CollaborationRequest,
-    mut value: Value,
-    args: &Value,
-) -> Value {
+/// body this conversation already received replaced by a note
+/// (`include_body` or `full` returns it again). `full` keeps the legacy
+/// record.
+fn lean_outcome(request: &CollaborationRequest, mut value: Value, args: &Value) -> Value {
     if args.get("full").and_then(Value::as_bool) == Some(true) {
         return value;
     }
     crate::mcp_reply_ledger::compact_outcome(&mut value, request);
     crate::mcp_reply_ledger::dedupe_reply(
-        &crate::mcp_reply_ledger::caller_key(origin),
+        call_conversation_id().as_deref(),
         request,
         &mut value,
         crate::mcp_reply_ledger::wants_body(args),
@@ -5726,12 +5729,8 @@ fn lean_outcome(
     value
 }
 
-fn lean_report_view(
-    origin: &CollaborationOrigin,
-    request: &CollaborationRequest,
-    args: &Value,
-) -> Value {
-    lean_outcome(origin, request, report_view(request, args), args)
+fn lean_report_view(request: &CollaborationRequest, args: &Value) -> Value {
+    lean_outcome(request, report_view(request, args), args)
 }
 
 #[cfg(test)]
@@ -6952,6 +6951,45 @@ mod tests {
         assert_eq!(tail["has_more"], false);
         assert!(tail["next_offset"].is_null());
         assert_eq!(tail["requests"][0]["body"], "original instructions");
+    }
+
+    #[tokio::test]
+    async fn a_call_without_a_conversation_id_always_gets_the_reply_body() {
+        let mut request = crate::collaboration_output::fixture();
+        request.id = "req_no_conversation_1".into();
+        request.status = RequestStatus::Completed;
+        request.reply = Some(tend::collaboration::CollaborationReply {
+            submission: None,
+            operator_approval: None,
+            report: None,
+            status: RequestStatus::Completed,
+            body: "reply for a pane-only caller".into(),
+            artifacts: vec![],
+            at: time::OffsetDateTime::UNIX_EPOCH,
+        });
+        // Outside a tools/call scope, and inside one with no `_meta` id.
+        for _ in 0..3 {
+            let value = lean_report_view(&request, &json!({}));
+            assert_eq!(value["reply"]["body"], "reply for a pane-only caller");
+        }
+        for _ in 0..3 {
+            let value = CALLER_SESSION
+                .scope(None, async { lean_report_view(&request, &json!({})) })
+                .await;
+            assert_eq!(value["reply"]["body"], "reply for a pane-only caller");
+            assert!(value["reply"].get("body_omitted").is_none());
+        }
+        // A named conversation does get the repeat note.
+        let named = || {
+            CALLER_SESSION.scope(Some("no-conversation-contrast".into()), async {
+                lean_report_view(&request, &json!({}))
+            })
+        };
+        assert_eq!(
+            named().await["reply"]["body"],
+            "reply for a pane-only caller"
+        );
+        assert!(named().await["reply"].get("body").is_none());
     }
 
     #[test]
