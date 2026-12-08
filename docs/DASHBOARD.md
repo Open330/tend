@@ -434,6 +434,15 @@ queue answers `decision_queue_unchanged` without it, and the controller
 hands its callers the queue it kept. An older relay ignores the token and
 sends the queue, which is then not kept.
 
+Those readers poll on their own clocks, so the connection also shares
+reads among them: a page read within the last 10 seconds answers further
+reads of that page, and a read of a page already in flight is joined
+rather than sent again. Any sign the host's queue may have changed ends
+that at once: a mailbox revision, an agent transition, a changed snapshot,
+or a command sent to that host that is not a read. Review items have no
+change signal of their own, so a new one can show up up to 10 seconds
+late.
+
 A question on a **control-mode** Fleet host can be answered from the page:
 tend reads the request back from that host and answers only if it is
 addressed to the operator console (otherwise a Fleet reply would be sent as
