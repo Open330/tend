@@ -26,6 +26,7 @@ mod init;
 mod interactive_child;
 mod logs;
 mod mcp;
+mod mcp_guide_memo;
 mod mcp_output;
 mod mcp_reload;
 mod mcp_reply_ledger;

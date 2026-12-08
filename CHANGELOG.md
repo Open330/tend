@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `tools/list` is about a third smaller (30,053 → 20,184 bytes, −33%). Codex sends the whole list with every model request, so tool and parameter descriptions are cut to the calling contract, and the advertised `task_contract`/`report` schemas drop length and pattern limits the daemon checks itself. `tend_request_attention` no longer advertises the derived `thread_id`/`workspace_id`/`work_id`/`run_id` (still accepted), which a skipped branch had left listed. A test holds the list under 21,000 bytes.
+- A repeat `tend_guide` in the same conversation returns only the live room state when the guardrails are unchanged (`static_guide.unchanged`); `refresh=true` returns the full guide. One Codex session had read the ~6.5 KB guide 92 times.
+
 ## [0.10.65] - 2026-12-08
 
 ### Security
