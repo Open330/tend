@@ -65,6 +65,7 @@ pub(super) fn summary(item: &Value, lane: &str) -> Value {
             .map(|s| json!({"name": s["name"], "state": s["state"]}))
             .collect::<Vec<_>>(),
         "since": item["since"],
+        "shown_time": item["shown_time"],
         "revision": item["revision"],
         "review_key": item["review_key"],
         "reviewed": item["reviewed"],
@@ -251,5 +252,29 @@ fn assert_named_facts(recorded: &Value) {
         ids(&marks, "needs_you").len(),
         2,
         "the uncovered cap and the question"
+    );
+    assert_finished_facts(&case("finished folds by the last turn"));
+}
+
+/// Every unit's state was re-entered by a hook at the same minute: the
+/// last turn, not that refresh, labels and orders Finished.
+fn assert_finished_facts(folds: &Value) {
+    assert_eq!(
+        folds["lanes"]["finished"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|u| u["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "agent:mba:fresh",
+            "agent:mba:days",
+            "agent:mba:unprompted",
+            "agent:mba:weeks"
+        ]
+    );
+    assert_eq!(
+        folds["lanes"]["finished"][0]["shown_time"],
+        "2026-11-16T07:30:00Z"
     );
 }

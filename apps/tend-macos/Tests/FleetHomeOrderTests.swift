@@ -10,8 +10,10 @@ private func date(_ text: String) -> Date {
     TendUsageTimestamp.parse(text)!
 }
 
-private func unit(_ id: String, _ lane: FleetLane, since: String?, lastChange: String? = nil, repo: String? = nil) -> FleetWork {
-    FleetWork(
+private func unit(
+    _ id: String, _ lane: FleetLane, since: String?, lastChange: String? = nil, lastTurn: String? = nil, repo: String? = nil
+) -> FleetWork {
+    var work = FleetWork(
         source: .agent(id),
         title: id,
         repo: repo,
@@ -24,6 +26,8 @@ private func unit(_ id: String, _ lane: FleetLane, since: String?, lastChange: S
         handledLimit: false,
         lastChange: lastChange.map(date)
     )
+    work.lastTurn = lastTurn.map(date)
+    return work
 }
 
 private func question(_ id: String, at createdAt: String, system: Bool = false) throws -> FleetDecision {
@@ -77,6 +81,21 @@ private func question(_ id: String, at createdAt: String, system: Bool = false) 
         unit("this-morning", .finished, since: "2026-11-08T06:00:00Z"),
     ]
     #expect(works.sorted(by: FleetBoard.order).map(\.title) == ["just-now", "this-morning", "yesterday", "unknown"])
+}
+
+@Test func finishedOrdersByTheLastTurnItShowsNotAHookRefresh() {
+    // "refreshed" last turned three hours ago, but a hook re-entered its
+    // state a minute ago; it reads "3h ago" and sorts that way too.
+    let works = [
+        unit("refreshed", .finished, since: "2026-11-08T08:59:00Z", lastChange: "2026-11-08T08:59:00Z",
+             lastTurn: "2026-11-08T06:00:00Z"),
+        unit("recent", .finished, since: "2026-11-08T08:30:00Z", lastChange: "2026-11-08T08:30:00Z",
+             lastTurn: "2026-11-08T08:30:00Z"),
+        unit("legacy", .finished, since: "2026-11-08T07:00:00Z", lastChange: "2026-11-08T07:00:00Z"),
+    ]
+    let sorted = works.sorted(by: FleetBoard.order)
+    #expect(sorted.map(\.title) == ["recent", "legacy", "refreshed"])
+    #expect(sorted.map { FleetBoard.sortTime($0) } == sorted.map { FleetBoard.shownTime($0) ?? .distantPast })
 }
 
 @Test func decisionsAndWaitingUnitsInterleaveByWait() throws {

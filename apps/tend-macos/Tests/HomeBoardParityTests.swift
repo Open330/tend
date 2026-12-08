@@ -80,6 +80,7 @@ private func summary(_ work: FleetWork, reviewed: Set<String>, now: Date) -> [St
         "focus": focus,
         "stages": work.stages.map { ["name": $0.name, "state": stageState($0.state)] },
         "since": stamp(work.since),
+        "shown_time": stamp(FleetBoard.shownTime(work)),
         "revision": work.revision,
         "review_key": FleetBoard.reviewKey(work),
         "reviewed": work.lane == .finished && marks.hides(work),

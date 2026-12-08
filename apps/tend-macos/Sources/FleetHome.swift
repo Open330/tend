@@ -406,8 +406,8 @@ enum FleetBoard {
 
     /// Lanes in board order (Your turn, In progress, Finished). Your turn
     /// waits longest first, by when the unit started waiting; In progress
-    /// and Finished show the latest change first, which for Finished is when
-    /// it finished.
+    /// shows the latest change first, Finished the latest finish (its last
+    /// turn), the same time each card shows.
     static func order(_ lhs: FleetWork, _ rhs: FleetWork) -> Bool {
         if lhs.lane != rhs.lane { return lhs.lane.rawValue < rhs.lane.rawValue }
         let left = sortTime(lhs)
@@ -416,11 +416,10 @@ enum FleetBoard {
         return lhs.id < rhs.id
     }
 
-    /// The moment a unit is ordered by in its lane: when it started waiting
-    /// in Your turn, its latest change elsewhere. Unknown sorts as oldest.
+    /// The moment a unit is ordered by in its lane: the time its card shows
+    /// (`shownTime`, tendd's `Unit::shown_time`). Unknown sorts as oldest.
     static func sortTime(_ work: FleetWork) -> Date {
-        let time = work.lane == .needsYou ? work.since : (work.lastChange ?? work.since)
-        return time ?? .distantPast
+        shownTime(work) ?? .distantPast
     }
 
     // MARK: - Managed Work
