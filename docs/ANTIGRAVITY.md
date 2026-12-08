@@ -329,7 +329,9 @@ session already works in — so every agy Tend launches carries
 shows the menu. `--settings` is per session and never saved: agy's own
 `settings.json` trusted list is left as it was. A caller's own inline
 `--settings` object gets the folder merged into its `trustedWorkspaces`; a
-settings *file* is left alone.
+settings *file* is left alone. On Windows Tend does not add it (PowerShell can
+mangle an inline JSON argument, which would stop agy from starting at all),
+so there the menu stays the person's, as below.
 
 An agy started outside Tend can still show the menu. Tend never types into
 it; the screen manifest marks the pane as waiting and Tend names the gate

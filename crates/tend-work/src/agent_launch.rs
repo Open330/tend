@@ -2128,6 +2128,13 @@ fn agy_read_only(options: &[String]) -> bool {
 /// gets the directory merged into its `trustedWorkspaces`; a settings file
 /// is left alone.
 fn agy_trust_options(options: &[String], cwd: &Path) -> Vec<String> {
+    // PowerShell (Windows' launch shell) can strip the inner quotes of an
+    // inline JSON argument on its way to a native program, and agy would
+    // then fail to start rather than ask; there the menu stays the
+    // person's, named on Your turn.
+    if cfg!(windows) {
+        return options.to_vec();
+    }
     let mut dirs = vec![cwd.to_string_lossy().into_owned()];
     if let Ok(real) = tend::paths::canonicalize(cwd) {
         let real = real.to_string_lossy().into_owned();
@@ -2140,7 +2147,9 @@ fn agy_trust_options(options: &[String], cwd: &Path) -> Vec<String> {
         .position(|arg| arg == "--")
         .unwrap_or(options.len());
     let mut out = options.to_vec();
-    let existing = out[..flags].iter().position(|arg| {
+    // Go's flag package keeps the last value given, so the last one is the
+    // one to extend.
+    let existing = out[..flags].iter().rposition(|arg| {
         arg == "--settings"
             || arg == "-settings"
             || arg.starts_with("--settings=")
@@ -4050,6 +4059,7 @@ os.execv({real:?}, [{real:?}] + args)
         assert_eq!(launch.args[0], "--dangerously-skip-permissions");
     }
 
+    #[cfg(unix)]
     #[test]
     fn agy_trusts_the_launch_directory_for_the_session_only() {
         let dir = tempfile::tempdir().unwrap();
@@ -4089,6 +4099,19 @@ os.execv({real:?}, [{real:?}] + args)
         let args = agy_trust_options(&[r#"--settings={"model":"m"}"#.into()], cwd);
         let value = args[0].strip_prefix("--settings=").unwrap();
         assert!(trusted(value).contains(&real.to_string_lossy().into_owned()));
+
+        // The last of several settings is the one agy keeps.
+        let args = agy_trust_options(
+            &[
+                "--settings".into(),
+                "{}".into(),
+                "--settings".into(),
+                r#"{"model":"m"}"#.into(),
+            ],
+            cwd,
+        );
+        assert_eq!(args[1], "{}");
+        assert!(trusted(&args[3]).contains(&real.to_string_lossy().into_owned()));
 
         // A settings file is the caller's own; it is left as given.
         let args = agy_trust_options(&["--settings".into(), "/x/settings.json".into()], cwd);
