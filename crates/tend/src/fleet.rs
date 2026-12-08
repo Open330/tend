@@ -695,6 +695,11 @@ pub enum RelayRequest {
     DecisionQueue {
         request_id: String,
         limit: usize,
+        /// The token of the queue the controller already holds: a relay
+        /// that still reads the same queue answers `decision_queue_unchanged`
+        /// without it. An older relay ignores this and sends the queue.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        if_unchanged: Option<String>,
     },
     /// Read the diff bound to one of the relay host's review items.
     ReviewEvidenceDiff {
@@ -1307,6 +1312,13 @@ pub struct FleetCommandResult {
     /// The host's decision queue, for `decision_queue`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_queue: Option<Box<crate::decision_queue::PendingQueue>>,
+    /// The validator of the queue read (`decision_queue`), sent back as
+    /// `if_unchanged` on the next read of the same page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_queue_token: Option<String>,
+    /// The queue matched `if_unchanged`, so `decision_queue` was left out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub decision_queue_unchanged: bool,
     /// The owning daemon's preview, status or confirmation receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_finish: Option<serde_json::Value>,
@@ -1354,6 +1366,8 @@ impl FleetCommandResult {
     pub fn accepted(message: impl Into<String>) -> Self {
         Self {
             decision_queue: None,
+            decision_queue_token: None,
+            decision_queue_unchanged: false,
             task_finish: None,
             review_submission_check: None,
             review_dispose: None,
@@ -1400,6 +1414,27 @@ impl FleetCommandResult {
         Self {
             decision_queue: Some(Box::new(queue)),
             ..Self::accepted("decision queue")
+        }
+    }
+
+    /// A conditional queue read (`if_unchanged`): the queue and its token,
+    /// or only the token when it still matches what the controller holds.
+    #[must_use]
+    pub fn decision_queue_since(
+        queue: crate::decision_queue::PendingQueue,
+        if_unchanged: Option<&str>,
+    ) -> Self {
+        let token = crate::decision_queue::queue_token(&queue);
+        if token.is_some() && token.as_deref() == if_unchanged {
+            return Self {
+                decision_queue_token: token,
+                decision_queue_unchanged: true,
+                ..Self::accepted("decision queue unchanged")
+            };
+        }
+        Self {
+            decision_queue_token: token,
+            ..Self::decision_queue(queue)
         }
     }
 
@@ -1484,6 +1519,8 @@ impl FleetCommandResult {
     pub fn capture(capture: Option<String>) -> Self {
         Self {
             decision_queue: None,
+            decision_queue_token: None,
+            decision_queue_unchanged: false,
             task_finish: None,
             review_submission_check: None,
             review_dispose: None,
@@ -1521,6 +1558,8 @@ impl FleetCommandResult {
         let capture = raw_capture.map(sanitize_capture_text);
         Self {
             decision_queue: None,
+            decision_queue_token: None,
+            decision_queue_unchanged: false,
             task_finish: None,
             review_submission_check: None,
             review_dispose: None,
@@ -1556,6 +1595,8 @@ impl FleetCommandResult {
     pub fn sent(outcome: SendPromptOutcome) -> Self {
         Self {
             decision_queue: None,
+            decision_queue_token: None,
+            decision_queue_unchanged: false,
             task_finish: None,
             review_submission_check: None,
             review_dispose: None,
@@ -1591,6 +1632,8 @@ impl FleetCommandResult {
     pub fn window_capture(capture: FleetWindowCapture) -> Self {
         Self {
             decision_queue: None,
+            decision_queue_token: None,
+            decision_queue_unchanged: false,
             task_finish: None,
             review_submission_check: None,
             review_dispose: None,
@@ -1626,6 +1669,8 @@ impl FleetCommandResult {
     pub fn collaboration_request(request: CollaborationRequest) -> Self {
         Self {
             decision_queue: None,
+            decision_queue_token: None,
+            decision_queue_unchanged: false,
             task_finish: None,
             review_submission_check: None,
             review_dispose: None,
@@ -1681,6 +1726,8 @@ impl FleetCommandResult {
         sent.truncate(FLEET_MAILBOX_REQUEST_LIMIT);
         Self {
             decision_queue: None,
+            decision_queue_token: None,
+            decision_queue_unchanged: false,
             task_finish: None,
             review_submission_check: None,
             review_dispose: None,
@@ -1717,6 +1764,8 @@ impl FleetCommandResult {
     pub fn command(output: WorkCommandOutput) -> Self {
         Self {
             decision_queue: None,
+            decision_queue_token: None,
+            decision_queue_unchanged: false,
             task_finish: None,
             review_submission_check: None,
             review_dispose: None,
@@ -2980,5 +3029,68 @@ mod fleet_key_tests {
         assert_eq!(back.request_id(), "r3");
         assert_eq!(FleetKey::Up.bytes(), "\u{1b}[A");
         assert_eq!(FleetKey::Enter.bytes(), "\r");
+    }
+}
+
+#[cfg(test)]
+mod decision_queue_validator_tests {
+    use super::*;
+    use crate::decision_queue::{assemble_queue, queue_token};
+
+    #[test]
+    fn an_unchanged_queue_is_answered_with_its_token_only() {
+        let queue = assemble_queue(&[], &[], Vec::new(), 100);
+        let full = FleetCommandResult::decision_queue_since(queue.clone(), None);
+        let token = full.decision_queue_token.clone().expect("a token");
+        assert!(full.decision_queue.is_some() && !full.decision_queue_unchanged);
+
+        let again = FleetCommandResult::decision_queue_since(queue.clone(), Some(&token));
+        assert!(again.accepted && again.decision_queue_unchanged);
+        assert!(
+            again.decision_queue.is_none(),
+            "an unchanged queue is not resent"
+        );
+        assert_eq!(again.decision_queue_token.as_deref(), Some(token.as_str()));
+        let wire = serde_json::to_string(&again).unwrap();
+        assert!(wire.len() < 200, "an unchanged reply stays tiny: {wire}");
+
+        let mut changed = queue;
+        changed.unavailable.push("reviews".into());
+        let fresh = FleetCommandResult::decision_queue_since(changed.clone(), Some(&token));
+        assert!(!fresh.decision_queue_unchanged && fresh.decision_queue.is_some());
+        assert_ne!(fresh.decision_queue_token, Some(token));
+        assert_eq!(fresh.decision_queue_token, queue_token(&changed));
+    }
+
+    #[test]
+    fn decision_queue_requests_stay_readable_both_ways() {
+        // An older controller sends no token; an older relay reads a new
+        // request and ignores the token (and sends the whole queue).
+        let old: RelayRequest = serde_json::from_value(serde_json::json!({
+            "kind": "decision_queue", "request_id": "r1", "limit": 100,
+        }))
+        .unwrap();
+        assert!(matches!(
+            old,
+            RelayRequest::DecisionQueue {
+                if_unchanged: None,
+                limit: 100,
+                ..
+            }
+        ));
+        let new = RelayRequest::DecisionQueue {
+            request_id: "r2".into(),
+            limit: 100,
+            if_unchanged: Some("dq1:abc".into()),
+        };
+        let value = serde_json::to_value(&new).unwrap();
+        assert_eq!(value["if_unchanged"], "dq1:abc");
+        let plain = serde_json::to_value(RelayRequest::DecisionQueue {
+            request_id: "r3".into(),
+            limit: 100,
+            if_unchanged: None,
+        })
+        .unwrap();
+        assert!(plain.get("if_unchanged").is_none());
     }
 }

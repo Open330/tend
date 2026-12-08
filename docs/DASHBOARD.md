@@ -425,6 +425,15 @@ its waiting agents (from the Fleet snapshot); that mailbox read carries only
 the newest messages, so when it is full the section says older questions
 may be missing. A host that is not online is listed with its state.
 
+Polling readers (every Home, `/api/decisions`, the push sender and the Mac
+app) all read a remote queue through the host's one relay connection.
+That connection keeps the last queue it read for each page size with the
+token the relay sent (`decision_queue_token`, a hash of the queue's JSON)
+and sends it back as `if_unchanged`; a relay that still reads the same
+queue answers `decision_queue_unchanged` without it, and the controller
+hands its callers the queue it kept. An older relay ignores the token and
+sends the queue, which is then not kept.
+
 A question on a **control-mode** Fleet host can be answered from the page:
 tend reads the request back from that host and answers only if it is
 addressed to the operator console (otherwise a Fleet reply would be sent as

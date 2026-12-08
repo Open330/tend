@@ -497,16 +497,25 @@ async fn handle_request(
                 result: Box::new(FleetCommandResult::worktrees(rows)),
             })
         }
-        RelayRequest::DecisionQueue { request_id, limit } => {
+        RelayRequest::DecisionQueue {
+            request_id,
+            limit,
+            if_unchanged,
+        } => {
             // As this host's operator console: the controller asking holds
             // the operator's Fleet control.
             let queue = client
                 .decision_queue(&tend::decision_queue::operator_origin(), limit)
                 .await
                 .context("reading the decision queue")?;
+            // A controller polling an unchanged queue gets its token back,
+            // not the whole queue again.
             Ok(RelayFrame::Result {
                 request_id,
-                result: Box::new(FleetCommandResult::decision_queue(queue)),
+                result: Box::new(FleetCommandResult::decision_queue_since(
+                    queue,
+                    if_unchanged.as_deref(),
+                )),
             })
         }
         RelayRequest::DecisionHistory {
