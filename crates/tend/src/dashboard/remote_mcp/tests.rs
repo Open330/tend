@@ -2824,3 +2824,100 @@ async fn without_follow_ups_a_waiting_agent_says_why() {
     .await;
     assert!(refused.to_string().contains("only in its own terminal"));
 }
+
+/// The tool names one connection sees on every protocol path: after a
+/// legacy `initialize` at each version (then `tools/list` carrying that
+/// version), and on the modern stateless path (`server/discover`, then
+/// `tools/list`). Every path must list the same tools.
+async fn tool_names_on_every_path(app: &Router, token: &str) -> Vec<String> {
+    let names = |reply: &Reply| -> Vec<String> {
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+        reply.json()["result"]["tools"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no tools: {}", reply.text))
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let mut seen = Vec::new();
+    for version in super::tools::PROTOCOL_VERSIONS {
+        let init = rpc(
+            app,
+            token,
+            "initialize",
+            json!({"protocolVersion": version}),
+        )
+        .await;
+        assert_eq!(init.json()["result"]["protocolVersion"], version);
+        let body = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}});
+        let reply = send(
+            app,
+            Request::post("/mcp")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("mcp-protocol-version", version)
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await;
+        seen.push((version.to_owned(), names(&reply)));
+    }
+    let discover = modern(app, token, "server/discover", json!({}), &[]).await;
+    assert_eq!(discover.status, StatusCode::OK, "{}", discover.text);
+    let reply = modern(app, token, "tools/list", json!({}), &[]).await;
+    seen.push(("2026-07-28".to_owned(), names(&reply)));
+    let first = seen[0].1.clone();
+    for (version, names) in &seen {
+        assert_eq!(names, &first, "{version} lists other tools");
+    }
+    first
+}
+
+/// A client that does not see `list_work_options`, `send_followup` or
+/// `get_followup` is not being refused them by the server: with `operate`
+/// and `allow_session_followup` every protocol path lists all three (a
+/// client like `ChatGPT` caches the list it read when it connected).
+#[tokio::test]
+async fn every_protocol_path_lists_the_same_tools_per_scope_and_switch() {
+    const NEWER: [&str; 3] = ["list_work_options", "send_followup", "get_followup"];
+    let dir = tempfile::tempdir().unwrap();
+    let has = |names: &[String], name: &str| names.iter().any(|n| n == name);
+
+    let (state, _) = followup_state(true, dir.path().join("on.ndjson")).await;
+    let app = router(state);
+    let operate = tool_names_on_every_path(&app, &connect(&app, "", "operate").await).await;
+    for name in NEWER {
+        assert!(has(&operate, name), "{name} missing: {operate:?}");
+    }
+    assert_eq!(
+        operate.len(),
+        super::tools::list(crate::dashboard::devices::Scope::Operate, true).len()
+    );
+    // Read and decide see none of the operate tools, follow-ups or not.
+    let read = tool_names_on_every_path(&app, &connect(&app, "read", "read").await).await;
+    let decide = tool_names_on_every_path(&app, &connect(&app, "", "decide").await).await;
+    for name in NEWER
+        .iter()
+        .chain(&["start_work", "capture_agent", "mark_reviewed"])
+    {
+        assert!(!has(&read, name), "read lists {name}");
+        assert!(!has(&decide, name), "decide lists {name}");
+    }
+    assert!(!has(&read, "answer_decision"));
+    assert!(has(&decide, "answer_decision"));
+    for name in ["get_home", "list_decisions", "get_decision", "list_hosts"] {
+        assert!(has(&read, name) && has(&decide, name), "{name}");
+    }
+
+    // The switch off hides only the two follow-up tools.
+    let (state, _) = followup_state(false, dir.path().join("off.ndjson")).await;
+    let app = router(state);
+    let off = tool_names_on_every_path(&app, &connect(&app, "", "operate").await).await;
+    let expected: Vec<String> = operate
+        .iter()
+        .filter(|name| !name.ends_with("_followup"))
+        .cloned()
+        .collect();
+    assert_eq!(off, expected);
+    assert!(has(&off, "list_work_options"));
+}

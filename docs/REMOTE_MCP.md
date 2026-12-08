@@ -368,6 +368,7 @@ The app asks before it calls a tool that changes something.
 | A client gets `401` on every call | Its access ended (Removed, 30 days unused, or 90 days) or the dashboard token was rotated with no refresh left. Connect again and approve again. |
 | Calls fail behind Cloudflare with `403` or error 1010 | A bot rule is answering for the origin. Skip Bot Fight Mode and browser integrity checks for `/mcp`, `/oauth/` and `/.well-known/oauth-` (cloud apps use plain HTTP clients). |
 | `operate` tools say they need `operate` | The client was approved without the box ticked. **Remove** it and connect again, ticking it this time. **Limit** only narrows. |
+| New tools (e.g. after an upgrade) don't appear in ChatGPT | ChatGPT reads the tool list once, when the app is connected or refreshed, and keeps that copy; Tend's server is stateless and declares `listChanged: false`, so it has no open stream to announce a change on. In ChatGPT open **Settings ▸ Apps** (older versions: **Apps & Connectors** or **Connectors**; newer: **Plugins**), select Tend, and press **Refresh** on its page, then start a new chat (an open chat keeps its old list). If Refresh is missing in the desktop or mobile app, do it on chatgpt.com. If the tools are still missing, disconnect and connect again. On a Business or Enterprise workspace an admin refreshes it in the workspace's app settings (**Tool control ▸ Refresh**). The follow-up tools also need `operate` and `allow_session_followup`. |
 
 ## Revoking
 

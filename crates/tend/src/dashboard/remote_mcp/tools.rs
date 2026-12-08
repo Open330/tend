@@ -40,7 +40,7 @@ use tower::ServiceExt as _;
 
 /// Legacy protocol versions this server speaks (an `initialize` handshake,
 /// then requests), newest first.
-const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
+pub(super) const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 /// The modern revision: no handshake, each request carries its version in
 /// `params._meta` and the `MCP-Protocol-Version` header, and the server is
 /// stateless (`server/discover` describes it).
