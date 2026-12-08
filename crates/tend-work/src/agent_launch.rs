@@ -74,13 +74,23 @@ impl AgentProgram {
         prompt: Option<&str>,
         bypass: bool,
     ) -> NativeLaunch {
-        let mut args = if bypass {
+        let mut args = if self == Self::Antigravity {
+            // agy has no permission card Tend can answer: a prompt in its TUI
+            // just stalls the session. So every agy Tend starts runs with
+            // auto-approve, worker or not, except one started read-only
+            // (`--mode plan`): skip-permissions would override plan mode and
+            // let it write, and Tend's PreToolUse hook decides its tool calls
+            // instead (`tend hook agy`).
+            if agy_read_only(options) {
+                Vec::new()
+            } else {
+                vec!["--dangerously-skip-permissions".into()]
+            }
+        } else if bypass {
             match self {
-                Self::Claude | Self::Antigravity => {
-                    vec!["--dangerously-skip-permissions".into()]
-                }
+                Self::Claude => vec!["--dangerously-skip-permissions".into()],
                 Self::Codex => vec!["--yolo".into()],
-                Self::Opencode => Vec::new(),
+                Self::Antigravity | Self::Opencode => Vec::new(),
             }
         } else {
             Vec::new()
@@ -736,6 +746,7 @@ async fn launch_native(
         bypass,
         args.provider_permissions,
         routed.as_ref(),
+        &cwd,
     );
     let (cols, rows) = crossterm::terminal::size().unwrap_or((120, 40));
     // The one thing a native launch creates; not after an abandoned call.
@@ -1696,6 +1707,7 @@ fn start_once(
         request.bypass_permissions,
         provider_task,
         routed.as_ref(),
+        &cwd,
     );
     let mut launch_env = vec![("TEND_LAUNCH_ID", launch_id.as_str())];
     if provider_task {
@@ -2098,6 +2110,87 @@ fn starts_fresh(agent: AgentProgram, options: &[String]) -> bool {
     })
 }
 
+/// Whether agy launch options start the session read-only (`--mode plan`).
+fn agy_read_only(options: &[String]) -> bool {
+    let mut argv = vec!["agy".to_string()];
+    argv.extend(options.iter().cloned());
+    tend::adapters::antigravity_read_only::plan_mode(&argv)
+}
+
+/// agy options that trust the launch directory for this session only.
+///
+/// A start Tend makes in a directory is the person's grant to work there: a
+/// pane they opened, a Work they placed, a peer they asked for in a folder
+/// another session already works in. agy cannot know that and asks "Do you
+/// trust the contents of this project?" before anything else, a menu no one
+/// answers in an unattended pane. `--settings` is never saved, so agy's own
+/// trusted list is left as it was. A caller's own inline `--settings` object
+/// gets the directory merged into its `trustedWorkspaces`; a settings file
+/// is left alone.
+fn agy_trust_options(options: &[String], cwd: &Path) -> Vec<String> {
+    let mut dirs = vec![cwd.to_string_lossy().into_owned()];
+    if let Ok(real) = tend::paths::canonicalize(cwd) {
+        let real = real.to_string_lossy().into_owned();
+        if !dirs.contains(&real) {
+            dirs.push(real);
+        }
+    }
+    let flags = options
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(options.len());
+    let mut out = options.to_vec();
+    let existing = out[..flags].iter().position(|arg| {
+        arg == "--settings"
+            || arg == "-settings"
+            || arg.starts_with("--settings=")
+            || arg.starts_with("-settings=")
+    });
+    let trust = |mut value: serde_json::Value| -> Option<serde_json::Value> {
+        let object = value.as_object_mut()?;
+        let list = object
+            .entry("trustedWorkspaces")
+            .or_insert_with(|| serde_json::Value::Array(Vec::new()))
+            .as_array_mut()?;
+        for dir in &dirs {
+            if !list.iter().any(|known| known.as_str() == Some(dir)) {
+                list.push(dir.clone().into());
+            }
+        }
+        Some(value)
+    };
+    match existing {
+        None => {
+            let settings = trust(serde_json::json!({})).unwrap_or_default();
+            let mut args = vec!["--settings".to_string(), settings.to_string()];
+            args.extend(out);
+            args
+        }
+        Some(at) => {
+            let (inline, value_at) = match out[at].split_once('=') {
+                Some((_, value)) => (Some(value.to_string()), at),
+                None => (out.get(at + 1).cloned(), at + 1),
+            };
+            let merged = inline
+                .filter(|value| value.trim_start().starts_with('{'))
+                .and_then(|value| serde_json::from_str::<serde_json::Value>(&value).ok())
+                .and_then(trust);
+            if let Some(merged) = merged {
+                if value_at == at {
+                    let flag = out[at]
+                        .split_once('=')
+                        .map_or("--settings", |(f, _)| f)
+                        .to_string();
+                    out[at] = format!("{flag}={merged}");
+                } else {
+                    out[value_at] = merged.to_string();
+                }
+            }
+            out
+        }
+    }
+}
+
 fn permission_task_launch(
     agent: AgentProgram,
     options: &[String],
@@ -2105,7 +2198,15 @@ fn permission_task_launch(
     bypass: bool,
     provider_task: bool,
     routed: Option<&std::result::Result<tend::swap_api::RoutedLaunch, String>>,
+    cwd: &Path,
 ) -> NativeLaunch {
+    let trusted;
+    let options = if agent == AgentProgram::Antigravity {
+        trusted = agy_trust_options(options, cwd);
+        trusted.as_slice()
+    } else {
+        options
+    };
     let launch = agent.permission_launch(options, prompt, bypass);
     // Account/workspace config still applies. Launch-specific options that
     // may change Codex permissions stay with the normal local TUI.
@@ -3885,11 +3986,7 @@ os.execv({real:?}, [{real:?}] + args)
 
     #[test]
     fn automatic_workers_do_not_inject_bypass_flags() {
-        for program in [
-            AgentProgram::Codex,
-            AgentProgram::Claude,
-            AgentProgram::Antigravity,
-        ] {
+        for program in [AgentProgram::Codex, AgentProgram::Claude] {
             let launch = program.permission_launch(
                 &["--model".into(), "configured".into()],
                 Some("review"),
@@ -3918,6 +4015,89 @@ os.execv({real:?}, [{real:?}] + args)
                 .contains(&"--yolo".into()),
             "explicit provider options remain authoritative"
         );
+    }
+
+    #[test]
+    fn agy_auto_approves_unless_started_read_only() {
+        let worker = AgentProgram::Antigravity.permission_launch(
+            &["--model".into(), "configured".into()],
+            Some("fix it"),
+            false,
+        );
+        assert_eq!(worker.args[0], "--dangerously-skip-permissions");
+        for plan in [
+            vec!["--mode".to_string(), "plan".into()],
+            vec!["--mode=plan".to_string()],
+        ] {
+            for bypass in [false, true] {
+                let launch =
+                    AgentProgram::Antigravity.permission_launch(&plan, Some("review"), bypass);
+                assert!(
+                    !launch
+                        .args
+                        .contains(&"--dangerously-skip-permissions".into()),
+                    "plan mode stays read-only: {:?}",
+                    launch.args
+                );
+            }
+        }
+        // A prompt that only mentions plan mode is not plan mode.
+        let launch = AgentProgram::Antigravity.permission_launch(
+            &["--".into(), "--mode".into(), "plan".into()],
+            None,
+            false,
+        );
+        assert_eq!(launch.args[0], "--dangerously-skip-permissions");
+    }
+
+    #[test]
+    fn agy_trusts_the_launch_directory_for_the_session_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let real = tend::paths::canonicalize(cwd).unwrap();
+        let trusted = |value: &str| -> Vec<String> {
+            let value: serde_json::Value = serde_json::from_str(value).unwrap();
+            value["trustedWorkspaces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_string())
+                .collect()
+        };
+        let args = agy_trust_options(&["--mode".into(), "plan".into()], cwd);
+        assert_eq!(args[0], "--settings");
+        let list = trusted(&args[1]);
+        assert!(list.contains(&cwd.to_string_lossy().into_owned()));
+        assert!(list.contains(&real.to_string_lossy().into_owned()));
+        assert_eq!(&args[2..], ["--mode", "plan"]);
+
+        // A caller's inline settings keep their keys and gain the directory.
+        let args = agy_trust_options(
+            &[
+                "--settings".into(),
+                r#"{"model":"m","trustedWorkspaces":["/elsewhere"]}"#.into(),
+            ],
+            cwd,
+        );
+        assert_eq!(args.len(), 2);
+        let value: serde_json::Value = serde_json::from_str(&args[1]).unwrap();
+        assert_eq!(value["model"], "m");
+        let list = trusted(&args[1]);
+        assert_eq!(list[0], "/elsewhere");
+        assert!(list.contains(&real.to_string_lossy().into_owned()));
+
+        let args = agy_trust_options(&[r#"--settings={"model":"m"}"#.into()], cwd);
+        let value = args[0].strip_prefix("--settings=").unwrap();
+        assert!(trusted(value).contains(&real.to_string_lossy().into_owned()));
+
+        // A settings file is the caller's own; it is left as given.
+        let args = agy_trust_options(&["--settings".into(), "/x/settings.json".into()], cwd);
+        assert_eq!(args, ["--settings", "/x/settings.json"]);
+
+        // Settings after `--` belong to the prompt, not agy.
+        let args = agy_trust_options(&["--".into(), "--settings".into()], cwd);
+        assert_eq!(args[0], "--settings");
+        assert_eq!(&args[2..], ["--", "--settings"]);
     }
 
     #[test]
