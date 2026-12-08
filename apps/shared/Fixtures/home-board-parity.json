@@ -34,6 +34,7 @@
             "review_key": "home:416c3fa22d3063e1f033632b84dc332a41225daffd0a17926d74b440bbb8aeae",
             "reviewed": false,
             "revision": "mba:d|idle|2026-11-16T08:50:00Z",
+            "shown_time": "2026-11-16T08:50:00Z",
             "since": "2026-11-16T08:50:00Z",
             "source": {
               "host": "mba",
@@ -71,6 +72,7 @@
             "review_key": "home:3b9e09e8544a2d5c224f6ac3d196a4d316e6eab0e9e0839a592789588343b4b9",
             "reviewed": false,
             "revision": "mba:q|waiting_input|2026-11-16T08:55:00Z",
+            "shown_time": "2026-11-16T08:55:00Z",
             "since": "2026-11-16T08:55:00Z",
             "source": {
               "host": "mba",
@@ -108,6 +110,7 @@
             "review_key": "home:aaf58c46cd28115d3aee6c4e7091a0b9264e42cb1dbfa8e2b0eb8a3fd5e0658a",
             "reviewed": false,
             "revision": "mba:w|working|2026-11-16T08:58:00Z",
+            "shown_time": "2026-11-16T08:58:00Z",
             "since": "2026-11-16T08:58:00Z",
             "source": {
               "host": "mba",
@@ -143,6 +146,7 @@
             "review_key": "home:15ef8586cf96c2a9e12029406330d904c3c4291b7fa8ac9a32848aa083d4a42a",
             "reviewed": false,
             "revision": "mba:u|working|2026-11-15T20:00:00Z",
+            "shown_time": "2026-11-15T20:00:00Z",
             "since": "2026-11-15T20:00:00Z",
             "source": {
               "host": "mba",
@@ -198,6 +202,7 @@
             "review_key": "home:89156c49badaa68846c3a2d4f50ad4a87c69964924f68f403b5617ff067b2a37",
             "reviewed": false,
             "revision": "mba:i|idle|2026-11-16T08:40:00Z;mba:r|working|2026-11-16T08:59:00Z;gen:3;impl=done;review=running",
+            "shown_time": "2026-11-16T08:59:00Z",
             "since": "2026-11-16T08:59:00Z",
             "source": {
               "kind": "work",
@@ -254,6 +259,7 @@
             "review_key": "home:772c879e16326d888e6273903c7e97540459026a354e98228658da1ba7c5a4d9",
             "reviewed": false,
             "revision": "mba:orphan|idle|2026-11-16T08:30:00Z",
+            "shown_time": "2026-11-16T08:30:00Z",
             "since": "2026-11-16T08:30:00Z",
             "source": {
               "host": "mba",
@@ -294,6 +300,7 @@
             "review_key": "home:0c00bf9ac7366c8a8c83fcf3e7c283192b374100d226398525cb6ece4addaaee",
             "reviewed": false,
             "revision": "mba:lead|working|2026-11-16T08:57:00Z;mba:help|working|2026-11-16T08:58:00Z",
+            "shown_time": "2026-11-16T08:58:00Z",
             "since": "2026-11-16T08:57:00Z",
             "source": {
               "host": "mba",
@@ -346,6 +353,7 @@
             "review_key": "home:9563c1c803555ca96863c0be413ddeb76b1897a351ce949e611ae22b02a56282",
             "reviewed": false,
             "revision": "mba:same|idle|2026-11-16T08:45:00Z",
+            "shown_time": "2026-11-16T08:45:00Z",
             "since": "2026-11-16T08:45:00Z",
             "source": {
               "host": "mba",
@@ -384,6 +392,7 @@
             "review_key": "home:37052f1bb5bb7555e2ffdd9a61bf07f9f8c7b932839e19ff94624d71e4e65bae",
             "reviewed": false,
             "revision": "mini:same|working|2026-11-16T08:58:00Z",
+            "shown_time": "2026-11-16T08:58:00Z",
             "since": "2026-11-16T08:58:00Z",
             "source": {
               "host": "mini",
@@ -436,6 +445,7 @@
             "review_key": "home:ceb9a98fdc502f8d64b8c30674416c2d7cae695e3b7459927c5d68ddcc75d609",
             "reviewed": false,
             "revision": "mba:empty|idle|2026-11-16T08:43:00Z",
+            "shown_time": "2026-11-16T08:43:00Z",
             "since": "2026-11-16T08:43:00Z",
             "source": {
               "host": "mba",
@@ -471,6 +481,7 @@
             "review_key": "home:975c1a17dc2186e22ef2f840cee3a7a1fe8190e0bb4f4a5c2d8fa294cc316d45",
             "reviewed": false,
             "revision": "mba:note|idle|2026-11-16T08:42:00Z",
+            "shown_time": "2026-11-16T08:42:00Z",
             "since": "2026-11-16T08:42:00Z",
             "source": {
               "host": "mba",
@@ -506,6 +517,7 @@
             "review_key": "home:cbefe0057f3a78c7e0b55cf9ee7c43fab53358e9c10bdc7e959c82976edd70dc",
             "reviewed": false,
             "revision": "mba:peer|idle|2026-11-16T08:41:00Z",
+            "shown_time": "2026-11-16T08:41:00Z",
             "since": "2026-11-16T08:41:00Z",
             "source": {
               "host": "mba",
@@ -541,6 +553,7 @@
             "review_key": "home:a66aa465188dd743414be8e013b32dc357869f9fc8c3c0252eb31b8eb84ee2fe",
             "reviewed": false,
             "revision": "mba:p|idle|2026-11-16T08:40:00Z",
+            "shown_time": "2026-11-16T08:40:00Z",
             "since": "2026-11-16T08:40:00Z",
             "source": {
               "host": "mba",
@@ -595,6 +608,7 @@
             "review_key": "home:563eec5ce47214a8840a271c5a2b638c5fcc97de8f811c386d773416408b5055",
             "reviewed": false,
             "revision": "mba:changed|idle|2026-11-16T08:44:00Z",
+            "shown_time": "2026-11-16T08:44:00Z",
             "since": "2026-11-16T08:44:00Z",
             "source": {
               "host": "mba",
@@ -630,6 +644,7 @@
             "review_key": "home:830790619aeeca3676643a1e8318291efff4bdeffe716260a28b5fe9709ce621",
             "reviewed": true,
             "revision": "mba:seen|idle|2026-11-16T08:30:00Z",
+            "shown_time": "2026-11-16T08:30:00Z",
             "since": "2026-11-16T08:30:00Z",
             "source": {
               "host": "mba",
@@ -667,6 +682,7 @@
             "review_key": "home:de94f9609d1a6cd952f561764c9afe9ba54ab46d98ddf6334f66a805a5ea73bc",
             "reviewed": false,
             "revision": "mba:cap|idle|2026-11-16T08:20:00Z",
+            "shown_time": "2026-11-16T08:20:00Z",
             "since": "2026-11-16T08:20:00Z",
             "source": {
               "host": "mba",
@@ -702,6 +718,7 @@
             "review_key": "home:564a1b931ed376eae0860dd1bc5eef93c041d30578c077477e7eedc41556f292",
             "reviewed": false,
             "revision": "mba:ask|idle|2026-11-16T08:35:00Z",
+            "shown_time": "2026-11-16T08:35:00Z",
             "since": "2026-11-16T08:35:00Z",
             "source": {
               "host": "mba",
@@ -735,41 +752,6 @@
       "lanes": {
         "finished": [
           {
-            "age_group": "older",
-            "agents": [
-              "mba:days"
-            ],
-            "empty_session": false,
-            "focus": {
-              "agent": "mba:days",
-              "state": "idle"
-            },
-            "handled_limit": false,
-            "helpers": [],
-            "id": "agent:mba:days",
-            "lane": "finished",
-            "orphan_helper": false,
-            "probable_helper": false,
-            "repo": "tend",
-            "requested_by_person": true,
-            "review_key": "home:c5f825e94f5c10e45e1a41eecb8b20fd2b7f24ef0b3f8c3385dc5d8eae9b0283",
-            "reviewed": false,
-            "revision": "mba:days|idle|2026-11-16T08:59:00Z",
-            "since": "2026-11-16T08:59:00Z",
-            "source": {
-              "host": "mba",
-              "kind": "agent",
-              "session_id": "days"
-            },
-            "stages": [
-              {
-                "name": "claude",
-                "state": "done"
-              }
-            ],
-            "title": "Port the board"
-          },
-          {
             "age_group": "recent",
             "agents": [
               "mba:fresh"
@@ -790,6 +772,7 @@
             "review_key": "home:ddf93731fcdbd7d381659350246b248d7f5aa6be28a3c4acd12dc342f7b05ceb",
             "reviewed": false,
             "revision": "mba:fresh|idle|2026-11-16T08:59:00Z",
+            "shown_time": "2026-11-16T07:30:00Z",
             "since": "2026-11-16T08:59:00Z",
             "source": {
               "host": "mba",
@@ -803,6 +786,42 @@
               }
             ],
             "title": "Fix the toast"
+          },
+          {
+            "age_group": "older",
+            "agents": [
+              "mba:days"
+            ],
+            "empty_session": false,
+            "focus": {
+              "agent": "mba:days",
+              "state": "idle"
+            },
+            "handled_limit": false,
+            "helpers": [],
+            "id": "agent:mba:days",
+            "lane": "finished",
+            "orphan_helper": false,
+            "probable_helper": false,
+            "repo": "tend",
+            "requested_by_person": true,
+            "review_key": "home:c5f825e94f5c10e45e1a41eecb8b20fd2b7f24ef0b3f8c3385dc5d8eae9b0283",
+            "reviewed": false,
+            "revision": "mba:days|idle|2026-11-16T08:59:00Z",
+            "shown_time": "2026-11-13T07:30:00Z",
+            "since": "2026-11-16T08:59:00Z",
+            "source": {
+              "host": "mba",
+              "kind": "agent",
+              "session_id": "days"
+            },
+            "stages": [
+              {
+                "name": "claude",
+                "state": "done"
+              }
+            ],
+            "title": "Port the board"
           },
           {
             "age_group": "stale",
@@ -825,6 +844,7 @@
             "review_key": "home:3db82c1e73897b990d3b338c410b5e287930dbda6897f4771694b18001d7b516",
             "reviewed": false,
             "revision": "mba:unprompted|idle|2026-11-16T08:59:00Z",
+            "shown_time": "2026-11-05T00:00:00Z",
             "since": "2026-11-16T08:59:00Z",
             "source": {
               "host": "mba",
@@ -860,6 +880,7 @@
             "review_key": "home:9578c056088afbd097942dca9ff1a77b07d9e4b61da584abb0d02525aa27dbe2",
             "reviewed": false,
             "revision": "mba:weeks|idle|2026-11-16T08:59:00Z",
+            "shown_time": "2026-10-27T07:20:00Z",
             "since": "2026-11-16T08:59:00Z",
             "source": {
               "host": "mba",

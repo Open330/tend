@@ -66,7 +66,7 @@ extension FleetLane {
 }
 
 extension FleetBoard {
-    /// The timestamp shown on a Home card.
+    /// The timestamp shown on a Home card, and the one its lane orders it by.
     static func shownTime(_ work: FleetWork) -> Date? {
         switch work.lane {
         case .needsYou: work.since

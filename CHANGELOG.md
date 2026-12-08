@@ -19,6 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - macOS Home's Finished cards show when the work last turned, not when a hook last refreshed its state, matching the age group they're filed under.
 
+### Fixed
+- Home's Finished cards on iPhone and the web show when the work last turned, not when a hook last refreshed its state: an agent idle for hours no longer reads "15m ago". tendd's board labels, orders and ages Finished by the last turn (else the last change, else since), and Tend for Mac orders Finished the same way, so a lane's order matches the times it shows. Review on the Mac lists, scopes and labels results by the same time, as the web's Review does.
+
 ## [0.10.65] - 2026-12-08
 
 ### Security

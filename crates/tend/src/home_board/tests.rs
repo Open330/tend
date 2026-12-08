@@ -953,6 +953,78 @@ fn finished_folds_by_the_last_turn_and_its_header_counts_what_it_shows() {
 }
 
 #[test]
+fn finished_shows_and_orders_by_the_last_turn_not_a_hook_refresh() {
+    // "older" turned 3h ago but a hook re-entered its state a minute ago;
+    // "newer" turned 30m ago and has not been touched since.
+    let idle = |session: &str, pane: &str, turn: i64, entered: i64| {
+        json!({"agent_session_id": session, "kind": "claude_code", "pane": pane, "state": "idle",
+               "last_prompt": "fix toast", "last_response": "done",
+               "state_entered_at": at(entered),
+               "last_prompt_at": at(turn + 5), "last_response_at": at(turn)})
+    };
+    let b = board(BoardInput {
+        hosts: vec![host(
+            "mba",
+            true,
+            vec![idle("older", "%1", 180, 1), idle("newer", "%2", 30, 30)],
+            vec![],
+        )],
+        ..Default::default()
+    });
+    let finished = items(&b, "finished");
+    let order: Vec<_> = finished
+        .iter()
+        .map(|u| u["focus"]["session_id"].clone())
+        .collect();
+    assert_eq!(order, [json!("newer"), json!("older")]);
+    assert_eq!(finished[0]["shown_time"], json!(at(30)));
+    assert_eq!(finished[1]["shown_time"], json!(at(180)));
+    assert_eq!(finished[1]["last_change"], json!(at(1)));
+}
+
+#[test]
+fn finished_without_a_last_turn_falls_back_to_its_last_change() {
+    // No prompt, response or start time: nothing says when it last turned,
+    // so its state entry stands in, as on the Mac, for label, order and age.
+    let bare = |session: &str, pane: &str, entered: i64| {
+        json!({"agent_session_id": session, "kind": "claude_code", "pane": pane, "state": "idle",
+               "last_prompt": "fix toast", "state_entered_at": at(entered)})
+    };
+    let day = 24 * 60;
+    let b = board(BoardInput {
+        hosts: vec![host(
+            "mba",
+            true,
+            vec![bare("days", "%1", 3 * day), bare("fresh", "%2", 10)],
+            vec![],
+        )],
+        ..Default::default()
+    });
+    let finished = items(&b, "finished");
+    let row = |u: &Value| {
+        (
+            u["focus"]["session_id"].clone(),
+            u["last_turn"].clone(),
+            u["shown_time"].clone(),
+            u["age_group"].clone(),
+        )
+    };
+    assert_eq!(
+        finished.iter().map(row).collect::<Vec<_>>(),
+        [
+            (json!("fresh"), Value::Null, json!(at(10)), json!("recent")),
+            (
+                json!("days"),
+                Value::Null,
+                json!(at(3 * day)),
+                json!("older")
+            ),
+        ]
+    );
+    assert_eq!(b["counts"]["finished_older"], 1);
+}
+
+#[test]
 fn an_fyi_is_listed_apart_and_never_counted_as_your_turn() {
     let decisions = vec![json!({
         "alias": "mba", "local": true, "control": true, "decides_reviews": true,

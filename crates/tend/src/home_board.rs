@@ -45,8 +45,9 @@ enum AgeGroup {
 }
 
 impl AgeGroup {
-    fn of(last_turn: Option<OffsetDateTime>, now: OffsetDateTime) -> Self {
-        match last_turn.map(|at| now - at) {
+    /// By [`Unit::finished_time`], as Tend for Mac's `ageGroup` does.
+    fn of(finished: Option<OffsetDateTime>, now: OffsetDateTime) -> Self {
+        match finished.map(|at| now - at) {
             Some(age) if age > STALE_FINISH => Self::Stale,
             Some(age) if age > RECENT_FINISH => Self::Older,
             _ => Self::Recent,
@@ -867,6 +868,25 @@ struct Unit {
 }
 
 impl Unit {
+    /// When a Finished unit finished: its last turn, else (no turn known)
+    /// its last change, else since. What Finished labels, orders and ages
+    /// it by; not `last_change` first, which hooks refresh on agents idle
+    /// for days.
+    fn finished_time(&self) -> Option<OffsetDateTime> {
+        self.last_turn.or(self.last_change).or(self.since)
+    }
+
+    /// The moment a card shows and its lane orders it by: when it started
+    /// waiting in Your turn, its latest change in progress, when it
+    /// finished in Finished.
+    fn shown_time(&self) -> Option<OffsetDateTime> {
+        match self.lane {
+            Lane::NeedsYou => self.since,
+            Lane::Running => self.last_change.or(self.since),
+            Lane::Finished => self.finished_time(),
+        }
+    }
+
     fn project(&self) -> Option<&str> {
         non_empty(&self.source, "workspace").or(self.repo.as_deref())
     }
@@ -1854,11 +1874,7 @@ fn unit_json(
         .filter_map(|agent| approvals.get(agent.session()))
         .flat_map(|cards| cards.iter())
         .collect();
-    let shown = if unit.lane == Lane::NeedsYou {
-        unit.since
-    } else {
-        unit.last_change.or(unit.since)
-    };
+    let shown = unit.shown_time();
     let key = review_key(&unit.id, &unit.revision);
     let mut host_aliases: Vec<String> = Vec::new();
     let mut kinds: Vec<String> = Vec::new();
@@ -1926,8 +1942,8 @@ fn unit_json(
         "empty_session": unit.empty_session,
         // By the last turn, not the last state change.
         "last_turn": format_time(unit.last_turn),
-        "age_group": (unit.lane == Lane::Finished).then(|| AgeGroup::of(unit.last_turn, now).as_str()),
-        "recent": unit.lane != Lane::Finished || AgeGroup::of(unit.last_turn, now) == AgeGroup::Recent,
+        "age_group": (unit.lane == Lane::Finished).then(|| AgeGroup::of(unit.finished_time(), now).as_str()),
+        "recent": unit.lane != Lane::Finished || AgeGroup::of(unit.finished_time(), now) == AgeGroup::Recent,
         "revision": unit.revision,
         "review_key": key,
         "reviewed": is_reviewed,
@@ -2104,7 +2120,7 @@ fn counts_json(
         {
             continue;
         }
-        match AgeGroup::of(unit.last_turn, now) {
+        match AgeGroup::of(unit.finished_time(), now) {
             AgeGroup::Recent => shown += 1,
             AgeGroup::Older => older += 1,
             AgeGroup::Stale => stale += 1,
@@ -2340,13 +2356,7 @@ pub fn draft(input: &BoardInput) -> BoardDraft<'_> {
         unit.empty_session = unit.helpers.is_empty() && is_empty_agent(agents[i].agent);
         units.push(unit);
     }
-    let sort_time = |u: &Unit| {
-        if u.lane == Lane::NeedsYou {
-            u.since
-        } else {
-            u.last_change.or(u.since)
-        }
-    };
+    let sort_time = Unit::shown_time;
     units.sort_by(|a, b| {
         a.lane.cmp(&b.lane).then_with(|| {
             let (ta, tb) = (sort_time(a), sort_time(b));

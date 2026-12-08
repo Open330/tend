@@ -663,6 +663,26 @@ private func claimed(from session: String, label: String = "claude@%1") -> Strin
     #expect(FleetBoard.reviewQueue(works, marks: marks, scope: .all, now: now).map { $0.focus?.id } == [old.id])
 }
 
+@Test func theReviewQueueScopesAndOrdersByTheLastTurnNotAHookRefresh() throws {
+    // Review lists what Finished shows (and the web's Review does): a hook
+    // re-entering a two-day-old result's state does not bring it into today.
+    let now = try #require(TendUsageTimestamp.parse("2026-11-09T12:00:00Z"))
+    func finished(_ id: String, turn: String, entered: String) throws -> TendHostedAgent {
+        TendHostedAgent(host: host, agent: try agent([
+            "state": "idle", "last_prompt": "Fix the README", "last_response": "Done.",
+            "last_prompt_at": turn, "last_response_at": turn, "state_entered_at": entered,
+        ], id: id), pane: nil)
+    }
+    let refreshed = try finished("refreshed", turn: "2026-11-07T11:00:00Z", entered: "2026-11-09T11:45:00Z")
+    let recent = try finished("recent", turn: "2026-11-09T10:00:00Z", entered: "2026-11-09T10:00:00Z")
+    let works = FleetBoard.works(groups: [], agents: [refreshed, recent], now: now)
+
+    let day = FleetBoard.reviewQueue(works, marks: FleetReviewMarks(), scope: .day, now: now)
+    #expect(day.map { $0.focus?.id } == [recent.id])
+    let all = FleetBoard.reviewQueue(works, marks: FleetReviewMarks(), scope: .all, now: now)
+    #expect(all.map { $0.focus?.id } == [recent.id, refreshed.id])
+}
+
 @Test func theDaemonsPromptOriginDecidesWhoAskedBeforeAnyTextGuess() throws {
     let now = try #require(TendUsageTimestamp.parse("2026-11-09T12:00:00Z"))
     func finished(_ id: String, prompt: String, origin: String?) throws -> TendHostedAgent {

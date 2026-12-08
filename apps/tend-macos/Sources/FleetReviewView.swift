@@ -282,7 +282,7 @@ struct FleetReviewDetail: View {
                     if !work.helpers.isEmpty {
                         Label("\(work.helpers.count)", systemImage: "person.2")
                     }
-                    if let changed = work.lastChange ?? work.since {
+                    if let changed = work.finishedTime {
                         Text("·")
                         Text(changed, format: .relative(presentation: .numeric, unitsStyle: .abbreviated))
                             .monospacedDigit()
@@ -582,7 +582,7 @@ private struct FleetReviewInbox: View {
                     .font(TendType.body.weight(.medium))
                     .lineLimit(1)
                 Spacer(minLength: 4)
-                if let changed = work.lastChange ?? work.since {
+                if let changed = work.finishedTime {
                     Text(changed, format: .relative(presentation: .numeric, unitsStyle: .abbreviated))
                         .font(TendType.meta)
                         .foregroundStyle(.tertiary)
@@ -757,7 +757,7 @@ private struct FleetReviewDigest: View {
                         .lineLimit(expandedID == work.id ? nil : 1)
                 }
                 Spacer(minLength: 6)
-                if let changed = work.lastChange ?? work.since {
+                if let changed = work.finishedTime {
                     Text(changed, format: .relative(presentation: .numeric, unitsStyle: .abbreviated))
                         .font(TendType.meta)
                         .foregroundStyle(.tertiary)
