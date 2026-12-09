@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Collaboration requests that open a new tendd connection (`tend watch`, `tend msg`, peers, a fresh MCP call) no longer take about a second on macOS hosts with many Workers. Every participant discovery re-verifies each live Worker's launch fence, and each check read the whole process table with `ps` up to three times plus a `ps -p` for the start time, so a dozen Workers cost ~40 process spawns per request. The checks now share one process-table read and one start-time read: verifying 10 Worker fences went from ~1.05 s to ~63 ms with the same results.
+
 ### Changed
 - A Fleet host's decision queue is read far less often. Every Home, `/api/decisions`, the push sender and the Mac app read it on their own clocks, and each read went to the host (one host measured ~22 reads a minute at 46–67 KB). The controller's relay connection now answers a page read within the last 10 seconds from that read and lets concurrent reads of a page share the one in flight; a mailbox revision, an agent transition, a changed snapshot or a write command to that host ends the reuse at once. In the observed caller mix the host is read 47 times instead of 151 in five quiet minutes. Review items have no change signal over Fleet, so a new one can appear up to 10 seconds later.
 
