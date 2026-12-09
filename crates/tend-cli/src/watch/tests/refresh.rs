@@ -1428,3 +1428,60 @@ async fn full_history_widens_pages_only_after_budget_acknowledgement() {
         server.await.unwrap();
     }
 }
+
+/// The background startup read fills a hidden mailbox's badges, but never
+/// replaces a mailbox the operator loaded (or opened) while it was in flight.
+#[test]
+fn startup_mailbox_fills_hidden_badges_without_overwriting_later_loads() {
+    let mut human = collab_request("%2");
+    human.to = Participant::console(human.from.room.clone());
+    let origin = CollaborationOrigin {
+        exact_session: false,
+        pane: "%1".into(),
+        socket: Some("default".into()),
+        console: true,
+        agent_session_id: None,
+    };
+    let room = RoomContext {
+        current: human.to.clone(),
+        peers: vec![human.from.clone()],
+        unread: 1,
+        unread_replies: 0,
+    };
+    let startup = |human: &CollaborationRequest| super::super::collaboration::StartupMailbox {
+        hello: None,
+        origin: origin.clone(),
+        room: Ok(room.clone()),
+        human: Ok(vec![human.clone()]),
+    };
+    let fresh = || {
+        let mut app = collab_app("%2");
+        app.apply_screen(WatchScreen::Board);
+        app.collaboration = WatchCollaboration {
+            origin: Some(origin.clone()),
+            ..WatchCollaboration::default()
+        };
+        app
+    };
+
+    let mut app = fresh();
+    apply_startup_mailbox(&mut app, startup(&human));
+    assert_eq!(app.collaboration.human, vec![human.clone()]);
+    assert_eq!(
+        app.collaboration.room.as_ref().map(|room| room.unread),
+        Some(1)
+    );
+
+    let mut opened = fresh();
+    opened.collaboration_mailbox.open = true;
+    apply_startup_mailbox(&mut opened, startup(&human));
+    assert!(
+        opened.collaboration.room.is_none(),
+        "an open mailbox loads its own history"
+    );
+
+    let mut loaded = fresh();
+    loaded.collaboration.room = Some(room.clone());
+    apply_startup_mailbox(&mut loaded, startup(&human));
+    assert!(loaded.collaboration.human.is_empty(), "a newer load wins");
+}

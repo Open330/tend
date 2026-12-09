@@ -1,32 +1,32 @@
 use super::{
-    append_human_interaction, apply_outcome_to_app, apply_rename, ask_revision_updates,
-    board_message_stale, board_screen, board_window, build_watch_topology, capture_tmux_window,
-    clamp_active_message_skill, clamp_collaboration_mailbox, collab_screen, create_window,
-    disable_raw_mode, dispatch_quick_action, drain_pending_events, enable_raw_mode, execute,
-    finish_board_message, finish_rename, focus_active_message_skill, handle_event, icons_unicode,
-    io, is_ask_running, is_many_pane, mpsc, open_preview_for, open_watch_collaboration_composer,
-    open_watch_collaboration_mailbox, open_work_up_window, pane_capture_target,
-    pane_work_display_name, pane_work_group_key, persist_watch_collab_layout,
+    append_human_interaction, apply_outcome_to_app, apply_rename, apply_startup_mailbox,
+    ask_revision_updates, board_message_stale, board_screen, board_window, build_watch_topology,
+    capture_tmux_window, clamp_active_message_skill, clamp_collaboration_mailbox, collab_screen,
+    create_window, disable_raw_mode, dispatch_quick_action, drain_pending_events, enable_raw_mode,
+    execute, finish_board_message, finish_rename, focus_active_message_skill, handle_event,
+    icons_unicode, io, is_ask_running, is_many_pane, mpsc, open_preview_for,
+    open_watch_collaboration_composer, open_watch_collaboration_mailbox, open_work_up_window,
+    pane_capture_target, pane_work_display_name, pane_work_group_key, persist_watch_collab_layout,
     persist_watch_collaboration_defaults, persist_watch_inspector_split, persist_watch_sort,
-    persist_watch_value, probe_version_skew, refresh_ask_entries, refresh_board_collaboration,
-    refresh_fleet_collaboration, refresh_selected_collaboration_detail,
-    refresh_watch_collaboration, refuse_busy, remove_message_skill, render,
-    restart_daemon_from_watch, run_watch_collaboration_composer, selected_move_target,
-    session_group_key, short_collaboration_request_id, start_quick_in_background,
-    sync_collab_screen_from_cache, take_finished_quick, toggle_collaboration_mark,
-    upsert_message_skill, visible_ask_entries, watch_collaboration_origin, Action, ActionOutcome,
-    Agent, AgentKind, AgentState, App, AskComposer, BTreeMap, Backend, BackendEndpoint,
-    BoardPending, CapturedPane, CapturedWindow, Client, CollaborationMailboxTab, ConfirmAction,
-    CrosstermBackend, DaemonError, DisableBracketedPaste, DisableMouseCapture, Duration,
-    EnableBracketedPaste, EnableMouseCapture, EnterAlternateScreen, Event, Future, HashMap,
-    HintLevel, HumanInteractionKind, LeaveAlternateScreen, MissedTickBehavior, OffsetDateTime,
-    PaneInfo, PathBuf, PreviewContent, PreviewMode, PreviewState, QuickAction, RealEffects, Result,
-    RuntimeError, SessionActivity, SessionInfo, SortContext, Stdout, Terminal, WatchConfig,
-    WatchLayout, WatchOpenTarget, WatchRow, WatchScreen, WatchView, WindowKey, WorkComposer,
-    WorkRow, BOARD_COLLAB_INTERVAL, BOARD_REFRESH_INTERVAL, BOARD_STATS_INTERVAL,
-    BOARD_WORKERS_INTERVAL, BOARD_WORKER_IDLE_SECS, IDLE_REDRAW_INTERVAL, INPUT_POLL,
-    OUTCOME_CAPACITY, POLL_INTERVAL, STREAMING_FALLBACK_INTERVAL, SWARM_REDRAW_INTERVAL,
-    TREE_REDRAW_INTERVAL, WAKE_CAPACITY, WINDOW_CAPTURE_INTERVAL,
+    persist_watch_value, probe_version_skew, read_startup_mailbox, refresh_ask_entries,
+    refresh_board_collaboration, refresh_fleet_collaboration,
+    refresh_selected_collaboration_detail, refresh_watch_collaboration, refuse_busy,
+    remove_message_skill, render, restart_daemon_from_watch, run_watch_collaboration_composer,
+    selected_move_target, session_group_key, short_collaboration_request_id,
+    start_quick_in_background, sync_collab_screen_from_cache, take_finished_quick,
+    toggle_collaboration_mark, upsert_message_skill, visible_ask_entries,
+    watch_collaboration_origin, Action, ActionOutcome, Agent, AgentKind, AgentState, App,
+    AskComposer, BTreeMap, Backend, BackendEndpoint, BoardPending, CapturedPane, CapturedWindow,
+    Client, CollaborationMailboxTab, ConfirmAction, CrosstermBackend, DaemonError,
+    DisableBracketedPaste, DisableMouseCapture, Duration, EnableBracketedPaste, EnableMouseCapture,
+    EnterAlternateScreen, Event, Future, HashMap, HintLevel, HumanInteractionKind,
+    LeaveAlternateScreen, MissedTickBehavior, OffsetDateTime, PaneInfo, PathBuf, PreviewContent,
+    PreviewMode, PreviewState, QuickAction, RealEffects, Result, RuntimeError, SessionActivity,
+    SessionInfo, SortContext, Stdout, Terminal, WatchConfig, WatchLayout, WatchOpenTarget,
+    WatchRow, WatchScreen, WatchView, WindowKey, WorkComposer, WorkRow, BOARD_COLLAB_INTERVAL,
+    BOARD_REFRESH_INTERVAL, BOARD_STATS_INTERVAL, BOARD_WORKERS_INTERVAL, BOARD_WORKER_IDLE_SECS,
+    IDLE_REDRAW_INTERVAL, INPUT_POLL, OUTCOME_CAPACITY, POLL_INTERVAL, STREAMING_FALLBACK_INTERVAL,
+    SWARM_REDRAW_INTERVAL, TREE_REDRAW_INTERVAL, WAKE_CAPACITY, WINDOW_CAPTURE_INTERVAL,
 };
 
 /// Restore the terminal to a sane state on drop.
@@ -690,12 +690,25 @@ pub(super) fn request_refresh(app: &mut App, wake_tx: &mpsc::Sender<()>) {
     app.refresh_pending = true;
 }
 
-/// Initialize after the scaffold paint, before the first collaboration read.
+/// Startup collaboration as `run` performs it, in one call: negotiate, then
+/// load. `run` splits the two around the first topology paint.
+#[cfg(all(test, unix))]
 pub(super) async fn initialize_watch_collaboration(client: &Client, app: &mut App) {
     probe_version_skew(client, app).await;
+    load_watch_collaboration(client, app).await;
+}
+
+/// The first mailbox read. Runs after `probe_version_skew`, whose capability
+/// flags decide which reads it may use.
+pub(super) async fn load_watch_collaboration(client: &Client, app: &mut App) {
     refresh_watch_collaboration(client, app).await;
     sync_collab_screen_from_cache(app);
 }
+
+/// How long startup holds the mailbox back for the first topology refresh.
+/// That refresh normally lands in tens of milliseconds; the cap only keeps a
+/// hung multiplexer from postponing the mailbox as well.
+const FIRST_TOPOLOGY_WAIT: Duration = Duration::from_secs(1);
 
 /// Entry point for `tend watch`.
 ///
@@ -778,9 +791,6 @@ pub async fn run(
         .terminal_mut()
         .draw(|f| render(f, &mut app))
         .map_err(anyhow::Error::from)?;
-    // The scaffold stays immediate; negotiate before any capability-dependent read.
-    initialize_watch_collaboration(client, &mut app).await;
-
     // Background refresh task owns its own Client clone so the borrowed
     // `client: &Client` doesn't have to outlive the task. The clone is
     // cheap (a single `PathBuf`) and avoids needing an `Arc`/lifetime
@@ -832,6 +842,44 @@ pub async fn run(
     // block or fail.
     let _ = wake_tx.try_send(());
 
+    // Panes first, mailbox second. Each mailbox read costs the daemon a
+    // participant scan, so loading the mailbox before the refresh task held
+    // the agent list back by the whole round trip. A hidden mailbox (the
+    // `prefix + s` popup) only needs badges: read them in the background —
+    // `hello` first, so the capability-dependent read still follows the
+    // negotiation — and apply them whenever they land.
+    let hidden_mailbox =
+        !app.collaboration_mailbox.open && app.watch_cfg.screen != WatchScreen::Collab;
+    let mut startup_mailbox = match app.collaboration.origin.clone() {
+        Some(origin) if hidden_mailbox => {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let client = client.clone();
+            tokio::spawn(async move {
+                let _ = tx.send(read_startup_mailbox(&client, origin).await);
+            });
+            Some(rx)
+        }
+        _ => None,
+    };
+    if startup_mailbox.is_none() {
+        // A visible mailbox is the screen itself: negotiate while the first
+        // topology refresh is in flight, paint the list as soon as it lands,
+        // then load the mailbox history.
+        let ((), first_topology) = tokio::join!(
+            probe_version_skew(client, &mut app),
+            tokio::time::timeout(FIRST_TOPOLOGY_WAIT, outcome_rx.recv()),
+        );
+        if let Ok(Some(outcome)) = first_topology {
+            apply_outcome(&mut app, outcome);
+            app.refresh_pending = false;
+            guard
+                .terminal_mut()
+                .draw(|f| render(f, &mut app))
+                .map_err(anyhow::Error::from)?;
+        }
+        load_watch_collaboration(client, &mut app).await;
+    }
+
     // The coverage gap, read once as Watch opens: which agent panes Tend
     // cannot observe. Off the input loop; it scans process trees.
     let (coverage_tx, mut coverage_rx) = tokio::sync::oneshot::channel::<usize>();
@@ -872,6 +920,17 @@ pub async fn run(
     let mut last_board_refresh = std::time::Instant::now();
 
     loop {
+        if let Some(pending) = startup_mailbox.as_mut() {
+            match pending.try_recv() {
+                Ok(startup) => {
+                    apply_startup_mailbox(&mut app, startup);
+                    startup_mailbox = None;
+                    needs_render = true;
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => startup_mailbox = None,
+            }
+        }
         if let Ok(unobserved) = coverage_rx.try_recv() {
             app.unobserved_panes = Some(unobserved);
             needs_render = true;

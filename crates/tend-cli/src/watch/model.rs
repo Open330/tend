@@ -308,6 +308,13 @@ pub(super) async fn restart_daemon_from_watch(client: &Client) -> std::result::R
 
 pub(super) async fn probe_version_skew(client: &Client, app: &mut App) {
     if let Ok(hello) = client.hello(Duration::from_secs(2)).await {
+        apply_hello(app, &hello);
+    }
+}
+
+/// Record what a daemon's `hello` says it supports.
+pub(super) fn apply_hello(app: &mut App, hello: &tend::ipc::Hello) {
+    {
         app.version_skew = hello.version_skew();
         app.open_counts_supported = hello
             .capabilities

@@ -433,8 +433,86 @@ async fn refresh_hidden_mailbox(
     room: RoomContext,
     origin: &CollaborationOrigin,
 ) {
+    let human = read_human_requests(client, origin, app.human_query_supported).await;
+    apply_hidden_mailbox(app, room, human);
+}
+
+/// What a hidden mailbox shows first, read off the input loop at startup:
+/// `hello`, then the room, then the human requests — the order
+/// `probe_version_skew` and `refresh_watch_collaboration` keep inline, so the
+/// capability-dependent read still sees the negotiated capabilities.
+pub(crate) struct StartupMailbox {
+    pub(super) hello: Option<tend::ipc::Hello>,
+    pub(super) origin: CollaborationOrigin,
+    pub(super) room: Result<RoomContext, String>,
+    pub(super) human: Result<Vec<CollaborationRequest>, String>,
+}
+
+pub(super) async fn read_startup_mailbox(
+    client: &Client,
+    origin: CollaborationOrigin,
+) -> StartupMailbox {
+    let hello = client.hello(Duration::from_secs(2)).await.ok();
+    let supported = hello.as_ref().is_some_and(|hello| {
+        hello
+            .capabilities
+            .iter()
+            .any(|cap| cap == tend::collaboration::HUMAN_QUERY_CAPABILITY)
+    });
+    let room = client
+        .collaboration_context(&origin)
+        .await
+        .map_err(|error| error.to_string());
+    let human = if room.is_ok() {
+        let console = CollaborationOrigin {
+            console: true,
+            ..origin.clone()
+        };
+        read_human_requests(client, &console, supported).await
+    } else {
+        Ok(Vec::new())
+    };
+    StartupMailbox {
+        hello,
+        origin,
+        room,
+        human,
+    }
+}
+
+/// Apply a [`read_startup_mailbox`] result that arrived after the first
+/// frames. Capabilities always apply; the mailbox only when nothing has
+/// loaded it since and it is still hidden, so a later, fuller read (the
+/// operator opening the mailbox meanwhile) is never overwritten.
+pub(super) fn apply_startup_mailbox(app: &mut App, startup: StartupMailbox) {
+    if let Some(hello) = &startup.hello {
+        super::apply_hello(app, hello);
+    }
+    let loaded = app.collaboration.room.is_some() || app.collaboration.unavailable.is_some();
+    let visible = app.collaboration_mailbox.open || app.watch_cfg.screen == WatchScreen::Collab;
+    if loaded || visible || app.collaboration.origin.as_ref() != Some(&startup.origin) {
+        return;
+    }
+    match startup.room {
+        Ok(room) => apply_hidden_mailbox(app, room, startup.human),
+        Err(error) => {
+            app.collaboration = WatchCollaboration {
+                origin: Some(startup.origin),
+                unavailable: Some(friendly_watch_collaboration_error(&error)),
+                ..WatchCollaboration::default()
+            };
+        }
+    }
+    sync_collab_screen_from_cache(app);
+}
+
+fn apply_hidden_mailbox(
+    app: &mut App,
+    room: RoomContext,
+    human: Result<Vec<CollaborationRequest>, String>,
+) {
     app.collaboration.room = Some(room);
-    match read_human_requests(client, origin, app.human_query_supported).await {
+    match human {
         Ok(open) => {
             app.collaboration.human = open
                 .into_iter()
