@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Clean up… right after Create PR no longer refuses with "A live agent still holds this worktree" when the only agent there is the task's own: it now waits a few seconds for that agent to go idle, and if it is still working says so instead of asking you to cancel and retry (another agent in the worktree is still refused at once).
+
 ## [0.10.70] - 2026-12-09
 
 ### Fixed
