@@ -101,41 +101,153 @@ impl ProcessFence {
     }
 
     pub(crate) fn observe(pane: &PaneInfo, kind: AgentKind) -> Option<Self> {
-        #[cfg(target_os = "linux")]
-        let root = crate::process_tree::read_proc(pane.pane_pid, 0);
-        #[cfg(not(target_os = "linux"))]
-        let root = crate::process_snapshot::read_current_process_table()
-            .get(pane.pane_pid)
-            .cloned();
+        let probe = FenceProbe::read();
+        let pid = probe.agent_pid(pane, kind)?;
+        Some(Self {
+            pid,
+            birth: process_birth(pid)?,
+        })
+    }
+
+    /// Whether each `(pane, kind, fence)` still holds, from one process-table
+    /// read and one birth query for the whole batch.
+    ///
+    /// Every participant discovery verifies the fence of every live worker.
+    /// On macOS each [`Self::observe`] used to cost up to three full `ps -axo`
+    /// reads plus a `ps -p`, so a dozen workers made every collaboration
+    /// request (and every `tend watch` open) wait about a second.
+    pub(crate) fn verify_many(checks: &[(&PaneInfo, AgentKind, &Self)]) -> Vec<bool> {
+        if checks.is_empty() {
+            return Vec::new();
+        }
+        let probe = FenceProbe::read();
+        // The pid comparison is free; only a fence whose pid still runs the
+        // agent in its pane needs its birth read.
+        let observed: Vec<bool> = checks
+            .iter()
+            .map(|(pane, kind, fence)| probe.agent_pid(pane, *kind) == Some(fence.pid))
+            .collect();
+        let pids: Vec<u32> = checks
+            .iter()
+            .zip(&observed)
+            .filter(|(_, observed)| **observed)
+            .map(|((_, _, fence), _)| fence.pid)
+            .collect();
+        let births = process_births(&pids);
+        checks
+            .iter()
+            .zip(observed)
+            .map(|((_, _, fence), observed)| {
+                observed && births.get(&fence.pid) == Some(&fence.birth)
+            })
+            .collect()
+    }
+}
+
+/// One snapshot of the process table, shared by every fence check of a
+/// request. Linux reads `/proc` per process, which is already cheap.
+struct FenceProbe {
+    #[cfg(not(target_os = "linux"))]
+    table: crate::process_snapshot::ProcessTable,
+}
+
+impl FenceProbe {
+    fn read() -> Self {
+        Self {
+            #[cfg(not(target_os = "linux"))]
+            table: crate::process_snapshot::read_current_process_table(),
+        }
+    }
+
+    /// The pid of the `kind` agent occupying `pane`, if one does.
+    fn agent_pid(&self, pane: &PaneInfo, kind: AgentKind) -> Option<u32> {
+        let root = self.process(pane.pane_pid);
         let pid = if root
             .as_ref()
             .is_some_and(|root| crate::pane_process::is_agent_process(root, kind))
         {
             pane.pane_pid
         } else {
-            let processes = crate::process_tree::read_descendants(pane.pane_pid);
+            let processes = self.descendants(pane.pane_pid);
             crate::pane_process::find_agent(&processes, pane.pane_pid, kind)?.pid
         };
-        if kind == AgentKind::Codex {
-            #[cfg(target_os = "linux")]
-            let process = crate::process_tree::read_proc(pid, 0)?;
-            #[cfg(not(target_os = "linux"))]
-            let process = crate::process_snapshot::read_current_process_table()
-                .get(pid)?
-                .clone();
-            if !process
+        if kind == AgentKind::Codex
+            && !self
+                .process(pid)?
                 .cmdline
                 .split_whitespace()
                 .any(|arg| arg == "--no-daemon")
-            {
-                return None;
+        {
+            return None;
+        }
+        Some(pid)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::unused_self)] // the table-backed variant needs it
+    fn process(&self, pid: u32) -> Option<crate::process_snapshot::ProcessInfo> {
+        crate::process_tree::read_proc(pid, 0)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn process(&self, pid: u32) -> Option<crate::process_snapshot::ProcessInfo> {
+        self.table.get(pid).cloned()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::unused_self)] // the table-backed variant needs it
+    fn descendants(&self, root: u32) -> Vec<crate::process_snapshot::ProcessInfo> {
+        crate::process_tree::read_descendants(root)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn descendants(&self, root: u32) -> Vec<crate::process_snapshot::ProcessInfo> {
+        crate::process_tree::descendants_in(&self.table, root)
+    }
+}
+
+/// [`process_birth`] of many pids. macOS/BSD answer them with one `ps`
+/// instead of one spawn per pid; a pid that batch does not answer is asked
+/// alone, so a failed batch only costs the per-pid queries it replaced.
+fn process_births(pids: &[u32]) -> std::collections::HashMap<u32, String> {
+    let mut births = std::collections::HashMap::new();
+    // Not `-p a,b,c`: macOS `ps` takes ~300 ms for any multi-pid list, while
+    // the whole table's start times come back in ~20 ms.
+    #[cfg(all(unix, not(target_os = "linux")))]
+    if pids.len() > 1 {
+        if let Ok(output) = std::process::Command::new("ps")
+            .args(["-axo", "pid=,lstart="])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+        {
+            births = parse_births(&String::from_utf8_lossy(&output.stdout));
+            births.retain(|pid, _| pids.contains(pid));
+        }
+    }
+    for pid in pids {
+        if !births.contains_key(pid) {
+            if let Some(birth) = process_birth(*pid) {
+                births.insert(*pid, birth);
             }
         }
-        Some(Self {
-            pid,
-            birth: process_birth(pid)?,
-        })
     }
+    births
+}
+
+/// `ps -o pid=,lstart=` lines, keyed by pid, each birth trimmed exactly as
+/// [`process_birth`] trims its single-pid answer.
+#[cfg_attr(not(all(unix, not(target_os = "linux"))), allow(dead_code))]
+fn parse_births(stdout: &str) -> std::collections::HashMap<u32, String> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim_start();
+            let (pid, birth) = line.split_once(char::is_whitespace)?;
+            let birth = birth.trim();
+            (!birth.is_empty()).then(|| Some((pid.parse().ok()?, birth.to_owned())))?
+        })
+        .collect()
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -218,23 +330,36 @@ fn verify_pending_grants(
     pending: Vec<PurposeGrant>,
     observed_panes: &[PaneInfo],
 ) -> (HashSet<String>, HashSet<String>) {
+    let fence_pids: Vec<u32> = pending
+        .iter()
+        .filter_map(|grant| grant.fence.as_ref().map(|fence| fence.pid))
+        .collect();
+    let births = process_births(&fence_pids);
     let (pending, expired): (Vec<_>, Vec<_>) = pending.into_iter().partition(|grant| {
         grant
             .fence
             .as_ref()
-            .is_some_and(|fence| process_birth(fence.pid).as_ref() == Some(&fence.birth))
+            .is_some_and(|fence| births.get(&fence.pid) == Some(&fence.birth))
     });
-    let verified = pending
-        .into_iter()
-        .filter(|grant| {
-            let Some(pane) = unique_pane(&grant.pane, grant.socket.as_deref(), observed_panes)
-            else {
-                return false;
-            };
-            pane_room(&pane.pane_id, pane, pane.socket.clone()) == grant.room
-                && ProcessFence::observe(pane, grant.kind).as_ref() == grant.fence.as_ref()
+    // A live fence makes `fence` present for every grant left in `pending`.
+    let placed: Vec<_> = pending
+        .iter()
+        .filter_map(|grant| {
+            let pane = unique_pane(&grant.pane, grant.socket.as_deref(), observed_panes)?;
+            let fence = grant.fence.as_ref()?;
+            (pane_room(&pane.pane_id, pane, pane.socket.clone()) == grant.room)
+                .then_some((pane, grant.kind, fence, &grant.id))
         })
-        .map(|grant| grant.id)
+        .collect();
+    let checks: Vec<_> = placed
+        .iter()
+        .map(|(pane, kind, fence, _)| (*pane, *kind, *fence))
+        .collect();
+    let verified = ProcessFence::verify_many(&checks)
+        .into_iter()
+        .zip(&placed)
+        .filter(|(holds, _)| *holds)
+        .map(|(_, (_, _, _, id))| (*id).clone())
         .collect::<HashSet<_>>();
     (
         verified,
@@ -749,13 +874,21 @@ impl CollaborationStore {
             return;
         }
         let verified = tokio::task::spawn_blocking(move || {
-            candidates
-                .into_iter()
+            let fenced: Vec<_> = candidates
+                .iter()
                 .filter_map(|(index, pane, grant)| {
-                    let fence = grant.fence.as_ref()?;
-                    (ProcessFence::observe(&pane, grant.kind).as_ref() == Some(fence))
-                        .then_some((index, grant.id))
+                    Some((*index, pane, grant.kind, grant.fence.as_ref()?, &grant.id))
                 })
+                .collect();
+            let checks: Vec<_> = fenced
+                .iter()
+                .map(|(_, pane, kind, fence, _)| (*pane, *kind, *fence))
+                .collect();
+            ProcessFence::verify_many(&checks)
+                .into_iter()
+                .zip(&fenced)
+                .filter(|(holds, _)| *holds)
+                .map(|(_, (index, _, _, _, id))| (*index, (*id).clone()))
                 .collect::<Vec<_>>()
         })
         .await
@@ -957,6 +1090,42 @@ mod tests {
                 .status,
             RequestStatus::Queued
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batched_births_match_single_births() {
+        let own = std::process::id();
+        let parent = std::os::unix::process::parent_id();
+        let births = process_births(&[own, parent, u32::MAX]);
+        assert_eq!(births.get(&own), process_birth(own).as_ref());
+        assert_eq!(births.get(&parent), process_birth(parent).as_ref());
+        assert!(!births.contains_key(&u32::MAX));
+        assert!(process_births(&[]).is_empty());
+    }
+
+    #[test]
+    fn births_parse_padded_ps_lines() {
+        let births = parse_births(
+            "  123 Wed Dec  9 14:15:36 2026    \n    1 Wed Nov 11 14:04:30 2026\n\n9\n",
+        );
+        assert_eq!(births.len(), 2);
+        assert_eq!(births[&123], "Wed Dec  9 14:15:36 2026");
+        assert_eq!(births[&1], "Wed Nov 11 14:04:30 2026");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fence_check_batch_refuses_panes_without_the_agent() {
+        let mut pane = crate::agent_locator::tests::pane("default", "main", "work");
+        pane.pane_pid = std::process::id();
+        let fence = ProcessFence::capture(std::process::id()).expect("own birth");
+        // The test binary is no Claude, so its own fence never verifies.
+        assert_eq!(
+            ProcessFence::verify_many(&[(&pane, AgentKind::ClaudeCode, &fence)]),
+            vec![false]
+        );
+        assert!(ProcessFence::verify_many(&[]).is_empty());
     }
 
     #[test]
