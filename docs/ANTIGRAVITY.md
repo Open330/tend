@@ -322,11 +322,31 @@ mode stays read-only for the hook — relaunch without `--mode plan` to write.
 
 agy asks "Do you trust the contents of this project?" once per exact folder
 (not its subfolders), so every new worktree asks again, before the session
-starts. Tend has no verified startup probe for agy and never types into its
-menus; the screen manifest marks the pane as waiting, and Tend names the gate
+starts. A start Tend makes in a folder is the person's grant to work there —
+a pane they opened, a Work they placed, a peer asked for in a folder another
+session already works in — so every agy Tend launches carries
+`--settings '{"trustedWorkspaces":["<cwd>","<resolved cwd>"]}'` and never
+shows the menu. `--settings` is per session and never saved: agy's own
+`settings.json` trusted list is left as it was. A caller's own inline
+`--settings` object gets the folder merged into its `trustedWorkspaces`; a
+settings *file* is left alone. On Windows Tend does not add it (PowerShell can
+mangle an inline JSON argument, which would stop agy from starting at all),
+so there the menu stays the person's, as below.
+
+An agy started outside Tend can still show the menu. Tend never types into
+it; the screen manifest marks the pane as waiting and Tend names the gate
 ("Antigravity is asking you to trust this folder — open the agent to
-answer") on Your turn and in the first-run guide. Choose *Yes, I trust this
-folder* for the project you picked.
+answer") on Your turn and in the first-run guide.
+
+## Permission mode at launch
+
+agy has no permission card Tend can answer, so a prompt in its TUI just
+stalls the pane. Every agy Tend starts — Primary or Worker, whatever
+`[collaboration] worker_bypass_permissions` says — therefore gets
+`--dangerously-skip-permissions`, except one whose options start it
+read-only (`--mode plan`): skip-permissions would override plan mode and let
+it write, so that session gets no bypass and the
+[PreToolUse hook](#read-only-sessions---mode-plan) decides each tool call.
 
 ## What agy does not expose
 
