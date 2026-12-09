@@ -241,6 +241,15 @@ final class FirstRunTimingTests: XCTestCase {
         require(waitEnabled(cleanConfirm, 30), "Clean up stayed disabled")
         click(cleanConfirm)
         require(waitGone(cleanConfirm, 60), "Clean up did not finish")
+        // The confirm button also disappears when execution fails (the panel
+        // is dismissed and a failure line is shown), so assert the success
+        // outcome itself: Clean up removed this task's worktree. A failure
+        // ("Check the task …") or a "Kept the worktree" outcome fails here.
+        require(
+            waitAny([shown("Removed"), shown("Closed")], 60),
+            "Clean up did not report success (no worktree removed / pane closed)")
+        require(!seesText("Kept the worktree", 1), "Clean up kept the worktree instead of removing it")
+        require(!seesText("Check the task", 1), "Clean up could not confirm the outcome")
         phase("cleaned_up")
         shot("cleaned-up")
 

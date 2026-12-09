@@ -158,10 +158,6 @@ fn matches_agent_pane(agent: &tend::Agent, socket: &str, pane: &str) -> bool {
         })
 }
 
-fn idle_pane_will_close(agent: &tend::Agent, closing: &[OwnedPane]) -> bool {
-    agent.state == tend::AgentState::Idle && closing.iter().any(|pane| pane.matches_agent(agent))
-}
-
 /// The task's worktree and whether Clean up removes it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CleanupWorktree {
@@ -876,8 +872,8 @@ pub async fn cleanup_preview(client: &Client, identity: &WorkIdentity) -> Result
             live_worktree_blocker(
                 client,
                 &tree.path,
-                everywhere.as_deref().unwrap_or_default(),
                 &close,
+                |agent| agent_is_own_live(agent, &close, identity),
                 OWN_AGENT_SETTLE,
             )
             .await?
@@ -1050,9 +1046,13 @@ const OWN_AGENT_BUSY: &str = "The task's agent is still working in this worktree
 /// after Create PR its row can still be catching up (a hook replayed late, a
 /// screen refinement, a pane binding), and the person should not have to
 /// cancel and ask again. Bounded and read-only: an agent still working after
-/// it is never closed, only named.
+/// it is never closed, only named. The wait is spent OUTSIDE tendd's finish
+/// hold (see [`cleanup`]), so it never blocks a reopen or a new run.
 const OWN_AGENT_SETTLE: std::time::Duration = std::time::Duration::from_secs(8);
 const OWN_AGENT_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+/// Upper bound on one settle snapshot's RPC, so the whole wait (RPC + sleep)
+/// stays near [`OWN_AGENT_SETTLE`] rather than each call's own 3 s default.
+const SETTLE_SNAPSHOT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Who, among the live agents, holds the worktree at `root`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1064,6 +1064,27 @@ enum Holder {
     Other,
 }
 
+/// Whether a snapshot agent sits inside `root` — by its own `cwd`, or by the
+/// current directory of the tmux pane it is bound to (`panes`, keyed
+/// `socket_path:pane_id`). The pane match requires the agent's endpoint to
+/// agree with the socket, so a pane id reused on another server is not it.
+fn agent_inside(agent: &tend::Agent, root: &Path, panes: &[(String, PathBuf)]) -> bool {
+    let inside =
+        |path: &Path| tend::paths::canonicalize(path).is_ok_and(|path| path.starts_with(root));
+    agent
+        .cwd
+        .as_deref()
+        .is_some_and(|cwd| inside(Path::new(cwd)))
+        || agent.pane.as_deref().is_some_and(|agent_pane| {
+            panes.iter().any(|(key, cwd)| {
+                key.rsplit_once(':').is_some_and(|(socket, pane)| {
+                    pane == agent_pane
+                        && (agent.tmux_socket.is_none() || matches_agent_pane(agent, socket, pane))
+                }) && inside(cwd)
+            })
+        })
+}
+
 fn worktree_holder(
     agents: &[tend::Agent],
     root: &Path,
@@ -1071,26 +1092,10 @@ fn worktree_holder(
     ignore: impl Fn(&tend::Agent) -> bool,
     own: impl Fn(&tend::Agent) -> bool,
 ) -> Holder {
-    let inside =
-        |path: &Path| tend::paths::canonicalize(path).is_ok_and(|path| path.starts_with(root));
     agents
         .iter()
         .filter(|agent| agent.state != tend::AgentState::Stopped && !ignore(agent))
-        .filter(|agent| {
-            agent
-                .cwd
-                .as_deref()
-                .is_some_and(|cwd| inside(Path::new(cwd)))
-                || agent.pane.as_deref().is_some_and(|agent_pane| {
-                    panes.iter().any(|(key, cwd)| {
-                        key.rsplit_once(':').is_some_and(|(socket, pane)| {
-                            pane == agent_pane
-                                && (agent.tmux_socket.is_none()
-                                    || matches_agent_pane(agent, socket, pane))
-                        }) && inside(cwd)
-                    })
-                })
-        })
+        .filter(|agent| agent_inside(agent, root, panes))
         .fold(Holder::Nobody, |held, agent| match (held, own(agent)) {
             (Holder::Other, _) | (_, false) => Holder::Other,
             (_, true) => Holder::OwnAgent,
@@ -1099,54 +1104,90 @@ fn worktree_holder(
 
 /// Why a live agent keeps the worktree, if one does. An agent in one of the
 /// task's own `closing` panes that is not idle yet is waited on for up to
-/// `settle`; any other agent refuses at once.
+/// `settle`; any other agent refuses at once. The pane inventory is re-read
+/// each poll so a pane that comes or goes during the wait is seen, and each
+/// own-candidate is live-confirmed as this task's pane (`is_own`), not matched
+/// by a reusable `%N` alone.
 async fn live_worktree_blocker(
     client: &Client,
     root: &Path,
-    panes: &[(String, PathBuf)],
     closing: &[OwnedPane],
+    is_own: impl Fn(&tend::Agent) -> bool,
     settle: std::time::Duration,
 ) -> Result<Option<String>> {
     settled_worktree_blocker(
         || async {
             client
-                .snapshot()
+                .snapshot_with_timeout(SETTLE_SNAPSHOT_TIMEOUT)
                 .await
                 .context("check the worktree for live agents")
         },
+        || crate::tmux_work::panes_on_every_server().unwrap_or_default(),
         root,
-        panes,
-        |agent| idle_pane_will_close(agent, closing),
-        |agent| closing.iter().any(|pane| pane.matches_agent(agent)),
+        // Ignore a closing pane's agent only when it is idle AND still
+        // live-confirmed as this task's own — never a look-alike.
+        |agent| {
+            agent.state == tend::AgentState::Idle
+                && closing.iter().any(|pane| pane.matches_agent(agent))
+                && is_own(agent)
+        },
+        |agent| closing.iter().any(|pane| pane.matches_agent(agent)) && is_own(agent),
         settle,
     )
     .await
 }
 
-async fn settled_worktree_blocker<F, Fut>(
-    mut snapshot: F,
+async fn settled_worktree_blocker<S, SFut, P>(
+    mut snapshot: S,
+    mut inventory: P,
     root: &Path,
-    panes: &[(String, PathBuf)],
     ignore: impl Fn(&tend::Agent) -> bool,
     own: impl Fn(&tend::Agent) -> bool,
     settle: std::time::Duration,
 ) -> Result<Option<String>>
 where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<Vec<tend::Agent>>>,
+    S: FnMut() -> SFut,
+    SFut: std::future::Future<Output = Result<Vec<tend::Agent>>>,
+    P: FnMut() -> Vec<(String, PathBuf)>,
 {
     let deadline = std::time::Instant::now() + settle;
     loop {
         let agents = snapshot().await?;
-        match worktree_holder(&agents, root, panes, &ignore, &own) {
+        let panes = inventory();
+        match worktree_holder(&agents, root, &panes, &ignore, &own) {
             Holder::Nobody => return Ok(None),
             Holder::Other => return Ok(Some(LIVE_AGENT.to_owned())),
             Holder::OwnAgent if std::time::Instant::now() >= deadline => {
                 return Ok(Some(OWN_AGENT_BUSY.to_owned()));
             }
-            Holder::OwnAgent => tokio::time::sleep(OWN_AGENT_POLL).await,
+            // Never sleep past the deadline: the RPC above already spends
+            // wall time, so cap this nap at what is left.
+            Holder::OwnAgent => {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                tokio::time::sleep(OWN_AGENT_POLL.min(left)).await;
+            }
         }
     }
+}
+
+/// Live, authoritative test that `agent` is one of the task's `closing`
+/// panes: it matches a closing pane by id+endpoint AND that pane still reads,
+/// on tmux, as this task's managed pane at the recorded incarnation. The
+/// incarnation (full socket path + pane pid) is what defeats a `%N` reused on
+/// another server with the same socket basename — a snapshot row alone cannot
+/// tell those apart, so a bare `matches_agent` must not decide ownership.
+fn agent_is_own_live(agent: &tend::Agent, closing: &[OwnedPane], identity: &WorkIdentity) -> bool {
+    closing.iter().any(|pane| {
+        pane.matches_agent(agent)
+            && crate::tmux_work::pane_incarnation(&pane.pane)
+                .is_ok_and(|now| now == pane.incarnation)
+            && crate::tmux_work::owned_agent_pane(
+                &pane.pane,
+                &identity.workspace_id,
+                &identity.work_id,
+            )
+            .unwrap_or(false)
+    })
 }
 
 /// Why the worktree at `root` must stay, if it must.
@@ -1203,19 +1244,40 @@ pub async fn cleanup(client: &Client, identity: &WorkIdentity, token: &str) -> R
     if let Some(reason) = preview.reason {
         bail!("{reason}");
     }
+    // Wait for the task's own agent to settle BEFORE taking the hold: the
+    // hold blocks reopens and new runs, so the few-second wait must not run
+    // under it. Any other agent, or an own agent still working when the wait
+    // ends, refuses here with nothing held.
+    if let Some(tree) = preview
+        .worktree
+        .as_ref()
+        .filter(|_| !preview.receipt.is_empty())
+    {
+        if let Some(reason) = live_worktree_blocker(
+            client,
+            &tree.path,
+            &preview.close,
+            |agent| agent_is_own_live(agent, &preview.close, identity),
+            OWN_AGENT_SETTLE,
+        )
+        .await?
+        {
+            bail!("{reason}");
+        }
+    }
     let hold = take_finish_hold(client, identity, &preview.fence).await?;
     if let Some(tree) = preview
         .worktree
         .as_ref()
         .filter(|_| !preview.receipt.is_empty())
     {
-        let panes = crate::tmux_work::panes_on_every_server();
+        // A single fresh check under the hold — no waiting (settle = 0).
         match live_worktree_blocker(
             client,
             &tree.path,
-            panes.as_deref().unwrap_or_default(),
             &preview.close,
-            OWN_AGENT_SETTLE,
+            |agent| agent_is_own_live(agent, &preview.close, identity),
+            std::time::Duration::ZERO,
         )
         .await
         {
@@ -1305,8 +1367,8 @@ async fn clean_held(
                         .await
                         .context("check the worktree for live agents")
                 },
+                || panes.clone().unwrap_or_default(),
                 &tree.path,
-                panes.as_deref().unwrap_or_default(),
                 |agent| {
                     closed_panes.iter().any(|pane| {
                         pane.matches_agent(agent)
@@ -1377,6 +1439,29 @@ async fn close_owned_pane(
     {
         bail!("no longer this task's agent");
     }
+    // Re-read this exact pane's state as late as possible: the whole-fleet
+    // snapshot above can be stale by now, and an agent that resumed a turn
+    // (same pane pid, same ownership) must not be killed mid-turn.
+    if client
+        .by_pane(&owned.pane)
+        .await
+        .context("recheck the agent state before closing its pane")?
+        .iter()
+        .any(|agent| {
+            owned.matches_agent(agent)
+                && !matches!(
+                    agent.state,
+                    tend::AgentState::Idle | tend::AgentState::Stopped
+                )
+        })
+    {
+        bail!("The agent is active again.");
+    }
+    // Residual window: between this last read and `kill_pane` the agent could
+    // start a turn. It is as narrow as a tend client can make it (no fenced
+    // or atomic close exists at the tmux layer), and Clean up only runs on a
+    // task whose result was already accepted, so a turn starting in that gap
+    // is not work the operator is waiting on.
     crate::tmux_work::kill_pane(&owned.pane)
 }
 
@@ -1912,12 +1997,39 @@ mod tests {
     }
 
     fn agent_row(session: &str, pane: &str, cwd: &Path, state: tend::AgentState) -> tend::Agent {
+        agent_on(session, pane, "/tmp/tmux-1/default", cwd, state)
+    }
+
+    fn agent_on(
+        session: &str,
+        pane: &str,
+        socket: &str,
+        cwd: &Path,
+        state: tend::AgentState,
+    ) -> tend::Agent {
         serde_json::from_value(serde_json::json!({
             "kind": "claude_code",
             "session_id": session,
             "pane": pane,
-            "tmux_socket": "/tmp/tmux-1/default",
+            "tmux_socket": socket,
             "cwd": cwd,
+            "state": state,
+            "started_at": "2026-12-09T00:00:00Z",
+            "last_activity_at": "2026-12-09T00:00:00Z",
+            "state_entered_at": "2026-12-09T00:00:00Z",
+        }))
+        .unwrap()
+    }
+
+    /// An agent row with no `cwd`, placed in the worktree only through the
+    /// pane inventory. It carries the short socket name tmux rows use, so it
+    /// still matches a closing pane by endpoint.
+    fn paneless_agent(session: &str, pane: &str, state: tend::AgentState) -> tend::Agent {
+        serde_json::from_value(serde_json::json!({
+            "kind": "claude_code",
+            "session_id": session,
+            "pane": pane,
+            "tmux_socket": "default",
             "state": state,
             "started_at": "2026-12-09T00:00:00Z",
             "last_activity_at": "2026-12-09T00:00:00Z",
@@ -1934,10 +2046,21 @@ mod tests {
         }
     }
 
-    /// The blocker over scripted snapshots, and how many it read.
+    /// The test's own/ignore closures: a closing pane matches by id+endpoint,
+    /// and (unlike production) is trusted as own without a live tmux probe.
+    fn test_own(close: &[OwnedPane]) -> impl Fn(&tend::Agent) -> bool + '_ {
+        move |agent| close.iter().any(|pane| pane.matches_agent(agent))
+    }
+    fn test_ignore(close: &[OwnedPane]) -> impl Fn(&tend::Agent) -> bool + '_ {
+        move |agent| agent.state == tend::AgentState::Idle && test_own(close)(agent)
+    }
+
+    /// The blocker over scripted snapshots and a fixed pane inventory, and
+    /// how many snapshots it read.
     async fn read_blocker(
         tree: &Path,
         close: &[OwnedPane],
+        panes: &[(String, PathBuf)],
         rows: Vec<Vec<tend::Agent>>,
         settle: std::time::Duration,
     ) -> (Option<String>, usize) {
@@ -1949,10 +2072,10 @@ mod tests {
                 let next = rows.next().unwrap_or_default();
                 async move { Ok(next) }
             },
+            || panes.to_vec(),
             tree,
-            &[],
-            |agent| idle_pane_will_close(agent, close),
-            |agent| close.iter().any(|pane| pane.matches_agent(agent)),
+            test_ignore(close),
+            test_own(close),
             settle,
         )
         .await
@@ -1976,6 +2099,7 @@ mod tests {
         let (reason, reads) = read_blocker(
             &tree,
             &close,
+            &[],
             vec![
                 vec![agent_row("own", "%1", &tree, Working)],
                 vec![agent_row("own", "%1", &tree, Idle)],
@@ -1990,6 +2114,7 @@ mod tests {
         let (reason, _) = read_blocker(
             &tree,
             &close,
+            &[],
             vec![vec![agent_row("own", "%1", &tree, Working)]; 2],
             std::time::Duration::ZERO,
         )
@@ -2000,6 +2125,7 @@ mod tests {
         let (reason, reads) = read_blocker(
             &tree,
             &close,
+            &[],
             vec![vec![
                 agent_row("own", "%1", &tree, Idle),
                 agent_row("theirs", "%2", &tree, Idle),
@@ -2011,6 +2137,57 @@ mod tests {
         assert_eq!(reads, 1);
     }
 
+    /// The own agent never settling: the wait ends at the deadline (it does
+    /// not loop forever) and names the busy agent. A real nonzero settle so
+    /// the deadline-aware sleep path runs, bounded so the test stays quick.
+    #[tokio::test]
+    async fn an_own_agent_that_never_settles_times_out() {
+        use tend::AgentState::Working;
+        let dir = tempfile::tempdir().unwrap();
+        let tree = tend::paths::canonicalize(dir.path()).unwrap();
+        let close = [own_pane("%1")];
+        let started = std::time::Instant::now();
+        let (reason, reads) = read_blocker(
+            &tree,
+            &close,
+            &[],
+            vec![vec![agent_row("own", "%1", &tree, Working)]; 50],
+            std::time::Duration::from_millis(400),
+        )
+        .await;
+        assert_eq!(reason.as_deref(), Some(OWN_AGENT_BUSY));
+        assert!(reads >= 2, "expected more than one poll, got {reads}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "the wait ran past its deadline",
+        );
+    }
+
+    /// Pane-based detection: an agent with no `cwd` is placed in the worktree
+    /// only by the pane inventory's current directory, and the inventory is
+    /// re-read each poll (it is empty first, then shows the pane inside).
+    #[tokio::test]
+    async fn own_agent_is_found_through_the_refreshed_pane_inventory() {
+        use tend::AgentState::{Idle, Working};
+        let dir = tempfile::tempdir().unwrap();
+        let tree = tend::paths::canonicalize(dir.path()).unwrap();
+        let close = [own_pane("%1")];
+        let inside = vec![("/tmp/tmux-1/default:%1".to_owned(), tree.clone())];
+        let (reason, reads) = read_blocker(
+            &tree,
+            &close,
+            &inside,
+            vec![
+                vec![paneless_agent("own", "%1", Working)],
+                vec![paneless_agent("own", "%1", Idle)],
+            ],
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(reason, None, "an idle own pane in the tree is closable");
+        assert_eq!(reads, 2);
+    }
+
     #[test]
     fn worktree_holder_tells_the_tasks_own_agent_from_others() {
         use tend::AgentState::{Idle, Stopped, WaitingInput, Working};
@@ -2019,13 +2196,7 @@ mod tests {
         let elsewhere = tempfile::tempdir().unwrap();
         let close = [own_pane("%1")];
         let holder = |agents: &[tend::Agent]| {
-            worktree_holder(
-                agents,
-                &tree,
-                &[],
-                |agent| idle_pane_will_close(agent, &close),
-                |agent| close.iter().any(|pane| pane.matches_agent(agent)),
-            )
+            worktree_holder(agents, &tree, &[], test_ignore(&close), test_own(&close))
         };
         assert_eq!(
             holder(&[agent_row("own", "%1", &tree, Idle)]),
@@ -2051,6 +2222,31 @@ mod tests {
             ]),
             Holder::Nobody
         );
+    }
+
+    /// Two tmux servers share the socket basename `default` and both have
+    /// `%1`. A tmux snapshot row carries the SHORT socket name (`default`),
+    /// so `matches_agent` (basename + `%N`) alone cannot tell a foreign `%1`
+    /// on another server from the closing `%1`: it matches both. This is
+    /// exactly why production also live-confirms the incarnation
+    /// (`agent_is_own_live`); the unit here pins the ambiguity the matcher
+    /// has, so a future change that narrows `matches_agent` is noticed.
+    #[test]
+    fn same_basename_sockets_are_ambiguous_to_the_snapshot_matcher() {
+        let close = [own_pane("%1")]; // incarnation socket /tmp/tmux-1/default
+                                      // A tmux row stores the short socket name; `default` is the basename
+                                      // of a different server's socket too.
+        let on_other_server = agent_on(
+            "theirs",
+            "%1",
+            "default",
+            Path::new("/tmp"),
+            tend::AgentState::Working,
+        );
+        // The short name collides, so the matcher treats the foreign row as
+        // the closing pane. agent_is_own_live would then reject it via the
+        // live incarnation probe (not exercised here: it needs tmux).
+        assert!(close[0].matches_agent(&on_other_server));
     }
 
     #[cfg(unix)]
