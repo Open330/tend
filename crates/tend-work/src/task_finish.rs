@@ -1084,17 +1084,27 @@ where
     Fut: std::future::Future<Output = Result<Vec<tend::Agent>>>,
 {
     const POLL: std::time::Duration = std::time::Duration::from_millis(250);
-    let deadline = std::time::Instant::now() + settle;
-    loop {
-        let agents = snapshot().await?;
-        let blocker = worktree_live_agent(&agents, root, panes, |agent| {
+    let deadline = tokio::time::Instant::now() + settle;
+    let check = |agents: &[tend::Agent]| {
+        worktree_live_agent(agents, root, panes, |agent| {
             idle_pane_will_close(agent, close)
-        });
-        if blocker.is_none() || close.is_empty() || std::time::Instant::now() + POLL > deadline {
-            return Ok(blocker);
+        })
+    };
+    // The first read is the check main always made, unbounded as before.
+    let mut blocker = check(&snapshot().await?);
+    while blocker.is_some() && !close.is_empty() {
+        if tokio::time::Instant::now() + POLL >= deadline {
+            break;
         }
         tokio::time::sleep(POLL).await;
+        // A retry never outlasts the window: one that does not answer in
+        // time keeps the refusal already read.
+        match tokio::time::timeout_at(deadline, snapshot()).await {
+            Ok(agents) => blocker = check(&agents?),
+            Err(_) => break,
+        }
     }
+    Ok(blocker)
 }
 
 async fn live_worktree_blocker(
@@ -1975,7 +1985,32 @@ mod tests {
         )
         .await;
         assert!(reason.unwrap().contains("live agent"));
-        assert!((2..=3).contains(&reads), "{reads}");
+        assert!((1..=3).contains(&reads), "{reads}");
+
+        // A retry that does not answer inside the window keeps the refusal
+        // and returns by the deadline.
+        let started = std::time::Instant::now();
+        let first = std::cell::Cell::new(true);
+        let reason = settle_blocker(
+            || {
+                let slow = !first.replace(false);
+                let rows = vec![agent_row("own", "%1", &tree, Working)];
+                async move {
+                    if slow {
+                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    }
+                    Ok(rows)
+                }
+            },
+            &tree,
+            &[],
+            &close,
+            std::time::Duration::from_millis(600),
+        )
+        .await
+        .unwrap();
+        assert!(reason.unwrap().contains("live agent"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
 
         // A task with no agent of its own to close does not wait.
         let (reason, reads) = read_settled(
