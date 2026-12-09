@@ -1100,6 +1100,8 @@ where
         // A retry never outlasts the window: one that does not answer in
         // time keeps the refusal already read.
         match tokio::time::timeout_at(deadline, snapshot()).await {
+            // A reply polled ready after the window closed does not count.
+            Ok(_) if tokio::time::Instant::now() >= deadline => break,
             Ok(agents) => blocker = check(&agents?),
             Err(_) => break,
         }
@@ -1951,6 +1953,44 @@ mod tests {
         (reason, reads.get())
     }
 
+    /// A retry that does not answer inside the window keeps the refusal and
+    /// returns at the deadline.
+    #[tokio::test(start_paused = true)]
+    async fn clean_up_settle_retry_never_outlasts_the_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = tend::paths::canonicalize(dir.path()).unwrap();
+        let close = [own_pane("%1")];
+        let settle = std::time::Duration::from_millis(600);
+        let started = tokio::time::Instant::now();
+        let reads = std::cell::Cell::new(0);
+        let reason = settle_blocker(
+            || {
+                reads.set(reads.get() + 1);
+                let slow = reads.get() > 1;
+                let rows = vec![agent_row("own", "%1", &tree, tend::AgentState::Idle)];
+                let busy = vec![agent_row("own", "%1", &tree, tend::AgentState::Working)];
+                async move {
+                    if slow {
+                        // Would clear the blocker, but only after the window.
+                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                        Ok(rows)
+                    } else {
+                        Ok(busy)
+                    }
+                }
+            },
+            &tree,
+            &[],
+            &close,
+            settle,
+        )
+        .await
+        .unwrap();
+        assert!(reason.unwrap().contains("live agent"));
+        assert_eq!(reads.get(), 2, "the slow retry started");
+        assert_eq!(started.elapsed(), settle);
+    }
+
     /// Right after Create PR the task's own agent can still read as not
     /// idle for a moment: Clean up's preview asks again instead of
     /// refusing, and still refuses while it keeps working.
@@ -1986,31 +2026,6 @@ mod tests {
         .await;
         assert!(reason.unwrap().contains("live agent"));
         assert!((1..=3).contains(&reads), "{reads}");
-
-        // A retry that does not answer inside the window keeps the refusal
-        // and returns by the deadline.
-        let started = std::time::Instant::now();
-        let first = std::cell::Cell::new(true);
-        let reason = settle_blocker(
-            || {
-                let slow = !first.replace(false);
-                let rows = vec![agent_row("own", "%1", &tree, Working)];
-                async move {
-                    if slow {
-                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                    }
-                    Ok(rows)
-                }
-            },
-            &tree,
-            &[],
-            &close,
-            std::time::Duration::from_millis(600),
-        )
-        .await
-        .unwrap();
-        assert!(reason.unwrap().contains("live agent"));
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
 
         // A task with no agent of its own to close does not wait.
         let (reason, reads) = read_settled(
