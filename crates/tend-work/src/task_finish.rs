@@ -873,11 +873,12 @@ pub async fn cleanup_preview(client: &Client, identity: &WorkIdentity) -> Result
         .filter(|tree| !receipt.is_empty() && tree.path.is_absolute())
     {
         Some(tree) => {
-            live_worktree_blocker(
+            settled_worktree_blocker(
                 client,
                 &tree.path,
                 everywhere.as_deref().unwrap_or_default(),
-                |agent| idle_pane_will_close(agent, &close),
+                &close,
+                OWN_AGENT_SETTLE,
             )
             .await?
         }
@@ -1040,6 +1041,74 @@ fn inspect_worktree(
     )
 }
 
+/// How long Clean up's preview waits for the task's own agent to settle.
+const OWN_AGENT_SETTLE: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// [`live_worktree_blocker`], asked again for up to `settle` while the task
+/// has agents of its own to close. Right after Create PR the task's agent can
+/// briefly read as not idle; the same check then clears without a person
+/// cancelling and asking again. The rule is unchanged: only a check that
+/// passes lets Clean up go on, and the check under the finish hold still runs
+/// once more. Waiting happens here, before the hold is taken.
+async fn settled_worktree_blocker(
+    client: &Client,
+    root: &Path,
+    panes: &[(String, PathBuf)],
+    close: &[OwnedPane],
+    settle: std::time::Duration,
+) -> Result<Option<String>> {
+    settle_blocker(
+        || async {
+            client
+                .snapshot()
+                .await
+                .context("check the worktree for live agents")
+        },
+        root,
+        panes,
+        close,
+        settle,
+    )
+    .await
+}
+
+async fn settle_blocker<F, Fut>(
+    mut snapshot: F,
+    root: &Path,
+    panes: &[(String, PathBuf)],
+    close: &[OwnedPane],
+    settle: std::time::Duration,
+) -> Result<Option<String>>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<tend::Agent>>>,
+{
+    const POLL: std::time::Duration = std::time::Duration::from_millis(250);
+    let deadline = tokio::time::Instant::now() + settle;
+    let check = |agents: &[tend::Agent]| {
+        worktree_live_agent(agents, root, panes, |agent| {
+            idle_pane_will_close(agent, close)
+        })
+    };
+    // The first read is the check main always made, unbounded as before.
+    let mut blocker = check(&snapshot().await?);
+    while blocker.is_some() && !close.is_empty() {
+        if tokio::time::Instant::now() + POLL >= deadline {
+            break;
+        }
+        tokio::time::sleep(POLL).await;
+        // A retry never outlasts the window: one that does not answer in
+        // time keeps the refusal already read.
+        match tokio::time::timeout_at(deadline, snapshot()).await {
+            // A reply polled ready after the window closed does not count.
+            Ok(_) if tokio::time::Instant::now() >= deadline => break,
+            Ok(agents) => blocker = check(&agents?),
+            Err(_) => break,
+        }
+    }
+    Ok(blocker)
+}
+
 async fn live_worktree_blocker(
     client: &Client,
     root: &Path,
@@ -1050,6 +1119,15 @@ async fn live_worktree_blocker(
         .snapshot()
         .await
         .context("check the worktree for live agents")?;
+    Ok(worktree_live_agent(&agents, root, panes, ignore))
+}
+
+fn worktree_live_agent(
+    agents: &[tend::Agent],
+    root: &Path,
+    panes: &[(String, PathBuf)],
+    ignore: impl Fn(&tend::Agent) -> bool,
+) -> Option<String> {
     let inside =
         |path: &Path| tend::paths::canonicalize(path).is_ok_and(|path| path.starts_with(root));
     let live = agents.iter().any(|agent| {
@@ -1070,9 +1148,9 @@ async fn live_worktree_blocker(
                 })
             })
     });
-    Ok(live.then(|| {
+    live.then(|| {
         "A live agent still holds this worktree. Close the agent before cleaning up.".to_owned()
-    }))
+    })
 }
 
 /// Why the worktree at `root` must stay, if it must.
@@ -1825,6 +1903,140 @@ mod tests {
                 .unwrap()
                 .contains("not committed")
         );
+    }
+
+    fn agent_row(session: &str, pane: &str, cwd: &Path, state: tend::AgentState) -> tend::Agent {
+        serde_json::from_value(serde_json::json!({
+            "kind": "claude_code",
+            "session_id": session,
+            "pane": pane,
+            "tmux_socket": "/tmp/tmux-1/default",
+            "cwd": cwd,
+            "state": state,
+            "started_at": "2026-12-09T00:00:00Z",
+            "last_activity_at": "2026-12-09T00:00:00Z",
+            "state_entered_at": "2026-12-09T00:00:00Z",
+        }))
+        .unwrap()
+    }
+
+    fn own_pane(pane: &str) -> OwnedPane {
+        OwnedPane {
+            pane: pane.to_owned(),
+            agent: "claude".to_owned(),
+            incarnation: "/tmp/tmux-1/default\t42".to_owned(),
+        }
+    }
+
+    /// The settled blocker over scripted snapshots, and how many it read.
+    async fn read_settled(
+        tree: &Path,
+        close: &[OwnedPane],
+        rows: Vec<Vec<tend::Agent>>,
+        settle: std::time::Duration,
+    ) -> (Option<String>, usize) {
+        let reads = std::cell::Cell::new(0);
+        let rows = std::cell::RefCell::new(rows.into_iter());
+        let reason = settle_blocker(
+            || {
+                reads.set(reads.get() + 1);
+                let next = rows.borrow_mut().next().unwrap_or_default();
+                async move { Ok(next) }
+            },
+            tree,
+            &[],
+            close,
+            settle,
+        )
+        .await
+        .unwrap();
+        (reason, reads.get())
+    }
+
+    /// A retry that does not answer inside the window keeps the refusal and
+    /// returns at the deadline.
+    #[tokio::test(start_paused = true)]
+    async fn clean_up_settle_retry_never_outlasts_the_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = tend::paths::canonicalize(dir.path()).unwrap();
+        let close = [own_pane("%1")];
+        let settle = std::time::Duration::from_millis(600);
+        let started = tokio::time::Instant::now();
+        let reads = std::cell::Cell::new(0);
+        let reason = settle_blocker(
+            || {
+                reads.set(reads.get() + 1);
+                let slow = reads.get() > 1;
+                let rows = vec![agent_row("own", "%1", &tree, tend::AgentState::Idle)];
+                let busy = vec![agent_row("own", "%1", &tree, tend::AgentState::Working)];
+                async move {
+                    if slow {
+                        // Would clear the blocker, but only after the window.
+                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                        Ok(rows)
+                    } else {
+                        Ok(busy)
+                    }
+                }
+            },
+            &tree,
+            &[],
+            &close,
+            settle,
+        )
+        .await
+        .unwrap();
+        assert!(reason.unwrap().contains("live agent"));
+        assert_eq!(reads.get(), 2, "the slow retry started");
+        assert_eq!(started.elapsed(), settle);
+    }
+
+    /// Right after Create PR the task's own agent can still read as not
+    /// idle for a moment: Clean up's preview asks again instead of
+    /// refusing, and still refuses while it keeps working.
+    #[tokio::test]
+    async fn clean_up_asks_again_while_the_tasks_own_agent_settles() {
+        use tend::AgentState::{Idle, Working};
+        let dir = tempfile::tempdir().unwrap();
+        let tree = tend::paths::canonicalize(dir.path()).unwrap();
+        let close = [own_pane("%1")];
+        let settle = std::time::Duration::from_secs(5);
+
+        // Working on the first read, Idle on the next: no refusal.
+        let (reason, reads) = read_settled(
+            &tree,
+            &close,
+            vec![
+                vec![agent_row("own", "%1", &tree, Working)],
+                vec![agent_row("own", "%1", &tree, Idle)],
+            ],
+            settle,
+        )
+        .await;
+        assert_eq!(reason, None);
+        assert_eq!(reads, 2);
+
+        // Still working when the wait ends: refused, as before.
+        let (reason, reads) = read_settled(
+            &tree,
+            &close,
+            vec![vec![agent_row("own", "%1", &tree, Working)]; 8],
+            std::time::Duration::from_millis(600),
+        )
+        .await;
+        assert!(reason.unwrap().contains("live agent"));
+        assert!((1..=3).contains(&reads), "{reads}");
+
+        // A task with no agent of its own to close does not wait.
+        let (reason, reads) = read_settled(
+            &tree,
+            &[],
+            vec![vec![agent_row("theirs", "%2", &tree, Idle)]; 4],
+            settle,
+        )
+        .await;
+        assert!(reason.unwrap().contains("live agent"));
+        assert_eq!(reads, 1);
     }
 
     #[cfg(unix)]
