@@ -1428,3 +1428,125 @@ async fn full_history_widens_pages_only_after_budget_acknowledgement() {
         server.await.unwrap();
     }
 }
+
+/// The background startup read fills a hidden mailbox's badges, but never
+/// replaces a mailbox the operator loaded (or opened) while it was in flight.
+#[test]
+fn startup_mailbox_fills_hidden_badges_without_overwriting_later_loads() {
+    let mut human = collab_request("%2");
+    human.to = Participant::console(human.from.room.clone());
+    let origin = CollaborationOrigin {
+        exact_session: false,
+        pane: "%1".into(),
+        socket: Some("default".into()),
+        console: true,
+        agent_session_id: None,
+    };
+    let room = RoomContext {
+        current: human.to.clone(),
+        peers: vec![human.from.clone()],
+        unread: 1,
+        unread_replies: 0,
+    };
+    let startup = |human: &CollaborationRequest| super::super::collaboration::StartupMailbox {
+        origin: origin.clone(),
+        room: Ok(room.clone()),
+        human: Ok(vec![human.clone()]),
+    };
+    let fresh = || {
+        let mut app = collab_app("%2");
+        app.apply_screen(WatchScreen::Board);
+        app.collaboration = WatchCollaboration {
+            origin: Some(origin.clone()),
+            ..WatchCollaboration::default()
+        };
+        app
+    };
+
+    let mut app = fresh();
+    apply_startup_mailbox(&mut app, startup(&human));
+    assert_eq!(app.collaboration.human, vec![human.clone()]);
+    assert_eq!(
+        app.collaboration.room.as_ref().map(|room| room.unread),
+        Some(1)
+    );
+
+    let mut opened = fresh();
+    opened.collaboration_mailbox.open = true;
+    apply_startup_mailbox(&mut opened, startup(&human));
+    assert!(
+        opened.collaboration.room.is_none(),
+        "an open mailbox loads its own history"
+    );
+
+    let mut loaded = fresh();
+    loaded.collaboration.room = Some(room.clone());
+    apply_startup_mailbox(&mut loaded, startup(&human));
+    assert!(loaded.collaboration.human.is_empty(), "a newer load wins");
+}
+
+/// Startup hands over `hello` before the mailbox stage answers, so the
+/// capability flags and skew banner never wait on a slow mailbox.
+#[cfg(unix)]
+#[tokio::test]
+async fn startup_capabilities_arrive_before_a_slow_mailbox() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("slow-mailbox.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        // The `hello` request answers at once (after the connection's own
+        // handshake line).
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut reader = BufReader::new(read);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        write.write_all(b"{\"ok\":true}\n").await.unwrap();
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        let hello = serde_json::json!({"ok":true,"protocol":tend::event::PROTOCOL_VERSION,
+            "version":env!("CARGO_PKG_VERSION"),
+            "capabilities":[tend::collaboration::HUMAN_QUERY_CAPABILITY,
+                tend::collaboration::OPEN_COUNTS_CAPABILITY,
+                tend::collaboration::EXACT_SESSION_CAPABILITY]});
+        let mut bytes = serde_json::to_vec(&hello).unwrap();
+        bytes.push(b'\n');
+        write.write_all(&bytes).await.unwrap();
+        // The mailbox stage's connection is held open, unanswered.
+        let (held, _) = listener.accept().await.unwrap();
+        let _ = release_rx.await;
+        drop(held);
+    });
+    let client = Client::new(socket);
+    let origin = CollaborationOrigin {
+        exact_session: false,
+        pane: "%1".into(),
+        socket: Some("default".into()),
+        console: true,
+        agent_session_id: None,
+    };
+    let (hello_tx, hello_rx) = tokio::sync::oneshot::channel();
+    let mailbox = tokio::spawn(async move {
+        super::super::collaboration::read_startup_mailbox(&client, origin, hello_tx).await
+    });
+    let hello = tokio::time::timeout(Duration::from_secs(3), hello_rx)
+        .await
+        .expect("hello arrives without waiting for the mailbox")
+        .expect("hello sent");
+    assert!(!mailbox.is_finished(), "the mailbox stage is still waiting");
+    let mut app = collab_app("%2");
+    apply_hello(&mut app, &hello);
+    assert!(app.human_query_supported);
+    assert!(app.open_counts_supported);
+    assert!(app.exact_session_supported);
+    assert!(app.version_skew.is_none());
+    release_tx.send(()).unwrap();
+    let startup = mailbox.await.unwrap();
+    assert!(
+        startup.room.is_err(),
+        "the dropped connection fails the room read"
+    );
+    server.await.unwrap();
+}

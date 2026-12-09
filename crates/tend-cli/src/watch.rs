@@ -184,16 +184,17 @@ use board_actions::{
     still_sending, BoardPending,
 };
 use collaboration::{
-    active_ask_conversation, append_human_interaction, ask_revision_updates,
+    active_ask_conversation, append_human_interaction, apply_startup_mailbox, ask_revision_updates,
     clamp_collaboration_mailbox, collaboration_open_hint, collaboration_requests,
     collaboration_revision_updates, detail_for, is_ask_running, move_collaboration_mailbox,
     open_watch_collaboration_composer, open_watch_collaboration_mailbox,
-    participant_matches_window, refresh_ask_entries, refresh_fleet_collaboration,
-    refresh_selected_collaboration_detail, refresh_watch_collaboration, reply_status_badge,
-    request_kind_badge, request_kind_label, run_watch_collaboration_composer, scan_board,
-    selected_collaboration_request, selected_move_target, short_collaboration_request_id,
-    sync_collab_screen_from_cache, toggle_collaboration_mailbox, toggle_collaboration_mark,
-    visible_ask_entries, work_mode_badge, work_mode_label, BOARD_REFRESH_INTERVAL,
+    participant_matches_window, read_startup_mailbox, refresh_ask_entries,
+    refresh_fleet_collaboration, refresh_selected_collaboration_detail,
+    refresh_watch_collaboration, reply_status_badge, request_kind_badge, request_kind_label,
+    run_watch_collaboration_composer, scan_board, selected_collaboration_request,
+    selected_move_target, short_collaboration_request_id, sync_collab_screen_from_cache,
+    toggle_collaboration_mailbox, toggle_collaboration_mark, visible_ask_entries, work_mode_badge,
+    work_mode_label, BOARD_REFRESH_INTERVAL,
 };
 use collaboration_model::{
     history_for_scope, BroadcastReport, BroadcastRow, CollaborationComposeDefaults,
@@ -222,8 +223,8 @@ use input::{
 };
 use inspector::{render_topology_inspector, unambiguous_session_activity_secs};
 use model::{
-    persist_watch_sort, probe_version_skew, restart_daemon_from_watch, sort_label, InitialPaneHint,
-    TreeTarget, VisibleTarget, WatchEventEntry, WatchEventKind, MAX_WATCH_EVENTS,
+    apply_hello, persist_watch_sort, probe_version_skew, restart_daemon_from_watch, sort_label,
+    InitialPaneHint, TreeTarget, VisibleTarget, WatchEventEntry, WatchEventKind, MAX_WATCH_EVENTS,
 };
 use preview::{build_pane_capture_body, build_pane_capture_body_on, render_preview};
 use preview_input::{handle_preview_event, preview_label, preview_position};
