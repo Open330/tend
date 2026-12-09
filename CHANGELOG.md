@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.70] - 2026-12-09
+
 ### Fixed
 - Collaboration requests that open a new tendd connection (`tend watch`, `tend msg`, peers, a fresh MCP call) no longer take about a second on macOS hosts with many Workers. Every participant discovery re-verifies each live Worker's launch fence, and each check read the whole process table with `ps` up to three times plus a `ps -p` for the start time, so a dozen Workers cost ~40 process spawns per request. The checks now share one process-table read and one start-time read: verifying 10 Worker fences went from ~1.05 s to ~63 ms with the same results.
 - `tend watch` (the `prefix + s` popup) shows the agent list as soon as the pane scan returns instead of after the mailbox loads. Startup read the mailbox context and the open human requests before it started the topology refresh, and those two daemon calls cost about a second each on a host with a dozen workers, so the list appeared after ~2.1 s on every open. The topology refresh now starts first; a hidden mailbox's `hello`, room and human requests are read in the background, in the same order, and their badges fill in when they arrive. Measured on one Mac against the same daemon: the first populated frame went from ~2.0 s to ~0.1 s.
