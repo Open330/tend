@@ -1,12 +1,13 @@
 use super::{
-    append_human_interaction, apply_outcome_to_app, apply_rename, apply_startup_mailbox,
-    ask_revision_updates, board_message_stale, board_screen, board_window, build_watch_topology,
-    capture_tmux_window, clamp_active_message_skill, clamp_collaboration_mailbox, collab_screen,
-    create_window, disable_raw_mode, dispatch_quick_action, drain_pending_events, enable_raw_mode,
-    execute, finish_board_message, finish_rename, focus_active_message_skill, handle_event,
-    icons_unicode, io, is_ask_running, is_many_pane, mpsc, open_preview_for,
-    open_watch_collaboration_composer, open_watch_collaboration_mailbox, open_work_up_window,
-    pane_capture_target, pane_work_display_name, pane_work_group_key, persist_watch_collab_layout,
+    append_human_interaction, apply_hello, apply_outcome_to_app, apply_rename,
+    apply_startup_mailbox, ask_revision_updates, board_message_stale, board_screen, board_window,
+    build_watch_topology, capture_tmux_window, clamp_active_message_skill,
+    clamp_collaboration_mailbox, collab_screen, create_window, disable_raw_mode,
+    dispatch_quick_action, drain_pending_events, enable_raw_mode, execute, finish_board_message,
+    finish_rename, focus_active_message_skill, handle_event, icons_unicode, io, is_ask_running,
+    is_many_pane, mpsc, open_preview_for, open_watch_collaboration_composer,
+    open_watch_collaboration_mailbox, open_work_up_window, pane_capture_target,
+    pane_work_display_name, pane_work_group_key, persist_watch_collab_layout,
     persist_watch_collaboration_defaults, persist_watch_inspector_split, persist_watch_sort,
     persist_watch_value, probe_version_skew, read_startup_mailbox, refresh_ask_entries,
     refresh_board_collaboration, refresh_fleet_collaboration,
@@ -850,13 +851,16 @@ pub async fn run(
     // negotiation — and apply them whenever they land.
     let hidden_mailbox =
         !app.collaboration_mailbox.open && app.watch_cfg.screen != WatchScreen::Collab;
+    let mut startup_hello = None;
     let mut startup_mailbox = match app.collaboration.origin.clone() {
         Some(origin) if hidden_mailbox => {
+            let (hello_tx, hello_rx) = tokio::sync::oneshot::channel();
             let (tx, rx) = tokio::sync::oneshot::channel();
             let client = client.clone();
             tokio::spawn(async move {
-                let _ = tx.send(read_startup_mailbox(&client, origin).await);
+                let _ = tx.send(read_startup_mailbox(&client, origin, hello_tx).await);
             });
+            startup_hello = Some(hello_rx);
             Some(rx)
         }
         _ => None,
@@ -920,6 +924,19 @@ pub async fn run(
     let mut last_board_refresh = std::time::Instant::now();
 
     loop {
+        // Capabilities first: they arrive well before the mailbox and decide
+        // which path every capability-dependent read takes.
+        if let Some(pending) = startup_hello.as_mut() {
+            match pending.try_recv() {
+                Ok(hello) => {
+                    apply_hello(&mut app, &hello);
+                    startup_hello = None;
+                    needs_render = true;
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => startup_hello = None,
+            }
+        }
         if let Some(pending) = startup_mailbox.as_mut() {
             match pending.try_recv() {
                 Ok(startup) => {

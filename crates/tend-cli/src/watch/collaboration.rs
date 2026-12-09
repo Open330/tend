@@ -437,20 +437,25 @@ async fn refresh_hidden_mailbox(
     apply_hidden_mailbox(app, room, human);
 }
 
-/// What a hidden mailbox shows first, read off the input loop at startup:
-/// `hello`, then the room, then the human requests — the order
-/// `probe_version_skew` and `refresh_watch_collaboration` keep inline, so the
-/// capability-dependent read still sees the negotiated capabilities.
+/// What a hidden mailbox shows first, read off the input loop at startup.
 pub(crate) struct StartupMailbox {
-    pub(super) hello: Option<tend::ipc::Hello>,
     pub(super) origin: CollaborationOrigin,
     pub(super) room: Result<RoomContext, String>,
     pub(super) human: Result<Vec<CollaborationRequest>, String>,
 }
 
+/// Startup's daemon reads for a hidden mailbox, in two stages.
+///
+/// `hello` goes out on `negotiated` the moment it answers, so the input loop
+/// applies capabilities and the version-skew banner without waiting for the
+/// mailbox: Board actions, the board badge read and a manual refresh all
+/// choose their path from those flags. The mailbox reads follow, after the
+/// negotiation, exactly as `probe_version_skew` then
+/// `refresh_watch_collaboration` order them inline.
 pub(super) async fn read_startup_mailbox(
     client: &Client,
     origin: CollaborationOrigin,
+    negotiated: tokio::sync::oneshot::Sender<tend::ipc::Hello>,
 ) -> StartupMailbox {
     let hello = client.hello(Duration::from_secs(2)).await.ok();
     let supported = hello.as_ref().is_some_and(|hello| {
@@ -459,6 +464,9 @@ pub(super) async fn read_startup_mailbox(
             .iter()
             .any(|cap| cap == tend::collaboration::HUMAN_QUERY_CAPABILITY)
     });
+    if let Some(hello) = hello {
+        let _ = negotiated.send(hello);
+    }
     let room = client
         .collaboration_context(&origin)
         .await
@@ -473,7 +481,6 @@ pub(super) async fn read_startup_mailbox(
         Ok(Vec::new())
     };
     StartupMailbox {
-        hello,
         origin,
         room,
         human,
@@ -481,13 +488,10 @@ pub(super) async fn read_startup_mailbox(
 }
 
 /// Apply a [`read_startup_mailbox`] result that arrived after the first
-/// frames. Capabilities always apply; the mailbox only when nothing has
-/// loaded it since and it is still hidden, so a later, fuller read (the
-/// operator opening the mailbox meanwhile) is never overwritten.
+/// frames, only when nothing has loaded the mailbox since and it is still
+/// hidden, so a later, fuller read (the operator opening the mailbox
+/// meanwhile) is never overwritten.
 pub(super) fn apply_startup_mailbox(app: &mut App, startup: StartupMailbox) {
-    if let Some(hello) = &startup.hello {
-        super::apply_hello(app, hello);
-    }
     let loaded = app.collaboration.room.is_some() || app.collaboration.unavailable.is_some();
     let visible = app.collaboration_mailbox.open || app.watch_cfg.screen == WatchScreen::Collab;
     if loaded || visible || app.collaboration.origin.as_ref() != Some(&startup.origin) {
