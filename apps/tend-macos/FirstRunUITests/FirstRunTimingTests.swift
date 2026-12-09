@@ -230,16 +230,12 @@ final class FirstRunTimingTests: XCTestCase {
         require(cleanup.waitForExistence(timeout: 30), "no Clean up…")
         click(cleanup)
         let cleanConfirm = app.buttons.matching(NSPredicate(format: "label == %@", "Clean up")).firstMatch
-        // Right after Create PR the preview can still count the task's own
-        // agent as live ("A live agent still holds this worktree"): a person
-        // cancels and asks again. Recorded, with the agents tendd sees.
-        var retries = 0
-        while retries < 6, !cleanConfirm.waitForExistence(timeout: 5), seesText("A live agent still holds this worktree", 1) {
-            retries += 1
-            note("Clean up… said a live agent still holds the worktree (try \(retries)); tend agents: \(tendAgents())")
-            click(app.buttons["Cancel"].firstMatch)
-            sleep(5)
-            click(cleanup)
+        // Right after Create PR the preview waits for the task's own agent to
+        // settle (v0.10.71), so it must not refuse with a live agent: a person
+        // would have to cancel and ask again. Record what tendd saw and fail.
+        if !cleanConfirm.waitForExistence(timeout: 15), seesText("A live agent still holds this worktree", 1) {
+            note("Clean up… said a live agent still holds the worktree; tend agents: \(tendAgents())")
+            require(false, "Clean up… refused right after Create PR")
         }
         require(cleanConfirm.waitForExistence(timeout: 30), "no Clean up to confirm")
         require(waitEnabled(cleanConfirm, 30), "Clean up stayed disabled")
@@ -317,7 +313,7 @@ final class FirstRunTimingTests: XCTestCase {
         guard let appPath = env["MAC_FIRST_RUN_APP"] else { return "-" }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: appPath + "/Contents/Helpers/tend")
-        process.arguments = ["agents"]
+        process.arguments = ["agents", "--json"]
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = pipe
