@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.71] - 2026-12-10
+
 ### Fixed
 - Clean up… right after Create PR no longer refuses with "A live agent still holds this worktree" while the task's own agent settles: the preview checks again for a few seconds before refusing.
 
