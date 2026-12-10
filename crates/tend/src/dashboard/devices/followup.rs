@@ -1322,21 +1322,27 @@ async fn hand_off(state: &AppState, after: &mut Followup, target: &Target) -> Op
     Some(authorized)
 }
 
-/// The mailbox request a follow-up becomes: the person's instruction to
-/// the session that already owns its folder, so it takes no execute path
-/// reservation (`allow_path_overlap`). A reservation lasts until a reply,
-/// and a follow-up expects none; without this the host's store refuses it
-/// ("an execute request needs a reply"), which is how the first live
-/// follow-ups ended `unknown`.
+/// The mailbox request a follow-up becomes: the person's instruction to the
+/// session that already owns its folder. It is an ordinary execute request
+/// that expects a reply, so it takes the normal reservation path — checked
+/// against other agents' open execute reservations when it is accepted,
+/// rebound or adopted, and holding a reservation until the session replies.
+/// Approval to send a follow-up to one session therefore never overrides
+/// another agent's hold on the same files. The follow-up succeeds once it is
+/// delivered (claimed or woken); the dashboard does not wait for the reply,
+/// which is only there so the reservation lasts while the session works. The
+/// body asks the agent to reply briefly when done.
 fn followup_request(dispatch_id: &str, label: &str, text: &str) -> NewRequest {
     NewRequest {
         dispatch_id: Some(dispatch_id.to_owned()),
         kind: RequestKind::Task,
-        body: format!("Follow-up from the person, sent through {label}:\n\n{text}"),
-        expects_reply: false,
+        body: format!(
+            "Follow-up from the person, sent through {label}:\n\n{text}\n\nReply briefly when done."
+        ),
+        expects_reply: true,
         notify: Some(true),
         work_mode: WorkMode::Execute,
-        allow_path_overlap: true,
+        allow_path_overlap: false,
         ..NewRequest::default()
     }
 }
