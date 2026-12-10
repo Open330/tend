@@ -300,6 +300,11 @@ pub(crate) trait Engine: Send + Sync + 'static {
     ) -> (SwapRequest, Vec<EngineStep<Self::Target>>);
     fn identity(&self, target: &Self::Target) -> TargetIdentity;
     fn refresh_agent(&self, _target: &mut Self::Target, _agent: &Agent) {}
+    /// A `--when-idle` target's re-read row as its pane shows it now
+    /// ([`account_swap::PreparedTarget::fresh_on_screen`]).
+    fn fresh_on_screen(&self, _target: &mut Self::Target, fresh: Option<Agent>) -> Option<Agent> {
+        fresh
+    }
     /// Plan one target of a retry, as its parent planned it.
     fn prepare_retry(
         &self,
@@ -414,6 +419,10 @@ impl Engine for RealEngine {
 
     fn refresh_agent(&self, target: &mut Self::Target, agent: &Agent) {
         target.refresh_agent(agent);
+    }
+
+    fn fresh_on_screen(&self, target: &mut Self::Target, fresh: Option<Agent>) -> Option<Agent> {
+        target.fresh_on_screen(fresh)
     }
 
     fn prepare_retry(
@@ -574,6 +583,16 @@ impl Engine for DaemonEngine {
             (Self::Real(engine), DaemonTarget::Real(target)) => engine.refresh_agent(target, agent),
             #[cfg(feature = "test-support")]
             _ => {}
+        }
+    }
+
+    fn fresh_on_screen(&self, target: &mut Self::Target, fresh: Option<Agent>) -> Option<Agent> {
+        match (self, target) {
+            (Self::Real(engine), DaemonTarget::Real(target)) => {
+                engine.fresh_on_screen(target, fresh)
+            }
+            #[cfg(feature = "test-support")]
+            _ => fresh,
         }
     }
 
@@ -2187,6 +2206,7 @@ impl<E: Engine> Service<E> {
                     )
                     .cloned()
                 });
+                let fresh = fresh.map(|fresh| self.engine.fresh_on_screen(&mut target, fresh));
                 match fresh {
                     Ok(Some(agent)) if account_swap::waiting_for_idle(&agent) => {
                         if deadline.map_or_else(
@@ -2646,9 +2666,6 @@ fn reason_code(outcome: &SwapOutcome) -> &'static str {
         ("not in a multiplexer pane", "no_pane"),
     ];
     if outcome.status == SwapStatus::Failed {
-        if outcome.note.starts_with("account_unusable:") {
-            return "account_unusable";
-        }
         return "candidates_unavailable";
     }
     CODES

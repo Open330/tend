@@ -78,6 +78,8 @@ struct FakeIo {
     foreground: RefCell<Option<(String, Duration)>>,
     /// Each pid's start, as read now (absent: unknown).
     starts: RefCell<HashMap<u32, String>>,
+    /// Why the target account cannot start (absent: it can).
+    account_refusal: RefCell<Option<String>>,
 }
 
 impl FakeIo {
@@ -121,6 +123,7 @@ impl FakeIo {
             blind: Cell::new(0),
             foreground: RefCell::new(None),
             starts: RefCell::new(HashMap::new()),
+            account_refusal: RefCell::new(None),
         }
     }
 
@@ -195,6 +198,11 @@ impl SwapIo for FakeIo {
 
     fn still_planned(&self, _pid: u32, _start: Option<&str>) -> bool {
         self.owner_ok.get()
+    }
+
+    fn account_starts(&self, check: &super::AccountCheck) -> Result<(), String> {
+        self.record(format!("account {}", check.account));
+        self.account_refusal.borrow().clone().map_or(Ok(()), Err)
     }
 
     fn capture(&self) -> Option<String> {
@@ -344,6 +352,9 @@ fn target(kind: AgentKind, direct: bool, busy: bool) -> Target {
         },
         homes: crate::home_gate::HeldHomes::none(),
         stale_prompt: std::cell::Cell::new(false),
+        screen: None,
+        continue_limited: None,
+        resumed_capped: std::cell::Cell::new(false),
     }
 }
 
@@ -1775,6 +1786,7 @@ mod preflight_tests {
             ],
             env_file: Some((path.into(), digest.map(str::to_owned))),
             respawn_shell: None,
+            account: None,
         }
     }
 
@@ -2663,4 +2675,122 @@ fn an_unsettled_readiness_is_explained_by_the_screen_it_judged() {
         _ => None,
     });
     assert_eq!(why, Some(Some("no_agent_prompt".to_owned())));
+}
+
+/// Captured on jiun-mini (%22): Codex stopped by its usage limit.
+const CODEX_CAPPED: &str = "\
+■ You've hit your usage limit. Try again at 4:32 PM.
+
+›
+
+  ? for shortcuts
+";
+
+fn account_check(account: &str) -> super::AccountCheck {
+    super::AccountCheck {
+        account: account.into(),
+        program: "/opt/bin/aas".into(),
+        args: vec![],
+        env: vec![],
+    }
+}
+
+/// An account `aas` cannot start fails the swap before anything is done
+/// to the agent: no key, no signal, the pane not even kept open.
+#[test]
+fn an_account_that_cannot_start_is_refused_before_the_stop() {
+    let io = FakeIo::new(CODEX_IDLE, codex_agent());
+    *io.account_refusal.borrow_mut() =
+        Some("✗ Cannot run e-effie@codex: access token is still expired".into());
+    let mut target = target(AgentKind::Codex, false, false);
+    target.prerequisites.account = Some(account_check("e-effie@codex"));
+    let (result, log, halted) = run(&io, &target, &launch(), Some("continue"), &mut NoObserver);
+    let Err(Refusal::Failed(note)) = result else {
+        panic!("an account that cannot start must refuse, got {result:?}");
+    };
+    assert!(note.starts_with("preflight_failed:"), "{note}");
+    assert!(note.contains("access token is still expired"), "{note}");
+    assert_eq!(io.sent(), ["account e-effie@codex"]);
+    assert!(log.is_empty());
+    assert!(halted.is_none());
+
+    // One that can is asked once and the swap goes on.
+    let io = FakeIo::new(CODEX_IDLE, codex_agent());
+    let (result, _, _) = run(&io, &target, &launch(), None, &mut NoObserver);
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        io.sent()[..2],
+        ["account e-effie@codex", "signal TERM [10]"]
+    );
+}
+
+/// The swap planned on what the screen showed; if it shows something else
+/// by the time of the stop (the agent was answered, a turn started), the
+/// agent is left alone.
+#[test]
+fn a_screen_that_changed_since_planning_is_left_alone() {
+    let io = FakeIo::new(CODEX_WORKING, codex_agent());
+    let mut target = target(AgentKind::Codex, false, false);
+    target.screen = Some(super::ScreenBasis::Stop(super::ScreenStop::Limited));
+    let (result, log, _) = run(&io, &target, &launch(), Some("continue"), &mut NoObserver);
+    let Err(Refusal::Kept(note)) = result else {
+        panic!("a changed screen must keep the agent, got {result:?}");
+    };
+    assert!(note.starts_with("screen_changed:"), "{note}");
+    assert!(io.sent().is_empty(), "{:?}", io.sent());
+    assert!(log.is_empty());
+
+    let io = FakeIo::new(CODEX_CAPPED, codex_agent());
+    let (result, _, _) = run(&io, &target, &launch(), Some("continue"), &mut NoObserver);
+    assert!(result.is_ok(), "{result:?}");
+}
+
+/// A conversation that comes back on its limit banner (the cap no hook saw)
+/// is sent the capped follow-up although none was planned; one that comes
+/// back at an ordinary prompt is not.
+#[test]
+fn a_conversation_resumed_on_its_limit_banner_is_continued() {
+    let capped_on_resume = || -> React {
+        Box::new(|io: &FakeIo, line: &str| {
+            if line.starts_with("signal TERM") {
+                io.kill(AGENT);
+            }
+            if line == "text \"\\r\"" {
+                match io.previous().as_deref() {
+                    Some("text \"RELAUNCH\"") => {
+                        io.agent_appears_in(Duration::from_secs(1));
+                        io.show(CODEX_CAPPED);
+                    }
+                    Some("prompt \"continue\"") => io.show(CODEX_WORKING),
+                    _ => {}
+                }
+            }
+        })
+    };
+    let mut target = target(AgentKind::Codex, false, false);
+    target.continue_limited = Some("continue".into());
+    let io = FakeIo::new(CODEX_IDLE, capped_on_resume());
+    let (result, _, _) = run(&io, &target, &launch(), None, &mut NoObserver);
+    assert!(result.is_ok(), "{result:?}");
+    assert!(
+        io.sent().iter().any(|op| op == "prompt \"continue\""),
+        "{:?}",
+        io.sent()
+    );
+    assert!(target.resumed_capped.get());
+
+    let target = {
+        let mut target = super::executor_tests::target(AgentKind::Codex, false, false);
+        target.continue_limited = Some("continue".into());
+        target
+    };
+    let io = FakeIo::new(CODEX_IDLE, codex_agent());
+    let (result, _, _) = run(&io, &target, &launch(), None, &mut NoObserver);
+    assert!(result.is_ok(), "{result:?}");
+    assert!(
+        !io.sent().iter().any(|op| op.starts_with("prompt")),
+        "{:?}",
+        io.sent()
+    );
+    assert!(!target.resumed_capped.get());
 }

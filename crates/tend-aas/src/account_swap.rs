@@ -293,6 +293,10 @@ fn recently_active(agent: &Agent, now: time::OffsetDateTime) -> bool {
 
 /// Whether a registered target must remain pending, using fresh hook state.
 pub(crate) fn waiting_for_idle(agent: &Agent) -> bool {
+    // A capped agent is done, however recently: what [`select_at`] says.
+    if is_rate_limited(agent) {
+        return false;
+    }
     is_busy(agent)
         || matches!(
             agent.state,
@@ -1291,7 +1295,9 @@ pub fn query_candidates_within(
         program,
         &["candidates", "--json", "--provider", provider],
         "candidates",
+        None,
         timeout,
+        true,
     )?;
     if !status.success() {
         return Err(format!(
@@ -1310,7 +1316,9 @@ fn run_within(
     program: &str,
     args: &[&str],
     what: &str,
+    env: Option<&[(String, String)]>,
     timeout: Duration,
+    kill_late: bool,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), String> {
     use std::io::Read;
     let deadline = Instant::now() + timeout;
@@ -1320,7 +1328,13 @@ fn run_within(
             timeout.as_secs()
         )
     };
-    let mut child = std::process::Command::new(program)
+    let mut command = std::process::Command::new(program);
+    if let Some(env) = env {
+        command
+            .env_clear()
+            .envs(env.iter().map(|(key, value)| (key, value)));
+    }
+    let mut child = command
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -1348,6 +1362,14 @@ fn run_within(
             Ok(None) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(10));
             }
+            Ok(None) if !kill_late => {
+                // Let it finish (it may be writing a credential); reap it
+                // on its own thread.
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return Err(late());
+            }
             outcome => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -1368,38 +1390,152 @@ fn run_within(
     Ok((status, stdout, stderr))
 }
 
-/// How long an account's start check (`aas e <account> -- --version`)
-/// gets: it may refresh an expired credential over the network first.
-const ACCOUNT_CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long an account's start check gets: it may refresh an expired
+/// credential over the network first. A check still running then is let
+/// finish on its own (never killed mid-write); the target fails.
+const ACCOUNT_CHECK_TIMEOUT: Duration = Duration::from_secs(90);
 
-/// Whether `account` can start here, asked of `aas` the way the relaunch
-/// will use it: `aas e <account> -- --version` refreshes the credential
-/// only if it has expired (what the relaunch's own `aas e` would do) and
-/// then runs the provider's `--version`, so no conversation is started. A
-/// credential `aas` cannot renew fails here, before any agent is stopped.
-pub fn account_starts(program: &str, account: &str) -> Result<(), String> {
-    let (status, stdout, stderr) = run_within(
-        program,
-        &["e", account, "--", "--version"],
-        &format!("e {account}"),
-        ACCOUNT_CHECK_TIMEOUT,
-    )?;
-    if status.success() {
-        return Ok(());
+/// How long a check's verdict is reused for other targets moving onto the
+/// same account with the same `aas` and environment.
+const ACCOUNT_CHECK_REUSE: Duration = Duration::from_secs(120);
+
+/// Whether an account can start, asked of `aas` the way the relaunch will
+/// start it: `aas e <account> [frontend] -- --version`, run by the `aas`
+/// binary the pane's own wrapper process runs, in that process's
+/// environment. `aas e` refreshes the credential only if it has expired
+/// (what the relaunch's own `aas e` would do) and then runs the provider's
+/// `--version`, so no conversation is started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AccountCheck {
+    pub(crate) account: String,
+    pub(crate) program: String,
+    pub(crate) args: Vec<String>,
+    /// The wrapper process's environment (empty: unreadable, the daemon's
+    /// own is used).
+    pub(crate) env: Vec<(String, String)>,
+}
+
+impl AccountCheck {
+    /// The check for a relaunch onto `account` through `line` (an `aas`
+    /// launch line). The binary is the one the wrapper process `pid` runs,
+    /// else what the line names by absolute path, else `fallback` (the
+    /// configured `aas`, for an agent started bare).
+    fn new(line: &LaunchLine, account: &str, pid: Option<u32>, fallback: &str) -> Self {
+        let wrapped = line.account_at.is_some();
+        let named = line.account_at.and_then(|_| line.tokens.first());
+        let file_name = |path: &str| {
+            std::path::Path::new(path)
+                .file_name()
+                .map(std::borrow::ToOwned::to_owned)
+        };
+        // The wrapper process's binary, when it is the program the line
+        // names (a script wrapper's process runs its interpreter instead).
+        let program = pid
+            .filter(|_| wrapped)
+            .and_then(executable_of)
+            .filter(|exe| named.is_some_and(|named| file_name(exe) == file_name(named)))
+            .or_else(|| {
+                named
+                    .filter(|word| std::path::Path::new(word.as_str()).is_absolute())
+                    .cloned()
+            })
+            .unwrap_or_else(|| find_aas(fallback).unwrap_or_else(|| fallback.to_owned()));
+        let mut args = vec!["e".to_owned(), account.to_owned()];
+        // `aas e <name> claude …` runs another provider's UI, which the
+        // relaunch keeps ([`relaunch_line`]): the same here.
+        if let Some(at) = line.account_at {
+            if let Some(frontend) = line
+                .tokens
+                .get(at + 1)
+                .filter(|word| matches!(word.as_str(), "claude" | "codex"))
+            {
+                args.push(frontend.clone());
+            }
+        }
+        args.extend(["--".to_owned(), "--version".to_owned()]);
+        let env = pid
+            .filter(|_| wrapped)
+            .map(tend::accounts::process_environ)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(key, _)| {
+                matches!(
+                    key.as_str(),
+                    "HOME" | "PATH" | "USER" | "LOGNAME" | "SHELL" | "TMPDIR" | "LANG"
+                ) || key.starts_with("XDG_")
+                    || key.starts_with("AAS_")
+            })
+            .collect();
+        Self {
+            account: account.to_owned(),
+            program,
+            args,
+            env,
+        }
     }
-    let said = [stderr, stdout]
-        .iter()
-        .map(|bytes| tend::screen::strip_ansi(&String::from_utf8_lossy(bytes)))
-        .flat_map(|text| {
-            text.lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        })
-        .find(|line| !line.starts_with("aas: "))
-        .unwrap_or_else(|| format!("it exited with {status}"));
-    Err(said)
+
+    /// The check's verdict, shared by every target that asks the same
+    /// question within [`ACCOUNT_CHECK_REUSE`]: one run, the others wait.
+    pub(crate) fn verdict(&self) -> Result<(), String> {
+        type Slot = Arc<std::sync::OnceLock<Result<(), String>>>;
+        static CHECKS: std::sync::OnceLock<std::sync::Mutex<Vec<(String, Instant, Slot)>>> =
+            std::sync::OnceLock::new();
+        let key = format!("{self:?}");
+        let slot = {
+            let mut checks = CHECKS
+                .get_or_init(Default::default)
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            checks.retain(|(_, at, _)| at.elapsed() < ACCOUNT_CHECK_REUSE);
+            if let Some((_, _, slot)) = checks.iter().find(|(asked, _, _)| *asked == key) {
+                Arc::clone(slot)
+            } else {
+                let slot: Slot = Arc::default();
+                checks.push((key, Instant::now(), Arc::clone(&slot)));
+                slot
+            }
+        };
+        slot.get_or_init(|| self.run()).clone()
+    }
+
+    fn run(&self) -> Result<(), String> {
+        let args: Vec<&str> = self.args.iter().map(String::as_str).collect();
+        let what = format!("e {}", self.account);
+        let (status, stdout, stderr) = run_within(
+            &self.program,
+            &args,
+            &what,
+            (!self.env.is_empty()).then_some(self.env.as_slice()),
+            ACCOUNT_CHECK_TIMEOUT,
+            false,
+        )?;
+        if status.success() {
+            return Ok(());
+        }
+        Err([stderr, stdout]
+            .iter()
+            .map(|bytes| tend::screen::strip_ansi(&String::from_utf8_lossy(bytes)))
+            .flat_map(|text| {
+                text.lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .find(|line| !line.starts_with("aas: "))
+            .unwrap_or_else(|| format!("it exited with {status}")))
+    }
+}
+
+/// The absolute path of the program `pid` runs, if it can be read.
+fn executable_of(pid: u32) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    let path = std::fs::read_link(format!("/proc/{pid}/exe"))
+        .ok()
+        .map(|path| path.to_string_lossy().into_owned());
+    #[cfg(not(target_os = "linux"))]
+    let path = tend::process_snapshot::process_executable(pid);
+    path.filter(|path| std::path::Path::new(path).is_absolute())
 }
 
 /// Where the configured `aas` is: a path as given, a bare name looked up
@@ -2149,6 +2285,61 @@ impl PreparedTarget {
         self.planned.agent = agent.clone();
     }
 
+    /// `fresh` (the target's hook row, re-read while `--when-idle` waits)
+    /// as its pane shows it now, the way the plan read it
+    /// ([`settled_on_screen`]): a row its hooks still call busy whose
+    /// screen shows it stopped by its limit is capped. A target taken from
+    /// its screen alone has no row: it is that conversation, idle, while
+    /// its pane still resumes it and rests at its prompt, and busy while a
+    /// turn runs. What was read becomes what is checked before the stop.
+    pub(crate) fn fresh_on_screen(&mut self, fresh: Option<Agent>) -> Option<Agent> {
+        let planned = &mut self.planned;
+        let promoted = fresh.is_none() && planned.screen.is_some();
+        if fresh.is_none() && !promoted {
+            return None;
+        }
+        let socket = target_socket(&planned.pane, &planned.agent);
+        let Some(screen) = planned
+            .backend
+            .capture_pane_on(socket.as_deref(), &planned.pane.pane_id)
+            .map(|screen| tend::screen::strip_ansi(&screen))
+        else {
+            return fresh;
+        };
+        let kind = planned.agent.kind;
+        let stop = stopped_on_screen(kind, &screen);
+        if let Some(agent) = fresh {
+            if is_rate_limited(&agent) {
+                return Some(agent);
+            }
+            planned.screen = match stop {
+                Some(ScreenStop::GoalStalled) if agent.state == AgentState::Idle => None,
+                stop => stop.map(ScreenBasis::Stop),
+            };
+            return Some(settle(agent, stop));
+        }
+        // The pane must still run that conversation, and nothing a hook
+        // reports.
+        let resumed = resumed_in(planned.pane.pane_pid, &[], Some(kind));
+        if resumed.as_ref().map(|(_, session)| session) != Some(&planned.agent.session_id) {
+            return None;
+        }
+        let mut agent = planned.agent.clone();
+        if at_rest(kind, &screen).is_none() {
+            agent.state = AgentState::Working;
+            return Some(agent);
+        }
+        let limited = stop == Some(ScreenStop::Limited);
+        planned.screen = Some(if limited {
+            ScreenBasis::Stop(ScreenStop::Limited)
+        } else {
+            ScreenBasis::Idle
+        });
+        agent.state = AgentState::Idle;
+        agent.rate_limit_scope = None;
+        Some(settle(agent, limited.then_some(ScreenStop::Limited)))
+    }
+
     /// The homes this target would touch: the stopped agent's and the
     /// relaunch's. `None` when nothing will be relaunched (no account, a
     /// dry run).
@@ -2245,7 +2436,8 @@ pub(crate) fn prepare(
     accounts: &tend::accounts::AccountsConfig,
 ) -> (SwapRequest, Vec<Step>) {
     let (resolved, agents, outcomes) = scoped(request, agents, backends);
-    let agents = settled_on_screen(agents, &resolved, backends, time::OffsetDateTime::now_utc());
+    let (agents, settled) =
+        settled_on_screen(agents, &resolved, backends, time::OffsetDateTime::now_utc());
     let mut steps: Vec<Step> = outcomes.into_iter().map(Step::Done).collect();
     let (mut chosen, skipped) = select(&agents, &resolved);
     steps.extend(skipped.into_iter().map(Step::Done));
@@ -2253,7 +2445,16 @@ pub(crate) fn prepare(
     // hook-fed row knows the session id, so it goes first and wins the pane.
     chosen.sort_by_key(|agent| !resumable_id(&agent.session_id));
     let mut outcomes = Vec::new();
-    let planned = plan(chosen, backends, &mut outcomes);
+    let mut planned = plan(chosen, backends, &mut outcomes);
+    for planned in &mut planned {
+        planned.screen = settled
+            .iter()
+            .find(|settled| {
+                planned.agent.pane.as_deref() == Some(settled.pane.as_str())
+                    && planned.agent.tmux_socket == settled.socket
+            })
+            .map(|settled| settled.basis);
+    }
     steps.extend(outcomes.into_iter().map(Step::Done));
     steps.extend(assign_accounts(&resolved, planned, config, accounts));
     (resolved, steps)
@@ -2288,9 +2489,9 @@ pub(crate) fn execute_target(
 }
 
 /// What a pane's screen shows an agent whose hooks still call it busy
-/// actually doing: stopped, its composer empty, no turn running.
+/// actually doing: stopped at its own empty prompt, no turn running.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ScreenStop {
+pub(crate) enum ScreenStop {
     /// Stopped by the provider's usage limit. Codex fires no hook when a
     /// turn ends on its usage limit, so its row stays `working` while the
     /// pane sits on `■ You've hit your usage limit …` and an empty `›`.
@@ -2300,73 +2501,197 @@ enum ScreenStop {
     GoalStalled,
 }
 
+/// What a swap took from a pane's screen, rather than from the agent's
+/// hooks, when it planned a target: checked again, on a fresh capture,
+/// right before the agent is stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScreenBasis {
+    Stop(ScreenStop),
+    /// A row no hook ever registered (a Codex resumed and not prompted
+    /// since fires none), taken as idle at its own empty prompt.
+    Idle,
+}
+
 /// How many non-blank lines at the bottom of the screen are read for a
-/// stop: the banner sits just above the composer and its footer.
+/// running turn: the hint sits just above the composer and its footer.
 const STOP_TAIL_LINES: usize = 12;
 
-/// Whether `screen` shows an agent stopped at its own empty prompt by a
-/// usage limit or a stalled goal. Nothing counts while a turn runs (an
-/// interrupt hint or a spinner on the last lines), a dialog is open, or the
-/// agent's own prompt is not drawn: the banner must be among the last
-/// things on screen, not a quote further up the conversation.
-fn stopped_on_screen(screen: &str) -> Option<ScreenStop> {
-    let tail = screen_tail(screen, STOP_TAIL_LINES);
-    let lower = tail.to_lowercase();
-    if lower.contains("esc to interrupt")
-        || turn_running(screen)
-        || open_question(screen).is_some()
-        || !tend::agent_tui::agent_prompt_visible(screen)
+/// How many lines a banner can wrap to, read upward from the composer.
+const BANNER_LINES: usize = 4;
+
+/// A line of the agent's own output or input history, by its leading
+/// mark: never a banner's wrapped continuation nor a composer footer.
+fn starts_output(line: &str) -> bool {
+    let line = line.trim_start();
+    ["•", "■", "⏺", "⎿", "›", "❯", "└", ">"]
+        .iter()
+        .any(|mark| line.starts_with(mark))
+}
+
+fn is_rule(line: &str) -> bool {
+    let line = line.trim();
+    line.chars().count() >= 5 && line.chars().all(|c| c == '─')
+}
+
+/// Where the agent's own prompt starts in `lines` (`screen`'s lines), when
+/// it is drawn and empty: Codex's last `›` line (history quotes the
+/// person's earlier prompts with `›` too, so only the last one is the
+/// composer), with nothing but its footer below; Claude's top rule above
+/// an empty `❯`. `None` for anything else, a half-typed prompt included.
+fn empty_composer(kind: AgentKind, screen: &str, lines: &[&str]) -> Option<usize> {
+    match kind {
+        AgentKind::Codex => {
+            let at = lines
+                .iter()
+                .rposition(|line| line.trim_start().starts_with('›'))?;
+            let text = lines[at].trim_start().trim_start_matches('›').trim();
+            if !(text.is_empty() || tend::agent_tui::CODEX_PLACEHOLDERS.contains(&text)) {
+                return None;
+            }
+            let below: Vec<&&str> = lines[at + 1..]
+                .iter()
+                .filter(|line| !line.trim().is_empty())
+                .collect();
+            if below.len() > 3 || below.iter().any(|line| starts_output(line)) {
+                return None;
+            }
+            Some(at)
+        }
+        AgentKind::ClaudeCode => {
+            if !claude_prompt_empty(screen) {
+                return None;
+            }
+            let prompt = lines
+                .iter()
+                .rposition(|line| line.trim_start().starts_with('❯'))?;
+            lines[..prompt].iter().rposition(|line| is_rule(line))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `screen` shows the agent at rest: no turn running (an
+/// interrupt hint or a spinner on its last lines), no dialog, and its own
+/// prompt drawn and empty. Where that prompt starts, in `screen`'s lines.
+fn at_rest(kind: AgentKind, screen: &str) -> Option<usize> {
+    let tail = screen_tail(screen, STOP_TAIL_LINES).to_lowercase();
+    if tail.contains("esc to interrupt") || turn_running(screen) || open_question(screen).is_some()
     {
         return None;
     }
-    let limited = lower.lines().any(|line| {
-        let line = line.replace('’', "'");
-        (line.contains("you've hit your") && line.contains("limit"))
-            || line.contains("usage limit reached")
-    });
-    if limited {
-        return Some(ScreenStop::Limited);
-    }
-    lower
-        .contains("goal stalled")
-        .then_some(ScreenStop::GoalStalled)
+    let lines: Vec<&str> = screen.lines().collect();
+    empty_composer(kind, screen, &lines)
 }
 
-/// The agents, with each one its hooks call busy (or just active) checked
-/// against its pane: one the screen shows stopped by a usage limit is
-/// taken as capped (`rate_limited`, so it moves without `--force` and is
-/// sent the follow-up), and one on a stalled goal as idle. Only hook-fed
-/// Claude and Codex rows in one readable pane are read; any other row, or
-/// a screen that shows a turn running, is left as it was.
+/// The provider's own limit banner, as `line` (trimmed, lowercased) shows
+/// it: Codex's `■ You've hit your usage limit …`, Claude's
+/// `⎿ You've hit your (weekly) limit · resets …`.
+fn limit_banner(kind: AgentKind, line: &str) -> bool {
+    let line = line.replace('’', "'");
+    let says = (line.contains("you've hit your") && line.contains("limit"))
+        || line.contains("usage limit reached");
+    says && match kind {
+        AgentKind::Codex => line.starts_with('■'),
+        AgentKind::ClaudeCode => line.starts_with('⎿') || line.starts_with('⏺'),
+        _ => false,
+    }
+}
+
+/// Whether `screen` shows the agent stopped at rest ([`at_rest`]) by its
+/// provider's limit banner, or Codex's stalled goal, as the last thing it
+/// printed: the lines right above its prompt, the banner's own wrapped
+/// lines included. Anything else there (its own output, an older banner
+/// above a later turn) is no stop.
+fn stopped_on_screen(kind: AgentKind, screen: &str) -> Option<ScreenStop> {
+    let composer = at_rest(kind, screen)?;
+    let lines: Vec<&str> = screen.lines().collect();
+    let mut stalled = false;
+    for line in lines[..composer]
+        .iter()
+        .rev()
+        .filter(|line| !line.trim().is_empty() && !is_rule(line))
+        .take(BANNER_LINES + 2)
+    {
+        let line = line.trim().to_lowercase();
+        if kind == AgentKind::Codex
+            && line
+                .trim_start_matches(['•', '■', ' '])
+                .starts_with("goal stalled")
+        {
+            stalled = true;
+            continue;
+        }
+        if limit_banner(kind, &line) {
+            return Some(ScreenStop::Limited);
+        }
+        if starts_output(&line) {
+            break;
+        }
+    }
+    stalled.then_some(ScreenStop::GoalStalled)
+}
+
+/// Whether `screen` still shows what `basis` was taken from.
+fn basis_holds(kind: AgentKind, basis: ScreenBasis, screen: &str) -> bool {
+    match basis {
+        ScreenBasis::Stop(stop) => stopped_on_screen(kind, screen) == Some(stop),
+        ScreenBasis::Idle => at_rest(kind, screen).is_some(),
+    }
+}
+
+/// A row read from its screen: its pane (and server) and what was read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Settled {
+    pane: String,
+    socket: Option<String>,
+    basis: ScreenBasis,
+}
+
+/// The agents, with each one its hooks call busy, just active or idle
+/// checked against its pane: one the screen shows stopped by its limit is
+/// taken as capped (`rate_limited`: it moves without `--force`, is in
+/// `--limited`, and is sent the follow-up), one on a stalled goal as idle.
+/// A row no hook registered (seen on screen only) whose pane runs exactly
+/// one Claude or Codex resuming a conversation by its command line, at
+/// rest at its own prompt, is taken as that agent on that conversation.
+/// Only rows the request could take, in one readable pane, are read; what
+/// was taken from a screen is returned too, to be checked again before the
+/// stop.
 fn settled_on_screen(
     agents: Vec<Agent>,
     request: &SwapRequest,
     backends: &[SharedBackend],
     now: time::OffsetDateTime,
-) -> Vec<Agent> {
+) -> (Vec<Agent>, Vec<Settled>) {
     // Each backend's panes, listed once, the first time one is needed.
     let mut listed: Vec<Option<Vec<tend::tmux::PaneInfo>>> = vec![None; backends.len()];
-    agents
+    let registered: Vec<String> = agents
+        .iter()
+        .filter(|agent| resumable_id(&agent.session_id))
+        .map(|agent| agent.session_id.clone())
+        .collect();
+    let mut settled = Vec::new();
+    let agents = agents
         .into_iter()
         .map(|agent| {
-            // An idle row is read too: a conversation resumed by hand after
-            // a cap (its relaunch stopped at a dialog) is idle, its last
-            // turn the limit banner, and still owed the follow-up.
-            // Only a pane the request could take is read.
             let in_scope = match &request.scope {
                 SwapScope::Targets(targets) => targets.iter().any(|target| {
                     agent.pane.as_deref() == Some(target.as_str()) || agent.session_id == *target
                 }),
                 SwapScope::Limited | SwapScope::All => true,
             };
+            let hooked = resumable_id(&agent.session_id);
             let candidate = in_scope
-                && request.provider.is_none_or(|kind| kind == agent.kind)
-                && resumable_id(&agent.session_id)
-                && provider_name(agent.kind).is_some()
-                && !is_rate_limited(&agent)
-                && (is_busy(&agent)
-                    || agent.state == AgentState::Idle
-                    || recently_active(&agent, now));
+                && if hooked {
+                    provider_name(agent.kind).is_some()
+                        && request.provider.is_none_or(|kind| kind == agent.kind)
+                        && !is_rate_limited(&agent)
+                        && (is_busy(&agent)
+                            || agent.state == AgentState::Idle
+                            || recently_active(&agent, now))
+                } else {
+                    agent.pane.is_some()
+                };
             let Some(pane_id) = agent.pane.clone().filter(|_| candidate) else {
                 return agent;
             };
@@ -2388,12 +2713,81 @@ fn settled_on_screen(
             }) else {
                 return agent;
             };
-            let screen = backend
-                .capture_pane_on(target_socket(pane, &agent).as_deref(), &pane.pane_id)
-                .map(|screen| tend::screen::strip_ansi(&screen));
-            settle(agent, screen.as_deref().and_then(stopped_on_screen))
+            let socket = target_socket(pane, &agent);
+            let Some(screen) = backend
+                .capture_pane_on(socket.as_deref(), &pane.pane_id)
+                .map(|screen| tend::screen::strip_ansi(&screen))
+            else {
+                return agent;
+            };
+            let (agent, basis) = if hooked {
+                let stop = stopped_on_screen(agent.kind, &screen);
+                let basis = match stop {
+                    Some(ScreenStop::GoalStalled) if agent.state == AgentState::Idle => None,
+                    Some(stop) => Some(ScreenBasis::Stop(stop)),
+                    None => None,
+                };
+                (settle(agent, stop), basis)
+            } else {
+                match resumed_in(pane.pane_pid, &registered, request.provider) {
+                    Some((kind, session)) => match at_rest(kind, &screen) {
+                        Some(_) => {
+                            let stop = stopped_on_screen(kind, &screen);
+                            let mut found = agent.clone();
+                            found.kind = kind;
+                            found.session_id = session;
+                            found.state = AgentState::Idle;
+                            // Its screen, not a hook, says it is at rest.
+                            found.last_activity_at = time::OffsetDateTime::UNIX_EPOCH;
+                            let basis = match stop {
+                                Some(ScreenStop::Limited) => ScreenBasis::Stop(ScreenStop::Limited),
+                                _ => ScreenBasis::Idle,
+                            };
+                            let stop = stop.filter(|stop| *stop == ScreenStop::Limited);
+                            (settle(found, stop), Some(basis))
+                        }
+                        None => (agent, None),
+                    },
+                    None => (agent, None),
+                }
+            };
+            if let Some(basis) = basis {
+                settled.push(Settled {
+                    pane: pane.pane_id.clone(),
+                    socket: agent.tmux_socket.clone(),
+                    basis,
+                });
+            }
+            agent
         })
-        .collect()
+        .collect();
+    (agents, settled)
+}
+
+/// The one Claude or Codex under pane process `pane_pid` whose command
+/// line resumes a conversation no hook-fed row holds: its kind and that
+/// conversation. Two agents, none, or no resumed id: `None`.
+fn resumed_in(
+    pane_pid: u32,
+    registered: &[String],
+    provider: Option<AgentKind>,
+) -> Option<(AgentKind, String)> {
+    if pane_pid == 0 {
+        return None;
+    }
+    let processes = pane_processes(pane_pid);
+    let mut found = [AgentKind::Codex, AgentKind::ClaudeCode]
+        .into_iter()
+        .filter(|kind| provider.is_none_or(|wanted| wanted == *kind))
+        .filter_map(|kind| {
+            let joined = find_joined(&processes, pane_pid, kind)?;
+            let session = joined.launch.resumed_id?;
+            (resumable_id(&session) && !registered.contains(&session)).then_some((kind, session))
+        });
+    let (Some(one), None) = (found.next(), found.next()) else {
+        return None;
+    };
+    Some(one)
 }
 
 /// `agent` as the screen shows it: capped for [`ScreenStop::Limited`],
@@ -2540,6 +2934,7 @@ fn plan(
                     pane,
                     backend,
                     shell,
+                    screen: None,
                 });
             }
             Err(note) => outcomes.push(SwapOutcome::new(agent, SwapStatus::Skipped, note)),
@@ -2580,10 +2975,6 @@ fn assign_accounts(
             })
             .filter_map(Option::take)
             .collect();
-        let aas_program = match &backend {
-            Backend::Aas(aas) => Some(find_aas(aas).unwrap_or_else(|| aas.clone())),
-            _ => None,
-        };
         let candidates = match backend {
             Backend::Accounts(profiles) => {
                 steps.extend(profile_steps(request, group, &profiles, provider));
@@ -2651,71 +3042,9 @@ fn assign_accounts(
                 profile_from: None,
             })));
         }
-        // A dry run starts nothing, not even the check (it can refresh an
-        // expired credential).
-        match aas_program.filter(|_| !request.dry_run) {
-            Some(program) => steps.extend(gate_accounts(runs, &program, &account_starts)),
-            None => steps.extend(runs),
-        }
+        steps.extend(runs);
     }
     steps
-}
-
-/// The `aas` a target's relaunch runs: the wrapper its own line names by
-/// absolute path, else `aas` (the configured one, `default`).
-fn relaunch_aas<'a>(line: &'a LaunchLine, default: &'a str) -> &'a str {
-    line.account_at
-        .and_then(|_| line.tokens.first())
-        .map(String::as_str)
-        .filter(|word| std::path::Path::new(word).is_absolute())
-        .unwrap_or(default)
-}
-
-/// The targets, each whose account `starts` (given the `aas` its relaunch
-/// runs, see [`relaunch_aas`]) says cannot start here turned into a failed
-/// row before anything is done to its agent: a relaunch on such an account
-/// would stop the agent and leave its pane at the shell. Each account is
-/// asked once per `aas`, however many targets move onto it.
-fn gate_accounts(
-    steps: Vec<Step>,
-    default_aas: &str,
-    starts: &dyn Fn(&str, &str) -> Result<(), String>,
-) -> Vec<Step> {
-    let mut asked: Vec<((String, String), Result<(), String>)> = Vec::new();
-    steps
-        .into_iter()
-        .map(|step| {
-            let Step::Run(target) = step else {
-                return step;
-            };
-            let Ok(account) = &target.account else {
-                return Step::Run(target);
-            };
-            let key = (
-                relaunch_aas(&target.planned.launch.line, default_aas).to_owned(),
-                account.clone(),
-            );
-            if !asked.iter().any(|(asked, _)| *asked == key) {
-                let verdict = starts(&key.0, account);
-                asked.push((key.clone(), verdict));
-            }
-            match asked.iter().find(|(asked, _)| *asked == key) {
-                Some((_, Err(why))) => {
-                    let mut outcome = SwapOutcome::new(
-                        &target.planned.agent,
-                        SwapStatus::Failed,
-                        format!(
-                            "account_unusable: {account} cannot start here ({why}); nothing was \
-                             done to the agent"
-                        ),
-                    );
-                    outcome.to = Some(account.clone());
-                    Step::Done(outcome)
-                }
-                _ => Step::Run(target),
-            }
-        })
-        .collect()
 }
 
 /// With `--from`, keep only the planned agents whose process-bound account
@@ -2855,6 +3184,7 @@ fn swap_one(
         backend,
         // Read again, live, below.
         shell: _,
+        screen,
     } = planned;
     let mut outcome = SwapOutcome::new(agent, SwapStatus::Skipped, "");
     outcome.agent_session_id.clone_from(session_id);
@@ -2902,6 +3232,21 @@ fn swap_one(
     } else {
         None
     };
+    // Through `aas`: the account is asked whether it can start, right
+    // before the stop, by the `aas` this pane's own wrapper runs.
+    if profiles.is_none() {
+        prerequisites.account = Some(AccountCheck::new(
+            &launch.line,
+            &account,
+            Some(
+                launch
+                    .bound
+                    .as_ref()
+                    .map_or(launch.top_pid, |bound| bound.line_pid),
+            ),
+            &request.aas,
+        ));
+    }
     outcome.command = Some(command.clone());
     let due = follow_up(request, agent);
     outcome.continue_reason = due.map(|(_, reason)| reason);
@@ -2982,6 +3327,9 @@ fn swap_one(
         ),
         homes,
         stale_prompt: std::cell::Cell::new(false),
+        screen: *screen,
+        continue_limited: request.continue_for(true).map(str::to_owned),
+        resumed_capped: std::cell::Cell::new(false),
     };
     // The relaunch must land on the account it was meant for, checked before
     // any follow-up starts work on the wrong one.
@@ -3029,6 +3377,9 @@ fn swap_one(
     } else if target.resumed_on_exit.get() {
         outcome.note = format!("{RESUMED_ON_EXIT}; {}", outcome.note);
         outcome.command.clone_from(&target.resume_command);
+    }
+    if target.resumed_capped.get() {
+        outcome.continue_reason = Some(ContinueReason::RateLimited);
     }
     outcome.continue_withheld = withheld;
     outcome.follow_up = report;
@@ -3286,6 +3637,7 @@ fn profile_prerequisites(
         programs,
         env_file,
         respawn_shell: None,
+        account: None,
     }
 }
 
@@ -3312,6 +3664,9 @@ pub(crate) struct Planned {
     /// [`shell_above`] the agent when planned: whether the pane runs it
     /// directly. Read again, live, right before it is stopped.
     shell: Option<bool>,
+    /// What was taken from its screen rather than its hooks, if anything:
+    /// checked again on a fresh capture right before the stop.
+    screen: Option<ScreenBasis>,
 }
 
 /// Why each account was passed over, for a "nothing left" report.
@@ -3749,6 +4104,13 @@ fn locate(
 struct Target {
     socket: Option<String>,
     pane: String,
+    /// What the swap took from the pane's screen when it planned, checked
+    /// again right before the stop ([`basis_holds`]).
+    screen: Option<ScreenBasis>,
+    /// The follow-up a capped agent gets, for one that shows its limit
+    /// banner only once resumed; and whether it did.
+    continue_limited: Option<String>,
+    resumed_capped: std::cell::Cell<bool>,
     /// The pane's root process; a respawn replaces it.
     pane_pid: std::cell::Cell<u32>,
     /// The pane runs the agent directly, with no shell to type into: it is
@@ -3914,6 +4276,26 @@ fn execute(
             "preflight_failed: {failed}; nothing was done to the agent"
         )));
     }
+    // A target its screen, not its hooks, made eligible (stopped at its
+    // limit, or at rest with no hook row) is stopped only while the screen
+    // still shows that: a turn started since (the person typed, the goal
+    // resumed) leaves it alone.
+    if let Some(basis) = target.screen {
+        if !io
+            .capture()
+            .is_some_and(|screen| basis_holds(target.kind, basis, &screen))
+        {
+            return Err(Refusal::Kept(format!(
+                "screen_changed: planned on its screen ({}), which no longer shows it; left \
+                 alone, swap it again",
+                match basis {
+                    ScreenBasis::Stop(ScreenStop::Limited) => "stopped at its usage limit",
+                    ScreenBasis::Stop(ScreenStop::GoalStalled) => "its goal stalled",
+                    ScreenBasis::Idle => "at rest at its prompt",
+                }
+            )));
+        }
+    }
     let mut answered: Vec<&'static str> = Vec::new();
     // Clearing the prompt to quit loses what was half-typed there; it is
     // typed back once the agent is up again (or stays, if it is kept).
@@ -3992,14 +4374,6 @@ fn execute(
     }
     let ready = await_ready(runner, target, &mut answered);
     target.homes.booted("readiness ended");
-    // Kept open through readiness: a relaunch that exits before its
-    // conversation is ready (a credential it cannot use, a startup error)
-    // would otherwise take the pane, and what it printed, with it. Once
-    // readiness ends with the agent still running, the pane may close with
-    // its agent as before.
-    if target.respawns() && io.agent_running(target.pane_pid.get()) {
-        runner.set_remain_on_exit(Purpose::ReleasePane, false);
-    }
     ready.map_err(|refusal| match refusal {
         Refusal::Failed(note) if target.respawns() && !io.agent_running(target.pane_pid.get()) => {
             Refusal::Failed(format!(
@@ -4014,6 +4388,17 @@ fn execute(
         |pid| io.launch_id_of(pid),
     );
     let (checked, account) = check_account(runner, target, verify, binding.pid())?;
+    // Nothing was owed, but the resumed conversation's last word is its
+    // limit banner (the cap was never seen by a hook, or the swap that
+    // moved it stopped before its follow-up): it is owed one now.
+    let follow_up = follow_up.or_else(|| {
+        let text = target.continue_limited.as_deref()?;
+        let capped = io.capture().is_some_and(|screen| {
+            stopped_on_screen(target.kind, &screen) == Some(ScreenStop::Limited)
+        });
+        target.resumed_capped.set(capped);
+        capped.then_some(text)
+    });
     let (decision, withheld, draft_allowed) = decide_continuation(
         target.evidence,
         follow_up.is_some(),
@@ -4687,6 +5072,15 @@ fn await_ready(
         Duration::from_millis(250),
         answered,
     );
+    // Kept open through readiness: a relaunch that exits before its
+    // conversation is ready (a credential it cannot use, a startup error)
+    // would otherwise take the pane, and what it printed, with it. Once
+    // readiness ends with the agent still running, the pane may close with
+    // its agent as before; released before the readiness is recorded, so
+    // a run that halts on that record leaves no live pane pinned open.
+    if target.respawns() && io.agent_running(target.pane_pid.get()) {
+        runner.set_remain_on_exit(Purpose::ReleasePane, false);
+    }
     let (seen, why) = match &readiness {
         Resume::Ready => (Readiness::Ready, None),
         Resume::Blocked(reason) => (Readiness::Blocked, Some(blocked_why(reason))),
@@ -7153,45 +7547,86 @@ https://chatgpt.com/codex/settings/usage to purchase more credits or try again a
 
     #[test]
     fn a_limit_banner_over_an_empty_prompt_is_a_stop_not_a_turn() {
-        assert_eq!(stopped_on_screen(CODEX_LIMITED), Some(ScreenStop::Limited));
+        let codex = AgentKind::Codex;
+        assert_eq!(
+            stopped_on_screen(codex, CODEX_LIMITED),
+            Some(ScreenStop::Limited)
+        );
         let stalled = CODEX_LIMITED.replace("\n\n›", "\n\n  Goal stalled (/goal resume)\n\n›");
-        assert_eq!(stopped_on_screen(&stalled), Some(ScreenStop::Limited));
+        assert_eq!(
+            stopped_on_screen(codex, &stalled),
+            Some(ScreenStop::Limited)
+        );
         let stalled_only = "• Goal stalled (/goal resume)\n\n›\n\n  ? for shortcuts\n";
         assert_eq!(
-            stopped_on_screen(stalled_only),
+            stopped_on_screen(codex, stalled_only),
             Some(ScreenStop::GoalStalled)
         );
+        // History quotes the person's own prompts with `›` too: only the
+        // last one is the composer.
+        let quoted = format!("› keep going until the suite passes\n\n{CODEX_LIMITED}");
+        assert_eq!(stopped_on_screen(codex, &quoted), Some(ScreenStop::Limited));
         let claude =
             "⏺ Running the suite.\n  ⎿  You've hit your weekly limit · resets 4pm (Asia/Seoul)\n\
             ────────\n❯ \n────────\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n";
-        assert_eq!(stopped_on_screen(claude), Some(ScreenStop::Limited));
+        assert_eq!(
+            stopped_on_screen(AgentKind::ClaudeCode, claude),
+            Some(ScreenStop::Limited)
+        );
+        // Each provider's banner only: Codex's mark under Claude is no stop.
+        assert_eq!(
+            stopped_on_screen(AgentKind::ClaudeCode, CODEX_LIMITED),
+            None
+        );
     }
 
     #[test]
     fn a_running_turn_a_dialog_or_an_old_banner_is_not_a_stop() {
+        let codex = AgentKind::Codex;
         // A turn under way: the interrupt hint, in either case.
         for hint in ["• Working (12s • esc to interrupt)", "  Esc to interrupt"] {
             let working = CODEX_LIMITED.replace("\n\n›", &format!("\n\n{hint}\n›"));
-            assert_eq!(stopped_on_screen(&working), None, "{hint}");
+            assert_eq!(stopped_on_screen(codex, &working), None, "{hint}");
         }
-        // The banner scrolled up past the last lines: an earlier cap, since
-        // answered by a new turn.
+        // An earlier cap, since answered by a new turn: its output sits
+        // between the banner and the prompt, however few lines it is.
         let later = format!(
-            "{CODEX_LIMITED}{}\n›\n\n  ? for shortcuts\n",
-            "• did more work\n".repeat(STOP_TAIL_LINES)
+            "{CODEX_LIMITED}\n› continue\n\n• Resumed the suite.\n\n›\n\n  ? for shortcuts\n"
         );
-        assert_eq!(stopped_on_screen(&later), None);
+        assert_eq!(stopped_on_screen(codex, &later), None);
+        // A half-typed prompt under the banner: someone is answering it.
+        let typing = CODEX_LIMITED.replace("\n\n›\n", "\n\n› continue from the\n");
+        assert_eq!(stopped_on_screen(codex, &typing), None);
+        // The banner quoted in ordinary output, not as the provider's own.
+        let quoted =
+            "• Saw \"You've hit your usage limit\" in the log.\n\n›\n\n  ? for shortcuts\n";
+        assert_eq!(stopped_on_screen(codex, quoted), None);
         // No agent prompt drawn (the shell, a dialog).
         assert_eq!(
-            stopped_on_screen("■ You've hit your usage limit.\n~ ❯ \n"),
+            stopped_on_screen(codex, "■ You've hit your usage limit.\n~ ❯ \n"),
             None
         );
         assert_eq!(
             stopped_on_screen(
+                codex,
                 "■ You've hit your usage limit.\n › 1. Yes, continue\n   2. No, quit\n Press enter to continue\n"
             ),
             None
         );
+    }
+
+    #[test]
+    fn what_a_swap_planned_on_must_still_be_on_screen() {
+        let codex = AgentKind::Codex;
+        let limited = ScreenBasis::Stop(ScreenStop::Limited);
+        assert!(basis_holds(codex, limited, CODEX_LIMITED));
+        assert!(basis_holds(codex, ScreenBasis::Idle, CODEX_LIMITED));
+        let resumed =
+            format!("{CODEX_LIMITED}\n› continue\n\n• Working (2s • esc to interrupt)\n\n›\n");
+        assert!(!basis_holds(codex, limited, &resumed));
+        assert!(!basis_holds(codex, ScreenBasis::Idle, &resumed));
+        let typing = "• Done.\n\n› fix the\n\n  ? for shortcuts\n";
+        assert!(!basis_holds(codex, ScreenBasis::Idle, typing));
     }
 
     #[test]
@@ -7213,6 +7648,9 @@ https://chatgpt.com/codex/settings/usage to purchase more credits or try again a
         let (chosen, skipped) = select_at(&after, &req, now);
         assert_eq!(chosen.len(), 2, "{skipped:?}");
         assert!(is_rate_limited(&after[0]));
+        // `--when-idle` waits on the hooks' busy row, not on the capped one.
+        assert!(waiting_for_idle(&before[0]));
+        assert!(!waiting_for_idle(&after[0]));
         let mut limited_scope = request(SwapScope::Limited);
         limited_scope.continue_when = ContinueWhen::Limited;
         limited_scope.continue_text = Some("continue".into());
@@ -7235,90 +7673,18 @@ https://chatgpt.com/codex/settings/usage to purchase more credits or try again a
     }
 
     #[test]
-    fn an_account_that_cannot_start_fails_its_targets_before_any_stop() {
-        let target = |pane: &str, account: &str| {
-            Step::Run(Box::new(PreparedTarget {
-                planned: Planned {
-                    agent: agent(
-                        pane,
-                        &format!("sid-{pane}"),
-                        AgentKind::Codex,
-                        AgentState::Idle,
-                    ),
-                    session_id: format!("sid-{pane}"),
-                    source: SessionIdSource::Registry,
-                    verified: false,
-                    unverified_reason: None,
-                    fresh: false,
-                    saved_roots: Vec::new(),
-                    process_start: None,
-                    launch: PaneLaunch {
-                        agent_pid: 71,
-                        top_pid: 71,
-                        line: LaunchLine::from_aas("aas e e-ed@codex").unwrap(),
-                        resumed_id: None,
-                        bound: None,
-                    },
-                    pane: test_pane(pane),
-                    backend: tend::backend::default_backend(),
-                    shell: Some(true),
-                },
-                account: Ok(account.to_owned()),
-                candidates: Arc::new(Vec::new()),
-                profiles: None,
-                profile_from: None,
-            }))
-        };
-        let asked = std::cell::RefCell::new(Vec::<String>::new());
-        let steps = gate_accounts(
-            vec![
-                target("%1", "e-effie@codex"),
-                target("%2", "spare@codex"),
-                target("%3", "e-effie@codex"),
-            ],
-            "/opt/bin/aas",
-            &|aas, account| {
-                assert_eq!(aas, "/opt/bin/aas", "the line names `aas` bare");
-                asked.borrow_mut().push(account.to_owned());
-                if account == "e-effie@codex" {
-                    Err("✗ Cannot run e-effie@codex: access token is still expired".into())
-                } else {
-                    Ok(())
-                }
-            },
-        );
-        assert_eq!(
-            *asked.borrow(),
-            ["e-effie@codex", "spare@codex"],
-            "once each"
-        );
-        let shape: Vec<String> = steps
-            .iter()
-            .map(|step| match step {
-                Step::Done(outcome) => format!("done {:?} {}", outcome.status, outcome.note),
-                Step::Run(target) => format!("run {:?}", target.planned.agent.pane),
-            })
-            .collect();
-        assert!(
-            shape[0].starts_with("done Failed account_unusable: e-effie@codex cannot start"),
-            "{shape:?}"
-        );
-        assert!(
-            shape[0].ends_with("nothing was done to the agent"),
-            "{shape:?}"
-        );
-        assert_eq!(shape[1], "run Some(\"%2\")");
-        assert!(
-            shape[2].starts_with("done Failed account_unusable"),
-            "{shape:?}"
-        );
-        // The wrapper a line names by path is the one asked.
-        let line = LaunchLine::from_aas("/tmp/x/aas e e-ed@codex").unwrap();
-        assert_eq!(relaunch_aas(&line, "/opt/bin/aas"), "/tmp/x/aas");
-        assert_eq!(
-            relaunch_aas(&LaunchLine::bare("codex"), "/opt/bin/aas"),
-            "/opt/bin/aas"
-        );
+    fn the_account_check_asks_the_relaunch_s_own_aas() {
+        // Bare `aas`, no readable wrapper process: the configured one.
+        let line = LaunchLine::from_aas("aas e e-ed@codex --yolo").unwrap();
+        let check = AccountCheck::new(&line, "e-effie@codex", None, "/opt/bin/aas");
+        assert_eq!(check.args, ["e", "e-effie@codex", "--", "--version"]);
+        assert!(check.env.is_empty());
+        // A wrapper named by path is the one asked; a frontend word is kept,
+        // as the relaunch keeps it.
+        let line = LaunchLine::from_aas("/tmp/x/aas e a@zai claude --verbose").unwrap();
+        let check = AccountCheck::new(&line, "b@zai", None, "/opt/bin/aas");
+        assert_eq!(check.program, "/tmp/x/aas");
+        assert_eq!(check.args, ["e", "b@zai", "claude", "--", "--version"]);
     }
 
     /// The check runs the real `aas e <account> -- --version` shape and
@@ -7331,6 +7697,7 @@ https://chatgpt.com/codex/settings/usage to purchase more credits or try again a
         std::fs::write(
             &aas,
             "#!/bin/sh\n[ \"$1 $3 $4\" = 'e -- --version' ] || exit 9\n\
+             [ \"$AAS_PROBE\" = on ] || exit 8\n\
              case \"$2\" in good@codex) echo 'codex-cli 0.173.0'; exit 0 ;; esac\n\
              echo \"aas: Codex's daemon socket path exceeds the Unix limit\" >&2\n\
              echo \"✗ Cannot run $2: access token is still expired after native Codex refresh\" >&2\n\
@@ -7339,10 +7706,21 @@ https://chatgpt.com/codex/settings/usage to purchase more credits or try again a
         .unwrap();
         std::fs::set_permissions(&aas, std::os::unix::fs::PermissionsExt::from_mode(0o755))
             .unwrap();
-        let aas = aas.to_str().unwrap();
-        assert_eq!(account_starts(aas, "good@codex"), Ok(()));
+        let check = |account: &str| AccountCheck {
+            account: account.into(),
+            program: aas.to_str().unwrap().into(),
+            args: ["e", account, "--", "--version"]
+                .map(str::to_owned)
+                .to_vec(),
+            // The wrapper's environment, not the daemon's.
+            env: vec![
+                ("PATH".into(), "/usr/bin:/bin".into()),
+                ("AAS_PROBE".into(), "on".into()),
+            ],
+        };
+        assert_eq!(check("good@codex").run(), Ok(()));
         assert_eq!(
-            account_starts(aas, "e-effie@codex"),
+            check("e-effie@codex").run(),
             Err(
                 "✗ Cannot run e-effie@codex: access token is still expired after native Codex refresh"
                     .into()
@@ -7507,6 +7885,7 @@ https://chatgpt.com/codex/settings/usage to purchase more credits or try again a
             pane: test_pane(pane),
             backend: tend::backend::default_backend(),
             shell: Some(true),
+            screen: None,
         };
         let group = || {
             vec![
@@ -7610,6 +7989,7 @@ https://chatgpt.com/codex/settings/usage to purchase more credits or try again a
             pane: test_pane("%1"),
             backend: tend::backend::default_backend(),
             shell: Some(true),
+            screen: None,
         };
         let mut from_home = request(SwapScope::All);
         from_home.from = Some("home".into());
@@ -7657,6 +8037,7 @@ https://chatgpt.com/codex/settings/usage to purchase more credits or try again a
             pane,
             backend: tend::backend::default_backend(),
             shell: Some(true),
+            screen: None,
         };
         let config = SwapConfig {
             aas: "/nonexistent/tend-test/aas".into(),

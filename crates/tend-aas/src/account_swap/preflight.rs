@@ -21,6 +21,9 @@ pub(crate) struct Prerequisites {
     pub(crate) env_file: Option<(String, Option<String>)>,
     /// The shell a respawn runs the line through, for a pane with none.
     pub(crate) respawn_shell: Option<String>,
+    /// Whether the account the line starts can start here
+    /// ([`super::AccountCheck`]): through `aas` only.
+    pub(crate) account: Option<super::AccountCheck>,
 }
 
 /// Which part of the launch a program is.
@@ -116,6 +119,19 @@ pub(super) fn run(
     }
     for (stage, word) in &prerequisites.programs {
         checks.push(program(*stage, io, word));
+    }
+    // Last, and only once everything else is there: it may refresh the
+    // account's expired credential, as the relaunch itself would.
+    if let Some(check) = prerequisites
+        .account
+        .as_ref()
+        .filter(|_| checks.iter().all(|check| check.verdict != Verdict::Fail))
+    {
+        checks.push(match io.account_starts(check) {
+            Ok(()) => Check::new("account", Some(&check.account), Verdict::Pass),
+            Err(why) => Check::new("account", Some(&check.account), Verdict::Fail)
+                .because(format!("it cannot start here ({why})")),
+        });
     }
     checks
 }
