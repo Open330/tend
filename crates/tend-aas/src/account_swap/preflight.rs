@@ -135,19 +135,21 @@ pub(super) fn run(
             cwd: runs_in.clone(),
             ..check.clone()
         };
-        // Asked in the context the typed relaunch gets: the agent's
-        // start environment and the shell's directory. A respawn starts in
-        // a fresh login shell, and an unread environment or directory is
-        // the daemon's: there a start is no proof, only a refusal is.
-        let certain = !direct && !check.env.is_empty() && runs_in.is_some();
+        // Asked in the agent's own start context (its wrapper's
+        // environment, the shell's directory), which the relaunch's need
+        // not be (a respawn's login shell, a variable set only for the old
+        // launch). So a start is no proof the relaunch will start; a
+        // refusal is taken, conservatively, as a reason not to stop it.
         checks.push(match io.account_starts(&check) {
-            Ok(()) if certain => Check::new("account", Some(&check.account), Verdict::Pass),
             Ok(()) => Check::new("account", Some(&check.account), Verdict::Unknown).because(
-                "aas starts it, in a context that may not be the relaunch's (a respawn, or an \
-                 environment or directory that could not be read)",
+                "aas starts it in the agent's start context; the relaunch's own is not checked",
             ),
-            Err(why) => Check::new("account", Some(&check.account), Verdict::Fail)
-                .because(format!("it cannot start here ({why})")),
+            Err(why) => {
+                Check::new("account", Some(&check.account), Verdict::Fail).because(format!(
+                    "aas cannot start it in the agent's start context ({why}); refused \
+                     conservatively, the relaunch's own context is not checked"
+                ))
+            }
         });
     }
     checks

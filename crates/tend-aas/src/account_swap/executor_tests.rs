@@ -2858,36 +2858,36 @@ fn a_pane_that_cannot_be_released_is_reported() {
     assert!(target.pane_pinned.get(), "{:?}", io.sent());
 }
 
-/// The account check is proof only in the typed relaunch's own context
-/// (the agent's start environment, the shell's directory); elsewhere a
-/// start is recorded as unknown, and only a refusal counts.
+/// The account check runs in the agent's start context, not the
+/// relaunch's: a start is recorded as unknown, never as a pass; a refusal
+/// stops the swap, said to be conservative.
 #[test]
-fn an_account_start_is_proof_only_in_the_relaunch_s_context() {
+fn an_account_start_is_never_taken_as_proof() {
     use super::preflight::{run as preflight, Prerequisites, Verdict};
     let io = FakeIo::new(CODEX_IDLE, codex_agent());
-    let verdict = |io: &FakeIo, env: bool, direct: bool| {
+    *io.shell_cwd.borrow_mut() = Some(super::io::ShellCwd {
+        path: "/work".into(),
+        removed: false,
+    });
+    let account = |io: &FakeIo, direct: bool| {
         let mut check = account_check("spare@codex");
-        if env {
-            check.env = vec![("PATH".into(), "/usr/bin".into())];
-        }
+        check.env = vec![("PATH".into(), "/usr/bin".into())];
         let prerequisites = Prerequisites {
             respawn_shell: Some("/bin/sh".into()),
             account: Some(check),
             ..Prerequisites::default()
         };
         let checks = preflight(io, &prerequisites, direct, "/work", 100);
-        let account = checks.iter().find(|check| check.name == "account").unwrap();
-        account.verdict
+        checks
+            .into_iter()
+            .find(|check| check.name == "account")
+            .unwrap()
     };
-    *io.shell_cwd.borrow_mut() = Some(super::io::ShellCwd {
-        path: "/work".into(),
-        removed: false,
-    });
-    assert_eq!(verdict(&io, true, false), Verdict::Pass);
-    assert_eq!(verdict(&io, false, false), Verdict::Unknown);
-    assert_eq!(verdict(&io, true, true), Verdict::Unknown);
-    *io.shell_cwd.borrow_mut() = None;
-    assert_eq!(verdict(&io, true, false), Verdict::Unknown);
+    for direct in [false, true] {
+        assert_eq!(account(&io, direct).verdict, Verdict::Unknown);
+    }
     *io.account_refusal.borrow_mut() = Some("expired".into());
-    assert_eq!(verdict(&io, true, true), Verdict::Fail);
+    let refused = account(&io, false);
+    assert_eq!(refused.verdict, Verdict::Fail);
+    assert!(refused.why.unwrap().contains("refused conservatively"));
 }

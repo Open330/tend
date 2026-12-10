@@ -701,11 +701,11 @@ relaunch's own `aas e` would, and runs the provider's `--version`. Targets
 moving onto the same account share one run for two minutes; a run that
 outlasts 90 seconds counts as a failure and is left to finish. An account
 `aas` cannot start (an expired token it cannot renew, an unknown account)
-fails the target with `preflight_failed: account …: it cannot start here
-(<what aas said>); nothing was done to the agent`. A start is recorded as
-`pass` only in the typed relaunch's own context; for a respawn, or with an
-environment or directory that could not be read, it is `unknown`: only a
-refusal is taken as proof. A dry run skips it. Once
+fails the target with `preflight_failed: account …: aas cannot start it in
+the agent's start context (<what aas said>); refused conservatively, …;
+nothing was done to the agent`. The check is best effort: the relaunch's own
+context can differ (a respawn's login shell, a variable set only on the old
+command line), so a start is recorded as `unknown`, never as `pass`. A dry run skips it. Once
 the check passes, without `--force`, an agent whose screen shows a turn
 running or a question, or cannot be read, is left alone with
 `turn_started`; so is one whose screen shows no agent prompt.
