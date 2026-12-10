@@ -187,3 +187,37 @@ Gemini (cxweb) stalled and is not reflected.
 
 `--bench-chat`: 0 avatar frames/s and ~0 % CPU when idle in Tend's room
 (the bar's face is Tend's still mark).
+
+## One room per tmux session (0.6.0)
+
+- **Rooms are sessions.** One room per tmux session on a computer (the
+  device fleet's `tmux_session`; key `host#session`); its helpers, one per
+  window, share it. A session with one helper is that helper's room.
+  Same-named sessions on two tmux servers of one computer share a room
+  (the device API names sessions, not servers); each helper is still
+  addressed on its own.
+- **A character in pieces.** A room with several helpers is one round
+  character cut into slices in their colours. When you pick who a message
+  goes to, the slices come apart into each helper's blob (CrewFace).
+- **Who a message goes to.** The helper picked, kept in the room's draft
+  and fixed when you start writing; otherwise the room's lead (one that
+  needs you, else the most recently active). If that helper leaves, the
+  draft waits for a new pick. Going to a helper from elsewhere picks it
+  only when nothing is written in its room.
+- **History stays put.** A line gets its room when it is said, so a helper
+  leaving or moving to another session does not move its past. Older lines
+  belong to the room their helper was first seen in.
+- **Finding and computers.** The rooms panel searches rooms, helpers and
+  computers and filters by computer. Every computer, the full status and a
+  helper's screen open in a side panel: a plain column on the Mac (the
+  system inspector draws it vibrant), the inspector on iPad, a sheet on
+  iPhone. Screens are no longer captured when a room opens: ⌘R or the
+  header's screen button.
+- **Less in the way.** The status card shows four rows and opens the rest
+  beside the chat; no hint line under an empty field; suggestions only
+  before the first message.
+- **Performance.** A large-fleet bench (`--prepare-chat-bench`,
+  `--bench-chat-large`; see apps/tend-chat/PERFORMANCE.md): cached main and
+  helper projections, per-helper observation, typing paused off screen.
+  With 48 helpers in 12 sessions and 400 messages: idle CPU 0.01%,
+  vertical scroll main-loop p95 about 20–25 ms.
