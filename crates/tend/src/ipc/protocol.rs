@@ -1214,6 +1214,13 @@ pub(super) enum RequestBody {
         origin: CollaborationOrigin,
         endpoint: collaboration::ExternalEndpoint,
         request: Box<NewRequest>,
+        /// The local pane agent on whose behalf the console dispatches, as a
+        /// mailbox target (`@alias`, `role:`, `workspace/work/role`, or a pane).
+        /// Resolved and verified by the daemon from live topology; its reply
+        /// wake and the endpoint's update metadata reach that pane. Absent when
+        /// the owner dispatches directly, in which case the console is sender.
+        #[serde(default)]
+        sender: Option<String>,
     },
     ExternalClaim {
         origin: CollaborationOrigin,

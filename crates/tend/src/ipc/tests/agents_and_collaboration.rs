@@ -828,7 +828,7 @@ async fn external_endpoint_ops_require_an_operator_console_origin_and_refuse_age
     };
     assert!(
         client
-            .external_dispatch(&agent, &endpoint, &request)
+            .external_dispatch(&agent, &endpoint, &request, None)
             .await
             .is_err(),
         "a pane-agent origin must not reach external dispatch"
@@ -840,7 +840,7 @@ async fn external_endpoint_ops_require_an_operator_console_origin_and_refuse_age
         ..agent.clone()
     };
     let dispatched = client
-        .external_dispatch(&operator, &endpoint, &request)
+        .external_dispatch(&operator, &endpoint, &request, None)
         .await
         .unwrap();
     assert_eq!(dispatched.status, collaboration::RequestStatus::Queued);

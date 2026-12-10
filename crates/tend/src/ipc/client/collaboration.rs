@@ -68,17 +68,20 @@ impl Client {
 
     /// Dispatch a contracted subtask to an external endpoint. Operator-console
     /// origin only; the daemon refuses a non-external endpoint
-    /// (`external_participant_v1`).
+    /// (`external_participant_v1`). `sender`, when set, is the local pane agent
+    /// (a mailbox target) on whose behalf the console dispatches.
     pub async fn external_dispatch(
         &self,
         origin: &CollaborationOrigin,
         endpoint: &collaboration::ExternalEndpoint,
         request: &collaboration::NewRequest,
+        sender: Option<&str>,
     ) -> Result<CollaborationRequest, RuntimeError> {
         let response = self
             .call_checked(&serde_json::json!({
                 "protocol": PROTOCOL_VERSION, "kind": "external_dispatch",
                 "origin": origin, "endpoint": endpoint, "request": request,
+                "sender": sender,
             }))
             .await?;
         serde_json::from_value(response["collaboration_request"].clone())

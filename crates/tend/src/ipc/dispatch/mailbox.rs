@@ -1644,7 +1644,9 @@ async fn external_op(
         )
         .await;
         match topology.resolve_origin(&origin) {
-            Ok(console) => external_dispatch_to_store(collaboration, console, body).await,
+            Ok(console) => {
+                external_dispatch_to_store(collaboration, &topology, console, body).await
+            }
             Err(error) => Response::err(error.to_string()),
         }
     };
@@ -1659,16 +1661,35 @@ async fn external_op(
 #[allow(clippy::too_many_lines)] // one arm per external op; splitting hides the shared console/endpoint shape
 async fn external_dispatch_to_store(
     collaboration: &crate::collaboration::CollaborationStore,
+    topology: &CollaborationTopology,
     console: crate::collaboration::Participant,
     body: RequestBody,
 ) -> Response {
     use crate::collaboration::Participant;
     match body {
         RequestBody::ExternalDispatch {
-            endpoint, request, ..
+            endpoint,
+            request,
+            sender,
+            ..
         } => {
             let to = Participant::external(endpoint.participant_id, endpoint.engagement_id);
-            match collaboration.external_dispatch(console, to, *request).await {
+            // When the console names a local sender, resolve and verify it from
+            // live topology so the request is owned by that pane agent — its
+            // reply wake and the endpoint's update metadata then reach that
+            // pane. With no sender named, the owner dispatches as the console.
+            let from = match sender {
+                Some(target) => match topology.resolve_target_with_slot(
+                    &console,
+                    &target,
+                    collaboration.scope(),
+                ) {
+                    Ok((recipient, _)) => recipient,
+                    Err(error) => return Response::err(error.to_string()),
+                },
+                None => console,
+            };
+            match collaboration.external_dispatch(from, to, *request).await {
                 Ok(request) => Response::with_collaboration_request(request),
                 Err(error) => Response::err(error.to_string()),
             }
