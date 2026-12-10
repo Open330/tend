@@ -197,15 +197,22 @@ final class ChatStore {
     /// in it (its room fixed then), and older lines by who it was with,
     /// helpers that have left included.
     func messages(in crew: Crew) -> [ChatMessage] {
-        // Older lines (said before rooms were fixed on them): where their
-        // helper was first seen, else where it is now. One room each.
-        func home(_ helper: String) -> String? { roomOf[helper] ?? byID[helper]?.roomID }
-        return messages.filter { message in
-            if let room = message.room { return room == crew.id }
-            if let thread = message.thread { return home(thread) == crew.id }
+        messages.filter { message in
+            if let room = room(of: message) { return room == crew.id }
             return message.recipients.contains { home($0) == crew.id }
         }
     }
+
+    /// The room a line belongs to: fixed when it was said, or (for older
+    /// lines) where its one helper was first seen. Nil for a line to
+    /// several helpers without a fixed room: it shows in each of theirs.
+    func room(of message: ChatMessage) -> String? {
+        if let room = message.room { return room }
+        let helper = message.thread ?? (message.recipients.count == 1 ? message.recipients[0] : nil)
+        return helper.flatMap(home)
+    }
+
+    private func home(_ helper: String) -> String? { roomOf[helper] ?? byID[helper]?.roomID }
 
     /// Who a message typed in this room goes to: the helper picked (kept
     /// in the room's draft, fixed when you start writing), else the room's

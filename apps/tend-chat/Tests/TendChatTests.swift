@@ -496,6 +496,9 @@ private final class Marker {}
         // another session, the line stays here.
         let elsewhere = Crew(id: "mbp#other", host: "mbp", name: "other", members: [review], look: review.look)
         #expect(!store.messages(in: elsewhere).contains { $0.recipients == [review.id] })
+        // Its receipt in Tend's room leads back to that room.
+        let sent = store.messages.last { $0.recipients == [review.id] }!
+        #expect(store.room(of: sent) == tend.id)
     }
 
 }
