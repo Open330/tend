@@ -367,26 +367,12 @@ fn parse_input(cwd: &std::path::Path, spec: &str) -> Result<Value> {
                 }
                 _ => (value, None),
             };
-            let content = std::fs::read_to_string(cwd.join(path))
-                .with_context(|| format!("reading excerpt {path}"))?;
-            let text = match lines {
-                Some(lines) => {
-                    let (start, end) = lines.split_once('-').unwrap_or((lines, lines));
-                    let start: usize = start.trim().parse().context("excerpt start line")?;
-                    let end: usize = end.trim().parse().context("excerpt end line")?;
-                    anyhow::ensure!(
-                        start >= 1 && end >= start,
-                        "excerpt lines are START-END, 1-based"
-                    );
-                    content
-                        .lines()
-                        .skip(start - 1)
-                        .take(end - start + 1)
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                }
-                None => content,
-            };
+            // Read confined to the current checkout, never following a symlink
+            // out of it (the same reader the server uses): an in-tree alias
+            // cannot pull in an outside file or Git metadata before the payload
+            // is sent for approval.
+            let text = tend::excerpt::read(cwd, path, lines)
+                .map_err(|e| anyhow::anyhow!("excerpt {path}: {e}"))?;
             let mut input = serde_json::json!({ "kind": "excerpt", "path": path, "text": text });
             if let Some(lines) = lines {
                 input["lines"] = serde_json::json!(lines);

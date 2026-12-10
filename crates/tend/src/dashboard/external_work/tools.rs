@@ -95,9 +95,9 @@ const TOOLS: &[Tool] = &[
         title: "Submit a result",
         description: "Your result for an attempt: a status, a short summary, a TaskReport (each acceptance criterion's outcome and evidence) and optional inline evidence (short text log excerpts, at most 8 of 4 KiB, 8 KiB in all). A completed result needs every criterion passed with evidence. Uploads (patches, files) are not available yet.",
         read_only: false,
-        schema: || json!({ "type": "object", "required": ["id", "attempt", "key", "report"], "properties": {
+        schema: || json!({ "type": "object", "required": ["id", "attempt", "key", "generation", "report"], "properties": {
             "id": { "type": "string" }, "attempt": { "type": "string" }, "key": key_schema(),
-            "generation": { "type": "integer", "minimum": 0, "description": "Defaults to the assignment's current generation." },
+            "generation": { "type": "integer", "minimum": 0, "description": "The generation you worked against (from ext_get_assignment). A stale generation is refused — read again first." },
             "status": { "enum": ["completed", "failed", "blocked"], "default": "completed" },
             "summary": { "type": "string", "maxLength": MAX_SUMMARY_BYTES },
             "report": crate::collaboration::task_report_schema(),
@@ -362,6 +362,10 @@ fn projection(
         }
         Payload::Message { body } => {
             out["your_message"] = json!(body);
+            // Only the local owner can answer an external participant's message:
+            // a paired device is refused at the decision route (see
+            // `answer_decide`), so a reply on the request came through the
+            // authenticated operator path. The reply is projected as-is.
             if let Some(reply) = &request.reply {
                 out["answer"] = json!({ "status": reply.status, "body": reply.body, "at": reply.at.unix_timestamp() });
             }
@@ -736,16 +740,25 @@ async fn submit(relay: &Relay, principal: &ExternalPrincipal, args: &Value) -> O
         }
         let _ = write!(body, "\n\n[inline evidence {n}: {label}]\n{text}");
     }
-    let (_, engagement, request) = locate(relay, principal, id, &[Action::TextResult]).await?;
+    let (_, engagement, _request) = locate(relay, principal, id, &[Action::TextResult]).await?;
+    // The generation is required and taken as given: the participant must say
+    // which generation it worked against, so a report prepared before an
+    // intervening answer is fenced out by external_submit rather than silently
+    // accepted against the newer thread. No fallback to the current generation.
     let generation = args
         .get("generation")
         .and_then(Value::as_u64)
-        .unwrap_or_else(|| request.generation());
+        .ok_or_else(|| {
+            refuse(
+                StatusCode::BAD_REQUEST,
+                "generation is required (the one you worked against, from ext_get_assignment)",
+            )
+        })?;
     let me = endpoint(&engagement);
-    // A defaulted generation is not part of what the caller asked: a retry
-    // after the thread moved on still replays.
+    // The key covers the generation the caller named, so a retry replays only
+    // when it carries the same generation.
     let payload = json!({
-        "id": id, "attempt": attempt, "generation": args.get("generation"), "status": status,
+        "id": id, "attempt": attempt, "generation": generation, "status": status,
         "summary": summary, "report": args.get("report"), "evidence": evidence,
     });
     keyed(

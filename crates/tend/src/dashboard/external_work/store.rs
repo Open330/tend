@@ -10,17 +10,25 @@ use std::{fs::File, io, path::Path, sync::Mutex, time::Duration};
 
 /// `MXEO`: refuses to adopt a database written by anything else.
 const APPLICATION_ID: i64 = 0x4D58_454F;
-const SCHEMA: &str = "PRAGMA application_id=0x4D58454F; PRAGMA user_version=1; \
+/// Bumped when a column or table is added; [`Store::migrate`] brings an older
+/// database up before anything reads the new columns.
+const SCHEMA_VERSION: i64 = 2;
+const SCHEMA: &str = "PRAGMA application_id=0x4D58454F; \
     CREATE TABLE IF NOT EXISTS outbound (id TEXT PRIMARY KEY, kind TEXT NOT NULL, \
       engagement_id TEXT NOT NULL, participant_id TEXT NOT NULL, \
       participant_name TEXT NOT NULL, proposer TEXT NOT NULL, \
       workspace_id TEXT NOT NULL, work_id TEXT NOT NULL, payload TEXT NOT NULL, \
       state TEXT NOT NULL, approval_request_id TEXT, request_id TEXT, \
-      note TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL); \
+      note TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, \
+      dispatch_id TEXT); \
     CREATE INDEX IF NOT EXISTS outbound_request ON outbound(request_id); \
+    CREATE INDEX IF NOT EXISTS outbound_dispatch ON outbound(engagement_id, dispatch_id); \
     CREATE TABLE IF NOT EXISTS fixed_inputs (engagement_id TEXT NOT NULL, \
       input_key TEXT NOT NULL, created_at INTEGER NOT NULL, \
       PRIMARY KEY (engagement_id, input_key)); \
+    CREATE TABLE IF NOT EXISTS approved_payloads (engagement_id TEXT NOT NULL, \
+      payload_hash TEXT NOT NULL, created_at INTEGER NOT NULL, \
+      PRIMARY KEY (engagement_id, payload_hash)); \
     CREATE TABLE IF NOT EXISTS notified (request_id TEXT PRIMARY KEY, \
       sequence INTEGER NOT NULL); \
     CREATE TABLE IF NOT EXISTS relayed (row_id TEXT PRIMARY KEY, \
@@ -88,6 +96,11 @@ pub(in crate::dashboard) struct Row {
     pub note: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+    /// The caller's dispatch id (the external `tend_call_peer` retry key), if
+    /// one was given. Rows are deduped by `(engagement_id, dispatch_id)` so a
+    /// retry reuses the existing proposal instead of creating a second.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dispatch_id: Option<String>,
 }
 
 pub(in crate::dashboard) struct Store {
@@ -142,10 +155,39 @@ impl Store {
         connection
             .execute_batch(&format!("PRAGMA synchronous=FULL; {SCHEMA}"))
             .map_err(io::Error::other)?;
+        // Bring a database written by an older schema up before any read: the
+        // `dispatch_id` column and `approved_payloads` table were added in v2,
+        // and `CREATE TABLE IF NOT EXISTS` never adds a column to an existing
+        // table.
+        Self::migrate(&connection)?;
+        connection
+            .pragma_update(None, "user_version", SCHEMA_VERSION)
+            .map_err(io::Error::other)?;
         Ok(Self {
             connection: Mutex::new(connection),
             _lock: Some(lock),
         })
+    }
+
+    /// Add columns/tables a database from an older `SCHEMA_VERSION` lacks. Run
+    /// once at open, before anything reads the migrated columns. Idempotent:
+    /// a column that already exists is left alone.
+    fn migrate(connection: &Connection) -> io::Result<()> {
+        let has_dispatch: bool = connection
+            .prepare("SELECT 1 FROM pragma_table_info('outbound') WHERE name = 'dispatch_id'")
+            .and_then(|mut s| s.exists([]))
+            .map_err(io::Error::other)?;
+        if !has_dispatch {
+            connection
+                .execute_batch(
+                    "ALTER TABLE outbound ADD COLUMN dispatch_id TEXT; \
+                     CREATE INDEX IF NOT EXISTS outbound_dispatch ON outbound(engagement_id, dispatch_id);",
+                )
+                .map_err(io::Error::other)?;
+        }
+        // `approved_payloads` is a plain `CREATE TABLE IF NOT EXISTS`, so SCHEMA
+        // already made it; nothing more to migrate for it.
+        Ok(())
     }
 
     fn connection(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -155,13 +197,19 @@ impl Store {
     }
 
     pub(in crate::dashboard) fn insert(&self, row: &Row) -> io::Result<()> {
+        Self::insert_in(&self.connection(), row)
+    }
+
+    /// Insert one row through the given connection (a plain connection or a
+    /// transaction), so dedupe-and-insert can share one lock.
+    fn insert_in(connection: &Connection, row: &Row) -> io::Result<()> {
         let payload = serde_json::to_string(&row.payload).map_err(io::Error::other)?;
-        self.connection()
+        connection
             .execute(
                 "INSERT INTO outbound (id, kind, engagement_id, participant_id, participant_name, \
                  proposer, workspace_id, work_id, payload, state, approval_request_id, request_id, \
-                 note, created_at, updated_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                 note, created_at, updated_at, dispatch_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                 params![
                     row.id,
                     row.payload.kind(),
@@ -178,13 +226,40 @@ impl Store {
                     row.note,
                     row.created_at,
                     row.updated_at,
+                    row.dispatch_id,
                 ],
             )
             .map(|_| ())
             .map_err(io::Error::other)
     }
 
-    /// Move a row to `state`, recording what it became. Only from
+    /// Insert `row`, unless a proposal for `(engagement_id, dispatch_id)`
+    /// already exists — then return that existing row and insert nothing. The
+    /// check and the insert run under one connection lock inside a transaction,
+    /// so two concurrent retries create exactly one row. With no `dispatch_id`
+    /// (the owner CLI path) this is a plain insert. Returns the row that is now
+    /// on record (the existing one, or the freshly inserted `row`), and whether
+    /// it was freshly inserted.
+    pub(in crate::dashboard) fn insert_deduped(&self, row: &Row) -> io::Result<(Row, bool)> {
+        let mut connection = self.connection();
+        let transaction = connection.transaction().map_err(io::Error::other)?;
+        if let Some(dispatch_id) = row.dispatch_id.as_deref() {
+            let existing = Self::rows_in(
+                &transaction,
+                "engagement_id = ?1 AND dispatch_id = ?2",
+                params![row.engagement_id, dispatch_id],
+            )?
+            .pop();
+            if let Some(existing) = existing {
+                transaction.commit().map_err(io::Error::other)?;
+                return Ok((existing, false));
+            }
+        }
+        Self::insert_in(&transaction, row)?;
+        transaction.commit().map_err(io::Error::other)?;
+        Ok((row.clone(), true))
+    }
+
     /// `from`: a row another pass already moved is left alone (`false`), so
     /// an approval is carried out at most once.
     pub(in crate::dashboard) fn transition(
@@ -201,6 +276,26 @@ impl Store {
                 "UPDATE outbound SET state = ?3, request_id = COALESCE(?4, request_id), \
                  note = COALESCE(?5, note), updated_at = ?6 WHERE id = ?1 AND state = ?2",
                 params![id, from.as_str(), to.as_str(), request_id, note, at],
+            )
+            .map(|changed| changed == 1)
+            .map_err(io::Error::other)
+    }
+
+    /// Attach the owner's approval card id to a freshly inserted row, while it
+    /// is still `AwaitingApproval` and has no card yet. Returns whether it was
+    /// set (a row that already has a card, or is no longer awaiting, is left
+    /// alone).
+    pub(in crate::dashboard) fn set_approval(
+        &self,
+        id: &str,
+        approval_request_id: &str,
+        at: i64,
+    ) -> io::Result<bool> {
+        self.connection()
+            .execute(
+                "UPDATE outbound SET approval_request_id = ?2, updated_at = ?3 \
+                 WHERE id = ?1 AND state = 'awaiting_approval' AND approval_request_id IS NULL",
+                params![id, approval_request_id, at],
             )
             .map(|changed| changed == 1)
             .map_err(io::Error::other)
@@ -227,16 +322,26 @@ impl Store {
     }
 
     fn rows(&self, filter: &str, value: &dyn rusqlite::ToSql) -> io::Result<Vec<Row>> {
-        let connection = self.connection();
+        Self::rows_in(&self.connection(), filter, [value])
+    }
+
+    /// Read rows through the given connection (a plain connection or a
+    /// transaction), so a dedupe check can read under the same lock as its
+    /// insert. `params` binds the `?n` placeholders in `filter`.
+    fn rows_in<P: rusqlite::Params>(
+        connection: &Connection,
+        filter: &str,
+        params: P,
+    ) -> io::Result<Vec<Row>> {
         let mut statement = connection
             .prepare(&format!(
                 "SELECT id, engagement_id, participant_id, participant_name, proposer, \
                  workspace_id, work_id, payload, state, approval_request_id, request_id, note, \
-                 created_at, updated_at FROM outbound WHERE {filter} ORDER BY created_at, id"
+                 created_at, updated_at, dispatch_id FROM outbound WHERE {filter} ORDER BY created_at, id"
             ))
             .map_err(io::Error::other)?;
         let rows = statement
-            .query_map([value], |row| {
+            .query_map(params, |row| {
                 Ok((
                     Row {
                         id: row.get(0)?,
@@ -256,6 +361,7 @@ impl Store {
                         note: row.get(11)?,
                         created_at: row.get(12)?,
                         updated_at: row.get(13)?,
+                        dispatch_id: row.get(14)?,
                     },
                     row.get::<_, String>(7)?,
                 ))
@@ -359,8 +465,43 @@ impl Store {
         transaction.commit().map_err(io::Error::other)
     }
 
-    /// The highest update sequence a local agent was told about on
-    /// `request_id`.
+    /// Record that the owner approved exactly this payload (its canonical hash)
+    /// on this engagement, so a later send of an identical payload goes without
+    /// asking again while any change to the objective, criteria, brief, basis
+    /// or inputs is a fresh approval.
+    pub(in crate::dashboard) fn approve_payload(
+        &self,
+        engagement_id: &str,
+        payload_hash: &str,
+        at: i64,
+    ) -> io::Result<()> {
+        self.connection()
+            .execute(
+                "INSERT OR IGNORE INTO approved_payloads (engagement_id, payload_hash, created_at) \
+                 VALUES (?1, ?2, ?3)",
+                params![engagement_id, payload_hash, at],
+            )
+            .map(|_| ())
+            .map_err(io::Error::other)
+    }
+
+    /// Whether this exact payload hash was approved on this engagement before.
+    pub(in crate::dashboard) fn payload_approved(
+        &self,
+        engagement_id: &str,
+        payload_hash: &str,
+    ) -> io::Result<bool> {
+        self.connection()
+            .query_row(
+                "SELECT COUNT(*) FROM approved_payloads WHERE engagement_id = ?1 \
+                 AND payload_hash = ?2",
+                params![engagement_id, payload_hash],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|count| count > 0)
+            .map_err(io::Error::other)
+    }
+
     pub(in crate::dashboard) fn notified(&self, request_id: &str) -> io::Result<u64> {
         self.connection()
             .query_row(

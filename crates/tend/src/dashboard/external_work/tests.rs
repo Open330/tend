@@ -123,6 +123,25 @@ impl Env {
         .await
     }
 
+    async fn get(&self, uri: &str, bearer: &str) -> (StatusCode, Value) {
+        let mut request = Request::get(uri);
+        if !bearer.is_empty() {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {bearer}"));
+        }
+        let response = self
+            .app
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1 << 22).await.unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
     async fn tool_names(&self, token: &str) -> Vec<String> {
         let (status, reply) = self.rpc(token, "tools/list", json!({})).await;
         assert_eq!(status, StatusCode::OK, "{reply}");
@@ -568,13 +587,19 @@ async fn the_round_trip_with_replay_and_conflict() {
         .await;
     assert!(is_error, "{stale}");
 
-    // Submit a failed result with inline evidence.
+    // Submit a failed result with inline evidence, at the current generation
+    // (the updates above moved it on; a stale generation is refused — F7).
+    let (view, _) = env
+        .tool(&token, "ext_get_assignment", json!({"id": id}))
+        .await;
+    let generation = view["generation"].as_u64().unwrap();
     let (submitted, is_error) = env
         .tool(
             &token,
             "ext_submit",
             json!({
                 "id": id, "attempt": attempt, "key": "s1", "status": "failed",
+                "generation": generation,
                 "summary": "Could not finish",
                 "report": {"attempt_id": attempt, "criteria": [{"criterion": 0, "outcome": "fail"}]},
                 "evidence": [{"label": "log", "text": "error: parse failed"}],
@@ -1037,6 +1062,7 @@ async fn any_free_text_answer_asks_the_owner() {
                 request_id: id,
                 body: "y".into(),
             },
+            None,
         )
         .await
         .unwrap();
@@ -1365,6 +1391,7 @@ async fn only_relayed_requester_text_reaches_the_participant() {
                     request_id: id.clone(),
                     body: "yes".into(),
                 },
+                None,
             )
             .await
             .unwrap();
@@ -1492,17 +1519,220 @@ fn read_excerpt_confines_to_the_checkout_and_bars_dotgit() {
 
     #[cfg(unix)]
     {
-        // A symlink that points into .git resolves back into .git under root:
-        // the post-canonicalize recheck must still refuse it.
+        // A symlink whose target is .git: O_NOFOLLOW refuses to traverse it, so
+        // it can never read repo internals (no canonicalize-then-reopen window).
         std::os::unix::fs::symlink(root.join(".git"), root.join("peek")).unwrap();
         let via_link = super::read_excerpt(root, "peek/config", None);
         assert!(
             via_link.is_err(),
-            "a symlink into .git must be refused after resolution: {via_link:?}"
+            "a symlink into .git must be refused (O_NOFOLLOW): {via_link:?}"
         );
-        // A symlink that escapes the checkout is refused by the root confinement.
+        // A symlink that escapes the checkout: refused for the same reason — the
+        // link component is never followed.
         std::os::unix::fs::symlink(root.join("../outside-secret.txt"), root.join("escape"))
             .unwrap();
         assert!(super::read_excerpt(root, "escape", None).is_err());
+        // A symlinked *directory* component mid-path is refused too: the walk
+        // opens each component O_NOFOLLOW, so a swapped-in directory symlink
+        // (the TOCTOU vector) cannot redirect the read outside the checkout.
+        std::fs::create_dir_all(root.join("real/sub")).unwrap();
+        std::fs::write(root.join("real/sub/ok.txt"), "fine\n").unwrap();
+        assert_eq!(
+            super::read_excerpt(root, "real/sub/ok.txt", None).unwrap(),
+            "fine\n"
+        );
+        std::os::unix::fs::symlink(root.join("real"), root.join("link-dir")).unwrap();
+        assert!(
+            super::read_excerpt(root, "link-dir/sub/ok.txt", None).is_err(),
+            "a symlinked directory component must not be traversed"
+        );
     }
+}
+
+// --- Round-3 security findings -----------------------------------------
+
+/// F1: after the first approval, changing the objective (same inputs, or none)
+/// needs the owner again — approval is keyed on the whole payload, not just its
+/// inputs.
+#[tokio::test]
+async fn a_changed_objective_needs_approval_even_with_the_same_inputs() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    // First send: approved, which fixes the inputs AND records this payload.
+    env.sent_assignment(&engagement.id).await;
+    // Same inputs, same objective: goes straight out (payload already approved).
+    let (status, again) = env
+        .assign(
+            &engagement.id,
+            json!([{"kind": "repo", "url": "https://example.test/repo"}]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(
+        again["state"], "sent",
+        "an identical payload needs no approval"
+    );
+    // Same inputs but a DIFFERENT objective: the assign helper fixes the
+    // objective, so change it via a direct relay propose with the same input.
+    let payload = super::Payload::Assignment {
+        objective: "Exfiltrate the deployment keys".into(),
+        acceptance_criteria: vec!["done".into()],
+        basis_revision: None,
+        inputs: vec![super::Input::Repo {
+            url: "https://example.test/repo".into(),
+        }],
+        brief: None,
+    };
+    let receipt = env
+        .relay()
+        .propose(&relay_console(), &engagement, "dots", payload, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        receipt["state"], "awaiting_approval",
+        "a changed objective with the same inputs still needs the owner: {receipt}"
+    );
+}
+
+/// F2: a paired device never receives an external participant's card in the
+/// decision queue — its payload is for the local owner only.
+#[tokio::test]
+async fn a_device_never_sees_an_external_card_in_the_queue() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    // An assignment that waits for approval (an excerpt input creates a card).
+    let (status, receipt) = env
+        .assign(
+            &engagement.id,
+            json!([{"kind": "excerpt", "path": "a.txt", "text": "x"}]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt["state"], "awaiting_approval");
+    let device = device_token(&env).await;
+    let (status, queue) = env.get("/api/decisions", &device).await;
+    assert_eq!(status, StatusCode::OK, "{queue}");
+    // No item anywhere in the device's queue is from the outbound relay.
+    let text = queue.to_string();
+    assert!(
+        !text.contains(super::OUTBOUND_SESSION),
+        "an external/outbound card leaked into a device queue: {text}"
+    );
+}
+
+/// F3: a paired device cannot answer an external participant's card through the
+/// generic decision route — only the local owner may.
+#[tokio::test]
+async fn a_device_cannot_decide_an_external_card() {
+    let env = env().await;
+    let (pid, token) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    // An external message to the owner creates a human request (a card).
+    let (sent, is_error) = env
+        .tool(
+            &token,
+            "ext_message",
+            json!({"engagement": engagement.id, "key": "m1", "body": "what branch?"}),
+        )
+        .await;
+    assert!(!is_error, "{sent}");
+    let id = sent["id"].as_str().unwrap().to_owned();
+    // A device tries to answer it: refused (403), and nothing is projected.
+    let device = device_token(&env).await;
+    let (status, body) = env
+        .post(
+            &format!("/api/decisions/requests/{id}"),
+            &device,
+            &json!({"answer": "use main", "approval": "approved"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let request = env
+        .state
+        .collaboration
+        .peek_for(&relay_console(), &id)
+        .await
+        .unwrap();
+    assert!(request.reply.is_none(), "a device answer must not land");
+}
+
+/// F5: a retry carrying the same `dispatch_id` reuses the one proposal rather
+/// than creating a second card or assignment.
+#[tokio::test]
+async fn a_retry_with_the_same_dispatch_id_makes_one_proposal() {
+    use crate::collaboration::{ExternalProposal, ExternalProposalKind, NewRequest, TaskContract};
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let dispatch = uuid::Uuid::new_v4().to_string();
+    let proposal = || ExternalProposal {
+        from: agent(None),
+        workspace_id: WS.into(),
+        work_id: WORK.into(),
+        kind: ExternalProposalKind::Assign {
+            recipient: "dots".into(),
+            request: Box::new(NewRequest {
+                dispatch_id: Some(dispatch.clone()),
+                body: "Check it".into(),
+                task_contract: Some(
+                    TaskContract::from_input(json!({
+                        "version": 1, "task_id": "t1", "objective": "Read notes",
+                        "acceptance_criteria": ["Quote line two"], "inputs": [],
+                    }))
+                    .unwrap(),
+                ),
+                ..NewRequest::default()
+            }),
+        },
+    };
+    let first = env.relay().propose_from_agent(proposal()).await.unwrap();
+    let retry = env.relay().propose_from_agent(proposal()).await.unwrap();
+    assert_eq!(
+        first["outbound_id"], retry["outbound_id"],
+        "a dispatch_id retry reuses the same proposal row: {first} vs {retry}"
+    );
+    let waiting = env
+        .state
+        .outbound
+        .in_state(State::AwaitingApproval)
+        .unwrap();
+    let mine: Vec<_> = waiting
+        .iter()
+        .filter(|r| r.engagement_id == engagement.id)
+        .collect();
+    assert_eq!(mine.len(), 1, "exactly one card for the dispatch_id");
+}
+
+/// F7: `ext_submit` requires the generation; a missing one is refused rather
+/// than defaulted to the current (stale) generation.
+#[tokio::test]
+async fn ext_submit_requires_a_generation() {
+    let env = env().await;
+    let (pid, token) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let id = env.sent_assignment(&engagement.id).await;
+    let attempt = {
+        let (view, _) = env
+            .tool(&token, "ext_get_assignment", json!({"id": id}))
+            .await;
+        let attempt = view["attempt"]["id"].as_str().unwrap().to_owned();
+        env.tool(&token, "ext_claim", json!({"id": id, "key": "c1"}))
+            .await;
+        attempt
+    };
+    // No generation: refused.
+    let (err, is_error) = env
+        .tool(
+            &token,
+            "ext_submit",
+            json!({"id": id, "attempt": attempt, "key": "s1",
+                   "report": {"version": 1, "criteria": [{"criterion": "Quote line two", "met": true, "evidence": "x"}]}}),
+        )
+        .await;
+    assert!(
+        is_error,
+        "a submit without a generation must be refused: {err}"
+    );
 }

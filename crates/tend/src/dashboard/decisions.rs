@@ -288,6 +288,13 @@ pub(super) async fn queue_handler(
         // Approvals of outbound sends and external participants' messages
         // form the queue's External group.
         super::external_work::mark_queue(host);
+        // A paired device never receives an external participant's card at all:
+        // its payload (objectives, excerpts, private-repo grants, an external
+        // question's text) is for the local owner only. The owner over
+        // loopback/console still sees the full External group.
+        if device.is_some() {
+            super::external_work::strip_external_for_device(host);
+        }
     }
     Json(json!({
         "person_targeting": person.is_some(),
@@ -1217,6 +1224,17 @@ async fn answer_decide(
         return failure(
             StatusCode::BAD_REQUEST,
             format!("answer exceeds {MAX_ANSWER_BYTES} bytes"),
+        );
+    }
+    // A paired device never decides an external participant's card (an outbound
+    // approval, or a reply to an external question): only the local owner, over
+    // loopback/console, may — the device queue never even shows these, so a
+    // device that guesses the id still cannot approve a send or answer an
+    // external question through the generic decision route.
+    if device.is_some() && super::external_work::is_external_decision(&state, &id).await {
+        return failure(
+            StatusCode::FORBIDDEN,
+            "this decision is for the local owner only (an external participant's card)",
         );
     }
     // Checked as sent: a decline's standard words replace only an empty

@@ -24,7 +24,7 @@
 //! become an outbound proposal; the dashboard installs it at start.
 use super::{
     external, CollaborationError, CollaborationRequest, CollaborationStore, NewRequest,
-    Participant, RequestKind,
+    Participant, PendingUpdateKey, RequestKind,
 };
 use std::future::Future;
 use std::pin::Pin;
@@ -97,18 +97,24 @@ impl CollaborationStore {
     /// the `updated` event in the same transaction — stream C never emits the
     /// event itself.
     ///
-    /// `key` makes the answer idempotent: a retry after a crash between the
-    /// row append and the relay recording what it sent carries the same key,
-    /// and a prior relay update with that key is returned unchanged rather
-    /// than appended a second time. (A `None` key always appends, for callers
-    /// with their own dedupe.)
+    /// `key` makes the answer idempotent and recoverable across a restart: the
+    /// key is recorded in the DURABLE update-key table (keyed by the request's
+    /// external endpoint) in the same transaction as the appended update, so a
+    /// retry after a crash — even one where the bounded in-memory update history
+    /// has since evicted the keyed update — recognises the key and returns the
+    /// request unchanged rather than appending the answer a second time. The
+    /// returned `u64` is the appended (or prior) answer's own update sequence,
+    /// so the relay records exactly that in its `relayed` table — never the
+    /// request's current generation, which drifts as later updates arrive and
+    /// would make the external projection drop the answer.
+    #[allow(clippy::too_many_lines)] // durable-key idempotency check, then the keyed append and commit
     pub async fn external_answer(
         &self,
         relay: &Participant,
         request_id: &str,
         body: String,
         key: Option<String>,
-    ) -> Result<CollaborationRequest, CollaborationError> {
+    ) -> Result<(CollaborationRequest, u64), CollaborationError> {
         self.ensure_enabled()?;
         if !relay.console {
             return Err(CollaborationError::NotParticipant(
@@ -125,42 +131,77 @@ impl CollaborationStore {
         }
         let _transaction = self.transaction_lock.lock().await;
         let mut staged = self.stage_request_rows(&[request_id]).await;
-        let (updated, duplicate) = {
+        // The request's own external endpoint keys the durable record: the
+        // answer is authored by the console relay, but it belongs to this
+        // external thread, so a retry is recognised by (endpoint, request, key).
+        let endpoint = staged
+            .get(request_id)
+            .and_then(|r| r.to.external.clone())
+            .ok_or_else(|| {
+                CollaborationError::NotParticipant(
+                    "this request is not with an external participant".into(),
+                )
+            })?;
+        // Idempotency FIRST, against the DURABLE key table (not the bounded
+        // in-memory history): a retry with the same key and body returns the
+        // prior answer's sequence; the same key with a different body is a
+        // conflict (the relay must not quietly replace an approved answer).
+        if let Some(key) = key.as_deref() {
+            match self.check_update_key(&endpoint, request_id, key, &body)? {
+                external::UpdateKeyCheck::Duplicate => {
+                    let request = staged
+                        .get(request_id)
+                        .cloned()
+                        .ok_or_else(|| CollaborationError::NotFound(request_id.to_string()))?;
+                    let seq = request
+                        .updates
+                        .iter()
+                        .rev()
+                        .find(|u| u.author.console && u.key.as_deref() == Some(key))
+                        .map_or_else(|| request.generation(), |u| u.sequence);
+                    return Ok((request, seq));
+                }
+                external::UpdateKeyCheck::Conflict => {
+                    return Err(CollaborationError::UpdateKeyConflict {
+                        request: request_id.to_string(),
+                        key: key.to_string(),
+                    });
+                }
+                external::UpdateKeyCheck::Fresh => {}
+            }
+        }
+        let (updated, seq) = {
             let request = staged
                 .get_mut(request_id)
                 .ok_or_else(|| CollaborationError::NotFound(request_id.to_string()))?;
-            if request.to.external.is_none() {
-                return Err(CollaborationError::NotParticipant(
-                    "this request is not with an external participant".into(),
-                ));
+            if request.status.is_terminal() {
+                return Err(CollaborationError::AlreadyTerminal(request_id.to_string()));
             }
-            // Idempotency first, by the relay's own key: a prior relay update
-            // carrying the same key is the same answer, returned unchanged.
-            let prior = key.as_ref().and_then(|key| {
-                request
-                    .updates
-                    .iter()
-                    .any(|u| u.author.console && u.key.as_deref() == Some(key.as_str()))
-                    .then(|| request.clone())
-            });
-            if let Some(prior) = prior {
-                (prior, true)
-            } else {
-                if request.status.is_terminal() {
-                    return Err(CollaborationError::AlreadyTerminal(request_id.to_string()));
-                }
-                request.append_update_keyed(relay.clone(), body, OffsetDateTime::now_utc(), key);
-                (request.clone(), false)
-            }
+            request.append_update_keyed(
+                relay.clone(),
+                body.clone(),
+                OffsetDateTime::now_utc(),
+                key.clone(),
+            );
+            let seq = request.updates.last().map_or(0, |u| u.sequence);
+            (request.clone(), seq)
         };
-        if !duplicate {
-            // `to` is the external endpoint, so the grown `updates` derives an
-            // `Updated` event inside the same transaction as the row.
-            self.commit_request_rows(std::slice::from_ref(&updated))
-                .await?;
-            self.publish_change();
-        }
-        Ok(updated)
+        // The durable key row commits in the SAME transaction as the update, so
+        // a retry after a restart sees the key iff it sees the update — the row
+        // append and the key record can never diverge.
+        let pending_key = match key {
+            Some(key) => vec![PendingUpdateKey {
+                endpoint,
+                request_id: request_id.to_string(),
+                key,
+                body,
+            }],
+            None => Vec::new(),
+        };
+        self.commit_request_rows_keyed(std::slice::from_ref(&updated), &pending_key)
+            .await?;
+        self.publish_change();
+        Ok((updated, seq))
     }
 
     /// An external participant's message outside any assignment: a question
@@ -292,6 +333,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one story: answer, keyed idempotency + conflict, message, note
     async fn relay_answers_messages_and_reply_notes_are_durable_and_noted_once() {
         let dir = tempfile::tempdir().unwrap();
         let options = CollaborationOptions {
@@ -327,23 +369,33 @@ mod tests {
             .external_answer(&console(), &task.id, "approved answer".into(), None)
             .await
             .unwrap();
-        let again = store
+        let (again, _) = store
             .external_answer(&console(), &task.id, "approved answer".into(), None)
             .await
             .unwrap();
         assert_eq!(again.updates.len(), 2);
         // A keyed answer is idempotent: a crash-retry with the same key does
-        // not append a second time.
-        let keyed = store
+        // not append a second time, and the SAME update sequence comes back.
+        let (keyed, keyed_seq) = store
             .external_answer(&console(), &task.id, "keyed".into(), Some("k1".into()))
             .await
             .unwrap();
         assert_eq!(keyed.updates.len(), 3);
-        let retry = store
+        let (retry, retry_seq) = store
             .external_answer(&console(), &task.id, "keyed".into(), Some("k1".into()))
             .await
             .unwrap();
         assert_eq!(retry.updates.len(), 3, "same key does not append again");
+        assert_eq!(
+            keyed_seq, retry_seq,
+            "a keyed retry returns the original answer's sequence, not a new one"
+        );
+        // A different body under the same key is a conflict, never a silent
+        // replacement of the approved answer.
+        assert!(store
+            .external_answer(&console(), &task.id, "different".into(), Some("k1".into()))
+            .await
+            .is_err());
         // A message to the owner, labelled; its answer noted once.
         let message = store
             .external_message(

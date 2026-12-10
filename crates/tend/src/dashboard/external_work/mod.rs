@@ -98,42 +98,10 @@ fn clean(text: &str, max: usize, what: &str) -> Result<String, String> {
     Ok(text.to_owned())
 }
 
-/// True when `component` names `.git` by any spelling a filesystem might fold
-/// to it: case (`.GIT`, `.Git`), or trailing dots/spaces (`.git.`, `.git `,
-/// which a Windows-style open strips). `.git` is pure ASCII, so its NFC and
-/// NFD normal forms are byte-identical to the input — a decomposed look-alike
-/// cannot *become* `.git` without already being these exact bytes — so an
-/// ASCII case-fold after trimming the trailing punctuation is normalization-
-/// safe here without pulling in a Unicode table. Used on both the caller's
-/// path string *and* the canonicalized on-disk path, so a symlink that points
-/// into `.git` is refused after resolution too.
-fn is_git_component(component: &str) -> bool {
-    // Strip the trailing dots and spaces a Windows-style open would ignore,
-    // then fold ASCII case; `.git` has no non-ASCII scalars (see above).
-    let trimmed = component.trim_end_matches(['.', ' ']);
-    trimmed.eq_ignore_ascii_case(".git")
-}
-
-/// Reject a checkout-relative path with any `..`, any absolute root, or any
-/// `.git` component (see [`is_git_component`]), splitting on both `/` and `\`
-/// so a backslash path cannot hide a component. Shared by [`Input::validate`]
-/// and the post-canonicalize recheck in [`read_excerpt`].
+/// Reject a checkout-relative path with any `..`, absolute root, or `.git`
+/// component. See [`crate::excerpt::reject_unsafe_path`].
 fn reject_unsafe_excerpt_path(path: &str) -> Result<(), String> {
-    if path.starts_with('/') || path.starts_with('\\') {
-        return Err(
-            "an excerpt path is relative to the Work's checkout, without .. or .git".into(),
-        );
-    }
-    for part in path.split(['/', '\\']) {
-        // `..` is matched on the raw component (trimming trailing dots would
-        // erase it); `.git` is matched normalization-safe by is_git_component.
-        if part == ".." || is_git_component(part) {
-            return Err(
-                "an excerpt path is relative to the Work's checkout, without .. or .git".into(),
-            );
-        }
-    }
-    Ok(())
+    crate::excerpt::reject_unsafe_path(path)
 }
 
 /// One input an assignment carries out of the Fleet. The kind decides the
@@ -261,6 +229,17 @@ impl Payload {
             Self::Answer { .. } => "answer",
             Self::Message { .. } => "message",
         }
+    }
+
+    /// The canonical hash of the *whole* outbound payload — every field the
+    /// external projection will serve (objective, acceptance criteria, brief,
+    /// basis revision, and each input including an excerpt's text), not only
+    /// its structured inputs. Owner approval is keyed on this, so changing any
+    /// projected field after the first approval needs the owner again.
+    fn approval_hash(&self) -> String {
+        // serde_json on a struct emits fields in declaration order, so the
+        // hash is stable for an unchanged payload.
+        sha256_hex(&serde_json::to_string(self).unwrap_or_default())
     }
 
     fn inputs(&self) -> &[Input] {
@@ -679,11 +658,29 @@ impl Relay {
                 outside.join(", ")
             )));
         }
+        // The fixed input set covers only the input locators. Every other
+        // projected field — objective, acceptance criteria, brief, basis
+        // revision, and an excerpt's captured text — must also have been
+        // approved: a change to any of them, even with the same inputs (or
+        // none), is a new payload the owner has not seen. Approval is keyed on
+        // the whole payload's hash, so only an identical payload goes without
+        // asking again.
+        let approved = self
+            .store
+            .payload_approved(engagement_id, &payload.approval_hash())
+            .map_err(|e| e.to_string())?;
+        if !approved {
+            return Ok(Some(
+                "the assignment's text or basis changed from what the owner approved".into(),
+            ));
+        }
         Ok(None)
     }
 
     /// Record and route one proposal. `proposer` is the local agent or the
-    /// owner's console. Returns the receipt.
+    /// owner's console. `dispatch_id` is the caller's retry key (the external
+    /// `tend_call_peer` dispatch id), if any: a retry carrying it reuses the
+    /// existing proposal. Returns the receipt.
     #[allow(clippy::too_many_lines)] // one path: validate, decide, card or send
     pub(in crate::dashboard) async fn propose(
         &self,
@@ -691,6 +688,7 @@ impl Relay {
         engagement: &Engagement,
         participant_name: &str,
         payload: Payload,
+        dispatch_id: Option<String>,
     ) -> Result<Value, String> {
         let action = match payload {
             Payload::Assignment { .. } => Action::TextResult,
@@ -730,20 +728,6 @@ impl Relay {
             ));
         }
         let proposer_json = serde_json::to_string(proposer).map_err(|e| e.to_string())?;
-        // A retry of the same proposal waiting for the owner is that one.
-        if let Ok(waiting) = self.store.in_state(State::AwaitingApproval) {
-            if let Some(row) = waiting.iter().find(|row| {
-                row.engagement_id == engagement.id
-                    && row.payload == payload
-                    && row.proposer == proposer_json
-                    && row.approval_request_id.is_some()
-            }) {
-                return Ok(receipt(
-                    row,
-                    "already waiting for the owner's approval in the decision queue",
-                ));
-            }
-        }
         let at = now_unix();
         let mut row = Row {
             id: format!("xo_{}", uuid::Uuid::new_v4().simple()),
@@ -760,13 +744,28 @@ impl Relay {
             note: None,
             created_at: at,
             updated_at: at,
+            dispatch_id: dispatch_id.clone(),
         };
         let by = if proposer.console {
             "owner".to_owned()
         } else {
             proposer.label()
         };
-        if let Some(reason) = self.approval_reason(&engagement.id, &row.payload)? {
+        let reason = self.approval_reason(&engagement.id, &row.payload)?;
+        // Dedupe-and-insert atomically by (engagement, dispatch_id): a retry
+        // carrying the same dispatch id — sequential or concurrent — reuses the
+        // existing proposal in any state, so a lost response cannot create a
+        // second card or assignment. The row is inserted BEFORE any approval
+        // card, so a deduped retry never leaves an orphan card behind. (No
+        // dispatch id — the owner CLI — never dedupes.)
+        let (stored, fresh) = self.store.insert_deduped(&row).map_err(|e| e.to_string())?;
+        if !fresh {
+            return Ok(receipt(
+                &stored,
+                "already on record for this dispatch id (retry reused it)",
+            ));
+        }
+        if let Some(reason) = reason {
             let card = self.card(&row, &engagement, proposer, &reason)?;
             let approval = Box::pin(self.collaboration.create(
                 outbound_sender(),
@@ -775,15 +774,16 @@ impl Relay {
             ))
             .await
             .map_err(|e| e.to_string())?;
+            self.store
+                .set_approval(&row.id, &approval.id, now_unix())
+                .map_err(|e| e.to_string())?;
             row.approval_request_id = Some(approval.id);
-            self.store.insert(&row).map_err(|e| e.to_string())?;
             self.audit(&row, &by, "awaiting_approval").await;
             return Ok(receipt(
                 &row,
                 &format!("waiting for the owner's approval ({reason}); nothing was sent yet"),
             ));
         }
-        self.store.insert(&row).map_err(|e| e.to_string())?;
         match self.execute(&row).await {
             Ok(request_id) => {
                 row.state = State::Sent;
@@ -825,6 +825,7 @@ impl Relay {
         participant_name: &str,
         work: (&str, &str),
         payload: Payload,
+        dispatch_id: Option<String>,
     ) -> Result<Value, String> {
         payload.validate(DEFAULT_OPEN_INPUT_LEVEL)?;
         let proposer_json = serde_json::to_string(proposer).map_err(|e| e.to_string())?;
@@ -861,6 +862,7 @@ impl Relay {
             note: None,
             created_at: at,
             updated_at: at,
+            dispatch_id,
         };
         let card = Self::open_engagement_card(&row, proposer)?;
         let approval = Box::pin(self.collaboration.create(
@@ -1086,7 +1088,7 @@ impl Relay {
                     .map_err(|e| e.to_string())?
                     .is_none()
                 {
-                    let updated = self
+                    let (_updated, answer_seq) = self
                         .collaboration
                         .external_answer(
                             &relay_console(),
@@ -1096,8 +1098,11 @@ impl Relay {
                         )
                         .await
                         .map_err(|e| e.to_string())?;
+                    // Record the approved answer's OWN update sequence — not the
+                    // request's generation, which drifts as later updates arrive
+                    // and would make the external projection drop the answer.
                     self.store
-                        .set_relayed(&row.id, request_id, updated.generation())
+                        .set_relayed(&row.id, request_id, answer_seq)
                         .map_err(|e| e.to_string())?;
                 }
                 request_id.clone()
@@ -1119,6 +1124,15 @@ impl Relay {
             let keys: Vec<String> = row.payload.inputs().iter().map(Input::key).collect();
             self.store
                 .fix_inputs(&engagement.id, &keys, at)
+                .map_err(|e| e.to_string())?;
+        }
+        // Record this exact payload as approved on the engagement, so a later
+        // identical assignment goes without asking again while any change to
+        // its text, basis or inputs is a fresh approval. (Answers and messages
+        // are always-approve free text and keep no hash.)
+        if matches!(row.payload, Payload::Assignment { .. }) {
+            self.store
+                .approve_payload(&engagement.id, &row.payload.approval_hash(), at)
                 .map_err(|e| e.to_string())?;
         }
         Ok(request_id)
@@ -1358,6 +1372,7 @@ impl Relay {
                 note: None,
                 created_at: at,
                 updated_at: at,
+                dispatch_id: None,
             };
             self.store.insert(&row).map_err(|e| e.to_string())?;
         }
@@ -1403,6 +1418,17 @@ impl Relay {
     ) -> Result<Value, String> {
         match proposal.kind {
             ExternalProposalKind::Assign { recipient, request } => {
+                // The caller's dispatch id (validated as a UUID) is the retry
+                // key: a resend carrying it reuses the existing proposal rather
+                // than creating a second card or assignment.
+                let dispatch_id = match request.dispatch_id.as_deref() {
+                    Some(id) => Some(
+                        uuid::Uuid::parse_str(id)
+                            .map(|u| u.hyphenated().to_string())
+                            .map_err(|_| "dispatch_id must be a UUID".to_owned())?,
+                    ),
+                    None => None,
+                };
                 let payload = agent_assignment(&proposal.from, &request)?;
                 match self.engagement_by_name(
                     &recipient,
@@ -1410,7 +1436,7 @@ impl Relay {
                     &proposal.work_id,
                 )? {
                     NameLookup::Live { engagement, name } => {
-                        self.propose(&proposal.from, &engagement, &name, payload)
+                        self.propose(&proposal.from, &engagement, &name, payload, dispatch_id)
                             .await
                     }
                     NameLookup::NeedsEngagement {
@@ -1423,6 +1449,7 @@ impl Relay {
                             &name,
                             (&proposal.workspace_id, &proposal.work_id),
                             payload,
+                            dispatch_id,
                         )
                         .await
                     }
@@ -1464,6 +1491,7 @@ impl Relay {
                     &engagement,
                     &name,
                     Payload::Answer { request_id, body },
+                    None,
                 )
                 .await
             }
@@ -1534,7 +1562,12 @@ fn agent_assignment(from: &Participant, request: &NewRequest) -> Result<Payload,
     })
 }
 
-/// Read `path` (relative to `checkout`, never outside it) and cut `lines`.
+/// Read `path`, relative to the Work's checkout `root` and confined to it, and
+/// cut `lines`. Delegates to the shared [`crate::excerpt`] reader, which walks
+/// the path with `O_NOFOLLOW` per component so no symlink is followed and the
+/// read is race-free (the bytes come from the checked file descriptor). The
+/// extra `Input::validate` keeps the same shape/level checks an excerpt input
+/// gets everywhere.
 pub(in crate::dashboard) fn read_excerpt(
     checkout: &Path,
     path: &str,
@@ -1546,53 +1579,7 @@ pub(in crate::dashboard) fn read_excerpt(
         text: String::new(),
     }
     .validate()?;
-    let root = checkout
-        .canonicalize()
-        .map_err(|_| "the agent's checkout is unreadable".to_owned())?;
-    let file = root
-        .join(path)
-        .canonicalize()
-        .map_err(|_| format!("excerpt {path}: no such file"))?;
-    if !file.starts_with(&root) || !file.is_file() {
-        return Err(format!("excerpt {path}: not a file inside the checkout"));
-    }
-    // The input string was checked for a `.git` component, but canonicalize
-    // follows symlinks: a link inside the checkout can resolve to a path that
-    // re-enters `.git` while still living under `root`. Recheck the resolved
-    // path's components past `root` so a symlink cannot read repo internals.
-    if let Ok(rel) = file.strip_prefix(&root) {
-        for part in rel.components() {
-            if let std::path::Component::Normal(name) = part {
-                if is_git_component(&name.to_string_lossy()) {
-                    return Err(format!("excerpt {path}: resolves into a .git directory"));
-                }
-            }
-        }
-    }
-    let meta = std::fs::metadata(&file).map_err(|e| e.to_string())?;
-    if meta.len() > 4 * 1024 * 1024 {
-        return Err(format!("excerpt {path}: the file is too large to cut"));
-    }
-    let content =
-        std::fs::read_to_string(&file).map_err(|_| format!("excerpt {path}: not UTF-8 text"))?;
-    let text = match lines {
-        Some(lines) => {
-            let (start, end) = parse_lines(lines)?;
-            content
-                .lines()
-                .skip(start - 1)
-                .take(end - start + 1)
-                .collect::<Vec<_>>()
-                .join("\n")
-        }
-        None => content,
-    };
-    if text.len() > MAX_EXCERPT_BYTES {
-        return Err(format!(
-            "excerpt {path}: longer than {MAX_EXCERPT_BYTES} bytes; cut a smaller range"
-        ));
-    }
-    Ok(text)
+    crate::excerpt::read(checkout, path, lines)
 }
 
 /// Open the outbound store (default: the data directory) for a dashboard
@@ -1724,6 +1711,24 @@ pub(in crate::dashboard) async fn home_group(state: &crate::dashboard::server::A
     })
 }
 
+/// Whether a request is an external participant's thread or an outbound
+/// approval card: its sender session is the outbound relay, or an external
+/// endpoint. Used to keep these out of device-readable decision queues and to
+/// refuse a paired device's answer on them — only the local owner (loopback /
+/// console) sees their payload and decides them.
+pub(in crate::dashboard) async fn is_external_decision(
+    state: &crate::dashboard::server::AppState,
+    id: &str,
+) -> bool {
+    let Ok(request) = state.collaboration.peek_for(&relay_console(), id).await else {
+        return false;
+    };
+    let from = request.from.agent_session_id.as_str();
+    from == OUTBOUND_SESSION
+        || from.starts_with(collaboration::EXTERNAL_SESSION_PREFIX)
+        || request.to.external.is_some()
+}
+
 /// Mark the decision queue's external items: the relay's approval cards and
 /// external participants' messages get `group: "external"`, and a
 /// participant's own text `untrusted: true`.
@@ -1746,6 +1751,37 @@ pub(in crate::dashboard) fn mark_queue(value: &mut Value) {
             }
         }
         Value::Array(items) => items.iter_mut().for_each(mark_queue),
+        _ => {}
+    }
+}
+
+/// True when a queue item's sender is the outbound relay or an external
+/// participant — the items [`strip_external_for_device`] removes from a
+/// device-readable queue.
+fn is_external_item(item: &Value) -> bool {
+    item.get("from_session_id")
+        .and_then(Value::as_str)
+        .is_some_and(|from| {
+            from == OUTBOUND_SESSION || from.starts_with(collaboration::EXTERNAL_SESSION_PREFIX)
+        })
+}
+
+/// Remove external/outbound cards from a decision queue before it is serialized
+/// to a paired device: their payload (objectives, excerpts, private-repo
+/// grants, an external question's text) is for the local owner only, so a
+/// device never receives the card body at all. Walks the same nested `items`
+/// arrays as [`mark_queue`].
+pub(in crate::dashboard) fn strip_external_for_device(value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            for child in object.values_mut() {
+                strip_external_for_device(child);
+            }
+        }
+        Value::Array(items) => {
+            items.retain(|item| !is_external_item(item));
+            items.iter_mut().for_each(strip_external_for_device);
+        }
         _ => {}
     }
 }

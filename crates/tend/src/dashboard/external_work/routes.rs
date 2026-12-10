@@ -82,7 +82,7 @@ async fn assign(State(state): State<AppState>, body: Bytes) -> Response {
     };
     let relay = Relay::from_state(&state);
     match relay
-        .propose(&super::relay_console(), &engagement, &name, payload)
+        .propose(&super::relay_console(), &engagement, &name, payload, None)
         .await
     {
         Ok(receipt) => Json(receipt).into_response(),
