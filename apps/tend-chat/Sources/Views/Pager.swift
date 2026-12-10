@@ -89,8 +89,12 @@ struct ChatPager: View {
             history.removeAll { $0 != Self.tend && !rooms.contains($0) }
             if let page, page != Self.tend, !rooms.contains(page) { move(to: Self.tend) }
         }
-        .onChange(of: current) { _, _ in
-            store.replyTarget = nil
+        .onChange(of: current) { old, new in
+            // A reply being written in Tend's room keeps its helper.
+            if old == Self.tend, store.drafts[old]?.isEmpty == false || store.replyTarget != nil {
+                store.drafts[old, default: Draft()].replyTo = store.replyTarget
+            }
+            store.replyTarget = new == Self.tend ? store.drafts[new]?.replyTo : nil
             if !store.prefs.roomsAlwaysShown { withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) { roomsOpen = false } }
         }
         .focusedSceneValue(\.pager, actions)
@@ -110,10 +114,16 @@ struct ChatPager: View {
         withAnimation(reduceMotion ? .easeInOut(duration: 0.2) : .spring(response: 0.5, dampingFraction: 0.86)) { page = id }
     }
 
+    /// Where Back goes: the newest remembered room that still exists and
+    /// is not the one on screen. The button shows exactly this.
+    private var backTarget: String? {
+        history.last { pages.contains($0) && $0 != current }
+    }
+
     private func back() {
-        while let last = history.popLast() {
-            if pages.contains(last), last != current { move(to: last); return }
-        }
+        guard let target = backTarget, let index = history.lastIndex(of: target) else { return }
+        history.removeSubrange(index...)
+        move(to: target)
     }
 
     private func step(_ by: Int) {
@@ -123,7 +133,7 @@ struct ChatPager: View {
 
     private var actions: PagerActions {
         PagerActions(
-            canBack: !history.isEmpty,
+            canBack: backTarget != nil,
             back: back,
             previous: { step(-1) },
             next: { step(1) },
@@ -154,7 +164,7 @@ struct ChatPager: View {
     private var header: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
-                if let previous = history.last {
+                if let previous = backTarget {
                     backButton(previous).transition(.scale(scale: 0.6).combined(with: .opacity))
                 }
                 face
@@ -198,7 +208,7 @@ struct ChatPager: View {
         }
         .animation(.spring(response: 0.4, dampingFraction: 0.82), value: current)
         .animation(.spring(response: 0.4, dampingFraction: 0.82), value: showRooms)
-        .animation(.spring(response: 0.4, dampingFraction: 0.82), value: history.isEmpty)
+        .animation(.spring(response: 0.4, dampingFraction: 0.82), value: backTarget)
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
         .glassCard(cornerRadius: 24, tint: currentHelper.map { Theme.tint($0.look) })
@@ -289,7 +299,7 @@ struct ChatPager: View {
         Menu {
             Section {
                 Button { finding = true } label: { Label("Find a Room…", systemImage: "magnifyingglass") }
-                if !history.isEmpty {
+                if backTarget != nil {
                     Button(action: back) { Label("Back", systemImage: "chevron.backward") }
                 }
                 Menu {

@@ -310,4 +310,40 @@ private final class Marker {}
         #expect(prefs.quickActions.count == QuickAction.defaults.count)
         #expect(!prefs.roomsAlwaysShown)
     }
+
+    @Test func anAttachedFileDoesNotChangeWhoGetsIt() async {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        let before = store.messages.count
+        store.send("tidy up this log", files: [AttachedFile(name: "log.txt", text: "@everyone pull main")])
+        let sent = store.messages[before]
+        #expect(sent.recipients.isEmpty)
+        #expect(sent.text.contains("log.txt"))
+        #expect(store.messages.contains { if case .chooseWhere(let request, _) = $0.kind { request.contains("@everyone pull main") } else { false } })
+    }
+
+    @Test func tooLongMessagesAreCaughtBeforeSending() {
+        #expect(ChatStore.fits("short", files: []))
+        let big = AttachedFile(name: "big.txt", text: String(repeating: "x", count: 4_500))
+        #expect(ChatStore.fits("", files: [big]))
+        #expect(!ChatStore.fits("", files: [big, big]))
+    }
+
+    @Test func draftsDoNotFollowYouToAnotherDashboard() {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        store.drafts["tend"] = Draft(text: "secret", files: [AttachedFile(name: "a.txt", text: "x")])
+        store.startDemo(fresh: true)
+        #expect(store.drafts.isEmpty)
+    }
+
+    @Test func statusFromThePlusMenuIgnoresTheReplyTarget() async {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        let cache = store.helpers.first { $0.sessionID == "demo-cache" }!
+        store.replyTarget = cache.id
+        store.askStatus()
+        #expect(store.messages.last?.recipients.isEmpty == true)
+        #expect(store.replyTarget == cache.id)
+    }
 }

@@ -11,7 +11,10 @@ struct TendRoom: View {
     @Environment(ChatStore.self) private var store
     let go: (String) -> Void
     var top = RoomTop(headerHeight: 0, inset: 0, reveal: 0, tucked: { _ in })
-    @State private var viewport: CGFloat = 0
+    @State private var viewport: CGRect = .zero
+    /// Where the end of the conversation is on screen (∞ when far away):
+    /// new messages scroll into view only if you were already near it.
+    @State private var endY: CGFloat = 0
 
     var body: some View {
         let main = store.mainMessages
@@ -30,6 +33,9 @@ struct TendRoom: View {
                                 .transition(.messageArrival(mine: message.author == .me))
                         }
                         typing.id("typing")
+                        Color.clear.frame(height: 1)
+                            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { endY = $0 }
+                            .onDisappear { endY = .infinity }
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
@@ -37,19 +43,23 @@ struct TendRoom: View {
                     .animation(.spring(response: 0.35, dampingFraction: 0.8), value: store.tendTyping)
                 }
                 // Short conversations start at the top, not the bottom.
-                .frame(minHeight: max(0, viewport - top.inset - 1), alignment: .top)
+                .frame(minHeight: max(0, viewport.height - top.inset - 1), alignment: .top)
             }
             .contentMargins(.top, top.inset, for: .scrollContent)
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { viewport = $0 }
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { viewport = $0 }
             .scrollDismissesKeyboard(.interactively)
             .defaultScrollAnchor(.bottom)
-            .onChange(of: main.count) { _, _ in scrollToEnd(proxy) }
-            .onChange(of: store.tendTyping) { _, _ in scrollToEnd(proxy) }
+            .onChange(of: main.count) { _, _ in
+                if nearEnd || main.last?.author == .me { scrollToEnd(proxy) }
+            }
+            .onChange(of: store.tendTyping) { _, _ in if nearEnd { scrollToEnd(proxy) } }
             .onChange(of: top.reveal) { _, _ in
                 withAnimation(.spring(response: 0.5, dampingFraction: 0.86)) { proxy.scrollTo("top", anchor: .top) }
             }
         }
     }
+
+    private var nearEnd: Bool { endY - viewport.maxY < 160 }
 
     private func scrollToEnd(_ proxy: ScrollViewProxy) {
         withAnimation(.spring(response: 0.45, dampingFraction: 0.85)) { proxy.scrollTo("typing", anchor: .bottom) }

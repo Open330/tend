@@ -18,6 +18,8 @@ enum Addressee: Equatable, Sendable {
 struct Draft: Hashable, Sendable {
     var text = ""
     var files: [AttachedFile] = []
+    /// In Tend's room: the helper this was a reply to.
+    var replyTo: String?
     var isEmpty: Bool { text.isEmpty && files.isEmpty }
 }
 
@@ -28,7 +30,8 @@ struct AttachedFile: Hashable, Identifiable, Sendable {
     var name: String
     var text: String
 
-    static let limit = 48_000
+    /// Per file; the whole message must also fit `ChatStore.payloadLimit`.
+    static let limit = 7_000
 
     /// The message with its files after it.
     static func compose(_ text: String, files: [AttachedFile]) -> String {
@@ -295,6 +298,8 @@ final class ChatStore {
         screens = [:]
         sentTexts = [:]
         replyTarget = nil
+        // Unsent text and files belong to the place they were written for.
+        drafts = [:]
         problem = nil
         loaded = false
         resumed = false
@@ -479,9 +484,20 @@ final class ChatStore {
     }
 
     /// Sends from the main chat (`thread` nil) or from a helper's thread.
-    func send(_ raw: String, thread: String? = nil) {
+    /// The most a message (with its files) may be: the dashboard takes
+    /// follow-ups and new tasks up to 8 KiB.
+    static let payloadLimit = 8_000
+
+    static func fits(_ text: String, files: [AttachedFile]) -> Bool {
+        AttachedFile.compose(text.trimmingCharacters(in: .whitespacesAndNewlines), files: files).utf8.count <= payloadLimit
+    }
+
+    /// Sends what was typed. Who it goes to is read from the typed text
+    /// alone: an attached file that happens to say "@everyone" changes
+    /// nothing. Files are added after the address is taken off.
+    func send(_ raw: String, thread: String? = nil, files: [AttachedFile] = []) {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        guard !text.isEmpty || !files.isEmpty else { return }
         let replyTo = thread == nil ? lastMessage(from: replyTarget) : lastMessage(from: thread)
         let addressee = addressee(of: text, replyingTo: thread ?? replyTarget)
         replyTarget = nil
@@ -489,8 +505,9 @@ final class ChatStore {
         let now = Date()
         switch addressee {
         case .tend:
-            messages.append(ChatMessage(id: "me-\(UUID().uuidString)", author: .me, text: text, at: now))
-            if Self.asksForStatus(text) {
+            let request = AttachedFile.compose(text, files: files)
+            messages.append(ChatMessage(id: "me-\(UUID().uuidString)", author: .me, text: request, at: now))
+            if files.isEmpty, Self.asksForStatus(text) {
                 answerStatus(now)
                 return
             }
@@ -499,12 +516,12 @@ final class ChatStore {
                 messages.append(ChatMessage(id: "tend-\(now.timeIntervalSince1970)", line: .noComputers, at: now))
             } else {
                 let id = "where-\(UUID().uuidString)"
-                messages.append(ChatMessage(id: id, line: .whereToRun, at: now, kind: .chooseWhere(request: text, computers: choices)))
+                messages.append(ChatMessage(id: id, line: .whereToRun, at: now, kind: .chooseWhere(request: request, computers: choices)))
                 // Settings → New tasks go to: picked for the person, shown as picked.
                 if let preferred = prefs.defaultComputer, choices.contains(preferred) { choose(preferred, for: id) }
             }
         case .helpers(let ids):
-            deliver(text, to: ids, replyTo: replyTo, fromThread: thread)
+            deliver(text, files: files, to: ids, replyTo: replyTo, fromThread: thread)
         case .everyone:
             // Not to one that is asking something: it would read a bulk
             // instruction as its answer.
@@ -512,7 +529,7 @@ final class ChatStore {
             if ids.isEmpty {
                 messages.append(ChatMessage(id: "tend-\(now.timeIntervalSince1970)", line: .everyoneBusy, at: now))
             } else {
-                deliver(text, to: ids, replyTo: nil, fromThread: nil)
+                deliver(text, files: files, to: ids, replyTo: nil, fromThread: nil)
             }
         }
     }
@@ -523,6 +540,15 @@ final class ChatStore {
         let lower = text.lowercased()
         let phrases = ["what's everyone", "whats everyone", "what is everyone", "status", "who's working", "who is working", "how's it going", "anyone need", "뭐해", "뭐 해", "현황", "상태", "어떻게 돼", "진행 상황"]
         return lower.count < 60 && phrases.contains { lower.contains($0) }
+    }
+
+    /// "What's everyone doing?" from the + menu: always Tend's answer,
+    /// whoever the field was about to reply to.
+    func askStatus() {
+        let now = Date()
+        sendPulse += 1
+        messages.append(ChatMessage(id: "me-\(UUID().uuidString)", author: .me, text: String(localized: "What's everyone doing?"), at: now))
+        answerStatus(now)
     }
 
     private func answerStatus(_ now: Date) {
@@ -544,11 +570,12 @@ final class ChatStore {
         return messages.last { $0.author == .helper(helperID) }?.id
     }
 
-    private func deliver(_ text: String, to ids: [String], replyTo: String?, fromThread: String?) {
+    private func deliver(_ text: String, files: [AttachedFile] = [], to ids: [String], replyTo: String?, fromThread: String?) {
         let now = Date()
         let id = "me-\(UUID().uuidString)"
-        let sent = Self.stripAddress(text, handles: ids.compactMap { byID[$0]?.handle })
-        var message = ChatMessage(id: id, author: .me, text: text, at: now, thread: ids.count == 1 ? ids[0] : nil, recipients: ids, replyTo: replyTo, inMain: fromThread == nil)
+        let stripped = text.isEmpty ? "" : Self.stripAddress(text, handles: ids.compactMap { byID[$0]?.handle })
+        let sent = AttachedFile.compose(stripped, files: files)
+        var message = ChatMessage(id: id, author: .me, text: AttachedFile.compose(text, files: files), at: now, thread: ids.count == 1 ? ids[0] : nil, recipients: ids, replyTo: replyTo, inMain: fromThread == nil)
         for helperID in ids {
             message.delivery[helperID] = .sending
             sentTexts[helperID, default: []].insert(sent)

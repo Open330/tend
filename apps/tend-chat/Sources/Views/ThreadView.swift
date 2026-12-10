@@ -8,7 +8,10 @@ struct HelperRoom: View {
     let helperID: String
     var go: (String) -> Void = { _ in }
     var top = RoomTop(headerHeight: 0, inset: 0, reveal: 0, tucked: { _ in })
-    @State private var viewport: CGFloat = 0
+    @State private var viewport: CGRect = .zero
+    /// Where the end of the conversation is on screen (∞ when far away):
+    /// new messages scroll into view only if you were already near it.
+    @State private var endY: CGFloat = 0
     @Environment(ChatStore.self) private var store
     @State private var looking = false
 
@@ -45,6 +48,9 @@ struct HelperRoom: View {
                         }
                         // What it shows now, last: the newest thing in the room.
                         screens(look).id("end")
+                        Color.clear.frame(height: 1)
+                            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { endY = $0 }
+                            .onDisappear { endY = .infinity }
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
@@ -52,13 +58,14 @@ struct HelperRoom: View {
                     .animation(.spring(response: 0.42, dampingFraction: 0.78), value: helper?.state)
                 }
                 // Short conversations start at the top, not the bottom.
-                .frame(minHeight: max(0, viewport - top.inset - 1), alignment: .top)
+                .frame(minHeight: max(0, viewport.height - top.inset - 1), alignment: .top)
             }
             .contentMargins(.top, top.inset, for: .scrollContent)
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { viewport = $0 }
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { viewport = $0 }
             .defaultScrollAnchor(.bottom)
             .scrollDismissesKeyboard(.interactively)
             .onChange(of: thread.count) { _, _ in
+                guard nearEnd || thread.last?.author == .me else { return }
                 withAnimation(.spring(response: 0.45, dampingFraction: 0.85)) { proxy.scrollTo("end", anchor: .bottom) }
             }
             .onChange(of: top.reveal) { _, _ in
@@ -73,6 +80,8 @@ struct HelperRoom: View {
         .environment(\.roomLook, look)
         .task(id: helperID) { await refresh() }
     }
+
+    private var nearEnd: Bool { endY - viewport.maxY < 160 }
 
     private func screens(_ look: BlobLook) -> some View {
         VStack(alignment: .leading, spacing: 8) {

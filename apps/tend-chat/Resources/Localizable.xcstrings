@@ -1886,16 +1886,6 @@
         }
       }
     },
-    "Restart Demo": {
-      "localizations": {
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "데모 다시 시작"
-          }
-        }
-      }
-    },
     "Restart the Demo": {
       "localizations": {
         "ko": {
@@ -2112,16 +2102,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "요약을 모두 보여 줘요"
-          }
-        }
-      }
-    },
-    "Sign Out": {
-      "localizations": {
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "로그아웃"
           }
         }
       }
@@ -2448,6 +2428,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "받는 이: %@"
+          }
+        }
+      }
+    },
+    "Too long for one message (8 KB). Shorten it or remove a file.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "메시지 하나로 보내기엔 너무 길어요(8KB). 줄이거나 파일을 빼 주세요."
           }
         }
       }

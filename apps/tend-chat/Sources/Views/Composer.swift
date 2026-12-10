@@ -53,6 +53,11 @@ struct Composer: View {
                 }
             }
             if !files.isEmpty || fileProblem != nil { fileChips }
+            if tooLong {
+                Label("Too long for one message (8 KB). Shorten it or remove a file.", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
             HStack(alignment: .bottom, spacing: 8) {
                 plusMenu
                 field
@@ -141,7 +146,10 @@ struct Composer: View {
         return list
     }
 
-    private var canSend: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !files.isEmpty }
+    private var hasContent: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !files.isEmpty }
+    /// The dashboard refuses anything over 8 KiB; say so before sending.
+    private var tooLong: Bool { hasContent && !ChatStore.fits(text, files: files) }
+    private var canSend: Bool { hasContent && !tooLong }
 
     private var placeholder: String {
         if let thread, let helper = store.helper(thread) { return String(localized: "Tell @\(helper.handle)…") }
@@ -198,7 +206,7 @@ struct Composer: View {
 
     private func send() {
         guard canSend else { return }
-        store.send(AttachedFile.compose(text, files: files), thread: thread)
+        store.send(text, thread: thread, files: files)
         store.drafts[key] = nil
         fileProblem = nil
     }
@@ -218,7 +226,7 @@ struct Composer: View {
                 Button { importing = true } label: { Label("Attach a Text File…", systemImage: "doc.text") }
                 if thread == nil {
                     Button { insert("@everyone ") } label: { Label("Message Everyone Who's Free", systemImage: "person.3") }
-                    Button { store.send(String(localized: "What's everyone doing?")) } label: { Label("Ask What Everyone Is Doing", systemImage: "list.bullet.rectangle") }
+                    Button { store.askStatus() } label: { Label("Ask What Everyone Is Doing", systemImage: "list.bullet.rectangle") }
                 } else if let thread {
                     Button { Task { await store.look(at: thread) } } label: { Label("Look at Its Screen Again", systemImage: "arrow.clockwise") }
                 }
