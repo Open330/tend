@@ -1024,7 +1024,7 @@ pub fn pending_dialog<'a>(
         return None;
     }
     table.iter().find(|dialog| {
-        dialog.needles.iter().all(|needle| tail.contains(needle))
+        has_needles(&tail, dialog)
             && current(dialog)
             && answered
                 .iter()
@@ -1041,10 +1041,18 @@ pub fn answered_dialog_lingers(screen: &str, answered: &[&'static str]) -> bool 
     let tail = screen_tail(screen, DIALOG_TAIL_LINES);
     let tail = tail.split_whitespace().collect::<Vec<_>>().join(" ");
     STARTUP_DIALOGS.iter().any(|dialog| {
-        dialog.max == 1
-            && answered.contains(&dialog.label)
-            && dialog.needles.iter().all(|needle| tail.contains(needle))
+        dialog.max == 1 && answered.contains(&dialog.label) && has_needles(&tail, dialog)
     })
+}
+
+/// Whether `tail` holds every needle of `dialog`, ignoring case: Claude
+/// 2.1.341 lowercased its footer to "enter to confirm · esc to cancel".
+fn has_needles(tail: &str, dialog: &Dialog) -> bool {
+    let tail = tail.to_lowercase();
+    dialog
+        .needles
+        .iter()
+        .all(|needle| tail.contains(&needle.to_lowercase()))
 }
 
 /// The last `lines` non-blank lines of `screen`, joined.
@@ -1278,6 +1286,17 @@ mod tests {
         let plain = crate::screen::strip_ansi(raw);
         assert_eq!(
             pending_dialog(&plain, STARTUP_DIALOGS, &[]).map(|d| d.label),
+            Some("trusted the folder")
+        );
+    }
+
+    #[test]
+    fn a_lowercase_footer_trust_prompt_is_recognised() {
+        // Claude Code 2.1.341 lowercased the footer.
+        let screen =
+            " ❯ No, exit\n   Yes, I trust this folder\n enter to confirm · esc to cancel\n";
+        assert_eq!(
+            pending_dialog(screen, STARTUP_DIALOGS, &[]).map(|d| d.label),
             Some("trusted the folder")
         );
     }
