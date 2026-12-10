@@ -197,17 +197,41 @@ fn engagement_error(error: &EngagementError) -> (StatusCode, String) {
 }
 
 /// `engagement_for` with any of `actions` (a read needs only a live one).
+///
+/// An external participant names only an engagement, never a Work; the
+/// engagement is pinned to one Work at open time, so the Work the gate checks
+/// against is the engagement's own. The cross-Work protection that matters for
+/// a participant — using engagement A's credential to touch a request on
+/// Work B — is enforced in [`locate`], which compares the mailbox request's
+/// Work to the engagement's. A's gate still verifies participant, liveness,
+/// host and the action on top of that.
 fn engagement(
     relay: &Relay,
     principal: &ExternalPrincipal,
     engagement_id: &str,
     actions: &[Action],
 ) -> Result<Engagement, (StatusCode, String)> {
+    // The engagement's pinned Work, to assert to the gate. A missing one is
+    // indistinguishable from any other unknown engagement, so it leaks
+    // nothing (the gate would return Unknown anyway).
+    let pinned = relay
+        .external
+        .engagements()
+        .into_iter()
+        .find(|e| e.id == engagement_id && e.participant_id == principal.participant_id);
+    let Some(pinned) = pinned else {
+        return Err(engagement_error(&EngagementError::Unknown));
+    };
+    let (host, ws, work) = (
+        pinned.host_node.clone(),
+        pinned.workspace_id.clone(),
+        pinned.work_id.clone(),
+    );
     let mut last = EngagementError::Unknown;
     for action in actions {
         match relay
             .external
-            .engagement_for(principal, engagement_id, *action)
+            .engagement_for(principal, engagement_id, *action, &host, &ws, &work)
         {
             Ok(engagement) => {
                 if !is_local(&engagement.host_node, relay.local_node.as_deref()) {
@@ -362,6 +386,10 @@ where
 {
     let scoped = format!("{tool}:{key}");
     let bytes = serde_json::to_vec(payload).unwrap_or_default();
+    // A's `remember_mutation` reserves the key atomically before returning
+    // `Fresh`, so a concurrent same-key retry sees `InFlight` (not a second
+    // run) and a crash between reserve and record is retried after the
+    // reservation's TTL. Stream C adds no key bookkeeping of its own.
     match relay
         .external
         .remember_mutation(&engagement.id, op, &scoped, &bytes)
@@ -371,19 +399,25 @@ where
             value["replayed"] = json!(true);
             Ok(value)
         }
+        Mutation::InFlight => Err(refuse(
+            StatusCode::CONFLICT,
+            "an earlier call with this key is still running; retry shortly",
+        )),
         Mutation::Conflict => Err(refuse(
             StatusCode::CONFLICT,
             "that key was already used with other arguments",
         )),
+        Mutation::Rejected => Err(refuse(
+            StatusCode::BAD_REQUEST,
+            "the idempotency key is too long, or this engagement has too many keys",
+        )),
         Mutation::Fresh => {
             let value = run().await?;
-            if let Err(error) = relay.external.record_mutation(
-                &engagement.id,
-                op,
-                &scoped,
-                &bytes,
-                &value.to_string(),
-            ) {
+            if let Err(error) =
+                relay
+                    .external
+                    .record_mutation(&engagement.id, op, &scoped, &value.to_string())
+            {
                 tracing::warn!(%error, "external mutation key not recorded");
             }
             Ok(value)

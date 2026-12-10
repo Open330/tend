@@ -92,8 +92,10 @@ impl CollaborationStore {
     /// Append an approved outbound answer to an open external request. The
     /// author is `relay` (a console participant: the dashboard's outbound
     /// relay), so an external participant's projection can tell approved
-    /// text from anything else on the request. Writes one `updated` event to
-    /// the endpoint's feed in the same transaction.
+    /// text from anything else on the request. The row is committed through
+    /// [`CollaborationStore::commit_request_rows`], which derives and writes
+    /// the `updated` event in the same transaction — stream C never emits the
+    /// event itself.
     pub async fn external_answer(
         &self,
         relay: &Participant,
@@ -116,31 +118,27 @@ impl CollaborationStore {
         }
         let _transaction = self.transaction_lock.lock().await;
         let mut staged = self.stage_request_rows(&[request_id]).await;
-        let (updated, endpoint) = {
+        let updated = {
             let request = staged
                 .get_mut(request_id)
                 .ok_or_else(|| CollaborationError::NotFound(request_id.to_string()))?;
-            let endpoint = request.to.external.clone().ok_or_else(|| {
-                CollaborationError::NotParticipant(
+            if request.to.external.is_none() {
+                return Err(CollaborationError::NotParticipant(
                     "this request is not with an external participant".into(),
-                )
-            })?;
+                ));
+            }
             if request.status.is_terminal() {
                 return Err(CollaborationError::AlreadyTerminal(request_id.to_string()));
             }
             // Every call appends: the relay keys each answer by its own row,
             // so two approved identical answers are two answers.
             request.append_update(relay.clone(), body, OffsetDateTime::now_utc());
-            (request.clone(), endpoint)
+            request.clone()
         };
-        self.commit_rows_with_event(
-            std::slice::from_ref(&updated),
-            &endpoint,
-            external::ExternalEventKind::Updated,
-            request_id,
-            OffsetDateTime::now_utc(),
-        )
-        .await?;
+        // `to` is the external endpoint, so the grown `updates` derives an
+        // `Updated` event inside the same transaction as the row.
+        self.commit_request_rows(std::slice::from_ref(&updated))
+            .await?;
         self.publish_change();
         Ok(updated)
     }
@@ -198,7 +196,11 @@ impl CollaborationStore {
 
     /// Note, once, that the owner answered an external participant's message:
     /// one `replied` event on its endpoint's feed. `false` when there is
-    /// nothing (yet) to note or it was noted before.
+    /// nothing (yet) to note or it was noted before. A message request's `to`
+    /// is the owner console, so the store's row-derived feed never emits this
+    /// event on its own; the relay appends it through the same
+    /// [`CollaborationStore::persist_requests_with_events`] path (no row,
+    /// one event), inside the transaction lock.
     pub async fn external_note_reply(&self, request_id: &str) -> Result<bool, CollaborationError> {
         self.ensure_enabled()?;
         let _transaction = self.transaction_lock.lock().await;
@@ -227,7 +229,7 @@ impl CollaborationStore {
         } else {
             self.external_events
                 .lock()
-                .await
+                .expect("mailbox event mirror")
                 .get(&key)
                 .is_some_and(|feed| {
                     feed.iter().any(|event| {
@@ -239,14 +241,14 @@ impl CollaborationStore {
         if noted {
             return Ok(false);
         }
-        self.commit_rows_with_event(
+        self.persist_requests_with_events(
             &[],
-            &endpoint,
-            external::ExternalEventKind::Replied,
-            request_id,
-            OffsetDateTime::now_utc(),
-        )
-        .await?;
+            &[(
+                endpoint,
+                external::ExternalEventKind::Replied,
+                request_id.to_string(),
+            )],
+        )?;
         self.publish_change();
         Ok(true)
     }

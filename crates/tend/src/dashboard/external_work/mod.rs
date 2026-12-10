@@ -23,7 +23,9 @@
 //! - **Back to local agents**: an external update on an assignment a local
 //!   agent delegated reaches it as a metadata-only notice; the body is read
 //!   with `tend_inbox`, where it is labelled external and untrusted.
-use super::external::{Action, Engagement, External, ExternalPrincipal, InputLevel};
+use super::external::{
+    Action, Engagement, External, ExternalPrincipal, InputLevel, ParticipantResolve,
+};
 use crate::collaboration::{
     self, CollaborationRequest, CollaborationStore, EvidenceKind, EvidenceReference,
     ExternalOutbound, ExternalProposal, ExternalProposalKind, NewRequest, OutboundFuture,
@@ -50,13 +52,16 @@ static SENDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub(in crate::dashboard) const OUTBOUND_SESSION: &str = "tend:external-outbound";
 /// Storage beside the participant store (`external.sqlite3`).
 const DEFAULT_STORAGE_PATH: &str = "tend/dashboard-external/outbound.sqlite3";
-/// Free text (objective, criteria, brief, answer) longer than this always
-/// asks the owner, even within the fixed input set.
-pub(in crate::dashboard) const DIRECT_TEXT_CAP: usize = 2 * 1024;
 /// The largest payload P1 sends (no uploads; it must fit one approval card).
 pub(in crate::dashboard) const MAX_PAYLOAD_BYTES: usize = 12 * 1024;
 /// The largest single excerpt.
 const MAX_EXCERPT_BYTES: usize = 8 * 1024;
+/// Default terms for an engagement the owner opens by approving an agent's
+/// `@name` send (design 흐름 2): enough to hand out and converse about one
+/// subtask, at the default input level, for a week.
+const DEFAULT_OPEN_INPUT_LEVEL: InputLevel = InputLevel::Excerpts;
+const DEFAULT_OPEN_EXPIRES_SECS: i64 = 7 * 24 * 60 * 60;
+const DEFAULT_OPEN_MAX_CONCURRENT: u32 = 3;
 /// Inputs per assignment (the task contract's own bound).
 const MAX_INPUTS: usize = 16;
 /// How far back the relay looks for open work to follow up.
@@ -234,23 +239,6 @@ impl Payload {
         }
     }
 
-    /// Free text the participant reads, apart from the inputs.
-    fn text_len(&self) -> usize {
-        match self {
-            Self::Assignment {
-                objective,
-                acceptance_criteria,
-                brief,
-                ..
-            } => {
-                objective.len()
-                    + acceptance_criteria.iter().map(String::len).sum::<usize>()
-                    + brief.as_deref().map_or(0, str::len)
-            }
-            Self::Answer { body, .. } | Self::Message { body } => body.len(),
-        }
-    }
-
     /// Shape and size, and that every input fits under `level`.
     fn validate(&self, level: InputLevel) -> Result<(), String> {
         match self {
@@ -425,6 +413,24 @@ pub(in crate::dashboard) struct Relay {
     pub audit: Option<PathBuf>,
 }
 
+/// What a local agent's `@name` resolves to on a Work.
+enum NameLookup {
+    /// A live engagement on this Work: send through it.
+    Live {
+        engagement: Engagement,
+        name: String,
+    },
+    /// A known participant with no open engagement on this Work: the relay
+    /// asks the owner to open one before anything goes out (design 흐름 2).
+    NeedsEngagement {
+        participant_id: String,
+        name: String,
+    },
+    /// No external participant by that name: the caller falls through (it may
+    /// be a peer, or nothing).
+    NoParticipant,
+}
+
 /// Who an outbound row's receipt is for.
 fn receipt(row: &Row, message: &str) -> Value {
     json!({
@@ -473,18 +479,35 @@ impl Relay {
         participant_name: &str,
         engagement_id: &str,
         action: Action,
+        expected_workspace: &str,
+        expected_work: &str,
     ) -> Result<Engagement, String> {
         let principal = ExternalPrincipal {
             participant_id: participant_id.to_owned(),
             name: participant_name.to_owned(),
         };
-        let engagement = self
+        // The engagement is pinned to one host at open time; assert that host
+        // to A's gate. A Work the caller does not expect is `Unknown`.
+        let host = self
             .external
-            .engagement_for(&principal, engagement_id, action)
+            .engagements()
+            .into_iter()
+            .find(|e| e.id == engagement_id && e.participant_id == participant_id)
+            .map_or_else(|| "local".to_owned(), |e| e.host_node);
+        let gate = |op: Action| {
+            self.external.engagement_for(
+                &principal,
+                engagement_id,
+                op,
+                &host,
+                expected_workspace,
+                expected_work,
+            )
+        };
+        let engagement = gate(action)
             .or_else(|error| {
                 if action == Action::TextResult {
-                    self.external
-                        .engagement_for(&principal, engagement_id, Action::Patch)
+                    gate(Action::Patch)
                 } else {
                     Err(error)
                 }
@@ -512,19 +535,27 @@ impl Relay {
         Ok(engagement)
     }
 
-    /// The live engagement for participant `name` on a Work, for a local
-    /// agent's `@name`.
+    /// Resolve a local agent's `@name` on a Work to one of three outcomes:
+    /// a live engagement to send through; a known participant with no open
+    /// engagement on this Work (the caller offers to open one); or no such
+    /// participant at all (the CLI/mcp fall-through: maybe a peer).
     fn engagement_by_name(
         &self,
         name: &str,
         workspace_id: &str,
         work_id: &str,
-    ) -> Result<(Engagement, String), String> {
-        let participant = self
-            .external
-            .find_participant(name)
-            .filter(|p| p.revoked_at.is_none())
-            .ok_or_else(|| format!("no peer or external participant named @{name} in this Work"))?;
+    ) -> Result<NameLookup, String> {
+        let participant = match self.external.resolve_participant(name) {
+            ParticipantResolve::One(p) if p.revoked_at.is_none() => p,
+            ParticipantResolve::Ambiguous => {
+                return Err(format!(
+                    "more than one external participant is named @{name}; ask the owner which one"
+                ));
+            }
+            _ => {
+                return Ok(NameLookup::NoParticipant);
+            }
+        };
         let at = now_unix();
         let engagement = self
             .external
@@ -537,14 +568,19 @@ impl Relay {
                     && e.revoked_at.is_none()
                     && e.expires_at > at
             })
-            .max_by_key(|e| e.expires_at)
-            .ok_or_else(|| {
-                format!(
-                    "@{} has no open engagement on this Work; ask the owner to open one (`tend external engage --work {workspace_id}/{work_id} --participant {}`)",
-                    participant.name, participant.name
-                )
-            })?;
-        Ok((engagement, participant.name))
+            .max_by_key(|e| e.expires_at);
+        Ok(match engagement {
+            Some(engagement) => NameLookup::Live {
+                engagement,
+                name: participant.name,
+            },
+            // The participant exists but is not engaged on this Work: offer to
+            // open an engagement rather than failing (design 흐름 2).
+            None => NameLookup::NeedsEngagement {
+                participant_id: participant.id,
+                name: participant.name,
+            },
+        })
     }
 
     /// Open assignments on an engagement (its concurrency budget).
@@ -579,6 +615,16 @@ impl Relay {
         engagement_id: &str,
         payload: &Payload,
     ) -> Result<Option<String>, String> {
+        // Owner decision 1: only content inside the engagement's approved
+        // fixed input set goes without approval. Free text is never in that
+        // set (the set holds input locators: repo / excerpt / private_repo),
+        // so a reply to an external question always needs the owner to see
+        // the exact text and recipient. There is no size exemption.
+        if let Payload::Answer { .. } = payload {
+            return Ok(Some(
+                "a free-text reply to an external participant (outside the fixed input set)".into(),
+            ));
+        }
         let sent = self
             .store
             .has_sent(engagement_id)
@@ -600,11 +646,6 @@ impl Relay {
             return Ok(Some(format!(
                 "inputs outside the engagement's fixed set: {}",
                 outside.join(", ")
-            )));
-        }
-        if payload.text_len() > DIRECT_TEXT_CAP {
-            return Ok(Some(format!(
-                "free text longer than {DIRECT_TEXT_CAP} bytes"
             )));
         }
         Ok(None)
@@ -630,6 +671,8 @@ impl Relay {
             participant_name,
             &engagement.id,
             action,
+            &engagement.workspace_id,
+            &engagement.work_id,
         )?;
         payload.validate(engagement.input_level)?;
         if let Payload::Answer { request_id, .. } = &payload {
@@ -736,6 +779,116 @@ impl Relay {
         }
     }
 
+    /// A local agent named `@name` on a Work where that participant has no
+    /// open engagement. Rather than failing, park the assignment and ask the
+    /// owner to open an engagement first (design 흐름 2). The row is unbound
+    /// (`engagement_id` is empty) until the owner approves; `execute` opens
+    /// the engagement with default terms (`converse` + `text_result`,
+    /// excerpts,
+    /// 7 days) on this Work and binds the row before it sends. Declining opens
+    /// nothing and sends nothing.
+    async fn propose_open_engagement(
+        &self,
+        proposer: &Participant,
+        participant_id: &str,
+        participant_name: &str,
+        work: (&str, &str),
+        payload: Payload,
+    ) -> Result<Value, String> {
+        payload.validate(DEFAULT_OPEN_INPUT_LEVEL)?;
+        let proposer_json = serde_json::to_string(proposer).map_err(|e| e.to_string())?;
+        // A retry of the same unbound proposal waiting for the owner is that one.
+        if let Ok(waiting) = self.store.in_state(State::AwaitingApproval) {
+            if let Some(row) = waiting.iter().find(|row| {
+                row.engagement_id.is_empty()
+                    && row.participant_id == participant_id
+                    && row.workspace_id == work.0
+                    && row.work_id == work.1
+                    && row.payload == payload
+                    && row.proposer == proposer_json
+                    && row.approval_request_id.is_some()
+            }) {
+                return Ok(receipt(
+                    row,
+                    "already waiting for the owner to open an engagement in the decision queue",
+                ));
+            }
+        }
+        let at = now_unix();
+        let mut row = Row {
+            id: format!("xo_{}", uuid::Uuid::new_v4().simple()),
+            engagement_id: String::new(),
+            participant_id: participant_id.to_owned(),
+            participant_name: participant_name.to_owned(),
+            proposer: proposer_json,
+            workspace_id: work.0.to_owned(),
+            work_id: work.1.to_owned(),
+            payload,
+            state: State::AwaitingApproval,
+            approval_request_id: None,
+            request_id: None,
+            note: None,
+            created_at: at,
+            updated_at: at,
+        };
+        let card = Self::open_engagement_card(&row, proposer)?;
+        let approval = Box::pin(self.collaboration.create(
+            outbound_sender(),
+            relay_console(),
+            card,
+        ))
+        .await
+        .map_err(|e| e.to_string())?;
+        row.approval_request_id = Some(approval.id);
+        self.store.insert(&row).map_err(|e| e.to_string())?;
+        let by = if proposer.console {
+            "owner".to_owned()
+        } else {
+            proposer.label()
+        };
+        self.audit(&row, &by, "awaiting_open_engagement").await;
+        Ok(receipt(
+            &row,
+            "@name has no open engagement on this Work; waiting for the owner to open one and approve the send. Nothing was sent yet.",
+        ))
+    }
+
+    /// The card for the "open an engagement first" flow: it names the
+    /// participant, the Work, the engagement terms approving will create, and
+    /// shows the exact assignment that will go out once it is open.
+    fn open_engagement_card(row: &Row, proposer: &Participant) -> Result<NewRequest, String> {
+        let exact = serde_json::to_string_pretty(&row.payload).map_err(|e| e.to_string())?;
+        let body = format!(
+            "Open an engagement for external participant @{name} (outside the Fleet) and send this?\n\
+             Recipient: @{name} ({participant})\n\
+             Work: {workspace}/{work}\n\
+             Proposed by: {by}\n\
+             Needs you because: @{name} has no open engagement on this Work.\n\n\
+             Approving opens an engagement with: actions converse + text_result, input level {level}, expires in 7 days, up to {budget} concurrent subtasks — then sends the assignment below. This also fixes its inputs as the engagement's fixed input set.\n\n\
+             Exact assignment, sent as-is and nothing else:\n{exact}\n",
+            name = row.participant_name,
+            participant = row.participant_id,
+            workspace = row.workspace_id,
+            work = row.work_id,
+            level = DEFAULT_OPEN_INPUT_LEVEL.as_str(),
+            budget = DEFAULT_OPEN_MAX_CONCURRENT,
+            by = if proposer.console {
+                "the owner (tend external assign)".to_owned()
+            } else {
+                proposer.label()
+            },
+        );
+        Ok(NewRequest {
+            human_action: Some(collaboration::HumanAction::Approval),
+            kind: RequestKind::Question,
+            body,
+            expects_reply: true,
+            workspace_id: Some(row.workspace_id.clone()),
+            work_id: Some(row.work_id.clone()),
+            ..NewRequest::default()
+        })
+    }
+
     /// The approval card: exact payload and recipient.
     fn card(
         &self,
@@ -781,12 +934,59 @@ impl Relay {
         })
     }
 
+    /// Open an engagement for an unbound row (the `@name` flow) with default
+    /// terms on the row's Work, and bind the row to it. Called from `execute`
+    /// under the send lock, after the owner approved. Idempotent: if the row
+    /// was already bound by an earlier pass, that engagement is returned.
+    fn bind_open_engagement(&self, row: &Row) -> Result<Row, String> {
+        let at = now_unix();
+        let engagement = self
+            .external
+            .open_engagement(
+                &row.participant_id,
+                self.local_node.as_deref().unwrap_or("local"),
+                &row.workspace_id,
+                &row.work_id,
+                at + DEFAULT_OPEN_EXPIRES_SECS,
+                vec![Action::Converse, Action::TextResult],
+                DEFAULT_OPEN_INPUT_LEVEL,
+                "external-outbound (owner-approved @name)",
+            )
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| {
+                format!(
+                    "@{} is no longer a live participant; nothing was opened",
+                    row.participant_name
+                )
+            })?;
+        if !self
+            .store
+            .set_engagement(&row.id, &engagement.id, at)
+            .map_err(|e| e.to_string())?
+        {
+            return Err("the proposal is no longer waiting to be bound".into());
+        }
+        let mut bound = row.clone();
+        bound.engagement_id = engagement.id;
+        Ok(bound)
+    }
+
     /// Carry out a row now: re-check the engagement and send. On success the
-    /// row is `Sent` and the first send fixes the engagement's inputs.
+    /// row is `Sent` and the first send fixes the engagement's inputs. An
+    /// unbound row (the `@name` "open an engagement first" flow) opens the
+    /// engagement here, under the same send lock, before anything leaves.
+    #[allow(clippy::too_many_lines)] // bind-then-send is one atomic path under the lock
     async fn execute(&self, row: &Row) -> Result<String, String> {
         // One send at a time, so the budget check and the dispatch it
         // guards cannot interleave with another send.
         let _sending = SENDING.lock().await;
+        // Bind an unbound row by opening the engagement the owner approved.
+        let row = if row.engagement_id.is_empty() {
+            self.bind_open_engagement(row)?
+        } else {
+            row.clone()
+        };
+        let row = &row;
         let action = if row.payload.kind() == "answer" {
             Action::Converse
         } else {
@@ -797,6 +997,8 @@ impl Relay {
             &row.participant_name,
             &row.engagement_id,
             action,
+            &row.workspace_id,
+            &row.work_id,
         )?;
         if engagement.workspace_id != row.workspace_id || engagement.work_id != row.work_id {
             return Err("the engagement no longer names this Work".into());
@@ -1162,11 +1364,33 @@ impl Relay {
     ) -> Result<Value, String> {
         match proposal.kind {
             ExternalProposalKind::Assign { recipient, request } => {
-                let (engagement, name) =
-                    self.engagement_by_name(&recipient, &proposal.workspace_id, &proposal.work_id)?;
                 let payload = agent_assignment(&proposal.from, &request)?;
-                self.propose(&proposal.from, &engagement, &name, payload)
-                    .await
+                match self.engagement_by_name(
+                    &recipient,
+                    &proposal.workspace_id,
+                    &proposal.work_id,
+                )? {
+                    NameLookup::Live { engagement, name } => {
+                        self.propose(&proposal.from, &engagement, &name, payload)
+                            .await
+                    }
+                    NameLookup::NeedsEngagement {
+                        participant_id,
+                        name,
+                    } => {
+                        self.propose_open_engagement(
+                            &proposal.from,
+                            &participant_id,
+                            &name,
+                            (&proposal.workspace_id, &proposal.work_id),
+                            payload,
+                        )
+                        .await
+                    }
+                    NameLookup::NoParticipant => Err(format!(
+                        "no peer or external participant named @{recipient} in this Work"
+                    )),
+                }
             }
             ExternalProposalKind::Answer { request_id, body } => {
                 let request = self
@@ -1189,11 +1413,13 @@ impl Relay {
                 {
                     return Err("that request belongs to another Work".into());
                 }
-                let name = self
+                let name = match self
                     .external
-                    .find_participant(&engagement.participant_id)
-                    .map(|p| p.name)
-                    .unwrap_or_default();
+                    .resolve_participant(&engagement.participant_id)
+                {
+                    ParticipantResolve::One(p) => p.name,
+                    _ => String::new(),
+                };
                 self.propose(
                     &proposal.from,
                     &engagement,
@@ -1344,8 +1570,8 @@ pub(in crate::dashboard) fn start(state: &crate::dashboard::server::AppState) ->
     let mut mailbox = relay.collaboration.subscribe();
     let task = tokio::spawn(async move {
         loop {
-            relay.process_approvals().await;
-            relay.process_follow_ups().await;
+            Box::pin(relay.process_approvals()).await;
+            Box::pin(relay.process_follow_ups()).await;
             tokio::select! {
                 changed = mailbox.changed() => {
                     if changed.is_err() {

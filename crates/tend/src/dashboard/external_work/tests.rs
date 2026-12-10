@@ -865,12 +865,21 @@ async fn a_local_agents_assignment_by_name_follows_the_same_rules() {
             }),
         },
     };
-    // Another Work has no engagement for @dots.
-    let error = relay
+    // Another Work has no engagement for @dots: rather than failing, the
+    // relay asks the owner to open one (design 흐름 2). The row is unbound.
+    let receipt = relay
         .propose_from_agent(proposal("work-9", "excerpt:notes.txt#2-2"))
         .await
-        .unwrap_err();
-    assert!(error.contains("no open engagement"), "{error}");
+        .unwrap();
+    assert_eq!(receipt["state"], "awaiting_approval");
+    assert_eq!(receipt["engagement"], "");
+    assert!(
+        receipt["message"]
+            .as_str()
+            .unwrap()
+            .contains("no open engagement"),
+        "{receipt}"
+    );
     // A path outside the checkout is refused.
     let error = relay
         .propose_from_agent(proposal(WORK, "excerpt:../outside-secret.txt"))
@@ -987,11 +996,19 @@ async fn a_local_agents_assignment_by_name_follows_the_same_rules() {
         .await
         .unwrap_err();
     assert!(error.contains("delegated"), "{error}");
+    // The agent's answer is free text: it waits for the owner's approval,
+    // not sent directly. Once approved the participant sees it as the
+    // requester's.
     let receipt = relay
         .propose_from_agent(answer(agent(None), WORK))
         .await
         .unwrap();
-    assert_eq!(receipt["state"], "sent", "{receipt}");
+    assert_eq!(receipt["state"], "awaiting_approval", "{receipt}");
+    env.decide(
+        receipt["approval_request_id"].as_str().unwrap(),
+        ApprovalDecision::Approved,
+    )
+    .await;
     let (view, _) = env
         .tool(&token, "ext_get_assignment", json!({"id": id}))
         .await;
@@ -1002,11 +1019,12 @@ async fn a_local_agents_assignment_by_name_follows_the_same_rules() {
 }
 
 #[tokio::test]
-async fn a_long_answer_still_asks_the_owner() {
+async fn any_free_text_answer_asks_the_owner() {
     let env = env().await;
     let (pid, _) = env.participant("dots");
     let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
     let id = env.sent_assignment(&engagement.id).await;
+    // Even a one-byte answer is outbound free text: it waits for approval.
     let receipt = env
         .relay()
         .propose(
@@ -1015,12 +1033,230 @@ async fn a_long_answer_still_asks_the_owner() {
             "dots",
             Payload::Answer {
                 request_id: id,
-                body: "y".repeat(super::DIRECT_TEXT_CAP + 1),
+                body: "y".into(),
             },
         )
         .await
         .unwrap();
     assert_eq!(receipt["state"], "awaiting_approval");
+}
+
+// Item 2 (design 흐름 2): a local agent names @dots on a Work with no open
+// engagement. Instead of failing, the relay asks the owner to open one;
+// approving opens the engagement with default terms and sends the assignment.
+#[tokio::test]
+async fn naming_an_unengaged_participant_offers_to_open_an_engagement() {
+    let env = env().await;
+    let (pid, token) = env.participant("dots");
+    // No engagement exists yet on this Work.
+    assert!(env
+        .external
+        .engagements()
+        .iter()
+        .all(|e| e.participant_id != pid));
+    let relay = env.relay();
+    let proposal = ExternalProposal {
+        from: agent(None),
+        workspace_id: WS.into(),
+        work_id: WORK.into(),
+        kind: ExternalProposalKind::Assign {
+            recipient: "dots".into(),
+            request: Box::new(NewRequest {
+                body: "Read notes".into(),
+                task_contract: Some(
+                    crate::collaboration::TaskContract::from_input(json!({
+                        "version": 1, "task_id": "t1", "objective": "Read notes",
+                        "acceptance_criteria": ["Quote line two"],
+                        "inputs": [],
+                    }))
+                    .unwrap(),
+                ),
+                ..NewRequest::default()
+            }),
+        },
+    };
+    let receipt = relay.propose_from_agent(proposal).await.unwrap();
+    assert_eq!(receipt["state"], "awaiting_approval");
+    // Unbound: no engagement yet, and still none was opened before approval.
+    assert_eq!(receipt["engagement"], "");
+    assert!(env
+        .external
+        .engagements()
+        .iter()
+        .all(|e| e.participant_id != pid));
+    // The card is the relay's own and names the open-engagement offer.
+    let approval_id = receipt["approval_request_id"].as_str().unwrap();
+    let card = env
+        .state
+        .collaboration
+        .peek_for(&relay_console(), approval_id)
+        .await
+        .unwrap();
+    assert_eq!(card.from.agent_session_id, OUTBOUND_SESSION);
+    assert!(card.body.contains("Open an engagement"), "{}", card.body);
+    // Approving opens an engagement on this Work and sends the assignment.
+    env.decide(approval_id, ApprovalDecision::Approved).await;
+    let opened: Vec<_> = env
+        .external
+        .engagements()
+        .into_iter()
+        .filter(|e| e.participant_id == pid && e.revoked_at.is_none())
+        .collect();
+    assert_eq!(opened.len(), 1, "exactly one engagement opened");
+    let engagement = &opened[0];
+    assert_eq!(engagement.workspace_id, WS);
+    assert_eq!(engagement.work_id, WORK);
+    assert!(engagement.actions.contains(&Action::Converse));
+    assert!(engagement.actions.contains(&Action::TextResult));
+    let row = env
+        .state
+        .outbound
+        .get(receipt["outbound_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state, State::Sent);
+    assert_eq!(row.engagement_id, engagement.id);
+    // The participant can now see the assignment on that engagement.
+    let request_id = row.request_id.unwrap();
+    let (view, is_error) = env
+        .tool(&token, "ext_get_assignment", json!({"id": request_id}))
+        .await;
+    assert!(!is_error, "{view}");
+    assert_eq!(view["objective"], "Read notes");
+}
+
+// Item 2: declining the open-engagement offer opens nothing and sends nothing.
+#[tokio::test]
+async fn declining_the_open_engagement_offer_opens_nothing() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let relay = env.relay();
+    let proposal = ExternalProposal {
+        from: agent(None),
+        workspace_id: WS.into(),
+        work_id: WORK.into(),
+        kind: ExternalProposalKind::Assign {
+            recipient: "dots".into(),
+            request: Box::new(NewRequest {
+                body: "Read notes".into(),
+                task_contract: Some(
+                    crate::collaboration::TaskContract::from_input(json!({
+                        "version": 1, "task_id": "t1", "objective": "o",
+                        "acceptance_criteria": ["c"], "inputs": [],
+                    }))
+                    .unwrap(),
+                ),
+                ..NewRequest::default()
+            }),
+        },
+    };
+    let receipt = relay.propose_from_agent(proposal).await.unwrap();
+    env.decide(
+        receipt["approval_request_id"].as_str().unwrap(),
+        ApprovalDecision::Declined,
+    )
+    .await;
+    let row = env
+        .state
+        .outbound
+        .get(receipt["outbound_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state, State::Declined);
+    assert_eq!(row.engagement_id, "");
+    assert!(
+        env.external
+            .engagements()
+            .iter()
+            .all(|e| e.participant_id != pid),
+        "no engagement was opened"
+    );
+}
+
+// Item 3 (owner decision 1): an external message to the owner, and the
+// agent's free-text reply to a question, are both outside the fixed input
+// set. The reply always waits for the owner — there is no size exemption.
+#[tokio::test]
+async fn a_reply_to_an_external_question_always_asks_the_owner() {
+    let env = env().await;
+    let (pid, token) = env.participant("dots");
+    let _engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    // The agent delegates the assignment, so it is the one allowed to reply.
+    let relay = env.relay();
+    let assign = relay
+        .propose_from_agent(ExternalProposal {
+            from: agent(None),
+            workspace_id: WS.into(),
+            work_id: WORK.into(),
+            kind: ExternalProposalKind::Assign {
+                recipient: "dots".into(),
+                request: Box::new(NewRequest {
+                    body: "Read notes".into(),
+                    task_contract: Some(
+                        crate::collaboration::TaskContract::from_input(json!({
+                            "version": 1, "task_id": "t1", "objective": "o",
+                            "acceptance_criteria": ["c"], "inputs": [],
+                        }))
+                        .unwrap(),
+                    ),
+                    ..NewRequest::default()
+                }),
+            },
+        })
+        .await
+        .unwrap();
+    env.decide(
+        assign["approval_request_id"].as_str().unwrap(),
+        ApprovalDecision::Approved,
+    )
+    .await;
+    let id = env
+        .state
+        .outbound
+        .get(assign["outbound_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap()
+        .request_id
+        .unwrap();
+    // The participant claims and asks a question.
+    let (view, _) = env
+        .tool(&token, "ext_get_assignment", json!({"id": id}))
+        .await;
+    let attempt = view["attempt"]["id"].as_str().unwrap().to_owned();
+    env.tool(&token, "ext_claim", json!({"id": id, "key": "c"}))
+        .await;
+    env.tool(
+        &token,
+        "ext_update",
+        json!({"id": id, "attempt": attempt, "generation": 0, "key": "q", "body": "which branch?"}),
+    )
+    .await;
+    // The delegating agent's one-word reply is free text: it waits.
+    let receipt = relay
+        .propose_from_agent(ExternalProposal {
+            from: agent(None),
+            workspace_id: WS.into(),
+            work_id: WORK.into(),
+            kind: ExternalProposalKind::Answer {
+                request_id: id.clone(),
+                body: "main".into(),
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(receipt["state"], "awaiting_approval", "{receipt}");
+    // The card shows the exact text and recipient.
+    let card = env
+        .state
+        .collaboration
+        .peek_for(
+            &relay_console(),
+            receipt["approval_request_id"].as_str().unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(card.body.contains("main"), "exact text: {}", card.body);
+    assert!(card.body.contains("@dots"), "recipient: {}", card.body);
 }
 
 #[tokio::test]
@@ -1109,7 +1345,8 @@ async fn only_relayed_requester_text_reaches_the_participant() {
         .update_request(&relay_console(), &id, "local note".into())
         .await
         .unwrap();
-    // Two identical approved answers are two answers.
+    // Two identical answers: each is free text, so each waits for the owner,
+    // and each approved answer is its own appended answer.
     for _ in 0..2 {
         let receipt = env
             .relay()
@@ -1124,7 +1361,12 @@ async fn only_relayed_requester_text_reaches_the_participant() {
             )
             .await
             .unwrap();
-        assert_eq!(receipt["state"], "sent");
+        assert_eq!(receipt["state"], "awaiting_approval", "{receipt}");
+        env.decide(
+            receipt["approval_request_id"].as_str().unwrap(),
+            ApprovalDecision::Approved,
+        )
+        .await;
     }
     let (view, _) = env
         .tool(&token, "ext_get_assignment", json!({"id": id}))

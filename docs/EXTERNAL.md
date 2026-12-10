@@ -32,7 +32,7 @@ tend external engage --work WORKSPACE/WORK --participant dots \
   --actions converse,text_result --input-level excerpts --expires 7d
 ```
 
-- `--actions`: `text_result`가 있어야 하위 작업을 보낼 수 있습니다. 진행 보고, 질문, 메시지에는 `converse`가 필요합니다. 기본값은 `converse` 하나뿐이므로, 일을 맡기려면 `text_result`를 함께 적습니다.
+- `--actions`: 기본값은 `converse,text_result`입니다. 하위 작업을 보내려면 `text_result`가, 진행 보고·질문·메시지에는 `converse`가 필요합니다. 패치까지 받으려면 `patch`를 더합니다.
 - `--input-level`: 밖으로 보낼 수 있는 입력의 상한입니다.
   - `repo`: 저장소 URL과 기준 커밋만 보냅니다.
   - `excerpts`: 파일 발췌까지 보냅니다. 기본값입니다.
@@ -56,16 +56,17 @@ tend external assign --engagement ENGAGEMENT_ID \
 - `--input`은 `repo=<url>`, `excerpt=<경로>[:<시작>-<끝>]`, `private_repo=<grant>` 중 하나이고 여러 번 쓸 수 있습니다. 발췌는 명령을 실행한 디렉터리 기준으로 지금 읽습니다.
 - 기준 커밋은 `--basis`로 정합니다. 생략하면 현재 디렉터리의 `HEAD`를 씁니다.
 
-Work 안의 로컬 에이전트가 `tend_call_peer`의 대상으로 `@dots`를 지정해도 됩니다. 방 안에 그 별칭을 가진 피어가 없으면, Tend는 그 Work에 열린 참여를 찾아 같은 규칙으로 보냅니다. 이때 입력은 task contract의 `inputs`에 `repo:<url>`, `excerpt:<경로>#<시작>-<끝>`, `private_repo:<grant>` 형식으로 적습니다. 발췌 내용은 Tend가 그 에이전트의 checkout 안에서 직접 읽으며, checkout 밖의 경로는 거부합니다.
+Work 안의 로컬 에이전트가 `tend_call_peer`의 대상으로 `@dots`를 지정해도 됩니다. 방 안에 그 별칭을 가진 피어가 없으면, Tend는 그 Work에 열린 참여를 찾아 같은 규칙으로 보냅니다. 참여가 아직 없으면, 참여를 먼저 열자는 `human_action` 승인 요청이 뜹니다(흐름 2). 승인하면 기본 설정(동작 converse + text_result, 입력 단계 excerpts, 7일, 동시 하위 작업 3개)으로 참여를 열고 바로 그 하위 작업을 보냅니다. 거절하면 참여도 열지 않고 아무것도 보내지 않습니다. 입력은 task contract의 `inputs`에 `repo:<url>`, `excerpt:<경로>#<시작>-<끝>`, `private_repo:<grant>` 형식으로 적습니다. 발췌 내용은 Tend가 그 에이전트의 checkout 안에서 직접 읽으며, checkout 밖의 경로는 거부합니다.
 
 ### 언제 오너 승인을 받는가
 
 밖으로 나가는 것은 오너가 본 내용 그대로여야 합니다(오너 결정 1).
 
 - 참여의 **첫 전송**은 항상 승인을 받습니다.
-- 첫 전송을 승인하면 그 입력이 참여의 **고정 입력 집합**이 됩니다. 이후 전송이 고정 집합 안의 입력만 쓰면 승인 없이 바로 나갑니다.
+- 첫 전송을 승인하면 그 입력이 참여의 **고정 입력 집합**이 됩니다. 이후 하위 작업이 고정 집합 안의 입력만 쓰면 승인 없이 바로 나갑니다.
 - 고정 집합 밖의 입력이 하나라도 있으면 승인을 받습니다. 이 승인은 그 전송 한 번에만 적용되고, 고정 집합을 넓히지 않습니다.
-- 자유 텍스트(목표, 수용 기준, 브리프, 답)가 2 KiB를 넘으면 승인을 받습니다.
+- **자유 텍스트는 고정 입력 집합에 들지 않습니다.** 외부 질문에 대한 답과 메시지는 길이에 상관없이 항상 승인을 받습니다. 승인 카드는 보낼 텍스트 전체와 수신자를 그대로 보여 줍니다.
+- 참여를 아직 열지 않은 `@이름`을 부르면, 참여를 먼저 열자는 승인이 뜹니다(위 참고).
 - 참여의 입력 단계보다 높은 입력은 승인 대상이 아니라 거부됩니다.
 
 승인 요청은 결정 큐에 "Send to external participant @dots"로 나타나고, 보낼 페이로드 전체와 수신자를 그대로 보여 줍니다. 승인하면 그 내용만 나가고, 거절하면 아무것도 나가지 않습니다. 승인하기 전에 참여가 회수되거나 만료되면 승인해도 보내지 않습니다.

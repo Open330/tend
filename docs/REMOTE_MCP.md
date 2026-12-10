@@ -378,18 +378,25 @@ Korean) is [EXTERNAL.md](EXTERNAL.md).
    is never issued for it.
 3. **Open an engagement** on one Work:
    `tend external engage --work WORKSPACE/WORK --participant dots --actions converse,text_result --input-level excerpts --expires 7d`.
-   `text_result` is needed for assignments, `converse` for updates,
-   questions and messages. `--input-level` caps what may go out: `repo`
-   (repository URL and basis commit), `excerpts` (also file excerpts; the
-   default), `private_repo` (also a private-repository grant). P1 serves
-   only engagements on this host's Work.
+   `--actions` defaults to `converse,text_result` (enough to hand out and
+   talk about a subtask); add `patch` if you want patches. `text_result` is
+   needed for assignments, `converse` for updates, questions and messages.
+   `--input-level` caps what may go out: `repo` (repository URL and basis
+   commit), `excerpts` (also file excerpts; the default), `private_repo`
+   (also a private-repository grant). P1 serves only engagements on this
+   host's Work. You need not open an engagement by hand first: if a local
+   agent names `@dots` on a Work with no engagement, an approval appears
+   offering to open one (default terms) and send in one step.
 4. **Send work.** `tend external assign --engagement ENG --objective … --criterion … --input repo=https://… --input excerpt=src/lib.rs:10-40`,
    or a local agent in that Work calls `tend_call_peer` with target
-   `@dots`. The engagement's first send, any input outside its fixed input
-   set (the inputs of the first approved send), and free text over 2 KiB
-   wait for your approval in the decision queue, which shows the exact
-   payload and recipient. Inputs above the engagement's input level are
-   refused. `tend external outbound` lists what went out and what waits.
+   `@dots`. The engagement's first send, and any input outside its fixed
+   input set (the inputs of the first approved send), wait for your approval
+   in the decision queue, which shows the exact payload and recipient. All
+   free text that leaves the Fleet — a reply to a participant's question, a
+   message — is outside the fixed input set and always waits for your
+   approval, with no size exemption. Inputs above the engagement's input
+   level are refused. `tend external outbound` lists what went out and what
+   waits.
 
 A `tex_` bearer sees exactly these tools, and a device token sees none of
 them:

@@ -206,6 +206,26 @@ impl Store {
             .map_err(io::Error::other)
     }
 
+    /// Bind a still-waiting row to the engagement the owner just opened for
+    /// it (the `@name` "open an engagement first" flow). Only while the row is
+    /// `AwaitingApproval` and still unbound (its `engagement_id` is empty), so
+    /// a second pass cannot repoint a row that already sent.
+    pub(in crate::dashboard) fn set_engagement(
+        &self,
+        id: &str,
+        engagement_id: &str,
+        at: i64,
+    ) -> io::Result<bool> {
+        self.connection()
+            .execute(
+                "UPDATE outbound SET engagement_id = ?2, updated_at = ?3 \
+                 WHERE id = ?1 AND engagement_id = '' AND state = 'awaiting_approval'",
+                params![id, engagement_id, at],
+            )
+            .map(|changed| changed == 1)
+            .map_err(io::Error::other)
+    }
+
     fn rows(&self, filter: &str, value: &dyn rusqlite::ToSql) -> io::Result<Vec<Row>> {
         let connection = self.connection();
         let mut statement = connection
