@@ -1195,9 +1195,12 @@ impl TmuxFitGuard {
         tend::tmux::run_control_on(Some(&guard.socket), &["select-pane", "-t", &guard.pane])?;
         // Selecting another pane unzooms the window: mark the earlier pane's
         // zoom for restoring before anything else can fail, then read it
-        // again (a failed read counts as unzoomed).
+        // again.
         guard.rezoom_previous = was_zoomed && guard.previous_pane != guard.pane;
-        let zoomed_now = window_zoomed(&guard.socket, &guard.pane).unwrap_or(false);
+        // A failed read falls back to what select-pane does: selecting the
+        // active pane keeps its zoom, selecting another clears it.
+        let zoomed_now = window_zoomed(&guard.socket, &guard.pane)
+            .unwrap_or(was_zoomed && guard.previous_pane == guard.pane);
         if zoomed_now {
             guard.rezoom_previous = false;
         }
