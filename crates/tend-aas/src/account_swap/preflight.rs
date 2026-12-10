@@ -21,6 +21,9 @@ pub(crate) struct Prerequisites {
     pub(crate) env_file: Option<(String, Option<String>)>,
     /// The shell a respawn runs the line through, for a pane with none.
     pub(crate) respawn_shell: Option<String>,
+    /// Whether the account the line starts can start here
+    /// ([`super::AccountCheck`]): through `aas` only.
+    pub(crate) account: Option<super::AccountCheck>,
 }
 
 /// Which part of the launch a program is.
@@ -92,6 +95,7 @@ pub(super) fn run(
     let mut checks = Vec::new();
     // Where the line runs: a respawn's directory is the one it is given; a
     // typed line runs wherever the pane's shell is now.
+    let mut runs_in = direct.then(|| cwd.to_owned());
     checks.push(if direct {
         directory("cwd", io, cwd)
     } else {
@@ -99,7 +103,10 @@ pub(super) fn run(
         match io.process_cwd(pane_pid) {
             Some(cwd) if cwd.removed => Check::new("cwd", Some(&cwd.path), Verdict::Fail)
                 .because("the pane's shell is in a directory that was removed"),
-            Some(cwd) => Check::new("cwd", Some(&cwd.path), Verdict::Pass),
+            Some(cwd) => {
+                runs_in = Some(cwd.path.clone());
+                Check::new("cwd", Some(&cwd.path), Verdict::Pass)
+            }
             None => Check::new("cwd", None, Verdict::Unknown)
                 .because("the pane shell's directory could not be read"),
         }
@@ -116,6 +123,34 @@ pub(super) fn run(
     }
     for (stage, word) in &prerequisites.programs {
         checks.push(program(*stage, io, word));
+    }
+    // Last, and only once everything else is there: it may refresh the
+    // account's expired credential, as the relaunch itself would.
+    if let Some(check) = prerequisites
+        .account
+        .as_ref()
+        .filter(|_| checks.iter().all(|check| check.verdict != Verdict::Fail))
+    {
+        let check = super::AccountCheck {
+            cwd: runs_in.clone(),
+            ..check.clone()
+        };
+        // Asked in the agent's own start context (its wrapper's
+        // environment, the shell's directory), which the relaunch's need
+        // not be (a respawn's login shell, a variable set only for the old
+        // launch). So a start is no proof the relaunch will start; a
+        // refusal is taken, conservatively, as a reason not to stop it.
+        checks.push(match io.account_starts(&check) {
+            Ok(()) => Check::new("account", Some(&check.account), Verdict::Unknown).because(
+                "aas starts it in the agent's start context; the relaunch's own is not checked",
+            ),
+            Err(why) => {
+                Check::new("account", Some(&check.account), Verdict::Fail).because(format!(
+                    "aas cannot start it in the agent's start context ({why}); refused \
+                     conservatively, the relaunch's own context is not checked"
+                ))
+            }
+        });
     }
     checks
 }

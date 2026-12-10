@@ -51,14 +51,26 @@ export function devicePairing(request) {
       pending = code;
       return data.request;
     },
-    async approve(scope) {
+    /// Approve the looked-up request. A bare scope string (`approve("operate")`)
+    /// — the existing device-pairing signature — approves it as a device with
+    /// that scope. An options object `{ external, name, kind }` approves it as
+    /// an external participant (the OAuth flow's external path); `{ scope }`
+    /// still approves as a device. The server refuses an external approval for
+    /// a request that is not external-eligible, so the UI can never turn a
+    /// phone pairing into an external participant.
+    async approve(options = {}) {
+      const opts = typeof options === "string" ? { scope: options } : options;
+      const { scope, external = false, name = "", kind = "agent" } = opts;
       if (pending === null) throw new Error("Look the code up first.");
       const code = pending;
       pending = null;
       attempt += 1;
+      const body = external
+        ? { user_code: code, external: true, external_name: name, external_kind: kind }
+        : { user_code: code, scope };
       return request("/api/devices/approve", {
         method: "POST",
-        body: JSON.stringify({ user_code: code, scope }),
+        body: JSON.stringify(body),
       });
     },
     cancel() {
@@ -145,6 +157,12 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
     <form class="access-approve-device" hidden>
       <p class="access-approve-what"></p>
       <p>${words.pairCheckName}</p>
+      <fieldset class="access-approve-principal" hidden>
+        <legend>${words.pairPrincipalLegend}</legend>
+        <label><input type="radio" name="principal" value="external" checked> ${words.pairPrincipalExternal}</label>
+        <label><input type="radio" name="principal" value="device"> ${words.pairPrincipalDevice}</label>
+        <label class="access-approve-extname">${words.pairExternalName}<input name="external_name" autocomplete="off" maxlength="64" placeholder="dots"></label>
+      </fieldset>
       <label class="access-approve-operate" hidden><input type="checkbox" name="operate"> ${words.pairOperateGrant}</label>
       <p class="access-approve-launch" hidden>${workStart ? `${words.pairStartGrant} ${words.pairStartWarning}` : words.pairStartOff}</p>
       <div class="access-approve-buttons"><button type="submit">${words.pairApprove}</button> <button type="button" class="access-approve-cancel">${words.pairCancel}</button></div>
@@ -175,6 +193,8 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
   const approveForm = dialog.querySelector(".access-approve-device");
   const approveWhat = approveForm.querySelector(".access-approve-what");
   const approveOperate = approveForm.querySelector(".access-approve-operate");
+  const approvePrincipal = approveForm.querySelector(".access-approve-principal");
+  const approveExtName = approveForm.querySelector(".access-approve-extname");
   const pairingFlow = devicePairing(request);
   // `read`: a remote MCP client that may only read decisions.
   const scopeLabel = (scope) => (scope === "operate" ? words.pairOperate : scope === "read" ? words.pairRead : words.pairDecide);
@@ -452,9 +472,21 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
       const asked = await pairingFlow.lookup(code);
       if (!asked) return;
       approveWhat.textContent = `${asked.name} (${asked.platform}) · ${scopeLabel(asked.scope)}`;
-      approveOperate.hidden = asked.scope !== "operate";
-      approveForm.querySelector(".access-approve-launch").hidden = asked.scope !== "operate";
+      // A remote MCP authorization may become an external participant. Offer
+      // the choice and default to external — so following the browser flow
+      // for a client meant to be external never silently grants Fleet-wide
+      // device access. A plain phone pairing shows no choice (device only).
+      const external = Boolean(asked.external_eligible);
+      approvePrincipal.hidden = !external;
+      if (external) {
+        approveForm.elements.principal.value = "external";
+        approveForm.elements.external_name.value = asked.name || "";
+      }
+      const asDevice = !external;
+      approveOperate.hidden = asDevice ? asked.scope !== "operate" : true;
+      approveForm.querySelector(".access-approve-launch").hidden = approveOperate.hidden;
       approveForm.elements.operate.checked = false;
+      approveExtName.hidden = !external;
       approveForm.hidden = false;
       pairForm.hidden = true;
       message.textContent = "";
@@ -466,9 +498,20 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
     }
   });
 
+  // When the operator flips device↔external on an eligible request, show the
+  // device scope controls only for a device approval and the name only for an
+  // external one.
+  approvePrincipal.addEventListener("change", () => {
+    const asExternal = approveForm.elements.principal.value === "external";
+    approveExtName.hidden = !asExternal;
+    approveOperate.hidden = asExternal;
+    approveForm.querySelector(".access-approve-launch").hidden = asExternal;
+  });
+
   function closeApproval() {
     pairingFlow.cancel();
     approveForm.hidden = true;
+    approvePrincipal.hidden = true;
     pairForm.hidden = false;
     pairForm.elements.code.value = "";
   }
@@ -480,8 +523,18 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
     const button = approveForm.querySelector("button[type=submit]");
     button.disabled = true;
     try {
-      const scope = !approveOperate.hidden && approveForm.elements.operate.checked ? "operate" : "decide";
-      await pairingFlow.approve(scope);
+      // External only when the request is eligible AND the operator chose it.
+      const asExternal =
+        !approvePrincipal.hidden && approveForm.elements.principal.value === "external";
+      if (asExternal) {
+        const name = approveForm.elements.external_name.value.trim();
+        if (!name) throw new Error(words.pairExternalNameMissing);
+        await pairingFlow.approve({ external: true, name });
+      } else {
+        const scope =
+          !approveOperate.hidden && approveForm.elements.operate.checked ? "operate" : "decide";
+        await pairingFlow.approve({ scope });
+      }
       closeApproval();
       await refresh();
       message.textContent = words.pairPaired;

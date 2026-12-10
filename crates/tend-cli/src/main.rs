@@ -18,6 +18,7 @@ mod decision_record;
 mod dismiss_seen;
 mod doctor;
 mod doctor_report;
+mod external_cli;
 mod fleet_cli;
 mod fleet_sync;
 mod fleet_watch;
@@ -337,6 +338,9 @@ enum Cmd {
     /// Open Home to see tasks, Runs, and work that needs your attention.
     #[command(visible_alias = "home")]
     Dashboard(dashboard_cmd::Args),
+    /// Manage external participants: agents and people from outside the Fleet
+    /// that you let work on one Work through one engagement at a time.
+    External(external_cli::Args),
     /// Former name of `tend stats activity`.
     #[command(hide = true)]
     Activity(activity_query::ActivityInvocation),

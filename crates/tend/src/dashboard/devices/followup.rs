@@ -1322,21 +1322,25 @@ async fn hand_off(state: &AppState, after: &mut Followup, target: &Target) -> Op
     Some(authorized)
 }
 
-/// The mailbox request a follow-up becomes: the person's instruction to
-/// the session that already owns its folder, so it takes no execute path
-/// reservation (`allow_path_overlap`). A reservation lasts until a reply,
-/// and a follow-up expects none; without this the host's store refuses it
-/// ("an execute request needs a reply"), which is how the first live
-/// follow-ups ended `unknown`.
+/// The mailbox request a follow-up becomes: the person's instruction to the
+/// session that already owns its folder. It is an ordinary execute request
+/// that expects a reply, so it takes the normal reservation path — checked
+/// against other agents' open execute reservations when it is accepted,
+/// rebound or adopted, and holding a reservation until the session replies.
+/// Approval to send a follow-up to one session therefore never overrides
+/// another agent's hold on the same files. The follow-up succeeds once it is
+/// delivered (claimed or woken); the dashboard does not wait for the reply,
+/// which is only there so the reservation lasts while the session works.
+/// The body is unchanged from before, so it fits the same message limit.
 fn followup_request(dispatch_id: &str, label: &str, text: &str) -> NewRequest {
     NewRequest {
         dispatch_id: Some(dispatch_id.to_owned()),
         kind: RequestKind::Task,
         body: format!("Follow-up from the person, sent through {label}:\n\n{text}"),
-        expects_reply: false,
+        expects_reply: true,
         notify: Some(true),
         work_mode: WorkMode::Execute,
-        allow_path_overlap: true,
+        allow_path_overlap: false,
         ..NewRequest::default()
     }
 }
@@ -1378,6 +1382,14 @@ async fn dispatch(state: &AppState, fleet: &crate::fleet::FleetRuntime, followup
                 line_of(result.message.as_deref().unwrap_or("no reason given"))
             ),
         ),
+        // The host's own reservation refusal: definite, nothing was created.
+        Err(error) if is_overlap_refusal(&error) => followup.fail(
+            Reason::HostRefused,
+            format!(
+                "the host refused it ({}); nothing was delivered",
+                line_of(&error)
+            ),
+        ),
         Err(error) => unknown(
             followup,
             &format!(
@@ -1386,6 +1398,21 @@ async fn dispatch(state: &AppState, fleet: &crate::fleet::FleetRuntime, followup
             ),
         ),
     }
+}
+
+/// The store's execute-reservation refusals as they reach the dashboard
+/// through Fleet (`CollaborationError::PathOverlap` and
+/// `ExecuteUnreserved` messages). The store refuses before it creates the
+/// request, so these outcomes are definite.
+const RESERVATION_REFUSALS: [&str; 2] = [
+    "execute paths overlap open execute request ",
+    "execute request refused: ",
+];
+
+fn is_overlap_refusal(error: &str) -> bool {
+    RESERVATION_REFUSALS
+        .iter()
+        .any(|refusal| error.contains(refusal))
 }
 
 /// A Fleet command for this follow-up's host, on the machine it was
@@ -1630,5 +1657,36 @@ mod request_contract {
         let from = crate::collaboration::test_support::participant("%1", "operator");
         let created = store.create(from, to, request).await.expect("accepted");
         assert_eq!(created.dispatch_id.as_deref(), Some(ID));
+    }
+
+    /// The store's overlap refusal, as Fleet relays its message, is read
+    /// as a definite refusal; other errors stay ambiguous.
+    #[test]
+    fn the_store_overlap_refusal_is_recognized() {
+        let refusal = crate::collaboration::CollaborationError::PathOverlap {
+            request_id: "req_1".into(),
+            path: "/repo".into(),
+        };
+        assert!(super::is_overlap_refusal(&format!(
+            "collaboration request failed: {refusal}"
+        )));
+        let unreserved = crate::collaboration::CollaborationError::ExecuteUnreserved(
+            "the recipient has no known working directory".into(),
+        );
+        assert!(super::is_overlap_refusal(&format!(
+            "sending collaboration request: {unreserved}"
+        )));
+        assert!(!super::is_overlap_refusal("timed out waiting for the host"));
+    }
+
+    /// The body is the same as before reply-expecting follow-ups, so a
+    /// follow-up that fit the host's message limit still fits.
+    #[test]
+    fn the_follow_up_body_adds_nothing_after_the_text() {
+        let request = super::followup_request("id", "phone", "do it");
+        assert_eq!(
+            request.body,
+            "Follow-up from the person, sent through phone:\n\ndo it"
+        );
     }
 }

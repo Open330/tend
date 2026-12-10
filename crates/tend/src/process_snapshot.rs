@@ -384,7 +384,7 @@ pub(crate) fn parent_and_argv(pid: u32) -> Option<(Option<u32>, Vec<String>)> {
 /// The executable path of `pid` (its image name when the path is
 /// unreadable), or `None` once it has exited. No process is spawned.
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn process_executable(pid: u32) -> Option<String> {
+pub fn process_executable(pid: u32) -> Option<String> {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
     let pid = Pid::from_u32(pid);
     let mut system = System::new();
