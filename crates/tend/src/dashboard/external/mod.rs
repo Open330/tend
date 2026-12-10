@@ -1291,6 +1291,68 @@ impl External {
         }
     }
 
+    /// Phase 1 of a participant revoke that honors B's close-before-commit
+    /// ordering. Under the transition lock, drop the participant's authority in
+    /// memory (so [`Self::open_engagement`] refuses it at once — no new
+    /// engagement can appear after this) and mark every live engagement revoked
+    /// in memory, returning them so the caller can close their mailbox
+    /// endpoints BEFORE the durable revoke is committed. Nothing durable is
+    /// written here: the caller commits with [`Self::revoke_participant`] only
+    /// once every endpoint is closed. If a close fails the caller refuses (503)
+    /// and never writes the durable marker; the in-memory denial stays, matching
+    /// the fail-closed contract. `None` when the participant is unknown.
+    pub(in crate::dashboard) fn begin_revoke_participant(
+        &self,
+        id: &str,
+    ) -> Option<Vec<Engagement>> {
+        let _transition = self.transition();
+        let at = now_unix();
+        let mut registry = self.registry();
+        if !registry.participants.iter().any(|p| p.id == id) {
+            return None;
+        }
+        if let Some(p) = registry
+            .participants
+            .iter_mut()
+            .find(|p| p.id == id && p.revoked_at.is_none())
+        {
+            p.revoked_at = Some(at);
+        }
+        let mut live = Vec::new();
+        for e in registry
+            .engagements
+            .iter_mut()
+            .filter(|e| e.participant_id == id && e.revoked_at.is_none())
+        {
+            e.revoked_at = Some(at);
+            live.push(e.clone());
+        }
+        Some(live)
+    }
+
+    /// Phase 1 of an engagement revoke (see [`Self::begin_revoke_participant`]):
+    /// mark the one engagement revoked in memory and return it to close, or
+    /// `None` if it is unknown. The durable commit is [`Self::revoke_engagement`].
+    pub(in crate::dashboard) fn begin_revoke_engagement(&self, id: &str) -> Option<Engagement> {
+        let _transition = self.transition();
+        let at = now_unix();
+        let mut registry = self.registry();
+        if !registry.engagements.iter().any(|e| e.id == id) {
+            return None;
+        }
+        let closed = registry
+            .engagements
+            .iter_mut()
+            .find(|e| e.id == id && e.revoked_at.is_none())
+            .map(|e| {
+                e.revoked_at = Some(at);
+                e.clone()
+            });
+        // Already revoked in memory: return it anyway so the caller still closes
+        // the endpoint before committing (the commit is idempotent).
+        closed.or_else(|| registry.engagements.iter().find(|e| e.id == id).cloned())
+    }
+
     /// Revoke a participant: its credentials stop working (the next call is
     /// 401) and its engagements are closed. `false` when there is no such
     /// participant at all, or it is already durably revoked with no cleanup

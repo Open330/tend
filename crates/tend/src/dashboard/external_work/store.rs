@@ -10,8 +10,14 @@ use std::{fs::File, io, path::Path, sync::Mutex, time::Duration};
 
 /// `MXEO`: refuses to adopt a database written by anything else.
 const APPLICATION_ID: i64 = 0x4D58_454F;
-/// The whole schema, created in one batch. The feature never shipped a v1, so
-/// there is no older database to migrate from: every column and table is here.
+/// The current on-disk layout. This store holds only the outbound relay's own
+/// derived rows (proposals, fixed inputs, approved payloads, notified/relayed
+/// bookkeeping) — never the sole record of anything the owner must not lose. So
+/// an open against any *other* version simply drops and recreates the tables in
+/// one transaction (see [`Store::open`]); there is no migration to preserve the
+/// old rows. Bump this whenever a column, index, or table shape changes.
+const SCHEMA_VERSION: i64 = 3;
+/// The whole schema, created in one batch after any version reset.
 const SCHEMA: &str = "PRAGMA application_id=0x4D58454F; \
     CREATE TABLE IF NOT EXISTS outbound (id TEXT PRIMARY KEY, kind TEXT NOT NULL, \
       engagement_id TEXT NOT NULL, participant_id TEXT NOT NULL, \
@@ -33,6 +39,14 @@ const SCHEMA: &str = "PRAGMA application_id=0x4D58454F; \
       sequence INTEGER NOT NULL); \
     CREATE TABLE IF NOT EXISTS relayed (row_id TEXT PRIMARY KEY, \
       request_id TEXT NOT NULL, sequence INTEGER, body TEXT);";
+/// Drop every table this store owns, so a version reset starts from a clean
+/// shape (old indexes and columns go with the tables). Run inside the reset
+/// transaction, before [`SCHEMA`].
+const DROP_ALL: &str = "DROP TABLE IF EXISTS outbound; \
+    DROP TABLE IF EXISTS fixed_inputs; \
+    DROP TABLE IF EXISTS approved_payloads; \
+    DROP TABLE IF EXISTS notified; \
+    DROP TABLE IF EXISTS relayed;";
 
 /// Where a proposal is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -115,6 +129,9 @@ impl Store {
         connection
             .execute_batch(SCHEMA)
             .expect("the outbound schema applies");
+        connection
+            .pragma_update(None, "user_version", SCHEMA_VERSION)
+            .expect("stamp the schema version");
         Self {
             connection: Mutex::new(connection),
             _lock: None,
@@ -153,7 +170,28 @@ impl Store {
             .busy_timeout(Duration::from_secs(2))
             .map_err(io::Error::other)?;
         connection
-            .execute_batch(&format!("PRAGMA synchronous=FULL; {SCHEMA}"))
+            .pragma_update(None, "synchronous", "FULL")
+            .map_err(io::Error::other)?;
+        // The on-disk layout is version-gated. If `user_version` does not match
+        // the current `SCHEMA_VERSION`, drop and recreate every table in ONE
+        // transaction. This store holds only derived relay bookkeeping (no
+        // durable owner record), so a reset loses nothing the owner must keep —
+        // and it means neither an older never-released shape nor a half-migrated
+        // one can keep a stale index or column that would fail a later
+        // read/write. A fresh database reports version 0 and takes the same path
+        // (its empty tables are dropped and recreated). `user_version` is set
+        // after the commit — SQLite forbids setting it inside a transaction.
+        let version: i64 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(io::Error::other)?;
+        let batch = if version == SCHEMA_VERSION {
+            format!("BEGIN; {SCHEMA} COMMIT;")
+        } else {
+            format!("BEGIN; {DROP_ALL} {SCHEMA} COMMIT;")
+        };
+        connection.execute_batch(&batch).map_err(io::Error::other)?;
+        connection
+            .pragma_update(None, "user_version", SCHEMA_VERSION)
             .map_err(io::Error::other)?;
         Ok(Self {
             connection: Mutex::new(connection),
@@ -382,7 +420,6 @@ impl Store {
         Ok(out)
     }
 
-    #[cfg(test)]
     pub(in crate::dashboard) fn get(&self, id: &str) -> io::Result<Option<Row>> {
         Ok(self.rows("id = ?1", &id)?.pop())
     }

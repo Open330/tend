@@ -109,22 +109,31 @@ async fn revoke_participant(
     Path(id): Path<String>,
 ) -> Response {
     // B's ordering contract: close the mailbox endpoints BEFORE committing the
-    // revoke. The durable closed marker is the revocation fence the mailbox
-    // observes, so an owner answer that committed before the close was
-    // necessarily approved while the engagement was still live. The engagements
-    // are captured before the registry marks them revoked.
-    let affected: Vec<super::Engagement> = state
-        .external
-        .engagements()
-        .into_iter()
-        .filter(|e| e.participant_id == id && e.revoked_at.is_none())
-        .collect();
-    // Only a live participant is revoked below; close first so the fence is in
-    // place. Closing an endpoint that then is not revoked (unknown participant)
-    // is harmless — it only cancels that endpoint's open requests, and an
-    // unknown participant has none.
-    if !affected.is_empty() {
-        close_engagement_endpoints(&state, &affected, "participant revoked").await;
+    // revoke; the durable closed marker is the fence. Phase 1 drops the
+    // participant's authority in memory under the registry lock, so no new
+    // engagement can open after it, and returns every engagement that was live
+    // to close. If a close fails we return 503 and never commit the durable
+    // revoke (in-memory denial stays — fail closed). Only once every endpoint
+    // is closed do we commit.
+    let Some(mut affected) = state.external.begin_revoke_participant(&id) else {
+        return error(StatusCode::NOT_FOUND, "no such live external participant");
+    };
+    // A re-snapshot guards the race where an engagement was opened between the
+    // caller's view and phase 1: phase 1 refuses new opens, so anything that
+    // slipped in just before is caught here and closed too before the commit.
+    for e in state.external.engagements() {
+        if e.participant_id == id && !affected.iter().any(|a| a.id == e.id) {
+            affected.push(e);
+        }
+    }
+    if close_engagement_endpoints(&state, &affected, "participant revoked")
+        .await
+        .is_err()
+    {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "could not close the participant's mailbox endpoints; revoke not committed (retry)",
+        );
     }
     match state.external.revoke_participant(&id) {
         Ok(true) => {
@@ -335,17 +344,27 @@ async fn revoke_engagement(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    // B's ordering contract: close the mailbox endpoint BEFORE committing the
-    // engagement revoke, so the durable closed marker (the revocation fence) is
-    // in place first. Captured before the registry marks it revoked.
-    let affected: Vec<super::Engagement> = state
-        .external
-        .engagements()
-        .into_iter()
-        .filter(|e| e.id == id && e.revoked_at.is_none())
-        .collect();
-    if !affected.is_empty() {
-        close_engagement_endpoints(&state, &affected, "engagement revoked").await;
+    // B's ordering contract: close the endpoint BEFORE committing the revoke.
+    // Phase 1 marks the engagement revoked in memory and returns it to close;
+    // if the close fails we return 503 and never commit the durable revoke.
+    let Some(engagement) = state.external.begin_revoke_engagement(&id) else {
+        return error(
+            StatusCode::NOT_FOUND,
+            "no such open engagement (already closed, or unknown)",
+        );
+    };
+    if close_engagement_endpoints(
+        &state,
+        std::slice::from_ref(&engagement),
+        "engagement revoked",
+    )
+    .await
+    .is_err()
+    {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "could not close the engagement's mailbox endpoint; revoke not committed (retry)",
+        );
     }
     match state.external.revoke_engagement(&id) {
         Ok(true) => {
@@ -378,9 +397,15 @@ async fn revoke_engagement(
 /// writing the durable closed marker (B's revocation fence) BEFORE the caller
 /// commits the registry revoke, so an owner answer that committed earlier was
 /// necessarily approved while the engagement was still live, and none can land
-/// afterward. Best-effort on the mailbox side: a close failure is logged (the
-/// registry revoke still removes the authority).
-async fn close_engagement_endpoints(state: &AppState, engagements: &[Engagement], reason: &str) {
+/// afterward. `Err(())` if ANY close fails: the caller must then NOT commit the
+/// revoke (return 503), so the fence is never missing behind a committed
+/// revoke. The caller keeps its in-memory denial in place regardless.
+async fn close_engagement_endpoints(
+    state: &AppState,
+    engagements: &[Engagement],
+    reason: &str,
+) -> Result<(), ()> {
+    let mut ok = true;
     for engagement in engagements {
         let endpoint = crate::dashboard::external_work::endpoint(engagement);
         if let Err(error) = state
@@ -389,6 +414,12 @@ async fn close_engagement_endpoints(state: &AppState, engagements: &[Engagement]
             .await
         {
             tracing::warn!(%error, engagement = %engagement.id, "closing external endpoint on revoke failed");
+            ok = false;
         }
+    }
+    if ok {
+        Ok(())
+    } else {
+        Err(())
     }
 }

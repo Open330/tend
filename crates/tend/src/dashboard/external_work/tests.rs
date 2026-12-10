@@ -2263,3 +2263,224 @@ async fn a_write_past_the_engagement_expiry_is_refused() {
         "a write past the engagement expiry must be refused: {update:?}"
     );
 }
+
+/// Round-5 finding 2: ONE place creates the approval card — the worker, under
+/// the store lock, for a bound row with no card. The foreground only
+/// inserts-or-gets the row, so concurrent retries carrying the same dispatch id
+/// can never leave two cards behind.
+#[tokio::test]
+async fn concurrent_retries_leave_exactly_one_card() {
+    use crate::collaboration::{ExternalProposal, ExternalProposalKind, NewRequest, TaskContract};
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let dispatch = uuid::Uuid::new_v4().to_string();
+    let proposal = || ExternalProposal {
+        from: agent(None),
+        workspace_id: WS.into(),
+        work_id: WORK.into(),
+        kind: ExternalProposalKind::Assign {
+            recipient: "dots".into(),
+            request: Box::new(NewRequest {
+                dispatch_id: Some(dispatch.clone()),
+                body: "Check it".into(),
+                task_contract: Some(
+                    TaskContract::from_input(json!({
+                        "version": 1, "task_id": "t1", "objective": "Read notes",
+                        "acceptance_criteria": ["Quote line two"], "inputs": [],
+                    }))
+                    .unwrap(),
+                ),
+                ..NewRequest::default()
+            }),
+        },
+    };
+    // Fire two proposals carrying the same dispatch id at once.
+    let relay = env.relay();
+    let (a, b) = tokio::join!(
+        relay.propose_from_agent(proposal()),
+        relay.propose_from_agent(proposal()),
+    );
+    let a = a.unwrap();
+    let b = b.unwrap();
+    assert_eq!(a["outbound_id"], b["outbound_id"], "{a} vs {b}");
+    // Run the worker again for good measure: still exactly one card, one row.
+    env.relay().process_approvals().await;
+    let waiting = env
+        .state
+        .outbound
+        .in_state(State::AwaitingApproval)
+        .unwrap();
+    let mine: Vec<_> = waiting
+        .iter()
+        .filter(|r| r.engagement_id == engagement.id)
+        .collect();
+    assert_eq!(mine.len(), 1, "exactly one row for the dispatch id");
+    assert!(
+        mine[0].approval_request_id.is_some(),
+        "the one row has exactly one linked card: {:?}",
+        mine[0]
+    );
+}
+
+/// Round-5 finding 5: a participant revoke closes every one of its engagements'
+/// endpoints BEFORE committing the registry revoke, including one opened just
+/// after the owner's view — the in-memory phase-1 mark refuses new opens, and
+/// the re-snapshot catches and closes anything that slipped in first.
+#[tokio::test]
+async fn revoking_a_participant_closes_all_its_engagements_first() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let first = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let second = env.engage(&pid, "local", "work-2", InputLevel::Excerpts);
+    let r1 = env.sent_assignment(&first.id).await;
+    let r2 = env.sent_assignment(&second.id).await;
+    for id in [&r1, &r2] {
+        assert!(
+            !env.state
+                .collaboration
+                .peek_for(&relay_console(), id)
+                .await
+                .unwrap()
+                .status
+                .is_terminal(),
+            "both requests are open before the revoke"
+        );
+    }
+    // Revoke the participant through the admin route.
+    let (status, reply) = env
+        .post(
+            &format!("/api/external/participants/{pid}/revoke"),
+            TOKEN,
+            &json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    // Every engagement's open request was closed (B's fence) before the commit.
+    for id in [&r1, &r2] {
+        assert!(
+            env.state
+                .collaboration
+                .peek_for(&relay_console(), id)
+                .await
+                .unwrap()
+                .status
+                .is_terminal(),
+            "the revoke must close every engagement's endpoint"
+        );
+    }
+    // The participant is revoked and refuses the next call.
+    assert!(env
+        .external
+        .engagements()
+        .iter()
+        .filter(|e| e.participant_id == pid)
+        .all(|e| e.revoked_at.is_some()));
+}
+
+/// Round-5 finding 6: an inbound `ext_message` write presented with a past
+/// deadline is refused — `record_message` passes the engagement's `expires_at`
+/// to B, which checks it under its transaction lock.
+#[tokio::test]
+async fn a_message_past_the_engagement_expiry_is_refused() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    // An engagement whose window already elapsed: its deadline is in the past.
+    let past = time::OffsetDateTime::now_utc().unix_timestamp() - 3600;
+    let engagement = env.engage_until(&pid, "local", WORK, InputLevel::Excerpts, past);
+    let message = env
+        .relay()
+        .record_message(&engagement, "dots", "hello past the window", "key-1")
+        .await;
+    assert!(
+        message.is_err(),
+        "a message past the engagement expiry must be refused: {message:?}"
+    );
+}
+
+/// Round-5 finding 7: if B returns the dispatch's request already terminal
+/// (the window closed before the send landed), the relay records a failed send
+/// — never Sent, never remembering the payload as approved.
+#[tokio::test]
+async fn a_dispatch_that_b_returns_cancelled_is_recorded_failed() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    // A live engagement and an approved (card-linked) assignment row.
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let proposer = agent(None);
+    let at = time::OffsetDateTime::now_utc().unix_timestamp();
+    let dispatch_id = uuid::Uuid::new_v4();
+    let row = super::store::Row {
+        id: format!("xo_{}", dispatch_id.simple()),
+        engagement_id: engagement.id.clone(),
+        participant_id: pid.clone(),
+        participant_name: "dots".into(),
+        proposer: serde_json::to_string(&proposer).unwrap(),
+        workspace_id: WS.into(),
+        work_id: WORK.into(),
+        payload: Payload::Assignment {
+            objective: "do it".into(),
+            acceptance_criteria: vec!["done".into()],
+            basis_revision: None,
+            inputs: vec![Input::Repo {
+                url: "https://example.test/r".into(),
+            }],
+            brief: None,
+        },
+        state: State::AwaitingApproval,
+        approval_request_id: Some("ignored".into()),
+        request_id: None,
+        note: None,
+        created_at: at,
+        updated_at: at,
+        dispatch_id: None,
+    };
+    env.state.outbound.insert(&row).unwrap();
+    // First send succeeds and dispatches the request.
+    let request_id = env.relay().execute(&row).await.unwrap();
+    // Cancel the request in the mailbox so it is terminal. A retry of the same
+    // dispatch id now returns Ok(existing) with status Cancelled — the exact
+    // finding-7 case: B returns a committed-but-terminal request, not an error.
+    env.state
+        .collaboration
+        .external_cancel(
+            &super::endpoint(&engagement),
+            &request_id,
+            super::engagement_deadline(&engagement),
+        )
+        .await
+        .unwrap();
+    // Reset the row to AwaitingApproval (as a crash-retry would re-run execute)
+    // and clear the engagement's record of this approved payload.
+    env.state
+        .outbound
+        .transition(
+            &row.id,
+            State::Sent,
+            State::AwaitingApproval,
+            None,
+            None,
+            at,
+        )
+        .unwrap();
+    let before = env
+        .state
+        .outbound
+        .payload_approved(&engagement.id, &row.payload.approval_hash())
+        .unwrap();
+    assert!(before, "the first send recorded the payload as approved");
+    // The retry: B returns the Cancelled request. The relay must treat it as a
+    // failed send — not Sent again, and the guard must not re-approve a payload
+    // for a terminal dispatch.
+    let result = env.relay().execute(&row).await;
+    assert!(
+        result.is_err(),
+        "a dispatch B returns terminal must be a failed send, not Sent: {result:?}"
+    );
+    let after = env.state.outbound.get(&row.id).unwrap().unwrap();
+    assert_ne!(
+        after.state,
+        State::Sent,
+        "an expired/cancelled dispatch must not land Sent"
+    );
+}

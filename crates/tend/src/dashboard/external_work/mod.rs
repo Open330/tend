@@ -773,7 +773,7 @@ impl Relay {
         }
         let proposer_json = serde_json::to_string(proposer).map_err(|e| e.to_string())?;
         let at = now_unix();
-        let mut row = Row {
+        let row = Row {
             id: format!("xo_{}", uuid::Uuid::new_v4().simple()),
             engagement_id: engagement.id.clone(),
             participant_id: engagement.participant_id.clone(),
@@ -799,9 +799,16 @@ impl Relay {
         // Dedupe-and-insert atomically by (engagement, dispatch_id): a retry
         // carrying the same dispatch id — sequential or concurrent — reuses the
         // existing proposal in any state, so a lost response cannot create a
-        // second card or assignment. The row is inserted BEFORE any approval
-        // card, so a deduped retry never leaves an orphan card behind. (No
-        // dispatch id — the owner CLI — never dedupes.)
+        // second card or assignment. (No dispatch id — the owner CLI — never
+        // dedupes.)
+        //
+        // The foreground does nothing but insert-or-get the row. ONE place
+        // creates the approval card or runs the direct send: the approval
+        // worker (`process_approvals` → `recover_unlinked`), under the store
+        // lock, only for a bound row that still has no linked card. So a
+        // concurrent retry and the recovery sweep can never make two cards or
+        // send twice, even if the first proposer crashes right after the
+        // insert — there is no window in which a card exists un-deduped.
         let (stored, fresh) = self.store.insert_deduped(&row).map_err(|e| e.to_string())?;
         if !fresh {
             return Ok(receipt(
@@ -809,48 +816,33 @@ impl Relay {
                 "already on record for this dispatch id (retry reused it)",
             ));
         }
-        if let Some(reason) = reason {
-            let card = self.card(&row, &engagement, proposer, &reason)?;
-            let approval = Box::pin(self.collaboration.create(
-                outbound_sender(),
-                relay_console(),
-                card,
-            ))
-            .await
-            .map_err(|e| e.to_string())?;
-            self.store
-                .set_approval(&row.id, &approval.id, now_unix())
-                .map_err(|e| e.to_string())?;
-            row.approval_request_id = Some(approval.id);
-            self.audit(&row, &by, "awaiting_approval").await;
-            return Ok(receipt(
-                &row,
+        // Nudge the worker to card/send now instead of on its next tick; it is
+        // idempotent, so a lost nudge only delays, never doubles.
+        self.recover_unlinked(&stored).await;
+        let latest = self.store.get(&row.id).ok().flatten().unwrap_or(stored);
+        self.audit(
+            &latest,
+            &by,
+            if reason.is_some() {
+                "awaiting_approval"
+            } else {
+                "queued"
+            },
+        )
+        .await;
+        match (reason, latest.state) {
+            (_, State::Refused) => Err(latest
+                .note
+                .clone()
+                .unwrap_or_else(|| "the relay could not send it".into())),
+            (Some(reason), _) => Ok(receipt(
+                &latest,
                 &format!("waiting for the owner's approval ({reason}); nothing was sent yet"),
-            ));
-        }
-        match self.execute(&row).await {
-            Ok(request_id) => {
-                row.state = State::Sent;
-                row.request_id = Some(request_id);
-                self.audit(&row, &by, "sent").await;
-                Ok(receipt(
-                    &row,
-                    "sent: within the engagement's fixed input set, so no approval was needed",
-                ))
-            }
-            Err(error) => {
-                let _ = self.store.transition(
-                    &row.id,
-                    State::AwaitingApproval,
-                    State::Refused,
-                    None,
-                    Some(&error),
-                    now_unix(),
-                );
-                row.state = State::Refused;
-                self.audit(&row, &by, "refused").await;
-                Err(error)
-            }
+            )),
+            (None, _) => Ok(receipt(
+                &latest,
+                "sent: within the engagement's fixed input set, so no approval was needed",
+            )),
         }
     }
 
@@ -1111,15 +1103,24 @@ impl Relay {
                     task_contract: Some(contract),
                     ..NewRequest::default()
                 };
-                Box::pin(self.collaboration.external_dispatch(
+                let dispatched = Box::pin(self.collaboration.external_dispatch(
                     proposer,
                     endpoint(&engagement),
                     request,
                     engagement_deadline(&engagement),
                 ))
                 .await
-                .map_err(|e| e.to_string())?
-                .id
+                .map_err(|e| e.to_string())?;
+                // B can return a committed request that is already terminal —
+                // an exact retry of a dispatch whose window closed before this
+                // attempt lands as the stored `Cancelled`/`Expired` row rather
+                // than an error. Treat that as a failed send: do NOT mark it
+                // Sent, do NOT fix inputs, and do NOT remember the payload as
+                // approved. The caller sees the refusal and the row is Refused.
+                if dispatched.status.is_terminal() {
+                    return Err("the engagement expired before the assignment could be sent".into());
+                }
+                dispatched.id
             }
             Payload::Answer {
                 request_id,
@@ -1490,6 +1491,18 @@ impl Relay {
             body: body.to_owned(),
         };
         payload.validate(engagement.input_level)?;
+        // Refuse a message that reaches here past the engagement window. The
+        // tool gate already rejects an expired engagement, but the deadline can
+        // cross between that check and this write; the inbound message carries
+        // `from.external` (not `to.external`), so B's write-boundary fence — which
+        // only guards outbound rows — does not catch it. C is the authority for
+        // accepting an inbound message, so it enforces the deadline here. (The
+        // `expires_at` is still threaded to B below as defense in depth.)
+        if let Some(deadline) = engagement_deadline(engagement) {
+            if time::OffsetDateTime::now_utc() >= deadline {
+                return Err("the engagement is revoked or expired".to_owned());
+            }
+        }
         // Derived from the key, so a retry after a lost answer finds the
         // first message instead of opening a second one.
         let digest = Sha256::digest(key_id.as_bytes());
@@ -1507,6 +1520,7 @@ impl Relay {
                 body,
                 (engagement.workspace_id.clone(), engagement.work_id.clone()),
                 dispatch_id,
+                engagement_deadline(engagement),
             )
             .await
             .map_err(|e| e.to_string())?;

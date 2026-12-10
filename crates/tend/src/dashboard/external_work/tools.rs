@@ -311,46 +311,38 @@ fn projection(
     relayed: &[super::store::RelayedAnswer],
 ) -> Value {
     let me = endpoint(engagement);
-    // The sequences of approved answers the mailbox could name; for these the
-    // thread shows the mailbox update in place. Answers C relayed but the
-    // mailbox could not name a sequence for (it aged out of history) are
-    // appended from C's own record below, so an approved answer is always shown.
-    let relayed_seqs: Vec<u64> = relayed.iter().filter_map(|a| a.sequence).collect();
+    // The participant's OWN updates come from the mailbox thread. Every approved
+    // answer, on the other hand, is served from C's durable relay record — its
+    // stored body, never read back from mailbox history — so an answer survives
+    // even after the mailbox trims the update that carried it (whether or not C
+    // recorded a sequence for it). The relay author's own mailbox updates are
+    // therefore skipped here: C's records are the single source for them.
     let mut thread: Vec<Value> = request
         .updates
         .iter()
-        // The participant's own updates, and approved answers the relay sent
-        // (named by C's recorded sequence). Nothing else on the request.
-        .filter(|update| {
-            update.author == me
-                || (update.author.console && relayed_seqs.contains(&update.sequence))
-        })
+        .filter(|update| update.author == me)
         .map(|update| {
             json!({
                 "seq": update.sequence,
-                "from": if update.author == me { "you" } else { "requester" },
-                // An approved answer's text comes from C's own approved record,
-                // never read back from mailbox history.
-                "body": if update.author == me {
-                    update.body.clone()
-                } else {
-                    relayed
-                        .iter()
-                        .find(|a| a.sequence == Some(update.sequence))
-                        .map_or_else(|| update.body.clone(), |a| a.body.clone())
-                },
+                "from": "you",
+                "body": update.body.clone(),
                 "at": update.at.unix_timestamp(),
             })
         })
         .collect();
-    // Approved answers the mailbox could not name a sequence for: append them
-    // from C's record so the participant still sees the approved text.
-    for answer in relayed.iter().filter(|a| a.sequence.is_none()) {
-        thread.push(json!({
-            "from": "requester",
-            "body": answer.body,
-        }));
+    // Approved answers from C's record. Those with a sequence carry it (so the
+    // participant can order them against their own updates); those without are
+    // appended. The body is always C's approved text.
+    for answer in relayed {
+        let mut item = json!({ "from": "requester", "body": answer.body });
+        if let Some(seq) = answer.sequence {
+            item["seq"] = json!(seq);
+        }
+        thread.push(item);
     }
+    // Order by sequence when present (own updates always have one; answers may),
+    // keeping sequence-less answers last in record order.
+    thread.sort_by_key(|item| item.get("seq").and_then(Value::as_u64).unwrap_or(u64::MAX));
     let mut out = json!({
         "id": request.id,
         "engagement": engagement.id,

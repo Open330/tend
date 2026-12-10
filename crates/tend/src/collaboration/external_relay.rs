@@ -24,6 +24,7 @@ use super::{
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use time::OffsetDateTime;
 
 /// The line every external text carries when a person or agent reads it.
 pub const UNTRUSTED_LABEL: &str =
@@ -102,6 +103,7 @@ impl CollaborationStore {
         body: &str,
         work: (String, String),
         dispatch_id: String,
+        expires_at: Option<OffsetDateTime>,
     ) -> Result<CollaborationRequest, CollaborationError> {
         let Some(external) = endpoint.external.as_ref() else {
             return Err(CollaborationError::NotParticipant(
@@ -136,6 +138,10 @@ impl CollaborationStore {
                 expects_reply: true,
                 workspace_id: Some(work.0),
                 work_id: Some(work.1),
+                // Rechecked under the transaction lock in `create`: a message
+                // that reaches the write past the engagement window is refused
+                // there with `EndpointExpired`, not admitted by a stale read.
+                external_expires_at: expires_at,
                 ..NewRequest::default()
             },
         )
@@ -237,6 +243,7 @@ mod tests {
                 "hello",
                 ("ws".into(), "w".into()),
                 uuid::Uuid::new_v4().to_string(),
+                None,
             )
             .await
             .unwrap();
