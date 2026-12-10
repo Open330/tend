@@ -81,8 +81,14 @@ enum SnapshotRunner {
         }
         try? await Task.sleep(for: .seconds(6))
         await capture(RootLike(store: store) { ChatPager() }, size: phone, name: "2-main-after-answers.png", folder: folder)
-        await capture(RootLike(store: store) { ChatPager(initial: "mbp/demo-migrate") }, size: phone, name: "3-room-migration.png", folder: folder)
-        await capture(RootLike(store: store) { ChatPager(initial: "mbp/demo-hero") }, size: phone, name: "4-room-browser.png", folder: folder)
+        await capture(RootLike(store: store) { ChatPager(initial: "mbp#tend") }, size: phone, name: "3-room-migration.png", folder: folder)
+        await capture(RootLike(store: store) { ChatPager(initial: "mbp#site") }, size: phone, name: "4-room-browser.png", folder: folder)
+        await capture(RootLike(store: store) { ChatPager(initial: "mini#billing-api", roomsOpen: true) }, size: phone, name: "4b-session-room.png", folder: folder)
+        // The side panel, beside the chat at Mac and iPad widths.
+        let wide = CGSize(width: 1180, height: 820)
+        await capture(RootLike(store: store) { ChatPager(inspecting: .computers) }, size: wide, name: "4c-computers.png", folder: folder)
+        await capture(RootLike(store: store) { ChatPager(inspecting: .status) }, size: wide, name: "4d-status.png", folder: folder)
+        await capture(CrewFaces().environment(store), size: CGSize(width: 520, height: 260), name: "4e-session-faces.png", folder: folder)
         await capture(MoodSheet(), size: CGSize(width: 640, height: 420), name: "0-avatars.png", folder: folder)
         // A message to one helper from Tend's room: first a bubble, then
         // (once it is on its way) a receipt, with the bubble in its room.
@@ -91,8 +97,8 @@ enum SnapshotRunner {
             await capture(RootLike(store: store) { ChatPager() }, size: phone, name: "5a-sending.png", folder: folder)
             try? await Task.sleep(for: .seconds(2))
             await capture(RootLike(store: store) { ChatPager() }, size: phone, name: "5b-settled.png", folder: folder)
-            await capture(RootLike(store: store) { ChatPager(initial: helper.id, history: [ChatPager.tend]) }, size: phone, name: "5c-in-its-room.png", folder: folder)
-            await capture(RootLike(store: store) { ChatPager(initial: helper.id, roomsOpen: true) }, size: phone, name: "5d-rooms-open.png", folder: folder)
+            await capture(RootLike(store: store) { ChatPager(initial: helper.roomID, history: [ChatPager.tend]) }, size: phone, name: "5c-in-its-room.png", folder: folder)
+            await capture(RootLike(store: store) { ChatPager(initial: helper.roomID, roomsOpen: true) }, size: phone, name: "5d-rooms-open.png", folder: folder)
         }
         store.prefs.avatars = .letters
         await capture(RootLike(store: store) { ChatPager() }, size: phone, name: "6-main-letters.png", folder: folder)
@@ -318,6 +324,27 @@ private struct AuditShapes: View {
         .padding(16)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Theme.canvas)
+    }
+}
+
+/// Each room with several helpers, together and apart, for review.
+private struct CrewFaces: View {
+    @Environment(ChatStore.self) private var store
+
+    var body: some View {
+        let crews = store.rooms.compactMap { store.crew($0) }.filter { $0.members.count > 1 }
+        VStack(alignment: .leading, spacing: 24) {
+            ForEach(crews) { crew in
+                HStack(spacing: 36) {
+                    CrewFace(crew: crew, size: 56)
+                    CrewFace(crew: crew, size: 56, split: true, selected: crew.lead?.id, pieceSize: 44)
+                    Text(crew.name).font(.caption)
+                }
+            }
+        }
+        .padding(30)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Theme.paper)
     }
 }
 #endif

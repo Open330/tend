@@ -10,10 +10,11 @@ final class DemoFleet {
 
     init(now: Date = Date()) {
         func at(_ minutesAgo: Double) -> String { Self.iso(now.addingTimeInterval(-minutesAgo * 60)) }
-        func agent(_ id: String, _ kind: String, _ cwd: String, _ title: String, state: String, prompt: String, response: String? = nil, notification: String? = nil, awaiting: Bool = false, recap: String? = nil, minutes: Double, pane: String) -> [String: Any] {
+        func agent(_ id: String, _ kind: String, _ cwd: String, _ title: String, state: String, prompt: String, response: String? = nil, notification: String? = nil, awaiting: Bool = false, recap: String? = nil, minutes: Double, pane: String, session: String) -> [String: Any] {
             var record: [String: Any] = [
                 "agent_session_id": id, "kind": kind, "cwd": cwd, "ai_title": title, "state": state,
                 "last_prompt": prompt, "state_entered_at": at(minutes), "last_activity_at": at(minutes), "pane": pane,
+                "tmux_session": session,
             ]
             if let response { record["last_response"] = response; record["last_response_at"] = at(minutes) }
             if let notification { record["last_notification"] = notification }
@@ -26,37 +27,42 @@ final class DemoFleet {
                 agent("demo-cache", "claude_code", "/work/billing-api", String(localized: "Cache warm-up in half"), state: "idle",
                       prompt: String(localized: "Cut the cache warm-up time in half"),
                       response: String(localized: "Done. Warm-up now loads the hot keys first and the rest in the background: **41 s → 17 s** on the staging snapshot.\n\nPR: https://github.com/Open330/tend/pull/842\nBench notes: https://claude.ai/public/artifacts/cache-warmup-bench"),
-                      recap: String(localized: "Measured the warm-up on the staging snapshot, found it loaded every key in one pass, and split it: hot keys first, the rest in the background. Opened PR #842 with the bench notes."), minutes: 7, pane: "%2"),
+                      recap: String(localized: "Measured the warm-up on the staging snapshot, found it loaded every key in one pass, and split it: hot keys first, the rest in the background. Opened PR #842 with the bench notes."), minutes: 7, pane: "%2", session: "billing-api"),
                 agent("demo-refund", "codex", "/work/billing-api", String(localized: "Refund idempotency keys"), state: "working",
-                      prompt: String(localized: "Add idempotency keys to the refund endpoint"), recap: String(localized: "Adding an Idempotency-Key header to POST /refunds: replays return the stored result, a changed body is refused. Handler done, writing the migration now."), minutes: 3, pane: "%5"),
+                      prompt: String(localized: "Add idempotency keys to the refund endpoint"), recap: String(localized: "Adding an Idempotency-Key header to POST /refunds: replays return the stored result, a changed body is refused. Handler done, writing the migration now."), minutes: 3, pane: "%5", session: "billing-api"),
                 agent("demo-docs", "claude_code", "/work/tend", String(localized: "Retry path docs"), state: "idle",
                       prompt: String(localized: "Write the retry path into docs/IPC.md"),
-                      response: String(localized: "Wrote the retry section in docs/IPC.md."), recap: String(localized: "Documented how a failed send is retried in docs/IPC.md, with the backoff table."), minutes: 60 * 20, pane: "%7"),
+                      response: String(localized: "Wrote the retry section in docs/IPC.md."), recap: String(localized: "Documented how a failed send is retried in docs/IPC.md, with the backoff table."), minutes: 60 * 20, pane: "%7", session: "tend"),
             ]]],
             ["alias": "mbp", "local": false, "state": "online", "remote": ["agents": [
                 agent("demo-migrate", "claude_code", "/work/tend", String(localized: "Storage migration rollout"), state: "idle",
                       prompt: String(localized: "Roll out the storage migration"),
                       notification: String(localized: "Tests pass on the new storage. How should I ship it?\n\n1. Behind a flag\n2. On for everyone\n3. Wait for the perf run"),
-                      awaiting: true, recap: String(localized: "Moved reads and writes to the new storage behind storage_v2; all tests pass. Waiting for you to choose how to ship it."), minutes: 12, pane: "%3"),
+                      awaiting: true, recap: String(localized: "Moved reads and writes to the new storage behind storage_v2; all tests pass. Waiting for you to choose how to ship it."), minutes: 12, pane: "%3", session: "tend"),
+                agent("demo-review", "codex", "/work/tend", String(localized: "Review the storage migration"), state: "idle",
+                      prompt: String(localized: "Review the storage migration before it ships"),
+                      response: String(localized: "Reviewed the storage_v2 change: reads and writes are covered, one missing index on sessions.updated_at (left a comment)."),
+                      recap: String(localized: "Reviewed the storage migration next to it; one missing index flagged on the PR."), minutes: 25, pane: "%4", session: "tend"),
                 agent("demo-hero", "claude_code", "/work/site", String(localized: "Landing page hero"), state: "working",
-                      prompt: String(localized: "Refresh the landing page hero with the new blob mascot"), recap: String(localized: "Rewriting the landing page hero around the blob mascot and checking it on a phone-sized viewport."), minutes: 2, pane: "%9"),
+                      prompt: String(localized: "Refresh the landing page hero with the new blob mascot"), recap: String(localized: "Rewriting the landing page hero around the blob mascot and checking it on a phone-sized viewport."), minutes: 2, pane: "%9", session: "site"),
             ]]],
             ["alias": "studio", "local": false, "state": "online", "remote": ["agents": []]],
             ["alias": "linux-box", "local": false, "state": "offline", "remote": ["agents": [
                 agent("demo-backup", "codex", "/srv/backup", String(localized: "Nightly backup check"), state: "working",
-                      prompt: String(localized: "Check last night's backups"), recap: String(localized: "Checking that last night's backups finished and restore cleanly. Its computer went offline mid-check."), minutes: 95, pane: "%1"),
+                      prompt: String(localized: "Check last night's backups"), recap: String(localized: "Checking that last night's backups finished and restore cleanly. Its computer went offline mid-check."), minutes: 95, pane: "%1", session: "ops"),
             ]]],
         ]
     }
 
     /// The fleet as it stands, to pick up where it was after a relaunch.
     func archive() -> Data? {
-        try? JSONSerialization.data(withJSONObject: ["hosts": hosts, "counter": counter])
+        try? JSONSerialization.data(withJSONObject: ["hosts": hosts, "counter": counter, "version": Self.version])
     }
 
     convenience init?(restoring data: Data?) {
         guard let data, let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let hosts = object["hosts"] as? [[String: Any]] else { return nil }
+              let hosts = object["hosts"] as? [[String: Any]],
+              object["version"] as? Int == Self.version else { return nil }
         self.init()
         self.hosts = hosts
         counter = object["counter"] as? Int ?? 0
@@ -70,6 +76,9 @@ final class DemoFleet {
         default: ["site"]
         }
     }
+
+    /// Bumped when the pretend fleet changes shape (2: helpers in sessions).
+    static let version = 2
 
     static func iso(_ date: Date) -> String {
         let formatter = ISO8601DateFormatter()
@@ -137,7 +146,7 @@ final class DemoFleet {
             var agents = remote["agents"] as? [[String: Any]] ?? []
             agents.append([
                 "agent_session_id": id, "kind": "claude_code", "cwd": "/work/\(project)", "state": "working",
-                "ai_title": String(request.prefix(60)), "last_prompt": request, "state_entered_at": now, "pane": "%\(20 + counter)",
+                "ai_title": String(request.prefix(60)), "last_prompt": request, "state_entered_at": now, "pane": "%\(20 + counter)", "tmux_session": project,
             ])
             remote["agents"] = agents
             hosts[index]["remote"] = remote

@@ -5,6 +5,9 @@ struct MessageRow: View {
     let message: ChatMessage
     /// In a helper's thread: no "Reply"/"Open thread", no helper name.
     var inThread = false
+    /// In a room with several helpers: who said it and who it went to
+    /// still show.
+    var namesSpeakers = false
     var onReply: (String) -> Void = { _ in }
     var onOpen: (String) -> Void = { _ in }
 
@@ -36,7 +39,7 @@ struct MessageRow: View {
 
     private var mine: some View {
         VStack(alignment: .trailing, spacing: 4) {
-            if !inThread, !message.recipients.isEmpty {
+            if !inThread || namesSpeakers, !message.recipients.isEmpty {
                 HStack(spacing: 4) {
                     Image(systemName: message.replyTo == nil ? "at" : "arrowshape.turn.up.left.fill").font(.system(size: 9, weight: .bold))
                     Text(recipientLine)
@@ -101,7 +104,7 @@ struct MessageRow: View {
                 TendMark(size: 32).padding(1)
             }
             VStack(alignment: .leading, spacing: 6) {
-                if !inThread || helperID == nil {
+                if !inThread || helperID == nil || namesSpeakers {
                     HStack(spacing: 6) {
                         Text(name).font(.rounded(.caption, weight: .bold)).foregroundStyle(helperID == nil ? Color.primary : Theme.tint(look))
                         if let helperID, let helper = store.helper(helperID) {
@@ -187,7 +190,7 @@ struct MessageRow: View {
     private func cards(helperID: String?) -> some View {
         switch message.kind {
         case .roster(let ids):
-            RosterCard(helperIDs: ids, open: onOpen)
+            RosterCard(helperIDs: ids, open: onOpen, limit: 4)
         case .question(let options) where !options.isEmpty:
             ChoiceChips(options: options, chosen: message.answered) { store.answer($0, to: message.id) }
         case .chooseWhere(_, let computers):
@@ -338,11 +341,17 @@ struct ActionPill: View {
 struct RosterCard: View {
     let helperIDs: [String]
     let open: (String) -> Void
+    /// Past this many rows the rest opens beside the chat: a long list
+    /// would push the conversation away.
+    var limit: Int? = nil
     @Environment(ChatStore.self) private var store
+    @Environment(\.inspect) private var inspect
 
     var body: some View {
+        let all = helperIDs.compactMap { store.helper($0) }
+        let shown = limit.map { Array(all.prefix($0)) } ?? all
         VStack(spacing: 0) {
-            ForEach(Array(helperIDs.compactMap { store.helper($0) }.enumerated()), id: \.element.id) { index, helper in
+            ForEach(Array(shown.enumerated()), id: \.element.id) { index, helper in
                 Button { open(helper.id) } label: {
                     HStack(spacing: 10) {
                         TendBlob(look: helper.look, mood: helper.state.mood, size: 30, phase: helper.look.hue, live: false)
@@ -361,7 +370,22 @@ struct RosterCard: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(Squishy())
-                if index < helperIDs.count - 1 { Divider().padding(.leading, 52).opacity(0.5) }
+                if index < shown.count - 1 { Divider().padding(.leading, 52).opacity(0.5) }
+            }
+            if all.count > shown.count || limit != nil {
+                Divider().opacity(0.5)
+                Button { inspect(.status) } label: {
+                    HStack(spacing: 4) {
+                        Text(all.count > shown.count ? String(localized: "See all \(all.count)") : String(localized: "Open beside the chat"))
+                        Image(systemName: "sidebar.right")
+                    }
+                    .font(.rounded(.caption, weight: .semibold))
+                    .foregroundStyle(Theme.accent)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
         }
         .background(Theme.bubble, in: RoundedRectangle(cornerRadius: 16))

@@ -9,7 +9,10 @@ import WebKit
 struct AttachmentView: View {
     let attachment: Attachment
     var compact = false
+    /// In the side panel: as wide as it is, no way to open it bigger.
+    var wide = false
     @Environment(ChatStore.self) private var store
+    @Environment(\.inspect) private var inspect
     @State private var preview: URL?
 
     var body: some View {
@@ -35,9 +38,32 @@ struct AttachmentView: View {
                 BrowserCard(helper: store.helper(helperID), page: page, title: title, at: at, live: !store.isDemo)
             }
         }
-        .frame(maxWidth: 360, alignment: .leading)
+        .frame(maxWidth: wide ? .infinity : 360, alignment: .leading)
+        .overlay(alignment: .topTrailing) {
+            if !wide, opensBigger {
+                Button { inspect(.attachment(attachment)) } label: {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .background(.regularMaterial, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .padding(6)
+                .help("Open beside the chat")
+                .accessibilityLabel("Open beside the chat")
+            }
+        }
         .sheet(item: $preview) { url in
             WebPreview(url: url)
+        }
+    }
+
+    /// Screens and pictures: worth more room than a message gives them.
+    private var opensBigger: Bool {
+        switch attachment.kind {
+        case .terminal, .browser, .image: true
+        default: false
         }
     }
 }

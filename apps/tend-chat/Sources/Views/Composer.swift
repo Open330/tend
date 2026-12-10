@@ -1,11 +1,14 @@
 // The one text field. In the main chat it shows who a message goes to
 // (Tend, a replied-to helper, @mentions, @everyone) before it is sent;
-// in a thread it always goes to that helper.
+// in a room it goes to the helper picked there: in a room with several,
+// the room's character comes apart to pick one.
 import SwiftUI
 import UniformTypeIdentifiers
 
 struct Composer: View {
-    /// The helper whose thread this is; nil in the main chat.
+    /// The room this is in; nil in the main chat.
+    var room: String? = nil
+    /// The helper it goes to in that room; nil in the main chat.
     let thread: String?
 
     @Environment(ChatStore.self) private var store
@@ -13,9 +16,13 @@ struct Composer: View {
     @FocusState private var focused: Bool
     @State private var importing = false
     @State private var fileProblem: String?
+    @State private var picking = false
 
     /// Each room keeps its own unsent text and files.
-    private var key: String { thread ?? ChatPager.tend }
+    private var key: String { room ?? ChatPager.tend }
+    private var crew: Crew? { room.flatMap { store.crew($0) } }
+    /// Apart while you pick, and while the field waits for a first word.
+    private var apart: Bool { picking || (focused && text.isEmpty) }
     private var text: String {
         get { store.drafts[key]?.text ?? "" }
         nonmutating set { store.drafts[key, default: Draft()].text = newValue }
@@ -31,10 +38,12 @@ struct Composer: View {
                     .foregroundStyle(.orange)
                     .lineLimit(2)
             }
-            if thread == nil, text.isEmpty, store.replyTarget == nil, store.prefs.suggestions {
+            // Only before the first message: after that they are in the way.
+            if thread == nil, text.isEmpty, store.replyTarget == nil, store.prefs.suggestions, !store.messages.contains(where: { $0.author == .me }) {
                 suggestions.transition(.move(edge: .bottom).combined(with: .opacity))
             }
-            if thread == nil { target }
+            if thread == nil, !text.isEmpty || store.replyTarget != nil { target }
+            if let crew, crew.members.count > 1 { picker(crew) }
             if thread == nil, let suggestions = mentionSuggestions, !suggestions.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
@@ -75,12 +84,14 @@ struct Composer: View {
         .background { BottomFade() }
         .animation(.spring(response: 0.35, dampingFraction: 0.82), value: text.isEmpty)
         .animation(.spring(response: 0.35, dampingFraction: 0.82), value: store.replyTarget)
+        .animation(.spring(response: 0.42, dampingFraction: 0.72), value: apart)
         .tendFeedback(.impact(weight: .light), trigger: store.sendPulse)
         .fileImporter(isPresented: $importing, allowedContentTypes: [.plainText, .sourceCode, .json, .commaSeparatedText, .yaml, .xml, .text], allowsMultipleSelection: true) { result in
             attach(result)
         }
         .onChange(of: store.replyTarget) { _, target in if target != nil { focused = true } }
-        .onChange(of: focused) { _, now in if thread == nil { store.composing = now } }
+        .onChange(of: focused) { _, now in if room == nil { store.composing = now } }
+        .onChange(of: room) { _, _ in picking = false }
     }
 
     private var field: some View {
@@ -173,7 +184,7 @@ struct Composer: View {
             switch addressee {
             case .tend:
                 TendMark(size: 17)
-                Text(text.isEmpty ? String(localized: "Tend hands new tasks to a computer") : String(localized: "New task for Tend"))
+                Text("New task for Tend")
             case .everyone:
                 Image(systemName: "person.3.fill").font(.caption)
                 Text("Everyone who's free")
@@ -215,8 +226,43 @@ struct Composer: View {
     private func send() {
         guard canSend else { return }
         store.send(text, thread: thread, files: files)
-        store.drafts[key] = nil
+        // In a room, the helper you picked stays picked.
+        let picked = room != nil ? store.drafts[key]?.replyTo : nil
+        store.drafts[key] = picked.map { Draft(replyTo: $0) }
         fileProblem = nil
+    }
+
+    /// Who in this room it goes to. Together, the room's character and the
+    /// name; apart, every helper on its own: tap one.
+    private func picker(_ crew: Crew) -> some View {
+        let target = thread.flatMap { id in crew.members.first { $0.id == id } }
+        return HStack(alignment: .center, spacing: 8) {
+            CrewFace(crew: crew, size: 22, split: apart, selected: thread, pieceSize: 30) { id in
+                if apart {
+                    store.pick(id, in: crew.id)
+                    picking = false
+                    focused = true
+                } else {
+                    picking = true
+                }
+            }
+            if !apart, let target {
+                Button { picking = true } label: {
+                    HStack(spacing: 4) {
+                        Text("To @\(target.handle)").foregroundStyle(Theme.tint(target.look))
+                        if target.state == .working { Text("· gets it when free").foregroundStyle(.tertiary) }
+                        Image(systemName: "chevron.up.chevron.down").font(.system(size: 9, weight: .bold))
+                    }
+                }
+                .buttonStyle(.plain)
+                .transition(.opacity)
+            }
+            Spacer(minLength: 0)
+        }
+        .font(.caption.weight(.medium))
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 4)
+        .accessibilityLabel(String(localized: "Pick who in \(crew.name) this goes to"))
     }
 
     // MARK: + menu

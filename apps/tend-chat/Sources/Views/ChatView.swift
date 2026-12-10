@@ -308,9 +308,18 @@ struct SheetID: Identifiable {
 
 /// Needs you, working, finished, resting, offline.
 enum HelperOrder {
+    static func rank(_ state: HelperState) -> Int {
+        switch state {
+        case .needsYou: 0
+        case .working: 1
+        case .finished: 2
+        case .idle: 3
+        case .offline: 4
+        }
+    }
+
     static func sorted(_ helpers: [Helper]) -> [Helper] {
-        let rank: [HelperState: Int] = [.needsYou: 0, .working: 1, .finished: 2, .idle: 3, .offline: 4]
-        return helpers.sorted { (rank[$0.state] ?? 9) < (rank[$1.state] ?? 9) }
+        helpers.sorted { rank($0.state) < rank($1.state) }
     }
 }
 
@@ -319,6 +328,7 @@ enum HelperOrder {
 /// they ask; tap one to go to its room.
 struct FleetOverview: View {
     @Environment(ChatStore.self) private var store
+    @Environment(\.inspect) private var inspect
     let go: (String) -> Void
 
     var body: some View {
@@ -330,10 +340,15 @@ struct FleetOverview: View {
                 count(helpers.filter { $0.state == .working }.count, String(localized: "working"), Theme.accent)
                 count(helpers.filter { $0.state == .finished }.count, String(localized: "finished"), .green)
                 Spacer(minLength: 4)
-                Label("\(store.computers.filter(\.online).count)/\(store.computers.count)", systemImage: "desktopcomputer")
-                    .font(.rounded(.caption, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .help("Computers online")
+                Button { inspect(.computers) } label: {
+                    Label("\(store.computers.filter(\.online).count)/\(store.computers.count)", systemImage: "desktopcomputer")
+                        .font(.rounded(.caption, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8).padding(.vertical, 4)
+                        .background(Theme.hairline, in: Capsule())
+                }
+                .buttonStyle(Squishy())
+                .help("Computers online: see each one")
             }
             ForEach(waiting.prefix(3)) { helper in
                 Button { go(helper.id) } label: {

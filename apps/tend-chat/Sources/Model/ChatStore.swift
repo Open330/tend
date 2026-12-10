@@ -98,14 +98,47 @@ final class ChatStore {
     /// Per helper: bumps when a message from the main chat reaches its
     /// room (its face hops in the header).
     private(set) var receivedPulse: [String: Int] = [:]
-    /// The helpers' rooms, left to right, in the order they first showed
-    /// up: a room does not move while you look at it.
+    /// The rooms (tmux sessions), left to right, in the order they first
+    /// showed up: a room does not move while you look at it.
     private(set) var roomOrder: [String] = []
 
-    /// The rooms the chat shows (helpers not on a hidden computer).
+    /// The rooms the chat shows (sessions not on a hidden computer).
     var rooms: [String] {
-        let shown = Set(helpers.map(\.id))
+        let shown = Set(helpers.map(\.roomID))
         return roomOrder.filter { shown.contains($0) }
+    }
+
+    /// Every room shown, by id.
+    var crews: [String: Crew] { Crew.group(helpers, letters: prefs.avatars == .letters) }
+
+    func crew(_ id: String) -> Crew? {
+        guard id != ChatPager.tend else { return nil }
+        let members = helpers.filter { $0.roomID == id }
+        guard !members.isEmpty else { return nil }
+        return Crew.group(members, letters: prefs.avatars == .letters)[id]
+    }
+
+    /// The room a helper is in.
+    func crew(of helperID: String) -> Crew? { helper(helperID).flatMap { crew($0.roomID) } }
+
+    /// Everything between you and the helpers of one room.
+    func messages(in crew: Crew) -> [ChatMessage] {
+        let ids = crew.memberIDs
+        return messages.filter { message in
+            if let thread = message.thread, ids.contains(thread) { return true }
+            return message.recipients.contains { ids.contains($0) }
+        }
+    }
+
+    /// Who a message typed in this room goes to: the helper picked (kept
+    /// in the room's draft), else the room's lead.
+    func target(in crew: Crew) -> Helper? {
+        if let picked = drafts[crew.id]?.replyTo, let helper = crew.members.first(where: { $0.id == picked }) { return helper }
+        return crew.lead
+    }
+
+    func pick(_ helperID: String, in crewID: String) {
+        drafts[crewID, default: Draft()].replyTo = helperID
     }
     private var arrivals: Task<Void, Never>?
 
@@ -382,15 +415,19 @@ final class ChatStore {
         loaded = true
     }
 
-    /// New helpers' rooms go on the right; rooms of helpers that left go.
+    /// New sessions' rooms go on the right; rooms whose helpers all left go.
     private func orderRooms() {
-        let live = Set(rawHelpers.map(\.id))
+        let live = Set(rawHelpers.map(\.roomID))
         var order = roomOrder.filter { live.contains($0) }
-        let known = Set(order)
+        var known = Set(order)
         // Newest last; on the first look, the ones needing you first.
         let rank: [HelperState: Int] = [.needsYou: 0, .working: 1, .finished: 2, .idle: 3, .offline: 4]
-        let fresh = rawHelpers.filter { !known.contains($0.id) }
-        order += (order.isEmpty ? fresh.sorted { (rank[$0.state] ?? 9) < (rank[$1.state] ?? 9) } : fresh).map(\.id)
+        let first = order.isEmpty
+        let fresh = (first ? rawHelpers.sorted { (rank[$0.state] ?? 9) < (rank[$1.state] ?? 9) } : rawHelpers)
+        for helper in fresh where !known.contains(helper.roomID) {
+            known.insert(helper.roomID)
+            order.append(helper.roomID)
+        }
         if order != roomOrder { roomOrder = order }
     }
 

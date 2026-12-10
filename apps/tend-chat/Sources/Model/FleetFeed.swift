@@ -42,7 +42,9 @@ enum FleetFeed {
                     lastResponseAt: agent.lastResponseAt ?? (agent.state == "idle" ? agent.stateEnteredAt : nil),
                     since: agent.stateEnteredAt ?? agent.lastActivityAt,
                     recap: agent.recap,
-                    handle: handle
+                    handle: handle,
+                    session: agent.tmuxSession,
+                    pane: agent.pane
                 ))
             }
         }

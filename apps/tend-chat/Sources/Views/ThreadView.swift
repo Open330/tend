@@ -1,11 +1,11 @@
-// A helper's room: everything between you and this one helper, in its
-// colour, under a summary of what it is doing (tend's recap when it has
-// one), and what its screens show now. Messages you sent it from Tend's
-// room land here too.
+// A room: one tmux session and the helpers (windows) in it, in the room's
+// colour, under a card that says what each is doing (tend's recap when it
+// has one). Their screens open from the header, beside the chat.
+// Messages you sent them from Tend's room land here too.
 import SwiftUI
 
-struct HelperRoom: View {
-    let helperID: String
+struct CrewRoom: View {
+    let crewID: String
     var go: (String) -> Void = { _ in }
     var top = RoomTop(headerHeight: 0, inset: 0, reveal: 0, tucked: { _ in })
     @State private var viewport: CGRect = .zero
@@ -13,20 +13,22 @@ struct HelperRoom: View {
     /// new messages scroll into view only if you were already near it.
     @State private var endY: CGFloat = 0
     @Environment(ChatStore.self) private var store
-    @State private var looking = false
 
     var body: some View {
-        let helper = store.helper(helperID)
-        let look = helper?.look ?? .seeded(helperID)
-        let thread = store.thread(helperID)
+        let crew = store.crew(crewID)
+        let look = crew?.look ?? .seeded(crewID)
+        let target = crew.flatMap { store.target(in: $0) }
+        let thread = crew.map { store.messages(in: $0) } ?? []
+        let several = (crew?.members.count ?? 0) > 1
+        let working = crew?.members.filter { $0.state == .working } ?? []
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(spacing: 0) {
                     Group {
-                        if let helper {
-                            SummaryCard(helper: helper)
+                        if let crew {
+                            if let one = crew.single { SummaryCard(helper: one) } else { CrewCard(crew: crew, target: target?.id) }
                         } else {
-                            Text("This helper has left.").font(.callout).foregroundStyle(.secondary).frame(maxWidth: .infinity).padding()
+                            Text("This session has ended.").font(.callout).foregroundStyle(.secondary).frame(maxWidth: .infinity).padding()
                         }
                     }
                     .tucks(top)
@@ -35,27 +37,27 @@ struct HelperRoom: View {
                     .padding(.top, 8)
                     LazyVStack(alignment: .leading, spacing: 16) {
                         ForEach(thread) { message in
-                            MessageRow(message: message, inThread: true, onOpen: go)
+                            MessageRow(message: message, inThread: true, namesSpeakers: several, onOpen: go)
                                 .id(message.id)
                                 .transition(.messageArrival(mine: message.author == .me))
                         }
-                        if let helper, helper.state == .working {
+                        if let first = working.first {
                             HStack(alignment: .bottom, spacing: 10) {
-                                TendBlob(look: helper.look, mood: .working, size: 34, phase: helper.look.hue)
-                                TypingBubble(look: helper.look)
+                                HStack(spacing: -10) {
+                                    ForEach(working.prefix(3)) { TendBlob(look: $0.look, mood: .working, size: 34, phase: $0.look.hue) }
+                                }
+                                TypingBubble(look: first.look)
                             }
                             .transition(.messageArrival(mine: false))
                         }
-                        // What it shows now, last: the newest thing in the room.
-                        screens(look).id("end")
-                        Color.clear.frame(height: 1)
+                        Color.clear.frame(height: 1).id("end")
                             .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { endY = $0 }
                             .onDisappear { endY = .infinity }
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
                     .animation(.spring(response: 0.42, dampingFraction: 0.78), value: thread.count)
-                    .animation(.spring(response: 0.42, dampingFraction: 0.78), value: helper?.state)
+                    .animation(.spring(response: 0.42, dampingFraction: 0.78), value: working.map(\.id))
                 }
                 // Short conversations start at the top, not the bottom.
                 .frame(minHeight: max(0, viewport.height - top.inset - 1), alignment: .top)
@@ -78,36 +80,75 @@ struct HelperRoom: View {
                 .ignoresSafeArea()
         }
         .environment(\.roomLook, look)
-        .task(id: helperID) { await refresh() }
     }
 
     private var nearEnd: Bool { endY - viewport.maxY < 160 }
+}
 
-    private func screens(_ look: BlobLook) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("Screens").font(.rounded(.caption, weight: .bold)).foregroundStyle(.secondary)
-                Spacer()
-                Button {
-                    Task { await refresh() }
-                } label: {
-                    if looking { ProgressView().controlSize(.small) } else { Label("Look again", systemImage: "arrow.clockwise") }
-                }
-                .font(.caption)
-                .buttonStyle(.plain)
-                .foregroundStyle(Theme.tint(look))
-                .disabled(looking)
+
+/// The top of a room with several helpers: one row each (what it is on,
+/// tend's summary), the one you are talking to marked. Tap a row to talk
+/// to that one; tap again for its whole summary.
+struct CrewCard: View {
+    let crew: Crew
+    let target: String?
+    @Environment(ChatStore.self) private var store
+    @State private var open: String?
+
+    var body: some View {
+        let tint = Theme.tint(crew.look)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "square.split.2x2").font(.system(size: 10, weight: .bold))
+                Text(crew.name).font(.rounded(.caption, weight: .bold))
+                Spacer(minLength: 4)
+                Text(String(localized: "\(crew.host) · \(crew.members.count) windows")).font(.caption2).foregroundStyle(.secondary)
             }
-            ForEach(store.screens[helperID] ?? []) {
-                AttachmentView(attachment: $0).transition(.scale(scale: 0.92).combined(with: .opacity))
+            .foregroundStyle(tint)
+            ForEach(crew.members) { member in
+                row(member)
             }
         }
+        .padding(10)
+        .background(tint.opacity(0.07), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(tint.opacity(0.2)))
     }
 
-    private func refresh() async {
-        looking = true
-        await store.look(at: helperID)
-        withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) { looking = false }
+    private func row(_ member: Helper) -> some View {
+        let tint = Theme.tint(member.look)
+        let picked = member.id == target
+        let expanded = open == member.id
+        return Button {
+            store.pick(member.id, in: crew.id)
+            withAnimation(.spring(response: 0.4, dampingFraction: 0.84)) { open = expanded ? nil : member.id }
+        } label: {
+            HStack(alignment: .top, spacing: 8) {
+                TendBlob(look: member.look, mood: member.state.mood, size: 26, phase: member.look.hue, live: false)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        Text("@\(member.handle)").font(.rounded(.caption, weight: .bold)).foregroundStyle(tint)
+                        Text(member.state.label).font(.caption2.weight(.semibold))
+                            .foregroundStyle(member.state == .needsYou ? Color.orange : Color.secondary)
+                        Spacer(minLength: 4)
+                        if picked {
+                            Label("Talking to", systemImage: "arrowshape.turn.up.left.fill")
+                                .font(.rounded(.caption2, weight: .bold))
+                                .foregroundStyle(tint)
+                        }
+                    }
+                    Text(member.title).font(.rounded(.subheadline, weight: .semibold)).foregroundStyle(.primary).lineLimit(expanded ? nil : 1)
+                    Text(SummaryCard.summary(of: member)).font(.rounded(.footnote)).foregroundStyle(.secondary).lineLimit(expanded ? nil : 1)
+                }
+            }
+            .multilineTextAlignment(.leading)
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(picked ? tint.opacity(0.11) : Color.clear, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 12))
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("Talk to this helper")
+        .accessibilityAddTraits(picked ? .isSelected : [])
     }
 }
 

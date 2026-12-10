@@ -275,7 +275,9 @@ private final class Marker {}
         let settled = store.messages.first { $0.id == sent.id }!
         #expect(settled.settled == true)
         #expect((store.receivedPulse[cache.id] ?? 0) == 1)
-        #expect(store.rooms.contains(cache.id))
+        #expect(store.rooms.contains(cache.roomID))
+        let room = store.crew(of: cache.id)!
+        #expect(store.messages(in: room).contains { $0.id == sent.id })
     }
 
     @Test func tendsLinesAreWordedWhenShown() {
@@ -289,9 +291,38 @@ private final class Marker {}
         let store = ChatStore(prefs: .ephemeral(), archive: nil)
         store.startDemo()
         let rooms = store.rooms
-        #expect(Set(rooms) == Set(store.helpers.map(\.id)))
-        let firstWorking = rooms.firstIndex { store.helper($0)?.state != .needsYou } ?? rooms.count
-        #expect(rooms[..<firstWorking].allSatisfy { store.helper($0)?.state == .needsYou })
+        #expect(Set(rooms) == Set(store.helpers.map(\.roomID)))
+        let firstWorking = rooms.firstIndex { store.crew($0)?.state != .needsYou } ?? rooms.count
+        #expect(firstWorking > 0)
+        #expect(rooms[..<firstWorking].allSatisfy { store.crew($0)?.state == .needsYou })
+    }
+
+    @Test func helpersInOneTmuxSessionShareARoom() {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        // billing-api on mini has two windows; ops on linux-box has one.
+        let billing = store.crew("mini#billing-api")!
+        #expect(billing.members.map(\.sessionID) == ["demo-cache", "demo-refund"])
+        #expect(store.rooms.count < store.helpers.count)
+        #expect(store.crew("linux-box#ops")?.single?.sessionID == "demo-backup")
+        // A room with one that needs you talks to it first.
+        let tend = store.crew("mbp#tend")!
+        #expect(store.target(in: tend)?.sessionID == "demo-migrate")
+        // Picking another sticks, and sending keeps it picked.
+        let review = tend.members.first { $0.sessionID == "demo-review" }!
+        store.pick(review.id, in: tend.id)
+        #expect(store.target(in: tend)?.id == review.id)
+        store.send("look at the index too", thread: review.id)
+        #expect(store.messages(in: tend).last?.recipients == [review.id])
+    }
+
+    @Test func agentsWithoutATmuxSessionKeepARoomEach() throws {
+        let json = #"{"hosts":[{"alias":"h","state":"online","remote":{"agents":[{"agent_session_id":"a","kind":"codex","state":"idle","pane":"%1"},{"agent_session_id":"b","kind":"codex","state":"idle","pane":"%2"},{"agent_session_id":"c","kind":"codex","state":"idle","pane":"%3","tmux_session":"w"},{"agent_session_id":"d","kind":"codex","state":"idle","pane":"%4","tmux_session":"w"}]}}]}"#
+        let fleet = try JSONDecoder().decode(WireFleet.self, from: Data(json.utf8))
+        let helpers = FleetFeed.helpers(fleet)
+        let rooms = Crew.group(helpers, letters: false)
+        #expect(rooms.count == 3)
+        #expect(rooms["h#w"]?.members.map(\.sessionID) == ["c", "d"])
     }
 
     @Test func attachedFilesGoOutAsFencedBlocks() {
