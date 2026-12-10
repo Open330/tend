@@ -1701,9 +1701,11 @@ pub struct Response {
     pub worker_inventory: Option<collaboration::WorkerInventory>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub collaboration_request: Option<CollaborationRequest>,
-    /// External endpoint event feed, returned by `external_events`.
+    /// External endpoint event feed, returned by `external_events`. Carries the
+    /// events after the cursor plus the retention/staleness signal, so a reader
+    /// whose cursor fell behind pruning learns it must re-snapshot.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub external_events: Option<Vec<collaboration::ExternalEvent>>,
+    pub external_events: Option<collaboration::ExternalFeed>,
     /// The outbound relay's receipt for an external proposal
     /// (`external_propose`): its id, and whether it went out or waits for the
     /// owner.
@@ -2194,9 +2196,9 @@ impl Response {
         r.external_outbound = Some(receipt);
         r
     }
-    pub(super) fn with_external_events(events: Vec<collaboration::ExternalEvent>) -> Self {
+    pub(super) fn with_external_events(feed: collaboration::ExternalFeed) -> Self {
         let mut r = Self::ok();
-        r.external_events = Some(events);
+        r.external_events = Some(feed);
         r
     }
     pub(super) fn with_ask_entries(entries: Vec<AskEntry>) -> Self {

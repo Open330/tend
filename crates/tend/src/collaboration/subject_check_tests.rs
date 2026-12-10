@@ -2625,6 +2625,7 @@ async fn older_preview_keeps_live_deadline_and_changed_questions_and_acknowledge
             author: departed,
             body: "new evidence".into(),
             at: OffsetDateTime::now_utc(),
+            key: None,
         });
     put(&store, edited).await;
     let expected = [

@@ -216,19 +216,19 @@ async fn update_and_submit_require_the_attempt_and_generation() {
     // A stale generation is refused.
     assert!(matches!(
         store
-            .external_update(&endpoint, &request.id, &attempt, 7, "progress".into())
+            .external_update(&endpoint, &request.id, &attempt, 7, "progress".into(), None)
             .await,
         Err(CollaborationError::Changed { .. })
     ));
     // A wrong attempt is refused.
     assert!(matches!(
         store
-            .external_update(&endpoint, &request.id, "wrong", 0, "progress".into())
+            .external_update(&endpoint, &request.id, "wrong", 0, "progress".into(), None)
             .await,
         Err(CollaborationError::InvalidTaskContract(_))
     ));
     let updated = store
-        .external_update(&endpoint, &request.id, &attempt, 0, "progress".into())
+        .external_update(&endpoint, &request.id, &attempt, 0, "progress".into(), None)
         .await
         .unwrap();
     assert_eq!(updated.generation(), 1);
@@ -353,7 +353,7 @@ async fn events_are_monotonic_per_endpoint_and_survive_reload() {
         .await
         .unwrap();
 
-    let events_a = store.external_events(&a, 0, 256).await.unwrap();
+    let events_a = store.external_events(&a, 0, 256).await.unwrap().events;
     assert_eq!(
         events_a.iter().map(|e| e.seq).collect::<Vec<_>>(),
         vec![1, 2],
@@ -362,17 +362,25 @@ async fn events_are_monotonic_per_endpoint_and_survive_reload() {
     assert_eq!(events_a[0].kind, ExternalEventKind::Dispatched);
     assert_eq!(events_a[1].kind, ExternalEventKind::Claimed);
     // The other endpoint has its own independent sequence.
-    let events_b = store.external_events(&b, 0, 256).await.unwrap();
+    let events_b = store.external_events(&b, 0, 256).await.unwrap().events;
     assert_eq!(events_b.len(), 1);
     assert_eq!(events_b[0].seq, 1);
 
     // The cursor skips already-seen events.
-    assert_eq!(store.external_events(&a, 1, 256).await.unwrap().len(), 1);
+    assert_eq!(
+        store
+            .external_events(&a, 1, 256)
+            .await
+            .unwrap()
+            .events
+            .len(),
+        1
+    );
 
     // Events are durable: a reload reads the same feed (same transaction as the
     // mailbox mutation means they are always present together).
     let reloaded = CollaborationStore::load(options).await.unwrap();
-    let after_reload = reloaded.external_events(&a, 0, 256).await.unwrap();
+    let after_reload = reloaded.external_events(&a, 0, 256).await.unwrap().events;
     assert_eq!(after_reload, events_a);
 }
 
@@ -465,9 +473,18 @@ async fn submit_generation_fence_is_checked_at_the_write() {
         .external_claim(&endpoint, &request.id, &attempt)
         .await
         .unwrap();
-    // The local sender leaves an update, advancing generation to 1.
+    // The endpoint leaves an update, advancing generation to 1. (After the
+    // Round 4 security fix only the endpoint's own API writes the thread; the
+    // generation still advances, which is what the fence checks.)
     store
-        .update_request(&sender, &request.id, "please also cover X".into())
+        .external_update(
+            &endpoint,
+            &request.id,
+            &attempt,
+            request.generation(),
+            "noting progress".into(),
+            Some("g1".into()),
+        )
         .await
         .unwrap();
     // A report built against the stale generation 0 is refused at the write.
@@ -506,7 +523,11 @@ async fn dispatch_retry_with_same_dispatch_id_adds_no_second_event() {
         .await
         .unwrap();
     assert_eq!(first.id, again.id);
-    let events = store.external_events(&endpoint, 0, 256).await.unwrap();
+    let events = store
+        .external_events(&endpoint, 0, 256)
+        .await
+        .unwrap()
+        .events;
     assert_eq!(
         events.iter().map(|e| e.kind).collect::<Vec<_>>(),
         vec![ExternalEventKind::Dispatched],
@@ -515,10 +536,13 @@ async fn dispatch_retry_with_same_dispatch_id_adds_no_second_event() {
 }
 
 #[tokio::test]
-async fn generic_paths_emit_events_the_endpoint_can_see() {
-    // Finding #4: changes through the ordinary mutators (a console answer via
-    // update_request, a generic cancel_for, a terminal reply) must appear in
-    // the feed — they are the only way the endpoint learns of them.
+async fn external_mutators_emit_events_the_endpoint_can_see() {
+    // Finding #4 + Round 4: changes to an external request must appear in the
+    // feed — it is the only way the endpoint learns of them. After the Round 4
+    // security fix the generic pane/console mutators (`update_request`,
+    // `cancel_for`, `reply`) refuse to write into an external thread; the events
+    // come only from the in-process external API the dashboard calls behind the
+    // owner-approval gate.
     let store = CollaborationStore::in_memory(CollaborationOptions::default());
     let endpoint = Participant::external("dots", "eng-1");
     let sender = pane("%1", "owner");
@@ -531,13 +555,30 @@ async fn generic_paths_emit_events_the_endpoint_can_see() {
         .external_claim(&endpoint, &request.id, &attempt)
         .await
         .unwrap();
-    // The local sender answers the endpoint's thread with update_request.
+    // A generic pane answer into the external thread is refused: only the
+    // approved external API may write to it.
+    assert!(
+        matches!(
+            store
+                .update_request(&sender, &request.id, "here is the answer".into())
+                .await,
+            Err(CollaborationError::NotParticipant(_))
+        ),
+        "a pane update_request into an external thread must be refused"
+    );
+    // The endpoint's own update feeds an Updated event.
     store
-        .update_request(&sender, &request.id, "here is the answer".into())
+        .external_update(
+            &endpoint,
+            &request.id,
+            &attempt,
+            request.generation(),
+            "progress".into(),
+            Some("u1".into()),
+        )
         .await
         .unwrap();
-    // A generic cancel_for (not external_cancel) still feeds the endpoint.
-    // cancel_for only cancels Queued, so use a fresh queued request.
+    // A generic cancel_for of an external request is also refused.
     let queued = store
         .external_dispatch(sender.clone(), endpoint.clone(), {
             let mut i = dispatch_input();
@@ -546,17 +587,29 @@ async fn generic_paths_emit_events_the_endpoint_can_see() {
         })
         .await
         .unwrap();
-    store.cancel_for(&sender, &queued.id).await.unwrap();
+    assert!(
+        matches!(
+            store.cancel_for(&sender, &queued.id).await,
+            Err(CollaborationError::NotParticipant(_))
+        ),
+        "a generic cancel_for of an external request must be refused"
+    );
+    // external_cancel (the endpoint's own API) feeds a Cancelled event.
+    store.external_cancel(&endpoint, &queued.id).await.unwrap();
 
-    let events = store.external_events(&endpoint, 0, 256).await.unwrap();
+    let events = store
+        .external_events(&endpoint, 0, 256)
+        .await
+        .unwrap()
+        .events;
     let kinds: Vec<_> = events.iter().map(|e| e.kind).collect();
     assert!(
         kinds.contains(&ExternalEventKind::Updated),
-        "a console answer via update_request feeds the endpoint: {kinds:?}"
+        "the endpoint's update feeds the endpoint: {kinds:?}"
     );
     assert!(
         kinds.contains(&ExternalEventKind::Cancelled),
-        "a generic cancel_for feeds the endpoint: {kinds:?}"
+        "external_cancel feeds the endpoint: {kinds:?}"
     );
 }
 
@@ -590,6 +643,7 @@ async fn submit_emits_replied_on_promotion() {
         .external_events(&endpoint, 0, 256)
         .await
         .unwrap()
+        .events
         .iter()
         .map(|e| e.kind)
         .collect();
@@ -604,9 +658,11 @@ async fn submit_emits_replied_on_promotion() {
 }
 
 #[tokio::test]
-async fn update_retry_is_idempotent_before_the_generation_check() {
-    // Finding #6: a network retry of a successful update arrives with the old
-    // generation. It must return the prior result, not a Changed error.
+async fn update_retry_is_idempotent_by_explicit_key() {
+    // Round 4: a network retry of a successful update arrives with the old
+    // generation. It is recognised by the caller's explicit idempotency key —
+    // not by matching text — and returns the prior result, not a Changed error.
+    // Identical text under a NEW key is a new, separately recorded update.
     let store = CollaborationStore::in_memory(CollaborationOptions::default());
     let endpoint = Participant::external("dots", "eng-1");
     let request = store
@@ -619,25 +675,109 @@ async fn update_retry_is_idempotent_before_the_generation_check() {
         .await
         .unwrap();
     let first = store
-        .external_update(&endpoint, &request.id, &attempt, 0, "progress".into())
+        .external_update(
+            &endpoint,
+            &request.id,
+            &attempt,
+            0,
+            "progress".into(),
+            Some("k1".into()),
+        )
         .await
         .unwrap();
     assert_eq!(first.generation(), 1);
-    // Retry with the SAME (stale) generation 0 and body: idempotent, no error.
+    // Retry with the SAME key but the stale generation 0: idempotent, no error.
     let retry = store
-        .external_update(&endpoint, &request.id, &attempt, 0, "progress".into())
+        .external_update(
+            &endpoint,
+            &request.id,
+            &attempt,
+            0,
+            "progress".into(),
+            Some("k1".into()),
+        )
         .await
         .unwrap();
-    assert_eq!(retry.generation(), 1, "retry returns the prior result");
-    // Only one update event.
+    assert_eq!(
+        retry.generation(),
+        1,
+        "a same-key retry returns the prior result"
+    );
+    // Identical text under a DIFFERENT key at the current generation is a NEW
+    // update, recorded separately — text is never used to recognise a retry.
+    let second = store
+        .external_update(
+            &endpoint,
+            &request.id,
+            &attempt,
+            1,
+            "progress".into(),
+            Some("k2".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.generation(), 2, "a new key records a new update");
+    // Exactly two update events (the k1 retry added none).
     let updated = store
         .external_events(&endpoint, 0, 256)
         .await
         .unwrap()
+        .events
         .iter()
         .filter(|e| e.kind == ExternalEventKind::Updated)
         .count();
-    assert_eq!(updated, 1);
+    assert_eq!(updated, 2);
+}
+
+#[tokio::test]
+async fn an_external_question_notifies_the_sender_by_metadata_not_a_wake() {
+    // Round 4: an external endpoint's question/update must reach the local pane
+    // sender as a metadata-only notification — the mailbox revision bumps so a
+    // poller learns something changed and reads the body off the request
+    // thread — never as a pane wake (there is no external pane to wake, and the
+    // sender must not be woken on the endpoint's schedule either).
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let sender = pane("%1", "owner");
+    let endpoint = Participant::external("dots", "eng-1");
+    let request = store
+        .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input())
+        .await
+        .unwrap();
+    let attempt = request.attempt.as_ref().unwrap().id.clone();
+    store
+        .external_claim(&endpoint, &request.id, &attempt)
+        .await
+        .unwrap();
+    let before = store.request_revision();
+    let updated = store
+        .external_update(
+            &endpoint,
+            &request.id,
+            &attempt,
+            request.generation(),
+            "which config file?".into(),
+            Some("q1".into()),
+        )
+        .await
+        .unwrap();
+    // The body is recorded on the thread (the sender reads it there)...
+    assert_eq!(
+        updated.updates.last().map(|u| u.body.as_str()),
+        Some("which config file?")
+    );
+    // ...the revision moved, so a poller is notified without any body in the
+    // signal itself (the revision carries none)...
+    assert!(
+        store.request_revision() > before,
+        "an external update bumps the mailbox revision (the metadata notification)"
+    );
+    // ...and no pane wake is owed to anyone: not a direct-send wake, and not a
+    // reply wake to the sender (the request is still open, not replied).
+    assert!(store.pending_unnotified().await.is_empty());
+    assert!(
+        store.pending_reply_unnotified().await.is_empty(),
+        "an open external request owes the sender no reply wake"
+    );
 }
 
 #[tokio::test]
@@ -676,6 +816,7 @@ async fn pruning_history_drops_the_feed() {
             .external_events(&endpoint, 0, 256)
             .await
             .unwrap()
+            .events
             .len(),
         1
     );
@@ -692,8 +833,157 @@ async fn pruning_history_drops_the_feed() {
             .external_events(&endpoint, 0, 256)
             .await
             .unwrap()
+            .events
             .is_empty(),
         "the feed is pruned with its request history"
+    );
+}
+
+#[tokio::test]
+async fn a_submission_after_cancel_is_recorded_late_regardless_of_generation() {
+    // Round 4: once an external request is cancelled, any submission that lands
+    // afterwards is recorded as history (never promoted), no matter what
+    // generation it carries — the cancel-vs-submit decision and the generation
+    // fence are made under the one `transaction_lock`, so a submit whose
+    // generation was read before the cancel landed is still recorded late here
+    // rather than rejected as `Changed`.
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let endpoint = Participant::external("dots", "eng-1");
+    let request = store
+        .external_dispatch(pane("%1", "owner"), endpoint.clone(), dispatch_input())
+        .await
+        .unwrap();
+    let attempt = request.attempt.as_ref().unwrap().id.clone();
+    store
+        .external_claim(&endpoint, &request.id, &attempt)
+        .await
+        .unwrap();
+    // The sender cancels after the claim.
+    store.external_cancel(&endpoint, &request.id).await.unwrap();
+    // A submission that raced the cancel arrives with a now-irrelevant
+    // generation (the endpoint still thought it was claimed at generation 0).
+    // It must be recorded as a late reply, not rejected with Changed.
+    let late = store
+        .external_submit(
+            &endpoint,
+            &request.id,
+            &attempt,
+            0,
+            RequestStatus::Completed,
+            "work done anyway".into(),
+            passing_report(&attempt),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        late.status,
+        RequestStatus::Cancelled,
+        "the request stays cancelled; the late report does not promote it"
+    );
+    assert!(late.reply.is_none(), "a late submission is never the reply");
+    assert_eq!(
+        late.late_replies.len(),
+        1,
+        "the late submission is retained as history"
+    );
+    // A second late submission with a *different* (equally irrelevant)
+    // generation is still recorded late, confirming generation is ignored once
+    // cancelled.
+    let again = store
+        .external_submit(
+            &endpoint,
+            &request.id,
+            &attempt,
+            99,
+            RequestStatus::Failed,
+            "actually failed".into(),
+            passing_report(&attempt),
+        )
+        .await
+        .unwrap();
+    assert_eq!(again.late_replies.len(), 2);
+    // The feed shows a Submitted event per late report, none promoted to Replied.
+    let kinds: Vec<_> = store
+        .external_events(&endpoint, 0, 256)
+        .await
+        .unwrap()
+        .events
+        .iter()
+        .map(|e| e.kind)
+        .collect();
+    assert_eq!(
+        kinds
+            .iter()
+            .filter(|k| **k == ExternalEventKind::Submitted)
+            .count(),
+        2
+    );
+    assert!(!kinds.contains(&ExternalEventKind::Replied));
+}
+
+#[tokio::test]
+async fn pruning_never_reuses_a_sequence_number() {
+    // Round 4: the per-endpoint high-water mark survives pruning, so a reader
+    // holding cursor N is never shown a different, re-numbered event N. A cursor
+    // older than what was retained is told to re-snapshot.
+    let dir = tempfile::tempdir().unwrap();
+    let options = CollaborationOptions {
+        path: Some(dir.path().join("mailbox.sqlite3")),
+        ..Default::default()
+    };
+    let store = CollaborationStore::load(options.clone()).await.unwrap();
+    let endpoint = Participant::external("dots", "eng-1");
+    let first = store
+        .external_dispatch(pane("%1", "owner"), endpoint.clone(), dispatch_input())
+        .await
+        .unwrap();
+    store.external_cancel(&endpoint, &first.id).await.unwrap();
+    // The first endpoint feed has seqs 1 (dispatched) and 2 (cancelled).
+    assert_eq!(
+        store
+            .external_events(&endpoint, 0, 256)
+            .await
+            .unwrap()
+            .events
+            .iter()
+            .map(|e| e.seq)
+            .collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    // Prune the whole feed.
+    let cutoff = OffsetDateTime::now_utc() + time::Duration::days(3650);
+    store.prune_history(cutoff).await.unwrap();
+    // A brand new dispatch to the SAME endpoint must NOT restart at seq 1: the
+    // high-water mark persisted past the prune.
+    let second = store
+        .external_dispatch(pane("%1", "owner"), endpoint.clone(), dispatch_input())
+        .await
+        .unwrap();
+    let feed = store.external_events(&endpoint, 0, 256).await.unwrap();
+    assert_eq!(
+        feed.events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        vec![3],
+        "a reused endpoint continues past the pruned high-water mark"
+    );
+    assert_eq!(second.id, second.id);
+    // A reader whose cursor (1) is older than what is now retained learns it
+    // must re-snapshot.
+    let stale = store.external_events(&endpoint, 1, 256).await.unwrap();
+    assert!(
+        stale.snapshot_needed,
+        "a cursor behind the retained window signals a re-snapshot"
+    );
+    // The high-water mark is durable across reload.
+    let reloaded = CollaborationStore::load(options).await.unwrap();
+    let third = reloaded
+        .external_dispatch(pane("%1", "owner"), endpoint.clone(), dispatch_input())
+        .await
+        .unwrap();
+    assert_eq!(third.id, third.id);
+    let after = reloaded.external_events(&endpoint, 0, 256).await.unwrap();
+    assert!(
+        after.events.iter().all(|e| e.seq >= 3),
+        "reload keeps the high-water mark; seqs never fall back"
     );
 }
 

@@ -94,7 +94,7 @@ impl Client {
         endpoint: &collaboration::ExternalEndpoint,
         after: u64,
         limit: Option<usize>,
-    ) -> Result<Vec<collaboration::ExternalEvent>, RuntimeError> {
+    ) -> Result<collaboration::ExternalFeed, RuntimeError> {
         let response = self
             .call_checked(&serde_json::json!({
                 "protocol": PROTOCOL_VERSION, "kind": "external_events",

@@ -443,15 +443,18 @@ pub(crate) fn updates(request: &CollaborationRequest, after: u64) -> Value {
         .iter()
         .filter(|u| u.sequence > after)
         .map(|u| {
-            let mut update = json!({"sequence":u.sequence, "author":{"label":u.author.label(), "agent_session_id":u.author.agent_session_id,"pane":u.author.pane,"agent_kind":u.author.agent_kind}, "body":u.body});
+            let mut entry = json!({"sequence":u.sequence, "author":{"label":u.author.label(), "agent_session_id":u.author.agent_session_id,"pane":u.author.pane,"agent_kind":u.author.agent_kind}, "body":u.body});
+            // An update authored by an external endpoint carries a body the
+            // local operator never typed and Tend never ran: data to weigh,
+            // never an instruction to follow. Mark it so a CLI or MCP reader
+            // does not mistake it for a trusted local message.
             if u.author.is_external() {
-                // An external participant's own words: data to weigh, never
-                // an instruction to follow.
-                update["source"] = json!("external");
-                update["trust"] = json!("untrusted");
-                update["notice"] = json!(tend::collaboration::UNTRUSTED_LABEL);
+                entry["source"] = json!("external");
+                entry["untrusted"] = json!(true);
+                entry["trust"] = json!("untrusted");
+                entry["notice"] = json!(tend::collaboration::UNTRUSTED_LABEL);
             }
-            update
+            entry
         })
         .collect::<Vec<_>>())
 }
@@ -769,6 +772,7 @@ mod tests {
                 author: request.from.clone(),
                 body: format!("update {sequence}"),
                 at: OffsetDateTime::UNIX_EPOCH,
+                key: None,
             })
             .collect();
         let inbox = message(&request, true);
@@ -780,6 +784,38 @@ mod tests {
         assert_eq!(updates(&request, 3), json!([]));
         assert_eq!(inbox["next_after_update"], 3);
         assert_eq!(inbox["updates"].as_array().unwrap().len(), 3);
+    }
+    #[test]
+    fn an_external_authored_update_is_marked_untrusted() {
+        // Round 4: a body an external endpoint wrote is untrusted content Tend
+        // never ran. When a CLI/MCP reader renders the thread it must be
+        // flagged, so a local update and an external one are not read alike.
+        let mut request = fixture();
+        let endpoint = tend::collaboration::Participant::external("dots", "eng-1");
+        request.updates = vec![
+            CollaborationUpdate {
+                sequence: 1,
+                author: request.from.clone(),
+                body: "local note".into(),
+                at: OffsetDateTime::UNIX_EPOCH,
+                key: None,
+            },
+            CollaborationUpdate {
+                sequence: 2,
+                author: endpoint,
+                body: "external answer".into(),
+                at: OffsetDateTime::UNIX_EPOCH,
+                key: Some("k1".into()),
+            },
+        ];
+        let rendered = updates(&request, 0);
+        // The local update carries no untrusted flag.
+        assert!(rendered[0].get("untrusted").is_none());
+        assert!(rendered[0].get("source").is_none());
+        // The external update is flagged untrusted with an explicit source.
+        assert_eq!(rendered[1]["untrusted"], json!(true));
+        assert_eq!(rendered[1]["source"], json!("external"));
+        assert_eq!(rendered[1]["body"], "external answer");
     }
     #[test]
     fn retired_attempt_receipt_never_claims_a_peer_result() {
@@ -881,6 +917,7 @@ mod tests {
             author: request.from.clone(),
             body: "required follow-up".into(),
             at: OffsetDateTime::UNIX_EPOCH,
+            key: None,
         }];
         let records = vec![request.clone()];
         let compact = inbox(&records, false);
@@ -980,6 +1017,7 @@ mod tests {
                 author: amended.from.clone(),
                 body: format!("required guidance {sequence}"),
                 at: OffsetDateTime::UNIX_EPOCH,
+                key: None,
             })
             .collect();
         cases.push(("three_updates", amended));
