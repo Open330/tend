@@ -22,10 +22,23 @@ struct Composer: View {
     private var key: String { room ?? ChatPager.tend }
     private var crew: Crew? { room.flatMap { store.crew($0) } }
     /// Apart while you pick, and while the field waits for a first word.
-    private var apart: Bool { picking || (focused && text.isEmpty) }
+    private var apart: Bool { picking || (focused && text.isEmpty) || targetLeft }
+    /// The helper this draft was written for has left the room.
+    private var targetLeft: Bool { crew.map { store.targetLeft(in: $0) } ?? false }
+
+    /// A draft goes to whoever it was started for: starting one fixes the
+    /// room's helper, so a change in the fleet (or in another window)
+    /// does not send it to someone else.
+    private func holdTarget() {
+        guard let room, let thread, store.drafts[room]?.isEmpty != false else { return }
+        store.drafts[room, default: Draft()].replyTo = thread
+    }
     private var text: String {
         get { store.drafts[key]?.text ?? "" }
-        nonmutating set { store.drafts[key, default: Draft()].text = newValue }
+        nonmutating set {
+            if !newValue.isEmpty { holdTarget() }
+            store.drafts[key, default: Draft()].text = newValue
+        }
     }
     private var textBinding: Binding<String> { Binding(get: { text }, set: { text = $0 }) }
     private var files: [AttachedFile] { store.drafts[key]?.files ?? [] }
@@ -43,7 +56,12 @@ struct Composer: View {
                 suggestions.transition(.move(edge: .bottom).combined(with: .opacity))
             }
             if thread == nil, !text.isEmpty || store.replyTarget != nil { target }
-            if let crew, crew.members.count > 1 { picker(crew) }
+            if let crew, crew.members.count > 1 || targetLeft { picker(crew) }
+            if targetLeft {
+                Label("The helper you were writing to has left. Pick who it goes to.", systemImage: "person.crop.circle.badge.xmark")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
             if thread == nil, let suggestions = mentionSuggestions, !suggestions.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
@@ -168,7 +186,7 @@ struct Composer: View {
     /// Replying to a helper that has left: hold the message until the
     /// reply is cleared, so it does not become a new task by surprise.
     private var replyGone: Bool { thread == nil && store.replyTarget.map { store.helper($0) == nil } == true }
-    private var canSend: Bool { hasContent && !tooLong && !replyGone }
+    private var canSend: Bool { hasContent && !tooLong && !replyGone && (room == nil || thread != nil) }
 
     private var placeholder: String {
         if let thread, let helper = store.helper(thread) { return String(localized: "Tell @\(helper.handle)…") }
@@ -347,6 +365,7 @@ struct Composer: View {
                 fileProblem = String(localized: "\(url.lastPathComponent) is too long to send as a message")
                 continue
             }
+            holdTarget()
             store.drafts[key, default: Draft()].files.append(AttachedFile(name: url.lastPathComponent, text: content))
         }
         focused = true

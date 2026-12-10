@@ -119,7 +119,17 @@ pub(super) fn cut(snapshot: &Value) -> Value {
                             agents
                                 .iter()
                                 .filter_map(Value::as_object)
-                                .map(|agent| Value::Object(pick(agent, AGENT_FIELDS)))
+                                .map(|agent| {
+                                    let mut out = pick(agent, AGENT_FIELDS);
+                                    if let Some(server) = agent
+                                        .get("tmux_socket")
+                                        .and_then(Value::as_str)
+                                        .map(tmux_server)
+                                    {
+                                        out.insert("tmux_server".into(), json!(server));
+                                    }
+                                    Value::Object(out)
+                                })
                                 .collect()
                         })
                         .unwrap_or_default();
@@ -130,6 +140,21 @@ pub(super) fn cut(snapshot: &Value) -> Value {
         })
         .unwrap_or_default();
     json!({ "generated_at": snapshot.get("generated_at"), "hosts": hosts })
+}
+
+/// Which tmux server an agent runs on, as an opaque key: two servers on one
+/// computer can each have a session with the same name, and the app keeps
+/// their rooms apart without learning the socket's path.
+fn tmux_server(socket: &str) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    Sha256::digest(socket.as_bytes())[..8].iter().fold(
+        String::with_capacity(16),
+        |mut key, byte| {
+            let _ = write!(key, "{byte:02x}");
+            key
+        },
+    )
 }
 
 /// A host's fields any device may read (the read-safe summary).

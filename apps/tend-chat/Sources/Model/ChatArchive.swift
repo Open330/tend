@@ -27,6 +27,8 @@ struct ChatArchive: Sendable {
         var demo: Data?
         /// The app's language when saved.
         var language: String?
+        /// Every helper's room, those that left included (see ChatStore.roomOf).
+        var rooms: [String: String]?
     }
 
     func load(_ key: String) -> Saved? {

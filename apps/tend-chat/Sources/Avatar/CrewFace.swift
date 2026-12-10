@@ -21,6 +21,8 @@ struct CrewFace: View {
     var body: some View {
         if let one = crew.single {
             TendBlob(look: one.look, mood: one.state.mood, size: size, phase: one.look.hue, live: false)
+                .contentShape(Rectangle())
+                .onTapGesture { onPick?(one.id) }
         } else {
             pieces
         }
@@ -90,6 +92,11 @@ struct CrewFace: View {
         .frame(width: width, height: height, alignment: split ? .top : .center)
         .accessibilityElement(children: split ? .contain : .ignore)
         .accessibilityLabel(String(localized: "\(crew.name), \(crew.members.count) helpers"))
+        // Together, it opens up to pick (the composer's picker), when it can.
+        .accessibilityAddTraits(!split && onPick != nil ? .isButton : [])
+        .accessibilityAction {
+            if !split, let first = members.first { onPick?(first.id) }
+        }
     }
 }
 

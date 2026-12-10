@@ -102,6 +102,10 @@ final class ChatStore {
     /// showed up: a room does not move while you look at it.
     private(set) var roomOrder: [String] = []
 
+    /// Each helper's room, kept after it leaves: a room's conversation
+    /// stays whole while the session lives on with others in it.
+    private(set) var roomOf: [String: String] = [:]
+
     /// The rooms the chat shows (sessions not on a hidden computer).
     var rooms: [String] {
         let shown = Set(helpers.map(\.roomID))
@@ -121,9 +125,11 @@ final class ChatStore {
     /// The room a helper is in.
     func crew(of helperID: String) -> Crew? { helper(helperID).flatMap { crew($0.roomID) } }
 
-    /// Everything between you and the helpers of one room.
+    /// Everything between you and the helpers of one room, those that
+    /// have left it included.
     func messages(in crew: Crew) -> [ChatMessage] {
-        let ids = crew.memberIDs
+        var ids = crew.memberIDs
+        for (helper, room) in roomOf where room == crew.id { ids.insert(helper) }
         return messages.filter { message in
             if let thread = message.thread, ids.contains(thread) { return true }
             return message.recipients.contains { ids.contains($0) }
@@ -131,10 +137,21 @@ final class ChatStore {
     }
 
     /// Who a message typed in this room goes to: the helper picked (kept
-    /// in the room's draft), else the room's lead.
+    /// in the room's draft, fixed when you start writing), else the room's
+    /// lead. A draft whose helper has left goes nowhere until you pick
+    /// again: it was written for that one.
     func target(in crew: Crew) -> Helper? {
-        if let picked = drafts[crew.id]?.replyTo, let helper = crew.members.first(where: { $0.id == picked }) { return helper }
+        if let picked = drafts[crew.id]?.replyTo {
+            if let helper = crew.members.first(where: { $0.id == picked }) { return helper }
+            if drafts[crew.id]?.isEmpty == false { return nil }
+        }
         return crew.lead
+    }
+
+    /// The draft in this room was written for a helper that has left.
+    func targetLeft(in crew: Crew) -> Bool {
+        guard let draft = drafts[crew.id], !draft.isEmpty, let picked = draft.replyTo else { return false }
+        return !crew.members.contains { $0.id == picked }
     }
 
     func pick(_ helperID: String, in crewID: String) {
@@ -186,7 +203,8 @@ final class ChatStore {
             computers: allComputers,
             sentTexts: sentTexts.mapValues { Array($0) },
             demo: demo?.archive(),
-            language: Self.language
+            language: Self.language,
+            rooms: roomOf
         )
         await archive.save(saved, archiveKey)
     }
@@ -202,6 +220,8 @@ final class ChatStore {
         byID = Dictionary(saved.helpers.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         allComputers = saved.computers
         sentTexts = saved.sentTexts.mapValues { Set($0) }
+        roomOf = saved.rooms ?? [:]
+        for helper in saved.helpers { roomOf[helper.id] = helper.roomID }
         orderRooms()
         // Deliveries still in flight when the app closed will never settle.
         for index in messages.indices where messages[index].author == .me {
@@ -331,6 +351,7 @@ final class ChatStore {
         allComputers = []
         rawHelpers = []
         roomOrder = []
+        roomOf = [:]
         receivedPulse = [:]
         byID = [:]
         messages = []
@@ -385,6 +406,7 @@ final class ChatStore {
         if newHelpers != rawHelpers {
             rawHelpers = newHelpers
             byID = Dictionary(newHelpers.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            for helper in newHelpers where roomOf[helper.id] != helper.roomID { roomOf[helper.id] = helper.roomID }
             orderRooms()
         }
         resumed = false

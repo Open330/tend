@@ -155,7 +155,9 @@ struct ChatPager: View {
     private func room(for id: String) -> String? {
         if pages.contains(id) { return id }
         guard let helper = store.helper(id), pages.contains(helper.roomID) else { return nil }
-        store.pick(helper.id, in: helper.roomID)
+        // A draft being written there keeps its helper: going somewhere
+        // (here or in another window) only picks when nothing is written.
+        if store.drafts[helper.roomID]?.isEmpty != false { store.pick(helper.id, in: helper.roomID) }
         return helper.roomID
     }
 
@@ -433,7 +435,7 @@ struct ChatPager: View {
             .background(Theme.hairline, in: Capsule())
             computerChips(crews)
             if query.trimmingCharacters(in: .whitespaces).isEmpty {
-                RoomTabs(pages: shown, current: current, go: { jump(to: $0) })
+                RoomTabs(pages: shown, numbering: pages, crews: crews, current: current, go: { jump(to: $0) })
             } else {
                 let found = matches(crews)
                 if found.isEmpty {
@@ -573,8 +575,9 @@ struct ChatPager: View {
                     Button(action: back) { Label("Back", systemImage: "chevron.backward") }
                 }
                 Menu {
+                    let crews = store.crews
                     ForEach(pages, id: \.self) { id in
-                        Button { jump(to: id) } label: { Text(roomName(id)) }
+                        Button { jump(to: id) } label: { Text(roomName(id, crews[id])) }
                     }
                 } label: { Label("Go to", systemImage: "rectangle.stack") }
             }
@@ -613,9 +616,9 @@ struct ChatPager: View {
         .fixedSize()
     }
 
-    private func roomName(_ id: String) -> String {
+    private func roomName(_ id: String, _ known: Crew? = nil) -> String {
         guard id != Self.tend else { return "Tend" }
-        guard let crew = store.crew(id) else { return id }
+        guard let crew = known ?? store.crew(id) else { return id }
         return crew.single.map { "@\($0.handle)" } ?? crew.name
     }
 
@@ -698,6 +701,10 @@ extension View {
 private struct RoomTabs: View {
     @Environment(ChatStore.self) private var store
     let pages: [String]
+    /// Every room in order: ⌘1–9 count these, not the filtered row.
+    let numbering: [String]
+    /// Every room, worked out once for the whole row.
+    let crews: [String: Crew]
     let current: String
     let go: (String) -> Void
 
@@ -705,8 +712,8 @@ private struct RoomTabs: View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 4) {
-                    ForEach(Array(pages.enumerated()), id: \.element) { index, id in
-                        tab(id, index: index).id(id)
+                    ForEach(pages, id: \.self) { id in
+                        tab(id, index: numbering.firstIndex(of: id) ?? Int.max).id(id)
                     }
                 }
                 .padding(2)
@@ -721,7 +728,7 @@ private struct RoomTabs: View {
     }
 
     private func tab(_ id: String, index: Int) -> some View {
-        let crew = id == ChatPager.tend ? nil : store.crew(id)
+        let crew = id == ChatPager.tend ? nil : crews[id]
         let selected = id == current
         let tint = crew.map { Theme.tint($0.look) } ?? Color.primary
         let name = crew.map { $0.single.map { "@\($0.handle)" } ?? $0.name } ?? "Tend"

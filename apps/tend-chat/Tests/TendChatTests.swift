@@ -411,4 +411,37 @@ private final class Marker {}
         store.send("for A")
         #expect(store.replyTarget == nil)
     }
+
+    @Test func aDraftStaysWithTheHelperItWasStartedFor() throws {
+        let json = #"{"hosts":[{"alias":"h","state":"online","remote":{"agents":[{"agent_session_id":"b","kind":"codex","state":"idle","pane":"%2","tmux_session":"w"}]}}]}"#
+        let fleet = try JSONDecoder().decode(WireFleet.self, from: Data(json.utf8))
+        let room = Crew.group(FleetFeed.helpers(fleet), letters: false)["h#w"]!
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        // Written for a, which has left: nobody gets it until you pick.
+        store.drafts[room.id] = Draft(text: "for a", replyTo: "h/a")
+        #expect(store.target(in: room) == nil)
+        #expect(store.targetLeft(in: room))
+        // Nothing written: the room's lead.
+        store.drafts[room.id] = Draft(replyTo: "h/a")
+        #expect(store.target(in: room)?.id == "h/b")
+        #expect(!store.targetLeft(in: room))
+    }
+
+    @Test func aRoomKeepsTheWordsOfHelpersThatLeftIt() {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        let tend = store.crew("mbp#tend")!
+        let review = tend.members.first { $0.sessionID == "demo-review" }!
+        store.send("check the index", thread: review.id)
+        // The same room after the reviewer's window closed.
+        let after = Crew(id: tend.id, host: tend.host, name: tend.name, members: tend.members.filter { $0.id != review.id }, look: tend.look)
+        #expect(store.messages(in: after).contains { $0.recipients == [review.id] })
+    }
+
+    @Test func twoTmuxServersKeepTheirSameNamedSessionsApart() throws {
+        let json = #"{"hosts":[{"alias":"h","state":"online","remote":{"agents":[{"agent_session_id":"a","kind":"codex","state":"idle","pane":"%1","tmux_session":"work","tmux_server":"aa"},{"agent_session_id":"b","kind":"codex","state":"idle","pane":"%1","tmux_session":"work","tmux_server":"bb"}]}}]}"#
+        let fleet = try JSONDecoder().decode(WireFleet.self, from: Data(json.utf8))
+        let rooms = Crew.group(FleetFeed.helpers(fleet), letters: false)
+        #expect(Set(rooms.keys) == ["h#aa/work", "h#bb/work"])
+    }
 }

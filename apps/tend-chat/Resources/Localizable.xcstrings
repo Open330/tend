@@ -2721,6 +2721,16 @@
         }
       }
     },
+    "The helper you were writing to has left. Pick who it goes to.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "쓰던 글을 받을 도우미가 떠났어요. 받을 도우미를 다시 골라 주세요."
+          }
+        }
+      }
+    },
     "The one you talk to. Ask for something and it finds a computer and a helper for it.": {
       "localizations": {
         "ko": {

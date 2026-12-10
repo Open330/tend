@@ -44,6 +44,7 @@ enum FleetFeed {
                     recap: agent.recap,
                     handle: handle,
                     session: agent.tmuxSession,
+                    server: agent.tmuxServer,
                     pane: agent.pane
                 ))
             }
