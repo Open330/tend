@@ -96,7 +96,8 @@ struct ChatPager: View {
             if old == Self.tend {
                 store.drafts[old, default: Draft()].replyTo = store.replyTarget
             }
-            store.replyTarget = new == Self.tend ? store.drafts[new]?.replyTo : nil
+            // Only if that helper is still here.
+            store.replyTarget = new == Self.tend ? store.drafts[new]?.replyTo.flatMap { store.helper($0) == nil ? nil : $0 } : nil
             if !store.prefs.roomsAlwaysShown { withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) { roomsOpen = false } }
         }
         .focusedSceneValue(\.pager, actions)

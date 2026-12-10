@@ -356,4 +356,13 @@ private final class Marker {}
         #expect(sent.payload?.contains("@everyone later") == true)
         #expect(sent.payload?.hasPrefix("see this") == true)
     }
+
+    @Test func aReplyToAHelperThatLeftFailsInsteadOfHanging() {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        store.replyTarget = "gone/nobody"
+        store.send("carry on")
+        let sent = store.messages.last { $0.author == .me }!
+        if case .failed = sent.delivery["gone/nobody"] {} else if !sent.recipients.contains("gone/nobody") {} else { Issue.record("still sending: \(sent.delivery)") }
+    }
 }

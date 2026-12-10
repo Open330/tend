@@ -578,6 +578,12 @@ final class ChatStore {
         var message = ChatMessage(id: id, author: .me, text: AttachedFile.compose(text, files: files), at: now, thread: ids.count == 1 ? ids[0] : nil, recipients: ids, replyTo: replyTo, inMain: fromThread == nil)
         message.payload = sent
         for helperID in ids {
+            // One that left meanwhile can't get it: say so instead of
+            // leaving it "sending" forever.
+            guard byID[helperID] != nil else {
+                message.delivery[helperID] = .failed(String(localized: "this helper has left"))
+                continue
+            }
             message.delivery[helperID] = .sending
             sentTexts[helperID, default: []].insert(sent)
         }
