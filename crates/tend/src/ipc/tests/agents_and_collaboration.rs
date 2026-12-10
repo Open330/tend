@@ -784,6 +784,85 @@ async fn retirement_ipc_requires_operator_origin_and_previews_before_commit() {
 }
 
 #[tokio::test]
+async fn external_endpoint_ops_require_an_operator_console_origin_and_refuse_agents() {
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("external.sock");
+    let store = Store::shared();
+    add_collaboration_agent(&store, "%1", "caller", AgentKind::Codex).await;
+    let backend: SharedBackend =
+        CountingPaneBackend::new(HostKind::Tmux, vec![collaboration_test_pane("%1", "0")]);
+    let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+    let server = Server::new(socket.clone(), store.clone())
+        .with_backends(vec![backend])
+        .with_collaboration(mailbox.clone());
+    let (shutdown, rx) = broadcast::channel(1);
+    let serving = tokio::spawn(async move { server.run(rx).await.unwrap() });
+    wait_for_socket(&socket).await;
+    let client = Client::new(socket);
+
+    let endpoint = collaboration::ExternalEndpoint {
+        participant_id: "dots".into(),
+        engagement_id: "eng-1".into(),
+    };
+    let contract = serde_json::json!({
+        "version": 1,
+        "task_id": "T-1",
+        "objective": "do the thing",
+        "acceptance_criteria": ["it works"],
+    });
+    let request = collaboration::NewRequest {
+        kind: collaboration::RequestKind::Task,
+        body: "subtask body".into(),
+        expects_reply: true,
+        task_contract: Some(collaboration::TaskContract::from_input(contract).unwrap()),
+        ..Default::default()
+    };
+
+    // A pane-agent origin is refused: external ops are operator-console-level.
+    let agent = CollaborationOrigin {
+        pane: "%1".into(),
+        socket: Some("default".into()),
+        console: false,
+        agent_session_id: None,
+        exact_session: false,
+    };
+    assert!(
+        client
+            .external_dispatch(&agent, &endpoint, &request)
+            .await
+            .is_err(),
+        "a pane-agent origin must not reach external dispatch"
+    );
+
+    // The operator console dispatches, claims and reads the feed end to end.
+    let operator = CollaborationOrigin {
+        console: true,
+        ..agent.clone()
+    };
+    let dispatched = client
+        .external_dispatch(&operator, &endpoint, &request)
+        .await
+        .unwrap();
+    assert_eq!(dispatched.status, collaboration::RequestStatus::Queued);
+    let attempt = dispatched.attempt.as_ref().unwrap().id.clone();
+    let claimed = client
+        .external_claim(&operator, &endpoint, &dispatched.id, &attempt)
+        .await
+        .unwrap();
+    assert_eq!(claimed.status, collaboration::RequestStatus::Claimed);
+    let events = client
+        .external_events(&operator, &endpoint, 0, None)
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].kind, collaboration::ExternalEventKind::Dispatched);
+    assert_eq!(events[1].kind, collaboration::ExternalEventKind::Claimed);
+
+    shutdown.send(()).unwrap();
+    serving.await.unwrap();
+}
+
+#[tokio::test]
 async fn collaboration_context_and_list_scan_panes_once_per_request() {
     let dir = tempdir().unwrap();
     let socket = dir.path().join("single-scan.sock");

@@ -1206,6 +1206,53 @@ pub(super) enum RequestBody {
     },
     /// Body-free diagnostics over the daemon's cached projections.
     CollaborationHealth,
+    /// External participant endpoint operations (`external_participant_v1`).
+    /// The dashboard (stream C) issues these for an authenticated external
+    /// principal, but the daemon treats them as operator-console-level calls
+    /// that name the endpoint explicitly and refuses any non-external endpoint.
+    ExternalDispatch {
+        origin: CollaborationOrigin,
+        endpoint: collaboration::ExternalEndpoint,
+        request: Box<NewRequest>,
+    },
+    ExternalClaim {
+        origin: CollaborationOrigin,
+        endpoint: collaboration::ExternalEndpoint,
+        request_id: String,
+        attempt_id: String,
+    },
+    ExternalUpdate {
+        origin: CollaborationOrigin,
+        endpoint: collaboration::ExternalEndpoint,
+        request_id: String,
+        attempt_id: String,
+        generation: u64,
+        body: String,
+    },
+    ExternalSubmit {
+        origin: CollaborationOrigin,
+        endpoint: collaboration::ExternalEndpoint,
+        request_id: String,
+        attempt_id: String,
+        generation: u64,
+        status: collaboration::RequestStatus,
+        body: String,
+        #[serde(deserialize_with = "collaboration::deserialize_report_input")]
+        report: Option<collaboration::TaskReport>,
+    },
+    ExternalCancel {
+        origin: CollaborationOrigin,
+        endpoint: collaboration::ExternalEndpoint,
+        request_id: String,
+    },
+    ExternalEvents {
+        origin: CollaborationOrigin,
+        endpoint: collaboration::ExternalEndpoint,
+        #[serde(default)]
+        after: u64,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
     /// Explicit exact-ID operator retirement; no completion or process stop.
     CollaborationRetire {
         origin: CollaborationOrigin,
@@ -1446,6 +1493,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     collaboration::subject_check::DECISION_VIA_FLEET_CAPABILITY,
     collaboration::subject_check::DECISION_ON_HOST_CAPABILITY,
     collaboration::fyi::FYI_CAPABILITY,
+    collaboration::EXTERNAL_PARTICIPANT_CAPABILITY,
     crate::work::WORK_BACKLOG_CAPABILITY,
     crate::work::WORK_VERIFY_CAPABILITY,
     crate::work_complete::CAPABILITY,
@@ -1675,6 +1723,9 @@ pub struct Response {
     pub worker_inventory: Option<collaboration::WorkerInventory>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub collaboration_request: Option<CollaborationRequest>,
+    /// External endpoint event feed, returned by `external_events`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_events: Option<Vec<collaboration::ExternalEvent>>,
     /// Set on the answer to a long poll that tendd cut short to restart:
     /// nothing changed, and the same request may be asked again.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1888,6 +1939,7 @@ impl Response {
             swap_accounts: None,
             worker_inventory: None,
             collaboration_request: None,
+            external_events: None,
             restarting: None,
             ask_entries: None,
             ask_entry: None,
@@ -2151,6 +2203,11 @@ impl Response {
     pub(super) fn with_collaboration_request(request: CollaborationRequest) -> Self {
         let mut r = Self::ok();
         r.collaboration_request = Some(request);
+        r
+    }
+    pub(super) fn with_external_events(events: Vec<collaboration::ExternalEvent>) -> Self {
+        let mut r = Self::ok();
+        r.external_events = Some(events);
         r
     }
     pub(super) fn with_ask_entries(entries: Vec<AskEntry>) -> Self {

@@ -3589,6 +3589,7 @@ mod tests {
             alias: None,
             roles: Vec::new(),
             console: false,
+            external: None,
         }
     }
 

@@ -51,6 +51,7 @@ fn agent(pane: &PaneInfo, session: &str, purpose: LaunchPurpose) -> Participant 
         launch_purpose: purpose,
         verified_launch_id: None,
         draining: false,
+        external: None,
     }
 }
 

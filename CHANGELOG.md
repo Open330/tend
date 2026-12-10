@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- External participant mailbox endpoint (P1 stream B of #845, `external_participant_v1`). A mailbox request can now be addressed to an external participant's engagement rather than a pane agent or the operator console: `Participant::external{participant_id, engagement_id}`. External endpoints are excluded from every pane-oriented path — direct wake, hook/turn offers, pane adoption, successor scans — a `RecipientSlot` never reassigns external work, and reply wakes accrue only for pane senders. New operator-console-level tendd IPC ops (`external_dispatch`/`external_claim`/`external_update`/`external_submit`/`external_cancel`/`external_events`) carry the dispatched attempt through claim/update/submit (generation required), allow cancel after claim while recording a late submission as history without promoting it, keep an external request's `execute_scope` empty, and write a per-endpoint monotonically sequenced event in the same transaction as the mailbox mutation. The daemon refuses these ops unless the caller is an explicit operator console and the named endpoint is external. Existing pane/console rows decode unchanged.
+
 ## [0.10.72] - 2026-12-10
 
 ### Fixed
