@@ -3171,6 +3171,35 @@ pub(crate) async fn call_peer(
             "context_bound needs the exact session that holds the conversation; name its pane or @alias, not a workspace/work/role path",
         );
     }
+    // `@name` with no peer of that alias in the room may be an external
+    // participant engaged on this Work: tendd's outbound relay decides
+    // (owner approval first, or straight out within the engagement's fixed
+    // input set). Without the relay, the normal "no peer" error follows.
+    if let Some(name) = external_alias(&room, target) {
+        if crate::require_capability(
+            client,
+            tend::collaboration::EXTERNAL_OUTBOUND_CAPABILITY,
+            "external participants",
+        )
+        .await
+        .is_ok()
+        {
+            match client.external_propose(&origin, name, &request).await {
+                Ok(receipt) => {
+                    return json_result(&json!({
+                        "external": true,
+                        "receipt": receipt,
+                        "note": "The recipient is an external participant outside the Fleet. Nothing is typed into a pane; \
+                                 once it is sent you get its updates as metadata notices and its result as a reply.",
+                    }))
+                }
+                // Not an external participant either: the usual peer route
+                // (and its own error) applies.
+                Err(error) if error.to_string().contains(NO_EXTERNAL_PARTICIPANT) => {}
+                Err(error) => return error_result(&format!("@{name}: {error}")),
+            }
+        }
+    }
     let (mut selection, worker_program) = if path_target {
         (None, None)
     } else {
@@ -4360,6 +4389,28 @@ fn peer_call_body(
     .map_err(|error| error.to_string())?
     .ok_or("call_peer requires body, skill, or context")?;
     Ok((composed.text, composed.skill))
+}
+
+/// What tendd's outbound relay answers for a name no participant has.
+const NO_EXTERNAL_PARTICIPANT: &str = "no peer or external participant named";
+
+/// The name in `@name` when no peer in the room carries that alias (and it
+/// is not one of the reserved peer words): a candidate external participant.
+fn external_alias<'a>(room: &RoomContext, target: &'a str) -> Option<&'a str> {
+    let name = target.trim().strip_prefix('@')?;
+    if name.is_empty()
+        || provider_kind(name).is_some()
+        || name.eq_ignore_ascii_case("peer")
+        || name.eq_ignore_ascii_case("tend-peer")
+        || room.peers.iter().any(|peer| {
+            peer.alias
+                .as_deref()
+                .is_some_and(|alias| alias.eq_ignore_ascii_case(name))
+        })
+    {
+        return None;
+    }
+    Some(name)
 }
 
 fn select_peer(
@@ -9317,6 +9368,26 @@ mod tests {
             program.is_none(),
             "unknown panes must be resolved by the daemon, not cause a duplicate worker"
         );
+    }
+
+    #[test]
+    fn only_an_unknown_at_name_is_an_external_candidate() {
+        let current = peer_participant(AgentKind::Codex, "%1", AgentState::Idle);
+        let mut reviewer = peer_participant(AgentKind::ClaudeCode, "%2", AgentState::Idle);
+        reviewer.alias = Some("Reviewer".into());
+        let room = peer_room(current, vec![reviewer]);
+        // A room peer's alias always wins; reserved words and non-@ targets
+        // are never external.
+        assert_eq!(external_alias(&room, "@reviewer"), None);
+        assert_eq!(external_alias(&room, "@peer"), None);
+        assert_eq!(external_alias(&room, "@tend-peer"), None);
+        // A provider selector is never an external participant.
+        assert_eq!(external_alias(&room, "@codex"), None);
+        assert_eq!(external_alias(&room, "@Claude"), None);
+        assert_eq!(external_alias(&room, "@"), None);
+        assert_eq!(external_alias(&room, "dots"), None);
+        assert_eq!(external_alias(&room, "pane:%2"), None);
+        assert_eq!(external_alias(&room, " @dots "), Some("dots"));
     }
 
     #[test]

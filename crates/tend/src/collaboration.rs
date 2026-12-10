@@ -8,6 +8,7 @@ mod database;
 use database::DurableDatabase;
 mod contract;
 pub mod external;
+mod external_relay;
 pub mod instruction;
 mod obligations;
 pub mod turn_offer;
@@ -17,6 +18,10 @@ pub use contract::{
     EvidenceReference, TaskAttempt, TaskContract, TaskReport, TASK_CONTRACT_CAPABILITY,
 };
 pub use external::{ExternalEvent, ExternalEventKind};
+pub use external_relay::{
+    ExternalOutbound, ExternalProposal, ExternalProposalKind, OutboundFuture,
+    MAX_EXTERNAL_MESSAGE_BYTES, UNTRUSTED_LABEL,
+};
 mod execute_overlap;
 pub mod fyi;
 mod human_decisions;
@@ -557,6 +562,11 @@ pub struct RoomId {
 /// The daemon supports the external-participant mailbox endpoint and its
 /// operator-console-level dispatch/claim/update/submit/cancel/events ops.
 pub const EXTERNAL_PARTICIPANT_CAPABILITY: &str = "external_participant_v1";
+
+/// The daemon routes a local agent's `@name` assignment and its answers to an
+/// external participant through the dashboard's outbound relay
+/// (`external_propose`; stream C of the external-operators contract).
+pub const EXTERNAL_OUTBOUND_CAPABILITY: &str = "external_outbound_v1";
 
 /// Room host used by every external endpoint. It is not a tmux server, so the
 /// pane scan never resolves it and no wake path can type at it.
@@ -3087,6 +3097,9 @@ pub struct CollaborationStore {
     /// this mirror serves in-memory stores (tests) and the next sequence for
     /// each endpoint. Written under `transaction_lock` alongside the rows.
     external_events: Mutex<HashMap<String, Vec<external::ExternalEvent>>>,
+    /// The dashboard's outbound relay for external participants
+    /// (`external_relay`), installed when the dashboard serves.
+    external_outbound: std::sync::RwLock<Option<Arc<dyn ExternalOutbound>>>,
 }
 
 impl CollaborationStore {
@@ -3124,6 +3137,7 @@ impl CollaborationStore {
             ready_pending_recipients: std::sync::Mutex::new(HashMap::new()),
             subject: subject_check::SubjectRuntime::default(),
             external_events: Mutex::new(HashMap::new()),
+            external_outbound: std::sync::RwLock::new(None),
             changes,
         })
     }
@@ -3229,6 +3243,7 @@ impl CollaborationStore {
             ready_pending_recipients: std::sync::Mutex::new(HashMap::new()),
             subject: subject_check::SubjectRuntime::with_facts(subject_facts),
             external_events: Mutex::new(HashMap::new()),
+            external_outbound: std::sync::RwLock::new(None),
             changes,
         });
         store.apply_retention().await?;

@@ -862,6 +862,132 @@ async fn external_endpoint_ops_require_an_operator_console_origin_and_refuse_age
     serving.await.unwrap();
 }
 
+/// A stand-in for the dashboard's outbound relay: records each proposal.
+struct RecordingRelay(std::sync::Mutex<Vec<collaboration::ExternalProposal>>);
+
+impl collaboration::ExternalOutbound for RecordingRelay {
+    fn propose(
+        &self,
+        proposal: collaboration::ExternalProposal,
+    ) -> collaboration::OutboundFuture<'_> {
+        self.0.lock().unwrap().push(proposal);
+        Box::pin(async {
+            Ok(serde_json::json!({
+                "outbound_id": "xo_test", "state": "awaiting_approval",
+                "message": "waiting for the owner's approval; nothing was sent yet",
+            }))
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_local_agents_external_sends_go_through_the_outbound_relay_only() {
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("external-propose.sock");
+    let store = Store::shared();
+    add_collaboration_agent(&store, "%1", "caller", AgentKind::Codex).await;
+    let backend: SharedBackend =
+        CountingPaneBackend::new(HostKind::Tmux, vec![collaboration_test_pane("%1", "0")]);
+    let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+    let server = Server::new(socket.clone(), store.clone())
+        .with_backends(vec![backend])
+        .with_collaboration(mailbox.clone());
+    let (shutdown, rx) = broadcast::channel(1);
+    let serving = tokio::spawn(async move { server.run(rx).await.unwrap() });
+    wait_for_socket(&socket).await;
+    let client = Client::new(socket);
+    let agent = CollaborationOrigin {
+        pane: "%1".into(),
+        socket: Some("default".into()),
+        console: false,
+        agent_session_id: None,
+        exact_session: false,
+    };
+    let request = collaboration::NewRequest {
+        body: "look at the parser".into(),
+        ..Default::default()
+    };
+
+    // No relay serving: the agent hears "no such peer", nothing is stored.
+    let error = client
+        .external_propose(&agent, "@dots", &request)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("no peer or external participant named @dots"),
+        "{error}"
+    );
+
+    let relay = std::sync::Arc::new(RecordingRelay(std::sync::Mutex::new(Vec::new())));
+    mailbox.set_external_outbound(relay.clone());
+    // The console is the owner: it uses `tend external assign`, not this.
+    let console = CollaborationOrigin {
+        console: true,
+        ..agent.clone()
+    };
+    assert!(client
+        .external_propose(&console, "dots", &request)
+        .await
+        .is_err());
+    // A pane in a Work: the proposal carries its Work, and the receipt says
+    // it waits for the owner.
+    let receipt = client
+        .external_propose(&agent, "@dots", &request)
+        .await
+        .unwrap();
+    assert_eq!(receipt["state"], "awaiting_approval");
+    {
+        let proposals = relay.0.lock().unwrap();
+        assert_eq!(proposals.len(), 1);
+        assert_eq!(proposals[0].workspace_id, "webapp");
+        assert_eq!(proposals[0].work_id, "ENG-7345");
+        assert!(matches!(
+            &proposals[0].kind,
+            collaboration::ExternalProposalKind::Assign { recipient, .. } if recipient == "dots"
+        ));
+    }
+
+    // An external request the agent delegated: its update is never appended
+    // directly; it becomes an outbound answer proposal.
+    let room = client.collaboration_context(&agent).await.unwrap();
+    let contract = serde_json::json!({
+        "version": 1, "task_id": "T-1", "objective": "do it", "acceptance_criteria": ["done"],
+    });
+    let external = mailbox
+        .external_dispatch(
+            room.current.clone(),
+            collaboration::Participant::external("dots", "eng-1"),
+            collaboration::NewRequest {
+                kind: collaboration::RequestKind::Task,
+                body: "subtask".into(),
+                task_contract: Some(collaboration::TaskContract::from_input(contract).unwrap()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let error = client
+        .collaboration_update(&agent, &external.id, "here is the secret")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("not appended directly"), "{error}");
+    let stored = mailbox.peek_for(&room.current, &external.id).await.unwrap();
+    assert!(stored.updates.is_empty(), "nothing reached the participant");
+    {
+        let proposals = relay.0.lock().unwrap();
+        assert!(matches!(
+            &proposals[1].kind,
+            collaboration::ExternalProposalKind::Answer { request_id, body }
+                if request_id == &external.id && body == "here is the secret"
+        ));
+    }
+
+    shutdown.send(()).unwrap();
+    serving.await.unwrap();
+}
+
 #[tokio::test]
 async fn collaboration_context_and_list_scan_panes_once_per_request() {
     let dir = tempdir().unwrap();

@@ -285,6 +285,9 @@ pub(super) async fn queue_handler(
     let now = time::OffsetDateTime::now_utc();
     for host in &mut hosts {
         crate::home_board::scope_queue(host, person.as_deref(), decide_only, now);
+        // Approvals of outbound sends and external participants' messages
+        // form the queue's External group.
+        super::external_work::mark_queue(host);
     }
     Json(json!({
         "person_targeting": person.is_some(),

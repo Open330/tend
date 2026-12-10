@@ -409,6 +409,28 @@ async function submit(path, body, retry = true) {
 
 // ---- DOM helpers -------------------------------------------------------
 
+// Home's External group: what waits for the owner's approval before it
+// leaves the Fleet, questions from external participants, and their
+// results. A participant's text is shown as text, under an untrusted label.
+function externalSection(external) {
+  const box = el("div", "external-group");
+  const rows = [
+    [S.externalPending, external.pending, (item) => `${item.kind} → @${item.recipient}: ${item.summary || ""}`],
+    [S.externalQuestions, external.questions, (item) => `@${item.recipient}: ${item.body || ""}`],
+    [S.externalResults, external.results, (item) => `@${item.recipient} · ${item.status}: ${item.summary || ""}`],
+  ];
+  for (const [title, items, line] of rows) {
+    if (!items?.length) continue;
+    box.append(el("div", "project", title));
+    for (const item of items) {
+      const row = el("div", "external-row", line(item));
+      if (item.untrusted) row.append(el("span", "external-untrusted", ` ${S.externalUntrusted}`));
+      box.append(row);
+    }
+  }
+  return box;
+}
+
 function el(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
@@ -1623,6 +1645,13 @@ function renderLane(lane, data) {
     }
     fold(data.waiting, open.waiting, S.waitingCount, S.hideWaiting, () => (open.waiting = !open.waiting));
     fold(data.account, open.account, S.accountCount, S.hideAccount, () => (open.account = !open.account));
+    if (data.external?.count) {
+      body.append(button(open.external ? S.hideExternal : S.externalCount(data.external.count), () => {
+        open.external = !open.external;
+        render();
+      }, "btn ghost small fold"));
+      if (open.external) body.append(externalSection(data.external));
+    }
   } else {
     fold(data.older, open.older, S.earlierCount, S.hideEarlier, () => (open.older = !open.older), data.earlier ?? data.older?.length);
   }

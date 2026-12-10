@@ -70,6 +70,8 @@ pub enum CollaborationAuditOperation {
     ExternalSubmit,
     ExternalCancel,
     ExternalEvents,
+    /// A local agent's outbound proposal to an external participant.
+    ExternalPropose,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

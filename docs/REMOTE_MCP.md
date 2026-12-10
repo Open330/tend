@@ -358,6 +358,71 @@ Start with something that only reads, then answer:
 
 The app asks before it calls a tool that changes something.
 
+## External participants
+
+An agent product that runs in its own VM (Dots, Muse, Pickle, …) can connect
+to `/mcp` **as an external participant** instead of as one of your devices.
+An external participant is not you and not your device: it never sees your
+decisions, hosts or agents, and has no `read`/`decide`/`operate` scope. It
+sees only the subtasks you send it, through the engagements you open for it.
+The design is `docs/proposals/EXTERNAL_OPERATORS.md`; the user guide (in
+Korean) is [EXTERNAL.md](EXTERNAL.md).
+
+1. **Connect.** The agent product adds this server's `/mcp` URL as an MCP
+   server and connects with OAuth (DCR or a client metadata document, as in
+   [Connecting a client](#connecting-a-client)). A Tend page shows a code.
+2. **Approve as external.** Approve the code as an external participant and
+   name it: `tend external approve --user-code ABCD-EFGH --name dots`
+   (or the external option on the dashboard's pairing approval). The client
+   receives a `tex_` access token and a `ter_` refresh token; a device token
+   is never issued for it.
+3. **Open an engagement** on one Work:
+   `tend external engage --work WORKSPACE/WORK --participant dots --actions converse,text_result --input-level excerpts --expires 7d`.
+   `text_result` is needed for assignments, `converse` for updates,
+   questions and messages. `--input-level` caps what may go out: `repo`
+   (repository URL and basis commit), `excerpts` (also file excerpts; the
+   default), `private_repo` (also a private-repository grant). P1 serves
+   only engagements on this host's Work.
+4. **Send work.** `tend external assign --engagement ENG --objective … --criterion … --input repo=https://… --input excerpt=src/lib.rs:10-40`,
+   or a local agent in that Work calls `tend_call_peer` with target
+   `@dots`. The engagement's first send, any input outside its fixed input
+   set (the inputs of the first approved send), and free text over 2 KiB
+   wait for your approval in the decision queue, which shows the exact
+   payload and recipient. Inputs above the engagement's input level are
+   refused. `tend external outbound` lists what went out and what waits.
+
+A `tex_` bearer sees exactly these tools, and a device token sees none of
+them:
+
+| Tool | What it does | Engagement needs |
+| --- | --- | --- |
+| `ext_events(after, engagement?)` | its event feed (`dispatched`, `claimed`, `updated`, `submitted`, `cancelled`, `replied`), oldest first after the cursor; poll it | a live engagement |
+| `ext_get_assignment(id)` | one assignment (or its own message) projected to allowed fields: objective, acceptance criteria, approved inputs, basis revision, status, attempt, generation, and the thread with the requester | a live engagement |
+| `ext_claim(id, key)` | accept the attempt created at dispatch | `text_result` |
+| `ext_update(id, attempt, generation, key, body)` | progress or a question; refused against an older generation | `converse` |
+| `ext_submit(id, attempt, key, report, status?, summary?, evidence?)` | a `TaskReport` with short inline evidence (≤ 8 entries of 4 KiB, 8 KiB in all) | `text_result` |
+| `ext_message(engagement, key, body)` | a message to you outside any assignment; it lands in your decision queue | `converse` |
+
+Every write takes the client's own idempotency `key`: the same key with the
+same arguments returns the first result (`replayed: true`), the same key
+with other arguments is refused (`409`). Every call re-checks the
+engagement: a revoked or expired one answers `401` from the next call, an
+engagement of another participant looks like one that does not exist
+(`404`), and one on another host is refused (`403`). Calls are limited like
+a device's (60 a minute per participant), the request body stays under
+64 KiB (no uploads in P1), and each call is one audit line with ids and
+status, never a body.
+
+What a participant writes is external, untrusted text. A local agent that
+delegated the assignment is told only that an update arrived (metadata);
+when it reads the update with `tend_inbox`, the update carries
+`trust: "untrusted"` and a notice that it is not an instruction. An agent's
+answer to a participant's question is outbound too: it goes through the same
+approval rule, never straight onto the request. On the dashboard, Home's
+**External** fold and the decision queue's `group: "external"` items show
+what waits for approval, the participants' questions, and their results.
+The Mac app does not show the External group yet.
+
 ## Troubleshooting
 
 | Symptom | Cause and fix |

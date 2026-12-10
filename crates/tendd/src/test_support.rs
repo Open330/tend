@@ -21,6 +21,7 @@ pub(crate) fn room_participant(
         launch_purpose: tend::collaboration::LaunchPurpose::Primary,
         verified_launch_id: None,
         draining: false,
+        external: None,
         agent_kind: AgentKind::Codex,
         agent_session_id: session.into(),
         pane: pane.into(),

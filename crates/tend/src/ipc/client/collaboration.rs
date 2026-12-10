@@ -169,6 +169,24 @@ impl Client {
             .map_err(RuntimeError::Json)
     }
 
+    /// Propose an assignment for an external participant by name, from a
+    /// local agent's pane (`external_outbound_v1`). The receipt says whether
+    /// it went out or waits for the owner's approval.
+    pub async fn external_propose(
+        &self,
+        origin: &CollaborationOrigin,
+        recipient: &str,
+        request: &collaboration::NewRequest,
+    ) -> Result<serde_json::Value, RuntimeError> {
+        let response = self
+            .call_checked(&serde_json::json!({
+                "protocol": PROTOCOL_VERSION, "kind": "external_propose",
+                "origin": origin, "recipient": recipient, "request": request,
+            }))
+            .await?;
+        Ok(response["external_outbound"].clone())
+    }
+
     /// Read an external endpoint's event feed after `after`, oldest first.
     pub async fn external_events(
         &self,
