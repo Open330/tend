@@ -879,13 +879,13 @@ async fn endpoint_ids_are_validated_and_keys_are_unambiguous() {
 }
 
 #[tokio::test]
-async fn pruning_history_keeps_the_feed_but_drops_the_idempotency_keys() {
-    // Findings #3/#4: the feed is an independent bounded ring, NOT pruned with
-    // request history — deleting an interior request's events would punch a hole
-    // the contiguous floor could not describe (the gap bug). So pruning a
-    // request row leaves its feed events in place (they age out on the ring
-    // bound), while the durable idempotency-key rows, keyed by request, ARE
-    // cleaned up with the request so the key table does not outlive its history.
+async fn pruning_ages_out_the_feed_by_prefix_and_drops_the_idempotency_keys() {
+    // Findings #3/#4/#2: the feed is an independent bounded ring, never pruned by
+    // deleting an INTERIOR request's events (that would punch a hole the floor
+    // could not describe). The periodic prune instead ages out the feed by the
+    // cutoff — a contiguous PREFIX, advancing the durable floor so a stale cursor
+    // re-snapshots — and the durable idempotency-key rows, keyed by request, are
+    // cleaned up with the pruned request so the key table does not outlive it.
     let dir = tempfile::tempdir().unwrap();
     let options = CollaborationOptions {
         path: Some(dir.path().join("mailbox.sqlite3")),
@@ -926,19 +926,16 @@ async fn pruning_history_keeps_the_feed_but_drops_the_idempotency_keys() {
         .events
         .len();
     assert!(before >= 1);
-    // Prune everything older than the far future: removes the request row.
+    // Prune everything older than the far future: removes the request row AND
+    // ages out the feed by prefix (floor advances).
     let cutoff = OffsetDateTime::now_utc() + time::Duration::days(3650);
     store.prune_history(cutoff).await.unwrap();
-    // The feed events survive the request-row prune (they age out on the ring).
-    assert_eq!(
-        store
-            .external_events(&endpoint, 0, 256)
-            .await
-            .unwrap()
-            .events
-            .len(),
-        before,
-        "feed events are not deleted with the request row (no interior gap)"
+    // The feed events aged out as a prefix; a reader on the old cursor is told to
+    // re-snapshot rather than silently missing them (no interior gap).
+    let feed = store.external_events(&endpoint, 1, 256).await.unwrap();
+    assert!(
+        feed.snapshot_needed,
+        "an aged-out feed advances the floor so a stale cursor re-snapshots"
     );
     // A fresh dispatch reusing key-X is treated as Fresh, proving the durable
     // idempotency-key row was cleaned up with the pruned request.
@@ -1081,12 +1078,13 @@ async fn pruning_never_reuses_a_sequence_number() {
             .collect::<Vec<_>>(),
         vec![1, 2]
     );
-    // Prune the request history. The feed events survive (ring), the high-water
-    // mark persists.
+    // Prune the request history. The feed events age out by the cutoff (floor
+    // advances), but the durable high-water mark persists.
     let cutoff = OffsetDateTime::now_utc() + time::Duration::days(3650);
     store.prune_history(cutoff).await.unwrap();
     // A brand new dispatch to the SAME endpoint must NOT restart at seq 1: the
-    // high-water mark persisted past the prune, so the next seq is 3.
+    // high-water mark persisted past the prune, so the next seq is 3, and the
+    // aged-out 1/2 are gone (floor advanced).
     let second = store
         .external_dispatch(pane("%1", "owner"), endpoint.clone(), dispatch_input())
         .await
@@ -1094,7 +1092,7 @@ async fn pruning_never_reuses_a_sequence_number() {
     let feed = store.external_events(&endpoint, 0, 256).await.unwrap();
     assert_eq!(
         feed.events.iter().map(|e| e.seq).collect::<Vec<_>>(),
-        vec![1, 2, 3],
+        vec![3],
         "the new event continues past the old high-water mark (never reuses 1 or 2)"
     );
     assert_eq!(second.id, second.id);
@@ -1222,6 +1220,7 @@ fn skeleton() -> CollaborationRequest {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // one scenario: conflict, durable-key survival, idempotent replay and generation-fence conflict
 async fn update_key_conflict_on_same_key_different_body() {
     // Finding #5: an idempotency key is durable and payload-aware. The same key
     // with a DIFFERENT body is a conflict (not a silent success), and a retry of
@@ -1283,9 +1282,21 @@ async fn update_key_conflict_on_same_key_different_body() {
             .await
             .unwrap();
     }
-    // Retrying the ORIGINAL body under key-A still returns the prior result —
-    // the durable key survived the history trim.
-    let retry = store
+    // Retrying the ORIGINAL body under key-A at its ORIGINAL generation (0) is
+    // recognised by the durable key (it survived the history trim) and the full
+    // payload — body, flag, recipient, attempt AND generation — still matches,
+    // so it returns the prior result idempotently rather than appending again,
+    // even though the live row is now at a far later generation.
+    let gen_before_retry = store.row_for_test(&request.id).await.unwrap().generation();
+    let updated_events_before = store
+        .external_events(&endpoint, 0, 256)
+        .await
+        .unwrap()
+        .events
+        .iter()
+        .filter(|e| e.kind == ExternalEventKind::Updated)
+        .count();
+    store
         .external_update(
             &endpoint,
             &request.id,
@@ -1297,26 +1308,53 @@ async fn update_key_conflict_on_same_key_different_body() {
         )
         .await
         .unwrap();
-    assert!(
-        retry
-            .updates
-            .iter()
-            .all(|u| u.key.as_deref() != Some("key-A"))
-            || retry.generation() > 1,
-        "the key-A retry is idempotent, not a new update at generation 1"
+    assert_eq!(
+        store.row_for_test(&request.id).await.unwrap().generation(),
+        gen_before_retry,
+        "the key-A retry is idempotent: it appends no new update"
     );
+    assert_eq!(
+        store
+            .external_events(&endpoint, 0, 256)
+            .await
+            .unwrap()
+            .events
+            .iter()
+            .filter(|e| e.kind == ExternalEventKind::Updated)
+            .count(),
+        updated_events_before,
+        "the idempotent retry emits no new feed event"
+    );
+    // The SAME key at a DIFFERENT generation is a different payload fingerprint,
+    // so it is a conflict (the key was first bound to a generation-0 update),
+    // never a silent second append.
+    assert!(matches!(
+        store
+            .external_update(
+                &endpoint,
+                &request.id,
+                &attempt,
+                gen_before_retry,
+                "the original body".into(),
+                Some("key-A".into()),
+                false,
+            )
+            .await,
+        Err(CollaborationError::UpdateKeyConflict { .. })
+    ));
 }
 
 #[tokio::test]
 async fn owner_answer_appends_as_local_author_into_external_thread() {
     // Finding #2: the dashboard can append an owner-approved answer authored by
-    // the LOCAL sender (or console) into an external thread — the ordinary
-    // update path refuses a non-endpoint writer, and external_update attributes
-    // the external recipient. This in-process seam attributes the local author
-    // and clears the sender's question nudge.
+    // the CONSOLE relay into an external thread — the ordinary update path
+    // refuses a non-endpoint writer, and external_update attributes the external
+    // recipient. This in-process seam attributes the console author, binds the
+    // answer to the approved endpoint and question, and clears the nudge.
     let store = CollaborationStore::in_memory(CollaborationOptions::default());
     let sender = pane("%1", "owner");
     let endpoint = Participant::external("dots", "eng-1");
+    let console = Participant::console(sender.room.clone());
     let request = store
         .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input())
         .await
@@ -1343,16 +1381,29 @@ async fn owner_answer_appends_as_local_author_into_external_thread() {
         .pending_external_question_unnotified()
         .await
         .is_empty());
-    // The owner approves an answer authored by the local sender.
+    // The owner approves an answer authored by the console relay, bound to the
+    // approved endpoint and the question's sequence (1) with an idempotency key.
     let answered = store
-        .external_owner_answer(&sender, &request.id, "use config.toml".into())
+        .external_owner_answer(
+            &console,
+            &endpoint,
+            &request.id,
+            "use config.toml".into(),
+            1,
+            Some("a1".into()),
+        )
         .await
         .unwrap();
     let last = answered.updates.last().unwrap();
     assert_eq!(last.body, "use config.toml");
     assert!(
-        !last.author.is_external(),
-        "the owner answer is attributed to the local author, not the endpoint"
+        last.author.console,
+        "the owner answer is attributed to the console relay, not the endpoint"
+    );
+    assert_eq!(
+        last.answers,
+        Some(1),
+        "the answer records which question it addresses"
     );
     // The endpoint sees the answer via its feed (an Updated event).
     let kinds: Vec<_> = store
@@ -1379,11 +1430,449 @@ async fn owner_answer_appends_as_local_author_into_external_thread() {
             .await,
         Err(CollaborationError::NotParticipant(_))
     ));
-    // An external author is refused by the owner-answer path.
+    // A pane author (not the console relay) is refused by the owner-answer path.
     assert!(matches!(
         store
-            .external_owner_answer(&endpoint, &request.id, "nope".into())
+            .external_owner_answer(&sender, &endpoint, &request.id, "nope".into(), 1, None)
             .await,
         Err(CollaborationError::NotParticipant(_))
     ));
+    // The external endpoint itself is refused too.
+    assert!(matches!(
+        store
+            .external_owner_answer(&endpoint, &endpoint, &request.id, "nope".into(), 1, None)
+            .await,
+        Err(CollaborationError::NotParticipant(_))
+    ));
+}
+
+/// Finding 1: the question nudge is owed only in the explicit `Armed` state. A
+/// freshly dispatched request (wake `None`) and a row from before the field
+/// existed must NOT be treated as owed, or an idle sender is woken for a
+/// question nobody asked. Only after a real question is the nudge owed.
+#[tokio::test]
+async fn question_nudge_is_owed_only_after_a_real_question_not_at_dispatch() {
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let sender = pane("%1", "owner");
+    let endpoint = Participant::external("dots", "eng-1");
+    let request = store
+        .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input())
+        .await
+        .unwrap();
+    // At dispatch the wake field is None and nothing is owed.
+    assert!(request.external_question_wake.is_none());
+    assert!(
+        !request.external_question_wake_owed(),
+        "a freshly dispatched request owes no question nudge"
+    );
+    assert!(
+        store
+            .pending_external_question_unnotified()
+            .await
+            .is_empty(),
+        "no false pending wake before any question"
+    );
+    // A row decoded from before the field existed (no key) also owes nothing.
+    let mut legacy: CollaborationRequest =
+        serde_json::from_value(serde_json::to_value(&request).unwrap()).unwrap();
+    legacy.external_question_wake = None;
+    assert!(!legacy.external_question_wake_owed());
+
+    let attempt = request.attempt.as_ref().unwrap().id.clone();
+    store
+        .external_claim(&endpoint, &request.id, &attempt)
+        .await
+        .unwrap();
+    // A progress update (not a question) still owes nothing.
+    store
+        .external_update(
+            &endpoint,
+            &request.id,
+            &attempt,
+            0,
+            "making progress".into(),
+            Some("u1".into()),
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(
+        store
+            .pending_external_question_unnotified()
+            .await
+            .is_empty(),
+        "a progress update is not a question and owes no nudge"
+    );
+    // A real question arms the explicit owed state.
+    let asked = store
+        .external_update(
+            &endpoint,
+            &request.id,
+            &attempt,
+            1,
+            "which config?".into(),
+            Some("q1".into()),
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(asked.external_question_wake, Some(ReplyWake::Armed));
+    assert!(
+        !store
+            .pending_external_question_unnotified()
+            .await
+            .is_empty(),
+        "a posted question owes the nudge"
+    );
+}
+
+/// Finding 2: a quiet feed under the count cap still ages out on
+/// `retention_days`. Pruning past the events advances the floor so a stale
+/// cursor is told to re-snapshot, instead of retaining events indefinitely.
+#[tokio::test]
+async fn feed_events_age_out_in_the_periodic_prune_and_set_snapshot_needed() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = CollaborationOptions {
+        path: Some(dir.path().join("mailbox.sqlite3")),
+        ..Default::default()
+    };
+    let store = CollaborationStore::load(options).await.unwrap();
+    let endpoint = Participant::external("dots", "eng-1");
+    let request = store
+        .external_dispatch(pane("%1", "owner"), endpoint.clone(), dispatch_input())
+        .await
+        .unwrap();
+    let attempt = request.attempt.as_ref().unwrap().id.clone();
+    store
+        .external_claim(&endpoint, &request.id, &attempt)
+        .await
+        .unwrap();
+    let before = store.external_events(&endpoint, 0, 256).await.unwrap();
+    assert_eq!(before.events.len(), 2, "two events, well under the cap");
+    assert!(!before.snapshot_needed);
+
+    // Prune with a cutoff far in the future: every event is older than it.
+    store
+        .prune_history(OffsetDateTime::now_utc() + time::Duration::days(1))
+        .await
+        .unwrap();
+
+    let after = store.external_events(&endpoint, 0, 256).await.unwrap();
+    assert!(
+        after.events.is_empty(),
+        "aged-out events are deleted even below the cap"
+    );
+    // A reader holding the old cursor is told to re-snapshot (floor advanced).
+    let stale = store.external_events(&endpoint, 1, 256).await.unwrap();
+    assert!(
+        stale.snapshot_needed,
+        "a cursor behind the advanced floor must re-snapshot"
+    );
+}
+
+/// Finding 3: a reused update key is a replay only when the FULL payload
+/// matches. The recipient, attempt and terminal fence are checked BEFORE the
+/// idempotency decision; a changed body, a flipped question flag, or a changed
+/// generation under the same key is a conflict, never a silent success.
+#[tokio::test]
+async fn update_key_replay_requires_full_payload_match() {
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let endpoint = Participant::external("dots", "eng-1");
+    let request = store
+        .external_dispatch(pane("%1", "owner"), endpoint.clone(), dispatch_input())
+        .await
+        .unwrap();
+    let attempt = request.attempt.as_ref().unwrap().id.clone();
+    store
+        .external_claim(&endpoint, &request.id, &attempt)
+        .await
+        .unwrap();
+    // First update at generation 0, as a question, under key "k".
+    let first = store
+        .external_update(
+            &endpoint,
+            &request.id,
+            &attempt,
+            0,
+            "status one".into(),
+            Some("k".into()),
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.generation(), 1);
+    // Exact replay (same body, flag, attempt AND generation): idempotent, returns
+    // the stored row without appending a second update.
+    let replay = store
+        .external_update(
+            &endpoint,
+            &request.id,
+            &attempt,
+            0,
+            "status one".into(),
+            Some("k".into()),
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay.generation(), 1, "a true replay appends nothing");
+    // Same key, DIFFERENT body: a conflict, not a false replay.
+    assert!(matches!(
+        store
+            .external_update(
+                &endpoint,
+                &request.id,
+                &attempt,
+                0,
+                "status TWO".into(),
+                Some("k".into()),
+                true,
+            )
+            .await,
+        Err(CollaborationError::UpdateKeyConflict { .. })
+    ));
+    // Same key + body but a flipped question flag: also a conflict.
+    assert!(matches!(
+        store
+            .external_update(
+                &endpoint,
+                &request.id,
+                &attempt,
+                0,
+                "status one".into(),
+                Some("k".into()),
+                false,
+            )
+            .await,
+        Err(CollaborationError::UpdateKeyConflict { .. })
+    ));
+}
+
+/// Finding 2: the owner answer is bound to the approved endpoint and an
+/// existing, still-pending question, authored by the console relay, idempotent
+/// by key, and clears the nudge. A superseded question, a future sequence, a
+/// zero sequence, a non-question sequence, a wrong endpoint, or a pane author
+/// are all refused.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one scenario covers every refusal (seq 0/non-question/future/wrong-endpoint/pane-author) plus accept + idempotent retry
+async fn owner_answer_is_bound_to_the_approved_endpoint_and_pending_question() {
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let sender = pane("%1", "owner");
+    let endpoint = Participant::external("dots", "eng-1");
+    let console = Participant::console(sender.room.clone());
+    let request = store
+        .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input())
+        .await
+        .unwrap();
+    let attempt = request.attempt.as_ref().unwrap().id.clone();
+    store
+        .external_claim(&endpoint, &request.id, &attempt)
+        .await
+        .unwrap();
+    // A progress update (seq 1, NOT a question), then a question (seq 2).
+    store
+        .external_update(
+            &endpoint,
+            &request.id,
+            &attempt,
+            0,
+            "progress".into(),
+            Some("u1".into()),
+            false,
+        )
+        .await
+        .unwrap();
+    store
+        .external_update(
+            &endpoint,
+            &request.id,
+            &attempt,
+            1,
+            "q2".into(),
+            Some("q2".into()),
+            true,
+        )
+        .await
+        .unwrap();
+    // seq 0 is refused (no question at 0).
+    assert!(matches!(
+        store
+            .external_owner_answer(
+                &console,
+                &endpoint,
+                &request.id,
+                "a".into(),
+                0,
+                Some("k0".into())
+            )
+            .await,
+        Err(CollaborationError::Changed { .. })
+    ));
+    // A non-question sequence (the progress update at 1) is refused.
+    assert!(matches!(
+        store
+            .external_owner_answer(
+                &console,
+                &endpoint,
+                &request.id,
+                "a".into(),
+                1,
+                Some("k1".into())
+            )
+            .await,
+        Err(CollaborationError::Changed { .. })
+    ));
+    // A future sequence is refused.
+    assert!(matches!(
+        store
+            .external_owner_answer(
+                &console,
+                &endpoint,
+                &request.id,
+                "a".into(),
+                9,
+                Some("k9".into())
+            )
+            .await,
+        Err(CollaborationError::Changed { .. })
+    ));
+    // A different endpoint than the one assigned is refused.
+    let other = Participant::external("dots", "eng-OTHER");
+    assert!(matches!(
+        store
+            .external_owner_answer(
+                &console,
+                &other,
+                &request.id,
+                "a".into(),
+                2,
+                Some("ko".into())
+            )
+            .await,
+        Err(CollaborationError::NotParticipant(_))
+    ));
+    // Answering the pending question (seq 2) via the console relay, bound to the
+    // approved endpoint, appends the answer, records `answers`, and clears the
+    // nudge.
+    let answered = store
+        .external_owner_answer(
+            &console,
+            &endpoint,
+            &request.id,
+            "answer to q2".into(),
+            2,
+            Some("a2".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answered.updates.last().unwrap().answers, Some(2));
+    assert!(!answered.external_question_wake_owed());
+    // Idempotent retry of the same answer (same key) appends nothing.
+    let len_before = answered.updates.len();
+    let retry = store
+        .external_owner_answer(
+            &console,
+            &endpoint,
+            &request.id,
+            "answer to q2".into(),
+            2,
+            Some("a2".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        retry.updates.len(),
+        len_before,
+        "a keyed retry of the owner answer is idempotent"
+    );
+}
+
+/// Finding 3: a reader at cursor 0 that polled an empty feed and then had the
+/// first event age out must still be told to re-snapshot — an open assignment
+/// must never be hidden. Once anything has been trimmed (`floor_seq > 0`),
+/// cursor 0 reports `snapshot_needed`; a genuinely fresh feed (floor 0) does not.
+#[tokio::test]
+async fn cursor_zero_resnapshots_once_the_first_event_aged_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = CollaborationOptions {
+        path: Some(dir.path().join("mailbox.sqlite3")),
+        ..Default::default()
+    };
+    let store = CollaborationStore::load(options).await.unwrap();
+    let endpoint = Participant::external("dots", "eng-1");
+    // A fresh, never-trimmed feed at cursor 0 does NOT demand a re-snapshot.
+    let fresh = store.external_events(&endpoint, 0, 256).await.unwrap();
+    assert!(
+        !fresh.snapshot_needed,
+        "a fresh feed at cursor 0 is not stale"
+    );
+    // Dispatch one event, then age it out. The request stays open.
+    store
+        .external_dispatch(pane("%1", "owner"), endpoint.clone(), dispatch_input())
+        .await
+        .unwrap();
+    store
+        .prune_history(OffsetDateTime::now_utc() + time::Duration::days(1))
+        .await
+        .unwrap();
+    // A reader still at cursor 0 must re-snapshot: the first event aged out, so an
+    // empty return at cursor 0 would otherwise look like "nothing happened".
+    let after = store.external_events(&endpoint, 0, 256).await.unwrap();
+    assert!(
+        after.events.is_empty() && after.snapshot_needed,
+        "cursor 0 re-snapshots once the first event aged out, got {after:?}"
+    );
+}
+
+/// Finding 5: an external update and an owner answer that happen to share the
+/// same caller-supplied idempotency key string must NOT collide — they live in
+/// separate key namespaces. The update commits its key verbatim; the answer
+/// commits it `answer:`-prefixed, so neither blocks the other.
+#[tokio::test]
+async fn external_update_and_owner_answer_keys_do_not_share_a_namespace() {
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let sender = pane("%1", "owner");
+    let endpoint = Participant::external("dots", "eng-1");
+    let console = Participant::console(sender.room.clone());
+    let request = store
+        .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input())
+        .await
+        .unwrap();
+    let attempt = request.attempt.as_ref().unwrap().id.clone();
+    store
+        .external_claim(&endpoint, &request.id, &attempt)
+        .await
+        .unwrap();
+    // The endpoint posts a question under the key "shared".
+    store
+        .external_update(
+            &endpoint,
+            &request.id,
+            &attempt,
+            0,
+            "a question".into(),
+            Some("shared".into()),
+            true,
+        )
+        .await
+        .unwrap();
+    // The owner answers the question (seq 1) under the SAME key string "shared".
+    // Because the namespaces differ, this is accepted, not a conflict.
+    let answered = store
+        .external_owner_answer(
+            &console,
+            &endpoint,
+            &request.id,
+            "the answer".into(),
+            1,
+            Some("shared".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answered.updates.last().unwrap().body, "the answer");
+    assert_eq!(
+        answered.updates.last().unwrap().answers,
+        Some(1),
+        "the answer under a shared key string still commits in its own namespace"
+    );
 }

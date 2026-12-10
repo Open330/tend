@@ -467,6 +467,8 @@ mod tests {
                 body: "tests passed".into(),
                 at: time::OffsetDateTime::now_utc(),
                 key: None,
+                question: false,
+                answers: None,
             });
         update
             .reply

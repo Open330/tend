@@ -6092,7 +6092,11 @@ fn message_page(mut requests: Vec<CollaborationRequest>, args: &Value) -> Value 
 
 fn message_view(request: &CollaborationRequest, args: &Value) -> Value {
     if args.get("full").and_then(Value::as_bool).unwrap_or(false) {
-        return json!(request);
+        let mut value = json!(request);
+        // The full view serializes reply + late_replies directly; mark an
+        // external assignment's (untrusted) replies.
+        crate::collaboration_output::mark_external_replies(&mut value, request);
+        return value;
     }
     if let Some(after) = args.get("after_update").and_then(Value::as_u64) {
         return crate::collaboration_output::progress(request, after);
@@ -6106,9 +6110,15 @@ fn message_view(request: &CollaborationRequest, args: &Value) -> Value {
     crate::mcp_reply_ledger::compact_message(&mut value);
     if args.get("request_id").is_some() {
         if let Some(reply) = &request.reply {
-            value["reply"] = json!(reply);
+            // An exact read serializes the reply; route an external assignment's
+            // reply through the sanitizing/untrusted-marking renderer.
+            value["reply"] =
+                crate::collaboration_output::reply_value(reply, request.to.is_external());
         }
     }
+    // `message(include_body=true)` may have emitted late_replies verbatim; mark
+    // an external assignment's.
+    crate::collaboration_output::mark_external_replies(&mut value, request);
     value
 }
 
@@ -7383,6 +7393,55 @@ mod tests {
             message_view(&request, &json!({"full":true})),
             json!(request)
         );
+    }
+
+    #[test]
+    fn mcp_message_reads_mark_external_replies_untrusted() {
+        // Finding 4 (round 4): an MCP exact read and an include_body late-reply
+        // read must route an external assignment's replies through the sanitizing
+        // untrusted renderer — the listing had serialized them verbatim.
+        use tend::collaboration::CollaborationReply;
+        let mut request = crate::collaboration_output::fixture();
+        request.to = tend::collaboration::Participant::external("dots", "eng-1");
+        request.status = RequestStatus::Completed;
+        request.reply = Some(CollaborationReply {
+            submission: None,
+            operator_approval: None,
+            report: None,
+            status: RequestStatus::Completed,
+            body: "done\u{1b}[2Jwiped".into(),
+            artifacts: vec![],
+            at: time::OffsetDateTime::UNIX_EPOCH,
+        });
+        request.late_replies = vec![CollaborationReply {
+            submission: None,
+            operator_approval: None,
+            report: None,
+            status: RequestStatus::Completed,
+            body: "late\u{7}bell".into(),
+            artifacts: vec![],
+            at: time::OffsetDateTime::UNIX_EPOCH,
+        }];
+        // Exact read: reply is marked and sanitized.
+        let exact = message_view(&request, &json!({"request_id": request.id}));
+        assert_eq!(exact["reply"]["untrusted"], json!(true));
+        assert_eq!(exact["reply"]["source"], json!("external"));
+        assert!(!exact["reply"]["body"].as_str().unwrap().contains('\u{1b}'));
+        // include_body: late replies are marked and sanitized.
+        let bodied = message_view(
+            &request,
+            &json!({"request_id": request.id, "include_body": true}),
+        );
+        assert_eq!(bodied["late_replies"][0]["untrusted"], json!(true));
+        assert_eq!(bodied["late_replies"][0]["source"], json!("external"));
+        assert!(!bodied["late_replies"][0]["body"]
+            .as_str()
+            .unwrap()
+            .contains('\u{7}'));
+        // full view: both marked.
+        let full = message_view(&request, &json!({"full": true}));
+        assert_eq!(full["reply"]["untrusted"], json!(true));
+        assert_eq!(full["late_replies"][0]["untrusted"], json!(true));
     }
 
     #[test]

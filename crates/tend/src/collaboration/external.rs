@@ -308,12 +308,35 @@ impl MirrorFeed {
         }
     }
 
+    /// Age out events older than `cutoff`, dropping the contiguous old prefix
+    /// and advancing `floor_seq` past it, mirroring [`expire_feed_before`]. Then
+    /// re-apply the count cap. Only a prefix is removed, so the retained range
+    /// stays gap-free.
+    pub(super) fn expire_before(&mut self, cutoff: OffsetDateTime, cap: usize) {
+        // The first still-fresh event: everything before it is the old prefix.
+        let first_fresh = self.events.iter().position(|e| e.at >= cutoff);
+        let drop_upto = match first_fresh {
+            Some(0) => 0,
+            Some(idx) => idx,
+            None => self.events.len(),
+        };
+        if drop_upto > 0 {
+            if let Some(last_dropped) = self.events.get(drop_upto - 1) {
+                self.floor_seq = self.floor_seq.max(last_dropped.seq);
+            }
+            self.events.drain(0..drop_upto);
+        }
+        self.trim(cap);
+    }
+
     /// Read events after `after`, with the staleness signal, mirroring
     /// [`read_after`].
     pub(super) fn feed_after(&self, after: u64, limit: usize) -> ExternalFeed {
         let latest_seq = self.high_water.saturating_sub(1);
-        // A non-fresh cursor at or below the trimmed floor missed events.
-        let snapshot_needed = after > 0 && after < self.floor_seq;
+        // A cursor below the trimmed floor missed events — including a cursor of
+        // 0 once anything has been trimmed (`floor_seq > 0`). Mirrors
+        // [`read_after`].
+        let snapshot_needed = after < self.floor_seq;
         let oldest_retained = self
             .events
             .first()
@@ -431,33 +454,151 @@ fn trim_feed(transaction: &Connection, key: &str, cap: usize) -> rusqlite::Resul
     Ok(())
 }
 
-/// A durable record of a prior external update's idempotency key and the hash of
-/// the body it carried, so a retry can be recognised across restart and across
-/// the bounded in-memory update history.
+/// Age out every endpoint feed, deleting events older than `cutoff` and
+/// advancing each endpoint's durable `floor_seq` past them so a reader whose
+/// cursor fell behind is told to re-snapshot (`snapshot_needed`). Runs inside
+/// the caller's `transaction`, in the periodic prune, so a quiet feed below the
+/// count cap still does not retain events indefinitely when `retention_days` is
+/// enabled.
+///
+/// Only a contiguous **prefix** is ever removed, exactly like [`trim_feed`]:
+/// events are appended in sequence order with monotonically non-decreasing
+/// timestamps, so the aged-out events are the lowest sequences. The deletion
+/// boundary is the highest sequence below the first event at or after `cutoff`
+/// (or every event, if all are older), which guarantees no interior hole the
+/// floor could not describe. Returns the number of events deleted.
+pub(super) fn expire_feed_before(
+    transaction: &Connection,
+    cutoff: OffsetDateTime,
+) -> rusqlite::Result<usize> {
+    let cutoff_ns = i64::try_from(cutoff.unix_timestamp_nanos()).unwrap_or(i64::MAX);
+    // Each endpoint with at least one event older than the cutoff.
+    let keys: Vec<String> = {
+        let mut statement = transaction.prepare(
+            "SELECT DISTINCT endpoint_key FROM collaboration_external_events WHERE at_ns < ?1",
+        )?;
+        let rows = statement.query_map(params![cutoff_ns], |row| row.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut deleted = 0usize;
+    for key in keys {
+        // First sequence at or after the cutoff: everything strictly below it is
+        // the old prefix. If there is none, every event is old.
+        let first_fresh: Option<i64> = transaction
+            .query_row(
+                "SELECT MIN(seq) FROM collaboration_external_events
+                 WHERE endpoint_key = ?1 AND at_ns >= ?2",
+                params![key, cutoff_ns],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        // The new floor: the highest old sequence being removed.
+        let new_floor: Option<i64> = match first_fresh {
+            Some(first_fresh) => transaction
+                .query_row(
+                    "SELECT MAX(seq) FROM collaboration_external_events
+                     WHERE endpoint_key = ?1 AND seq < ?2",
+                    params![key, first_fresh],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten(),
+            None => transaction
+                .query_row(
+                    "SELECT MAX(seq) FROM collaboration_external_events WHERE endpoint_key = ?1",
+                    params![key],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten(),
+        };
+        let Some(new_floor) = new_floor else {
+            continue;
+        };
+        let removed = transaction.execute(
+            "DELETE FROM collaboration_external_events WHERE endpoint_key = ?1 AND seq <= ?2",
+            params![key, new_floor],
+        )?;
+        transaction.execute(
+            "UPDATE collaboration_external_cursors
+             SET floor_seq = MAX(floor_seq, ?2) WHERE endpoint_key = ?1",
+            params![key, new_floor],
+        )?;
+        deleted += removed;
+    }
+    Ok(deleted)
+}
+
+/// Namespace an owner-answer idempotency key so it cannot collide with an
+/// external-update key of the same caller-supplied string. External updates
+/// store their key verbatim; owner answers store it `answer:`-prefixed. The two
+/// operations therefore occupy separate key namespaces in the one durable table.
+pub(super) fn owner_answer_key(key: &str) -> String {
+    format!("answer:{key}")
+}
+
+/// A durable record of a prior external update's idempotency key and a
+/// fingerprint of the *full payload* it carried (body, question flag, recipient,
+/// attempt, generation), so a retry can be recognised across restart and across
+/// the bounded in-memory update history — and a reused key carrying a *different*
+/// payload is caught as a conflict rather than silently accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum UpdateKeyCheck {
     /// No prior update under this key: a fresh update, safe to record.
     Fresh,
-    /// A prior update under this key carried the same body: idempotent retry.
+    /// A prior update under this key carried the same full payload: an
+    /// idempotent retry.
     Duplicate,
-    /// A prior update under this key carried a different body: a conflict.
+    /// A prior update under this key carried a different payload: a conflict.
     Conflict,
 }
 
-/// Hash an update body for durable idempotency comparison. Stored, never the
-/// body itself (the body lives in the request's own history).
-pub(super) fn body_hash(body: &str) -> String {
-    use sha2::{Digest, Sha256};
-    format!("{:x}", Sha256::digest(body.as_bytes()))
+/// The payload fields that make two external updates the *same* update for
+/// idempotency: a retry must match all of them, or it is a conflict (a reused
+/// key with changed content) rather than a replay. Borrowed so the caller does
+/// not allocate just to fingerprint.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct UpdatePayload<'a> {
+    pub body: &'a str,
+    pub is_question: bool,
+    pub recipient_key: &'a str,
+    pub attempt_id: &'a str,
+    pub generation: u64,
 }
 
-/// Look up `key` for `request_id` on `endpoint` in the durable key table.
+/// Fingerprint the full update payload for durable idempotency comparison.
+/// Stored, never the fields themselves (the body lives in the request's own
+/// history). Any difference in body, question flag, recipient, attempt or
+/// generation changes the fingerprint, so a reused key with a changed payload is
+/// a [`UpdateKeyCheck::Conflict`], not a false replay.
+pub(super) fn payload_fingerprint(payload: UpdatePayload<'_>) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    // Length-prefix each field so no concatenation can collide across fields.
+    for field in [
+        payload.recipient_key,
+        payload.attempt_id,
+        if payload.is_question { "q" } else { "u" },
+        payload.body,
+    ] {
+        hasher.update((field.len() as u64).to_le_bytes());
+        hasher.update(field.as_bytes());
+    }
+    hasher.update(payload.generation.to_le_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+/// Look up `key` for `request_id` on `endpoint` in the durable key table. A
+/// stored fingerprint that matches the current payload is a `Duplicate` replay;
+/// a stored fingerprint that differs is a `Conflict` (the key was reused for a
+/// different update).
 pub(super) fn check_update_key(
     connection: &Connection,
     endpoint: &ExternalEndpoint,
     request_id: &str,
     key: &str,
-    body: &str,
+    payload: UpdatePayload<'_>,
 ) -> rusqlite::Result<UpdateKeyCheck> {
     let endpoint_key = endpoint_key(endpoint);
     let prior: Option<String> = connection
@@ -470,20 +611,21 @@ pub(super) fn check_update_key(
         .optional()?;
     Ok(match prior {
         None => UpdateKeyCheck::Fresh,
-        Some(hash) if hash == body_hash(body) => UpdateKeyCheck::Duplicate,
+        Some(hash) if hash == payload_fingerprint(payload) => UpdateKeyCheck::Duplicate,
         Some(_) => UpdateKeyCheck::Conflict,
     })
 }
 
-/// Record `key` → `body_hash` for `request_id` on `endpoint` inside the open
-/// `transaction`, in the same commit as the update it fences. `INSERT OR IGNORE`
-/// keeps the first write authoritative under a concurrent retry.
+/// Record `key` → payload fingerprint for `request_id` on `endpoint` inside the
+/// open `transaction`, in the same commit as the update it fences.
+/// `INSERT OR IGNORE` keeps the first write authoritative under a concurrent
+/// retry.
 pub(super) fn record_update_key(
     transaction: &Connection,
     endpoint: &ExternalEndpoint,
     request_id: &str,
     key: &str,
-    body: &str,
+    payload: UpdatePayload<'_>,
     at: OffsetDateTime,
 ) -> rusqlite::Result<()> {
     let endpoint_key = endpoint_key(endpoint);
@@ -492,7 +634,13 @@ pub(super) fn record_update_key(
         "INSERT OR IGNORE INTO collaboration_external_update_keys
              (endpoint_key, request_id, update_key, body_hash, at_ns)
          VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![endpoint_key, request_id, key, body_hash(body), at_ns],
+        params![
+            endpoint_key,
+            request_id,
+            key,
+            payload_fingerprint(payload),
+            at_ns
+        ],
     )?;
     Ok(())
 }
@@ -536,8 +684,12 @@ pub(super) fn read_after(
         .optional()?
         .unwrap_or((1, 0));
     let latest_seq = (next_seq - 1).max(0);
-    // A non-fresh cursor at or below the trimmed floor missed events: re-snapshot.
-    let snapshot_needed = after > 0 && after_i < floor_seq;
+    // A cursor below the trimmed floor missed events: re-snapshot. This includes
+    // a cursor of 0: once anything has been trimmed (`floor_seq > 0`) a reader at
+    // 0 can no longer assume an empty return means "nothing happened" — an open
+    // assignment's first event may have aged out. A feed that has never trimmed
+    // has `floor_seq == 0`, so a genuinely fresh reader never re-snapshots.
+    let snapshot_needed = after_i < floor_seq;
     let lowest_live: Option<i64> = connection
         .query_row(
             "SELECT MIN(seq) FROM collaboration_external_events WHERE endpoint_key = ?1",
@@ -580,59 +732,4 @@ pub(super) fn read_after(
         oldest_retained: u64::try_from(oldest_retained).unwrap_or(0),
         latest_seq: u64::try_from(latest_seq).unwrap_or(0),
     })
-}
-
-/// Migrate an existing `collaboration_external_cursors` from the first-revision
-/// `oldest_retained` column (lowest seq still retained) to the `floor_seq`
-/// low-water column (highest seq trimmed). Idempotent: on a fresh database
-/// `CREATE_TABLE_SQL` already made `floor_seq`, so this adds the column only when
-/// the legacy one is present, carries the floor conservatively (a cursor below
-/// `oldest_retained - 1` re-snapshots exactly as before), and drops the dead
-/// column so the schema matches a fresh install.
-pub(super) fn migrate_cursor_floor(connection: &Connection) -> rusqlite::Result<()> {
-    let has_floor = column_exists(connection, "collaboration_external_cursors", "floor_seq")?;
-    let has_oldest = column_exists(
-        connection,
-        "collaboration_external_cursors",
-        "oldest_retained",
-    )?;
-    if has_floor && !has_oldest {
-        return Ok(()); // Fresh schema: nothing to migrate.
-    }
-    if !has_floor {
-        connection.execute(
-            "ALTER TABLE collaboration_external_cursors ADD COLUMN floor_seq INTEGER NOT NULL DEFAULT 0",
-            [],
-        )?;
-    }
-    if has_oldest {
-        // Old semantics: oldest_retained was the lowest live seq, so everything
-        // below it had been dropped. The equivalent floor (highest trimmed) is
-        // oldest_retained - 1, clamped at 0.
-        connection.execute(
-            "UPDATE collaboration_external_cursors
-             SET floor_seq = MAX(floor_seq, MAX(oldest_retained - 1, 0))",
-            [],
-        )?;
-        // SQLite can drop a column (3.35+); if the build is older this is a
-        // no-op failure we swallow — the dead column is harmless, floor_seq is
-        // authoritative either way.
-        let _ = connection.execute(
-            "ALTER TABLE collaboration_external_cursors DROP COLUMN oldest_retained",
-            [],
-        );
-    }
-    Ok(())
-}
-
-fn column_exists(connection: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
-    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
-    let mut rows = statement.query([])?;
-    while let Some(row) = rows.next()? {
-        let name: String = row.get(1)?;
-        if name == column {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
