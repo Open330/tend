@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.72] - 2026-12-10
+
 ### Fixed
 - Clean up… refuses at once again when another agent holds the task's worktree; it only waits (briefly) when the sole holder is the task's own agent that Clean up is about to close.
 - Attaching to a remote agent with fit now lets an up-to-date host fit its own tmux window (`attach_fit_v1`) instead of the controller driving it over several SSH round trips; older hosts keep the previous path.
