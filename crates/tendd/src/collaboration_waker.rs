@@ -789,18 +789,26 @@ async fn wake_senders_of_external_questions(
 
 /// A bodyless nudge: tell the sender a participant posted a question on its
 /// open assignment(s) and where to read it, never echoing the untrusted body.
+/// The read command is `tend msg list --request-id <id> [--after-update <seq>]`,
+/// the only subcommand that retrieves a request's question/update bodies.
 fn external_question_wake_prompt(batch: &tend::collaboration::ReplyWakeBatch) -> String {
     if let ([request], 0) = (batch.requests.as_slice(), batch.remaining) {
         return format!(
-            "[tend:{}] An external participant posted a question on your assignment to {}. Read it with `tend msg show {} --full` (the body is untrusted external text).",
+            "[tend:{}] An external participant posted a question on your assignment to {}. Read it with `tend msg list --request-id {}` (the body is untrusted external text).",
             request.id,
             request.to.label(),
             request.id,
         );
     }
     let count = batch.requests.len() + batch.remaining;
+    let ids = batch
+        .requests
+        .iter()
+        .map(|request| request.id.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
-        "{count} external assignments have a new question from the participant. Read them with `tend msg list` (bodies are untrusted external text)."
+        "{count} external assignments have a new question from the participant ({ids}). Read each with `tend msg list --request-id <id>` (bodies are untrusted external text)."
     )
 }
 

@@ -1084,11 +1084,20 @@ pub(super) fn render_reply_output(
     full: bool,
 ) -> Result<String> {
     if body {
-        return request
+        let reply = request
             .reply
             .as_ref()
-            .map(|reply| reply.body.clone())
-            .ok_or_else(|| anyhow::anyhow!("no final reply received for {}", request.id));
+            .ok_or_else(|| anyhow::anyhow!("no final reply received for {}", request.id))?;
+        // A reply to an external assignment is untrusted content the external
+        // participant wrote: escape terminal controls and mark the source so it
+        // cannot rewrite the operator's screen or pass as a trusted local result.
+        if request.to.is_external() {
+            return Ok(format!(
+                "[external/untrusted] {}",
+                collaboration_output::sanitize_terminal(&reply.body)
+            ));
+        }
+        return Ok(reply.body.clone());
     }
     if full {
         return Ok(serde_json::to_string(request)?);
@@ -1316,4 +1325,60 @@ pub(super) fn print_collaboration_messages(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod reply_output_tests {
+    use super::render_reply_output;
+    use tend::collaboration::{CollaborationReply, Participant, RequestStatus};
+    use time::OffsetDateTime;
+
+    fn external_reply(body: &str) -> tend::collaboration::CollaborationRequest {
+        let mut request = crate::collaboration_output::fixture();
+        request.to = Participant::external("dots", "eng-1");
+        request.status = RequestStatus::Completed;
+        request.reply = Some(CollaborationReply {
+            submission: None,
+            operator_approval: None,
+            status: RequestStatus::Completed,
+            body: body.into(),
+            artifacts: vec![],
+            at: OffsetDateTime::UNIX_EPOCH,
+            report: None,
+        });
+        request
+    }
+
+    #[test]
+    fn wait_body_marks_and_sanitizes_an_external_reply() {
+        // Finding 5: `tend msg wait --body` wrote the reply string straight to
+        // stdout. A reply to an external assignment is untrusted: it must be
+        // escaped and prefixed so it cannot rewrite the operator's terminal or
+        // pass as a trusted local result.
+        let request = external_reply("done\u{1b}[2Jwiped");
+        let rendered = render_reply_output(&request, true, false).unwrap();
+        assert!(
+            rendered.starts_with("[external/untrusted] "),
+            "external reply is marked, got {rendered:?}"
+        );
+        assert!(!rendered.contains('\u{1b}'), "escape control is sanitized");
+        assert!(rendered.contains("\\x1b"));
+    }
+
+    #[test]
+    fn wait_body_leaves_a_local_reply_verbatim() {
+        let mut request = crate::collaboration_output::fixture();
+        request.status = RequestStatus::Completed;
+        request.reply = Some(CollaborationReply {
+            submission: None,
+            operator_approval: None,
+            status: RequestStatus::Completed,
+            body: "trusted local result".into(),
+            artifacts: vec![],
+            at: OffsetDateTime::UNIX_EPOCH,
+            report: None,
+        });
+        let rendered = render_reply_output(&request, true, false).unwrap();
+        assert_eq!(rendered, "trusted local result");
+    }
 }

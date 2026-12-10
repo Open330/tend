@@ -301,8 +301,14 @@ pub(crate) fn delivery_diagnostics(request: &CollaborationRequest) -> Value {
 pub(crate) fn outcome(request: &CollaborationRequest) -> Value {
     let mut value = receipt(request);
     value["delivery_diagnostics"] = delivery_diagnostics(request);
+    // A reply (or late reply) to an EXTERNAL assignment was authored by the
+    // external participant, so its body is untrusted content Tend never typed:
+    // sanitize terminal control characters and flag the source, exactly as the
+    // update projection does, so a CLI or MCP reader does not mistake it for a
+    // trusted local result or let it rewrite the operator's screen.
+    let external = request.to.is_external();
     if let Some(reply) = &request.reply {
-        value["reply"] = json!(reply);
+        value["reply"] = reply_value(reply, external);
         if reply.operator_approval.is_some() {
             value["approval_scope"] =
                 json!({ "body": request.body, "parent_request_id": request.parent_request_id });
@@ -312,10 +318,26 @@ pub(crate) fn outcome(request: &CollaborationRequest) -> Value {
         value["interruption"] = json!(interruption);
     }
     if !request.late_replies.is_empty() {
-        value["late_replies"] = json!(request.late_replies);
+        value["late_replies"] = json!(request
+            .late_replies
+            .iter()
+            .map(|reply| reply_value(reply, external))
+            .collect::<Vec<_>>());
     }
     if request.peer_interrupted() {
         value["reason"] = json!("peer_interrupted");
+    }
+    value
+}
+
+/// Project a reply to JSON, sanitizing its body and marking it
+/// `untrusted`/`source: external` when it came from an external participant.
+fn reply_value(reply: &tend::collaboration::CollaborationReply, external: bool) -> Value {
+    let mut value = json!(reply);
+    if external {
+        value["body"] = json!(sanitize_terminal(&reply.body));
+        value["untrusted"] = json!(true);
+        value["source"] = json!("external");
     }
     value
 }
@@ -1172,5 +1194,66 @@ mod short_call_tests {
                 assert_eq!(compact[key], threaded[key]);
             }
         }
+    }
+
+    #[test]
+    fn external_reply_and_late_reply_are_sanitized_and_marked_untrusted() {
+        use tend::collaboration::CollaborationReply;
+        use time::OffsetDateTime;
+        // Finding 5: a reply (or late reply) to an EXTERNAL assignment was
+        // authored by the external participant, so the shared outcome
+        // projection must escape terminal controls and mark the source so a
+        // CLI/MCP reader never mistakes it for a trusted local result.
+        let mut request = fixture();
+        request.to = tend::collaboration::Participant::external("dots", "eng-1");
+        request.status = RequestStatus::Completed;
+        let evil = "done\u{1b}[2Jcleared";
+        request.reply = Some(CollaborationReply {
+            submission: None,
+            operator_approval: None,
+            status: RequestStatus::Completed,
+            body: evil.into(),
+            artifacts: vec![],
+            at: OffsetDateTime::UNIX_EPOCH,
+            report: None,
+        });
+        request.late_replies = vec![CollaborationReply {
+            submission: None,
+            operator_approval: None,
+            status: RequestStatus::Completed,
+            body: "late\u{7}bell".into(),
+            artifacts: vec![],
+            at: OffsetDateTime::UNIX_EPOCH,
+            report: None,
+        }];
+        let value = outcome(&request);
+        assert_eq!(value["reply"]["untrusted"], json!(true));
+        assert_eq!(value["reply"]["source"], json!("external"));
+        // The escape sequence is rendered visible, not passed through raw.
+        let body = value["reply"]["body"].as_str().unwrap();
+        assert!(!body.contains('\u{1b}'), "escape control must be escaped");
+        assert!(body.contains("\\x1b"), "control shown as visible escape");
+        assert_eq!(value["late_replies"][0]["untrusted"], json!(true));
+        assert_eq!(value["late_replies"][0]["source"], json!("external"));
+        assert!(!value["late_replies"][0]["body"]
+            .as_str()
+            .unwrap()
+            .contains('\u{7}'));
+
+        // A reply to a LOCAL (pane) assignment carries no untrusted marker.
+        let mut local = fixture();
+        local.status = RequestStatus::Completed;
+        local.reply = Some(CollaborationReply {
+            submission: None,
+            operator_approval: None,
+            status: RequestStatus::Completed,
+            body: "trusted local result".into(),
+            artifacts: vec![],
+            at: OffsetDateTime::UNIX_EPOCH,
+            report: None,
+        });
+        let local_value = outcome(&local);
+        assert!(local_value["reply"].get("untrusted").is_none());
+        assert!(local_value["reply"].get("source").is_none());
     }
 }
