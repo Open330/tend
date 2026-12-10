@@ -5314,6 +5314,7 @@ fn new_request_from_args(
         links: string_array(args, "links"),
         withdraw_reply_wakes: request_id_array(args, "withdraw_reply_wakes")?.unwrap_or_default(),
         recipient_slot: None,
+        external_expires_at: None,
         user_authorized: match args.get("user_authorized") {
             None => false,
             Some(Value::Bool(authorized)) => *authorized,

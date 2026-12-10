@@ -1432,6 +1432,7 @@ async fn run_watch_collaboration_broadcast(
             links: Vec::new(),
             withdraw_reply_wakes: Vec::new(),
             recipient_slot: None,
+            external_expires_at: None,
         };
         let outcome = client
             .collaboration_send_view(
@@ -1509,6 +1510,7 @@ async fn run_watch_collaboration_single(
                 links: Vec::new(),
                 withdraw_reply_wakes: Vec::new(),
                 recipient_slot: None,
+                external_expires_at: None,
             };
             match client
                 .collaboration_send_view(

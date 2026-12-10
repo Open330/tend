@@ -2547,3 +2547,158 @@ async fn closing_an_endpoint_feeds_the_in_memory_mirror() {
         "close_external_endpoint feeds the in-memory mirror: {kinds:?}"
     );
 }
+
+/// Round 8, finding 2: a *progress* update (not only a question) that cannot fit
+/// within the caps after evicting every evictable entry is refused with
+/// `HistoryFull`; the persisted history never exceeds either cap. Four pending
+/// 8 KiB questions fill the byte cap exactly (32 KiB); a further one-byte
+/// progress update would leave 32,769 bytes, which is over cap and cannot be made
+/// to fit (the four questions are pending and protected), so it is refused and
+/// nothing is recorded.
+#[tokio::test]
+async fn retention_refuses_a_progress_update_that_cannot_fit() {
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let sender = pane("%1", "owner");
+    let endpoint = Participant::external("dots", "eng-1");
+    let request = store
+        .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input(), None)
+        .await
+        .unwrap();
+    let attempt = request.attempt.as_ref().unwrap().id.clone();
+    store
+        .external_claim(&endpoint, &request.id, &attempt, None)
+        .await
+        .unwrap();
+
+    // Four pending 8 KiB questions = exactly the 32 KiB byte cap.
+    let big = "x".repeat(8 * 1024);
+    for i in 0..4u64 {
+        let gen = store.row_for_test(&request.id).await.unwrap().generation();
+        store
+            .external_update(
+                &endpoint,
+                &request.id,
+                &attempt,
+                gen,
+                big.clone(),
+                Some(format!("q{i}")),
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let gen = store.row_for_test(&request.id).await.unwrap().generation();
+
+    // A one-byte PROGRESS update (not a question) cannot fit: the only entries
+    // are pending questions (protected) and this just-appended one, so eviction
+    // frees nothing. It is refused rather than committed over the byte cap.
+    assert!(
+        matches!(
+            store
+                .external_update(
+                    &endpoint,
+                    &request.id,
+                    &attempt,
+                    gen,
+                    "z".into(),
+                    Some("p-overflow".into()),
+                    false,
+                    None,
+                )
+                .await,
+            Err(CollaborationError::HistoryFull)
+        ),
+        "a progress update that cannot fit is refused"
+    );
+
+    // Nothing was recorded, and the persisted history is within both caps.
+    let row = store.row_for_test(&request.id).await.unwrap();
+    assert_eq!(row.generation(), gen, "the refused progress left no trace");
+    assert!(
+        row.updates.len() <= 32,
+        "count cap held: {}",
+        row.updates.len()
+    );
+    let bytes: usize = row.updates.iter().map(|u| u.body.len()).sum();
+    assert!(bytes <= 32768, "byte cap held: {bytes}");
+}
+
+/// Round 8, finding 1: the engagement deadline is rechecked UNDER the store
+/// transaction lock at the persistence boundary, so a write whose deadline fell
+/// between the first check and the durable write is refused. This exercises the
+/// boundary directly: a dispatch/update with an `expires_at` already in the past
+/// is refused by the under-lock check in `create`/`commit_request_rows_keyed`
+/// (not only the entry check), and nothing is persisted.
+#[tokio::test]
+async fn external_writes_recheck_expiry_at_the_persistence_boundary() {
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let sender = pane("%1", "owner");
+    let endpoint = Participant::external("dots", "eng-1");
+    let future = OffsetDateTime::now_utc() + time::Duration::hours(1);
+
+    // Dispatch inside the window so there is a live request to write against.
+    let request = store
+        .external_dispatch(
+            sender.clone(),
+            endpoint.clone(),
+            dispatch_input(),
+            Some(future),
+        )
+        .await
+        .unwrap();
+    let attempt = request.attempt.as_ref().unwrap().id.clone();
+    store
+        .external_claim(&endpoint, &request.id, &attempt, Some(future))
+        .await
+        .unwrap();
+
+    // A dispatch whose deadline is already past is refused under the lock in
+    // `create` (the deadline is threaded via NewRequest, not a pre-lock check),
+    // and no second request row is created.
+    let before = store.open_count_for_test().await;
+    assert!(matches!(
+        store
+            .external_dispatch(
+                sender.clone(),
+                endpoint.clone(),
+                {
+                    let mut i = dispatch_input();
+                    i.task_contract.as_mut().unwrap().task_id = "T-expired".into();
+                    i
+                },
+                Some(OffsetDateTime::now_utc() - time::Duration::seconds(1)),
+            )
+            .await,
+        Err(CollaborationError::EndpointExpired(_))
+    ));
+    assert_eq!(
+        store.open_count_for_test().await,
+        before,
+        "the expired dispatch created no row"
+    );
+
+    // An update whose deadline is already past is refused; the generation does
+    // not advance, so nothing was persisted at the write boundary.
+    let gen = store.row_for_test(&request.id).await.unwrap().generation();
+    assert!(matches!(
+        store
+            .external_update(
+                &endpoint,
+                &request.id,
+                &attempt,
+                gen,
+                "late".into(),
+                Some("u-late".into()),
+                false,
+                Some(OffsetDateTime::now_utc() - time::Duration::seconds(1)),
+            )
+            .await,
+        Err(CollaborationError::EndpointExpired(_))
+    ));
+    assert_eq!(
+        store.row_for_test(&request.id).await.unwrap().generation(),
+        gen,
+        "the expired update persisted nothing"
+    );
+}
