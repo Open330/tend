@@ -1034,7 +1034,7 @@ fn build_collaboration_audit(cfg: &Config) -> Arc<CollaborationAuditLog> {
 }
 
 // WS-F: snapshot
-/// Automatic workspace snapshots (`[snapshot]`, on by default every 15
+/// Automatic workspace snapshots (`[snapshot]`, on by default every 5
 /// minutes). The first one waits a full interval: right after a reboot the
 /// multiplexer is empty or half rebuilt, and that is the workspace nobody
 /// wants as the newest snapshot. `tend snapshot --auto` itself skips an
@@ -1058,17 +1058,22 @@ fn spawn_mux_snapshot_task(
                 _ = ticks.tick() => {}
                 _ = shutdown.recv() => break,
             }
-            match control.auto(keep).await {
+            let outcome = control.auto(keep).await;
+            // A server the snapshot could not read is worth a warning even
+            // when another server's snapshot was written.
+            if let Ok(outcome) = &outcome {
+                if let Some(detail) = outcome["message"].as_str().filter(|_| {
+                    outcome["failed"]
+                        .as_array()
+                        .is_some_and(|failed| !failed.is_empty())
+                }) {
+                    tracing::warn!(detail, "automatic snapshot missed a server");
+                }
+            }
+            match outcome {
                 Ok(outcome) if outcome["skipped"].as_bool() == Some(true) => {
                     let reason = outcome["reason"].as_str().unwrap_or("skipped");
-                    if reason == "ambiguous_server" {
-                        tracing::warn!(
-                            detail = outcome["message"].as_str().unwrap_or_default(),
-                            "automatic snapshot skipped"
-                        );
-                    } else {
-                        tracing::debug!(reason, "automatic snapshot skipped");
-                    }
+                    tracing::debug!(reason, "automatic snapshot skipped");
                 }
                 Ok(outcome) => tracing::debug!(
                     id = outcome["id"].as_str().unwrap_or_default(),
