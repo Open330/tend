@@ -55,6 +55,19 @@ struct RootView: View {
         // Write the conversation out before the system may end the app.
         .onChange(of: phase) { _, now in
             if now != .active { Task { await store.saveNow() } }
+            #if os(iOS)
+            store.onScreen = now == .active
+            #endif
         }
+        #if os(macOS)
+        // Polls slow down while no window shows (hidden, covered, the
+        // screen locked) and speed up as soon as one does.
+        .task {
+            while !Task.isCancelled {
+                store.onScreen = NSApplication.shared.windows.contains { $0.isVisible && $0.occlusionState.contains(.visible) }
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+        #endif
     }
 }

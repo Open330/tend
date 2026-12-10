@@ -23,6 +23,66 @@ struct Draft: Hashable, Sendable {
     var isEmpty: Bool { text.isEmpty && files.isEmpty }
 }
 
+/// One room's draft, each part observed on its own: typing redraws the
+/// field, not the room that only asks who the draft is for.
+@MainActor
+@Observable
+final class DraftEntry {
+    var exists = false
+    var text = ""
+    var files: [AttachedFile] = []
+    var replyTo: String?
+
+    var draft: Draft? {
+        get { exists ? Draft(text: text, files: files, replyTo: replyTo) : nil }
+        set {
+            let new = newValue ?? Draft()
+            if exists != (newValue != nil) { exists = newValue != nil }
+            if text != new.text { text = new.text }
+            if files != new.files { files = new.files }
+            if replyTo != new.replyTo { replyTo = new.replyTo }
+        }
+    }
+    var hasContent: Bool { exists && !(text.isEmpty && files.isEmpty) }
+}
+
+/// Every room's draft, read and written like a dictionary.
+@MainActor
+struct Drafts {
+    fileprivate let book: DraftBook
+
+    subscript(key: String) -> Draft? {
+        get { book.entry(key).draft }
+        nonmutating set { book.entry(key).draft = newValue }
+    }
+
+    subscript(key: String, default value: @autoclosure () -> Draft) -> Draft {
+        get { book.entry(key).draft ?? value() }
+        nonmutating set { book.entry(key).draft = newValue }
+    }
+
+    /// One room's entry, to observe a single part of it.
+    func entry(_ key: String) -> DraftEntry { book.entry(key) }
+
+    var isEmpty: Bool { book.entries.values.allSatisfy { !$0.exists } }
+
+    func removeAll() { for entry in book.entries.values { entry.draft = nil } }
+}
+
+@MainActor
+final class DraftBook {
+    fileprivate var entries: [String: DraftEntry] = [:]
+
+    /// Made on first read, so a view that asks before anything is typed
+    /// still sees what is typed later.
+    func entry(_ key: String) -> DraftEntry {
+        if let entry = entries[key] { return entry }
+        let entry = DraftEntry()
+        entries[key] = entry
+        return entry
+    }
+}
+
 /// A small text file attached to a message; it goes out inline, in a
 /// fenced block, since helpers take text.
 struct AttachedFile: Hashable, Identifiable, Sendable {
@@ -48,6 +108,16 @@ private final class HelperEntry {
     var value: Helper
 
     init(_ value: Helper) { self.value = value }
+}
+
+/// Who is in one room: views that show a room observe it alone, not the
+/// whole fleet (and each member through its HelperEntry).
+@MainActor
+@Observable
+private final class RoomEntry {
+    var members: [String]
+
+    init(_ members: [String]) { self.members = members }
 }
 
 @MainActor
@@ -84,6 +154,7 @@ final class ChatStore {
             threads = nil
             newsCache = nil
             scheduleSave()
+            if !stamping { refreshList() }
         }
     }
     @ObservationIgnored private var stamping = false
@@ -147,13 +218,14 @@ final class ChatStore {
     /// so only that draft being sent, or cancelled, lets it go: answering a
     /// card or moving between rooms (in any window) leaves it as it is.
     var replyTarget: String? {
-        get { drafts[Self.tendDraft]?.replyTo }
+        get { let entry = drafts.entry(Self.tendDraft); return entry.exists ? entry.replyTo : nil }
         set { drafts[Self.tendDraft, default: Draft()].replyTo = newValue }
     }
     static let tendDraft = "tend"
     /// What was typed (and attached) in each room's field and not sent:
     /// kept when you move to another room and back.
-    var drafts: [String: Draft] = [:]
+    var drafts: Drafts { Drafts(book: draftBook) }
+    @ObservationIgnored private let draftBook = DraftBook()
     /// The person is typing in the main composer: Tend looks down at it.
     var composing = false
     /// One line about something that went wrong, shown over the composer.
@@ -169,8 +241,26 @@ final class ChatStore {
         didSet { updateHelperEntries() }
     }
     private var helperEntries: [String: HelperEntry] = [:]
+    /// Set only when a room comes or goes; a room's members change inside
+    /// its entry.
+    private var roomEntries: [String: RoomEntry] = [:]
+
+    private func updateRoomEntries() {
+        var byRoom: [String: [String]] = [:]
+        for helper in byID.values { byRoom[helper.roomID, default: []].append(helper.id) }
+        for key in byRoom.keys { byRoom[key]?.sort() }
+        if byRoom.count != roomEntries.count || byRoom.keys.contains(where: { roomEntries[$0] == nil }) {
+            roomEntries = Dictionary(uniqueKeysWithValues: byRoom.map { id, members in
+                (id, roomEntries[id] ?? RoomEntry(members))
+            })
+        }
+        for (id, members) in byRoom {
+            if let entry = roomEntries[id], entry.members != members { entry.members = members }
+        }
+    }
 
     private func updateHelperEntries() {
+        defer { updateRoomEntries() }
         if byID.count != helperEntries.count || byID.keys.contains(where: { helperEntries[$0] == nil }) {
             helperEntries = Dictionary(uniqueKeysWithValues: byID.map { id, helper in
                 (id, helperEntries[id] ?? HelperEntry(helper))
@@ -204,17 +294,48 @@ final class ChatStore {
 
     /// The rooms the chat shows (sessions not on a hidden computer).
     var rooms: [String] {
-        let shown = Set(helpers.map(\.roomID))
-        return roomOrder.filter { shown.contains($0) }
+        let entries = roomEntries
+        let hidden = prefs.hiddenComputers
+        return roomOrder.filter { entries[$0] != nil && !hidden.contains(Self.host(ofRoom: $0)) }
+    }
+
+    /// The list's sections and order, kept and replaced only when they
+    /// change: the list then is not redrawn for news that moves nothing
+    /// (each row follows its own room).
+    struct RoomListModel: Equatable {
+        /// Tend, the rooms that need you, then the others, latest news first.
+        var order: [String] = ["tend"]
+        var waiting: Set<String> = []
+        /// Rooms whose name is used on another computer too.
+        var namedTwice: Set<String> = []
+    }
+    private(set) var listModel = RoomListModel()
+    private struct ListShape: Equatable {
+        let id: String, room: String, needsYou: Bool, session: String?, handle: String, pane: String?
+    }
+    @ObservationIgnored private var listShape: [ListShape] = []
+
+    /// Works the list out again (after the fleet, the messages or the
+    /// settings change).
+    func refreshList() {
+        let crews = crews
+        let order = RoomList.order(store: self, crews: crews)
+        let names = RoomList.namesUsedTwice(crews)
+        let model = RoomListModel(
+            order: order,
+            waiting: Set(crews.values.filter { $0.waiting > 0 }.map(\.id)),
+            namedTwice: Set(crews.values.filter { names.contains($0.name) }.map(\.id))
+        )
+        if model != listModel { listModel = model }
     }
 
     /// Every room shown, by id.
     var crews: [String: Crew] { Crew.group(helpers, letters: prefs.avatars == .letters) }
 
     func crew(_ id: String) -> Crew? {
-        guard id != ChatHome.tend else { return nil }
-        let members = helpers.filter { $0.roomID == id }
-        guard !members.isEmpty else { return nil }
+        guard id != ChatHome.tend, let ids = roomEntries[id]?.members else { return nil }
+        let members = ids.compactMap { helper($0) }
+        guard let first = members.first, !prefs.hiddenComputers.contains(first.host) else { return nil }
         return Crew.group(members, letters: prefs.avatars == .letters)[id]
     }
 
@@ -295,7 +416,9 @@ final class ChatStore {
     var news: [String: RoomNews] {
         // Read what it depends on even when cached, so every view that
         // asks is refreshed when any of it changes.
-        _ = messages; _ = readMarks; _ = readFloor; _ = roomOf; _ = rawHelpers
+        // (Not the helpers: a message's room comes from roomOf, which
+        // every helper is in once seen.)
+        _ = messages; _ = readMarks; _ = readFloor; _ = roomOf
         let filter = mainFilter
         if let newsCache, newsFilter == filter { return newsCache }
         let main = Set(mainMessages.map(\.id))
@@ -348,17 +471,21 @@ final class ChatStore {
     /// lead. A draft whose helper has left goes nowhere until you pick
     /// again: it was written for that one.
     func target(in crew: Crew) -> Helper? {
-        if let picked = drafts[crew.id]?.replyTo {
+        // Who it is for first; whether anything is written only matters
+        // once that helper has left.
+        let draft = drafts.entry(crew.id)
+        if draft.exists, let picked = draft.replyTo {
             if let helper = crew.members.first(where: { $0.id == picked }) { return helper }
-            if drafts[crew.id]?.isEmpty == false { return nil }
+            if draft.hasContent { return nil }
         }
         return crew.lead
     }
 
     /// The draft in this room was written for a helper that has left.
     func targetLeft(in crew: Crew) -> Bool {
-        guard let draft = drafts[crew.id], !draft.isEmpty, let picked = draft.replyTo else { return false }
-        return !crew.members.contains { $0.id == picked }
+        let draft = drafts.entry(crew.id)
+        guard draft.exists, let picked = draft.replyTo, !crew.members.contains(where: { $0.id == picked }) else { return false }
+        return draft.hasContent
     }
 
     func pick(_ helperID: String, in crewID: String) {
@@ -449,6 +576,7 @@ final class ChatStore {
         if source == .demo, let fleet = DemoFleet(restoring: saved.demo) { demo = fleet }
         resumed = true
         loaded = true
+        refreshList()
         return true
     }
 
@@ -591,7 +719,15 @@ final class ChatStore {
             while !Task.isCancelled {
                 await self?.poll(first: first)
                 first = false
-                try? await Task.sleep(for: .seconds(self?.prefs.pollSeconds ?? 4))
+                // Waits in steps, so coming back on screen polls soon.
+                var waited = 0.0
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(1))
+                    waited += 1
+                    guard let self else { return }
+                    let every = self.onScreen ? self.prefs.pollSeconds : max(self.prefs.pollSeconds, 15)
+                    if waited >= every { break }
+                }
             }
         }
     }
@@ -615,6 +751,9 @@ final class ChatStore {
         allComputers = []
         rawHelpers = []
         roomOrder = []
+        listShape = []
+        lastFleetData = nil
+        lastFleetApplied = nil
         roomOf = [:]
         receivedPulse = [:]
         byID = [:]
@@ -625,7 +764,7 @@ final class ChatStore {
         screens = [:]
         sentTexts = [:]
         // Unsent text and files belong to the place they were written for.
-        drafts = [:]
+        drafts.removeAll()
         problem = nil
         loaded = false
         resumed = false
@@ -641,7 +780,17 @@ final class ChatStore {
     private func poll(first: Bool) async {
         guard let client else { return }
         do {
-            let fleet = try await client.fleet()
+            // The same bytes are skipped, but not for long: "finished"
+            // turns back to idle with time alone.
+            let recent = lastFleetApplied.map { Date().timeIntervalSince($0) < 30 } ?? false
+            let (fetched, data) = try await client.fleet(unlessSameAs: first || !recent ? nil : lastFleetData)
+            lastFleetData = data
+            if fetched != nil { lastFleetApplied = Date() }
+            guard let fleet = fetched else {
+                if problem != nil, problem == lastPollProblem { problem = nil }
+                lastPollProblem = nil
+                return
+            }
             if resumed {
                 apply(fleet, first: false, stagger: true, resumedNow: true)
             } else {
@@ -666,6 +815,12 @@ final class ChatStore {
     #endif
 
     private var lastPollProblem: String?
+    /// The last fleet as it came: an identical one is not decoded again.
+    @ObservationIgnored private var lastFleetData: Data?
+    @ObservationIgnored private var lastFleetApplied: Date?
+    /// A window of the app is on screen (or, on iOS, the app is in front):
+    /// polls come every pollSeconds, otherwise every 15 s at most.
+    @ObservationIgnored var onScreen = true
 
     /// `resumedNow`: the first look after picking the chat up from the
     /// archive; what changed meanwhile goes under a "New" line.
@@ -685,6 +840,13 @@ final class ChatStore {
             // The first room each was seen in: where its older lines belong.
             for helper in newHelpers where roomOf[helper.id] == nil { roomOf[helper.id] = helper.roomID }
             orderRooms()
+            // The list moves only with who is in which room, who needs
+            // you and names: not with every summary or timestamp.
+            let shape = newHelpers.map { ListShape(id: $0.id, room: $0.roomID, needsYou: $0.state == .needsYou, session: $0.session, handle: $0.handle, pane: $0.pane) }
+            if shape != listShape {
+                listShape = shape
+                refreshList()
+            }
         }
         resumed = false
         var fresh: [ChatMessage] = []

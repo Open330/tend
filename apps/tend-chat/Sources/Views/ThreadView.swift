@@ -20,6 +20,9 @@ struct CrewRoom: View {
     @Environment(ChatStore.self) private var store
 
     var body: some View {
+        #if os(macOS)
+        let _ = ChatPerformanceBench.count("CrewRoom.body")
+        #endif
         let crew = store.crew(crewID)
         let look = crew?.look ?? .seeded(crewID)
         let target = crew.flatMap { store.target(in: $0) }
@@ -121,6 +124,9 @@ struct CrewCard: View {
     @State private var open: String?
 
     var body: some View {
+        #if os(macOS)
+        let _ = ChatPerformanceBench.count("ThreadView123.body")
+        #endif
         let tint = Theme.tint(crew.look)
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
@@ -184,6 +190,9 @@ struct SummaryCard: View {
     @State private var open = false
 
     var body: some View {
+        #if os(macOS)
+        let _ = ChatPerformanceBench.count("ThreadView186.body")
+        #endif
         let tint = Theme.tint(helper.look)
         Button {
             withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) { open.toggle() }

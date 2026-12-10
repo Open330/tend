@@ -22,18 +22,34 @@ enum ChatPerformanceBench {
 
     static func prepare(in folder: URL) async throws {
         let now = Date()
+        // Default: three tmux sessions of four windows on each of four
+        // computers (48 helpers). TEND_CHAT_BENCH_SCALE=real: the shape of
+        // a real fleet (207 helpers in 73 sessions, one of 23 windows).
+        let real = ProcessInfo.processInfo.environment["TEND_CHAT_BENCH_SCALE"] == "real"
+        let sizes = real
+            ? [23, 10, 7, 7, 6, 5, 5, 5, 5, 5] + Array(repeating: 4, count: 6) + Array(repeating: 3, count: 15)
+                + Array(repeating: 2, count: 17) + Array(repeating: 1, count: 26)
+            : Array(repeating: 4, count: 12)
+        // Sessions dealt to the computers in turn: (computer, session).
+        var placed: [[Int]] = Array(repeating: [], count: 4)
+        for (index, size) in sizes.enumerated() {
+            placed[index % 4] += Array(repeating: index, count: size)
+        }
+        var number = -1
         let hosts: [[String: Any]] = (0..<4).map { host in
-            let agents: [[String: Any]] = (0..<12).map { index in
-                let number = host * 12 + index
+            let agents: [[String: Any]] = placed[host].enumerated().map { index, session in
+                number += 1
                 let timestamp = DemoFleet.iso(now.addingTimeInterval(-Double(number + 1) * 60))
                 return [
                     "agent_session_id": "helper-\(number)", "kind": "codex", "pane": "%\(number)",
-                    // Three tmux sessions per computer, four windows each.
-                    "tmux_session": "work-\(index / 4)",
+                    "tmux_session": "work-\(session)",
                     "cwd": "/work/project-\(host)", "ai_title": "Benchmark helper \(number)",
                     "state": index.isMultiple(of: 3) ? "working" : "idle",
-                    "last_prompt": "Check the release results for batch \(number).",
-                    "last_response": "Verified the **release checks** and recorded the results.",
+                    // A real fleet's texts run long (about 1 KB and 3 KB).
+                    "last_prompt": real ? String(repeating: "Check the release results for batch \(number). ", count: 24)
+                        : "Check the release results for batch \(number).",
+                    "last_response": real ? String(repeating: "Verified the **release checks** and recorded the results. ", count: 50)
+                        : "Verified the **release checks** and recorded the results.",
                     "recap": "Compared the latest build and reviewed the changes for this batch.",
                     "state_entered_at": timestamp, "last_activity_at": timestamp, "last_response_at": timestamp,
                 ]
@@ -92,7 +108,9 @@ enum ChatPerformanceBench {
         layout(hosting, in: window)
         let startupMS = milliseconds(start.duration(to: clock.now))
         let launchMS = launchedAt.map { String(format: "%.2f ms", (Date().timeIntervalSince1970 - $0) * 1_000) } ?? "n/a"
-        guard store.messages.count == ChatArchive.limit, store.helpers.count == 48 else { throw BenchError.fixture }
+        let fleetData = try Data(contentsOf: folder.appending(path: "fleet.json"))
+        let expected = FleetFeed.helpers(try JSONDecoder().decode(WireFleet.self, from: fleetData)).count
+        guard store.messages.count == ChatArchive.limit, store.helpers.count == expected else { throw BenchError.fixture }
         print(String(format: "startup host/layout %.2f ms  launch/layout %@  restore %.2f ms  computers %d  helpers %d  messages %d",
                      startupMS, launchMS, restoreMS, store.computers.count, store.helpers.count, store.messages.count))
         try await Task.sleep(for: .milliseconds(850))
@@ -128,30 +146,75 @@ enum ChatPerformanceBench {
         }
 
         let data = try Data(contentsOf: folder.appending(path: "fleet.json"))
+        var decodes: [Double] = []
+        for _ in 0..<12 {
+            let began = clock.now
+            _ = try JSONDecoder().decode(WireFleet.self, from: data)
+            decodes.append(milliseconds(began.duration(to: clock.now)))
+        }
+        print(String(format: "decode fleet (%d KB) median %.2f ms p95 %.2f ms", data.count / 1024, percentile(decodes, 0.5), percentile(decodes, 0.95)))
         let fleet = try JSONDecoder().decode(WireFleet.self, from: data)
         guard var changed = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               var hosts = changed["hosts"] as? [[String: Any]], hosts.count == 4,
               var remote = hosts[3]["remote"] as? [String: Any],
-              var agents = remote["agents"] as? [[String: Any]], agents.count == 12 else {
+              var agents = remote["agents"] as? [[String: Any]], !agents.isEmpty else {
             throw BenchError.fixture
         }
-        agents[11]["recap"] = "Latest release checks reviewed again."
+        agents[agents.count - 1]["recap"] = "Latest release checks reviewed again."
         remote["agents"] = agents
         hosts[3]["remote"] = remote
         changed["hosts"] = hosts
         let changedFleet = try JSONDecoder().decode(WireFleet.self, from: JSONSerialization.data(withJSONObject: changed))
+        // For a profiler: changed polls back to back for N seconds.
+        if let seconds = ProcessInfo.processInfo.environment["TEND_CHAT_BENCH_POLL_LOOP"].flatMap(Double.init) {
+            print("poll loop \(getpid()) for \(seconds) s")
+            let end = clock.now.advanced(by: .seconds(seconds))
+            var index = 0
+            while clock.now < end {
+                store.applyBenchmarkFleet(index.isMultiple(of: 2) ? changedFleet : fleet)
+                layout(hosting, in: window)
+                index += 1
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            print("poll loop done: \(index) polls")
+            return
+        }
         for changed in [false, true] {
             var times: [Double] = []
+            var redraws: [Double] = []
             for index in 0..<24 {
                 let began = clock.now
                 store.applyBenchmarkFleet(changed && index.isMultiple(of: 2) ? changedFleet : fleet)
                 times.append(milliseconds(began.duration(to: clock.now)))
+                // The window brought up to date with it (list and room).
+                let drawn = clock.now
+                layout(hosting, in: window)
+                redraws.append(milliseconds(drawn.duration(to: clock.now)))
                 try await Task.sleep(for: .milliseconds(35))
             }
-            print(String(format: "poll %@ main median %.3f ms p95 %.3f ms", changed ? "one recap changed" : "unchanged",
-                         percentile(times, 0.5), percentile(times, 0.95)))
+            print(String(format: "poll %@ main median %.3f ms p95 %.3f ms  redraw median %.2f ms p95 %.2f ms", changed ? "one recap changed" : "unchanged",
+                         percentile(times, 0.5), percentile(times, 0.95), percentile(redraws, 0.5), percentile(redraws, 0.95)))
             reportCounts(changed ? "poll-changed" : "poll-unchanged")
         }
+
+        // Typing in the busiest room: one character at a time, the window
+        // brought up to date after each.
+        store.openRequest = busiest
+        try await Task.sleep(for: .milliseconds(600))
+        counts = [:]
+        durations = [:]
+        var keys: [Double] = []
+        let typed = "Please rebase on main now"
+        for count in 1...typed.count {
+            let began = clock.now
+            store.drafts[busiest, default: Draft()].text = String(typed.prefix(count))
+            layout(hosting, in: window)
+            keys.append(milliseconds(began.duration(to: clock.now)))
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        store.drafts[busiest] = nil
+        print(String(format: "typing per key median %.2f ms p95 %.2f ms", percentile(keys, 0.5), percentile(keys, 0.95)))
+        reportCounts("typing")
 
         // Idle in the busiest room (a working helper's typing bubble
         // moves), in Tend's room (as before 0.7), and in the busiest again.

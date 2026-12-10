@@ -47,7 +47,7 @@ struct ChatHome: View {
     }
 
     /// Tend, then the rooms that need you, then the rest by latest news.
-    private var order: [String] { RoomList.order(store) }
+    private var order: [String] { store.listModel.order }
 
     private var current: String? {
         guard let selection else { return nil }
@@ -55,6 +55,9 @@ struct ChatHome: View {
     }
 
     var body: some View {
+        #if os(macOS)
+        let _ = ChatPerformanceBench.count("ChatHome.body")
+        #endif
         NavigationSplitView(columnVisibility: $columns, preferredCompactColumn: $compactColumn) {
             RoomList(
                 selection: $selection, query: $query, onComputer: $onComputer, searching: $searching,
@@ -115,6 +118,8 @@ struct ChatHome: View {
                 if compact { close() } else { self.selection = Self.tend }
             }
         }
+        // Settings that change who shows and how rooms are named.
+        .onChange(of: ListSettings(store.prefs)) { _, _ in store.refreshList() }
         .onChange(of: compactColumn) { _, column in
             // Back by swiping on a phone: the room is closed, not hidden.
             if compact, column == .sidebar, selection != nil { selection = nil }
@@ -200,6 +205,20 @@ struct ChatHome: View {
     }
 }
 
+/// What in Settings changes the list.
+private struct ListSettings: Equatable {
+    let hidden: Set<String>
+    let styles: [String: HelperStyle]
+    let avatars: AvatarStyle
+
+    @MainActor
+    init(_ prefs: Preferences) {
+        hidden = prefs.hiddenComputers
+        styles = prefs.styles
+        avatars = prefs.avatars
+    }
+}
+
 /// Beside the list when no room is picked (a wide window that just opened).
 private struct Placeholder: View {
     var body: some View {
@@ -231,8 +250,10 @@ struct RoomList: View {
     /// The list's order, which ⌘1–9 and Previous/Next follow: Tend, the
     /// rooms that need you, then the others, the latest news first.
     @MainActor
-    static func order(_ store: ChatStore) -> [String] {
-        let crews = store.crews
+    static func order(_ store: ChatStore) -> [String] { order(store: store, crews: store.crews) }
+
+    @MainActor
+    static func order(store: ChatStore, crews: [String: Crew]) -> [String] {
         let news = store.news
         let rooms = store.rooms.compactMap { crews[$0] }
         let latest: (Crew) -> Date = { news[$0.id]?.latest?.at ?? news[$0.id]?.last?.at ?? .distantPast }
@@ -242,59 +263,58 @@ struct RoomList: View {
     }
 
     var body: some View {
-        let crews = store.crews
+        #if os(macOS)
+        let began = ChatPerformanceBench.measuring ? ContinuousClock.now : nil
+        #endif
+        // Not the helpers themselves: the list follows its model, each
+        // row its own room.
+        let model = store.listModel
         let news = store.news
-        let order = Self.order(store)
-        let rooms = order.dropFirst().compactMap { crews[$0] }.filter { onComputer == nil || $0.host == onComputer }
-        let names = Self.namesUsedTwice(crews)
-        List {
-            if query.trimmingCharacters(in: .whitespaces).isEmpty {
-                row(nil, news: news[ChatHome.tend], index: 0, twice: false)
-                let waiting = rooms.filter { $0.waiting > 0 }
-                if !waiting.isEmpty {
-                    Section {
-                        ForEach(waiting) { crew in
-                            row(crew, news: news[crew.id], index: order.firstIndex(of: crew.id) ?? .max, twice: names.contains(crew.name))
+        let order = model.order
+        #if os(macOS)
+        let _ = ChatPerformanceBench.count("RoomList.body")
+        let _ = began.map { ChatPerformanceBench.measure("RoomList.compute", since: $0) }
+        #endif
+        let rooms = order.dropFirst().filter { onComputer == nil || ChatStore.host(ofRoom: $0) == onComputer }
+        // A plain scroll of rows, not a List: the system list reconfigures
+        // every visible row whenever one changes (a poll every few seconds).
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 2) {
+                if query.trimmingCharacters(in: .whitespaces).isEmpty {
+                    row(nil, news: news[ChatHome.tend], index: 0, twice: false)
+                    let waiting = rooms.filter { model.waiting.contains($0) }
+                    if !waiting.isEmpty {
+                        header(Text("Needs You").foregroundStyle(.orange))
+                        ForEach(waiting, id: \.self) { id in
+                            row(id, news: news[id], index: order.firstIndex(of: id) ?? .max, twice: model.namedTwice.contains(id))
                         }
-                    } header: {
-                        Text("Needs You").foregroundStyle(.orange)
                     }
-                }
-                Section {
-                    ForEach(rooms.filter { $0.waiting == 0 }) { crew in
-                        row(crew, news: news[crew.id], index: order.firstIndex(of: crew.id) ?? .max, twice: names.contains(crew.name))
+                    header(Text("Sessions"))
+                    ForEach(rooms.filter { !model.waiting.contains($0) }, id: \.self) { id in
+                        row(id, news: news[id], index: order.firstIndex(of: id) ?? .max, twice: model.namedTwice.contains(id))
                     }
-                } header: {
-                    Text("Sessions")
-                }
-                let ended = store.endedRooms.filter { onComputer == nil || ChatStore.host(ofRoom: $0) == onComputer }
-                if !ended.isEmpty {
-                    Section {
+                    let ended = store.endedRooms.filter { onComputer == nil || ChatStore.host(ofRoom: $0) == onComputer }
+                    if !ended.isEmpty {
+                        header(Text("Ended"))
                         ForEach(ended, id: \.self) { id in endedRow(id, news: news[id]) }
-                    } header: {
-                        Text("Ended")
                     }
-                }
-            } else {
-                let found = matches(crews)
-                if found.isEmpty {
-                    Text("No room or helper matches.").font(.callout).foregroundStyle(.secondary)
-                }
-                ForEach(found) { match in
-                    Button { open(match.id) } label: { matchRow(match) }
-                        .buttonStyle(.plain)
+                } else {
+                    let found = matches(store.crews)
+                    if found.isEmpty {
+                        Text("No room or helper matches.").font(.callout).foregroundStyle(.secondary)
+                            .padding(.horizontal, 18).padding(.vertical, 8)
+                    }
+                    ForEach(found) { match in
+                        Button { open(match.id) } label: { matchRow(match).padding(.horizontal, 10).padding(.vertical, 4) }
+                            .buttonStyle(.plain)
+                            .padding(.horizontal, 8)
+                    }
                 }
             }
+            .padding(.vertical, 6)
         }
-        #if os(macOS)
-        .listStyle(.sidebar)
-        // Plain paper: the vibrant sidebar greys out the rooms' colours.
-        .scrollContentBackground(.hidden)
         .background(Theme.paper)
-        #else
-        .listStyle(.plain)
-        #endif
-        .safeAreaInset(edge: .top, spacing: 0) { filters(crews) }
+        .safeAreaInset(edge: .top, spacing: 0) { filters }
         .navigationTitle("Tend Chat")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
@@ -306,20 +326,19 @@ struct RoomList: View {
 
     /// A row that opens its room; the open one is marked in its colour
     /// (the system's selection would cover the row's own colours).
-    private func row(_ crew: Crew?, news: ChatStore.RoomNews?, index: Int, twice: Bool) -> some View {
-        let id = crew?.id ?? ChatHome.tend
-        let selected = selection == id
-        let tint = crew.map { Theme.tint($0.look) } ?? Theme.accent
-        return Button { open(id) } label: {
-            RoomRow(crew: crew, news: news, index: index, twice: twice)
-        }
-        .buttonStyle(.plain)
-        .listRowBackground(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(selected ? tint.opacity(0.14) : Color.clear)
-                .padding(.horizontal, 6)
-        )
-        .accessibilityAddTraits(selected ? .isSelected : [])
+    private func header(_ title: Text) -> some View {
+        title
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 18)
+            .padding(.top, 12)
+            .padding(.bottom, 2)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    private func row(_ room: String?, news: ChatStore.RoomNews?, index: Int, twice: Bool) -> some View {
+        let id = room ?? ChatHome.tend
+        return RoomListRow(room: room, news: news, index: index, twice: twice, selected: selection == id) { open(id) }
     }
 
     /// A session whose helpers have left: grey, to read what was said.
@@ -361,20 +380,21 @@ struct RoomList: View {
                 }
             }
             .padding(.vertical, 4)
+            .padding(.horizontal, 10)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .listRowBackground(
+        .background(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .fill(selected ? Theme.hairline : Color.clear)
-                .padding(.horizontal, 6)
         )
+        .padding(.horizontal, 8)
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     // MARK: Search and computers
 
-    private func filters(_ crews: [String: Crew]) -> some View {
+    private var filters: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass").font(.system(size: 12, weight: .bold)).foregroundStyle(.secondary)
@@ -382,7 +402,7 @@ struct RoomList: View {
                     .textFieldStyle(.plain)
                     .font(.rounded(.subheadline))
                     .focused(searching)
-                    .onSubmit { if let first = matches(crews).first { open(first.id) } }
+                    .onSubmit { if let first = matches(store.crews).first { open(first.id) } }
                     #if os(macOS)
                     .onExitCommand { query = ""; searching.wrappedValue = false }
                     #endif
@@ -401,7 +421,7 @@ struct RoomList: View {
                 HStack(spacing: 5) {
                     chip(nil, label: String(localized: "All"), online: true, count: store.rooms.count)
                     ForEach(store.computers) { computer in
-                        chip(computer.alias, label: computer.displayName, online: computer.online, count: crews.values.filter { $0.host == computer.alias }.count)
+                        chip(computer.alias, label: computer.displayName, online: computer.online, count: store.rooms.filter { ChatStore.host(ofRoom: $0) == computer.alias }.count)
                     }
                 }
             }
@@ -540,6 +560,36 @@ struct RoomList: View {
 
 /// One room in the list: its face, its name and computer, how it is doing,
 /// the last thing said and what you have not read.
+/// One row of the list, a button with its room's colour when open; it
+/// follows its own room, so news elsewhere does not redraw it.
+struct RoomListRow: View {
+    @Environment(ChatStore.self) private var store
+    /// Nil: Tend's room.
+    let room: String?
+    let news: ChatStore.RoomNews?
+    let index: Int
+    let twice: Bool
+    let selected: Bool
+    let open: () -> Void
+
+    var body: some View {
+        let crew = room.flatMap { store.crew($0) }
+        let tint = crew.map { Theme.tint($0.look) } ?? Theme.accent
+        Button(action: open) {
+            RoomRow(crew: crew, news: news, index: index, twice: twice)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 2)
+        }
+        .buttonStyle(.plain)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(selected ? tint.opacity(0.14) : Color.clear)
+        )
+        .padding(.horizontal, 8)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
 struct RoomRow: View {
     @Environment(ChatStore.self) private var store
     /// Nil: Tend's room.
@@ -552,6 +602,9 @@ struct RoomRow: View {
 
     var body: some View {
         let unread = news?.unread ?? 0
+        #if os(macOS)
+        let _ = ChatPerformanceBench.count("RoomRow.body")
+        #endif
         HStack(alignment: .top, spacing: 11) {
             Group {
                 if let crew {
@@ -694,6 +747,9 @@ struct RoomScreen: View {
     private var tint: Color? { crew.map { Theme.tint($0.look) } }
 
     var body: some View {
+        #if os(macOS)
+        let _ = ChatPerformanceBench.count("RoomScreen.body")
+        #endif
         #if os(macOS)
         // On the Mac the side panel is a plain column of paper: the
         // system inspector draws it vibrant, which greys out its colours.

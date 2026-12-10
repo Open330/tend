@@ -163,9 +163,16 @@ struct ChatClient: Sendable {
     }
 
     func fleet() async throws -> WireFleet {
+        try await fleet(unlessSameAs: nil).fleet!
+    }
+
+    /// The fleet, and its bytes; no fleet when they are the same as
+    /// `previous` (nothing to decode or apply).
+    func fleet(unlessSameAs previous: Data?) async throws -> (fleet: WireFleet?, data: Data) {
         let (status, data) = try await send("GET", "/api/device/fleet")
         try check(status, data)
-        return try decode(WireFleet.self, data)
+        if let previous, previous == data { return (nil, data) }
+        return (try decode(WireFleet.self, data), data)
     }
 
     func capture(host: String, sessionID: String) async throws -> String {
@@ -326,7 +333,18 @@ enum Timestamp {
             return formatter
         }()
         private let whole = ISO8601DateFormatter()
-        func parse(_ text: String) -> Date? { lock.withLock { fractional.date(from: text) ?? whole.date(from: text) } }
+        /// Most timestamps come back unchanged on every poll (hundreds of
+        /// helpers, three each): parsing them again was most of decoding.
+        private var known: [String: Date] = [:]
+        func parse(_ text: String) -> Date? {
+            lock.withLock {
+                if let date = known[text] { return date }
+                guard let date = fractional.date(from: text) ?? whole.date(from: text) else { return nil }
+                if known.count > 8_192 { known.removeAll(keepingCapacity: true) }
+                known[text] = date
+                return date
+            }
+        }
     }
 
     private static let parsers = Parsers()

@@ -23,6 +23,9 @@ struct TendRoom: View {
     var atEnd: (Int?) -> Void = { _ in }
 
     var body: some View {
+        #if os(macOS)
+        let _ = ChatPerformanceBench.count("TendRoom.body")
+        #endif
         let main = store.mainMessages
         ScrollViewReader { proxy in
             ScrollView {
