@@ -8,6 +8,8 @@ struct CrewRoom: View {
     let crewID: String
     var go: (String) -> Void = { _ in }
     var top = RoomTop(headerHeight: 0, inset: 0, reveal: 0, tucked: { _ in })
+    /// The first message not read when the room opened.
+    var unreadFrom: String? = nil
     @State private var viewport: CGRect = .zero
     /// Where the end of the conversation is on screen (∞ when far away):
     /// new messages scroll into view only if you were already near it.
@@ -37,7 +39,9 @@ struct CrewRoom: View {
                     .padding(.top, 8)
                     LazyVStack(alignment: .leading, spacing: 16) {
                         ForEach(thread) { message in
+                            if message.id == unreadFrom { UnreadLine() }
                             MessageRow(message: message, inThread: true, namesSpeakers: several, onOpen: go)
+                                .equatable()
                                 .id(message.id)
                                 .transition(.messageArrival(mine: message.author == .me))
                         }
@@ -71,6 +75,7 @@ struct CrewRoom: View {
                 guard nearEnd || thread.last?.author == .me else { return }
                 withAnimation(.spring(response: 0.45, dampingFraction: 0.85)) { proxy.scrollTo("end", anchor: .bottom) }
             }
+            .task(id: unreadFrom) { if let unreadFrom { proxy.scrollTo(unreadFrom, anchor: .top) } }
             .onChange(of: top.reveal) { _, _ in
                 withAnimation(.spring(response: 0.5, dampingFraction: 0.86)) { proxy.scrollTo("top", anchor: .top) }
             }

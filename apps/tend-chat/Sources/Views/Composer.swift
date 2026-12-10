@@ -19,7 +19,7 @@ struct Composer: View {
     @State private var picking = false
 
     /// Each room keeps its own unsent text and files.
-    private var key: String { room ?? ChatPager.tend }
+    private var key: String { room ?? ChatHome.tend }
     private var crew: Crew? { room.flatMap { store.crew($0) } }
     /// Apart while you pick, and while the field waits for a first word.
     private var apart: Bool { picking || (focused && text.isEmpty) || targetLeft }

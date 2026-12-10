@@ -1,7 +1,14 @@
 // One message in a chat, in the main chat or in a helper's thread.
 import SwiftUI
 
-struct MessageRow: View {
+struct MessageRow: View, Equatable {
+    /// A row changes with its message: what it reads from the store is
+    /// observed on its own, and its actions do the same whoever made them.
+    /// (The room around it is redrawn when any helper changes.)
+    nonisolated static func == (lhs: MessageRow, rhs: MessageRow) -> Bool {
+        lhs.message == rhs.message && lhs.inThread == rhs.inThread && lhs.namesSpeakers == rhs.namesSpeakers
+    }
+
     let message: ChatMessage
     /// In a helper's thread: no "Reply"/"Open thread", no helper name.
     var inThread = false
@@ -117,7 +124,15 @@ struct MessageRow: View {
                     }
                 }
                 bubble(look: look, helperID: helperID)
-                ForEach(message.attachments) { AttachmentView(attachment: $0, compact: !inThread) }
+                ForEach(message.attachments) { attachment in
+                    // In a room, screens and terminals are a tap away in
+                    // the side panel instead of filling the conversation.
+                    if inThread, attachment.opensBeside {
+                        AttachmentChip(attachment: attachment, look: look)
+                    } else {
+                        AttachmentView(attachment: attachment, compact: !inThread)
+                    }
+                }
                 cards(helperID: helperID)
                 #if os(iOS)
                 if let helperID, !inThread, message.kind != .note { actions(helperID) }
@@ -153,10 +168,11 @@ struct MessageRow: View {
         let isNote = message.kind == .note
         // In the main chat a long report shows its start; the rest unfolds
         // in place (or reads in full in the thread).
-        let folds = !inThread && !expanded && Self.isLong(message.shown)
+        // In a room a long report folds too, further down.
+        let folds = !expanded && (inThread ? Self.isVeryLong(message.shown) : Self.isLong(message.shown))
         VStack(alignment: .leading, spacing: 6) {
             Text(Self.markdown(message.shown))
-                .lineLimit(folds ? 6 : nil)
+                .lineLimit(folds ? (inThread ? 14 : 6) : nil)
             if folds {
                 Button {
                     withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) { expanded = true }
@@ -218,6 +234,11 @@ struct MessageRow: View {
 
     static func isLong(_ text: String) -> Bool {
         text.count > 420 || text.reduce(0) { $1 == "\n" ? $0 + 1 : $0 } > 7
+    }
+
+    /// Long even for a room, where reports are read in full.
+    static func isVeryLong(_ text: String) -> Bool {
+        text.count > 1_200 || text.reduce(0) { $1 == "\n" ? $0 + 1 : $0 } > 16
     }
 
     private func copy(_ text: String) {

@@ -1,16 +1,19 @@
-// Tend's room: what you ask Tend, Tend's answers, and the helpers' news
-// as short cards that lead to their rooms.
+// Tend's room: what you ask Tend, Tend's answers and the helpers'
+// questions. Their results stay in their rooms; one card at the top says
+// which sessions have news, one line each, updated in place.
 import SwiftUI
 
 // MARK: Tend's room
 
-/// Tend's room: what you ask Tend, Tend's answers, and the helpers' news
-/// as short cards that lead to their rooms. A helper's question can be
-/// answered right here.
+/// Tend's room: what you ask Tend, Tend's answers, and helpers' questions
+/// (answer them right here). Under the overview, each session's news in
+/// one line that leads to its room.
 struct TendRoom: View {
     @Environment(ChatStore.self) private var store
     let go: (String) -> Void
     var top = RoomTop(headerHeight: 0, inset: 0, reveal: 0, tucked: { _ in })
+    /// The first message not read when the room opened.
+    var unreadFrom: String? = nil
     @State private var viewport: CGRect = .zero
     /// Where the end of the conversation is on screen (∞ when far away):
     /// new messages scroll into view only if you were already near it.
@@ -21,13 +24,17 @@ struct TendRoom: View {
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(spacing: 0) {
-                    FleetOverview(go: go)
+                    VStack(spacing: 10) {
+                        FleetOverview(go: go)
+                        SessionNews(go: go)
+                    }
                         .tucks(top)
                         .id("top")
                         .padding(.horizontal, 16)
                         .padding(.top, 8)
                     LazyVStack(alignment: .leading, spacing: 14) {
                         ForEach(main) { message in
+                            if message.id == unreadFrom { UnreadLine() }
                             TendRoomRow(message: message, go: go)
                                 .id(message.id)
                                 .transition(.messageArrival(mine: message.author == .me))
@@ -53,6 +60,7 @@ struct TendRoom: View {
                 if nearEnd || main.last?.author == .me { scrollToEnd(proxy) }
             }
             .onChange(of: store.tendTyping) { _, _ in if nearEnd { scrollToEnd(proxy) } }
+            .task(id: unreadFrom) { if let unreadFrom { proxy.scrollTo(unreadFrom, anchor: .top) } }
             .onChange(of: top.reveal) { _, _ in
                 withAnimation(.spring(response: 0.5, dampingFraction: 0.86)) { proxy.scrollTo("top", anchor: .top) }
             }
@@ -91,7 +99,7 @@ private struct TendRoomRow: View {
             Receipt(message: message, go: go)
                 .transition(.asymmetric(insertion: .scale(scale: 0.7, anchor: .trailing).combined(with: .opacity), removal: .opacity))
         case .me where !message.recipients.isEmpty:
-            MessageRow(message: message, onReply: reply, onOpen: go)
+            MessageRow(message: message, onReply: reply, onOpen: go).equatable()
                 // On its way: the bubble slides off toward the helper's room.
                 .transition(.asymmetric(insertion: .opacity, removal: .offset(x: 260).combined(with: .opacity).combined(with: .scale(scale: 0.7, anchor: .trailing))))
         case .helper(let id) where message.kind == .note:
@@ -99,7 +107,7 @@ private struct TendRoomRow: View {
         case .helper(let id):
             NewsCard(message: message, helperID: id, go: go)
         default:
-            MessageRow(message: message, onReply: reply, onOpen: go)
+            MessageRow(message: message, onReply: reply, onOpen: go).equatable()
         }
     }
 
@@ -395,5 +403,142 @@ struct FleetOverview: View {
         parts.append(String(localized: "\(working) working"))
         parts.append(String(localized: "\(online) computers"))
         return parts.joined(separator: " · ")
+    }
+}
+
+/// "New": where what you had not read starts, in a room just opened.
+struct UnreadLine: View {
+    var body: some View {
+        HStack(spacing: 8) {
+            Rectangle().fill(Theme.accent.opacity(0.5)).frame(height: 1)
+            Text("New Since You Looked").font(.rounded(.caption2, weight: .heavy)).foregroundStyle(Theme.accent)
+            Rectangle().fill(Theme.accent.opacity(0.5)).frame(height: 1)
+        }
+        .padding(.vertical, 2)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("New messages")
+    }
+}
+
+/// Each session's news in one line, the newest first: what it said last,
+/// when, and how much you have not read. One line per session, changed in
+/// place as news comes; the order holds while you look at it.
+struct SessionNews: View {
+    @Environment(ChatStore.self) private var store
+    let go: (String) -> Void
+    /// The order when the room opened (sessions with news since go on top).
+    @State private var order: [String] = []
+    @State private var expanded = false
+
+    static let folded = 4
+
+    var body: some View {
+        let news = store.news
+        let crews = store.crews
+        let rooms = store.rooms.filter { news[$0]?.latest != nil && crews[$0] != nil }
+        let arranged = arrange(rooms, news)
+        let unread = rooms.reduce(0) { $0 + (news[$1]?.unread ?? 0) }
+        if !arranged.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Image(systemName: "tray.full").font(.system(size: 10, weight: .bold))
+                    Text("Session News").font(.rounded(.caption, weight: .bold))
+                    Spacer(minLength: 4)
+                    if unread > 0 {
+                        Text(String(localized: "\(unread) new")).font(.rounded(.caption2, weight: .bold)).foregroundStyle(Theme.accent)
+                    }
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 4)
+                ForEach(expanded ? arranged : Array(arranged.prefix(Self.folded)), id: \.self) { id in
+                    if let crew = crews[id] {
+                        Button { go(id) } label: { row(crew, news[id]) }
+                            .buttonStyle(Squishy())
+                    }
+                }
+                if arranged.count > Self.folded {
+                    Button {
+                        withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) { expanded.toggle() }
+                    } label: {
+                        Text(expanded ? String(localized: "Show fewer") : String(localized: "Show all \(arranged.count)"))
+                            .font(.rounded(.caption, weight: .semibold))
+                            .foregroundStyle(Theme.accent)
+                            .padding(.horizontal, 4)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(10)
+            .background(Theme.note, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Theme.hairline))
+            .onAppear { if order.isEmpty { order = arranged } }
+        }
+    }
+
+    /// Sessions seen when the room opened keep their place; new ones go on
+    /// top, the newest first.
+    private func arrange(_ rooms: [String], _ news: [String: ChatStore.RoomNews]) -> [String] {
+        let present = Set(rooms)
+        let kept = order.filter { present.contains($0) }
+        let known = Set(kept)
+        let fresh = rooms.filter { !known.contains($0) }
+            .sorted { (news[$0]?.latest?.at ?? .distantPast) > (news[$1]?.latest?.at ?? .distantPast) }
+        return fresh + kept
+    }
+
+    private func row(_ crew: Crew, _ news: ChatStore.RoomNews?) -> some View {
+        let unread = news?.unread ?? 0
+        let latest = news?.latest
+        let speaker: Helper? = {
+            if case .helper(let id) = latest?.author { return store.helper(id) }
+            return nil
+        }()
+        return HStack(alignment: .top, spacing: 9) {
+            CrewFace(crew: crew, size: 30)
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 5) {
+                    Text(crew.single.map { "@\($0.handle)" } ?? crew.name)
+                        .font(.rounded(.caption, weight: unread > 0 ? .heavy : .bold))
+                        .foregroundStyle(Theme.tint(crew.look))
+                        .lineLimit(1)
+                    Text(crew.host).font(.caption2).foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    if let at = latest?.at {
+                        Text(shortAge(at)).font(.caption2).foregroundStyle(unread > 0 ? Theme.accent : Color.secondary)
+                    }
+                    if unread > 0 {
+                        Text("\(unread)")
+                            .font(.system(size: 10, weight: .heavy, design: .rounded))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 5)
+                            .frame(minWidth: 17, minHeight: 17)
+                            .background(Theme.accent, in: Capsule())
+                    }
+                }
+                Text(line(latest, speaker: crew.single == nil ? speaker : nil))
+                    .font(.caption)
+                    .foregroundStyle(unread > 0 ? .primary : .secondary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+            }
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 5)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+        .accessibilityHint("Opens the session")
+    }
+
+    private func line(_ message: ChatMessage?, speaker: Helper?) -> String {
+        guard let message else { return "" }
+        var text = message.shown.plain.firstLine ?? message.shown.plain
+        if let speaker { text = "@\(speaker.handle): \(text)" }
+        if let attachment = message.attachments.first {
+            switch attachment.kind {
+            case .pullRequest(_, _, let number): text += " · #\(number)"
+            default: break
+            }
+        }
+        return text
     }
 }

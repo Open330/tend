@@ -164,9 +164,6 @@ struct SettingsView: View {
             Toggle(isOn: Bindable(store.prefs).suggestions) {
                 Label("Suggestions over the keyboard", systemImage: "sparkles")
             }
-            Toggle(isOn: Bindable(store.prefs).roomsAlwaysShown) {
-                Label("Always show the row of rooms", systemImage: "rectangle.split.3x1")
-            }
             NavigationLink(value: SettingsPage.quickActions) {
                 LabeledContent {
                     Text("\(store.prefs.quickActions.count)")
@@ -503,13 +500,14 @@ private struct QuickActionsPage: View {
 /// What the keyboard does, on the Mac and on iPad with a keyboard.
 private struct ShortcutsPage: View {
     private let rows: [(String, String)] = [
-        ("⌘[", String(localized: "Back to the room you jumped from")),
-        ("⌘⌥← / ⌘⌥→", String(localized: "Previous or next room")),
         ("⌘1", String(localized: "Tend's room")),
-        ("⌘2 … ⌘9", String(localized: "A helper's room, in order")),
+        ("⌘2 … ⌘9", String(localized: "A room, in the list's order")),
+        ("⌘⌥↑ / ⌘⌥↓", String(localized: "Previous or next room in the list")),
         ("⌘K", String(localized: "Find a room")),
-        ("⌘⇧R", String(localized: "Show or hide the row of rooms")),
+        ("⌘⇧R", String(localized: "Show or hide the list")),
+        ("⌘[", String(localized: "Back to the list (iPhone)")),
         ("⌘R", String(localized: "Look at the helper's screen again")),
+        ("⌘⇧E", String(localized: "Computers")),
         ("⌘↩", String(localized: "Send")),
         ("⌘,", String(localized: "Settings")),
     ]
@@ -523,7 +521,7 @@ private struct ShortcutsPage: View {
                     }
                 }
             } footer: {
-                Text("On iPad, hold ⌘ to see them. Swiping between rooms is not remembered by Back; jumps (a face, a card, a notification, ⌘K) are.")
+                Text("On iPad, hold ⌘ to see them. The list is always one step away: beside the room on the Mac and iPad, behind Back on iPhone.")
             }
         }
         .formStyle(.grouped)

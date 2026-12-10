@@ -72,6 +72,26 @@ enum SnapshotRunner {
             benchBlobs()
             exit(0)
         }
+        // `--render-large <bench fixture> <folder>`: the chat at fleet size.
+        if let index = arguments.firstIndex(of: "--render-large"), index + 2 < arguments.count {
+            let fixture = URL(fileURLWithPath: arguments[index + 1], isDirectory: true)
+            let folder = URL(fileURLWithPath: arguments[index + 2], isDirectory: true)
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            NSApplication.shared.setActivationPolicy(.accessory)
+            Task { @MainActor in
+                let store = ChatStore(prefs: .ephemeral(), archive: ChatArchive(folder: fixture))
+                store.startDemo()
+                try? await Task.sleep(for: .seconds(1))
+                let phone = CGSize(width: 430, height: 932)
+                let rooms = store.rooms
+                await capture(RootLike(store: store) { ListOnly() }, size: phone, name: "L1-list.png", folder: folder)
+                await capture(RootLike(store: store) { RoomOnly(id: ChatHome.tend) }, size: phone, name: "L2-tend.png", folder: folder)
+                await capture(RootLike(store: store) { RoomOnly(id: rooms[5]) }, size: phone, name: "L3-room.png", folder: folder)
+                await capture(RootLike(store: store) { ChatHome(selection: rooms[7]) }, size: CGSize(width: 1180, height: 820), name: "L4-wide.png", folder: folder)
+                exit(0)
+            }
+            NSApplication.shared.run()
+        }
         guard let index = arguments.firstIndex(of: "--render-snapshots"), index + 1 < arguments.count else { return }
         let folder = URL(fileURLWithPath: arguments[index + 1], isDirectory: true)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -93,7 +113,8 @@ enum SnapshotRunner {
         store.send("Add a dark mode toggle to Settings")
         try? await Task.sleep(for: .seconds(4.5))
         store.replyTarget = "mini/demo-cache"
-        await capture(RootLike(store: store) { ChatPager() }, size: phone, name: "1-main-chat.png", folder: folder)
+        await capture(RootLike(store: store) { ListOnly() }, size: phone, name: "1a-list.png", folder: folder)
+        await capture(RootLike(store: store) { RoomOnly(id: ChatHome.tend) }, size: phone, name: "1-main-chat.png", folder: folder)
 
         if let message = store.messages.first(where: { if case .chooseWhere = $0.kind { true } else { false } }) {
             store.choose("mbp", for: message.id)
@@ -103,28 +124,28 @@ enum SnapshotRunner {
             store.answer("Behind a flag", to: ask.id)
         }
         try? await Task.sleep(for: .seconds(6))
-        await capture(RootLike(store: store) { ChatPager() }, size: phone, name: "2-main-after-answers.png", folder: folder)
-        await capture(RootLike(store: store) { ChatPager(initial: "mbp#tend") }, size: phone, name: "3-room-migration.png", folder: folder)
-        await capture(RootLike(store: store) { ChatPager(initial: "mbp#site") }, size: phone, name: "4-room-browser.png", folder: folder)
-        await capture(RootLike(store: store) { ChatPager(initial: "mini#billing-api", roomsOpen: true) }, size: phone, name: "4b-session-room.png", folder: folder)
+        await capture(RootLike(store: store) { RoomOnly(id: ChatHome.tend) }, size: phone, name: "2-main-after-answers.png", folder: folder)
+        await capture(RootLike(store: store) { RoomOnly(id: "mbp#tend") }, size: phone, name: "3-room-migration.png", folder: folder)
+        await capture(RootLike(store: store) { RoomOnly(id: "mbp#site") }, size: phone, name: "4-room-browser.png", folder: folder)
+        await capture(RootLike(store: store) { RoomOnly(id: "mini#billing-api") }, size: phone, name: "4b-session-room.png", folder: folder)
         // The side panel, beside the chat at Mac and iPad widths.
         let wide = CGSize(width: 1180, height: 820)
-        await capture(RootLike(store: store) { ChatPager(inspecting: .computers) }, size: wide, name: "4c-computers.png", folder: folder)
-        await capture(RootLike(store: store) { ChatPager(inspecting: .status) }, size: wide, name: "4d-status.png", folder: folder)
+        await capture(RootLike(store: store) { ChatHome(selection: ChatHome.tend, inspecting: .computers) }, size: wide, name: "4c-computers.png", folder: folder)
+        await capture(RootLike(store: store) { ChatHome(selection: "mini#billing-api", inspecting: .status) }, size: wide, name: "4d-status.png", folder: folder)
         await capture(CrewFaces().environment(store), size: CGSize(width: 520, height: 260), name: "4e-session-faces.png", folder: folder)
         await capture(MoodSheet(), size: CGSize(width: 640, height: 420), name: "0-avatars.png", folder: folder)
         // A message to one helper from Tend's room: first a bubble, then
         // (once it is on its way) a receipt, with the bubble in its room.
         if let helper = store.helpers.first(where: { $0.state == .idle || $0.state == .finished }) {
             store.send("@\(helper.handle) can you add a changelog entry?")
-            await capture(RootLike(store: store) { ChatPager() }, size: phone, name: "5a-sending.png", folder: folder)
+            await capture(RootLike(store: store) { RoomOnly(id: ChatHome.tend) }, size: phone, name: "5a-sending.png", folder: folder)
             try? await Task.sleep(for: .seconds(2))
-            await capture(RootLike(store: store) { ChatPager() }, size: phone, name: "5b-settled.png", folder: folder)
-            await capture(RootLike(store: store) { ChatPager(initial: helper.roomID, history: [ChatPager.tend]) }, size: phone, name: "5c-in-its-room.png", folder: folder)
-            await capture(RootLike(store: store) { ChatPager(initial: helper.roomID, roomsOpen: true) }, size: phone, name: "5d-rooms-open.png", folder: folder)
+            await capture(RootLike(store: store) { RoomOnly(id: ChatHome.tend) }, size: phone, name: "5b-settled.png", folder: folder)
+            await capture(RootLike(store: store) { RoomOnly(id: helper.roomID) }, size: phone, name: "5c-in-its-room.png", folder: folder)
+            await capture(RootLike(store: store) { ListOnly() }, size: phone, name: "5d-list.png", folder: folder)
         }
         store.prefs.avatars = .letters
-        await capture(RootLike(store: store) { ChatPager() }, size: phone, name: "6-main-letters.png", folder: folder)
+        await capture(RootLike(store: store) { RoomOnly(id: ChatHome.tend) }, size: phone, name: "6-main-letters.png", folder: folder)
         store.prefs.avatars = .shapes
         await capture(SettingsView().environment(store), size: CGSize(width: 500, height: 1400), name: "7-settings.png", folder: folder)
         await capture(RootLike(store: store) { HelperStyleEditor(helperID: "mbp/demo-migrate") }, size: CGSize(width: 430, height: 1100), name: "8-helper-editor.png", folder: folder)
@@ -159,7 +180,7 @@ enum SnapshotRunner {
         for text in ["What's everyone doing?", "@everyone pull main", "Fix the flaky login test"] { store.send(text) }
         try? await Task.sleep(for: .seconds(8))
         let size = CGSize(width: 430, height: 932)
-        let hosting = NSHostingView(rootView: RootLike(store: store) { ChatPager() }.frame(width: size.width, height: size.height))
+        let hosting = NSHostingView(rootView: RootLike(store: store) { RoomOnly(id: ChatHome.tend) }.frame(width: size.width, height: size.height))
         let window = NSWindow(contentRect: CGRect(origin: CGPoint(x: 40, y: 40), size: size), styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = hosting
         window.alphaValue = 0.01
@@ -203,6 +224,27 @@ enum SnapshotRunner {
             print("wrote \(name)")
         }
         window.orderOut(nil)
+    }
+}
+
+/// One room as a phone shows it, over the list (Back shows).
+private struct RoomOnly: View {
+    let id: String
+    @State private var inspecting: Inspect?
+    var body: some View {
+        RoomScreen(id: id, back: {}, inspecting: $inspecting, showSettings: {}, showPairing: {}, find: {})
+    }
+}
+
+/// The list as a phone opens on.
+private struct ListOnly: View {
+    @State private var selection: String?
+    @State private var query = ""
+    @State private var onComputer: String?
+    @FocusState private var searching: Bool
+    var body: some View {
+        RoomList(selection: $selection, query: $query, onComputer: $onComputer, searching: $searching,
+                 open: { _ in }, inspect: { _ in }, showSettings: {}, showPairing: {})
     }
 }
 

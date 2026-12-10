@@ -239,6 +239,16 @@
         }
       }
     },
+    "%lld new": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "새 소식 %lld"
+          }
+        }
+      }
+    },
     "%lld rooms, %lld need you": {
       "localizations": {
         "en": {
@@ -277,6 +287,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "세션 %1$lld개 · 도우미 %2$lld명"
+          }
+        }
+      }
+    },
+    "%lld unread": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "읽지 않음 %lld"
           }
         }
       }
@@ -471,22 +491,22 @@
         }
       }
     },
-    "A helper's room, in order": {
-      "localizations": {
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "도우미의 방 (순서대로)"
-          }
-        }
-      }
-    },
     "A hidden computer's helpers leave the chat; their work goes on.": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
             "value": "숨긴 컴퓨터의 도우미는 대화에서 빠져요. 일은 계속돼요."
+          }
+        }
+      }
+    },
+    "A room, in the list's order": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "목록 순서대로 방"
           }
         }
       }
@@ -561,12 +581,12 @@
         }
       }
     },
-    "Always show the row of rooms": {
+    "All computers": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "방 줄 항상 보이기"
+            "value": "모든 컴퓨터"
           }
         }
       }
@@ -671,16 +691,6 @@
         }
       }
     },
-    "Back (⌘[)": {
-      "localizations": {
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "뒤로 (⌘[)"
-          }
-        }
-      }
-    },
     "Back to %@": {
       "localizations": {
         "ko": {
@@ -691,12 +701,22 @@
         }
       }
     },
-    "Back to the room you jumped from": {
+    "Back to Rooms": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "건너오기 전 방으로 돌아가기"
+            "value": "목록으로"
+          }
+        }
+      }
+    },
+    "Back to the list (iPhone)": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "목록으로 돌아가기 (iPhone)"
           }
         }
       }
@@ -1073,16 +1093,6 @@
         }
       }
     },
-    "Every computer, beside the chat": {
-      "localizations": {
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "모든 컴퓨터를 대화 옆에 보기"
-          }
-        }
-      }
-    },
     "Every computer. Every session.": {
       "localizations": {
         "ko": {
@@ -1119,6 +1129,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "전부"
+          }
+        }
+      }
+    },
+    "Find (⌘K)": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "찾기 (⌘K)"
           }
         }
       }
@@ -1249,16 +1269,6 @@
         }
       }
     },
-    "Go to": {
-      "localizations": {
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "이동"
-          }
-        }
-      }
-    },
     "Goes to every free helper at once; ones asking you something are left alone.": {
       "localizations": {
         "ko": {
@@ -1359,12 +1369,12 @@
         }
       }
     },
-    "Keep Its News in This Room": {
+    "Keep Its Questions in This Room": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "소식을 이 방에만 두기"
+            "value": "질문도 이 방에만 두기"
           }
         }
       }
@@ -1615,12 +1625,42 @@
         }
       }
     },
+    "Needs You": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "기다리는 중"
+          }
+        }
+      }
+    },
     "New": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
             "value": "새로 만들기"
+          }
+        }
+      }
+    },
+    "New Since You Looked": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "여기부터 새 소식"
+          }
+        }
+      }
+    },
+    "New messages": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "새 메시지"
           }
         }
       }
@@ -1805,12 +1845,12 @@
         }
       }
     },
-    "On iPad, hold ⌘ to see them. Swiping between rooms is not remembered by Back; jumps (a face, a card, a notification, ⌘K) are.": {
+    "On iPad, hold ⌘ to see them. The list is always one step away: beside the room on the Mac and iPad, behind Back on iPhone.": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "iPad에서는 ⌘를 누르고 있으면 보여요. 방을 넘겨 이동한 것은 뒤로 가기에 남지 않고, 얼굴·카드·알림·⌘K로 건너간 것만 남아요."
+            "value": "iPad에서는 ⌘를 길게 누르면 보여요. 목록은 언제나 한 걸음 거리예요. Mac과 iPad에서는 방 옆에, iPhone에서는 뒤로 버튼 뒤에 있어요."
           }
         }
       }
@@ -1865,12 +1905,32 @@
         }
       }
     },
+    "Opens it beside the chat": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "대화 옆에 열어요"
+          }
+        }
+      }
+    },
     "Opens the helper's room": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
             "value": "도우미의 방을 열어요"
+          }
+        }
+      }
+    },
+    "Opens the session": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "세션을 열어요"
           }
         }
       }
@@ -1911,6 +1971,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "글자나 숫자가 들어간 이름을 골라 주세요(\"everyone\"은 안 돼요)."
+          }
+        }
+      }
+    },
+    "Pick a room to talk in.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이야기할 방을 골라 주세요."
           }
         }
       }
@@ -1971,6 +2041,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "이전 방 또는 다음 방"
+          }
+        }
+      }
+    },
+    "Previous or next room in the list": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "목록의 이전 방 또는 다음 방"
           }
         }
       }
@@ -2245,12 +2325,12 @@
         }
       }
     },
-    "Rooms (⌘K to search)": {
+    "Rooms": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "방 (⌘K로 찾기)"
+            "value": "목록"
           }
         }
       }
@@ -2335,6 +2415,26 @@
         }
       }
     },
+    "Session News": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "세션 소식"
+          }
+        }
+      }
+    },
+    "Sessions": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "세션"
+          }
+        }
+      }
+    },
     "Settings": {
       "localizations": {
         "ko": {
@@ -2385,22 +2485,32 @@
         }
       }
     },
-    "Show Its News in Tend's Room": {
+    "Show Its Questions in Tend's Room": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "소식을 Tend 방에도 보이기"
+            "value": "질문을 Tend 방에도 보이기"
           }
         }
       }
     },
-    "Show every computer": {
+    "Show all %lld": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "모든 컴퓨터 보기"
+            "value": "%lld개 모두 보기"
+          }
+        }
+      }
+    },
+    "Show fewer": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "접기"
           }
         }
       }
@@ -2415,22 +2525,22 @@
         }
       }
     },
-    "Show or Hide Rooms": {
+    "Show or Hide the List": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "방 줄 보이기/숨기기"
+            "value": "목록 보이기/숨기기"
           }
         }
       }
     },
-    "Show or hide the row of rooms": {
+    "Show or hide the list": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "방 줄 보이기 또는 숨기기"
+            "value": "목록 보이기/숨기기"
           }
         }
       }
@@ -2637,6 +2747,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Tend"
+          }
+        }
+      }
+    },
+    "Tend Chat": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tend Chat"
           }
         }
       }
@@ -3067,6 +3187,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "이 이름으로 @를 붙여 불러요. 글자, 숫자, 대시를 쓸 수 있어요."
+          }
+        }
+      }
+    },
+    "You: %@": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "나: %@"
           }
         }
       }

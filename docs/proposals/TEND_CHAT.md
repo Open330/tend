@@ -221,3 +221,48 @@ Gemini (cxweb) stalled and is not reflected.
   helper projections, per-helper observation, typing paused off screen.
   With 48 helpers in 12 sessions and 400 messages: idle CPU 0.01%,
   vertical scroll main-loop p95 about 20–25 ms.
+
+## The list and a room, two levels (0.7.0)
+
+With a dozen sessions the swipe-between-rooms pager stopped working: the
+row of rooms hid behind a button and closed on every move, small pie faces
+looked alike, "work-2" existed on several computers, and Back kept a jump
+history that grew deeper than anyone could follow. Tend's room repeated
+every helper's result as a card, so its conversation was buried.
+
+What other apps do: messaging apps keep the depth at one, a list of
+conversations and one conversation, and Back always means the list
+(Messages, Telegram, Slack on a phone); on wide screens the list stays
+beside the conversation (Slack, Mail; SwiftUI's `NavigationSplitView`).
+Unread is a per-conversation count and a "new" line where reading should
+start. Busy sources are summarised one entry per thread, updated in
+place (GitHub notifications, Slack's Catch up), instead of one card per
+event.
+
+- **Two levels.** `ChatHome` is a `NavigationSplitView`: the list (search,
+  computer filter, Tend pinned on top, then "Needs You" and "Sessions",
+  the latest news first) and one room. Mac and iPad keep the list beside
+  the room (⌘⇧R hides it); iPhone opens on the list and Back returns to
+  it. No pager, no jump history. ⌘1 Tend, ⌘2–9 by list order, ⌘⌥↑/↓
+  previous/next, ⌘K search, ⌘[ back to the list on iPhone.
+- **Each row says which and what's new:** face, name (with the computer
+  when the session name is used on another one), computer · windows ·
+  state, the last line said, how long ago and the unread count.
+- **Read marks.** Every message gets an arrival number (`seq`); each room
+  remembers the last one read (kept with the conversation; a 0.6 archive
+  starts all read). Opening a room marks it read and draws "New since you
+  looked" where unread began; what arrives while you look is read.
+- **Tend's room is the conversation with Tend:** what you asked, Tend's
+  answers, helpers' questions. Results and small news stay in their rooms.
+  At the top, "Session News" has one line per session (last news, time,
+  unread), updated in place; the order holds while you look.
+- **Rooms read more calmly:** terminals and browser screens are one-line
+  chips that open in the side panel; very long reports fold.
+- **Small faces** (under 28 pt) show the room's lead helper with the count
+  instead of slices too thin to tell apart.
+- **Cost:** opening a room is one view, not a pager page (Release,
+  48 helpers in 12 sessions, 400 messages: main-loop p95 about 24–26 ms,
+  against about 101 ms for a 12-page jump in 0.6). A helper's recap change
+  no longer redraws message rows (rows compare their message). A working
+  helper's typing dots step three times a second instead of animating at
+  60 fps: idle in a busy room 14 % → 0.7 % of a core.

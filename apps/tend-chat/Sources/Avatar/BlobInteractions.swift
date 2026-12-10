@@ -106,17 +106,21 @@ struct TypingBubble: View {
     @State private var visible = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    /// Steps a second. Each step redraws the whole window, so the dots
+    /// take turns instead of gliding (60 redraws a second cost 10–14 % of
+    /// a core in a busy room).
+    static let steps = 3.0
+
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1 / 30, paused: reduceMotion || !visible)) { context in
-            let time = context.date.timeIntervalSinceReferenceDate
+        TimelineView(.periodic(from: .now, by: 1 / Self.steps)) { context in
+            let lit = reduceMotion || !visible ? -1 : Int(context.date.timeIntervalSinceReferenceDate * Self.steps) % 3
             HStack(spacing: 5) {
                 ForEach(0..<3, id: \.self) { index in
-                    let wave = sin(time * 6 - Double(index) * 0.9)
                     Circle()
-                        .fill(Theme.tint(look).opacity(0.55 + 0.45 * max(0, wave)))
+                        .fill(Theme.tint(look))
                         .frame(width: 8, height: 8)
-                        .scaleEffect(1 + 0.25 * max(0, wave))
-                        .offset(y: -4 * max(0, wave))
+                        .opacity(index == lit ? 1 : 0.5)
+                        .offset(y: index == lit ? -3 : 0)
                 }
             }
             .padding(.horizontal, 14)
@@ -124,13 +128,10 @@ struct TypingBubble: View {
             .background(Theme.bubble, in: BubbleShape(mine: false))
         }
         .onGeometryChange(for: Bool.self) { proxy in
-            // A room can stay laid out while outside the pager's viewport.
-            // Check the outer pager as well as the room's own scroll view.
-            [Axis.horizontal, .vertical].allSatisfy { axis in
-                let space = NamedCoordinateSpace.scrollView(axis: axis)
-                guard let bounds = proxy.bounds(of: space) else { return true }
-                return proxy.frame(in: space).intersects(CGRect(origin: .zero, size: bounds.size))
-            }
+            // Still while scrolled out of view.
+            let space = NamedCoordinateSpace.scrollView(axis: .vertical)
+            guard let bounds = proxy.bounds(of: space) else { return true }
+            return proxy.frame(in: space).intersects(CGRect(origin: .zero, size: bounds.size))
         } action: { visible = $0 }
         .accessibilityLabel("Working on it")
     }

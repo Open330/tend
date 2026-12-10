@@ -122,7 +122,6 @@ final class Preferences {
     var avatars: AvatarStyle { didSet { defaults.set(avatars.rawValue, forKey: Key.avatars) } }
     var finish: BlobFinish { didSet { defaults.set(finish.rawValue, forKey: Key.finish) } }
     /// The row of room faces under the header: always, or only when opened.
-    var roomsAlwaysShown: Bool { didSet { defaults.set(roomsAlwaysShown, forKey: Key.roomsAlwaysShown) } }
     /// What the + menu offers to put in the field.
     var quickActions: [QuickAction] { didSet { if let data = try? JSONEncoder().encode(quickActions) { defaults.set(data, forKey: Key.quickActions) } } }
     var news: NewsLevel { didSet { defaults.set(news.rawValue, forKey: Key.news) } }
@@ -147,7 +146,6 @@ final class Preferences {
         avatars = defaults.string(forKey: Key.avatars).flatMap(AvatarStyle.init) ?? .shapes
         finish = defaults.string(forKey: Key.finish).flatMap(BlobFinish.init) ?? .clay
         news = defaults.string(forKey: Key.news).flatMap(NewsLevel.init) ?? .everything
-        roomsAlwaysShown = defaults.bool(forKey: Key.roomsAlwaysShown)
         quickActions = defaults.data(forKey: Key.quickActions).flatMap { try? JSONDecoder().decode([QuickAction].self, from: $0) } ?? QuickAction.defaults
         suggestions = defaults.object(forKey: Key.suggestions) as? Bool ?? true
         haptics = defaults.object(forKey: Key.haptics) as? Bool ?? true
@@ -193,7 +191,6 @@ final class Preferences {
         avatars = .shapes
         finish = .clay
         news = .everything
-        roomsAlwaysShown = false
         quickActions = QuickAction.defaults
         suggestions = true
         haptics = true
@@ -215,7 +212,6 @@ final class Preferences {
         static let avatars = "avatars"
         static let finish = "finish"
         static let news = "news"
-        static let roomsAlwaysShown = "roomsAlwaysShown"
         static let quickActions = "quickActions"
         static let suggestions = "suggestions"
         static let haptics = "haptics"

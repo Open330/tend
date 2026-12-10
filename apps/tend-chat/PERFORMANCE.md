@@ -60,3 +60,21 @@ Apple M5, macOS 27.2.1, Xcode 27.2에서 동일 fixture로 기준과 개선 빌�
 - `xcodegen generate`로 새 벤치 소스가 포함된 프로젝트를 생성했다.
 - `xcodebuild -project TendChat.xcodeproj -scheme TendChatMac -destination 'platform=macOS' -derivedDataPath <임시폴더> test </dev/null`에서 35개 테스트가 통과했다. 도우미별 관찰과 아카이브에서 복원한 방별 메시지의 순서·중복·갱신을 확인하는 회귀 테스트를 포함한다.
 - macOS Release와 `-destination 'generic/platform=iOS Simulator' build` 빌드가 통과했다. iOS 런타임은 미확인이다.
+
+## 0.7.0: 목록 ↔ 방 2단계
+
+가로 페이저를 없애고 `NavigationSplitView`(목록 + 방 하나)로 바꾼 뒤 같은 fixture로 다시 쟀다. 벤치 창은 목록이 함께 보이도록 1100×760으로 넓혔다. 방 전환은 `openRequest`로 메시지가 가장 많은 세션과 Tend 방을 번갈아 연다. 가로 스와이프 측정은 페이저가 없어져 뺐다. 대기는 바쁜 방(작업 중인 도우미의 타이핑 표시가 보임), Tend 방, 다시 바쁜 방 순서로 5초씩 잰다. Apple M5, Release, 1~2회 실행이다.
+
+| 지표 | 0.6 (페이저) | 0.7 |
+| --- | ---: | ---: |
+| 방 전환, 메인 런루프 p95 | 101.51 ms (12페이지) | 24.1~26.6 ms |
+| 세로 스크롤, 메인 런루프 p95 | 26.65 ms | 23.9~26.1 ms |
+| 동일 스냅샷 적용, 중앙값 | 0.167 ms | 0.120~0.126 ms |
+| 요약 1건 변경 스냅샷 적용, 중앙값 | 0.356 ms | 0.288~0.406 ms |
+| 요약 변경 24회당 `MessageRow.body` | 55회 | 0회 |
+| 대기 CPU, Tend 방 | 0.02% | 0.02% |
+| 대기 CPU, 타이핑 표시가 보이는 방 | 미측정 | 14.0% → 0.6~0.8% |
+
+- 방 화면이 도우미 하나의 요약 변경에도 다시 그려지면서 모든 `MessageRow`를 다시 평가했다(24회당 3,648회). 행이 메시지·방 표시 여부만 비교하도록 `Equatable`로 만들었다. 행이 읽는 도우미 정보는 각 행이 따로 관찰한다.
+- 타이핑 표시가 화면에 보이는 동안 60fps 애니메이션이 매 프레임 창 전체의 디스플레이 리스트를 다시 만들었다(`sample`에서 `NSHostingView.layout` → `renderDisplayList`). 점이 초당 3번 차례로 켜지게 바꿨다. 반복 애니메이션(`repeatForever`)으로 바꾼 시험 빌드는 줄지 않았다.
+- Debug 빌드는 같은 장면에서 대기 CPU가 더 높게 나온다. 위 표는 Release 값이다.

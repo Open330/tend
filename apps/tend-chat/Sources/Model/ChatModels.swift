@@ -222,9 +222,26 @@ struct ChatMessage: Identifiable, Hashable, Sendable, Codable {
     /// The room it was said in, fixed when it arrived: it stays there if
     /// the helper later moves to another session or leaves.
     var room: String?
+    /// The order it arrived in, across the whole chat: what you have read
+    /// is "up to here" per room (ChatStore.readMarks).
+    var seq: Int?
+
+    var isQuestion: Bool { if case .question = kind { true } else { false } }
+    /// Tend's "these finished" card: the session news card says it now.
+    var isFinishedRoster: Bool {
+        if case .roster = kind, author == .tend, id.hasPrefix("finished-") || id.hasPrefix("recent-") { return true }
+        return false
+    }
 }
 
 extension String {
+    /// Without markdown marks (**, `, links): for one-line previews.
+    var plain: String {
+        guard contains(where: { "*_`[#".contains($0) }) else { return self }
+        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        return (try? AttributedString(markdown: self, options: options)).map { String($0.characters) } ?? self
+    }
+
     var firstLine: String? {
         split(separator: "\n", omittingEmptySubsequences: true)
             .lazy

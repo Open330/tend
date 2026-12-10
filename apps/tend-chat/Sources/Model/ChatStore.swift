@@ -65,7 +65,7 @@ final class ChatStore {
     private(set) var allComputers: [Computer] = []
     /// Every helper as the fleet reported it, before Settings styled it.
     private var rawHelpers: [Helper] = [] {
-        didSet { styledHelpers = nil }
+        didSet { styledHelpers = nil; newsCache = nil }
     }
     private(set) var messages: [ChatMessage] = [] {
         didSet {
@@ -73,6 +73,7 @@ final class ChatStore {
             messageIDs = Set(messages.map(\.id))
             mainMessageCache = nil
             threads = nil
+            newsCache = nil
             scheduleSave()
         }
     }
@@ -80,14 +81,20 @@ final class ChatStore {
 
     /// New messages for one helper get its room as it is now, for good.
     private func stampRooms(from start: Int) {
-        guard start < messages.count else { return }
         var stamped = messages
         var changed = false
-        for index in start..<stamped.count where stamped[index].room == nil {
-            let helperID = stamped[index].thread ?? (stamped[index].recipients.count == 1 ? stamped[index].recipients[0] : nil)
-            if let helperID, let helper = byID[helperID] {
-                stamped[index].room = helper.roomID
-                changed = true
+        for index in stamped.indices where stamped[index].seq == nil {
+            lastSeq += 1
+            stamped[index].seq = lastSeq
+            changed = true
+        }
+        if start < stamped.count {
+            for index in start..<stamped.count where stamped[index].room == nil {
+                let helperID = stamped[index].thread ?? (stamped[index].recipients.count == 1 ? stamped[index].recipients[0] : nil)
+                if let helperID, let helper = byID[helperID] {
+                    stamped[index].room = helper.roomID
+                    changed = true
+                }
             }
         }
         guard changed else { return }
@@ -95,6 +102,9 @@ final class ChatStore {
         messages = stamped
         stamping = false
     }
+    /// The newest arrival's ChatMessage.seq.
+    @ObservationIgnored private var lastSeq = 0
+    @ObservationIgnored private var newsCache: [String: RoomNews]?
     @ObservationIgnored private var messageIDs: Set<String> = []
     @ObservationIgnored private var threads: [String: [ChatMessage]]?
     @ObservationIgnored private var mainMessageCache: (filter: MainMessageFilter, messages: [ChatMessage])?
@@ -184,7 +194,7 @@ final class ChatStore {
     var crews: [String: Crew] { Crew.group(helpers, letters: prefs.avatars == .letters) }
 
     func crew(_ id: String) -> Crew? {
-        guard id != ChatPager.tend else { return nil }
+        guard id != ChatHome.tend else { return nil }
         let members = helpers.filter { $0.roomID == id }
         guard !members.isEmpty else { return nil }
         return Crew.group(members, letters: prefs.avatars == .letters)[id]
@@ -213,6 +223,69 @@ final class ChatStore {
     }
 
     private func home(_ helper: String) -> String? { roomOf[helper] ?? byID[helper]?.roomID }
+
+    // MARK: Read and unread
+
+    /// Per room (Tend's too), the newest message read there.
+    private(set) var readMarks: [String: Int] = [:] {
+        didSet { newsCache = nil; scheduleSave() }
+    }
+    /// Everything up to this counts as read (the chat as kept before 0.7).
+    private(set) var readFloor = 0 {
+        didSet { newsCache = nil }
+    }
+
+    /// What is new in a room, for the list and Tend's session news.
+    struct RoomNews: Equatable {
+        /// The newest line said in the room, by anyone.
+        var last: ChatMessage?
+        /// The newest from its helpers (or Tend about them).
+        var latest: ChatMessage?
+        /// Messages from them since you last looked (small notes not counted).
+        var unread = 0
+        /// The first of those.
+        var firstUnread: String?
+    }
+
+    /// Every room's news (Tend's room under ChatHome.tend), worked out once
+    /// per change.
+    var news: [String: RoomNews] {
+        let filter = MainMessageFilter(hiddenComputers: prefs.hiddenComputers, styles: prefs.styles, news: prefs.news)
+        if let newsCache, newsFilter == filter { return newsCache }
+        let main = Set(mainMessages.map(\.id))
+        var out: [String: RoomNews] = [:]
+        for message in messages where message.kind != .divider {
+            var rooms: [String] = []
+            if let room = room(of: message) {
+                rooms.append(room)
+            } else {
+                rooms += Set(message.recipients.compactMap(home))
+            }
+            if main.contains(message.id) { rooms.append(ChatHome.tend) }
+            for room in rooms {
+                var entry = out[room, default: RoomNews()]
+                entry.last = message
+                if message.author != .me {
+                    entry.latest = message
+                    if message.kind != .note, (message.seq ?? 0) > max(readFloor, readMarks[room] ?? 0) {
+                        entry.unread += 1
+                        if entry.firstUnread == nil { entry.firstUnread = message.id }
+                    }
+                }
+                out[room] = entry
+            }
+        }
+        newsCache = out
+        newsFilter = filter
+        return out
+    }
+    @ObservationIgnored private var newsFilter: MainMessageFilter?
+
+    /// You have seen everything in this room so far.
+    func markRead(_ room: String) {
+        guard (news[room]?.unread ?? 0) > 0 else { return }
+        readMarks[room] = lastSeq
+    }
 
     /// Who a message typed in this room goes to: the helper picked (kept
     /// in the room's draft, fixed when you start writing), else the room's
@@ -282,7 +355,9 @@ final class ChatStore {
             sentTexts: sentTexts.mapValues { Array($0) },
             demo: demo?.archive(),
             language: Self.language,
-            rooms: roomOf
+            rooms: roomOf,
+            reads: readMarks,
+            readFloor: readFloor
         )
         await archive.save(saved, archiveKey)
     }
@@ -293,7 +368,15 @@ final class ChatStore {
         // The demo's helpers speak the language they were made in: after a
         // language change, start a fresh demo in the new one.
         if source == .demo, saved.language != Self.language { return false }
+        lastSeq = saved.messages.compactMap(\.seq).max() ?? 0
         messages = saved.messages
+        if let reads = saved.reads {
+            readMarks = reads
+            readFloor = saved.readFloor ?? 0
+        } else {
+            // Kept before there were read marks: all of it was seen.
+            readFloor = lastSeq
+        }
         rawHelpers = saved.helpers
         byID = Dictionary(saved.helpers.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         allComputers = saved.computers
@@ -370,8 +453,13 @@ final class ChatStore {
         let messages = messages
         let filter = MainMessageFilter(hiddenComputers: prefs.hiddenComputers, styles: prefs.styles, news: prefs.news)
         if let mainMessageCache, mainMessageCache.filter == filter { return mainMessageCache.messages }
+        // Tend's room is the conversation with Tend: what you said, Tend's
+        // answers, and helpers' questions. Their results and small news stay
+        // in their rooms; the room list and the session news card point there.
         let main = messages.filter { message in
             guard message.inMain else { return false }
+            if case .helper = message.author, !message.isQuestion { return false }
+            if message.isFinishedRoster { return false }
             guard let thread = message.thread else { return true }
             if !filter.hiddenComputers.isEmpty, let host = thread.split(separator: "/").first,
                filter.hiddenComputers.contains(String(host)) { return false }
@@ -475,6 +563,9 @@ final class ChatStore {
         receivedPulse = [:]
         byID = [:]
         messages = []
+        lastSeq = 0
+        readMarks = [:]
+        readFloor = 0
         screens = [:]
         sentTexts = [:]
         // Unsent text and files belong to the place they were written for.

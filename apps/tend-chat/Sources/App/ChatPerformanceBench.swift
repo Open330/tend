@@ -6,7 +6,7 @@ import SwiftUI
 @MainActor
 enum ChatPerformanceBench {
     private static let clock = ContinuousClock()
-    private static let size = CGSize(width: 460, height: 760)
+    private static let size = CGSize(width: 1100, height: 760)
     private static var counts: [String: Int]?
     private static var durations: [String: Double] = [:]
 
@@ -98,35 +98,24 @@ enum ChatPerformanceBench {
         try await Task.sleep(for: .milliseconds(850))
         reportCounts("startup")
 
-        guard let horizontal = scrollViews(in: hosting).first(where: { $0.documentVisibleRect.width < ($0.documentView?.bounds.width ?? 0) })
-        else { throw BenchError.scrollView }
-        let rooms = store.rooms
+        // Opening rooms from the list: the busiest session and Tend's room
+        // in turn, ending in the busiest one.
+        let crews = store.crews
+        guard let busiest = store.rooms.max(by: {
+            (crews[$0].map { store.messages(in: $0).count } ?? 0) < (crews[$1].map { store.messages(in: $0).count } ?? 0)
+        }) else { throw BenchError.fixture }
         for index in 0..<4 {
-            let target = index.isMultiple(of: 2) ? rooms[11] : ChatPager.tend
-            let from = horizontal.documentVisibleRect.minX
+            let target = index.isMultiple(of: 2) ? ChatHome.tend : busiest
             let cpu = cpuSeconds()
             let began = clock.now
             store.openRequest = target
             let result = try await sampleFrames(54, hosting: hosting, window: window)
-            let to = horizontal.documentVisibleRect.minX
-            guard abs(to - from) > size.width else { throw BenchError.noMovement("jump", from, to) }
-            report("jump", began: began, cpu: cpu, frames: result, from: from, to: to)
-        }
-
-        for index in 0..<4 {
-            let from = horizontal.documentVisibleRect.minX
-            let cpu = cpuSeconds()
-            let began = clock.now
-            let gesture = try await scroll(dx: index.isMultiple(of: 2) ? size.width : -size.width, dy: 0, in: horizontal, hosting: hosting, window: window)
-            let result = gesture + (try await sampleFrames(36, hosting: hosting, window: window))
-            let to = horizontal.documentVisibleRect.minX
-            guard abs(to - from) > size.width / 2 else { throw BenchError.noMovement("swipe", from, to) }
-            report("swipe", began: began, cpu: cpu, frames: result, from: from, to: to)
+            report("open", began: began, cpu: cpu, frames: result, from: 0, to: 0)
         }
 
         guard let vertical = scrollViews(in: hosting).max(by: {
             ($0.documentView?.bounds.height ?? 0) < ($1.documentView?.bounds.height ?? 0)
-        }), (vertical.documentView?.bounds.height ?? 0) > 10_000 else { throw BenchError.scrollView }
+        }), (vertical.documentView?.bounds.height ?? 0) > 5_000 else { throw BenchError.scrollView }
         for index in 0..<4 {
             let from = vertical.documentVisibleRect.minY
             let cpu = cpuSeconds()
@@ -164,14 +153,24 @@ enum ChatPerformanceBench {
             reportCounts(changed ? "poll-changed" : "poll-unchanged")
         }
 
+        // Idle in the busiest room (a working helper's typing bubble
+        // moves), in Tend's room (as before 0.7), and in the busiest again.
+        for (name, room) in [("idle busiest room", busiest), ("idle tend room", ChatHome.tend), ("idle busiest room again", busiest)] {
+            store.openRequest = room
+            try await Task.sleep(for: .seconds(1))
+            try await idle(name)
+        }
+    }
+
+    private static func idle(_ name: String) async throws {
         let before = BlobPainter.paints
         let idleStart = clock.now
         let idleCPU = cpuSeconds()
         try await Task.sleep(for: .seconds(5))
         let elapsed = milliseconds(idleStart.duration(to: clock.now)) / 1_000
-        print(String(format: "idle cpu %.2f%%  avatar paints/s %.1f", (cpuSeconds() - idleCPU) / elapsed * 100,
+        print(String(format: "%@ cpu %.2f%%  avatar paints/s %.1f", name, (cpuSeconds() - idleCPU) / elapsed * 100,
                      Double(BlobPainter.paints - before) / elapsed))
-        reportCounts("idle")
+        reportCounts(name)
     }
 
     private static func layout(_ hosting: NSView, in window: NSWindow) {

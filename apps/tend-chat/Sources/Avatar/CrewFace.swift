@@ -17,12 +17,29 @@ struct CrewFace: View {
 
     /// More than this and the room shows the first ones and a count.
     static let most = 8
+    /// Below this size slices cannot be told apart: the room shows the
+    /// helper that leads it, with how many share the room.
+    static let smallest: CGFloat = 28
 
     var body: some View {
         if let one = crew.single {
             TendBlob(look: one.look, mood: one.state.mood, size: size, phase: one.look.hue, live: false)
                 .contentShape(Rectangle())
                 .onTapGesture { onPick?(one.id) }
+        } else if size < Self.smallest, !split, let lead = crew.lead ?? crew.members.first {
+            TendBlob(look: lead.look, mood: crew.state.mood, size: size, phase: lead.look.hue, live: false)
+                .overlay(alignment: .bottomTrailing) {
+                    Text("\(crew.members.count)")
+                        .font(.system(size: max(7, size * 0.36), weight: .heavy, design: .rounded))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 2.5)
+                        .frame(minWidth: size * 0.5)
+                        .background(Theme.tint(crew.look), in: Capsule())
+                        .overlay(Capsule().stroke(Theme.paper, lineWidth: 1))
+                        .offset(x: size * 0.18, y: size * 0.12)
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(String(localized: "\(crew.name), \(crew.members.count) helpers"))
         } else {
             pieces
         }

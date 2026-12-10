@@ -281,8 +281,12 @@ private final class Marker {}
         store.startDemo()
         let main = store.mainMessages
         #expect(!main.contains { $0.id.hasPrefix("re-") }, "results stay in threads")
-        #expect(main.contains { if case .roster = $0.kind { $0.id.hasPrefix("recent-") } else { false } })
+        #expect(!main.contains { $0.isFinishedRoster }, "the session news card says who finished")
         #expect(main.contains { if case .question = $0.kind { true } else { false } }, "questions still come one by one")
+        // Each finished helper's result is its room's news.
+        for helper in store.helpers where helper.state == .finished && helper.lastResponse != nil {
+            #expect(store.news[helper.roomID]?.latest != nil)
+        }
     }
 
     @Test func manyResultsAtOnceBecomeOneCard() {
@@ -395,7 +399,6 @@ private final class Marker {}
         #expect(prefs.quickActions.last?.title == "Deploy")
         prefs.resetAll()
         #expect(prefs.quickActions.count == QuickAction.defaults.count)
-        #expect(!prefs.roomsAlwaysShown)
     }
 
     @Test func anAttachedFileDoesNotChangeWhoGetsIt() async {
@@ -499,6 +502,93 @@ private final class Marker {}
         // Its receipt in Tend's room leads back to that room.
         let sent = store.messages.last { $0.recipients == [review.id] }!
         #expect(store.room(of: sent) == tend.id)
+    }
+
+    @Test func tendsRoomIsTheConversationWithTend() {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        store.send("What's everyone doing?")
+        let main = store.mainMessages
+        #expect(!main.isEmpty)
+        for message in main {
+            if case .helper = message.author { #expect(message.isQuestion, "only questions from helpers: \(message.id)") }
+        }
+        #expect(main.contains { $0.author == .me })
+    }
+
+    @Test func unreadIsCountedPerRoomAndClearedWhenSeen() throws {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        let news = store.news
+        let room = try #require(store.rooms.first { (news[$0]?.unread ?? 0) > 0 })
+        let first = try #require(news[room]?.firstUnread)
+        #expect(store.messages.contains { $0.id == first })
+        store.markRead(room)
+        #expect(store.news[room]?.unread == 0)
+        #expect(store.news[room]?.latest != nil, "read news is still the room's news")
+        // Other rooms are untouched.
+        let others = store.rooms.filter { $0 != room }.reduce(0) { $0 + (news[$1]?.unread ?? 0) }
+        #expect(store.rooms.filter { $0 != room }.reduce(0) { $0 + (store.news[$1]?.unread ?? 0) } == others)
+        // Every message has its place in the order of arrival.
+        let seqs = store.messages.compactMap(\.seq)
+        #expect(seqs.count == store.messages.count)
+        #expect(seqs == seqs.sorted())
+    }
+
+    @Test func whatWasReadSurvivesARelaunch() async throws {
+        let archive = temporaryArchive()
+        defer { try? FileManager.default.removeItem(at: archive.folder) }
+        let first = ChatStore(prefs: .ephemeral(), archive: archive)
+        first.startDemo()
+        let unread = first.rooms.filter { (first.news[$0]?.unread ?? 0) > 0 }
+        try #require(unread.count >= 2)
+        first.markRead(unread[0])
+        await first.saveNow()
+
+        let second = ChatStore(prefs: .ephemeral(), archive: archive)
+        second.startDemo()
+        #expect(second.news[unread[0]]?.unread == 0)
+        #expect((second.news[unread[1]]?.unread ?? 0) > 0)
+    }
+
+    @Test func aChatKeptBeforeReadMarksStartsAllRead() async throws {
+        let archive = temporaryArchive()
+        defer { try? FileManager.default.removeItem(at: archive.folder) }
+        let first = ChatStore(prefs: .ephemeral(), archive: archive)
+        first.startDemo()
+        await first.saveNow()
+        // As 0.6 kept it: no read marks, no arrival order.
+        var saved = try #require(archive.load("demo"))
+        saved.reads = nil
+        saved.readFloor = nil
+        saved.messages = saved.messages.map { var message = $0; message.seq = nil; return message }
+        await archive.save(saved, "demo")
+
+        let second = ChatStore(prefs: .ephemeral(), archive: archive)
+        second.startDemo()
+        let kept = Set(saved.messages.map(\.id))
+        for room in second.rooms {
+            let news = second.news[room]
+            if let first = news?.firstUnread { #expect(!kept.contains(first), "\(room) counts a kept message as new") }
+        }
+    }
+
+    @Test func theListPutsTendThenWhoNeedsYou() {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        let order = RoomList.order(store)
+        #expect(order.first == ChatHome.tend)
+        #expect(Set(order.dropFirst()) == Set(store.rooms))
+        let crews = store.crews
+        let waiting = order.dropFirst().prefix { (crews[$0]?.waiting ?? 0) > 0 }
+        #expect(order.dropFirst().filter { (crews[$0]?.waiting ?? 0) > 0 }.count == waiting.count)
+    }
+
+    @Test func sessionNamesOnTwoComputersAreFound() throws {
+        let json = #"{"hosts":[{"alias":"a","state":"online","remote":{"agents":[{"agent_session_id":"x","kind":"codex","state":"idle","pane":"%1","tmux_session":"work"}]}},{"alias":"b","state":"online","remote":{"agents":[{"agent_session_id":"y","kind":"codex","state":"idle","pane":"%2","tmux_session":"work"},{"agent_session_id":"z","kind":"codex","state":"idle","pane":"%3","tmux_session":"solo"}]}}]}"#
+        let fleet = try JSONDecoder().decode(WireFleet.self, from: Data(json.utf8))
+        let crews = Crew.group(FleetFeed.helpers(fleet), letters: false)
+        #expect(RoomList.namesUsedTwice(crews) == ["work"])
     }
 
 }

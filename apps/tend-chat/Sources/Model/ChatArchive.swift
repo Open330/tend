@@ -29,6 +29,10 @@ struct ChatArchive: Sendable {
         var language: String?
         /// Every helper's room, those that left included (see ChatStore.roomOf).
         var rooms: [String: String]?
+        /// Per room, the last message read (ChatMessage.seq); nil before 0.7.
+        var reads: [String: Int]?
+        /// Everything up to this was read when the chat was picked up.
+        var readFloor: Int?
     }
 
     func load(_ key: String) -> Saved? {

@@ -71,6 +71,67 @@ struct AttachmentView: View {
     }
 }
 
+extension Attachment {
+    /// A terminal or a browser screen: big, and best looked at beside the
+    /// conversation.
+    var opensBeside: Bool {
+        switch kind {
+        case .terminal, .browser: true
+        default: false
+        }
+    }
+}
+
+/// A terminal or screen in a room, folded to one line: tap to see it in
+/// the side panel.
+struct AttachmentChip: View {
+    let attachment: Attachment
+    let look: BlobLook
+    @Environment(\.inspect) private var inspect
+
+    var body: some View {
+        let tint = Theme.tint(look)
+        Button { inspect(.attachment(attachment)) } label: {
+            HStack(spacing: 6) {
+                Image(systemName: symbol).font(.system(size: 11, weight: .bold))
+                Text(title).font(.rounded(.caption, weight: .semibold)).lineLimit(1)
+                if let at {
+                    Text(shortAge(at)).font(.caption2).foregroundStyle(.secondary)
+                }
+                Image(systemName: "sidebar.right").font(.system(size: 10, weight: .bold)).foregroundStyle(.secondary)
+            }
+            .foregroundStyle(tint)
+            .padding(.horizontal, 10).padding(.vertical, 6)
+            .background(tint.opacity(0.1), in: Capsule())
+            .overlay(Capsule().stroke(tint.opacity(0.2)))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(Squishy())
+        .help("Open beside the chat")
+        .accessibilityHint("Opens it beside the chat")
+    }
+
+    private var symbol: String {
+        if case .browser = attachment.kind { return "safari" }
+        return "terminal"
+    }
+
+    private var title: String {
+        switch attachment.kind {
+        case .browser(_, let page, let title, _): title.isEmpty ? (page?.host() ?? String(localized: "Browser")) : title
+        default: String(localized: "Terminal")
+        }
+    }
+
+    private var at: Date? {
+        switch attachment.kind {
+        case .terminal(_, _, let at): at
+        case .browser(_, _, _, let at): at
+        default: nil
+        }
+    }
+}
+
 extension URL: @retroactive Identifiable {
     public var id: String { absoluteString }
 }

@@ -22,7 +22,7 @@ struct TendChatApp: App {
         }
         .commands { RoomCommands() }
         #if os(macOS)
-        .defaultSize(width: 460, height: 760)
+        .defaultSize(width: 980, height: 760)
         #endif
         #if os(macOS)
         Settings {
@@ -49,8 +49,8 @@ struct RootView: View {
     @Environment(\.scenePhase) private var phase
 
     var body: some View {
-        // The pager answers store.openRequest itself (notification taps).
-        NavigationStack { ChatPager() }
+        // The home answers store.openRequest itself (notification taps).
+        ChatHome()
         .tint(Theme.accent)
         // Write the conversation out before the system may end the app.
         .onChange(of: phase) { _, now in
