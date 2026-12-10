@@ -1024,6 +1024,17 @@ pub struct CollaborationUpdate {
     /// both recorded. `None` for internal updates that have no external key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    /// Whether this update was declared a *question* by its author (the
+    /// dashboard's `is_question` flag). Persisted so a later owner answer can be
+    /// bound to a specific existing question update. Absent/`false` for progress
+    /// updates and answers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub question: bool,
+    /// For an owner answer, the sequence of the question update it answers. The
+    /// read projection surfaces this so a reader can tell which question an
+    /// answer addresses. `None` for questions and plain progress updates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<u64>,
 }
 
 /// Cross-node causal link. Metadata only; it grants no participant authority.
@@ -1325,6 +1336,22 @@ impl CollaborationRequest {
         at: OffsetDateTime,
         key: Option<String>,
     ) {
+        self.append_update_full(author, body, at, key, false, None);
+    }
+
+    /// The full update append: additionally records whether the update is a
+    /// `question` and, for an owner answer, the `answers` question sequence it
+    /// addresses. Both are persisted so a later answer can be bound to a
+    /// specific question and the read projection can show the linkage.
+    fn append_update_full(
+        &mut self,
+        author: Participant,
+        body: String,
+        at: OffsetDateTime,
+        key: Option<String>,
+        question: bool,
+        answers: Option<u64>,
+    ) {
         self.waiting_on_you = None;
         if !author.console {
             self.source_wait_since = None;
@@ -1336,6 +1363,8 @@ impl CollaborationRequest {
             body,
             at,
             key,
+            question,
+            answers,
         });
         while self.updates.len() > 32
             || self
@@ -5362,11 +5391,13 @@ impl CollaborationStore {
                     generation: request.generation(),
                 });
             }
-            request.append_update_keyed(
+            request.append_update_full(
                 endpoint.clone(),
                 body.clone(),
                 OffsetDateTime::now_utc(),
                 key.clone(),
+                is_question,
+                None,
             );
             // Arm the targeted metadata nudge for a question to a pane sender:
             // a bodyless wake the daemon delivers so an idle sender does not
@@ -5401,53 +5432,61 @@ impl CollaborationStore {
         Ok(updated)
     }
 
-    /// Append an **owner-approved answer authored by the local sender or
-    /// console** into an external request's thread — the dashboard's in-process
-    /// seam for replying to an external participant's question.
+    /// Append an **owner-approved answer authored by the console relay** into an
+    /// external request's thread — the dashboard's in-process seam for replying
+    /// to an external participant's question.
     ///
     /// The ordinary [`Self::update_request`] path refuses any non-endpoint
     /// writer of an external request (`reject_foreign_external_write`), and
     /// [`Self::external_update`] always records the *external recipient* as the
     /// author. Neither can post an answer attributed to the local side. This
     /// method is that missing path: the dashboard calls it *after* the owner's
-    /// approval gate, naming the local `author` (a pane sender or the console).
+    /// approval gate.
     ///
-    /// It is **fenced and idempotent** against a stale or retried approval:
+    /// It is **bound to the approved question and recipient** and idempotent:
     ///
-    /// - `answers_seq` is the update sequence (the question's
-    ///   [`CollaborationRequest::generation`]) the owner read when approving. It
-    ///   must not be in the future of the live row (an answer cannot cite a
-    ///   question that does not exist yet → [`CollaborationError::Changed`]).
-    /// - `key` is a durable idempotency key: a retry with the same key and the
-    ///   same answer body returns the stored row without appending again; the
-    ///   same key with a different body is a
+    /// - `author` must be the **console** identity the relay uses — never a pane
+    ///   agent and never the external endpoint ([`CollaborationError::NotParticipant`]).
+    /// - `expected_endpoint` is the external engagement the owner approved for.
+    ///   It must still be the live recipient under the write lock; a request
+    ///   rebound to a different endpoint, or not external at all, is refused — so
+    ///   a revoked or replaced engagement cannot be answered by a stale approval.
+    /// - `answers_seq` must name an **existing question update**: greater than 0,
+    ///   present in the thread, flagged a question, and the *latest* question
+    ///   still pending (no newer question has arrived). Zero, a non-question
+    ///   sequence, a future sequence, or a superseded question is refused
+    ///   ([`CollaborationError::Changed`]). The sequence is stored on the
+    ///   appended answer (`CollaborationUpdate::answers`) so the read projection
+    ///   shows which question it answers.
+    /// - `key` is a durable idempotency key in the **owner-answer namespace**
+    ///   (distinct from external-update keys): a retry with the same key and body
+    ///   returns the stored row; a reused key with a different payload is a
     ///   [`CollaborationError::UpdateKeyConflict`].
-    /// - The external engagement/recipient must still be **live** under the
-    ///   write lock: the request is external and not terminal (a cancelled,
-    ///   expired, retired or superseded request refuses the answer).
-    /// - The pending external-question nudge is cleared **only if no newer
-    ///   question arrived** after the one being answered: it is released when
-    ///   `answers_seq == request.generation()` at entry, and left armed
-    ///   otherwise so the owner is still nudged about the unanswered follow-up.
-    ///
-    /// `author` must be a local participant (pane or console), never external —
-    /// an external author would be an endpoint writing its own thread, which is
-    /// `external_update`'s job.
-    #[allow(clippy::too_many_lines)] // fence, liveness, keyed idempotency and conditional nudge-clear form one write boundary
+    /// - The pending external-question nudge is cleared once the answer lands
+    ///   (the latest question is now answered).
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)] // binding, liveness, keyed idempotency and nudge-clear form one write boundary
     pub async fn external_owner_answer(
         &self,
         author: &Participant,
+        expected_endpoint: &Participant,
         request_id: &str,
         body: String,
         answers_seq: u64,
         key: Option<String>,
     ) -> Result<CollaborationRequest, CollaborationError> {
         self.ensure_enabled()?;
-        if author.is_external() {
+        // Only the console relay may author an owner answer — not a pane agent,
+        // and never the external endpoint writing its own thread.
+        if !author.console || author.is_external() {
             return Err(CollaborationError::NotParticipant(
-                "an owner answer must be authored by a local pane sender or the console".into(),
+                "an owner answer must be authored by the console relay identity".into(),
             ));
         }
+        let Some(expected) = expected_endpoint.external.as_ref() else {
+            return Err(CollaborationError::NotParticipant(
+                "an owner answer must name the approved external endpoint".into(),
+            ));
+        };
         let body = body.trim().to_string();
         if body.is_empty() {
             return Err(CollaborationError::EmptyMessage);
@@ -5464,37 +5503,58 @@ impl CollaborationStore {
                 )));
             }
         }
+        if answers_seq == 0 {
+            return Err(CollaborationError::Changed {
+                request: request_id.to_string(),
+                generation: 0,
+            });
+        }
         let _transaction = self.transaction_lock.lock().await;
         let mut staged = self.stage_request_rows(&[request_id]).await;
-        // Liveness and fence under the write lock, before any idempotency
-        // decision: the recipient is still an external engagement, the request
-        // is still open, and the cited question sequence is not in the future.
-        let (recipient_key, current_generation) = {
+        // Binding, liveness and fence under the write lock, before any
+        // idempotency decision.
+        let recipient_key = {
             let request = staged
                 .get(request_id)
                 .ok_or_else(|| CollaborationError::NotFound(request_id.to_string()))?;
-            let Some(external) = request.to.external.as_ref() else {
+            let Some(live) = request.to.external.as_ref() else {
                 return Err(CollaborationError::NotParticipant(format!(
                     "request {request_id} is not an external assignment"
                 )));
             };
+            // The approved endpoint must still be the live recipient: a rebind to
+            // a different engagement invalidates the approval.
+            if external::endpoint_key(live) != external::endpoint_key(expected) {
+                return Err(CollaborationError::NotParticipant(format!(
+                    "request {request_id} is no longer assigned to the approved endpoint"
+                )));
+            }
             if request.status.is_terminal() {
                 return Err(CollaborationError::AlreadyTerminal(request_id.to_string()));
             }
-            let generation = request.generation();
-            if answers_seq > generation {
+            // `answers_seq` must name an existing question that is still the
+            // latest one pending: the update at that sequence exists, is a
+            // question, and no later question has since been posted.
+            let names_a_question = request
+                .updates
+                .iter()
+                .any(|u| u.sequence == answers_seq && u.question);
+            let later_question = request
+                .updates
+                .iter()
+                .any(|u| u.sequence > answers_seq && u.question);
+            if !names_a_question || later_question {
                 return Err(CollaborationError::Changed {
                     request: request_id.to_string(),
-                    generation,
+                    generation: request.generation(),
                 });
             }
-            (external::endpoint_key(external), generation)
+            external::endpoint_key(live)
         };
-        // Idempotency by explicit key against the durable key table (full
-        // payload fingerprint; owner answers carry no attempt, so the attempt
-        // field is empty and the question flag is false). A retry with the same
-        // key and body returns the stored row; a reused key with a changed body
-        // is a conflict.
+        // Idempotency by explicit key against the durable key table in the
+        // OWNER-ANSWER namespace (`answer:` prefixed), so an external update and
+        // an owner answer that happen to share a key string never collide.
+        let namespaced_key = key.as_deref().map(external::owner_answer_key);
         let payload = external::UpdatePayload {
             body: &body,
             is_question: false,
@@ -5502,47 +5562,47 @@ impl CollaborationStore {
             attempt_id: "",
             generation: answers_seq,
         };
-        if let Some(external) = staged.get(request_id).and_then(|r| r.to.external.clone()) {
-            if let Some(key) = key.as_deref() {
-                match self.check_update_key(&external, request_id, key, payload)? {
-                    external::UpdateKeyCheck::Duplicate => {
-                        return staged
-                            .get(request_id)
-                            .cloned()
-                            .ok_or_else(|| CollaborationError::NotFound(request_id.to_string()));
-                    }
-                    external::UpdateKeyCheck::Conflict => {
-                        return Err(CollaborationError::UpdateKeyConflict {
-                            request: request_id.to_string(),
-                            key: key.to_string(),
-                        });
-                    }
-                    external::UpdateKeyCheck::Fresh => {}
+        if let Some(namespaced) = namespaced_key.as_deref() {
+            match self.check_update_key(expected, request_id, namespaced, payload)? {
+                external::UpdateKeyCheck::Duplicate => {
+                    return staged
+                        .get(request_id)
+                        .cloned()
+                        .ok_or_else(|| CollaborationError::NotFound(request_id.to_string()));
                 }
+                external::UpdateKeyCheck::Conflict => {
+                    return Err(CollaborationError::UpdateKeyConflict {
+                        request: request_id.to_string(),
+                        key: key.clone().unwrap_or_default(),
+                    });
+                }
+                external::UpdateKeyCheck::Fresh => {}
             }
         }
-        let clear_nudge = answers_seq == current_generation;
         let updated = {
             let request = staged
                 .get_mut(request_id)
                 .ok_or_else(|| CollaborationError::NotFound(request_id.to_string()))?;
-            request.append_update(author.clone(), body.clone(), OffsetDateTime::now_utc());
-            // Clear the nudge only when the owner answered the latest question;
-            // if a newer question arrived after `answers_seq`, leave it armed so
-            // the sender is still nudged about the follow-up.
-            if clear_nudge {
-                request.external_question_wake = Some(ReplyWake::Released {
-                    reason: ReplyWakeRelease::Read,
-                    at: OffsetDateTime::now_utc(),
-                });
-            }
+            request.append_update_full(
+                author.clone(),
+                body.clone(),
+                OffsetDateTime::now_utc(),
+                namespaced_key.clone(),
+                false,
+                Some(answers_seq),
+            );
+            // The latest pending question is now answered: release the nudge.
+            request.external_question_wake = Some(ReplyWake::Released {
+                reason: ReplyWakeRelease::Read,
+                at: OffsetDateTime::now_utc(),
+            });
             request.clone()
         };
-        let pending_key = match (updated.to.external.as_ref(), key.as_ref()) {
-            (Some(external), Some(key)) => vec![PendingUpdateKey {
+        let pending_key = match (updated.to.external.as_ref(), namespaced_key.as_ref()) {
+            (Some(external), Some(namespaced)) => vec![PendingUpdateKey {
                 endpoint: external.clone(),
                 request_id: request_id.to_string(),
-                key: key.clone(),
+                key: namespaced.clone(),
                 body: body.clone(),
                 is_question: false,
                 recipient_key: recipient_key.clone(),

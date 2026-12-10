@@ -1347,13 +1347,14 @@ async fn update_key_conflict_on_same_key_different_body() {
 #[tokio::test]
 async fn owner_answer_appends_as_local_author_into_external_thread() {
     // Finding #2: the dashboard can append an owner-approved answer authored by
-    // the LOCAL sender (or console) into an external thread — the ordinary
-    // update path refuses a non-endpoint writer, and external_update attributes
-    // the external recipient. This in-process seam attributes the local author
-    // and clears the sender's question nudge.
+    // the CONSOLE relay into an external thread — the ordinary update path
+    // refuses a non-endpoint writer, and external_update attributes the external
+    // recipient. This in-process seam attributes the console author, binds the
+    // answer to the approved endpoint and question, and clears the nudge.
     let store = CollaborationStore::in_memory(CollaborationOptions::default());
     let sender = pane("%1", "owner");
     let endpoint = Participant::external("dots", "eng-1");
+    let console = Participant::console(sender.room.clone());
     let request = store
         .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input())
         .await
@@ -1380,11 +1381,12 @@ async fn owner_answer_appends_as_local_author_into_external_thread() {
         .pending_external_question_unnotified()
         .await
         .is_empty());
-    // The owner approves an answer authored by the local sender, fencing on the
-    // question's update sequence (1) with an idempotency key.
+    // The owner approves an answer authored by the console relay, bound to the
+    // approved endpoint and the question's sequence (1) with an idempotency key.
     let answered = store
         .external_owner_answer(
-            &sender,
+            &console,
+            &endpoint,
             &request.id,
             "use config.toml".into(),
             1,
@@ -1395,8 +1397,13 @@ async fn owner_answer_appends_as_local_author_into_external_thread() {
     let last = answered.updates.last().unwrap();
     assert_eq!(last.body, "use config.toml");
     assert!(
-        !last.author.is_external(),
-        "the owner answer is attributed to the local author, not the endpoint"
+        last.author.console,
+        "the owner answer is attributed to the console relay, not the endpoint"
+    );
+    assert_eq!(
+        last.answers,
+        Some(1),
+        "the answer records which question it addresses"
     );
     // The endpoint sees the answer via its feed (an Updated event).
     let kinds: Vec<_> = store
@@ -1423,10 +1430,17 @@ async fn owner_answer_appends_as_local_author_into_external_thread() {
             .await,
         Err(CollaborationError::NotParticipant(_))
     ));
-    // An external author is refused by the owner-answer path.
+    // A pane author (not the console relay) is refused by the owner-answer path.
     assert!(matches!(
         store
-            .external_owner_answer(&endpoint, &request.id, "nope".into(), 2, None)
+            .external_owner_answer(&sender, &endpoint, &request.id, "nope".into(), 1, None)
+            .await,
+        Err(CollaborationError::NotParticipant(_))
+    ));
+    // The external endpoint itself is refused too.
+    assert!(matches!(
+        store
+            .external_owner_answer(&endpoint, &endpoint, &request.id, "nope".into(), 1, None)
             .await,
         Err(CollaborationError::NotParticipant(_))
     ));
@@ -1634,15 +1648,18 @@ async fn update_key_replay_requires_full_payload_match() {
     ));
 }
 
-/// Finding 4: the owner answer is fenced and idempotent. A stale fence that
-/// cites a future sequence is refused; a retry with the same key returns the
-/// stored row without appending twice; and the nudge is cleared only when the
-/// answered sequence is the latest (a newer question keeps it armed).
+/// Finding 2: the owner answer is bound to the approved endpoint and an
+/// existing, still-pending question, authored by the console relay, idempotent
+/// by key, and clears the nudge. A superseded question, a future sequence, a
+/// zero sequence, a non-question sequence, a wrong endpoint, or a pane author
+/// are all refused.
 #[tokio::test]
-async fn owner_answer_is_fenced_idempotent_and_clears_nudge_only_when_current() {
+#[allow(clippy::too_many_lines)] // one scenario covers every refusal (seq 0/non-question/future/wrong-endpoint/pane-author) plus accept + idempotent retry
+async fn owner_answer_is_bound_to_the_approved_endpoint_and_pending_question() {
     let store = CollaborationStore::in_memory(CollaborationOptions::default());
     let sender = pane("%1", "owner");
     let endpoint = Participant::external("dots", "eng-1");
+    let console = Participant::console(sender.room.clone());
     let request = store
         .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input())
         .await
@@ -1652,28 +1669,19 @@ async fn owner_answer_is_fenced_idempotent_and_clears_nudge_only_when_current() 
         .external_claim(&endpoint, &request.id, &attempt)
         .await
         .unwrap();
-    // First question (generation -> 1).
+    // A progress update (seq 1, NOT a question), then a question (seq 2).
     store
         .external_update(
             &endpoint,
             &request.id,
             &attempt,
             0,
-            "q1".into(),
-            Some("q1".into()),
-            true,
+            "progress".into(),
+            Some("u1".into()),
+            false,
         )
         .await
         .unwrap();
-    // A fence citing a FUTURE sequence is refused.
-    assert!(matches!(
-        store
-            .external_owner_answer(&sender, &request.id, "ans".into(), 5, Some("a1".into()))
-            .await,
-        Err(CollaborationError::Changed { .. })
-    ));
-    // A SECOND question arrives (generation -> 2) before the owner answers the
-    // first. Answering the first (seq 1) must NOT clear the nudge.
     store
         .external_update(
             &endpoint,
@@ -1686,56 +1694,185 @@ async fn owner_answer_is_fenced_idempotent_and_clears_nudge_only_when_current() 
         )
         .await
         .unwrap();
-    let answered_old = store
+    // seq 0 is refused (no question at 0).
+    assert!(matches!(
+        store
+            .external_owner_answer(
+                &console,
+                &endpoint,
+                &request.id,
+                "a".into(),
+                0,
+                Some("k0".into())
+            )
+            .await,
+        Err(CollaborationError::Changed { .. })
+    ));
+    // A non-question sequence (the progress update at 1) is refused.
+    assert!(matches!(
+        store
+            .external_owner_answer(
+                &console,
+                &endpoint,
+                &request.id,
+                "a".into(),
+                1,
+                Some("k1".into())
+            )
+            .await,
+        Err(CollaborationError::Changed { .. })
+    ));
+    // A future sequence is refused.
+    assert!(matches!(
+        store
+            .external_owner_answer(
+                &console,
+                &endpoint,
+                &request.id,
+                "a".into(),
+                9,
+                Some("k9".into())
+            )
+            .await,
+        Err(CollaborationError::Changed { .. })
+    ));
+    // A different endpoint than the one assigned is refused.
+    let other = Participant::external("dots", "eng-OTHER");
+    assert!(matches!(
+        store
+            .external_owner_answer(
+                &console,
+                &other,
+                &request.id,
+                "a".into(),
+                2,
+                Some("ko".into())
+            )
+            .await,
+        Err(CollaborationError::NotParticipant(_))
+    ));
+    // Answering the pending question (seq 2) via the console relay, bound to the
+    // approved endpoint, appends the answer, records `answers`, and clears the
+    // nudge.
+    let answered = store
         .external_owner_answer(
-            &sender,
+            &console,
+            &endpoint,
             &request.id,
-            "answer to q1".into(),
-            1,
-            Some("a1".into()),
+            "answer to q2".into(),
+            2,
+            Some("a2".into()),
         )
         .await
         .unwrap();
-    assert!(
-        answered_old.external_question_wake_owed()
-            || !store
-                .pending_external_question_unnotified()
-                .await
-                .is_empty(),
-        "answering a superseded question leaves the follow-up nudge armed"
-    );
+    assert_eq!(answered.updates.last().unwrap().answers, Some(2));
+    assert!(!answered.external_question_wake_owed());
     // Idempotent retry of the same answer (same key) appends nothing.
-    let before_len = answered_old.updates.len();
+    let len_before = answered.updates.len();
     let retry = store
         .external_owner_answer(
-            &sender,
+            &console,
+            &endpoint,
             &request.id,
-            "answer to q1".into(),
-            1,
-            Some("a1".into()),
+            "answer to q2".into(),
+            2,
+            Some("a2".into()),
         )
         .await
         .unwrap();
     assert_eq!(
         retry.updates.len(),
-        before_len,
+        len_before,
         "a keyed retry of the owner answer is idempotent"
     );
-    // Answering the LATEST question (now generation 3 after the a1 answer)
-    // clears the nudge.
-    let latest_gen = retry.generation();
-    let cleared = store
-        .external_owner_answer(
-            &sender,
+}
+
+/// Finding 3: a reader at cursor 0 that polled an empty feed and then had the
+/// first event age out must still be told to re-snapshot — an open assignment
+/// must never be hidden. Once anything has been trimmed (`floor_seq > 0`),
+/// cursor 0 reports `snapshot_needed`; a genuinely fresh feed (floor 0) does not.
+#[tokio::test]
+async fn cursor_zero_resnapshots_once_the_first_event_aged_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = CollaborationOptions {
+        path: Some(dir.path().join("mailbox.sqlite3")),
+        ..Default::default()
+    };
+    let store = CollaborationStore::load(options).await.unwrap();
+    let endpoint = Participant::external("dots", "eng-1");
+    // A fresh, never-trimmed feed at cursor 0 does NOT demand a re-snapshot.
+    let fresh = store.external_events(&endpoint, 0, 256).await.unwrap();
+    assert!(
+        !fresh.snapshot_needed,
+        "a fresh feed at cursor 0 is not stale"
+    );
+    // Dispatch one event, then age it out. The request stays open.
+    store
+        .external_dispatch(pane("%1", "owner"), endpoint.clone(), dispatch_input())
+        .await
+        .unwrap();
+    store
+        .prune_history(OffsetDateTime::now_utc() + time::Duration::days(1))
+        .await
+        .unwrap();
+    // A reader still at cursor 0 must re-snapshot: the first event aged out, so an
+    // empty return at cursor 0 would otherwise look like "nothing happened".
+    let after = store.external_events(&endpoint, 0, 256).await.unwrap();
+    assert!(
+        after.events.is_empty() && after.snapshot_needed,
+        "cursor 0 re-snapshots once the first event aged out, got {after:?}"
+    );
+}
+
+/// Finding 5: an external update and an owner answer that happen to share the
+/// same caller-supplied idempotency key string must NOT collide — they live in
+/// separate key namespaces. The update commits its key verbatim; the answer
+/// commits it `answer:`-prefixed, so neither blocks the other.
+#[tokio::test]
+async fn external_update_and_owner_answer_keys_do_not_share_a_namespace() {
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let sender = pane("%1", "owner");
+    let endpoint = Participant::external("dots", "eng-1");
+    let console = Participant::console(sender.room.clone());
+    let request = store
+        .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input())
+        .await
+        .unwrap();
+    let attempt = request.attempt.as_ref().unwrap().id.clone();
+    store
+        .external_claim(&endpoint, &request.id, &attempt)
+        .await
+        .unwrap();
+    // The endpoint posts a question under the key "shared".
+    store
+        .external_update(
+            &endpoint,
             &request.id,
-            "answer to q2".into(),
-            latest_gen,
-            Some("a2".into()),
+            &attempt,
+            0,
+            "a question".into(),
+            Some("shared".into()),
+            true,
         )
         .await
         .unwrap();
-    assert!(
-        !cleared.external_question_wake_owed(),
-        "answering the latest question clears the nudge"
+    // The owner answers the question (seq 1) under the SAME key string "shared".
+    // Because the namespaces differ, this is accepted, not a conflict.
+    let answered = store
+        .external_owner_answer(
+            &console,
+            &endpoint,
+            &request.id,
+            "the answer".into(),
+            1,
+            Some("shared".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answered.updates.last().unwrap().body, "the answer");
+    assert_eq!(
+        answered.updates.last().unwrap().answers,
+        Some(1),
+        "the answer under a shared key string still commits in its own namespace"
     );
 }

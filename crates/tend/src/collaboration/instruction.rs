@@ -261,6 +261,8 @@ mod tests {
             body: "new instruction".into(),
             at: OffsetDateTime::now_utc(),
             key: None,
+            question: false,
+            answers: None,
         });
         assert!(short_inline_prompt(&r).is_none());
         r = request("check");

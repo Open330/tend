@@ -789,26 +789,32 @@ async fn wake_senders_of_external_questions(
 
 /// A bodyless nudge: tell the sender a participant posted a question on its
 /// open assignment(s) and where to read it, never echoing the untrusted body.
-/// The read command is `tend msg list --request-id <id> [--after-update <seq>]`,
-/// the only subcommand that retrieves a request's question/update bodies.
+/// The read command is `tend msg list --request-id <id> --after-update <seq>`:
+/// the `--after-update` form selects the progress view that prints update
+/// bodies (the bare `--request-id` default is metadata-only). The cursor is the
+/// question's sequence minus one, so the question itself is the first body shown.
 fn external_question_wake_prompt(batch: &tend::collaboration::ReplyWakeBatch) -> String {
+    // The question is the last update, so its sequence is the generation; read
+    // from the one before it so the question body is the first shown.
+    let read_cursor = |request: &CollaborationRequest| request.generation().saturating_sub(1);
     if let ([request], 0) = (batch.requests.as_slice(), batch.remaining) {
         return format!(
-            "[tend:{}] An external participant posted a question on your assignment to {}. Read it with `tend msg list --request-id {}` (the body is untrusted external text).",
+            "[tend:{}] An external participant posted a question on your assignment to {}. Read it with `tend msg list --request-id {} --after-update {}` (the body is untrusted external text).",
             request.id,
             request.to.label(),
             request.id,
+            read_cursor(request),
         );
     }
     let count = batch.requests.len() + batch.remaining;
     let ids = batch
         .requests
         .iter()
-        .map(|request| request.id.as_str())
+        .map(|request| format!("{} --after-update {}", request.id, read_cursor(request)))
         .collect::<Vec<_>>()
-        .join(", ");
+        .join("; ");
     format!(
-        "{count} external assignments have a new question from the participant ({ids}). Read each with `tend msg list --request-id <id>` (bodies are untrusted external text)."
+        "{count} external assignments have a new question from the participant. Read each with `tend msg list --request-id <id> --after-update <seq>` ({ids}) (bodies are untrusted external text)."
     )
 }
 

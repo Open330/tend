@@ -332,7 +332,10 @@ pub(crate) fn outcome(request: &CollaborationRequest) -> Value {
 
 /// Project a reply to JSON, sanitizing its body and marking it
 /// `untrusted`/`source: external` when it came from an external participant.
-fn reply_value(reply: &tend::collaboration::CollaborationReply, external: bool) -> Value {
+pub(crate) fn reply_value(
+    reply: &tend::collaboration::CollaborationReply,
+    external: bool,
+) -> Value {
     let mut value = json!(reply);
     if external {
         value["body"] = json!(sanitize_terminal(&reply.body));
@@ -340,6 +343,30 @@ fn reply_value(reply: &tend::collaboration::CollaborationReply, external: bool) 
         value["source"] = json!("external");
     }
     value
+}
+
+/// Rewrite the `reply` and `late_replies` of an already-serialized request value
+/// so an EXTERNAL assignment's replies are sanitized and marked untrusted. Used
+/// by read paths (the MCP message listing, the full view) that serialize the
+/// request directly rather than through [`outcome`]; a no-op for a local
+/// assignment. The `request` supplies the authority (`to.is_external()`) and the
+/// unsanitized reply bodies.
+pub(crate) fn mark_external_replies(value: &mut Value, request: &CollaborationRequest) {
+    if !request.to.is_external() {
+        return;
+    }
+    if let Some(reply) = &request.reply {
+        if value.get("reply").is_some() {
+            value["reply"] = reply_value(reply, true);
+        }
+    }
+    if !request.late_replies.is_empty() && value.get("late_replies").is_some() {
+        value["late_replies"] = json!(request
+            .late_replies
+            .iter()
+            .map(|reply| reply_value(reply, true))
+            .collect::<Vec<_>>());
+    }
 }
 
 /// A completed synchronous short call needs its result and actual recipient,
@@ -763,6 +790,8 @@ mod tests {
                 body: format!("update {sequence}"),
                 at: OffsetDateTime::UNIX_EPOCH,
                 key: None,
+                question: false,
+                answers: None,
             })
             .collect();
         let inbox = message(&request, true);
@@ -789,6 +818,8 @@ mod tests {
                 body: "local note".into(),
                 at: OffsetDateTime::UNIX_EPOCH,
                 key: None,
+                question: false,
+                answers: None,
             },
             CollaborationUpdate {
                 sequence: 2,
@@ -796,6 +827,8 @@ mod tests {
                 body: "external answer".into(),
                 at: OffsetDateTime::UNIX_EPOCH,
                 key: Some("k1".into()),
+                question: false,
+                answers: None,
             },
         ];
         let rendered = updates(&request, 0);
@@ -908,6 +941,8 @@ mod tests {
             body: "required follow-up".into(),
             at: OffsetDateTime::UNIX_EPOCH,
             key: None,
+            question: false,
+            answers: None,
         }];
         let records = vec![request.clone()];
         let compact = inbox(&records, false);
@@ -1008,6 +1043,8 @@ mod tests {
                 body: format!("required guidance {sequence}"),
                 at: OffsetDateTime::UNIX_EPOCH,
                 key: None,
+                question: false,
+                answers: None,
             })
             .collect();
         cases.push(("three_updates", amended));

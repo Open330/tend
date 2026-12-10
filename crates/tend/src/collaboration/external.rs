@@ -333,8 +333,10 @@ impl MirrorFeed {
     /// [`read_after`].
     pub(super) fn feed_after(&self, after: u64, limit: usize) -> ExternalFeed {
         let latest_seq = self.high_water.saturating_sub(1);
-        // A non-fresh cursor at or below the trimmed floor missed events.
-        let snapshot_needed = after > 0 && after < self.floor_seq;
+        // A cursor below the trimmed floor missed events — including a cursor of
+        // 0 once anything has been trimmed (`floor_seq > 0`). Mirrors
+        // [`read_after`].
+        let snapshot_needed = after < self.floor_seq;
         let oldest_retained = self
             .events
             .first()
@@ -528,6 +530,14 @@ pub(super) fn expire_feed_before(
     Ok(deleted)
 }
 
+/// Namespace an owner-answer idempotency key so it cannot collide with an
+/// external-update key of the same caller-supplied string. External updates
+/// store their key verbatim; owner answers store it `answer:`-prefixed. The two
+/// operations therefore occupy separate key namespaces in the one durable table.
+pub(super) fn owner_answer_key(key: &str) -> String {
+    format!("answer:{key}")
+}
+
 /// A durable record of a prior external update's idempotency key and a
 /// fingerprint of the *full payload* it carried (body, question flag, recipient,
 /// attempt, generation), so a retry can be recognised across restart and across
@@ -674,8 +684,12 @@ pub(super) fn read_after(
         .optional()?
         .unwrap_or((1, 0));
     let latest_seq = (next_seq - 1).max(0);
-    // A non-fresh cursor at or below the trimmed floor missed events: re-snapshot.
-    let snapshot_needed = after > 0 && after_i < floor_seq;
+    // A cursor below the trimmed floor missed events: re-snapshot. This includes
+    // a cursor of 0: once anything has been trimmed (`floor_seq > 0`) a reader at
+    // 0 can no longer assume an empty return means "nothing happened" — an open
+    // assignment's first event may have aged out. A feed that has never trimmed
+    // has `floor_seq == 0`, so a genuinely fresh reader never re-snapshots.
+    let snapshot_needed = after_i < floor_seq;
     let lowest_live: Option<i64> = connection
         .query_row(
             "SELECT MIN(seq) FROM collaboration_external_events WHERE endpoint_key = ?1",

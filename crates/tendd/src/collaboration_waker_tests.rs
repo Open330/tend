@@ -2058,6 +2058,60 @@ async fn reply_wake_prompt_names_stale_requests() {
     assert!(prompt.contains("3 more will follow."), "{prompt}");
 }
 
+/// Finding 1 (round 4): the external-question nudge must point to a command that
+/// actually prints the question body. `tend msg list --request-id <id>` selects
+/// the metadata view (no bodies); `--after-update <seq-1>` selects the progress
+/// view that shows the question text. The cursor is the question's sequence minus
+/// one, so the question is the first body shown.
+#[tokio::test]
+async fn external_question_wake_prompt_points_to_the_body_command() {
+    use tend::collaboration::{CollaborationUpdate, Participant};
+    let now = time::OffsetDateTime::now_utc();
+    let store = tend::Store::shared();
+    add_agent(&store, "%1", "sender", AgentKind::Codex).await;
+    let panes = vec![collaboration_pane("%1", "0")];
+    let participants = worker_participants(&store.snapshot().await, &panes);
+    let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+    authorize_test_workers(&mailbox, &participants).await;
+    let mut request = mailbox
+        .create(
+            participants[0].clone(),
+            Participant::external("dots", "eng-1"),
+            NewRequest {
+                body: "b".into(),
+                ..NewRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    // Two updates: the question is the latest, at sequence 2 (generation 2), so
+    // the read cursor is 1.
+    for (sequence, question) in [(1u64, false), (2u64, true)] {
+        request.updates.push(CollaborationUpdate {
+            sequence,
+            author: Participant::external("dots", "eng-1"),
+            body: "which config?".into(),
+            at: now,
+            key: None,
+            question,
+            answers: None,
+        });
+    }
+    let batch = tend::collaboration::ReplyWakeBatch {
+        token: 1,
+        requests: vec![request.clone()],
+        remaining: 0,
+    };
+    let prompt = external_question_wake_prompt(&batch);
+    assert!(
+        prompt.contains(&format!(
+            "tend msg list --request-id {} --after-update 1",
+            request.id
+        )),
+        "the wake points to the progress view that prints the question body: {prompt}"
+    );
+}
+
 /// A re-delivery waiting for the pane guard behind another Tend input
 /// re-checks the recipient after it gets the guard: a prompt that input
 /// submitted meanwhile cancels the re-delivery, and nothing is typed.
