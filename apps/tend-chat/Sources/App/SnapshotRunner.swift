@@ -92,6 +92,31 @@ enum SnapshotRunner {
             }
             NSApplication.shared.run()
         }
+        // `--render-window <bench fixture> <folder>`: the Mac window with its
+        // title bar and toolbar, the list beside a room and folded away.
+        if let index = arguments.firstIndex(of: "--render-window"), index + 2 < arguments.count {
+            let fixture = URL(fileURLWithPath: arguments[index + 1], isDirectory: true)
+            let folder = URL(fileURLWithPath: arguments[index + 2], isDirectory: true)
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            NSApplication.shared.setActivationPolicy(.accessory)
+            Task { @MainActor in
+                let store = ChatStore(prefs: .ephemeral(), archive: ChatArchive(folder: fixture))
+                store.startDemo()
+                try? await Task.sleep(for: .seconds(1))
+                let rooms = store.rooms
+                let single = rooms.first { store.crew($0)?.single != nil } ?? rooms[0]
+                let wide = CGSize(width: 1180, height: 760), narrow = CGSize(width: 720, height: 760)
+                await window(ChatHome(selection: ChatHome.tend), store: store, size: wide, name: "W1-tend.png", folder: folder)
+                await window(ChatHome(selection: rooms[0]), store: store, size: wide, name: "W2-session.png", folder: folder)
+                await window(ChatHome(selection: single, listHidden: true), store: store, size: narrow, name: "W3-folded-helper.png", folder: folder)
+                await window(ChatHome(selection: rooms[0], listHidden: true), store: store, size: narrow, name: "W4-folded-session.png", folder: folder)
+                for scheme in [ColorScheme.dark] {
+                    await window(ChatHome(selection: rooms[0]).environment(\.colorScheme, scheme), store: store, size: wide, name: "W5-dark.png", folder: folder, dark: true)
+                }
+                exit(0)
+            }
+            NSApplication.shared.run()
+        }
         guard let index = arguments.firstIndex(of: "--render-snapshots"), index + 1 < arguments.count else { return }
         let folder = URL(fileURLWithPath: arguments[index + 1], isDirectory: true)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -201,6 +226,29 @@ enum SnapshotRunner {
         var usage = rusage()
         getrusage(RUSAGE_SELF, &usage)
         return Double(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) + Double(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1_000_000
+    }
+
+    /// A titled window, its toolbar and title from the view (as a scene
+    /// would give them), drawn with its frame.
+    private static func window(_ view: some View, store: ChatStore, size: CGSize, name: String, folder: URL, dark: Bool = false) async {
+        let hosting = NSHostingView(rootView: view.environment(store).environment(\.blobFinish, store.prefs.finish).tint(Theme.accent))
+        hosting.sceneBridgingOptions = [.toolbars, .title]
+        let window = NSWindow(contentRect: CGRect(x: 60, y: 60, width: size.width, height: size.height),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+        window.toolbarStyle = .unified
+        if dark { window.appearance = NSAppearance(named: .darkAqua) }
+        window.contentView = hosting
+        window.alphaValue = 0.01
+        window.orderFrontRegardless()
+        try? await Task.sleep(for: .seconds(2))
+        guard let frame = window.contentView?.superview else { return }
+        frame.layoutSubtreeIfNeeded()
+        if let rep = frame.bitmapImageRepForCachingDisplay(in: frame.bounds) {
+            frame.cacheDisplay(in: frame.bounds, to: rep)
+            try? rep.representation(using: .png, properties: [:])?.write(to: folder.appending(path: name))
+            print("wrote \(name)")
+        }
+        window.orderOut(nil)
     }
 
     private static func capture(_ view: some View, size: CGSize, name: String, folder: URL, scale: CGFloat? = nil) async {

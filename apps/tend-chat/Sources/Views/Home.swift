@@ -4,7 +4,8 @@
 // and Back always returns to it, so a room is never more than one step
 // away. The list carries what is new: each room's last line, how long ago,
 // and how many messages you have not read.
-// A room's header is one floating glass bar; its top card scrolls up under
+// A room's header is the window's toolbar on the Mac (a floating glass bar on
+// iPhone and iPad); its top card scrolls up under
 // the bar and leaves a one-line version in it. Big things (every computer,
 // the full status, a screen) open in a side panel beside the chat.
 import SwiftUI
@@ -31,8 +32,9 @@ struct ChatHome: View {
     @State private var showSettings = false
 
     /// `selection`: the room to open with (nil on a phone: the list).
-    init(selection: String? = nil, inspecting: Inspect? = nil, query: String = "") {
+    init(selection: String? = nil, inspecting: Inspect? = nil, query: String = "", listHidden: Bool = false) {
         _selection = State(initialValue: selection)
+        _columns = State(initialValue: listHidden ? .detailOnly : .all)
         _inspecting = State(initialValue: inspecting)
         _query = State(initialValue: query)
         if selection != nil { _compactColumn = State(initialValue: .detail) }
@@ -71,6 +73,8 @@ struct ChatHome: View {
                     id: current,
                     back: compact ? { close() } : nil,
                     open: { open($0) },
+                    listHidden: !compact && columns == .detailOnly,
+                    showList: { withAnimation { columns = .all } },
                     inspecting: $inspecting,
                     showSettings: { showSettings = true },
                     showPairing: { showPairing = true },
@@ -319,9 +323,12 @@ struct RoomList: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
+        #if os(iOS)
+        // On the Mac these are in the room's toolbar, beside the list.
         .toolbar {
             ToolbarItem(placement: .primaryAction) { menu }
         }
+        #endif
     }
 
     /// A row that opens its room; the open one is marked in its colour
@@ -719,6 +726,10 @@ struct RoomScreen: View {
     let back: (() -> Void)?
     /// Another room (or a helper in it), in this window.
     let open: (String) -> Void
+    /// The list is folded away (or the window too narrow for it): the
+    /// header then carries the rooms, to move between them.
+    var listHidden = false
+    var showList: () -> Void = {}
     @Binding var inspecting: Inspect?
     let showSettings: () -> Void
     let showPairing: () -> Void
@@ -791,7 +802,20 @@ struct RoomScreen: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Theme.paper.ignoresSafeArea())
+        #if os(macOS)
+        // On the Mac the header is the window's own toolbar, as in Mail
+        // or Messages: face and rooms on the left, the name and how it is
+        // doing as the title, the room's buttons on the right.
+        .navigationTitle(name)
+        .navigationSubtitle(tucked ? compactSummary : subtitle)
+        .toolbar { macToolbar }
+        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { top in
+            headerHeight = top + 8
+            headerInset = 0
+        }
+        #else
         .overlay(alignment: .top) { header }
+        #endif
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if !ended {
                 Composer(room: crew?.id, thread: target?.id)
@@ -841,6 +865,35 @@ struct RoomScreen: View {
 
     // MARK: Header
 
+    #if os(macOS)
+    @ToolbarContentBuilder
+    private var macToolbar: some ToolbarContent {
+        ToolbarItemGroup(placement: .navigation) {
+            if listHidden {
+                RoomsMenu(current: id, open: open, showList: showList)
+            }
+            face.scaleEffect(0.8).frame(width: 30, height: 30)
+                .help(name)
+        }
+        ToolbarItemGroup(placement: .primaryAction) {
+            if let target {
+                let open = inspecting == .screen(target.id)
+                Button { toggle(.screen(target.id)) } label: {
+                    Label("Its Screen", systemImage: open ? "rectangle.inset.filled.on.rectangle" : "rectangle.on.rectangle")
+                }
+                .help("Its screen (⌘R)")
+                .accessibilityLabel(String(localized: "Screen of @\(target.handle)"))
+            }
+            FleetButton(open: inspecting == .computers) { toggle(.computers) }
+            Button { toggle(.status) } label: {
+                Label("What Everyone Is Doing", systemImage: inspecting == .status ? "list.bullet.rectangle.fill" : "list.bullet.rectangle")
+            }
+            .help("What Everyone Is Doing")
+            menu
+        }
+    }
+    #endif
+
     private var header: some View {
         HStack(spacing: 10) {
             if let back {
@@ -863,6 +916,10 @@ struct RoomScreen: View {
                 }
                 .buttonStyle(Squishy())
                 .accessibilityLabel("Rooms")
+            } else if listHidden {
+                RoomsMenu(current: id, open: open, showList: showList)
+                    .foregroundStyle(tint ?? .primary)
+                    .frame(minWidth: 32, minHeight: 32)
             }
             face
             VStack(alignment: .leading, spacing: 1) {
@@ -993,17 +1050,23 @@ struct RoomScreen: View {
                 }
             }
         } label: {
+            #if os(macOS)
+            Label("More", systemImage: "ellipsis.circle")
+            #else
             Image(systemName: "ellipsis")
                 .font(.system(size: 15, weight: .bold))
                 .foregroundStyle(tint ?? .primary)
                 .frame(width: 32, height: 32)
                 .background(Theme.hairline, in: Circle())
                 .contentShape(Circle())
+            #endif
         }
+        #if os(iOS)
         .menuStyle(.button)
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
+        #endif
         .accessibilityLabel("More")
     }
 
@@ -1041,7 +1104,80 @@ struct RoomScreen: View {
 
 // MARK: Pieces
 
-// MARK: Pieces
+#if os(macOS)
+/// Every computer, in the room's toolbar; how the fleet is doing on hover.
+/// Its own view: that line reads every helper, and the room around it
+/// should not redraw when any of them changes.
+private struct FleetButton: View {
+    @Environment(ChatStore.self) private var store
+    let open: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Label("Computers", systemImage: open ? "desktopcomputer.and.macbook" : "desktopcomputer")
+        }
+        .help(FleetOverview.line(store))
+    }
+}
+#endif
+
+/// Every room in a menu, for the header while the list is folded away:
+/// Tend, the rooms that need you, then the rest by latest news, each with
+/// what you have not read; the label counts the other rooms with news.
+struct RoomsMenu: View {
+    @Environment(ChatStore.self) private var store
+    let current: String
+    let open: (String) -> Void
+    let showList: () -> Void
+    /// More than this and the rest are in the list.
+    static let most = 30
+
+    var body: some View {
+        let model = store.listModel
+        let news = store.news
+        let others = model.order.filter { $0 != current && (news[$0]?.unread ?? 0) > 0 }.count
+        Menu {
+            Button(action: showList) { Label("Show the List", systemImage: "sidebar.leading") }
+            Section {
+                ForEach(Array(model.order.prefix(Self.most)), id: \.self) { id in
+                    let unread = news[id]?.unread ?? 0
+                    Button { open(id) } label: {
+                        let text = unread > 0 ? "\(title(id))  (\(unread))" : title(id)
+                        if id == current {
+                            Label(text, systemImage: "checkmark")
+                        } else if model.waiting.contains(id) {
+                            Label(text, systemImage: "exclamationmark.bubble")
+                        } else {
+                            Text(text)
+                        }
+                    }
+                }
+            }
+            if model.order.count > Self.most {
+                Button(action: showList) { Text("\(model.order.count - Self.most) More in the List…") }
+            }
+        } label: {
+            Label {
+                Text("Rooms")
+            } icon: {
+                Image(systemName: others > 0 ? "bubble.left.and.text.bubble.right.fill" : "bubble.left.and.bubble.right")
+            }
+            #if os(iOS)
+            .labelStyle(.iconOnly)
+            #endif
+        }
+        .help(others > 0 ? String(localized: "Rooms · \(others) with news") : String(localized: "Rooms"))
+        .accessibilityLabel(others > 0 ? String(localized: "Rooms, \(others) with news") : String(localized: "Rooms"))
+    }
+
+    private func title(_ id: String) -> String {
+        if id == ChatHome.tend { return "Tend" }
+        guard let crew = store.crew(id) else { return store.endedName(id) }
+        let name = crew.single.map { "@\($0.handle)" } ?? crew.name
+        return store.listModel.namedTwice.contains(id) && crew.single == nil ? "\(name) · \(crew.host)" : name
+    }
+}
 
 /// Under the composer: the room fades out instead of stopping at a bar.
 struct BottomFade: View {

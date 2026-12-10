@@ -168,6 +168,16 @@
         }
       }
     },
+    "%lld More in the List…": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "목록에 %lld개 더…"
+          }
+        }
+      }
+    },
     "%lld computers": {
       "localizations": {
         "ko": {
@@ -1393,6 +1403,16 @@
         }
       }
     },
+    "Its Screen": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "화면"
+          }
+        }
+      }
+    },
     "Its screen (⌘R)": {
       "localizations": {
         "ko": {
@@ -2370,6 +2390,26 @@
         }
       }
     },
+    "Rooms · %lld with news": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "목록 · 새 소식 있는 방 %lld개"
+          }
+        }
+      }
+    },
+    "Rooms, %lld with news": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "목록, 새 소식 있는 방 %lld개"
+          }
+        }
+      }
+    },
     "Run the tests": {
       "localizations": {
         "ko": {
@@ -2576,6 +2616,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "목록 보이기/숨기기"
+          }
+        }
+      }
+    },
+    "Show the List": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "목록 보기"
           }
         }
       }

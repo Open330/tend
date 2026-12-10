@@ -725,7 +725,7 @@ final class ChatStore {
                     try? await Task.sleep(for: .seconds(1))
                     waited += 1
                     guard let self else { return }
-                    let every = self.seen ? self.prefs.pollSeconds : max(self.prefs.pollSeconds, 15)
+                    let every = Self.pollEvery(self.prefs.pollSeconds, seen: self.seen)
                     if waited >= every { break }
                 }
             }
@@ -794,6 +794,12 @@ final class ChatStore {
             lastPollProblem = error.localizedDescription
             problem = lastPollProblem
         }
+    }
+
+    /// How often to look, in seconds: as set while a window shows, no
+    /// more than every 15 s while none does.
+    nonisolated static func pollEvery(_ seconds: Double, seen: Bool) -> Double {
+        seen ? seconds : max(seconds, 15)
     }
 
     #if os(macOS)

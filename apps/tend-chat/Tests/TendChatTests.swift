@@ -651,3 +651,95 @@ private final class Marker {}
     }
 
 }
+
+/// What kept a large fleet smooth (PERFORMANCE.md, 0.7.1), held by what
+/// each change is allowed to invalidate: a view that reads something here
+/// redraws when, and only when, these say it may.
+@MainActor
+@Suite struct PerformanceGuardTests {
+    /// Two sessions on one computer: w1 with a and b, w2 with c.
+    private func fleet(aState: String = "working", generated: String = "2026-12-11T00:00:00Z") throws -> WireFleet {
+        let agents: [[String: Any]] = [
+            ["agent_session_id": "a", "kind": "codex", "pane": "%1", "state": aState, "tmux_session": "w1"],
+            ["agent_session_id": "b", "kind": "codex", "pane": "%2", "state": "working", "tmux_session": "w1"],
+            ["agent_session_id": "c", "kind": "codex", "pane": "%3", "state": "working", "tmux_session": "w2"],
+        ]
+        let json: [String: Any] = ["generated_at": generated, "hosts": [["alias": "h", "state": "online", "remote": ["agents": agents]]]]
+        return try JSONDecoder().decode(WireFleet.self, from: JSONSerialization.data(withJSONObject: json))
+    }
+
+    @Test func aHelperChangingLeavesOtherRoomsAlone() async throws {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.applyBenchmarkFleet(try fleet())
+        let rooms = store.rooms
+        let w1 = try #require(rooms.first { $0.hasSuffix("#w1") })
+        let w2 = try #require(rooms.first { $0.hasSuffix("#w2") })
+        withObservationTracking {
+            _ = store.crew(w2)
+        } onChange: {
+            Issue.record("A helper in another room redrew this room")
+        }
+        try await confirmation("Its own room is told") { told in
+            withObservationTracking {
+                _ = store.crew(w1)
+            } onChange: { told() }
+            store.applyBenchmarkFleet(try fleet(aState: "idle"))
+        }
+    }
+
+    @Test func aPollWithNothingNewInvalidatesNothing() throws {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.applyBenchmarkFleet(try fleet())
+        let rooms = store.rooms
+        withObservationTracking {
+            _ = store.listModel
+            _ = store.rooms
+            for room in rooms { _ = store.crew(room) }
+            _ = store.news
+        } onChange: {
+            Issue.record("A poll that changed nothing redrew the window")
+        }
+        // Every answer carries a new generated_at; nothing else moved.
+        store.applyBenchmarkFleet(try fleet(generated: "2026-12-11T00:00:04Z"))
+        store.applyBenchmarkFleet(try fleet(generated: "2026-12-11T00:00:08Z"))
+    }
+
+    @Test func typingTouchesOnlyTheField() throws {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.applyBenchmarkFleet(try fleet())
+        let rooms = store.rooms
+        let w1 = try #require(rooms.first { $0.hasSuffix("#w1") })
+        let w2 = try #require(rooms.first { $0.hasSuffix("#w2") })
+        store.drafts[w1] = Draft(text: "h")
+        let crew = try #require(store.crew(w1))
+        withObservationTracking {
+            // What the room and the list read; not the field's text.
+            _ = store.target(in: crew)
+            _ = store.listModel
+            _ = store.messages(in: crew)
+            _ = store.drafts.entry(w2).text
+            _ = store.drafts.entry(w1).replyTo
+        } onChange: {
+            Issue.record("Typing redrew more than the field")
+        }
+        for text in ["he", "hel", "hell", "hello"] {
+            store.drafts[w1, default: Draft()].text = text
+        }
+        #expect(store.drafts[w1]?.text == "hello")
+    }
+
+    @Test func aHiddenWindowPollsLessOften() {
+        #expect(ChatStore.pollEvery(4, seen: true) == 4)
+        #expect(ChatStore.pollEvery(4, seen: false) == 15)
+        #expect(ChatStore.pollEvery(30, seen: false) == 30)
+    }
+
+    @Test func aTimestampSeenBeforeReadsTheSame() {
+        let text = "2026-12-11T01:02:03.456Z"
+        let first = Timestamp.parse(text)
+        #expect(first != nil)
+        #expect(Timestamp.parse(text) == first)
+        #expect(Timestamp.parse("2026-12-11T01:02:03Z") != nil)
+        #expect(Timestamp.parse("not a date") == nil)
+    }
+}
