@@ -1925,6 +1925,16 @@
         }
       }
     },
+    "Pick who this goes to…": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "받을 도우미를 골라 주세요…"
+          }
+        }
+      }
+    },
     "Picture": {
       "localizations": {
         "ko": {
@@ -2301,6 +2311,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "보내기"
+          }
+        }
+      }
+    },
+    "Send to @%@": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "@%@에게 보내기"
           }
         }
       }

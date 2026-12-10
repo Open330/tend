@@ -57,7 +57,30 @@ final class ChatStore {
     /// Every helper as the fleet reported it, before Settings styled it.
     private var rawHelpers: [Helper] = []
     private(set) var messages: [ChatMessage] = [] {
-        didSet { messageIDs = Set(messages.map(\.id)); scheduleSave() }
+        didSet {
+            if !stamping { stampRooms(from: oldValue.count) }
+            messageIDs = Set(messages.map(\.id))
+            scheduleSave()
+        }
+    }
+    @ObservationIgnored private var stamping = false
+
+    /// New messages for one helper get its room as it is now, for good.
+    private func stampRooms(from start: Int) {
+        guard start < messages.count else { return }
+        var stamped = messages
+        var changed = false
+        for index in start..<stamped.count where stamped[index].room == nil {
+            let helperID = stamped[index].thread ?? (stamped[index].recipients.count == 1 ? stamped[index].recipients[0] : nil)
+            if let helperID, let helper = byID[helperID] {
+                stamped[index].room = helper.roomID
+                changed = true
+            }
+        }
+        guard changed else { return }
+        stamping = true
+        messages = stamped
+        stamping = false
     }
     @ObservationIgnored private var messageIDs: Set<String> = []
     /// A helper to open, asked for from outside the chat (a notification).
@@ -125,12 +148,14 @@ final class ChatStore {
     /// The room a helper is in.
     func crew(of helperID: String) -> Crew? { helper(helperID).flatMap { crew($0.roomID) } }
 
-    /// Everything between you and the helpers of one room, those that
-    /// have left it included.
+    /// Everything between you and the helpers of one room: what was said
+    /// in it (its room fixed then), and older lines by who it was with,
+    /// helpers that have left included.
     func messages(in crew: Crew) -> [ChatMessage] {
         var ids = crew.memberIDs
         for (helper, room) in roomOf where room == crew.id { ids.insert(helper) }
         return messages.filter { message in
+            if let room = message.room { return room == crew.id }
             if let thread = message.thread, ids.contains(thread) { return true }
             return message.recipients.contains { ids.contains($0) }
         }
@@ -221,7 +246,7 @@ final class ChatStore {
         allComputers = saved.computers
         sentTexts = saved.sentTexts.mapValues { Set($0) }
         roomOf = saved.rooms ?? [:]
-        for helper in saved.helpers { roomOf[helper.id] = helper.roomID }
+        for helper in saved.helpers where roomOf[helper.id] == nil { roomOf[helper.id] = helper.roomID }
         orderRooms()
         // Deliveries still in flight when the app closed will never settle.
         for index in messages.indices where messages[index].author == .me {
@@ -406,7 +431,8 @@ final class ChatStore {
         if newHelpers != rawHelpers {
             rawHelpers = newHelpers
             byID = Dictionary(newHelpers.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-            for helper in newHelpers where roomOf[helper.id] != helper.roomID { roomOf[helper.id] = helper.roomID }
+            // The first room each was seen in: where its older lines belong.
+            for helper in newHelpers where roomOf[helper.id] == nil { roomOf[helper.id] = helper.roomID }
             orderRooms()
         }
         resumed = false

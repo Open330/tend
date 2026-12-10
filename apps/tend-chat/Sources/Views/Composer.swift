@@ -52,17 +52,28 @@ struct Composer: View {
                     .lineLimit(2)
             }
             // Only before the first message: after that they are in the way.
-            if thread == nil, text.isEmpty, store.replyTarget == nil, store.prefs.suggestions, !store.messages.contains(where: { $0.author == .me }) {
+            if room == nil, text.isEmpty, store.replyTarget == nil, store.prefs.suggestions, !store.messages.contains(where: { $0.author == .me }) {
                 suggestions.transition(.move(edge: .bottom).combined(with: .opacity))
             }
-            if thread == nil, !text.isEmpty || store.replyTarget != nil { target }
+            if room == nil, !text.isEmpty || store.replyTarget != nil { target }
             if let crew, crew.members.count > 1 || targetLeft { picker(crew) }
-            if targetLeft {
+            if let crew, targetLeft {
                 Label("The helper you were writing to has left. Pick who it goes to.", systemImage: "person.crop.circle.badge.xmark")
                     .font(.caption)
                     .foregroundStyle(.orange)
+                // Named buttons too: the faces alone are hard to reach
+                // with VoiceOver and the keyboard.
+                HStack(spacing: 6) {
+                    ForEach(crew.members) { member in
+                        Button { store.pick(member.id, in: crew.id); focused = true } label: {
+                            Text("Send to @\(member.handle)").font(.rounded(.caption, weight: .semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(Theme.tint(member.look))
+                    }
+                }
             }
-            if thread == nil, let suggestions = mentionSuggestions, !suggestions.isEmpty {
+            if room == nil, let suggestions = mentionSuggestions, !suggestions.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(suggestions) { helper in
@@ -185,11 +196,12 @@ struct Composer: View {
     private var tooLong: Bool { hasContent && !ChatStore.fits(text, files: files) }
     /// Replying to a helper that has left: hold the message until the
     /// reply is cleared, so it does not become a new task by surprise.
-    private var replyGone: Bool { thread == nil && store.replyTarget.map { store.helper($0) == nil } == true }
+    private var replyGone: Bool { room == nil && store.replyTarget.map { store.helper($0) == nil } == true }
     private var canSend: Bool { hasContent && !tooLong && !replyGone && (room == nil || thread != nil) }
 
     private var placeholder: String {
         if let thread, let helper = store.helper(thread) { return String(localized: "Tell @\(helper.handle)…") }
+        if room != nil { return String(localized: "Pick who this goes to…") }
         if let target = store.replyTarget, let helper = store.helper(target) { return String(localized: "Reply to @\(helper.handle)…") }
         return String(localized: "Ask Tend, or @mention a helper…")
     }
@@ -296,7 +308,7 @@ struct Composer: View {
             }
             Section {
                 Button { importing = true } label: { Label("Attach a Text File…", systemImage: "doc.text") }
-                if thread == nil {
+                if room == nil {
                     Button { insert("@everyone ") } label: { Label("Message Everyone Who's Free", systemImage: "person.3") }
                     Button { store.askStatus() } label: { Label("Ask What Everyone Is Doing", systemImage: "list.bullet.rectangle") }
                 } else if let thread {

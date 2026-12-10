@@ -49,6 +49,17 @@ enum FleetFeed {
                 ))
             }
         }
+        // Same-named sessions on two tmux servers of one computer: only
+        // then does the server go into the room's key.
+        var servers: [String: Set<String>] = [:]
+        for helper in result {
+            if let session = helper.session { servers["\(helper.host)#\(session)", default: []].insert(helper.server ?? "") }
+        }
+        for index in result.indices {
+            if let session = result[index].session, (servers["\(result[index].host)#\(session)"]?.count ?? 0) > 1 {
+                result[index].serverInRoom = result[index].server ?? "-"
+            }
+        }
         return result.sorted { ($0.since ?? .distantPast) > ($1.since ?? .distantPast) }
     }
 

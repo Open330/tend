@@ -81,7 +81,11 @@ struct Helper: Identifiable, Hashable, Sendable, Codable {
 
     var id: String { "\(host)/\(sessionID)" }
     /// Its room: the tmux session on its computer, or itself alone.
-    var roomID: String { session.map { "\(host)#\(server.map { "\($0)/" } ?? "")\($0)" } ?? id }
+    /// Set (from `server`) only when two tmux servers on its computer
+    /// have a session of this name: otherwise rooms keep the plain key,
+    /// so a dashboard that starts sending servers moves nothing.
+    var serverInRoom: String? = nil
+    var roomID: String { session.map { "\(host)#\(serverInRoom.map { "\($0)/" } ?? "")\($0)" } ?? id }
     var paneNumber: Int { pane.flatMap { Int($0.drop { !$0.isNumber }) } ?? Int.max }
     var look: BlobLook { styledLook ?? .seeded(id, letter: BlobLook.initial(of: handle)) }
     var maker: String { kind == "claude_code" ? "Claude" : kind == "codex" ? "Codex" : kind.replacingOccurrences(of: "_", with: " ") }
@@ -219,6 +223,9 @@ struct ChatMessage: Identifiable, Hashable, Sendable, Codable {
     /// Exactly what went to the helpers (address off, files on), so Try
     /// Again sends the same thing.
     var payload: String?
+    /// The room it was said in, fixed when it arrived: it stays there if
+    /// the helper later moves to another session or leaves.
+    var room: String?
 }
 
 extension String {
