@@ -590,6 +590,69 @@ async fn peer_recovery_runs_when_terminal_wake_is_disabled() {
 }
 
 #[tokio::test]
+async fn stranded_follow_up_reservation_is_freed_even_with_wake_never() {
+    // Finding 2: a pull-only host (`wake = never`) still accepts a follow-up
+    // and takes its checkout reservation. If the target session exits before
+    // claiming it, the expiry pass — reconciliation, not a wake — must still
+    // run so a replacement agent is not blocked forever. We call the pass
+    // directly (it is wake-mode independent) and assert the reservation frees.
+    let store = tend::Store::shared();
+    add_agent(&store, "%2", "target", AgentKind::ClaudeCode).await;
+    let panes = vec![collaboration_pane("%2", "1")];
+    let participants = worker_participants(&store.snapshot().await, &panes);
+    let target = participants
+        .iter()
+        .find(|p| p.pane == "%2")
+        .unwrap()
+        .clone();
+    let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+    authorize_test_workers(&mailbox, &participants).await;
+    // A device follow-up: console sender, execute, expects a reply, pinned to
+    // the target session. It takes the checkout reservation.
+    let console = tend::collaboration::Participant::console(target.room.clone());
+    let follow_up = mailbox
+        .create(
+            console,
+            target.clone(),
+            NewRequest {
+                kind: RequestKind::Task,
+                work_mode: WorkMode::Execute,
+                body: "follow-up".into(),
+                expects_reply: true,
+                ..NewRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        follow_up.execute_scope.is_some(),
+        "it reserves the checkout"
+    );
+    // The target session exits before claiming it.
+    store
+        .apply(&AgentEvent::SessionEnded {
+            id: AgentId {
+                kind: AgentKind::ClaudeCode,
+                session_id: "target".into(),
+                surface: None,
+                pane: Some("%2".into()),
+                tmux_socket: Some("default".into()),
+                cwd: None,
+            },
+            at: OffsetDateTime::now_utc(),
+        })
+        .await;
+    // The reconciliation pass runs regardless of wake mode.
+    super::expire_stranded_executes(&mailbox, &store).await;
+    let stored = mailbox.get_for(&target, &follow_up.id).await.unwrap();
+    assert_eq!(
+        stored.status,
+        RequestStatus::Expired,
+        "the stranded reservation is freed"
+    );
+}
+
+#[tokio::test]
 async fn collaboration_waker_reacts_to_mailbox_revision() {
     let store = tend::Store::shared();
     add_agent(&store, "%1", "sender", AgentKind::Codex).await;
