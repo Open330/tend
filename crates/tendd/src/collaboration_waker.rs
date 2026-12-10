@@ -38,8 +38,6 @@ pub(super) fn spawn_collaboration_waker_task(
         retire_gone_sender_items(&collaboration).await;
         sweep_system_asks(&collaboration, &store).await;
         let mut last_sweep = std::time::Instant::now();
-        // Reconciliation, every wake mode: free stranded follow-up reservations.
-        expire_stranded_executes(&collaboration, &store).await;
         if wake_enabled {
             rearm_unsubmitted_wakes(&collaboration, &store).await;
             wake_idle_collaboration_peers_with_inflight(
@@ -136,9 +134,6 @@ pub(super) fn spawn_collaboration_waker_task(
                     sweep_system_asks(&collaboration, &store).await;
                     last_sweep = std::time::Instant::now();
                 }
-                // Reconciliation, every wake mode: free stranded follow-up
-                // reservations whose target session is gone.
-                expire_stranded_executes(&collaboration, &store).await;
                 if wake_enabled {
                     rearm_unsubmitted_wakes(&collaboration, &store).await;
                     wake_idle_collaboration_peers_with_inflight(
@@ -558,6 +553,34 @@ async fn follow_vanished_recipient(
 ) {
     let Some(successor) = tend::collaboration::successor_for(request, participants, agents, panes)
     else {
+        // No successor is possible for a pinned exact-session execute request
+        // with no logical slot (a device follow-up). If its target session is
+        // truly gone (no live agent carries that session id, and no live
+        // participant still speaks for it), its path reservation would
+        // otherwise block a replacement agent in the same checkout forever:
+        // expire it so the overlap check stops counting it. Slot and
+        // non-execute requests are left to their normal paths by the store
+        // method's own guards.
+        let session_gone = !agents.iter().any(|agent| {
+            agent.session_id == request.to.agent_session_id
+                && agent.state != tend::AgentState::Stopped
+        }) && !participants.iter().any(|p| p.same_session(&request.to));
+        if session_gone
+            && request.work_mode == tend::collaboration::WorkMode::Execute
+            && request.to_slot.is_none()
+        {
+            match collaboration.expire_stranded_execute(&request.id).await {
+                Ok(Some(expired)) => tracing::info!(
+                    request_id = expired.id,
+                    session = request.to.agent_session_id,
+                    "expired a stranded execute request whose target is gone",
+                ),
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(request_id = request.id, %error, "failed to expire stranded execute request");
+                }
+            }
+        }
         return;
     };
     match collaboration
@@ -573,68 +596,6 @@ async fn follow_vanished_recipient(
         Ok(None) => {}
         Err(error) => {
             tracing::warn!(request_id = request.id, %error, "failed to readdress request");
-        }
-    }
-}
-
-/// Expire stranded device follow-ups whose target session is gone, so their
-/// path reservation stops blocking a replacement agent in the same checkout.
-///
-/// This is reconciliation, not a wake: it runs in every `[collaboration] wake`
-/// mode, including `never`, since a pull-only host still accepts a follow-up
-/// and takes its checkout reservation. A device follow-up is an exact-session
-/// execute request with no logical slot; it has no successor to follow
-/// (`successor_for` returns `None` for it), so `follow_vanished_recipient`
-/// cannot help it. When the recipient session is truly gone — no live agent
-/// carries its id, and no live participant speaks for it — the request is
-/// expired through the store, which only touches a queued, unclaimed,
-/// slot-less execute request accepted before the liveness snapshot.
-///
-/// Cheap: it lists panes only when some undelivered execute request is
-/// actually stranded, and reuses the agent snapshot it already took.
-async fn expire_stranded_executes(collaboration: &CollaborationStore, store: &tend::SharedStore) {
-    // The snapshot time bounds which requests this liveness read can judge: a
-    // follow-up accepted after it may have registered a recipient the snapshot
-    // could not see (passed to the store and rechecked under its lock).
-    let liveness_as_of = time::OffsetDateTime::now_utc();
-    let agents = store.snapshot().await;
-    let stranded: Vec<_> = stranded_requests(collaboration, &agents)
-        .await
-        .into_iter()
-        .filter(|request| {
-            request.work_mode == tend::collaboration::WorkMode::Execute
-                && request.to_slot.is_none()
-                && !tend::collaboration::is_pending_session(&request.to.agent_session_id)
-        })
-        .collect();
-    if stranded.is_empty() {
-        return;
-    }
-    for request in &stranded {
-        // `stranded_requests` already found no live agent at the request's
-        // pane, but a session that merely moved panes is still live and would
-        // be followed, not expired: refuse to expire while any live agent
-        // carries its session id.
-        let session_live = agents.iter().any(|agent| {
-            agent.session_id == request.to.agent_session_id
-                && agent.state != tend::AgentState::Stopped
-        });
-        if session_live {
-            continue;
-        }
-        match collaboration
-            .expire_stranded_execute(&request.id, liveness_as_of)
-            .await
-        {
-            Ok(Some(expired)) => tracing::info!(
-                request_id = expired.id,
-                session = request.to.agent_session_id,
-                "expired a stranded execute request whose target is gone",
-            ),
-            Ok(None) => {}
-            Err(error) => {
-                tracing::warn!(request_id = request.id, %error, "failed to expire stranded execute request");
-            }
         }
     }
 }

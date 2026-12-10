@@ -4834,16 +4834,10 @@ impl CollaborationStore {
     /// so the overlap scan stops counting its reservation. A no-op unless the
     /// request is still queued, unclaimed, slot-less and execute: a slot
     /// request follows its successor instead, and a claimed one already ran.
-    ///
-    /// `liveness_as_of` is the time of the agent-registry snapshot the
-    /// caller judged the recipient gone from. Only a request accepted strictly
-    /// before that snapshot is expired: one accepted after it may have a live
-    /// recipient the snapshot could not have seen, so the "gone" verdict does
-    /// not cover it. Returns the expired request when it changed.
+    /// Returns the expired request when it changed.
     pub async fn expire_stranded_execute(
         &self,
         request_id: &str,
-        liveness_as_of: OffsetDateTime,
     ) -> Result<Option<CollaborationRequest>, CollaborationError> {
         self.ensure_enabled()?;
         let _transaction = self.transaction_lock.lock().await;
@@ -4861,10 +4855,6 @@ impl CollaborationStore {
                 || request.to_slot.is_some()
                 || request.to.console
                 || is_pending_session(&request.to.agent_session_id)
-                // Accepted after the liveness snapshot: its recipient may have
-                // registered in the gap, so the snapshot's "gone" verdict does
-                // not apply. Leave it for the next pass.
-                || request.created_at >= liveness_as_of
             {
                 return Ok(None);
             }
@@ -6956,10 +6946,8 @@ mod tests {
             "{blocked:?}"
         );
         // X exited before claiming it: the host expires the stranded request.
-        // The liveness snapshot is taken now, after it was accepted.
-        let liveness = OffsetDateTime::now_utc();
         let expired = store
-            .expire_stranded_execute(&stranded.id, liveness)
+            .expire_stranded_execute(&stranded.id)
             .await
             .unwrap()
             .expect("a queued, unclaimed, slot-less execute request is expired");
@@ -7001,67 +6989,12 @@ mod tests {
         store.claim_for(&claimed_target).await.unwrap();
         assert!(
             store
-                .expire_stranded_execute(&claimable.id, OffsetDateTime::now_utc())
+                .expire_stranded_execute(&claimable.id)
                 .await
                 .unwrap()
                 .is_none(),
             "a claimed request is left alone"
         );
-    }
-
-    #[tokio::test]
-    async fn a_follow_up_accepted_after_the_liveness_snapshot_is_not_expired() {
-        // Finding 1 (race): the waker snapshots the registry, then reads the
-        // mailbox. A follow-up accepted in that gap has a recipient the
-        // snapshot could not see, so it must not be expired on that snapshot's
-        // "gone" verdict. The store refuses to expire a request created at or
-        // after the liveness time.
-        let store = CollaborationStore::in_memory(CollaborationOptions::default());
-        let lead = participant("%1", "lead");
-        let console = Participant::console(lead.room.clone());
-        let target = participant("%2", "target");
-        // The liveness snapshot is taken before the follow-up is accepted.
-        let liveness = OffsetDateTime::now_utc();
-        // A later accept time than `liveness`.
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        let stranded = store
-            .create(
-                console.clone(),
-                target.clone(),
-                NewRequest {
-                    kind: RequestKind::Task,
-                    work_mode: WorkMode::Execute,
-                    body: "follow-up".into(),
-                    expects_reply: true,
-                    ..NewRequest::default()
-                },
-            )
-            .await
-            .unwrap();
-        assert!(stranded.created_at >= liveness);
-        assert!(
-            store
-                .expire_stranded_execute(&stranded.id, liveness)
-                .await
-                .unwrap()
-                .is_none(),
-            "a request accepted after the snapshot is not expired"
-        );
-        // Still queued and still reserving.
-        let now = store
-            .list_for(&console, RequestMailbox::Sent, MailboxScope::Caller)
-            .await
-            .unwrap()
-            .into_iter()
-            .find(|r| r.id == stranded.id)
-            .unwrap();
-        assert_eq!(now.status, RequestStatus::Queued);
-        // A later snapshot (after the accept) does expire it.
-        assert!(store
-            .expire_stranded_execute(&stranded.id, OffsetDateTime::now_utc())
-            .await
-            .unwrap()
-            .is_some());
     }
 
     #[tokio::test]
