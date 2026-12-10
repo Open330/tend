@@ -85,7 +85,7 @@ async fn dispatch_requires_a_contract_and_an_external_endpoint() {
     no_contract.task_contract = None;
     assert!(matches!(
         store
-            .external_dispatch(from.clone(), endpoint.clone(), no_contract)
+            .external_dispatch(from.clone(), endpoint.clone(), no_contract, None)
             .await,
         Err(CollaborationError::InvalidTaskContract(_))
     ));
@@ -93,7 +93,7 @@ async fn dispatch_requires_a_contract_and_an_external_endpoint() {
     // A pane recipient is not an external endpoint: refused before any write.
     assert!(matches!(
         store
-            .external_dispatch(from.clone(), pane("%2", "worker"), dispatch_input())
+            .external_dispatch(from.clone(), pane("%2", "worker"), dispatch_input(), None)
             .await,
         Err(CollaborationError::NotParticipant(_))
     ));
@@ -104,14 +104,15 @@ async fn dispatch_requires_a_contract_and_an_external_endpoint() {
             .external_dispatch(
                 from.clone(),
                 Participant::console(from.room.clone()),
-                dispatch_input()
+                dispatch_input(),
+                None,
             )
             .await,
         Err(CollaborationError::NotParticipant(_))
     ));
 
     let request = store
-        .external_dispatch(from, endpoint, dispatch_input())
+        .external_dispatch(from, endpoint, dispatch_input(), None)
         .await
         .unwrap();
     assert_eq!(request.status, RequestStatus::Queued);
@@ -126,7 +127,7 @@ async fn external_endpoints_are_excluded_from_wake_and_successor_and_slot() {
     let from = pane("%1", "owner");
     let endpoint = Participant::external("dots", "eng-1");
     let request = store
-        .external_dispatch(from, endpoint.clone(), dispatch_input())
+        .external_dispatch(from, endpoint.clone(), dispatch_input(), None)
         .await
         .unwrap();
 
@@ -173,7 +174,12 @@ async fn claim_accepts_only_the_dispatched_attempt() {
     let store = CollaborationStore::in_memory(CollaborationOptions::default());
     let endpoint = Participant::external("dots", "eng-1");
     let request = store
-        .external_dispatch(pane("%1", "owner"), endpoint.clone(), dispatch_input())
+        .external_dispatch(
+            pane("%1", "owner"),
+            endpoint.clone(),
+            dispatch_input(),
+            None,
+        )
         .await
         .unwrap();
     let attempt = request.attempt.as_ref().unwrap().id.clone();
@@ -181,19 +187,19 @@ async fn claim_accepts_only_the_dispatched_attempt() {
     // A wrong attempt id is refused.
     assert!(matches!(
         store
-            .external_claim(&endpoint, &request.id, "not-the-attempt")
+            .external_claim(&endpoint, &request.id, "not-the-attempt", None)
             .await,
         Err(CollaborationError::InvalidTaskContract(_))
     ));
 
     let claimed = store
-        .external_claim(&endpoint, &request.id, &attempt)
+        .external_claim(&endpoint, &request.id, &attempt, None)
         .await
         .unwrap();
     assert_eq!(claimed.status, RequestStatus::Claimed);
     // Re-claiming the same attempt is idempotent.
     let again = store
-        .external_claim(&endpoint, &request.id, &attempt)
+        .external_claim(&endpoint, &request.id, &attempt, None)
         .await
         .unwrap();
     assert_eq!(again.status, RequestStatus::Claimed);
@@ -204,12 +210,17 @@ async fn update_and_submit_require_the_attempt_and_generation() {
     let store = CollaborationStore::in_memory(CollaborationOptions::default());
     let endpoint = Participant::external("dots", "eng-1");
     let request = store
-        .external_dispatch(pane("%1", "owner"), endpoint.clone(), dispatch_input())
+        .external_dispatch(
+            pane("%1", "owner"),
+            endpoint.clone(),
+            dispatch_input(),
+            None,
+        )
         .await
         .unwrap();
     let attempt = request.attempt.as_ref().unwrap().id.clone();
     store
-        .external_claim(&endpoint, &request.id, &attempt)
+        .external_claim(&endpoint, &request.id, &attempt, None)
         .await
         .unwrap();
 
@@ -223,7 +234,8 @@ async fn update_and_submit_require_the_attempt_and_generation() {
                 7,
                 "progress".into(),
                 None,
-                false
+                false,
+                None,
             )
             .await,
         Err(CollaborationError::Changed { .. })
@@ -238,7 +250,8 @@ async fn update_and_submit_require_the_attempt_and_generation() {
                 0,
                 "progress".into(),
                 None,
-                false
+                false,
+                None,
             )
             .await,
         Err(CollaborationError::InvalidTaskContract(_))
@@ -252,6 +265,7 @@ async fn update_and_submit_require_the_attempt_and_generation() {
             "progress".into(),
             None,
             false,
+            None,
         )
         .await
         .unwrap();
@@ -271,6 +285,7 @@ async fn update_and_submit_require_the_attempt_and_generation() {
                 RequestStatus::Completed,
                 "done".into(),
                 passing_report(&attempt),
+                None,
             )
             .await,
         Err(CollaborationError::Changed { .. })
@@ -284,6 +299,7 @@ async fn update_and_submit_require_the_attempt_and_generation() {
             RequestStatus::Completed,
             "done".into(),
             passing_report(&attempt),
+            None,
         )
         .await
         .unwrap();
@@ -296,16 +312,24 @@ async fn cancel_is_allowed_after_claim_and_late_submission_is_not_promoted() {
     let store = CollaborationStore::in_memory(CollaborationOptions::default());
     let endpoint = Participant::external("dots", "eng-1");
     let request = store
-        .external_dispatch(pane("%1", "owner"), endpoint.clone(), dispatch_input())
+        .external_dispatch(
+            pane("%1", "owner"),
+            endpoint.clone(),
+            dispatch_input(),
+            None,
+        )
         .await
         .unwrap();
     let attempt = request.attempt.as_ref().unwrap().id.clone();
     store
-        .external_claim(&endpoint, &request.id, &attempt)
+        .external_claim(&endpoint, &request.id, &attempt, None)
         .await
         .unwrap();
 
-    let cancelled = store.external_cancel(&endpoint, &request.id).await.unwrap();
+    let cancelled = store
+        .external_cancel(&endpoint, &request.id, None)
+        .await
+        .unwrap();
     assert_eq!(cancelled.status, RequestStatus::Cancelled);
 
     // A submission after cancel is recorded as history, never promoted.
@@ -318,6 +342,7 @@ async fn cancel_is_allowed_after_claim_and_late_submission_is_not_promoted() {
             RequestStatus::Completed,
             "late done".into(),
             passing_report(&attempt),
+            None,
         )
         .await
         .unwrap();
@@ -368,13 +393,16 @@ async fn events_are_monotonic_per_endpoint_and_survive_reload() {
     let b = Participant::external("muse", "eng-2");
 
     let ra = store
-        .external_dispatch(pane("%1", "owner"), a.clone(), dispatch_input())
+        .external_dispatch(pane("%1", "owner"), a.clone(), dispatch_input(), None)
         .await
         .unwrap();
     let attempt = ra.attempt.as_ref().unwrap().id.clone();
-    store.external_claim(&a, &ra.id, &attempt).await.unwrap();
     store
-        .external_dispatch(pane("%1", "owner"), b.clone(), dispatch_input())
+        .external_claim(&a, &ra.id, &attempt, None)
+        .await
+        .unwrap();
+    store
+        .external_dispatch(pane("%1", "owner"), b.clone(), dispatch_input(), None)
         .await
         .unwrap();
 
@@ -460,12 +488,17 @@ async fn a_claimed_external_request_is_never_a_recovery_item() {
     let store = CollaborationStore::in_memory(CollaborationOptions::default());
     let endpoint = Participant::external("dots", "eng-1");
     let request = store
-        .external_dispatch(pane("%1", "owner"), endpoint.clone(), dispatch_input())
+        .external_dispatch(
+            pane("%1", "owner"),
+            endpoint.clone(),
+            dispatch_input(),
+            None,
+        )
         .await
         .unwrap();
     let attempt = request.attempt.as_ref().unwrap().id.clone();
     store
-        .external_claim(&endpoint, &request.id, &attempt)
+        .external_claim(&endpoint, &request.id, &attempt, None)
         .await
         .unwrap();
     // No live agents at all: the recovery window would otherwise fire.
@@ -490,12 +523,12 @@ async fn submit_generation_fence_is_checked_at_the_write() {
     let endpoint = Participant::external("dots", "eng-1");
     let sender = pane("%1", "owner");
     let request = store
-        .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input())
+        .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input(), None)
         .await
         .unwrap();
     let attempt = request.attempt.as_ref().unwrap().id.clone();
     store
-        .external_claim(&endpoint, &request.id, &attempt)
+        .external_claim(&endpoint, &request.id, &attempt, None)
         .await
         .unwrap();
     // The endpoint leaves an update, advancing generation to 1. (After the
@@ -510,6 +543,7 @@ async fn submit_generation_fence_is_checked_at_the_write() {
             "noting progress".into(),
             Some("g1".into()),
             false,
+            None,
         )
         .await
         .unwrap();
@@ -524,6 +558,7 @@ async fn submit_generation_fence_is_checked_at_the_write() {
                 RequestStatus::Completed,
                 "done".into(),
                 passing_report(&attempt),
+                None,
             )
             .await,
         Err(CollaborationError::Changed { .. })
@@ -541,11 +576,11 @@ async fn dispatch_retry_with_same_dispatch_id_adds_no_second_event() {
     let mut input = dispatch_input();
     input.dispatch_id = Some(uuid::Uuid::new_v4().to_string());
     let first = store
-        .external_dispatch(pane("%1", "owner"), endpoint.clone(), input.clone())
+        .external_dispatch(pane("%1", "owner"), endpoint.clone(), input.clone(), None)
         .await
         .unwrap();
     let again = store
-        .external_dispatch(pane("%1", "owner"), endpoint.clone(), input)
+        .external_dispatch(pane("%1", "owner"), endpoint.clone(), input, None)
         .await
         .unwrap();
     assert_eq!(first.id, again.id);
@@ -573,12 +608,12 @@ async fn external_mutators_emit_events_the_endpoint_can_see() {
     let endpoint = Participant::external("dots", "eng-1");
     let sender = pane("%1", "owner");
     let request = store
-        .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input())
+        .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input(), None)
         .await
         .unwrap();
     let attempt = request.attempt.as_ref().unwrap().id.clone();
     store
-        .external_claim(&endpoint, &request.id, &attempt)
+        .external_claim(&endpoint, &request.id, &attempt, None)
         .await
         .unwrap();
     // A generic pane answer into the external thread is refused: only the
@@ -602,16 +637,22 @@ async fn external_mutators_emit_events_the_endpoint_can_see() {
             "progress".into(),
             Some("u1".into()),
             false,
+            None,
         )
         .await
         .unwrap();
     // A generic cancel_for of an external request is also refused.
     let queued = store
-        .external_dispatch(sender.clone(), endpoint.clone(), {
-            let mut i = dispatch_input();
-            i.task_contract.as_mut().unwrap().task_id = "T-2".into();
-            i
-        })
+        .external_dispatch(
+            sender.clone(),
+            endpoint.clone(),
+            {
+                let mut i = dispatch_input();
+                i.task_contract.as_mut().unwrap().task_id = "T-2".into();
+                i
+            },
+            None,
+        )
         .await
         .unwrap();
     assert!(
@@ -622,7 +663,10 @@ async fn external_mutators_emit_events_the_endpoint_can_see() {
         "a generic cancel_for of an external request must be refused"
     );
     // external_cancel (the endpoint's own API) feeds a Cancelled event.
-    store.external_cancel(&endpoint, &queued.id).await.unwrap();
+    store
+        .external_cancel(&endpoint, &queued.id, None)
+        .await
+        .unwrap();
 
     let events = store
         .external_events(&endpoint, 0, 256)
@@ -646,12 +690,17 @@ async fn submit_emits_replied_on_promotion() {
     let store = CollaborationStore::in_memory(CollaborationOptions::default());
     let endpoint = Participant::external("dots", "eng-1");
     let request = store
-        .external_dispatch(pane("%1", "owner"), endpoint.clone(), dispatch_input())
+        .external_dispatch(
+            pane("%1", "owner"),
+            endpoint.clone(),
+            dispatch_input(),
+            None,
+        )
         .await
         .unwrap();
     let attempt = request.attempt.as_ref().unwrap().id.clone();
     store
-        .external_claim(&endpoint, &request.id, &attempt)
+        .external_claim(&endpoint, &request.id, &attempt, None)
         .await
         .unwrap();
     store
@@ -663,6 +712,7 @@ async fn submit_emits_replied_on_promotion() {
             RequestStatus::Completed,
             "done".into(),
             passing_report(&attempt),
+            None,
         )
         .await
         .unwrap();
@@ -693,12 +743,17 @@ async fn update_retry_is_idempotent_by_explicit_key() {
     let store = CollaborationStore::in_memory(CollaborationOptions::default());
     let endpoint = Participant::external("dots", "eng-1");
     let request = store
-        .external_dispatch(pane("%1", "owner"), endpoint.clone(), dispatch_input())
+        .external_dispatch(
+            pane("%1", "owner"),
+            endpoint.clone(),
+            dispatch_input(),
+            None,
+        )
         .await
         .unwrap();
     let attempt = request.attempt.as_ref().unwrap().id.clone();
     store
-        .external_claim(&endpoint, &request.id, &attempt)
+        .external_claim(&endpoint, &request.id, &attempt, None)
         .await
         .unwrap();
     let first = store
@@ -710,6 +765,7 @@ async fn update_retry_is_idempotent_by_explicit_key() {
             "progress".into(),
             Some("k1".into()),
             false,
+            None,
         )
         .await
         .unwrap();
@@ -724,6 +780,7 @@ async fn update_retry_is_idempotent_by_explicit_key() {
             "progress".into(),
             Some("k1".into()),
             false,
+            None,
         )
         .await
         .unwrap();
@@ -743,6 +800,7 @@ async fn update_retry_is_idempotent_by_explicit_key() {
             "progress".into(),
             Some("k2".into()),
             false,
+            None,
         )
         .await
         .unwrap();
@@ -770,12 +828,12 @@ async fn an_external_question_notifies_the_sender_by_metadata_not_a_wake() {
     let sender = pane("%1", "owner");
     let endpoint = Participant::external("dots", "eng-1");
     let request = store
-        .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input())
+        .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input(), None)
         .await
         .unwrap();
     let attempt = request.attempt.as_ref().unwrap().id.clone();
     store
-        .external_claim(&endpoint, &request.id, &attempt)
+        .external_claim(&endpoint, &request.id, &attempt, None)
         .await
         .unwrap();
     let before = store.request_revision();
@@ -788,6 +846,7 @@ async fn an_external_question_notifies_the_sender_by_metadata_not_a_wake() {
             "which config file?".into(),
             Some("q1".into()),
             true,
+            None,
         )
         .await
         .unwrap();
@@ -849,6 +908,7 @@ async fn an_external_question_notifies_the_sender_by_metadata_not_a_wake() {
             "still working".into(),
             Some("p1".into()),
             false,
+            None,
         )
         .await
         .unwrap();
@@ -870,7 +930,7 @@ async fn endpoint_ids_are_validated_and_keys_are_unambiguous() {
         let bad = Participant::external(pid, eng);
         assert!(
             store
-                .external_dispatch(pane("%1", "owner"), bad, dispatch_input())
+                .external_dispatch(pane("%1", "owner"), bad, dispatch_input(), None)
                 .await
                 .is_err(),
             "id ({pid:?},{eng:?}) must be refused"
@@ -894,12 +954,17 @@ async fn pruning_ages_out_the_feed_by_prefix_and_drops_the_idempotency_keys() {
     let store = CollaborationStore::load(options).await.unwrap();
     let endpoint = Participant::external("dots", "eng-1");
     let dispatched = store
-        .external_dispatch(pane("%1", "owner"), endpoint.clone(), dispatch_input())
+        .external_dispatch(
+            pane("%1", "owner"),
+            endpoint.clone(),
+            dispatch_input(),
+            None,
+        )
         .await
         .unwrap();
     let attempt = dispatched.attempt.as_ref().unwrap().id.clone();
     store
-        .external_claim(&endpoint, &dispatched.id, &attempt)
+        .external_claim(&endpoint, &dispatched.id, &attempt, None)
         .await
         .unwrap();
     // Record a durable idempotency key, then make the request terminal.
@@ -912,11 +977,12 @@ async fn pruning_ages_out_the_feed_by_prefix_and_drops_the_idempotency_keys() {
             "progress".into(),
             Some("key-X".into()),
             false,
+            None,
         )
         .await
         .unwrap();
     store
-        .external_cancel(&endpoint, &dispatched.id)
+        .external_cancel(&endpoint, &dispatched.id, None)
         .await
         .unwrap();
     let before = store
@@ -940,12 +1006,17 @@ async fn pruning_ages_out_the_feed_by_prefix_and_drops_the_idempotency_keys() {
     // A fresh dispatch reusing key-X is treated as Fresh, proving the durable
     // idempotency-key row was cleaned up with the pruned request.
     let next = store
-        .external_dispatch(pane("%1", "owner"), endpoint.clone(), dispatch_input())
+        .external_dispatch(
+            pane("%1", "owner"),
+            endpoint.clone(),
+            dispatch_input(),
+            None,
+        )
         .await
         .unwrap();
     let next_attempt = next.attempt.as_ref().unwrap().id.clone();
     store
-        .external_claim(&endpoint, &next.id, &next_attempt)
+        .external_claim(&endpoint, &next.id, &next_attempt, None)
         .await
         .unwrap();
     let updated = store
@@ -957,6 +1028,7 @@ async fn pruning_ages_out_the_feed_by_prefix_and_drops_the_idempotency_keys() {
             "a different body under the reused key".into(),
             Some("key-X".into()),
             false,
+            None,
         )
         .await;
     assert!(
@@ -976,16 +1048,24 @@ async fn a_submission_after_cancel_is_recorded_late_regardless_of_generation() {
     let store = CollaborationStore::in_memory(CollaborationOptions::default());
     let endpoint = Participant::external("dots", "eng-1");
     let request = store
-        .external_dispatch(pane("%1", "owner"), endpoint.clone(), dispatch_input())
+        .external_dispatch(
+            pane("%1", "owner"),
+            endpoint.clone(),
+            dispatch_input(),
+            None,
+        )
         .await
         .unwrap();
     let attempt = request.attempt.as_ref().unwrap().id.clone();
     store
-        .external_claim(&endpoint, &request.id, &attempt)
+        .external_claim(&endpoint, &request.id, &attempt, None)
         .await
         .unwrap();
     // The sender cancels after the claim.
-    store.external_cancel(&endpoint, &request.id).await.unwrap();
+    store
+        .external_cancel(&endpoint, &request.id, None)
+        .await
+        .unwrap();
     // A submission that raced the cancel arrives with a now-irrelevant
     // generation (the endpoint still thought it was claimed at generation 0).
     // It must be recorded as a late reply, not rejected with Changed.
@@ -998,6 +1078,7 @@ async fn a_submission_after_cancel_is_recorded_late_regardless_of_generation() {
             RequestStatus::Completed,
             "work done anyway".into(),
             passing_report(&attempt),
+            None,
         )
         .await
         .unwrap();
@@ -1024,6 +1105,7 @@ async fn a_submission_after_cancel_is_recorded_late_regardless_of_generation() {
             RequestStatus::Failed,
             "actually failed".into(),
             passing_report(&attempt),
+            None,
         )
         .await
         .unwrap();
@@ -1062,10 +1144,18 @@ async fn pruning_never_reuses_a_sequence_number() {
     let store = CollaborationStore::load(options.clone()).await.unwrap();
     let endpoint = Participant::external("dots", "eng-1");
     let first = store
-        .external_dispatch(pane("%1", "owner"), endpoint.clone(), dispatch_input())
+        .external_dispatch(
+            pane("%1", "owner"),
+            endpoint.clone(),
+            dispatch_input(),
+            None,
+        )
         .await
         .unwrap();
-    store.external_cancel(&endpoint, &first.id).await.unwrap();
+    store
+        .external_cancel(&endpoint, &first.id, None)
+        .await
+        .unwrap();
     // The first endpoint feed has seqs 1 (dispatched) and 2 (cancelled).
     assert_eq!(
         store
@@ -1086,7 +1176,12 @@ async fn pruning_never_reuses_a_sequence_number() {
     // high-water mark persisted past the prune, so the next seq is 3, and the
     // aged-out 1/2 are gone (floor advanced).
     let second = store
-        .external_dispatch(pane("%1", "owner"), endpoint.clone(), dispatch_input())
+        .external_dispatch(
+            pane("%1", "owner"),
+            endpoint.clone(),
+            dispatch_input(),
+            None,
+        )
         .await
         .unwrap();
     let feed = store.external_events(&endpoint, 0, 256).await.unwrap();
@@ -1099,7 +1194,12 @@ async fn pruning_never_reuses_a_sequence_number() {
     // The high-water mark is durable across reload; a further dispatch is >= 4.
     let reloaded = CollaborationStore::load(options).await.unwrap();
     reloaded
-        .external_dispatch(pane("%1", "owner"), endpoint.clone(), dispatch_input())
+        .external_dispatch(
+            pane("%1", "owner"),
+            endpoint.clone(),
+            dispatch_input(),
+            None,
+        )
         .await
         .unwrap();
     let after = reloaded.external_events(&endpoint, 0, 256).await.unwrap();
@@ -1121,14 +1221,22 @@ async fn a_trimmed_feed_floor_forces_a_resnapshot_without_interior_gaps() {
     // Drive many events so the ring trims its oldest prefix.
     for i in 0..(super::EXTERNAL_EVENT_MIRROR_CAP + 16) {
         let req = store
-            .external_dispatch(pane("%1", "owner"), endpoint.clone(), {
-                let mut input = dispatch_input();
-                input.task_contract.as_mut().unwrap().task_id = format!("T-{i}");
-                input
-            })
+            .external_dispatch(
+                pane("%1", "owner"),
+                endpoint.clone(),
+                {
+                    let mut input = dispatch_input();
+                    input.task_contract.as_mut().unwrap().task_id = format!("T-{i}");
+                    input
+                },
+                None,
+            )
             .await
             .unwrap();
-        store.external_cancel(&endpoint, &req.id).await.unwrap();
+        store
+            .external_cancel(&endpoint, &req.id, None)
+            .await
+            .unwrap();
     }
     // A reader whose cursor is 1 (below the trimmed floor) must re-snapshot.
     let stale = store.external_events(&endpoint, 1, 256).await.unwrap();
@@ -1229,12 +1337,17 @@ async fn update_key_conflict_on_same_key_different_body() {
     let store = CollaborationStore::in_memory(CollaborationOptions::default());
     let endpoint = Participant::external("dots", "eng-1");
     let request = store
-        .external_dispatch(pane("%1", "owner"), endpoint.clone(), dispatch_input())
+        .external_dispatch(
+            pane("%1", "owner"),
+            endpoint.clone(),
+            dispatch_input(),
+            None,
+        )
         .await
         .unwrap();
     let attempt = request.attempt.as_ref().unwrap().id.clone();
     store
-        .external_claim(&endpoint, &request.id, &attempt)
+        .external_claim(&endpoint, &request.id, &attempt, None)
         .await
         .unwrap();
     let first = store
@@ -1246,6 +1359,7 @@ async fn update_key_conflict_on_same_key_different_body() {
             "the original body".into(),
             Some("key-A".into()),
             false,
+            None,
         )
         .await
         .unwrap();
@@ -1261,6 +1375,7 @@ async fn update_key_conflict_on_same_key_different_body() {
                 "a DIFFERENT body".into(),
                 Some("key-A".into()),
                 false,
+                None,
             )
             .await,
         Err(CollaborationError::UpdateKeyConflict { .. })
@@ -1278,6 +1393,7 @@ async fn update_key_conflict_on_same_key_different_body() {
                 format!("filler {i}"),
                 Some(format!("filler-{i}")),
                 false,
+                None,
             )
             .await
             .unwrap();
@@ -1305,6 +1421,7 @@ async fn update_key_conflict_on_same_key_different_body() {
             "the original body".into(),
             Some("key-A".into()),
             false,
+            None,
         )
         .await
         .unwrap();
@@ -1338,6 +1455,7 @@ async fn update_key_conflict_on_same_key_different_body() {
                 "the original body".into(),
                 Some("key-A".into()),
                 false,
+                None,
             )
             .await,
         Err(CollaborationError::UpdateKeyConflict { .. })
@@ -1356,12 +1474,12 @@ async fn owner_answer_appends_as_local_author_into_external_thread() {
     let endpoint = Participant::external("dots", "eng-1");
     let console = Participant::console(sender.room.clone());
     let request = store
-        .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input())
+        .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input(), None)
         .await
         .unwrap();
     let attempt = request.attempt.as_ref().unwrap().id.clone();
     store
-        .external_claim(&endpoint, &request.id, &attempt)
+        .external_claim(&endpoint, &request.id, &attempt, None)
         .await
         .unwrap();
     // The endpoint asks a question, arming the sender's nudge.
@@ -1374,6 +1492,7 @@ async fn owner_answer_appends_as_local_author_into_external_thread() {
             "which config file?".into(),
             Some("q1".into()),
             true,
+            None,
         )
         .await
         .unwrap();
@@ -1391,6 +1510,7 @@ async fn owner_answer_appends_as_local_author_into_external_thread() {
             &request.id,
             "use config.toml".into(),
             1,
+            None,
         )
         .await
         .unwrap();
@@ -1433,14 +1553,14 @@ async fn owner_answer_appends_as_local_author_into_external_thread() {
     // A pane author (not the console relay) is refused by the owner-answer path.
     assert!(matches!(
         store
-            .external_owner_answer(&sender, &endpoint, &request.id, "nope".into(), 1)
+            .external_owner_answer(&sender, &endpoint, &request.id, "nope".into(), 1, None)
             .await,
         Err(CollaborationError::NotParticipant(_))
     ));
     // The external endpoint itself is refused too.
     assert!(matches!(
         store
-            .external_owner_answer(&endpoint, &endpoint, &request.id, "nope".into(), 1)
+            .external_owner_answer(&endpoint, &endpoint, &request.id, "nope".into(), 1, None)
             .await,
         Err(CollaborationError::NotParticipant(_))
     ));
@@ -1456,7 +1576,7 @@ async fn question_nudge_is_owed_only_after_a_real_question_not_at_dispatch() {
     let sender = pane("%1", "owner");
     let endpoint = Participant::external("dots", "eng-1");
     let request = store
-        .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input())
+        .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input(), None)
         .await
         .unwrap();
     // At dispatch the wake field is None and nothing is owed.
@@ -1480,7 +1600,7 @@ async fn question_nudge_is_owed_only_after_a_real_question_not_at_dispatch() {
 
     let attempt = request.attempt.as_ref().unwrap().id.clone();
     store
-        .external_claim(&endpoint, &request.id, &attempt)
+        .external_claim(&endpoint, &request.id, &attempt, None)
         .await
         .unwrap();
     // A progress update (not a question) still owes nothing.
@@ -1493,6 +1613,7 @@ async fn question_nudge_is_owed_only_after_a_real_question_not_at_dispatch() {
             "making progress".into(),
             Some("u1".into()),
             false,
+            None,
         )
         .await
         .unwrap();
@@ -1513,6 +1634,7 @@ async fn question_nudge_is_owed_only_after_a_real_question_not_at_dispatch() {
             "which config?".into(),
             Some("q1".into()),
             true,
+            None,
         )
         .await
         .unwrap();
@@ -1539,12 +1661,17 @@ async fn feed_events_age_out_in_the_periodic_prune_and_set_snapshot_needed() {
     let store = CollaborationStore::load(options).await.unwrap();
     let endpoint = Participant::external("dots", "eng-1");
     let request = store
-        .external_dispatch(pane("%1", "owner"), endpoint.clone(), dispatch_input())
+        .external_dispatch(
+            pane("%1", "owner"),
+            endpoint.clone(),
+            dispatch_input(),
+            None,
+        )
         .await
         .unwrap();
     let attempt = request.attempt.as_ref().unwrap().id.clone();
     store
-        .external_claim(&endpoint, &request.id, &attempt)
+        .external_claim(&endpoint, &request.id, &attempt, None)
         .await
         .unwrap();
     let before = store.external_events(&endpoint, 0, 256).await.unwrap();
@@ -1579,12 +1706,17 @@ async fn update_key_replay_requires_full_payload_match() {
     let store = CollaborationStore::in_memory(CollaborationOptions::default());
     let endpoint = Participant::external("dots", "eng-1");
     let request = store
-        .external_dispatch(pane("%1", "owner"), endpoint.clone(), dispatch_input())
+        .external_dispatch(
+            pane("%1", "owner"),
+            endpoint.clone(),
+            dispatch_input(),
+            None,
+        )
         .await
         .unwrap();
     let attempt = request.attempt.as_ref().unwrap().id.clone();
     store
-        .external_claim(&endpoint, &request.id, &attempt)
+        .external_claim(&endpoint, &request.id, &attempt, None)
         .await
         .unwrap();
     // First update at generation 0, as a question, under key "k".
@@ -1597,6 +1729,7 @@ async fn update_key_replay_requires_full_payload_match() {
             "status one".into(),
             Some("k".into()),
             true,
+            None,
         )
         .await
         .unwrap();
@@ -1612,6 +1745,7 @@ async fn update_key_replay_requires_full_payload_match() {
             "status one".into(),
             Some("k".into()),
             true,
+            None,
         )
         .await
         .unwrap();
@@ -1627,6 +1761,7 @@ async fn update_key_replay_requires_full_payload_match() {
                 "status TWO".into(),
                 Some("k".into()),
                 true,
+                None,
             )
             .await,
         Err(CollaborationError::UpdateKeyConflict { .. })
@@ -1642,6 +1777,7 @@ async fn update_key_replay_requires_full_payload_match() {
                 "status one".into(),
                 Some("k".into()),
                 false,
+                None,
             )
             .await,
         Err(CollaborationError::UpdateKeyConflict { .. })
@@ -1661,12 +1797,12 @@ async fn owner_answer_is_bound_to_the_approved_endpoint_and_pending_question() {
     let endpoint = Participant::external("dots", "eng-1");
     let console = Participant::console(sender.room.clone());
     let request = store
-        .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input())
+        .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input(), None)
         .await
         .unwrap();
     let attempt = request.attempt.as_ref().unwrap().id.clone();
     store
-        .external_claim(&endpoint, &request.id, &attempt)
+        .external_claim(&endpoint, &request.id, &attempt, None)
         .await
         .unwrap();
     // A progress update (seq 1, NOT a question), then a question (seq 2).
@@ -1679,6 +1815,7 @@ async fn owner_answer_is_bound_to_the_approved_endpoint_and_pending_question() {
             "progress".into(),
             Some("u1".into()),
             false,
+            None,
         )
         .await
         .unwrap();
@@ -1691,27 +1828,28 @@ async fn owner_answer_is_bound_to_the_approved_endpoint_and_pending_question() {
             "q2".into(),
             Some("q2".into()),
             true,
+            None,
         )
         .await
         .unwrap();
     // seq 0 is refused (no question at 0).
     assert!(matches!(
         store
-            .external_owner_answer(&console, &endpoint, &request.id, "a".into(), 0)
+            .external_owner_answer(&console, &endpoint, &request.id, "a".into(), 0, None)
             .await,
         Err(CollaborationError::Changed { .. })
     ));
     // A non-question sequence (the progress update at 1) is refused.
     assert!(matches!(
         store
-            .external_owner_answer(&console, &endpoint, &request.id, "a".into(), 1)
+            .external_owner_answer(&console, &endpoint, &request.id, "a".into(), 1, None)
             .await,
         Err(CollaborationError::Changed { .. })
     ));
     // A future sequence is refused.
     assert!(matches!(
         store
-            .external_owner_answer(&console, &endpoint, &request.id, "a".into(), 9)
+            .external_owner_answer(&console, &endpoint, &request.id, "a".into(), 9, None)
             .await,
         Err(CollaborationError::Changed { .. })
     ));
@@ -1719,7 +1857,7 @@ async fn owner_answer_is_bound_to_the_approved_endpoint_and_pending_question() {
     let other = Participant::external("dots", "eng-OTHER");
     assert!(matches!(
         store
-            .external_owner_answer(&console, &other, &request.id, "a".into(), 2)
+            .external_owner_answer(&console, &other, &request.id, "a".into(), 2, None)
             .await,
         Err(CollaborationError::NotParticipant(_))
     ));
@@ -1727,7 +1865,14 @@ async fn owner_answer_is_bound_to_the_approved_endpoint_and_pending_question() {
     // approved endpoint, appends the answer, records `answers`, and clears the
     // nudge.
     let answered = store
-        .external_owner_answer(&console, &endpoint, &request.id, "answer to q2".into(), 2)
+        .external_owner_answer(
+            &console,
+            &endpoint,
+            &request.id,
+            "answer to q2".into(),
+            2,
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(answered.updates.last().unwrap().answers, Some(2));
@@ -1736,7 +1881,14 @@ async fn owner_answer_is_bound_to_the_approved_endpoint_and_pending_question() {
     // At most ONE answer per question: a SECOND answer to seq 2 is an idempotent
     // retry (returns the row, appends nothing) even though no caller key is given.
     let retry = store
-        .external_owner_answer(&console, &endpoint, &request.id, "answer to q2".into(), 2)
+        .external_owner_answer(
+            &console,
+            &endpoint,
+            &request.id,
+            "answer to q2".into(),
+            2,
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -1755,11 +1907,19 @@ async fn owner_answer_is_bound_to_the_approved_endpoint_and_pending_question() {
             "q4".into(),
             Some("q4".into()),
             true,
+            None,
         )
         .await
         .unwrap();
     let retry_after_newer = store
-        .external_owner_answer(&console, &endpoint, &request.id, "answer to q2".into(), 2)
+        .external_owner_answer(
+            &console,
+            &endpoint,
+            &request.id,
+            "answer to q2".into(),
+            2,
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -1794,7 +1954,12 @@ async fn cursor_zero_resnapshots_once_the_first_event_aged_out() {
     );
     // Dispatch one event, then age it out. The request stays open.
     store
-        .external_dispatch(pane("%1", "owner"), endpoint.clone(), dispatch_input())
+        .external_dispatch(
+            pane("%1", "owner"),
+            endpoint.clone(),
+            dispatch_input(),
+            None,
+        )
         .await
         .unwrap();
     store
@@ -1821,12 +1986,12 @@ async fn external_update_and_owner_answer_keys_do_not_share_a_namespace() {
     let endpoint = Participant::external("dots", "eng-1");
     let console = Participant::console(sender.room.clone());
     let request = store
-        .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input())
+        .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input(), None)
         .await
         .unwrap();
     let attempt = request.attempt.as_ref().unwrap().id.clone();
     store
-        .external_claim(&endpoint, &request.id, &attempt)
+        .external_claim(&endpoint, &request.id, &attempt, None)
         .await
         .unwrap();
     // The endpoint posts a question (seq 1) under an update key that deliberately
@@ -1841,13 +2006,21 @@ async fn external_update_and_owner_answer_keys_do_not_share_a_namespace() {
             "a question".into(),
             Some("1".into()),
             true,
+            None,
         )
         .await
         .unwrap();
     // The owner answers question seq 1. The update key "1" (kind=update) does not
     // block the owner-answer marker (kind=owner-answer, key="1"): accepted.
     let answered = store
-        .external_owner_answer(&console, &endpoint, &request.id, "the answer".into(), 1)
+        .external_owner_answer(
+            &console,
+            &endpoint,
+            &request.id,
+            "the answer".into(),
+            1,
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(answered.updates.last().unwrap().body, "the answer");
@@ -1869,12 +2042,12 @@ async fn closing_an_endpoint_fences_a_later_owner_answer() {
     let endpoint = Participant::external("dots", "eng-1");
     let console = Participant::console(sender.room.clone());
     let request = store
-        .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input())
+        .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input(), None)
         .await
         .unwrap();
     let attempt = request.attempt.as_ref().unwrap().id.clone();
     store
-        .external_claim(&endpoint, &request.id, &attempt)
+        .external_claim(&endpoint, &request.id, &attempt, None)
         .await
         .unwrap();
     store
@@ -1886,6 +2059,7 @@ async fn closing_an_endpoint_fences_a_later_owner_answer() {
             "which config?".into(),
             Some("q1".into()),
             true,
+            None,
         )
         .await
         .unwrap();
@@ -1901,7 +2075,7 @@ async fn closing_an_endpoint_fences_a_later_owner_answer() {
     // durable fence is checked before the terminal-status check).
     assert!(matches!(
         store
-            .external_owner_answer(&console, &endpoint, &request.id, "too late".into(), 1)
+            .external_owner_answer(&console, &endpoint, &request.id, "too late".into(), 1, None)
             .await,
         Err(CollaborationError::EndpointClosed(_))
     ));
@@ -1917,12 +2091,12 @@ async fn history_cap_never_evicts_a_pending_question() {
     let endpoint = Participant::external("dots", "eng-1");
     let console = Participant::console(sender.room.clone());
     let request = store
-        .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input())
+        .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input(), None)
         .await
         .unwrap();
     let attempt = request.attempt.as_ref().unwrap().id.clone();
     store
-        .external_claim(&endpoint, &request.id, &attempt)
+        .external_claim(&endpoint, &request.id, &attempt, None)
         .await
         .unwrap();
     // The question is the first update (sequence 1).
@@ -1935,6 +2109,7 @@ async fn history_cap_never_evicts_a_pending_question() {
             "the blocking question".into(),
             Some("q1".into()),
             true,
+            None,
         )
         .await
         .unwrap();
@@ -1950,6 +2125,7 @@ async fn history_cap_never_evicts_a_pending_question() {
                 format!("progress {i}"),
                 Some(format!("p{i}")),
                 false,
+                None,
             )
             .await
             .unwrap();
@@ -1968,6 +2144,7 @@ async fn history_cap_never_evicts_a_pending_question() {
             &request.id,
             "here is the answer".into(),
             1,
+            None,
         )
         .await
         .unwrap();
@@ -1985,6 +2162,7 @@ async fn history_cap_never_evicts_a_pending_question() {
                 format!("more {i}"),
                 Some(format!("m{i}")),
                 false,
+                None,
             )
             .await
             .unwrap();
@@ -2001,12 +2179,12 @@ async fn owner_answer_same_seq_different_body_conflicts() {
     let endpoint = Participant::external("dots", "eng-1");
     let console = Participant::console(sender.room.clone());
     let request = store
-        .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input())
+        .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input(), None)
         .await
         .unwrap();
     let attempt = request.attempt.as_ref().unwrap().id.clone();
     store
-        .external_claim(&endpoint, &request.id, &attempt)
+        .external_claim(&endpoint, &request.id, &attempt, None)
         .await
         .unwrap();
     store
@@ -2018,23 +2196,24 @@ async fn owner_answer_same_seq_different_body_conflicts() {
             "q".into(),
             Some("q1".into()),
             true,
+            None,
         )
         .await
         .unwrap();
     // First answer to seq 1 commits.
     store
-        .external_owner_answer(&console, &endpoint, &request.id, "answer A".into(), 1)
+        .external_owner_answer(&console, &endpoint, &request.id, "answer A".into(), 1, None)
         .await
         .unwrap();
     // Exact retry (same body) is idempotent.
     store
-        .external_owner_answer(&console, &endpoint, &request.id, "answer A".into(), 1)
+        .external_owner_answer(&console, &endpoint, &request.id, "answer A".into(), 1, None)
         .await
         .unwrap();
     // A DIFFERENT body for the same seq is a conflict, not a false Ok.
     assert!(matches!(
         store
-            .external_owner_answer(&console, &endpoint, &request.id, "answer B".into(), 1)
+            .external_owner_answer(&console, &endpoint, &request.id, "answer B".into(), 1, None)
             .await,
         Err(CollaborationError::UpdateKeyConflict { .. })
     ));
@@ -2057,12 +2236,12 @@ async fn closed_endpoint_refuses_new_dispatch_and_writes() {
     let sender = pane("%1", "owner");
     let endpoint = Participant::external("dots", "eng-1");
     let request = store
-        .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input())
+        .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input(), None)
         .await
         .unwrap();
     let attempt = request.attempt.as_ref().unwrap().id.clone();
     store
-        .external_claim(&endpoint, &request.id, &attempt)
+        .external_claim(&endpoint, &request.id, &attempt, None)
         .await
         .unwrap();
     // Close the endpoint (no caller key needed).
@@ -2073,7 +2252,7 @@ async fn closed_endpoint_refuses_new_dispatch_and_writes() {
     // A brand-new dispatch to the closed endpoint is refused.
     assert!(matches!(
         store
-            .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input())
+            .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input(), None)
             .await,
         Err(CollaborationError::EndpointClosed(_))
     ));
@@ -2088,8 +2267,283 @@ async fn closed_endpoint_refuses_new_dispatch_and_writes() {
                 "late update".into(),
                 Some("k".into()),
                 false,
+                None,
             )
             .await,
         Err(CollaborationError::EndpointClosed(_))
     ));
+}
+
+/// Finding 1 (round 7): every external write takes the engagement's `expires_at`
+/// and refuses, under the store transaction lock, once `now >= expires_at`. A
+/// dispatch, an update, and an owner answer onto an engagement whose window has
+/// already passed are all refused with `EndpointExpired`; the same calls with a
+/// future (or `None`) expiry succeed. The caller (stream C) threads the
+/// engagement's own `expires_at`; the mailbox never invents a deadline.
+#[tokio::test]
+async fn external_writes_refuse_past_the_engagement_expiry() {
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let sender = pane("%1", "owner");
+    let endpoint = Participant::external("dots", "eng-1");
+    let console = Participant::console(sender.room.clone());
+    let past = OffsetDateTime::now_utc() - time::Duration::minutes(1);
+    let future = OffsetDateTime::now_utc() + time::Duration::hours(1);
+
+    // A dispatch past the window is refused before any row is created.
+    assert!(matches!(
+        store
+            .external_dispatch(
+                sender.clone(),
+                endpoint.clone(),
+                dispatch_input(),
+                Some(past)
+            )
+            .await,
+        Err(CollaborationError::EndpointExpired(_))
+    ));
+
+    // A dispatch inside the window (or with no deadline) succeeds.
+    let request = store
+        .external_dispatch(
+            sender.clone(),
+            endpoint.clone(),
+            dispatch_input(),
+            Some(future),
+        )
+        .await
+        .unwrap();
+    let attempt = request.attempt.as_ref().unwrap().id.clone();
+    store
+        .external_claim(&endpoint, &request.id, &attempt, Some(future))
+        .await
+        .unwrap();
+
+    // A later write (an update, then an owner answer) past the window is refused
+    // under the transaction lock, so a write that raced the engagement expiry is
+    // refused once the window closed.
+    store
+        .external_update(
+            &endpoint,
+            &request.id,
+            &attempt,
+            0,
+            "q".into(),
+            Some("q1".into()),
+            true,
+            Some(future),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .external_update(
+                &endpoint,
+                &request.id,
+                &attempt,
+                1,
+                "late progress".into(),
+                Some("p1".into()),
+                false,
+                Some(past),
+            )
+            .await,
+        Err(CollaborationError::EndpointExpired(_))
+    ));
+    assert!(matches!(
+        store
+            .external_owner_answer(
+                &console,
+                &endpoint,
+                &request.id,
+                "too late".into(),
+                1,
+                Some(past)
+            )
+            .await,
+        Err(CollaborationError::EndpointExpired(_))
+    ));
+    // The same owner answer inside the window still commits.
+    store
+        .external_owner_answer(
+            &console,
+            &endpoint,
+            &request.id,
+            "in time".into(),
+            1,
+            Some(future),
+        )
+        .await
+        .unwrap();
+}
+
+/// Finding 2 (round 7): an answer appended in the same write is never evicted,
+/// even when the thread is already at the byte cap with a large pending question.
+/// The scenario: five 8 KiB question→answer rounds flood the history far past the
+/// 32 KiB byte cap; because each question is answered (and so becomes evictable),
+/// the thread stays bounded and the final owner answer still commits, emits an
+/// Updated event, and advances the generation — it is never dropped before it
+/// commits. Separately, once the pending (unanswered) questions alone would
+/// exceed the caps, a NEW question is refused with `HistoryFull` instead of
+/// silently evicting a pending question or growing without bound.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one scenario: five answered rounds, then the pending-question overflow refusal
+async fn retention_keeps_an_answer_but_refuses_an_overflowing_question() {
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let sender = pane("%1", "owner");
+    let endpoint = Participant::external("dots", "eng-1");
+    let console = Participant::console(sender.room.clone());
+    let request = store
+        .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input(), None)
+        .await
+        .unwrap();
+    let attempt = request.attempt.as_ref().unwrap().id.clone();
+    store
+        .external_claim(&endpoint, &request.id, &attempt, None)
+        .await
+        .unwrap();
+
+    // Five 8 KiB question→answer rounds. 5 * 8 KiB = 40 KiB of questions alone is
+    // well past the 32 KiB byte cap, but each question is answered before the
+    // next, so answered questions evict normally and the history stays bounded.
+    let big = "x".repeat(8 * 1024);
+    let mut last_answer_seq = 0;
+    for i in 0..5u64 {
+        let gen = store.row_for_test(&request.id).await.unwrap().generation();
+        let asked = store
+            .external_update(
+                &endpoint,
+                &request.id,
+                &attempt,
+                gen,
+                big.clone(),
+                Some(format!("q{i}")),
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+        let question_seq = asked.updates.last().unwrap().sequence;
+        let gen_before_answer = asked.generation();
+        // The owner answer is appended in this write and must survive it, even
+        // though the thread is already at the byte cap from the 8 KiB question.
+        let answered = store
+            .external_owner_answer(
+                &console,
+                &endpoint,
+                &request.id,
+                format!("answer {i}"),
+                question_seq,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            answered.updates.last().unwrap().answers,
+            Some(question_seq),
+            "round {i}: the answer survived the write and is bound to the question"
+        );
+        assert!(
+            answered.generation() > gen_before_answer,
+            "round {i}: the answer advances the generation"
+        );
+        last_answer_seq = answered.generation();
+    }
+    // The last answer is visible as an Updated event on the feed.
+    let kinds: Vec<_> = store
+        .external_events(&endpoint, 0, 256)
+        .await
+        .unwrap()
+        .events
+        .iter()
+        .map(|e| e.kind)
+        .collect();
+    assert!(
+        kinds.contains(&ExternalEventKind::Updated),
+        "the answer emits Updated: {kinds:?}"
+    );
+    assert!(last_answer_seq > 0, "answers advanced the generation");
+
+    // Now pile up pending (unanswered) questions until they alone exceed the
+    // byte cap: four 8 KiB questions (32 KiB) fit exactly; a fifth would overflow
+    // and is refused rather than evicting one of the pending questions.
+    for i in 0..4u64 {
+        let gen = store.row_for_test(&request.id).await.unwrap().generation();
+        store
+            .external_update(
+                &endpoint,
+                &request.id,
+                &attempt,
+                gen,
+                big.clone(),
+                Some(format!("pending{i}")),
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let gen = store.row_for_test(&request.id).await.unwrap().generation();
+    assert!(
+        matches!(
+            store
+                .external_update(
+                    &endpoint,
+                    &request.id,
+                    &attempt,
+                    gen,
+                    big.clone(),
+                    Some("q-overflow".into()),
+                    true,
+                    None,
+                )
+                .await,
+            Err(CollaborationError::HistoryFull)
+        ),
+        "a new question that overflows the pending-question cap is refused"
+    );
+    // Nothing was recorded for the refused question: the generation is unchanged.
+    assert_eq!(
+        store.row_for_test(&request.id).await.unwrap().generation(),
+        gen,
+        "the refused question left no trace"
+    );
+}
+
+/// Finding 3 (round 7): `close_external_endpoint` must mirror its cancellation
+/// events into the in-memory feed too, not only SQLite. With a no-database
+/// (in-memory) store, closing an endpoint that has an open request feeds a
+/// Cancelled event the endpoint can read back.
+#[tokio::test]
+async fn closing_an_endpoint_feeds_the_in_memory_mirror() {
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let sender = pane("%1", "owner");
+    let endpoint = Participant::external("dots", "eng-1");
+    let request = store
+        .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input(), None)
+        .await
+        .unwrap();
+    let attempt = request.attempt.as_ref().unwrap().id.clone();
+    store
+        .external_claim(&endpoint, &request.id, &attempt, None)
+        .await
+        .unwrap();
+    let closed = store
+        .close_external_endpoint(&endpoint, "engagement revoked")
+        .await
+        .unwrap();
+    assert_eq!(closed, vec![request.id.clone()]);
+    // The close fed a Cancelled event into the in-memory mirror, readable like
+    // any other feed event (no database is configured in this store).
+    let kinds: Vec<_> = store
+        .external_events(&endpoint, 0, 256)
+        .await
+        .unwrap()
+        .events
+        .iter()
+        .map(|e| e.kind)
+        .collect();
+    assert!(
+        kinds.contains(&ExternalEventKind::Cancelled),
+        "close_external_endpoint feeds the in-memory mirror: {kinds:?}"
+    );
 }

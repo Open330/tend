@@ -874,6 +874,7 @@ async fn the_socket_refuses_the_mutating_external_ops_and_only_inspects() {
                 task_contract: Some(collaboration::TaskContract::from_input(contract).unwrap()),
                 ..Default::default()
             },
+            None,
         )
         .await
         .unwrap();
