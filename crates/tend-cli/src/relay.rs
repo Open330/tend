@@ -1119,6 +1119,8 @@ struct TmuxFitGuard {
     previous_dimensions: Option<(String, String)>,
     previous_window_size: Option<String>,
     zoomed_by_us: bool,
+    /// The window was zoomed on another pane; selecting ours cleared it.
+    rezoom_previous: bool,
 }
 
 impl TmuxFitGuard {
@@ -1188,6 +1190,7 @@ impl TmuxFitGuard {
             previous_dimensions,
             previous_window_size,
             zoomed_by_us: false,
+            rezoom_previous: false,
         };
         tend::tmux::run_control_on(
             Some(&guard.socket),
@@ -1201,7 +1204,22 @@ impl TmuxFitGuard {
             ],
         )?;
         tend::tmux::run_control_on(Some(&guard.socket), &["select-pane", "-t", &guard.pane])?;
-        if !was_zoomed {
+        // Selecting another pane unzooms the window: read it again, and put
+        // the earlier pane's zoom back on the way out.
+        let zoomed_now = tend::tmux::capture_control_on(
+            Some(&guard.socket),
+            &[
+                "display-message",
+                "-p",
+                "-t",
+                &guard.pane,
+                "#{window_zoomed_flag}",
+            ],
+        )?
+        .trim()
+            == "1";
+        guard.rezoom_previous = was_zoomed && !zoomed_now && guard.previous_pane != guard.pane;
+        if !zoomed_now {
             tend::tmux::run_control_on(
                 Some(&guard.socket),
                 &["resize-pane", "-Z", "-t", &guard.pane],
@@ -1225,6 +1243,12 @@ impl Drop for TmuxFitGuard {
                 Some(&self.socket),
                 &["select-pane", "-t", &self.previous_pane],
             );
+            if self.rezoom_previous {
+                let _ = tend::tmux::run_control_on(
+                    Some(&self.socket),
+                    &["resize-pane", "-Z", "-t", &self.previous_pane],
+                );
+            }
         }
         if let Some((width, height)) = self.previous_dimensions.as_ref() {
             let _ = tend::tmux::run_control_on(
@@ -1289,6 +1313,9 @@ pub(crate) fn remote_attach(token: &str, fit: bool) -> Result<()> {
         .any(|pane| PaneKey::from_pane(backend.kind(), pane) == target.pane)
     {
         bail!("exact pane target is stale or no longer exists");
+    }
+    if fit {
+        crate::interactive_child::capture_hangups();
     }
     let _fit_guard = fit
         .then(|| TmuxFitGuard::begin(&target.pane))

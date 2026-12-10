@@ -52,6 +52,15 @@ fn pending_signal() -> &'static Arc<AtomicUsize> {
     })
 }
 
+/// Start recording SIGHUP/SIGTERM now, before any state a guard must restore
+/// is changed: a hang-up that arrives while that state is being set up is
+/// then forwarded to the child and the guard still runs, instead of the
+/// default disposition ending the process first.
+pub(crate) fn capture_hangups() {
+    #[cfg(unix)]
+    let _ = pending_signal();
+}
+
 /// `Child::wait` would block straight through the signal, so the wait polls
 /// `try_wait` at this interval and checks for a recorded signal in between.
 #[cfg(unix)]
