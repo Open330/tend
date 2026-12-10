@@ -265,7 +265,7 @@ fn is_busy(agent: &Agent) -> bool {
     matches!(agent.state, AgentState::Working | AgentState::Starting)
 }
 
-fn resumable_id(session_id: &str) -> bool {
+pub(crate) fn resumable_id(session_id: &str) -> bool {
     !session_id.is_empty() && !session_id.starts_with("synthetic")
 }
 
@@ -1410,8 +1410,8 @@ pub(crate) struct AccountCheck {
     pub(crate) account: String,
     pub(crate) program: String,
     pub(crate) args: Vec<String>,
-    /// The wrapper process's environment (empty: unreadable, the daemon's
-    /// own is used).
+    /// The environment the agent was started in (empty: unreadable, the
+    /// daemon's own is used).
     pub(crate) env: Vec<(String, String)>,
 }
 
@@ -1421,23 +1421,30 @@ impl AccountCheck {
     /// else what the line names by absolute path, else `fallback` (the
     /// configured `aas`, for an agent started bare).
     fn new(line: &LaunchLine, account: &str, pid: Option<u32>, fallback: &str) -> Self {
-        let wrapped = line.account_at.is_some();
-        let named = line.account_at.and_then(|_| line.tokens.first());
+        // The environment the agent was started in (the wrapper's, or a
+        // bare agent's own): its PATH finds `aas`, its CODEX_HOME or
+        // CLAUDE_CONFIG_DIR picks the native store `aas` checks.
+        let env = pid.map(tend::accounts::process_environ).unwrap_or_default();
+        let named = line
+            .account_at
+            .and_then(|_| line.tokens.first())
+            .map_or("aas", String::as_str);
         let file_name = |path: &str| {
             std::path::Path::new(path)
                 .file_name()
                 .map(std::borrow::ToOwned::to_owned)
         };
         // The wrapper process's binary, when it is the program the line
-        // names (a script wrapper's process runs its interpreter instead).
+        // names (a script wrapper's process runs its interpreter instead);
+        // else the word the relaunch types, found on that environment's
+        // PATH; else, with no environment to read, the configured `aas`.
         let program = pid
-            .filter(|_| wrapped)
+            .filter(|_| line.account_at.is_some())
             .and_then(executable_of)
-            .filter(|exe| named.is_some_and(|named| file_name(exe) == file_name(named)))
+            .filter(|exe| file_name(exe) == file_name(named))
             .or_else(|| {
-                named
-                    .filter(|word| std::path::Path::new(word.as_str()).is_absolute())
-                    .cloned()
+                (std::path::Path::new(named).is_absolute() || !env.is_empty())
+                    .then(|| named.to_owned())
             })
             .unwrap_or_else(|| find_aas(fallback).unwrap_or_else(|| fallback.to_owned()));
         let mut args = vec!["e".to_owned(), account.to_owned()];
@@ -1453,19 +1460,6 @@ impl AccountCheck {
             }
         }
         args.extend(["--".to_owned(), "--version".to_owned()]);
-        let env = pid
-            .filter(|_| wrapped)
-            .map(tend::accounts::process_environ)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|(key, _)| {
-                matches!(
-                    key.as_str(),
-                    "HOME" | "PATH" | "USER" | "LOGNAME" | "SHELL" | "TMPDIR" | "LANG"
-                ) || key.starts_with("XDG_")
-                    || key.starts_with("AAS_")
-            })
-            .collect();
         Self {
             account: account.to_owned(),
             program,
@@ -2294,6 +2288,9 @@ impl PreparedTarget {
     /// turn runs. What was read becomes what is checked before the stop.
     pub(crate) fn fresh_on_screen(&mut self, fresh: Option<Agent>) -> Option<Agent> {
         let planned = &mut self.planned;
+        // A target taken from its screen has no hook row, or only the
+        // screen-detected one.
+        let fresh = fresh.filter(|agent| resumable_id(&agent.session_id));
         let promoted = fresh.is_none() && planned.screen.is_some();
         if fresh.is_none() && !promoted {
             return None;
@@ -2570,13 +2567,20 @@ fn empty_composer(kind: AgentKind, screen: &str, lines: &[&str]) -> Option<usize
     }
 }
 
+/// Whether `screen` shows a turn running: the interrupt hint or a spinner
+/// on its last lines.
+fn turn_on_screen(screen: &str) -> bool {
+    screen_tail(screen, STOP_TAIL_LINES)
+        .to_lowercase()
+        .contains("esc to interrupt")
+        || turn_running(screen)
+}
+
 /// Whether `screen` shows the agent at rest: no turn running (an
 /// interrupt hint or a spinner on its last lines), no dialog, and its own
 /// prompt drawn and empty. Where that prompt starts, in `screen`'s lines.
 fn at_rest(kind: AgentKind, screen: &str) -> Option<usize> {
-    let tail = screen_tail(screen, STOP_TAIL_LINES).to_lowercase();
-    if tail.contains("esc to interrupt") || turn_running(screen) || open_question(screen).is_some()
-    {
+    if turn_on_screen(screen) || open_question(screen).is_some() {
         return None;
     }
     let lines: Vec<&str> = screen.lines().collect();
@@ -2585,15 +2589,30 @@ fn at_rest(kind: AgentKind, screen: &str) -> Option<usize> {
 
 /// The provider's own limit banner, as `line` (trimmed, lowercased) shows
 /// it: Codex's `■ You've hit your usage limit …`, Claude's
-/// `⎿ You've hit your (weekly) limit · resets …`.
+/// `⎿ You've hit your (weekly) limit · resets …`, each opening its line
+/// with the provider's mark. The words anywhere else (a reply quoting
+/// them) are no banner.
 fn limit_banner(kind: AgentKind, line: &str) -> bool {
     let line = line.replace('’', "'");
-    let says = (line.contains("you've hit your") && line.contains("limit"))
-        || line.contains("usage limit reached");
-    says && match kind {
-        AgentKind::Codex => line.starts_with('■'),
-        AgentKind::ClaudeCode => line.starts_with('⎿') || line.starts_with('⏺'),
-        _ => false,
+    let text = match kind {
+        AgentKind::Codex => line.strip_prefix('■'),
+        AgentKind::ClaudeCode => line.strip_prefix('⎿').or_else(|| line.strip_prefix('⏺')),
+        _ => None,
+    };
+    let Some(text) = text.map(str::trim_start) else {
+        return false;
+    };
+    match kind {
+        // `■ You've hit your usage limit. Upgrade to Pro … or try again at …`
+        AgentKind::Codex => text.starts_with("you've hit your usage limit"),
+        // `⎿ You've hit your (weekly) limit · resets 4pm (…)`, or the older
+        // `Claude usage limit reached. Your limit will reset at …`.
+        _ => {
+            (text.starts_with("you've hit your")
+                && text.contains("limit")
+                && text.contains("reset"))
+                || (text.starts_with("claude") && text.contains("usage limit reached"))
+        }
     }
 }
 
@@ -2764,7 +2783,7 @@ fn settled_on_screen(
     (agents, settled)
 }
 
-/// The one Claude or Codex under pane process `pane_pid` whose command
+/// The one Claude or Codex under pane process `pane_pid`, when its command
 /// line resumes a conversation no hook-fed row holds: its kind and that
 /// conversation. Two agents, none, or no resumed id: `None`.
 fn resumed_in(
@@ -2775,19 +2794,53 @@ fn resumed_in(
     if pane_pid == 0 {
         return None;
     }
-    let processes = pane_processes(pane_pid);
-    let mut found = [AgentKind::Codex, AgentKind::ClaudeCode]
-        .into_iter()
-        .filter(|kind| provider.is_none_or(|wanted| wanted == *kind))
-        .filter_map(|kind| {
-            let joined = find_joined(&processes, pane_pid, kind)?;
-            let session = joined.launch.resumed_id?;
-            (resumable_id(&session) && !registered.contains(&session)).then_some((kind, session))
-        });
-    let (Some(one), None) = (found.next(), found.next()) else {
+    resumed_among(&pane_processes(pane_pid), pane_pid, registered, provider)
+}
+
+/// [`resumed_in`] over the pane's process table.
+fn resumed_among(
+    processes: &[ProcessInfo],
+    pane_pid: u32,
+    registered: &[String],
+    provider: Option<AgentKind>,
+) -> Option<(AgentKind, String)> {
+    let kind_of = |process: &ProcessInfo| {
+        [AgentKind::Codex, AgentKind::ClaudeCode]
+            .into_iter()
+            .find(|kind| is_agent_process(process, *kind))
+    };
+    // Every agent in the pane, of either provider, counted once: a Codex
+    // under its npm shim, or a child an agent runs, is part of its
+    // outermost agent. Exactly one, whatever `--provider` asks for, so the
+    // screen read is that agent's.
+    let outermost: Vec<AgentKind> = processes
+        .iter()
+        .filter_map(|process| {
+            let kind = kind_of(process)?;
+            let mut parent = process.parent_pid;
+            for _ in 0..64 {
+                if process.pid == pane_pid || parent == pane_pid {
+                    break;
+                }
+                let Some(up) = processes.iter().find(|p| p.pid == parent) else {
+                    break;
+                };
+                if kind_of(up).is_some() {
+                    return None;
+                }
+                parent = up.parent_pid;
+            }
+            Some(kind)
+        })
+        .collect();
+    let [kind] = outermost[..] else {
         return None;
     };
-    Some(one)
+    if provider.is_some_and(|wanted| wanted != kind) {
+        return None;
+    }
+    let session = find_joined(processes, pane_pid, kind)?.launch.resumed_id?;
+    (resumable_id(&session) && !registered.contains(&session)).then_some((kind, session))
 }
 
 /// `agent` as the screen shows it: capped for [`ScreenStop::Limited`],
@@ -3330,6 +3383,7 @@ fn swap_one(
         screen: *screen,
         continue_limited: request.continue_for(true).map(str::to_owned),
         resumed_capped: std::cell::Cell::new(false),
+        pane_pinned: std::cell::Cell::new(false),
     };
     // The relaunch must land on the account it was meant for, checked before
     // any follow-up starts work on the wrong one.
@@ -3380,6 +3434,12 @@ fn swap_one(
     }
     if target.resumed_capped.get() {
         outcome.continue_reason = Some(ContinueReason::RateLimited);
+    }
+    if target.pane_pinned.get() {
+        outcome.note = format!(
+            "{}; the pane could not be released and stays open after the agent exits",
+            outcome.note
+        );
     }
     outcome.continue_withheld = withheld;
     outcome.follow_up = report;
@@ -4111,6 +4171,9 @@ struct Target {
     /// banner only once resumed; and whether it did.
     continue_limited: Option<String>,
     resumed_capped: std::cell::Cell<bool>,
+    /// Whether the respawned pane could not be released: it stays open
+    /// once its agent exits.
+    pane_pinned: std::cell::Cell<bool>,
     /// The pane's root process; a respawn replaces it.
     pane_pid: std::cell::Cell<u32>,
     /// The pane runs the agent directly, with no shell to type into: it is
@@ -4295,6 +4358,19 @@ fn execute(
                 }
             )));
         }
+    }
+    // The account check can take a while: an agent planned idle that has
+    // started a turn since (a prompt typed meanwhile) is left alone, as
+    // the plan would have left it without `--force`.
+    if target.prerequisites.account.is_some()
+        && !target.busy
+        && io.capture().is_some_and(|screen| turn_on_screen(&screen))
+    {
+        return Err(Refusal::Kept(
+            "turn_started: the agent started a turn while its account was checked; left alone, \
+             swap it again"
+                .into(),
+        ));
     }
     let mut answered: Vec<&'static str> = Vec::new();
     // Clearing the prompt to quit loses what was half-typed there; it is
@@ -4560,6 +4636,21 @@ pub(crate) fn prepare_retry(
 }
 
 /// Also distinguish a positively changed binding from an unavailable read.
+/// The screen-detected row (no hook registered it) at `endpoint`, if any.
+pub(crate) fn screen_only_at<'a>(agents: &'a [Agent], endpoint: &str) -> Option<&'a Agent> {
+    agents.iter().find(|agent| {
+        !resumable_id(&agent.session_id)
+            && agent.state != AgentState::Stopped
+            && agent
+                .pane
+                .as_deref()
+                .is_some_and(|pane| match agent.tmux_socket.as_deref() {
+                    Some(socket) => endpoint_key(pane, Some(socket)) == endpoint,
+                    None => endpoint.starts_with(&format!("{pane}@")),
+                })
+    })
+}
+
 pub(crate) fn prepare_retry_classified(
     request: &SwapRequest,
     planned: &RetryTarget<'_>,
@@ -4568,6 +4659,19 @@ pub(crate) fn prepare_retry_classified(
     config: &SwapConfig,
     accounts: &tend::accounts::AccountsConfig,
 ) -> (SwapRequest, Step, bool) {
+    // A target taken from its screen has no row under its conversation
+    // until a hook fires: it is asked for by the screen-detected row at its
+    // endpoint, and taken only if its process is still the one planned.
+    let rescoped = (!agents
+        .iter()
+        .any(|agent| agent.session_id == planned.conversation_id))
+    .then(|| screen_only_at(agents, planned.endpoint))
+    .flatten()
+    .map(|row| SwapRequest {
+        scope: SwapScope::Targets(vec![row.session_id.clone()]),
+        ..request.clone()
+    });
+    let request = rescoped.as_ref().unwrap_or(request);
     let (resolved, steps) = prepare(request, agents, backends, config, accounts);
     let mut settled = None;
     let mut changed = false;
@@ -5006,6 +5110,17 @@ pub(crate) fn decide_continuation(
     }
 }
 
+/// A respawned pane whose relaunched agent runs, let close with it again;
+/// one the multiplexer will not release is noted for the report.
+fn release_running(runner: &Runner, target: &Target) {
+    if target.respawns()
+        && runner.io.agent_running(target.pane_pid.get())
+        && !runner.set_remain_on_exit(Purpose::ReleasePane, false)
+    {
+        target.pane_pinned.set(true);
+    }
+}
+
 /// Wait for the relaunched agent's conversation to be usable, answering its
 /// startup dialogs; anything else refuses the swap before a follow-up.
 fn await_ready(
@@ -5078,9 +5193,7 @@ fn await_ready(
     // readiness ends with the agent still running, the pane may close with
     // its agent as before; released before the readiness is recorded, so
     // a run that halts on that record leaves no live pane pinned open.
-    if target.respawns() && io.agent_running(target.pane_pid.get()) {
-        runner.set_remain_on_exit(Purpose::ReleasePane, false);
-    }
+    release_running(runner, target);
     let (seen, why) = match &readiness {
         Resume::Ready => (Readiness::Ready, None),
         Resume::Blocked(reason) => (Readiness::Blocked, Some(blocked_why(reason))),
@@ -7611,6 +7724,104 @@ https://chatgpt.com/codex/settings/usage to purchase more credits or try again a
                 codex,
                 "■ You've hit your usage limit.\n › 1. Yes, continue\n   2. No, quit\n Press enter to continue\n"
             ),
+            None
+        );
+    }
+
+    #[test]
+    fn only_the_provider_s_own_banner_opening_its_line_is_a_limit() {
+        let claude = AgentKind::ClaudeCode;
+        let at_prompt =
+            |reply: &str| format!("{reply}\n────────\n❯ \n────────\n  ? for shortcuts\n");
+        for banner in [
+            "  ⎿  You've hit your limit · resets 4pm (Asia/Seoul)",
+            "  ⎿  You’ve hit your weekly limit · resets Dec 12, 9am",
+            "⏺ Claude usage limit reached. Your limit will reset at 4pm.",
+        ] {
+            assert_eq!(
+                stopped_on_screen(claude, &at_prompt(banner)),
+                Some(ScreenStop::Limited),
+                "{banner}"
+            );
+        }
+        for reply in [
+            "⏺ The message says usage limit reached after three requests.",
+            "⏺ The log shows \"You've hit your usage limit\" from the API.",
+            "  ⎿  You've hit your limit of three retries.",
+        ] {
+            assert_eq!(
+                stopped_on_screen(claude, &at_prompt(reply)),
+                None,
+                "{reply}"
+            );
+        }
+        let codex = |line: &str| format!("{line}\n\n›\n\n  ? for shortcuts\n");
+        assert_eq!(
+            stopped_on_screen(
+                AgentKind::Codex,
+                &codex("• You've hit your usage limit, it said.")
+            ),
+            None
+        );
+        assert_eq!(
+            stopped_on_screen(AgentKind::Codex, &codex("■ Something else went wrong.")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_screen_row_is_taken_only_for_the_one_agent_in_its_pane() {
+        const A: &str = "01a21c3d-0000-7000-8000-000000000001";
+        const B: &str = "01a21c3d-0000-7000-8000-000000000002";
+        let p = |pid, parent, depth, cmdline: &str| ProcessInfo {
+            pid,
+            parent_pid: parent,
+            depth,
+            comm: String::new(),
+            cmdline: cmdline.into(),
+        };
+        let shell = p(100, 1, 0, "-zsh");
+        // One Codex under its npm shim, with a child it runs.
+        let one = [
+            shell.clone(),
+            p(101, 100, 1, &format!("node /opt/bin/codex resume {A}")),
+            p(102, 101, 2, &format!("/opt/lib/codex/codex resume {A}")),
+            p(103, 102, 3, "aas e t-tei@claude -p review this"),
+            p(104, 103, 4, "claude -p review this"),
+        ];
+        assert_eq!(
+            resumed_among(&one, 100, &[], None),
+            Some((AgentKind::Codex, A.to_owned()))
+        );
+        assert_eq!(
+            resumed_among(&one, 100, &[A.to_owned()], None),
+            None,
+            "a hook row holds it"
+        );
+        assert_eq!(
+            resumed_among(&one, 100, &[], Some(AgentKind::ClaudeCode)),
+            None
+        );
+        // Two Codex (one suspended): neither is taken.
+        let two = [
+            shell.clone(),
+            p(101, 100, 1, &format!("codex resume {A}")),
+            p(105, 100, 1, &format!("codex resume {B}")),
+        ];
+        assert_eq!(resumed_among(&two, 100, &[], None), None);
+        // A Claude beside it hides behind no `--provider`.
+        let mixed = [
+            shell,
+            p(101, 100, 1, &format!("codex resume {A}")),
+            p(
+                106,
+                100,
+                1,
+                "claude --resume 0f8c2a9e-1111-4222-8333-944455556666",
+            ),
+        ];
+        assert_eq!(
+            resumed_among(&mixed, 100, &[], Some(AgentKind::Codex)),
             None
         );
     }

@@ -355,6 +355,7 @@ fn target(kind: AgentKind, direct: bool, busy: bool) -> Target {
         screen: None,
         continue_limited: None,
         resumed_capped: std::cell::Cell::new(false),
+        pane_pinned: std::cell::Cell::new(false),
     }
 }
 
@@ -2793,4 +2794,52 @@ fn a_conversation_resumed_on_its_limit_banner_is_continued() {
         io.sent()
     );
     assert!(!target.resumed_capped.get());
+}
+
+/// The account check can outlast a turn's start: an agent planned idle
+/// that is mid-turn once it passes is left alone.
+#[test]
+fn a_turn_started_during_the_account_check_is_left_alone() {
+    let io = FakeIo::new(CODEX_WORKING, codex_agent());
+    let mut target = target(AgentKind::Codex, false, false);
+    target.prerequisites.account = Some(account_check("e-effie@codex"));
+    let (result, _, _) = run(&io, &target, &launch(), None, &mut NoObserver);
+    let Err(Refusal::Kept(note)) = result else {
+        panic!("a turn started meanwhile must keep the agent, got {result:?}");
+    };
+    assert!(note.starts_with("turn_started:"), "{note}");
+    assert_eq!(io.sent(), ["account e-effie@codex"]);
+    // `--force` took it mid-turn on purpose.
+    let io = FakeIo::new(CODEX_WORKING, codex_agent());
+    let mut forced = super::executor_tests::target(AgentKind::Codex, false, true);
+    forced.prerequisites.account = Some(account_check("e-effie@codex"));
+    let (result, _, _) = run(&io, &forced, &launch(), None, &mut NoObserver);
+    assert!(
+        !matches!(&result, Err(Refusal::Kept(note)) if note.starts_with("turn_started")),
+        "{result:?}"
+    );
+}
+
+/// A respawned pane the multiplexer will not release is reported, not
+/// silently left pinned open.
+#[test]
+fn a_pane_that_cannot_be_released_is_reported() {
+    let io = FakeIo::new(
+        CODEX_IDLE,
+        Box::new(|io: &FakeIo, line: &str| {
+            if line.starts_with("signal TERM") {
+                io.kill(AGENT);
+            }
+            if line == "respawn" {
+                io.agent_appears_in(Duration::from_secs(1));
+                io.show(CODEX_IDLE);
+                // Keeping it open worked; releasing it again does not.
+                io.remain_ok.set(false);
+            }
+        }),
+    );
+    let target = target(AgentKind::Codex, true, false);
+    let (result, _, _) = run(&io, &target, &launch(), None, &mut NoObserver);
+    assert!(result.is_ok(), "{result:?}");
+    assert!(target.pane_pinned.get(), "{:?}", io.sent());
 }

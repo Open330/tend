@@ -691,14 +691,17 @@ checks is not a promise the launch works.
 Through `aas`, the account the target moves to is also checked, as the last
 preflight check right before the stop: `aas e <account> [frontend] --
 --version`, run by the `aas` binary the pane's wrapper process runs (else the
-one its line names by path, else `[swap] aas`) in that process's
-environment, refreshes the credential only if it has expired, as the
+word the relaunch types, found on that environment's `PATH`; else `[swap]
+aas`) in the environment the agent was started in (its `CODEX_HOME` or
+`CLAUDE_CONFIG_DIR` picks the native store `aas` checks), refreshes the credential only if it has expired, as the
 relaunch's own `aas e` would, and runs the provider's `--version`. Targets
 moving onto the same account share one run for two minutes; a run that
 outlasts 90 seconds counts as a failure and is left to finish. An account
 `aas` cannot start (an expired token it cannot renew, an unknown account)
 fails the target with `preflight_failed: account …: it cannot start here
-(<what aas said>); nothing was done to the agent`. A dry run skips it.
+(<what aas said>); nothing was done to the agent`. A dry run skips it. An
+agent planned idle whose screen shows a turn running once the check passes
+is left alone with `turn_started`.
 
 A respawned pane stays open (`remain-on-exit`) until the relaunched agent's
 conversation is ready: one that exits before that leaves the pane, and what
@@ -796,10 +799,13 @@ like every guarded delivery, so its hook comes back as tend's receipt.
   the screen the same way each time it re-reads the row.
 - Codex fires no hook on resume either, until its next prompt: a pane
   resumed by hand or by a restore is known only from its screen. Such a row
-  is taken as an agent when its pane runs exactly one Claude or Codex whose
-  command line resumes a conversation no hook-fed row holds, and the pane
+  is taken as an agent when its pane runs exactly one Claude or Codex (of
+  either provider, whatever `--provider` asks; a child it runs is part of
+  it) whose command line resumes a conversation no hook-fed row holds, and
+  the pane
   rests at the agent's empty prompt; it is swapped as idle (or capped, under
-  its limit banner).
+  its limit banner). A retry or a recovered job finds it by the screen row at
+  its endpoint, and takes it only if its process is still the one planned.
 - Whatever a swap took from a screen is read again right before the stop.
   If the screen no longer shows it (the agent was answered, a turn
   started), the agent is left alone with `screen_changed`.

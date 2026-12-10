@@ -191,13 +191,17 @@ impl<E: Engine> Service<E> {
                 else {
                     return Err(format!("job {job} has an invalid target id"));
                 };
-                if registered_target(
+                if (registered_target(
                     &snapshot.agents,
                     &planned.conversation_id,
                     &planned.pane,
                     &planned.endpoint,
                 )
                 .is_none()
+                    // One taken from its screen has only its screen row;
+                    // the retry's plan checks it is still that process.
+                    && crate::account_swap::screen_only_at(&snapshot.agents, &planned.endpoint)
+                        .is_none())
                     || this.engine.pane_gone(planned, snapshot)
                 {
                     skip(source, "target_gone")?;
