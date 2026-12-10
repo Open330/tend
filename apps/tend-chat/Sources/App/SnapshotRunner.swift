@@ -10,6 +10,15 @@ import SwiftUI
 enum SnapshotRunner {
     static func runIfAsked() {
         let arguments = CommandLine.arguments
+        if let index = arguments.firstIndex(of: "--render-icon"), index + 1 < arguments.count {
+            let file = URL(fileURLWithPath: arguments[index + 1])
+            NSApplication.shared.setActivationPolicy(.accessory)
+            Task { @MainActor in
+                await capture(AppIconArt(), size: CGSize(width: 1024, height: 1024), name: file.lastPathComponent, folder: file.deletingLastPathComponent(), scale: 1)
+                exit(0)
+            }
+            NSApplication.shared.run()
+        }
         guard let index = arguments.firstIndex(of: "--render-snapshots"), index + 1 < arguments.count else { return }
         let folder = URL(fileURLWithPath: arguments[index + 1], isDirectory: true)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -47,7 +56,7 @@ enum SnapshotRunner {
         await capture(MoodSheet(), size: CGSize(width: 560, height: 170), name: "0-blob-moods.png", folder: folder)
     }
 
-    private static func capture(_ view: some View, size: CGSize, name: String, folder: URL) async {
+    private static func capture(_ view: some View, size: CGSize, name: String, folder: URL, scale: CGFloat? = nil) async {
         let hosting = NSHostingView(rootView: view.frame(width: size.width, height: size.height))
         hosting.frame = CGRect(origin: .zero, size: size)
         let window = NSWindow(contentRect: CGRect(x: -30_000, y: -30_000, width: size.width, height: size.height), styleMask: [.borderless], backing: .buffered, defer: false)
@@ -55,7 +64,14 @@ enum SnapshotRunner {
         window.orderFrontRegardless()
         try? await Task.sleep(for: .seconds(1.5))
         hosting.layoutSubtreeIfNeeded()
-        if let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) {
+        if let scale {
+            // Exactly size × scale pixels (an icon), whatever the screen.
+            let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width * scale), pixelsHigh: Int(size.height * scale), bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+            rep.size = size
+            hosting.cacheDisplay(in: hosting.bounds, to: rep)
+            try? rep.representation(using: .png, properties: [:])?.write(to: folder.appending(path: name))
+            print("wrote \(name)")
+        } else if let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) {
             hosting.cacheDisplay(in: hosting.bounds, to: rep)
             try? rep.representation(using: .png, properties: [:])?.write(to: folder.appending(path: name))
             print("wrote \(name)")
@@ -71,6 +87,20 @@ private struct RootLike<Content: View>: View {
         NavigationStack { content() }
             .environment(store)
             .tint(Theme.accent)
+    }
+}
+
+/// The app icon: Tend's blob with two little helpers, on a soft sky.
+private struct AppIconArt: View {
+    var body: some View {
+        ZStack {
+            LinearGradient(colors: [Color(hue: 0.60, saturation: 0.22, brightness: 1), Color(hue: 0.74, saturation: 0.26, brightness: 0.98)], startPoint: .top, endPoint: .bottom)
+            TendBlob(look: .tend, mood: .calm, size: 640).offset(x: -40, y: -10)
+            TendBlob(look: BlobLook(hue: 0.08), mood: .done, size: 250).offset(x: 290, y: 300)
+            TendBlob(look: BlobLook(hue: 0.33), mood: .calm, size: 190).offset(x: -320, y: 330)
+        }
+        .frame(width: 1024, height: 1024)
+        .clipped()
     }
 }
 

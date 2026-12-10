@@ -57,6 +57,8 @@ struct TendBlob: View {
     var size: CGFloat = 40
     /// A phase so blobs side by side do not move in step.
     var phase: Double = 0
+    /// Where it looks, each axis -1…1 (0 = straight ahead).
+    var gaze: CGSize = .zero
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -64,7 +66,7 @@ struct TendBlob: View {
         TimelineView(.animation(minimumInterval: 1 / 30, paused: reduceMotion || mood == .offline)) { context in
             let time = context.date.timeIntervalSinceReferenceDate + phase * 7.3
             Canvas { gc, canvas in
-                BlobPainter(look: look, mood: mood, time: reduceMotion ? 0 : time).paint(&gc, canvas)
+                BlobPainter(look: look, mood: mood, time: reduceMotion ? 0 : time, gaze: gaze).paint(&gc, canvas)
             }
         }
         .frame(width: size, height: size)
@@ -87,6 +89,7 @@ struct BlobPainter {
     let look: BlobLook
     let mood: BlobMood
     let time: Double
+    var gaze: CGSize = .zero
 
     private var energy: Double {
         switch mood {
@@ -161,9 +164,9 @@ struct BlobPainter {
     private func paintFace(_ gc: inout GraphicsContext, center: CGPoint, radius: Double) {
         let ink = Color(white: 0.13)
         let eyeGap = radius * 0.36
-        let eyeY = center.y - radius * 0.02
+        let eyeY = center.y - radius * 0.02 + gaze.height * radius * 0.1
         // Working: the eyes glance left and right.
-        let glance = mood == .working ? sin(time * 1.1) * radius * 0.09 : 0
+        let glance = (mood == .working && gaze == .zero ? sin(time * 1.1) * radius * 0.09 : 0) + gaze.width * radius * 0.12
         let eyeWidth = radius * 0.17
         let eyeHeight = radius * 0.26
 

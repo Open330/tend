@@ -12,16 +12,28 @@ struct ThreadView: View {
             LazyVStack(alignment: .leading, spacing: 16) {
                 profile
                 ForEach(store.thread(helperID)) { message in
-                    MessageRow(message: message, inThread: true).id(message.id)
+                    MessageRow(message: message, inThread: true)
+                        .id(message.id)
+                        .transition(.messageArrival(mine: message.author == .me))
+                }
+                if let helper = store.helper(helperID), helper.state == .working {
+                    HStack(alignment: .bottom, spacing: 10) {
+                        TendBlob(look: helper.look, mood: .working, size: 34, phase: helper.look.hue)
+                        TypingBubble(look: helper.look)
+                    }
+                    .transition(.messageArrival(mine: false))
                 }
                 // What it shows now, last: the newest thing in the thread.
                 screens
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
+            .animation(.spring(response: 0.42, dampingFraction: 0.78), value: store.thread(helperID).count)
+            .animation(.spring(response: 0.42, dampingFraction: 0.78), value: store.helper(helperID)?.state)
         }
         .defaultScrollAnchor(.bottom)
-        .background(Theme.canvas)
+        .scrollDismissesKeyboard(.interactively)
+        .background { AuroraBackground() }
         .safeAreaInset(edge: .bottom, spacing: 0) { Composer(thread: helperID) }
         .navigationTitle(store.helper(helperID).map { "@\($0.handle)" } ?? "")
         #if os(iOS)
@@ -34,7 +46,7 @@ struct ThreadView: View {
     private var profile: some View {
         if let helper = store.helper(helperID) {
             VStack(spacing: 8) {
-                TendBlob(look: helper.look, mood: helper.state.mood, size: 88)
+                InteractiveBlob(look: helper.look, mood: helper.state.mood, size: 96, phase: helper.look.hue, draggable: true, hop: store.sendPulse)
                 Text(helper.title).font(.rounded(.headline, weight: .bold)).multilineTextAlignment(.center)
                 Text("\(helper.maker) on \(helper.host)\(helper.project.map { " · \($0)" } ?? "") · \(helper.state.label)")
                     .font(.caption)
@@ -62,13 +74,15 @@ struct ThreadView: View {
                 .foregroundStyle(Theme.accent)
                 .disabled(looking)
             }
-            ForEach(store.screens[helperID] ?? []) { AttachmentView(attachment: $0) }
+            ForEach(store.screens[helperID] ?? []) {
+                AttachmentView(attachment: $0).transition(.scale(scale: 0.92).combined(with: .opacity))
+            }
         }
     }
 
     private func look() async {
         looking = true
         await store.look(at: helperID)
-        looking = false
+        withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) { looking = false }
     }
 }

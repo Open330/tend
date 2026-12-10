@@ -171,6 +171,8 @@ struct ChatMessage: Identifiable, Hashable, Sendable {
         case chooseWhere(request: String, computers: [String])
         /// A short line from Tend about what happened.
         case note
+        /// Tend's answer to "what is everyone doing?": one row per helper.
+        case roster(helperIDs: [String])
     }
 
     let id: String

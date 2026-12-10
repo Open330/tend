@@ -29,6 +29,8 @@ final class ChatStore {
     private(set) var screens: [String: [Attachment]] = [:]
     /// The helper the main composer replies to.
     var replyTarget: String?
+    /// The person is typing in the main composer: Tend looks down at it.
+    var composing = false
     /// One line about something that went wrong, shown over the composer.
     var problem: String?
     /// The dashboard allows replies to a helper (`followup` feature).
@@ -41,6 +43,25 @@ final class ChatStore {
     private var byID: [String: Helper] = [:]
     /// What this chat sent each helper, as the helper got it.
     private var sentTexts: [String: Set<String>] = [:]
+    /// Tend is "typing" (the first messages arrive one by one).
+    private(set) var tendTyping = false
+    /// Bumps when the person sends something: Tend hops.
+    private(set) var sendPulse = 0
+    /// Bumps when a helper's message arrives.
+    private(set) var arrivalPulse = 0
+    private var arrivals: Task<Void, Never>?
+
+    /// Helpers working on something you sent them and not yet answered:
+    /// they show a typing bubble.
+    var pendingReplies: [Helper] {
+        helpers.filter { helper in
+            guard helper.state == .working else { return false }
+            let mine = messages.lastIndex { $0.author == .me && $0.recipients.contains(helper.id) && $0.delivery[helper.id] == .delivered }
+            let theirs = messages.lastIndex { $0.author == .helper(helper.id) && $0.kind != .note }
+            guard let mine else { return false }
+            return theirs.map { $0 < mine } ?? true
+        }
+    }
 
     var mainMessages: [ChatMessage] { messages.filter(\.inMain) }
 
@@ -58,14 +79,16 @@ final class ChatStore {
 
     // MARK: Source
 
-    func startDemo() {
+    /// `intro`: Tend says hello and the first messages arrive one by one,
+    /// as in the app; off for tests and snapshots that need them at once.
+    func startDemo(intro: Bool = false) {
         stop()
         source = .demo
         demo = DemoFleet()
         client = nil
         canReply = true
         reset()
-        apply(demo!.snapshot(), first: true)
+        apply(demo!.snapshot(), first: true, stagger: intro, intro: intro)
     }
 
     func connect(_ pairing: Pairing) {
@@ -97,6 +120,9 @@ final class ChatStore {
     }
 
     private func reset() {
+        arrivals?.cancel()
+        arrivals = nil
+        tendTyping = false
         computers = []
         helpers = []
         byID = [:]
@@ -119,7 +145,7 @@ final class ChatStore {
         guard let client else { return }
         do {
             let fleet = try await client.fleet()
-            apply(fleet, first: first || !loaded)
+            apply(fleet, first: first || !loaded, stagger: !loaded)
             if problem != nil, problem == lastPollProblem { problem = nil }
             lastPollProblem = nil
         } catch is CancellationError {
@@ -134,7 +160,7 @@ final class ChatStore {
 
     private var lastPollProblem: String?
 
-    private func apply(_ fleet: WireFleet, first: Bool) {
+    private func apply(_ fleet: WireFleet, first: Bool, stagger: Bool = false, intro: Bool = false) {
         let now = Date()
         let newComputers = FleetFeed.computers(fleet)
         let newHelpers = FleetFeed.helpers(fleet, previous: byID, now: now)
@@ -142,14 +168,53 @@ final class ChatStore {
         computers = newComputers
         helpers = newHelpers
         byID = Dictionary(uniqueKeysWithValues: newHelpers.map { ($0.id, $0) })
+        var fresh: [ChatMessage] = []
         for message in incoming where !messages.contains(where: { $0.id == message.id }) {
             if message.id.hasPrefix("prompt-"), let helperID = message.thread, sentByMe(helperID, prompt: byID[helperID]?.lastPrompt) {
                 continue
             }
-            messages.append(message)
+            fresh.append(message)
+        }
+        if stagger {
+            arrive(one: fresh, intro: intro ? Self.intro(now) : [])
+        } else {
+            messages.append(contentsOf: fresh)
+            if fresh.contains(where: { if case .helper = $0.author { true } else { false } }) { arrivalPulse += 1 }
         }
         settleDeliveries()
         loaded = true
+    }
+
+    /// Lets messages in one at a time with Tend "typing" in between, so a
+    /// full screen of news reads like a conversation, not a dump. Messages
+    /// only in a thread go in at once.
+    private func arrive(one fresh: [ChatMessage], intro: [ChatMessage]) {
+        let quiet = fresh.filter { !$0.inMain }
+        messages.append(contentsOf: quiet)
+        let queue = intro + fresh.filter(\.inMain)
+        arrivals?.cancel()
+        arrivals = Task { [weak self] in
+            for (index, message) in queue.enumerated() {
+                guard let self, !Task.isCancelled else { return }
+                let isTend = message.author == .tend
+                if isTend { self.tendTyping = true }
+                try? await Task.sleep(for: .milliseconds(isTend ? 650 : (index < 6 ? 320 : 120)))
+                guard !Task.isCancelled else { return }
+                self.tendTyping = false
+                self.messages.append(message)
+                self.arrivalPulse += 1
+            }
+        }
+    }
+
+    static func intro(_ now: Date) -> [ChatMessage] {
+        [
+            String(localized: "Hi! I'm Tend. 👋"),
+            String(localized: "I look after your helpers: the agents working on your computers. Their news comes to this chat."),
+            String(localized: "Reply to one, @mention a few, or just tell me what you need. Try poking my blob."),
+        ].enumerated().map { index, text in
+            ChatMessage(id: "intro-\(index)", author: .tend, text: text, at: now)
+        }
     }
 
     /// The helper's new prompt is what this chat sent it: no need to say so.
@@ -189,10 +254,15 @@ final class ChatStore {
         let replyTo = thread == nil ? lastMessage(from: replyTarget) : lastMessage(from: thread)
         let addressee = addressee(of: text, replyingTo: thread ?? replyTarget)
         replyTarget = nil
+        sendPulse += 1
         let now = Date()
         switch addressee {
         case .tend:
             messages.append(ChatMessage(id: "me-\(UUID().uuidString)", author: .me, text: text, at: now))
+            if Self.asksForStatus(text) {
+                answerStatus(now)
+                return
+            }
             let choices = computers.filter(\.online).map(\.alias)
             if choices.isEmpty {
                 messages.append(ChatMessage(id: "tend-\(now.timeIntervalSince1970)", author: .tend, text: String(localized: "None of your computers is reachable right now. I'll keep the request here; try again when one is back."), at: now, kind: .note))
@@ -210,6 +280,30 @@ final class ChatStore {
             } else {
                 deliver(text, to: ids, replyTo: nil, fromThread: nil)
             }
+        }
+    }
+
+    /// "What's everyone doing?", "status", "다들 뭐해?": answered by Tend
+    /// from what it already knows, not handed out as a task.
+    static func asksForStatus(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        let phrases = ["what's everyone", "whats everyone", "what is everyone", "status", "who's working", "who is working", "how's it going", "anyone need", "뭐해", "뭐 해", "현황", "상태", "어떻게 돼", "진행 상황"]
+        return lower.count < 60 && phrases.contains { lower.contains($0) }
+    }
+
+    private func answerStatus(_ now: Date) {
+        let rank: [HelperState: Int] = [.needsYou: 0, .working: 1, .finished: 2, .idle: 3, .offline: 4]
+        let ordered = helpers.sorted { (rank[$0.state] ?? 9) < (rank[$1.state] ?? 9) }
+        let waiting = helpers.filter { $0.state == .needsYou }.count
+        let working = helpers.filter { $0.state == .working }.count
+        var line = String(localized: "\(working) working")
+        if waiting > 0 { line += String(localized: ", \(waiting) waiting for you") }
+        let text = helpers.isEmpty ? String(localized: "Nobody's working right now.") : line + "."
+        Task { @MainActor in
+            self.tendTyping = true
+            try? await Task.sleep(for: .milliseconds(700))
+            self.tendTyping = false
+            self.messages.append(ChatMessage(id: "status-\(UUID().uuidString)", author: .tend, text: text, at: now, kind: .roster(helperIDs: ordered.map(\.id))))
         }
     }
 

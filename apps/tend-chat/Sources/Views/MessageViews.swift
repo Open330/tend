@@ -9,6 +9,7 @@ struct MessageRow: View {
     var onOpen: (String) -> Void = { _ in }
 
     @Environment(ChatStore.self) private var store
+    @State private var hovering = false
 
     var body: some View {
         switch message.author {
@@ -39,7 +40,14 @@ struct MessageRow: View {
                 .background(Theme.mine, in: BubbleShape(mine: true))
                 .textSelection(.enabled)
             if !message.delivery.isEmpty {
-                Text(deliveryLine).font(.caption2).foregroundStyle(deliveryFailed ? .red : .secondary)
+                HStack(spacing: 3) {
+                    Image(systemName: deliveryFailed ? "exclamationmark.circle.fill" : deliveredAll ? "checkmark.circle.fill" : "clock")
+                        .contentTransition(.symbolEffect(.replace))
+                    Text(deliveryLine).contentTransition(.opacity)
+                }
+                .font(.caption2)
+                .foregroundStyle(deliveryFailed ? Color.red : deliveredAll ? Theme.accent : Color.secondary)
+                .animation(.snappy, value: deliveryLine)
             }
         }
         .frame(maxWidth: .infinity, alignment: .trailing)
@@ -51,6 +59,8 @@ struct MessageRow: View {
         if handles.count > 3 { return String(localized: "to \(handles.count) helpers") }
         return String(localized: "to \(handles.joined(separator: ", "))")
     }
+
+    private var deliveredAll: Bool { message.delivery.values.allSatisfy { $0 == .delivered } }
 
     private var deliveryFailed: Bool {
         message.delivery.values.contains { if case .failed = $0 { true } else { false } }
@@ -68,11 +78,9 @@ struct MessageRow: View {
 
     private func theirs(look: BlobLook, mood: BlobMood, name: String, helperID: String?) -> some View {
         HStack(alignment: .top, spacing: 10) {
-            Button { if let helperID { onOpen(helperID) } } label: {
-                TendBlob(look: look, mood: mood, size: 34, phase: look.hue)
+            InteractiveBlob(look: look, mood: mood, size: 34, phase: look.hue) {
+                if let helperID { onOpen(helperID) }
             }
-            .buttonStyle(.plain)
-            .disabled(helperID == nil)
             VStack(alignment: .leading, spacing: 6) {
                 if !inThread || helperID == nil {
                     HStack(spacing: 6) {
@@ -86,19 +94,26 @@ struct MessageRow: View {
                 bubble(look: look, helperID: helperID)
                 ForEach(message.attachments) { AttachmentView(attachment: $0, compact: !inThread) }
                 cards(helperID: helperID)
-                if let helperID, !inThread {
-                    HStack(spacing: 14) {
-                        Button { onReply(helperID) } label: { Label("Reply", systemImage: "arrowshape.turn.up.left") }
-                        Button { onOpen(helperID) } label: { Label("Thread", systemImage: "bubble.left.and.bubble.right") }
-                    }
-                    .labelStyle(.titleAndIcon)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .buttonStyle(.plain)
-                }
+                #if os(iOS)
+                if let helperID, !inThread, message.kind != .note { actions(helperID) }
+                #endif
             }
             Spacer(minLength: 24)
         }
+        .contentShape(Rectangle())
+        #if os(macOS)
+        // On the Mac the actions float over the row's corner on hover,
+        // taking no room when the pointer is elsewhere.
+        .overlay(alignment: .topTrailing) {
+            if let helperID, !inThread, message.kind != .note, hovering {
+                actions(helperID)
+                    .padding(4)
+                    .background(.regularMaterial, in: Capsule())
+                    .transition(.scale(scale: 0.8, anchor: .topTrailing).combined(with: .opacity))
+            }
+        }
+        .onHover { inside in withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) { hovering = inside } }
+        #endif
         .contextMenu {
             if let helperID {
                 Button { onReply(helperID) } label: { Label("Reply", systemImage: "arrowshape.turn.up.left") }
@@ -115,7 +130,7 @@ struct MessageRow: View {
             .font(isNote ? .rounded(.subheadline) : .rounded(.body))
             .foregroundStyle(isNote ? .secondary : .primary)
             .padding(.horizontal, 14).padding(.vertical, 9)
-            .background(isNote ? AnyShapeStyle(Theme.hairline.opacity(0.6)) : AnyShapeStyle(Theme.bubble), in: BubbleShape(mine: false))
+            .background(isNote ? Theme.note : Theme.bubble, in: BubbleShape(mine: false))
             .overlay {
                 if case .question = message.kind {
                     BubbleShape(mine: false).stroke(Color.orange.opacity(0.7), lineWidth: 1.5)
@@ -124,9 +139,22 @@ struct MessageRow: View {
             .textSelection(.enabled)
     }
 
+    private func actions(_ helperID: String) -> some View {
+        HStack(spacing: 6) {
+            ActionPill(title: String(localized: "Reply"), symbol: "arrowshape.turn.up.left.fill") { onReply(helperID) }
+            ActionPill(title: String(localized: "Thread"), symbol: "bubble.left.and.bubble.right.fill") { onOpen(helperID) }
+        }
+    }
+
+    private var isQuestion: Bool {
+        if case .question = message.kind { true } else { false }
+    }
+
     @ViewBuilder
     private func cards(helperID: String?) -> some View {
         switch message.kind {
+        case .roster(let ids):
+            RosterCard(helperIDs: ids, open: onOpen)
         case .question(let options) where !options.isEmpty:
             ChoiceChips(options: options, chosen: message.answered) { store.answer($0, to: message.id) }
         case .chooseWhere(_, let computers):
@@ -155,12 +183,15 @@ struct ChoiceChips: View {
     let chosen: String?
     var symbol: String?
     let pick: (String) -> Void
+    @State private var appeared = false
 
     var body: some View {
         FlowLayout(spacing: 6) {
-            ForEach(options, id: \.self) { option in
+            ForEach(Array(options.enumerated()), id: \.element) { index, option in
                 let isChosen = chosen == option
-                Button { pick(option) } label: {
+                Button {
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.6)) { pick(option) }
+                } label: {
                     HStack(spacing: 5) {
                         if let symbol { Image(systemName: symbol).font(.caption) }
                         Text(option).font(.rounded(.subheadline, weight: .semibold))
@@ -170,12 +201,19 @@ struct ChoiceChips: View {
                     .foregroundStyle(isChosen ? .white : Theme.accent)
                     .background(isChosen ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(Theme.accent.opacity(0.12)), in: Capsule())
                 }
-                .buttonStyle(.plain)
                 // Not .disabled: that would grey the chosen one out too.
+                .buttonStyle(Squishy())
                 .allowsHitTesting(chosen == nil)
-                .opacity(chosen != nil && !isChosen ? 0.45 : 1)
+                .opacity(chosen != nil && !isChosen ? 0.4 : 1)
+                .scaleEffect(chosen != nil && !isChosen ? 0.94 : 1)
+                // Chips pop in one after another.
+                .scaleEffect(appeared ? 1 : 0.5)
+                .opacity(appeared ? 1 : 0)
+                .animation(.spring(response: 0.4, dampingFraction: 0.62).delay(Double(index) * 0.06), value: appeared)
             }
         }
+        .sensoryFeedback(.selection, trigger: chosen)
+        .onAppear { appeared = true }
     }
 }
 
@@ -217,5 +255,70 @@ struct FlowLayout: Layout {
             x += size.width + spacing
             row = max(row, size.height)
         }
+    }
+}
+
+
+/// Presses in and springs back: every tappable thing in the chat.
+struct Squishy: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.9 : 1)
+            .animation(.spring(response: 0.25, dampingFraction: 0.5), value: configuration.isPressed)
+    }
+}
+
+/// A small rounded action under a helper's message.
+struct ActionPill: View {
+    let title: String
+    let symbol: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: symbol).font(.system(size: 9, weight: .bold))
+                Text(title).font(.rounded(.caption2, weight: .semibold))
+            }
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 9).padding(.vertical, 5)
+            .background(Theme.note, in: Capsule())
+        }
+        .buttonStyle(Squishy())
+    }
+}
+
+/// Tend's "here is everyone" answer: a row per helper, tap to open.
+struct RosterCard: View {
+    let helperIDs: [String]
+    let open: (String) -> Void
+    @Environment(ChatStore.self) private var store
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ForEach(Array(helperIDs.compactMap { store.helper($0) }.enumerated()), id: \.element.id) { index, helper in
+                Button { open(helper.id) } label: {
+                    HStack(spacing: 10) {
+                        TendBlob(look: helper.look, mood: helper.state.mood, size: 30, phase: helper.look.hue)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("@\(helper.handle)").font(.rounded(.subheadline, weight: .semibold)).foregroundStyle(Theme.tint(helper.look))
+                            Text(helper.title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                        Spacer(minLength: 8)
+                        Text(helper.state.label)
+                            .font(.rounded(.caption2, weight: .bold))
+                            .foregroundStyle(helper.state == .needsYou ? Color.orange : Color.secondary)
+                            .padding(.horizontal, 8).padding(.vertical, 3)
+                            .background((helper.state == .needsYou ? Color.orange : Color.secondary).opacity(0.12), in: Capsule())
+                    }
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(Squishy())
+                if index < helperIDs.count - 1 { Divider().padding(.leading, 52).opacity(0.5) }
+            }
+        }
+        .background(Theme.bubble, in: RoundedRectangle(cornerRadius: 16))
+        .frame(maxWidth: 360)
     }
 }

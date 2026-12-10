@@ -88,6 +88,16 @@ import Testing
         #expect(ChatStore.stripAddress("@cache-warm", handles: ["cache-warm"]) == "@cache-warm")
     }
 
+    @Test func aStatusQuestionIsAnsweredNotStarted() {
+        #expect(ChatStore.asksForStatus("What's everyone doing?"))
+        #expect(ChatStore.asksForStatus("다들 뭐해?"))
+        #expect(!ChatStore.asksForStatus("Fix the flaky login test"))
+        let store = ChatStore()
+        store.startDemo()
+        store.send("What's everyone doing?")
+        #expect(!store.messages.contains { if case .chooseWhere = $0.kind { true } else { false } })
+    }
+
     @Test func aNewTaskAsksWhere() {
         let store = ChatStore()
         store.startDemo()

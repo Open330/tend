@@ -19,6 +19,9 @@ struct Composer: View {
                     .foregroundStyle(.orange)
                     .lineLimit(2)
             }
+            if thread == nil, text.isEmpty, store.replyTarget == nil {
+                suggestions.transition(.move(edge: .bottom).combined(with: .opacity))
+            }
             if thread == nil { target }
             if thread == nil, let suggestions = mentionSuggestions, !suggestions.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -48,13 +51,16 @@ struct Composer: View {
                     .overlay(RoundedRectangle(cornerRadius: 20).stroke(Theme.hairline))
                     .onSubmit(send)
                 Button(action: send) {
-                    Image(systemName: "arrow.up")
+                    Image(systemName: canSend ? "arrow.up" : "sparkle")
                         .font(.system(size: 16, weight: .bold))
+                        .contentTransition(.symbolEffect(.replace))
                         .foregroundStyle(.white)
                         .frame(width: 38, height: 38)
-                        .background(canSend ? AnyShapeStyle(Theme.mine) : AnyShapeStyle(Color.secondary.opacity(0.3)), in: Circle())
+                        .background(canSend ? AnyShapeStyle(Theme.mine) : AnyShapeStyle(Color.secondary.opacity(0.28)), in: Circle())
+                        .scaleEffect(canSend ? 1 : 0.88)
+                        .animation(.spring(response: 0.3, dampingFraction: 0.55), value: canSend)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(Squishy())
                 .disabled(!canSend)
                 .keyboardShortcut(.return, modifiers: .command)
                 .accessibilityLabel("Send")
@@ -63,8 +69,45 @@ struct Composer: View {
         .padding(.horizontal, 12)
         .padding(.top, 8)
         .padding(.bottom, 10)
-        .background(.bar)
+        .background { Theme.chrome.background(.ultraThinMaterial).ignoresSafeArea(edges: .bottom) }
+        .animation(.spring(response: 0.35, dampingFraction: 0.82), value: text.isEmpty)
+        .animation(.spring(response: 0.35, dampingFraction: 0.82), value: store.replyTarget)
+        .sensoryFeedback(.impact(weight: .light), trigger: store.sendPulse)
         .onChange(of: store.replyTarget) { _, target in if target != nil { focused = true } }
+        .onChange(of: focused) { _, now in if thread == nil { store.composing = now } }
+    }
+
+    /// Things to try, when the field is empty: a status question, a bulk
+    /// instruction, a reply to whoever needs you, a new task.
+    private var suggestions: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(suggestionList, id: \.self) { suggestion in
+                    Button {
+                        if suggestion.hasSuffix(" ") { text = suggestion; focused = true } else { store.send(suggestion) }
+                    } label: {
+                        Text(suggestion.trimmingCharacters(in: .whitespaces))
+                            .font(.rounded(.caption, weight: .semibold))
+                            .foregroundStyle(Theme.accent)
+                            .padding(.horizontal, 11).padding(.vertical, 6)
+                            .background(Theme.bubble, in: Capsule())
+                            .overlay(Capsule().stroke(Theme.accent.opacity(0.18)))
+                    }
+                    .buttonStyle(Squishy())
+                }
+            }
+            .padding(.horizontal, 2)
+        }
+    }
+
+    private var suggestionList: [String] {
+        var list = [String(localized: "What's everyone doing?")]
+        if let waiting = store.helpers.first(where: { $0.state == .needsYou }) {
+            list.append("@\(waiting.handle) ")
+        }
+        list.append(String(localized: "@everyone pull main and rebase"))
+        list.append(String(localized: "Fix the flaky login test"))
+        return list
     }
 
     private var canSend: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
