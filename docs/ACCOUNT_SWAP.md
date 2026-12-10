@@ -688,6 +688,32 @@ resolved by that shell, in a context tend does not reproduce: it is recorded
 as `unknown`, not certified, and the swap goes on as before. Passing these
 checks is not a promise the launch works.
 
+Through `aas`, the account the target moves to is also checked, as the last
+preflight check right before the stop: the relaunch's own words up to the
+agent's (`aas e <account> [frontend] [aas options before --]`; `aas`
+options with no `--` after them cannot be told from the agent's and are
+left out), then `-- --version`, run by the `aas` binary the pane's wrapper process runs (else the
+word the relaunch types, found on that environment's `PATH`; else `[swap]
+aas`) in the environment the agent was started in (its wrapper's: the
+shell's exports at that launch; its `CODEX_HOME`, `CLAUDE_CONFIG_DIR` or
+`AAS_*` picks the stores `aas` checks) and the pane shell's directory, refreshes the credential only if it has expired, as the
+relaunch's own `aas e` would, and runs the provider's `--version`. Targets
+moving onto the same account share one run for two minutes; a run that
+outlasts 90 seconds counts as a failure and is left to finish. An account
+`aas` cannot start (an expired token it cannot renew, an unknown account)
+fails the target with `preflight_failed: account …: aas cannot start it in
+the agent's start context (<what aas said>); refused conservatively, …;
+nothing was done to the agent`. The check is best effort: the relaunch's own
+context can differ (a respawn's login shell, a variable set only on the old
+command line), so a start is recorded as `unknown`, never as `pass`. A dry run skips it. Once
+the check passes, without `--force`, an agent whose screen shows a turn
+running or a question, or cannot be read, is left alone with
+`turn_started`; so is one whose screen shows no agent prompt.
+
+A respawned pane stays open (`remain-on-exit`) until the relaunched agent's
+conversation is ready: one that exits before that leaves the pane, and what
+it printed, in place.
+
 ## Codex hook trust across accounts
 
 Codex asks to review hooks that are new or changed, and records the answer
@@ -767,6 +793,32 @@ like every guarded delivery, so its hook comes back as tend's receipt.
   when its state reads idle (a long tool call shows no transition), so it is
   skipped without `--force`. A capped agent is exempt: its last activity is
   the cap.
+- Codex fires no hook when a turn ends on its usage limit, so its row can
+  stay `working`. Before choosing, a swap reads the pane of each Claude or
+  Codex agent its hooks call working, recently active or idle: the
+  provider's own limit banner (Codex `■ You've hit your usage limit`, Claude
+  `⎿ You've hit your weekly limit`, …) directly above the agent's last,
+  empty prompt (Codex quotes earlier prompts with `›` too; only the last
+  one is the composer), with no interrupt hint, spinner or dialog, counts as
+  capped, so the agent moves without `--force`, is in `--limited`, and is
+  sent the follow-up. A Codex `Goal stalled (/goal resume)` there counts as
+  idle; the relaunch's "Resume goal" dialog resumes it. `--when-idle` reads
+  the screen the same way each time it re-reads the row.
+- Codex fires no hook on resume either, until its next prompt: a pane
+  resumed by hand or by a restore is known only from its screen. Such a row
+  is taken as an agent when its pane runs exactly one Claude or Codex (of
+  either provider, whatever `--provider` asks; a child it runs is part of
+  it) whose command line resumes a conversation no hook-fed row holds, and
+  the pane
+  rests at the agent's empty prompt; it is swapped as idle (or capped, under
+  its limit banner). A retry or a recovered job finds it by the screen row at
+  its endpoint, and takes it only if its process is still the one planned.
+- Whatever a swap took from a screen is read again right before the stop.
+  If the screen no longer shows it (the agent was answered, a turn
+  started), the agent is left alone with `screen_changed`.
+- A conversation that comes back on its limit banner although no follow-up
+  was planned (a cap no hook reported) is sent the capped follow-up, as
+  `continue_when` allows.
 - What was half-typed into the agent's prompt is typed back after the
   resume (after the follow-up, so the two are not sent as one prompt).
 - After the follow-up, tend waits up to 20 seconds for the agent to show a

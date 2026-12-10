@@ -32,6 +32,8 @@ struct FakeIo {
     dies_at: RefCell<HashMap<u32, Duration>>,
     /// When the relaunched agent shows up in the pane.
     agent_from: Cell<Option<Duration>>,
+    /// When the relaunched agent exits again (absent: it keeps running).
+    agent_until: Cell<Option<Duration>>,
     pane_pid: Cell<Option<u32>>,
     remain_ok: Cell<bool>,
     respawn_ok: Cell<bool>,
@@ -76,6 +78,8 @@ struct FakeIo {
     foreground: RefCell<Option<(String, Duration)>>,
     /// Each pid's start, as read now (absent: unknown).
     starts: RefCell<HashMap<u32, String>>,
+    /// Why the target account cannot start (absent: it can).
+    account_refusal: RefCell<Option<String>>,
 }
 
 impl FakeIo {
@@ -86,6 +90,7 @@ impl FakeIo {
             screen: RefCell::new(screen.to_owned()),
             dies_at: RefCell::new(HashMap::new()),
             agent_from: Cell::new(None),
+            agent_until: Cell::new(None),
             pane_pid: Cell::new(Some(200)),
             remain_ok: Cell::new(true),
             respawn_ok: Cell::new(true),
@@ -118,6 +123,7 @@ impl FakeIo {
             blind: Cell::new(0),
             foreground: RefCell::new(None),
             starts: RefCell::new(HashMap::new()),
+            account_refusal: RefCell::new(None),
         }
     }
 
@@ -194,6 +200,11 @@ impl SwapIo for FakeIo {
         self.owner_ok.get()
     }
 
+    fn account_starts(&self, check: &super::AccountCheck) -> Result<(), String> {
+        self.record(format!("account {}", check.account));
+        self.account_refusal.borrow().clone().map_or(Ok(()), Err)
+    }
+
     fn capture(&self) -> Option<String> {
         if let Some(homes) = self.watched.borrow().as_ref() {
             self.held_at_capture.borrow_mut().push(homes.holding());
@@ -242,6 +253,10 @@ impl SwapIo for FakeIo {
         self.agent_from
             .get()
             .is_some_and(|from| self.now.get() >= from)
+            && self
+                .agent_until
+                .get()
+                .is_none_or(|until| self.now.get() < until)
     }
 
     fn prompt_cursor(&self) -> Option<u64> {
@@ -327,6 +342,7 @@ fn target(kind: AgentKind, direct: bool, busy: bool) -> Target {
         launched_fresh: Cell::new(false),
         process_start: Some("start".into()),
         busy,
+        force: busy,
         conversation_verified: true,
         evidence: super::ContinueEvidence::Binding,
         restore_draft: true,
@@ -337,6 +353,10 @@ fn target(kind: AgentKind, direct: bool, busy: bool) -> Target {
         },
         homes: crate::home_gate::HeldHomes::none(),
         stale_prompt: std::cell::Cell::new(false),
+        screen: None,
+        continue_limited: None,
+        resumed_capped: std::cell::Cell::new(false),
+        pane_pinned: std::cell::Cell::new(false),
     }
 }
 
@@ -1768,6 +1788,7 @@ mod preflight_tests {
             ],
             env_file: Some((path.into(), digest.map(str::to_owned))),
             respawn_shell: None,
+            account: None,
         }
     }
 
@@ -1994,6 +2015,46 @@ fn a_shell_pane_is_respawned_with_its_launch_id_when_asked() {
         io.respawned.borrow().as_slice(),
         ["env TEND_SWAP_LAUNCH_ID=L-1 /bin/sh -lic 'RELAUNCH; exec /bin/sh -l'"]
     );
+}
+
+/// A respawned pane whose relaunch exits before its conversation is ready
+/// (seen live: `aas e` refused an expired credential) keeps its pane open
+/// with what it printed, rather than closing it with the agent.
+#[test]
+fn a_relaunch_that_exits_during_readiness_keeps_its_pane() {
+    let io = FakeIo::new(
+        CODEX_IDLE,
+        Box::new(|io: &FakeIo, line: &str| {
+            if line.starts_with("signal TERM") {
+                io.kill(AGENT);
+            }
+            if line == "respawn" {
+                io.agent_appears_in(Duration::from_secs(1));
+                io.agent_until
+                    .set(Some(io.now.get() + Duration::from_secs(2)));
+                io.show("✗ Cannot run e-effie@codex: access token is still expired\n");
+            }
+        }),
+    );
+    let (result, _, _) = run(
+        &io,
+        &target(AgentKind::Codex, true, false),
+        &launch(),
+        Some("continue"),
+        &mut NoObserver,
+    );
+    let Err(Refusal::Failed(note)) = result else {
+        panic!("a relaunch that exits must fail");
+    };
+    assert!(
+        note.contains("exited before its conversation was ready"),
+        "{note}"
+    );
+    assert!(
+        note.ends_with("the pane is kept open so its output can be read"),
+        "{note}"
+    );
+    assert_eq!(io.sent(), ["remain true", "signal TERM [10]", "respawn"]);
 }
 
 /// A respawned shell pane whose agent never starts is kept open with its
@@ -2616,4 +2677,217 @@ fn an_unsettled_readiness_is_explained_by_the_screen_it_judged() {
         _ => None,
     });
     assert_eq!(why, Some(Some("no_agent_prompt".to_owned())));
+}
+
+/// Captured on jiun-mini (%22): Codex stopped by its usage limit.
+const CODEX_CAPPED: &str = "\
+■ You've hit your usage limit. Try again at 4:32 PM.
+
+›
+
+  ? for shortcuts
+";
+
+fn account_check(account: &str) -> super::AccountCheck {
+    super::AccountCheck {
+        account: account.into(),
+        program: "/opt/bin/aas".into(),
+        args: vec![],
+        env: vec![],
+        cwd: None,
+    }
+}
+
+/// An account `aas` cannot start fails the swap before anything is done
+/// to the agent: no key, no signal, the pane not even kept open.
+#[test]
+fn an_account_that_cannot_start_is_refused_before_the_stop() {
+    let io = FakeIo::new(CODEX_IDLE, codex_agent());
+    *io.account_refusal.borrow_mut() =
+        Some("✗ Cannot run e-effie@codex: access token is still expired".into());
+    let mut target = target(AgentKind::Codex, false, false);
+    target.prerequisites.account = Some(account_check("e-effie@codex"));
+    let (result, log, halted) = run(&io, &target, &launch(), Some("continue"), &mut NoObserver);
+    let Err(Refusal::Failed(note)) = result else {
+        panic!("an account that cannot start must refuse, got {result:?}");
+    };
+    assert!(note.starts_with("preflight_failed:"), "{note}");
+    assert!(note.contains("access token is still expired"), "{note}");
+    assert_eq!(io.sent(), ["account e-effie@codex"]);
+    assert!(log.is_empty());
+    assert!(halted.is_none());
+
+    // One that can is asked once and the swap goes on.
+    let io = FakeIo::new(CODEX_IDLE, codex_agent());
+    let (result, _, _) = run(&io, &target, &launch(), None, &mut NoObserver);
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        io.sent()[..2],
+        ["account e-effie@codex", "signal TERM [10]"]
+    );
+}
+
+/// The swap planned on what the screen showed; if it shows something else
+/// by the time of the stop (the agent was answered, a turn started), the
+/// agent is left alone.
+#[test]
+fn a_screen_that_changed_since_planning_is_left_alone() {
+    let io = FakeIo::new(CODEX_WORKING, codex_agent());
+    let mut target = target(AgentKind::Codex, false, false);
+    target.screen = Some(super::ScreenBasis::Stop(super::ScreenStop::Limited));
+    let (result, log, _) = run(&io, &target, &launch(), Some("continue"), &mut NoObserver);
+    let Err(Refusal::Kept(note)) = result else {
+        panic!("a changed screen must keep the agent, got {result:?}");
+    };
+    assert!(note.starts_with("screen_changed:"), "{note}");
+    assert!(io.sent().is_empty(), "{:?}", io.sent());
+    assert!(log.is_empty());
+
+    let io = FakeIo::new(CODEX_CAPPED, codex_agent());
+    let (result, _, _) = run(&io, &target, &launch(), Some("continue"), &mut NoObserver);
+    assert!(result.is_ok(), "{result:?}");
+}
+
+/// A conversation that comes back on its limit banner (the cap no hook saw)
+/// is sent the capped follow-up although none was planned; one that comes
+/// back at an ordinary prompt is not.
+#[test]
+fn a_conversation_resumed_on_its_limit_banner_is_continued() {
+    let capped_on_resume = || -> React {
+        Box::new(|io: &FakeIo, line: &str| {
+            if line.starts_with("signal TERM") {
+                io.kill(AGENT);
+            }
+            if line == "text \"\\r\"" {
+                match io.previous().as_deref() {
+                    Some("text \"RELAUNCH\"") => {
+                        io.agent_appears_in(Duration::from_secs(1));
+                        io.show(CODEX_CAPPED);
+                    }
+                    Some("prompt \"continue\"") => io.show(CODEX_WORKING),
+                    _ => {}
+                }
+            }
+        })
+    };
+    let mut target = target(AgentKind::Codex, false, false);
+    target.continue_limited = Some("continue".into());
+    let io = FakeIo::new(CODEX_IDLE, capped_on_resume());
+    let (result, _, _) = run(&io, &target, &launch(), None, &mut NoObserver);
+    assert!(result.is_ok(), "{result:?}");
+    assert!(
+        io.sent().iter().any(|op| op == "prompt \"continue\""),
+        "{:?}",
+        io.sent()
+    );
+    assert!(target.resumed_capped.get());
+
+    let target = {
+        let mut target = super::executor_tests::target(AgentKind::Codex, false, false);
+        target.continue_limited = Some("continue".into());
+        target
+    };
+    let io = FakeIo::new(CODEX_IDLE, codex_agent());
+    let (result, _, _) = run(&io, &target, &launch(), None, &mut NoObserver);
+    assert!(result.is_ok(), "{result:?}");
+    assert!(
+        !io.sent().iter().any(|op| op.starts_with("prompt")),
+        "{:?}",
+        io.sent()
+    );
+    assert!(!target.resumed_capped.get());
+}
+
+/// The account check can outlast a turn's start: an agent planned idle
+/// that is mid-turn once it passes is left alone.
+#[test]
+fn a_turn_started_during_the_account_check_is_left_alone() {
+    let io = FakeIo::new(CODEX_WORKING, codex_agent());
+    let mut target = target(AgentKind::Codex, false, false);
+    target.prerequisites.account = Some(account_check("e-effie@codex"));
+    let (result, _, _) = run(&io, &target, &launch(), None, &mut NoObserver);
+    let Err(Refusal::Kept(note)) = result else {
+        panic!("a turn started meanwhile must keep the agent, got {result:?}");
+    };
+    assert!(note.starts_with("turn_started:"), "{note}");
+    assert_eq!(io.sent(), ["account e-effie@codex"]);
+    // A screen it cannot read, or a question on it, is no evidence of rest.
+    let question = "Would you like to run the following command?\n\n  $ ls\n\n› 1. Yes, proceed\n  2. No\n\n  Press enter to confirm or esc to cancel\n";
+    for (screen, blind) in [(CODEX_IDLE, 1), (question, 0), ("", 0), ("~ $ \n", 0)] {
+        let io = FakeIo::new(screen, codex_agent());
+        io.blind.set(blind);
+        let (result, _, _) = run(&io, &target, &launch(), None, &mut NoObserver);
+        assert!(
+            matches!(&result, Err(Refusal::Kept(note)) if note.starts_with("turn_started")),
+            "{result:?}"
+        );
+    }
+    // `--force` takes it whatever it is doing, planned idle or not.
+    let io = FakeIo::new(CODEX_WORKING, codex_agent());
+    let mut forced = super::executor_tests::target(AgentKind::Codex, false, false);
+    forced.force = true;
+    forced.prerequisites.account = Some(account_check("e-effie@codex"));
+    let (result, _, _) = run(&io, &forced, &launch(), None, &mut NoObserver);
+    assert!(
+        !matches!(&result, Err(Refusal::Kept(note)) if note.starts_with("turn_started")),
+        "{result:?}"
+    );
+}
+
+/// A respawned pane the multiplexer will not release is reported, not
+/// silently left pinned open.
+#[test]
+fn a_pane_that_cannot_be_released_is_reported() {
+    let io = FakeIo::new(
+        CODEX_IDLE,
+        Box::new(|io: &FakeIo, line: &str| {
+            if line.starts_with("signal TERM") {
+                io.kill(AGENT);
+            }
+            if line == "respawn" {
+                io.agent_appears_in(Duration::from_secs(1));
+                io.show(CODEX_IDLE);
+                // Keeping it open worked; releasing it again does not.
+                io.remain_ok.set(false);
+            }
+        }),
+    );
+    let target = target(AgentKind::Codex, true, false);
+    let (result, _, _) = run(&io, &target, &launch(), None, &mut NoObserver);
+    assert!(result.is_ok(), "{result:?}");
+    assert!(target.pane_pinned.get(), "{:?}", io.sent());
+}
+
+/// The account check runs in the agent's start context, not the
+/// relaunch's: a start is recorded as unknown, never as a pass; a refusal
+/// stops the swap, said to be conservative.
+#[test]
+fn an_account_start_is_never_taken_as_proof() {
+    use super::preflight::{run as preflight, Prerequisites, Verdict};
+    let io = FakeIo::new(CODEX_IDLE, codex_agent());
+    *io.shell_cwd.borrow_mut() = Some(super::io::ShellCwd {
+        path: "/work".into(),
+        removed: false,
+    });
+    let account = |io: &FakeIo, direct: bool| {
+        let mut check = account_check("spare@codex");
+        check.env = vec![("PATH".into(), "/usr/bin".into())];
+        let prerequisites = Prerequisites {
+            respawn_shell: Some("/bin/sh".into()),
+            account: Some(check),
+            ..Prerequisites::default()
+        };
+        let checks = preflight(io, &prerequisites, direct, "/work", 100);
+        checks
+            .into_iter()
+            .find(|check| check.name == "account")
+            .unwrap()
+    };
+    for direct in [false, true] {
+        assert_eq!(account(&io, direct).verdict, Verdict::Unknown);
+    }
+    *io.account_refusal.borrow_mut() = Some("expired".into());
+    let refused = account(&io, false);
+    assert_eq!(refused.verdict, Verdict::Fail);
+    assert!(refused.why.unwrap().contains("refused conservatively"));
 }
